@@ -604,8 +604,16 @@ internal object EngineState {
         val youtube = parseTrailerYouTubeId(metaObj)
         val cast = parseCredits(metaObj, "cast", "actors", "actor")
         val genres = parseGenres(metaObj)
+        val provider = ready.singleOrNull { it.value === metaObj }?.base?.takeIf { it.isNotBlank() }?.let(::guideDigest)
         return MetaDetail(
-            liveSource = ready.singleOrNull { it.value === metaObj }?.base?.takeIf { it.isNotBlank() }?.let(::guideDigest),
+            liveSource = provider,
+            numbering = com.vortx.android.model.EpisodeNumbering.from(metaObj, root, provider),
+            // A series can contain both open and restricted episodes. Check the chosen row separately.
+            queueBlocked = when {
+                metaObj.opt("id") !is String || metaObj.opt("type") != type.id -> true
+                type == MediaType.SERIES -> !LivePublicationAccess.permits(metaObj, onDemand = true)
+                else -> !LivePublicationAccess.metadata(metaObj)
+            },
             liveAliases = metaObj.liveAliases(),
             liveEvidence = metaObj.liveEvidence() || metaObj.optJSONArray("videos")?.let { videos ->
                 (0 until videos.length()).any { videos.optJSONObject(it)?.liveEvidence() == true }
@@ -1127,6 +1135,7 @@ internal object EngineState {
                 hasExplicitSeason = v.opt("season")?.toString()?.toIntOrNull() != null,
                 hasExplicitEpisode = v.opt("episode")?.toString()?.toIntOrNull() != null,
                 shuffleBlocked = series && (parent == null || !v.shuffleAllowed(parent)),
+                queueBlocked = !LivePublicationAccess.metadata(v),
                 overview = if (previewAllowed) v.optStringOrNull("overview") else null,
                 thumbnail = if (previewAllowed) v.optStringOrNull("thumbnail") else null,
                 released = v.optStringOrNull("released"),

@@ -78,6 +78,7 @@ type Controls = {
   current(): boolean;
   automatic(): boolean;
   maySkip(start: number, end: number): boolean;
+  beforeSkip?(): void;
   changed?(): void;
 };
 
@@ -165,6 +166,7 @@ export function mountSceneCare(video: HTMLVideoElement, menu: HTMLElement, ident
           editor?.current() && !video.seeking && !video.paused && video.currentTime >= start && video.currentTime < end) {
         for (let i = 0; i < video.seekable.length; i++) {
           if (video.seekable.start(i) <= video.currentTime && video.seekable.end(i) >= end) {
+            controls.beforeSkip?.();
             video.currentTime = end;
             if (video.seeking || Math.abs(video.currentTime - end) <= 0.25) return;
             break;

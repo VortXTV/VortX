@@ -25,18 +25,28 @@ for tv, path in [(False, 'app/Sources/PlayerScreen.swift'), (True, 'app/SourcesT
     source = Path(path).read_text()
     for needle in ['openPanel(.replay)', 'replayTools.items(', 'replayTools.perform(',
                    'replayTools.tick(replayInput, settled: event.transportSettled)',
-                   'if reason != "replay" { replayTools.seek(to: target) }',
+                   'PlayerReplayTools.isManualSeek(reason) ? replayInput : nil',
+                   'if reason != "replay" { replayTools.seek(to: target, manual: handled ? nil : manualRewind) }',
+                   'allowsRewind: privatePlayback == nil', 'rewindRow: item',
+                   'if id < 0 { replayTools.rememberPrimary(replayInput) }',
+                   'if action != .onMute && action != .onRewind { sceneCare.userChangedAudio() }',
+                   'replayTools.revalidateRewindViewer()', 'replayTools.durationChanged(d)',
                    'if replayTools.ownsTemporarySubtitle(on: coordinator.player) { return .off }',
                    'replayTools.subtitleChoiceChanged()', 'trailer: isTrailer', 'partyLobby.connected',
                    'replayTools.cancel()']:
         assert needle in source, f'{path} missing {needle}'
     assert source.count('if replayTools.isActive, replayInput == nil { replayTools.cancel() }') >= 3
     if tv:
+        assert 'replayTools.seek(to: partyTarget, manual: replayInput)' in source
+        assert 'seekTo: { position in issueSeek(to: position, reason: "system-seek") }' in source
         assert 'guard !showOptions || panelKind == .replay' in source
         assert 'mute: nil' in source and 'accessibilityID: "player.replay"' in source
         assert 'invokingPanelRow = rows[optionRow].accessibilityID' in source
         assert 'openPanel(previous.page, preferredAccessibilityID: previous.row)' in source
     else:
+        assert 'Row(id: "replay.\\(action.rawValue)"' in source
+        assert 'replayTools.seek(to: target, manual: replayInput)' in source
+        assert 'replayTools.seek(to: position, manual: replayInput)' in source
         assert 'action == .playPause, panel == .replay' in source
         assert 'replayTools.muteChanged(replayInput)' in source and 'mute: player.replayMute' in source
 for path in ['AVPlayerEngine.swift', 'MPVMetalViewController.swift', 'AetherEngine/AetherEngineController.swift']:
@@ -49,5 +59,7 @@ for path in ['AVPlayerEngine.swift', 'MPVMetalViewController.swift', 'AetherEngi
         available = source.split('func replaySubtitleAvailable(')[1].split('func applyReplaySubtitle(')[0]
         assert 'AVReplayPolicy.localLegible(asset.url, restrictions: asset.referenceRestrictions)' in available
         assert 'subtitleRenderer.hasCues && externalSubtitlePermit?() != false' in available
+for name in ['DevicePlaybackMemory', 'RecommendationFeedback', 'SettingsBackup']:
+    assert '"vortx.local.rewindCaptions.v1."' in Path('app/SourcesShared', name + '.swift').read_text(), name
 print('PASS Apple player and remote integration')
 PY

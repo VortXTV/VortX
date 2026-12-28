@@ -1,4 +1,5 @@
 import type { HistoryPlayback, ViewerHistory } from "./nativeSyncProjection";
+import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { episodeHasAired, isSchedule, sortedVideos } from "./series";
 import type { CWEntry } from "./store";
 import type { MetaItem, Video } from "./types";
@@ -29,9 +30,24 @@ export function continueOptions(value?: Partial<ContinueOptions>): ContinueOptio
 
 const day = 86_400_000;
 type Episode = { id: string; at: number };
-const listings = new Map<string, { current: () => boolean; episodes: Episode[] }>();
+const listings = new Map<string, { current: () => boolean; episodes: Episode[]; title?: string; year?: string }>();
 
 export function retireContinueEpisodes() { listings.clear(); }
+
+const titleKey = (meta: MetaItem) => typeof meta.name === "string" && meta.name.length <= 160 &&
+  !/[\ud800-\udfff]/u.test(meta.name) ? canonicalJSONHashSync([meta.id, meta.name], "offline-series-v1") : undefined;
+const releaseYear = (meta: MetaItem) => typeof meta.releaseInfo === "string" ? /^\d{4}\b/.exec(meta.releaseInfo)?.[0] : undefined;
+
+/** Only positively checked Details rows can be offered by the offline editor. */
+export function knownAiredEpisodes(series: MetaItem): Episode[] {
+  const listing = listings.get(series.id);
+  if (!listing) return [];
+  if (!listing.current()) { listings.delete(series.id); return []; }
+  const year = releaseYear(series);
+  if (!listing.title || listing.title !== titleKey(series) || (year && listing.year && year !== listing.year)) return [];
+  const now = Date.now();
+  return listing.episodes.filter(row => row.at <= now).map(row => ({ ...row }));
+}
 
 /** Detail strips provider hints from display rows. A veto in either copy still applies,
  *  including to episodes other than the partially watched one. */
@@ -83,7 +99,7 @@ export function continueInventoryAvailable(meta: MetaItem): boolean {
 /** A bounded, in-memory projection of the original Details response. The metadata grant
  *  expires on viewer or installation change. Never retain artwork, links or provider fields. */
 export function rememberContinueEpisodes(id: string, raw: Video[] | undefined, listed: readonly Video[],
-  ambiguous: ReadonlySet<string> | undefined, current: (() => boolean) | undefined, live?: WeakSet<Video>) {
+  ambiguous: ReadonlySet<string> | undefined, current: (() => boolean) | undefined, live?: WeakSet<Video>, meta?: MetaItem) {
   listings.delete(id);
   if (!current?.() || !Array.isArray(raw) || !listed.length || raw.length !== listed.length ||
       listed.length > 10_000 || ambiguous?.size || !historyId(id)) return;
@@ -115,7 +131,9 @@ export function rememberContinueEpisodes(id: string, raw: Video[] | undefined, l
     size -= entry.episodes.length;
     listings.delete(key);
   }
-  listings.set(id, { current, episodes });
+  const source = meta?.type === "series" && meta.id === id ?
+    { title: titleKey(meta), year: releaseYear(meta) } : {};
+  listings.set(id, { current, episodes, ...source });
 }
 
 export interface ContinueFacts {

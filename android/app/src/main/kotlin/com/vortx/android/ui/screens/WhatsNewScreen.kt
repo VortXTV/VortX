@@ -19,9 +19,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import com.vortx.android.R
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.update.UpdateNoticeSetting
+import com.vortx.android.update.installedUpdateVersion
 import com.vortx.android.whatsnew.ChangelogBlock
 import com.vortx.android.whatsnew.ChangelogBlockKind
 import com.vortx.android.whatsnew.ChangelogParser
@@ -39,13 +43,13 @@ fun WhatsNewScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack) {
-                NavigationBackIcon(contentDescription = "Back", tint = VortXTheme.colors.textPrimary)
+                NavigationBackIcon(contentDescription = stringResource(R.string.update_notices_back), tint = VortXTheme.colors.textPrimary)
             }
             Spacer(Modifier.width(VortXTheme.spacing.sm))
             Column {
-                Text("What's New", style = VortXTheme.type.screenTitle)
+                Text(stringResource(R.string.settings_order_news), style = VortXTheme.type.screenTitle)
                 Text(
-                    "You're on VortX ${WhatsNew.version}",
+                    installedUpdateVersion(),
                     style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                 )
             }
@@ -55,6 +59,7 @@ fun WhatsNewScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             contentPadding = androidx.compose.foundation.layout.PaddingValues(VortXTheme.spacing.edge),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         ) {
+            item { UpdateNoticeSetting() }
             items(blocks) { block -> PhoneChangelogBlock(block) }
         }
     }

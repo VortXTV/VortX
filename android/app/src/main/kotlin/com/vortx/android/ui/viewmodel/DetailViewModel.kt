@@ -849,6 +849,7 @@ class DetailViewModel(
     private val continueWatchingAdmission: com.vortx.android.home.ContinueWatchingAdmission? = null,
     private val liveStation: com.vortx.android.iptv.LiveStationSelection? = null,
     private val seriesMix: com.vortx.android.ui.library.SeriesMixLaunch? = null,
+    private val queueAdmission: (suspend (MetaDetail) -> Boolean)? = null,
 ) : ViewModel() {
 
     private val app = appContext.applicationContext
@@ -1964,7 +1965,7 @@ class DetailViewModel(
             return
         }
         if (type == MediaType.MOVIE && repo is NativeCatalogRepository && liveStation == null &&
-            continueWatchingAdmission == null && initialPreferredEpisode == null && metaId == id &&
+            queueAdmission == null && continueWatchingAdmission == null && initialPreferredEpisode == null && metaId == id &&
             !MediaServerRepository.hasServers) {
             val opening = repo.movieOpening(id, initialProfile)
             if (sourceSticky.currentProfileId() != initialProfile || !isRouteAdmissionCurrent()) return
@@ -2023,7 +2024,7 @@ class DetailViewModel(
         loadMetaOnce(initialProfile)?.let { return publishMeta(it) }
         if (sourceSticky.currentProfileId() != initialProfile) return null
 
-        if (liveStation != null || seriesMix != null || !canRecoverTitle()) {
+        if (liveStation != null || seriesMix != null || queueAdmission != null || !canRecoverTitle()) {
             _metaUnavailable.value = true
             return null
         }
@@ -2060,6 +2061,12 @@ class DetailViewModel(
         seriesOwner?.let(PlaybackOwnerEpoch::isCurrent) == true && seriesViewer != null && seriesAccess() === seriesViewer
 
     private suspend fun routeMeta(): Result<MetaDetail> {
+        if (queueAdmission != null) {
+            val loaded = repo.meta(type, metaId)
+            val detail = loaded.getOrNull() ?: return loaded
+            if (!queueAdmission.invoke(detail)) return Result.failure(IllegalStateException("Queue item unavailable"))
+            return loaded
+        }
         if (seriesMix != null) {
             // A mix must not recover to a different title or fall back to the show's primary episode.
             if (repo !is NativeCatalogRepository || !seriesMix.current()) {
@@ -2470,6 +2477,7 @@ class DetailViewModel(
             if (sourceSticky.currentProfileId() != profileId) return@launch
             _meta.value = loaded.toUiState()
             val detail = loaded.getOrNull()
+            if (detail == null && queueAdmission != null) return@launch
             val target = if (type == MediaType.SERIES) {
                 detail?.let {
                     detailEpisodeTargetForRoute(
@@ -5501,14 +5509,16 @@ class DetailViewModel(
 
     /// Toggle the open title's Add-to-Library state, reading the current state off the just-loaded
     /// [MetaDetail.libraryItem] so the chip always reflects the engine's own truth.
-    fun toggleLibrary() {
-        val current = (_meta.value as? UiState.Success)?.data ?: return
-        val inLibrary = current.libraryItem?.savedToLibrary == true
-        launchDetailMutation(current) { target ->
-            if (inLibrary) {
-                repo.removeFromLibrary(target.type, target.id)
-            } else {
-                repo.saveToLibrary(target.type, target.id, current.name, current.poster)
+    internal fun toggleLibrary(shown: MetaDetail, choice: com.vortx.android.integrations.TrackerLibraryChoice?) {
+        fun current() = (_meta.value as? UiState.Success)?.data === shown && choice?.current?.invoke() != false
+        if (!current()) return
+        val remove = shown.libraryItem?.savedToLibrary == true
+        launchDetailMutation(shown) { target ->
+            if (!current() || target.type != shown.type || target.id != shown.id)
+                return@launchDetailMutation Result.failure(IllegalStateException("Library item changed"))
+            com.vortx.android.integrations.TrackerLibraryChoice.run(choice) {
+                if (remove) repo.removeFromLibrary(target.type, target.id)
+                else repo.saveToLibrary(target.type, target.id, shown.name, shown.poster)
             }
         }
     }

@@ -164,7 +164,7 @@ final class HomeCatalogueCards {
 
     /// Ambiguous or denied previews cannot represent another catalogue's card or decorate
     /// a folder. The original source remains responsible for its own access and display.
-    private static func eligible(_ item: CoreMeta, region: String) -> Bool {
+    static func eligible(_ item: CoreMeta, region: String) -> Bool {
         let hints = item.behaviorHints
         guard item.type == "movie" || item.type == "series", !item.indicatesLive, !item.excludesTitleSearch,
               !item.id.isEmpty, !item.name.isEmpty, hints?.excludesGroupPicks != true,

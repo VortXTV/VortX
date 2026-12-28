@@ -271,6 +271,7 @@ data class Episode(
     val hasExplicitEpisode: Boolean = true,
     /** A client-only provider veto for shuffle and automatic episode transitions. Manual browsing retains the original row. */
     @Transient internal val shuffleBlocked: Boolean = false,
+    @Transient internal val queueBlocked: Boolean = false,
 ) {
     /** UTC lower bound for automatic selection. A supplied but invalid date cannot become an
      * undated legacy episode when the local download index is saved. */
@@ -370,6 +371,8 @@ data class MetaDetail(
     @Transient internal val liveAliases: Set<String> = emptySet(),
     @Transient internal val liveSource: String? = null,
     @Transient internal val information: DetailInformation? = null,
+    @Transient internal val numbering: EpisodeNumbering? = null,
+    @Transient internal val queueBlocked: Boolean = false,
 ) {
     // Keep a role-bearing cast intact when a separate TMDB lookup finishes later.
     internal fun displayCast(enriched: List<CastMember>): List<CastMember> = when {

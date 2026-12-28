@@ -1,5 +1,6 @@
 import { escapeHtml } from "../lib/dom";
 import { isSchedule } from "../lib/series";
+import { forgetCommentHealth } from "../lib/serviceHealth";
 import { commentPath, commentSorts, publicClientID, readTraktComments, type CommentSort, type TraktComment, type TraktTarget } from "../lib/traktComments";
 import type { MetaItem, Video } from "../lib/types";
 import { onSessionAuthority } from "../lib/vault";
@@ -14,11 +15,26 @@ const sortLabels = { likes: "Most liked", newest: "Newest", oldest: "Oldest" };
 
 // Only the public application ID survives closing the reader. Reuse the same
 // positive adult-profile check as picture previews, without writing a storage key.
-let client: { id: string; current(): boolean } | undefined;
+let client: { id: string; generation: symbol; current(): boolean } | undefined;
 let retire: (() => void) | undefined;
-function forget() {
+function clearClient() {
   client = undefined;
+  forgetCommentHealth();
+}
+function forget() {
+  clearClient();
   retire?.();
+}
+
+// Settings gets only an opaque marker for the current public reader. An old
+// confirmation must never clear a replacement ID, even for the same profile.
+export function commentSession() {
+  return client?.current() ? client.generation : undefined;
+}
+export function forgetCommentSession(generation: symbol) {
+  if (generation !== commentSession()) return false;
+  forget();
+  return true;
 }
 if (typeof window !== "undefined") {
   onSessionAuthority(forget);
@@ -61,18 +77,21 @@ export function traktReader(owner: Detail, host: HTMLElement, admitted: () => bo
     button() {
       if (!target()) return "";
       return '<button type="button" class="chip" data-action="trakt-comments" aria-haspopup="dialog"' +
-        (owner.privatePlayback ? " hidden" : "") + '>Trakt comments</button>';
+        (owner.privatePlayback ? " hidden" : "") + '>Trakt comments · Read only</button>';
     },
     open(node: HTMLElement) {
       const item = target();
       if (retire || node !== trigger() || !item || !admitted() || owner.privatePlayback || document.hidden) return;
       const path = commentPath(item);
-      if (client && !client.current()) client = undefined;
+      if (client && !client.current()) clearClient();
       const current = () => {
         const live = target();
         return !!live && !owner.privatePlayback && admitted() && item.video === live.video && path === commentPath(live);
       };
-      openReader(item, owner.meta!.name, current, id => { client = { id, current: viewer.current }; }, close => {
+      openReader(item, owner.meta!.name, current, id => {
+        client = { id, generation: Symbol(), current: viewer.current };
+        forgetCommentHealth();
+      }, close => {
         dismiss = retire = close;
       }, restore => {
         dismiss = retire = undefined;
@@ -170,7 +189,8 @@ function openReader(item: TraktTarget, title: string, current: () => boolean, re
       <label for="trakt-client">Public Trakt client ID</label>
       <input id="trakt-client" type="text" maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false"
         aria-describedby="trakt-help" enterkeyhint="go">
-      <p id="trakt-help">Use your Trakt app’s client ID only. Never enter a secret or access token.
+      <p id="trakt-help">Reading comments doesn’t link a Trakt account or scrobble playback.
+        Use your Trakt app’s client ID only. Never enter a secret or access token.
         The ID stays in memory for this profile until you clear it, switch profiles or leave the app.</p>
       <button type="button" class="btn-primary" data-trakt-load>Load comments</button>`;
     main.querySelector("input")!.focus();
@@ -200,7 +220,7 @@ function openReader(item: TraktTarget, title: string, current: () => boolean, re
     status.textContent = "Loading comments…";
     main.setAttribute("aria-busy", "true");
     main.innerHTML = '<button type="button" class="chip" data-trakt-clear>Clear client ID</button>';
-    const result = await readTraktComments(item, client.id, sort, page, request.signal);
+    const result = await readTraktComments(item, client.id, sort, page, request.signal, current);
     if (request !== pending || !check()) return;
     pending = undefined;
     main.setAttribute("aria-busy", "false");
@@ -230,7 +250,7 @@ function openReader(item: TraktTarget, title: string, current: () => boolean, re
       pending?.abort();
       pending = undefined;
       rows = [];
-      client = undefined;
+      clearClient();
       main.setAttribute("aria-busy", "false");
       return setup();
     }

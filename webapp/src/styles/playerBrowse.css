@@ -565,3 +565,68 @@ html.tv .pb-titles .pb-card:focus { outline: none; }
 @media (prefers-reduced-motion: reduce) {
   .pl-corner.up-next { transition: none; }
 }
+
+/* The video stays in its original overlay. The compact transport gets its own
+   row so that neither a focus ring nor a label can cover subtitles. */
+.player-overlay.pl-mini {
+  --mini-row: max(60px, 3.75rem);
+  --mini-gap: max(.75rem, env(safe-area-inset-right, 0px));
+  --mini-bottom: calc(var(--tabbar-h) + 1rem + env(safe-area-inset-bottom, 0px));
+  inset: auto var(--mini-gap) var(--mini-bottom) auto;
+  width: min(clamp(16rem, 32vw, 28rem), calc(100vw - 2 * var(--mini-gap)));
+  height: auto;
+  max-height: calc(100vh - var(--mini-bottom) - var(--mini-gap));
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) var(--mini-row);
+  border-radius: var(--radius-card);
+  outline: 1px solid rgb(255 255 255 / .48);
+  box-shadow: 0 5px 30px rgb(0 0 0 / .52);
+  background: #090a0c;
+}
+.pl-mini .player-video {
+  grid-area: 1 / 1;
+  min-height: 0;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  max-height: calc(100vh - var(--mini-bottom) - var(--mini-gap) - var(--mini-row));
+  pointer-events: none;
+}
+.pl-mini .pl-stage, .pl-mini .pl-animation-scale { bottom: var(--mini-row); pointer-events: none; }
+.pl-mini .pl-animation-scale { height: calc(100% - var(--mini-row)); }
+.pl-mini .pl-stage > :not(.pl-reading):not(.pl-spinner) { display: none; }
+.pl-mini .pl-stage .pl-reading { grid-area: 1 / 1 / -1 / -1; }
+#pl-mini-controls {
+  grid-row: 2;
+  display: flex;
+  gap: .4rem;
+  padding: 8px;
+  align-items: stretch;
+  justify-content: space-between;
+  color: #fff;
+}
+#pl-mini-controls button {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 .45rem;
+  border-radius: var(--radius-control);
+  color: #fff;
+  background: #24262a;
+  font-size: .95rem;
+  gap: .45rem;
+}
+#pl-mini-controls .ico { width: 1.3rem; height: 1.3rem; flex-shrink: 0; }
+#pl-mini-controls button:hover, #pl-mini-controls button:focus { background: #41434a; }
+#pl-mini-controls button:focus { outline: 3px solid #fff; outline-offset: 2px; }
+#pl-mini-restore { flex: 1; }
+html.tv .player-overlay.pl-mini {
+  --mini-gap: 5vw;
+  --mini-bottom: calc(var(--tabbar-h) + 7vh);
+  width: min(33vw, 30rem);
+}
+@media (max-width: 30rem), (max-height: 30rem) {
+  .player-overlay.pl-mini { width: min(13rem, calc(100vw - 2 * var(--mini-gap))); }
+  #pl-mini-restore span { display: none; }
+}

@@ -23,7 +23,7 @@ const covered = Symbol("covered");
 function target() {
   const review = seasonFilesGamepad();
   if (review) return review;
-  if (!isPlayerOpen()) return undefined;
+  if (!isPlayerOpen() || document.getElementById("player")?.classList.contains("pl-mini")) return undefined;
   if (document.activeElement?.closest("dialog[open], .profile-picker")) return covered;
   return playerGamepadTarget() ?? nativeGamepadTarget();
 }

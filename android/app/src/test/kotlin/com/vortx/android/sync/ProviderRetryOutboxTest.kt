@@ -79,10 +79,10 @@ class ProviderRetryOutboxTest {
         val otherSession = object : ProviderRetrySession by session { override val owner = foreign }
         val unsupported = row(99)
         assertEquals(Append.Enqueued, original.append(otherLane, key, unsupported) {})
-        coordinator.drain(otherSession, Provider.SIMKL)
+        assertNull(coordinator.review(otherSession, Provider.SIMKL)?.retry)
         assertEquals(unsupported.operationId, pending(original, otherLane).row.operationId)
         assertFalse(exists(startFile(record(otherLane))))
-        assertEquals(0, preparations)
+        assertEquals(1, preparations) // Existing credential proof is needed even to display counts.
 
         assertEquals(ProviderRetryCoordinator.Submit.Settled, coordinator.submit(session, Provider.TRAKT, true, title))
         assertEquals(Read.Missing, original.readHead(trakt, key) {})
@@ -92,8 +92,8 @@ class ProviderRetryOutboxTest {
         settle = false
         assertEquals(ProviderRetryCoordinator.Submit.RecordedUnsettled, coordinator.submit(session, Provider.TRAKT, false, title))
         val reopened = outbox()
-        ProviderRetryCoordinator(reopened, reopened).drain(session, Provider.TRAKT)
-        assertEquals(2, preparations)
+        assertNull(ProviderRetryCoordinator(reopened, reopened).review(session, Provider.TRAKT)?.retry)
+        assertEquals(4, preparations)
         assertEquals(2, dispatches)
         assertEquals(Read.Unavailable, reopened.readHead(trakt, key) {})
         reserved { assertNull(reopened.captureRestoreAbsence(account, it)) }
@@ -417,6 +417,180 @@ class ProviderRetryOutboxTest {
         }
         assertArrayEquals(aliasBytes, Files.readAllBytes(foreignAlias))
         reserved { assertTrue(outbox.captureRestoreAbsence(account, it) != null) }
+    }
+
+    private inner class TrackingSession(override val owner: SessionOwnerSnapshot.Account = account) : ProviderRetrySession {
+        var current = true
+        var enabled = true
+        var credential: ByteArray? = proof
+        var onSend: (ProviderRetryStart) -> ProviderRetryDispatchOutcome = { accepted(it) }
+        val sent = mutableListOf<UUID>()
+        override fun requireCurrent() { check(current) }
+        override fun <T> withDataKey(block: (ByteArray) -> T) = block(key)
+        override fun isEnabled(provider: Provider) = enabled
+        override suspend fun prepareCredential(provider: Provider): ProviderRetryCredential? {
+            val original = credential ?: return null
+            return object : ProviderRetryCredential {
+                override fun copyProof() = original.copyOf()
+                override suspend fun dispatch(lane: Lane, row: Row, start: ProviderRetryStart): ProviderRetryDispatchOutcome {
+                    if (!start.tryClaimFirstIo()) return ProviderRetryDispatchOutcome.Refused
+                    sent.add(row.operationId)
+                    return onSend(start)
+                }
+                override fun close() {}
+            }
+        }
+        override fun close() {}
+    }
+
+    private fun queued(id: Long, add: Boolean = true, imdb: String = "tt0123456") =
+        Row(UUID(0, id), add, imdb, null, false, proof)
+
+    @Test fun freshLibraryChangeNeverSilentlyReplaysOlderUnsentWork() = runBlocking {
+        val box = outbox()
+        val coordinator = ProviderRetryCoordinator(box, box)
+        val session = TrackingSession()
+        assertEquals(Append.Enqueued, box.append(trakt, key, queued(1)) {})
+        val submitted = coordinator.submit(session, Provider.TRAKT, true, TitleRef("tt7654321", null, false))
+        assertTrue(session.sent.isEmpty())
+        assertEquals(ProviderRetryCoordinator.Submit.RecordedUnsettled, submitted)
+        assertEquals(UUID(0, 1), pending(box, trakt).row.operationId)
+    }
+
+    @Test fun aForeignHeadNeverLeaksOrSuppressesTheCurrentProfilesOwnCount() = runBlocking {
+        val box = outbox()
+        val c = ProviderRetryCoordinator(box, box)
+        val newer = TrackingSession().apply { credential = wrongKey }
+        assertEquals(Append.Enqueued, box.append(trakt, key, queued(1)) {})
+        assertNull(c.review(newer, Provider.TRAKT))
+        assertEquals(ProviderRetryCoordinator.Submit.RecordedUnsettled,
+            c.submit(newer, Provider.TRAKT, true, TitleRef("tt7654321", null, false)))
+        val held = requireNotNull(c.review(newer, Provider.TRAKT))
+        assertEquals(1, held.pending)
+        assertEquals(0, held.uncertain)
+        assertNull(held.retry)
+        assertTrue(newer.sent.isEmpty())
+        val original = TrackingSession()
+        val first = requireNotNull(c.review(original, Provider.TRAKT))
+        assertEquals(1, first.pending)
+        assertTrue(c.retry(original, Provider.TRAKT, requireNotNull(first.retry)))
+        assertEquals(listOf(UUID(0, 1)), original.sent)
+        assertNull(c.review(original, Provider.TRAKT))
+        assertEquals("tt7654321", c.review(newer, Provider.TRAKT)?.retry?.reference)
+    }
+
+    @Test fun shortOrOversizedImdbNumbersNeverEnroll() = runBlocking {
+        val box = outbox()
+        val c = ProviderRetryCoordinator(box, box)
+        for (id in listOf("tt123456", "tt12345678901", "tt0000000")) {
+            assertEquals(ProviderRetryCoordinator.Submit.UnsupportedTitle,
+                c.submit(TrackingSession(), Provider.TRAKT, true, TitleRef(id, null, false)))
+        }
+    }
+
+    @Test fun reviewCountsAreAuthenticatedForTheExactConnectionAndNeverCreateOrClaim() = runBlocking {
+        val box = outbox()
+        val coordinator = ProviderRetryCoordinator(box, box)
+        val session = TrackingSession()
+        assertEquals(0, coordinator.review(session, Provider.TRAKT)?.pending)
+        assertFalse(exists(appRoot().resolve("no_backup")))
+        assertEquals(Append.Enqueued, box.append(trakt, key, queued(1)) {})
+        assertEquals(Append.Enqueued, box.append(trakt, key, queued(2, add = false)) {})
+        assertEquals(Append.Enqueued, box.append(simkl, key, queued(3)) {})
+        assertEquals(2, coordinator.review(session, Provider.TRAKT)?.pending)
+        assertEquals(1, coordinator.review(session, Provider.SIMKL)?.pending)
+        assertEquals(0, coordinator.review(TrackingSession(successor), Provider.TRAKT)?.pending)
+        assertEquals(0, coordinator.review(TrackingSession(foreign), Provider.TRAKT)?.pending)
+        assertFalse(exists(startFile(record(trakt))))
+        session.credential = null
+        assertNull(coordinator.review(session, Provider.TRAKT))
+        session.credential = wrongKey
+        assertNull(coordinator.review(session, Provider.TRAKT))
+        session.credential = proof
+        session.enabled = false
+        assertNull(coordinator.review(session, Provider.TRAKT)?.retry)
+        session.enabled = true
+        val start = requireNotNull(box.claimBeforeIo(trakt, key, pending(box, trakt)) {})
+        assertTrue(start.tryClaimFirstIo())
+        val copy = outbox()
+        val reopened = ProviderRetryCoordinator(copy, copy)
+        val held = requireNotNull(reopened.review(session, Provider.TRAKT))
+        assertEquals(1, held.pending)
+        assertEquals(1, held.uncertain)
+        assertNull(held.retry)
+        val marker = startFile(record(trakt))
+        val original = Files.readAllBytes(marker)
+        Files.write(marker, original.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() })
+        assertNull(reopened.review(session, Provider.TRAKT))
+        assertTrue(exists(marker))
+        assertTrue(session.sent.isEmpty())
+    }
+
+    @Test fun oneConfirmationCanSendOnlyItsReviewedUnstartedHeadAndNeverItsSuccessor() = runBlocking {
+        val box = outbox()
+        val coordinator = ProviderRetryCoordinator(box, box)
+        val session = TrackingSession()
+        assertEquals(Append.Enqueued, box.append(trakt, key, queued(1, add = false)) {})
+        suspend fun ticket() = requireNotNull(coordinator.review(session, Provider.TRAKT)?.retry)
+        val beforeAppend = ticket()
+        assertFalse(beforeAppend.add)
+        assertEquals(Append.Enqueued, box.append(trakt, key, queued(2)) {})
+        assertFalse(coordinator.retry(session, Provider.TRAKT, beforeAppend))
+        assertFalse(coordinator.retry(session, Provider.SIMKL, ticket()))
+        assertFalse(coordinator.retry(TrackingSession(foreign), Provider.TRAKT, ticket()))
+        val changed = ticket()
+        session.credential = wrongKey
+        assertFalse(coordinator.retry(session, Provider.TRAKT, changed))
+        session.credential = proof
+        assertFalse(coordinator.retry(session, Provider.TRAKT, changed))
+        val revoked = ticket()
+        session.enabled = false
+        assertFalse(coordinator.retry(session, Provider.TRAKT, revoked))
+        session.enabled = true
+        assertTrue(session.sent.isEmpty())
+        val original = ticket()
+        val competing = ticket()
+        assertTrue(coordinator.retry(session, Provider.TRAKT, original))
+        assertFalse(coordinator.retry(session, Provider.TRAKT, original))
+        assertFalse(coordinator.retry(session, Provider.TRAKT, competing))
+        assertEquals(listOf(UUID(0, 1)), session.sent)
+        assertEquals(1, coordinator.review(session, Provider.TRAKT)?.pending)
+        session.onSend = { ProviderRetryDispatchOutcome.Unsettled }
+        assertFalse(coordinator.retry(session, Provider.TRAKT, ticket()))
+        val held = requireNotNull(coordinator.review(session, Provider.TRAKT))
+        assertEquals(0, held.pending)
+        assertEquals(1, held.uncertain)
+        assertNull(held.retry)
+        assertEquals(listOf(UUID(0, 1), UUID(0, 2)), session.sent)
+    }
+
+    @Test fun cancelledRetryAndLostOwnerCannotConsumeAnotherOperation() = runBlocking {
+        val box = outbox()
+        val c = ProviderRetryCoordinator(box, box)
+        val session = TrackingSession()
+        assertEquals(Append.Enqueued, box.append(simkl, key, queued(5)) {})
+        val ticket = requireNotNull(c.review(session, Provider.SIMKL)?.retry)
+        session.current = false
+        assertFalse(c.retry(session, Provider.SIMKL, ticket))
+        assertFalse(exists(startFile(record(simkl))))
+        session.current = true
+        session.onSend = { throw CancellationException() }
+        val original = requireNotNull(c.review(session, Provider.SIMKL)?.retry)
+        assertTrue(runCatching { c.retry(session, Provider.SIMKL, original) }.exceptionOrNull() is CancellationException)
+        assertEquals(1, c.review(session, Provider.SIMKL)?.uncertain)
+        assertNull(c.review(session, Provider.SIMKL)?.retry)
+    }
+
+    @Test fun aMalformedOrAmbiguousTitleCanNeverBecomeRetryable() = runBlocking {
+        val box = outbox()
+        val c = ProviderRetryCoordinator(box, box)
+        assertEquals(Append.Enqueued, box.append(trakt, key, queued(1, imdb = "tt0000000")) {})
+        assertEquals(Append.Enqueued, box.append(simkl, key, row(2)) {})
+        for (provider in Provider.entries) {
+            val review = requireNotNull(c.review(TrackingSession(), provider))
+            assertEquals(1, review.pending)
+            assertNull(review.retry)
+        }
     }
 
     private fun pending(outbox: ProviderRetryOutbox, lane: Lane): ProviderRetryOutbox.Snapshot =

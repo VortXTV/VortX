@@ -1,3 +1,4 @@
+import * as desktop from "./desktop";
 import { desktopMovieCoverage } from "./movieCoverage";
 import { isLiveType } from "./liveGuide";
 import type { StartAdvisory } from "./contentAdvisories";
@@ -42,6 +43,7 @@ import type { ControllerInputEvent } from "./gamepad";
 import type { Stream } from "./types";
 import { trackEditor, trackPlan, type TitleTracks } from "./trackPreferences";
 import { nativeTracks } from "./nativeTracks";
+import { mountFilePreview } from "./cuePreview";
 import { setLabel, setText } from "./domText";
 import { editingKey, isTypingTarget, playerKey, playerShortcuts, sameKey, type PlayerKey } from "./playerSeek";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
@@ -104,6 +106,7 @@ const CHROME_SELECTOR = ".player-close, .player-title, .native-transport, .pb-so
 const TIME_TEXT_STYLE = "align-self:center;padding:0 0.5rem;font-variant-numeric:tabular-nums;white-space:nowrap";
 
 let session = 0;
+let retireWindow: (() => void) | undefined;
 let paused = false;
 let unlisten: (() => void) | null = null;
 let statusTimer: ReturnType<typeof setInterval> | null = null;
@@ -195,8 +198,10 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
   const menu = host.querySelector<HTMLElement>(".pa-native")!;
   const current = () => canControl() && !document.hidden && !info && !browser?.panel();
   const active = () => !menu.hidden || !actions.panel.hidden;
+  let files: ReturnType<typeof mountFilePreview> | undefined;
   const close = (restore = true) => {
     if (!active()) return;
+    files?.back(false);
     titleSkips?.close();
     menu.hidden = actions.panel.hidden = true;
     actions.more.setAttribute("aria-expanded", "false");
@@ -209,7 +214,11 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
   const actions = mountActionBar(host, menu, { native: true, current, close, canEdit: () => !!viewer?.current() });
   // Until the transport is ready, only an eligible viewer's explicit recording action is available.
   actions.more.hidden = menu.querySelector<HTMLButtonElement>("[data-problem-open]")!.hidden;
-  const ready = () => {
+  const ready = (localFiles: boolean) => {
+    if (localFiles && viewer?.current()) {
+      files = mountFilePreview(menu, () => current() && !!viewer.current() && !!actions.panel.hidden,
+        () => position?.seconds ?? 0);
+    }
     actions.more.hidden = false;
     menu.querySelector<HTMLElement>("[data-player-edit]")!.hidden = false;
     menu.querySelector<HTMLElement>("[data-player-secondary]")!.hidden = false;
@@ -241,7 +250,7 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
   });
   function dismiss() {
     if (!active()) return false;
-    if (!actions.dismissEditor() && !titleSkips?.back()) close();
+    if (!actions.dismissEditor() && !files?.back() && !titleSkips?.back()) close();
     return true;
   }
   const navigate = (direction: number, repeat: boolean, wrap = false) => {
@@ -252,8 +261,11 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
     else if (direction) items[wrap ? (i + direction + items.length) % items.length : i + direction]?.focus();
     else if (!repeat) items[i].click();
   };
+  const adjust = (direction: number) => !!document.activeElement?.closest(".pl-cue-preview") && files?.adjust(direction);
+  const checkFiles = () => { if (!current() || !viewer?.current()) files?.back(false); };
   const key = (e: KeyboardEvent) => {
     if (!active() || e.altKey || e.ctrlKey || e.metaKey) return false;
+    if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && adjust(e.key === "ArrowLeft" ? -1 : 1)) return true;
     if (actions.key(e)) return true;
     if (["Escape", "GoBack", "Backspace"].includes(e.key)) {
       if (!e.repeat) dismiss();
@@ -263,7 +275,7 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
     else return false;
     return true;
   };
-  return { active, close, dismiss, key, navigate, ready, fromMenu, more: actions.more };
+  return { active, close, dismiss, key, navigate, ready, fromMenu, adjust, checkFiles, more: actions.more };
 }
 
 function setStatus(host: HTMLElement, text: string): void {
@@ -356,6 +368,7 @@ function removeKeyHandler(): void {
 }
 
 function stopMonitoring(): void {
+  retireWindow?.();
   unlisten?.();
   unlisten = null;
   if (statusTimer !== null) clearInterval(statusTimer);
@@ -543,7 +556,7 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     });
   document.addEventListener("keyup", release);
   document.addEventListener("focusin", cancel);
-  const refreshPrompt = () => { if (mounted()) upcoming?.refresh(); };
+  const refreshPrompt = () => { if (mounted()) { controlsMenu?.checkFiles(); upcoming?.refresh(); } };
   const offAuthority = onSessionAuthority(refreshPrompt);
   document.addEventListener("visibilitychange", refreshPrompt);
   globalThis.window?.addEventListener?.("vortx:profile-changed", refreshPrompt);
@@ -664,6 +677,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const live = options.live || isLiveType(options.item?.type);
   const admitted = captureProgressAdmission(live || options.providerBound ? undefined : options.item);
   const replayViewer = viewerLocal("player-actions");
+  const displayViewer = !live && options.browse?.allowMiniPlayer && viewerLocal("player-display");
   const trackViewer = trackEditor(viewerLocal("track-preferences"));
   const preferences = () => trackPlan(getSettings(), trackViewer?.current() ? trackViewer.values : undefined, options.titleTracks);
   const mounted = captureMount(host);
@@ -687,6 +701,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const advanceTo = (start: (current: () => boolean) => void) => {
     if (!canAdvance()) return;
     requestedNext = true;
+    retireWindow?.();
     upcoming?.clear();
     seasonFiles?.dispose();
     tracks?.dispose();
@@ -742,8 +757,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   };
   const seekBy = (seconds: number) => {
     if (!canControl()) return;
-    const settled = replay?.seek();
-    void move(() => seekNative(seconds)).then(settled);
+    const tools = replay;
+    const settled = tools?.seek();
+    const transport = () => canControl() ? seekNative(seconds) : Promise.resolve(false);
+    void move(() => tools ? tools.manualSeek(seconds, transport) : transport()).then(settled);
   };
   let refresh: (() => void) | undefined;
   const showInfo = (from?: HTMLElement) => {
@@ -833,14 +850,14 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   problem?.sample();
   const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
   if (infoButton) infoButton.hidden = false;
-  controlsMenu.ready();
+  controlsMenu.ready(!live);
   const applySound = captureNativeSound();
   if (initialSound && soundViewer && applySound) {
     sound = nativeNightSound(host, soundViewer, initialSound, applySound, canControl);
   }
   tracks = nativeTracks(host.querySelector<HTMLElement>(".pa-native")!, captureNativeTracks(),
     () => canControl() && item === options.item && item?.id === replayId && item?.resumeId === replayEpisode &&
-      item?.type === replayType && (!trackViewer || trackViewer.current()), preferences);
+      item?.type === replayType && (!trackViewer || trackViewer.current()), preferences, () => replay?.render());
   if (options.upNext && options.onNextEpisode && !options.live && item?.type === "series") {
     const prompt = options.upNext;
     upcoming = mountUpNext(host, prompt, {
@@ -871,7 +888,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     ? captureNativeReplay() : undefined;
   if (tools && item) replay = nativeReplay(host.querySelector<HTMLElement>(".pa-native")!, tools,
     () => canControl() && !!replayViewer?.current() && !options.live && item === options.item && item.id === replayId &&
-      item.type === replayType && item.resumeId === replayEpisode, !!options.onNextEpisode, move);
+      item.type === replayType && item.resumeId === replayEpisode, !!options.onNextEpisode, move, tracks.rewind, trackViewer);
   if (!options.providerBound && tools?.scenes && item && (replayType === "movie" || (replayType === "series" && replayEpisode && replayEpisode !== replayId))) {
     scenes = nativeScenes(host.querySelector<HTMLElement>(".pa-native")!, tools,
       [replayType, item.id, replayEpisode ?? item.id, file.infoHash, file.fileIdx],
@@ -909,6 +926,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     const move = action === "moveLeft" || action === "moveUp" ? -1 : action === "moveRight" || action === "moveDown" ? 1 : 0;
     if (controlsMenu?.active()) {
       if (!move && action !== "select") return false;
+      if ((action === "moveLeft" || action === "moveRight") && controlsMenu.adjust(move)) return true;
       controlsMenu.navigate(move, repeat);
       return true;
     }
@@ -990,6 +1008,20 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     // A launch or saved position alone says nothing about actual progress.
     const advanced = previousSample !== undefined && position.seconds > previousSample;
     if (advanced) reportStart("started");
+    if (advanced && !retireWindow && displayViewer && browse && item && replayId &&
+        (replayType === "movie" || (replayType === "series" && replayEpisode && replayEpisode !== replayId))) {
+      const available = () => canControl() && displayViewer.current() && misses < 2 && !atEnd &&
+        item === options.item && item.id === replayId && item.type === replayType && item.resumeId === replayEpisode &&
+        browse.item.id === replayId && browse.item.type === replayType && browse.current() &&
+        (replayType !== "series" || browse.episode?.id === replayEpisode);
+      if (available()) {
+        const menu = desktop.playerWindow(true, available);
+        if (menu) {
+          const off = onSessionAuthority(menu.dispose);
+          retireWindow = () => { off(); menu.dispose(); retireWindow = undefined; };
+        }
+      }
+    }
     previousSample = position.seconds;
     if (advanced && advisory && item && !paused && progress.positionMs > 0 && progress.positionMs < progress.durationMs && canControl()) {
       try { dismissAdvisory = advisory(host, canControl, item); }
@@ -1018,6 +1050,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     nearEnd = null;
     coverage?.interrupt();
     if (++misses === 2) {
+      retireWindow?.();
       episodeClock = null;
       upcoming?.clear();
       problem?.sample();
@@ -1051,6 +1084,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       return;
     }
     if (status.state === "playing") {
+      void replay?.checkCaptions();
       void tracks?.refresh();
       if (misses >= 2) {
         setStatus(host, "");

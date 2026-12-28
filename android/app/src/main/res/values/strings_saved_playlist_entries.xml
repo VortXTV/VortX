@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playlist_play_next">Play next</string>
+    <string name="playlist_move_up">Move up</string>
+    <string name="playlist_move_down">Move down</string>
+    <string name="playlist_remove">Remove</string>
+    <string name="playlist_save_edits">Save changes</string>
+    <string name="playlist_cancel_edits">Discard changes</string>
+    <string name="playlist_save_hint">Review the order, then save. Your playback queue stays the same.</string>
+    <string name="playlist_clear_hint">Saving will remove every title from this playlist.</string>
+    <string name="playlist_entry_unavailable">This playlist has changed. Reopen it to review the latest titles.</string>
+    <string name="playlist_next_added">First in your queue. Open the queue to play it now.</string>
+    <string name="playlist_add_failed">This title could not be added to the queue.</string>
+</resources>

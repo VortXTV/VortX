@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="update_notices_entry">VortX %1$s · Уведомления об обновлениях</string>
+    <string name="update_notices_installed">VortX %1$s · Сборка %2$d · %3$s</string>
+    <string name="update_notices_back">Назад</string>
+    <string name="update_notices_include_beta">Сообщать и о бета-версиях</string>
+    <string name="update_notices_with_beta">На этом устройстве показываются стабильные и публичные бета-версии. Бета-версии могут работать менее надёжно.</string>
+    <string name="update_notices_stable_only">На этом устройстве показываются только стабильные версии. Установленная версия не изменится.</string>
+    <string name="update_notices_available">Доступно обновление</string>
+    <string name="update_notices_review">Подробнее</string>
+    <string name="update_notices_beta_available">Доступна новая бета-версия</string>
+</resources>

@@ -25,6 +25,7 @@ internal enum class ControlSheet {
     SUBTITLE_RATIO,
     /** The line picker of "Match a line I heard" (design S3). */
     SUBTITLE_LINE,
+    CUE_PREVIEW,
     SUBTITLE_EAR,
     AUDIO_SETTINGS,
     SPEED,

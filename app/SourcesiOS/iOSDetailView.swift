@@ -1932,7 +1932,7 @@ struct iOSDetailView: View {
         let alpha = HomeAtmospherePolicy.alpha(reduceTransparency: reduceTransparency,
                                                highContrast: accessibilityContrast == .increased)
         return ZStack {
-            Theme.Palette.canvas
+            Theme.Palette.canvas.viewerBackground()
             if decorations, alpha > 0 {
                 let tint = dominantTint ?? Theme.Palette.accent
                 LinearGradient(stops: [
@@ -2599,7 +2599,7 @@ struct iOSDetailView: View {
                 iOSLibraryChip(expectedID: metaRequestID, expectedType: effectiveType)
                 iOSWatchlistChip()
                 if let meta { SeriesReminderButton(meta: meta).id(meta.id) }
-                ratingChip
+                ratingChip(videoID: primary?.video.id)
                 if presentation == nil, liveChannelPage == nil {
                     TraktCommentsButton(expectedID: metaRequestID, expectedType: effectiveType) {
                         cancelPendingQuickWatch()
@@ -2610,8 +2610,9 @@ struct iOSDetailView: View {
                 // "I'm watching this" on Trakt, for a cinema or someone else's TV. A series checks into an
                 // EPISODE, so it passes the same episode the Play button above would start; the chip hides
                 // itself when none has resolved, since a whole show cannot be checked into.
-                TraktCheckinChip(expectedID: metaRequestID, expectedType: effectiveType, season: primary?.video.season, episode: primary?.video.episode)
-                if let meta, let candidate = PlaybackTitleQueuePolicy.Candidate(
+                TraktCheckinChip(expectedID: metaRequestID, expectedType: effectiveType, season: primary?.video.season, episode: primary?.video.episode, videoID: primary?.video.id)
+                if let meta, !meta.indicatesLive, meta.showDetailCredits, meta.permitsRelease,
+                   let candidate = PlaybackTitleQueuePolicy.Candidate(
                     contentID: meta.id, type: effectiveType, title: meta.name
                 ) { PlaybackTitleQueueButton(candidate: candidate, onInteraction: { randomPickPlayIntent?.revoke() }) }
                 shareChip
@@ -3032,7 +3033,8 @@ struct iOSDetailView: View {
                 qualityMenu(groups)
                 movieAudioLanguageMenu
                 launchPlayerMenu
-                if let candidate = PlaybackTitleQueuePolicy.Candidate(
+                if let meta, !meta.indicatesLive, meta.showDetailCredits, meta.permitsRelease,
+                   let candidate = PlaybackTitleQueuePolicy.Candidate(
                     contentID: moviePlaybackMeta.libraryId, type: moviePlaybackMeta.type,
                     title: moviePlaybackMeta.name
                 ) { PlaybackTitleQueueButton(candidate: candidate, onInteraction: { cancelPendingQuickWatch() }) }
@@ -3053,7 +3055,7 @@ struct iOSDetailView: View {
                 trailerButton
                 iOSLibraryChip(expectedID: metaRequestID, expectedType: effectiveType)
                 iOSWatchlistChip()
-                ratingChip
+                ratingChip(videoID: moviePlaybackMeta.videoId)
                 if presentation == nil, liveChannelPage == nil {
                     TraktCommentsButton(expectedID: metaRequestID, expectedType: effectiveType) {
                         cancelPendingQuickWatch()
@@ -3352,10 +3354,6 @@ struct iOSDetailView: View {
         return metaRequestID.hasPrefix("tt") ? metaRequestID : nil
     }
 
-    /// The numeric TMDB id when this page was opened from a TMDB-keyed catalog ("tmdb:123",
-    /// "tmdb:movie:123"). Carried alongside `ratingsImdbID` so a title whose tt id has not resolved (or
-    /// does not exist) can still be rated, and so the rating stays findable once the tt id does arrive.
-    /// Same extraction rule as `ScrobbleCoordinator.numericTMDB`, applied to the catalog id.
     /// The page's TWO resolved identities for the source paths, from the ONE shared resolver. Deliberately
     /// separate from `ratingsImdbID`: ratings, credits, and the subtitle fingerprint key on that value and are
     /// not part of this defect, while the pool and the IMDb-keyed TorBox index need a canonicalized title id
@@ -3374,20 +3372,14 @@ struct iOSDetailView: View {
         SourceIndexIdentity.resolve(identityRoles)
     }
 
-    private var ratingTMDBID: Int? {
-        guard id.lowercased().hasPrefix("tmdb") else { return nil }
-        return id.lowercased().split(separator: ":").compactMap { Int($0) }.first
-    }
-
-    /// "Your rating" chip. The SHARED control (SourcesShared/TraktRatingControl.swift), the same view the
-    /// Apple TV detail page mounts, so the two surfaces cannot drift. It renders nothing unless Trakt is
-    /// configured + connected and the ratings toggle is on, so this is a no-op on a credential-less build.
-    /// Series rate at the SHOW level, matching the title-level watchlist writes.
-    @ViewBuilder private var ratingChip: some View {
-        TraktRatingChip(imdb: ratingsImdbID, tmdb: ratingTMDBID, isSeries: effectiveType == "series")
-        // SIMKL's own rating chip (SourcesShared/SIMKLRatingControl.swift), each gated on its own service, so a
-        // SIMKL-only user finally gets a rating control and a both-connected user sees each score. Self-hiding.
-        SIMKLRatingChip(imdb: ratingsImdbID, tmdb: ratingTMDBID, isSeries: effectiveType == "series")
+    @ViewBuilder private func ratingChip(videoID: String?) -> some View {
+        if presentation == nil, liveChannelPage == nil {
+            TrackerActionsButton(expectedID: metaRequestID, expectedType: effectiveType) {
+                cancelPendingQuickWatch()
+                trackerPlaybackTask?.cancel()
+                WatchPartyLobby.shared.sources.manualPick(videoID: videoID)
+            }
+        }
     }
 
     /// The pool `content_key` for this title (P1). Movies key on the imdb id; a series detail keys on the
@@ -3947,8 +3939,9 @@ struct iOSDetailView: View {
             autoPlayConsumed = true
             autoPlayEpisode = primary.video
         } else {
-            // Movie playback intentionally supports sparse/unreleased titles whose meta never resolves: the
-            // settled source list and `moviePlaybackMeta` seed identity are already the normal hero Play path.
+            // A queue must validate current metadata before asking Quick Watch to resolve any sources.
+            // Ordinary movie playback can still use its existing sparse hero seed.
+            guard playbackQueueToken == nil || meta != nil else { return }
             if let m = meta {
                 guard !metaUnavailable, autoPlayMetaMatchesRoute(m) else { return }
                 if let intent = randomPickPlayIntent,
@@ -4933,6 +4926,7 @@ struct iOSDetailView: View {
     @State private var episodeRatings = EpisodeRatings()
     @State private var chartScores = EpisodeChart.Scores()
     @State private var chartJump: EpisodeChartJump?
+    @State private var episodeNumberLabels: EpisodeNumberLabels?
     @FocusState private var chartFocus: String?
     @AccessibilityFocusState private var chartAccessibilityFocus: String?
     @ObservedObject private var wholeEpisodeStore = WholeEpisodeStore.shared
@@ -4956,6 +4950,11 @@ struct iOSDetailView: View {
 
     private var episodeRailScope: String {
         "\(String(describing: profiles.activeID)):\(account.credentialBoundaryGeneration):\(effectiveType):\(metaRequestID)"
+    }
+
+    private var episodeNumberingPrivate: Bool {
+        initialTraktSessionID != nil || initialContinueWatchingIntent?.source.isPrivate == true ||
+            initialTraktNextEpisodeOffer != nil || playbackQueueToken != nil || WatchPartyLobby.shared.isPartyPage(watchPartyPage)
     }
 
     private var episodeRailHistoryReady: Bool {
@@ -4986,6 +4985,7 @@ struct iOSDetailView: View {
     private func jumpToChartEpisode(_ jump: EpisodeChartJump) {
         let target = jump.target
         guard !selectingEpisodes, !episodeSectionSuspended, meta?.id == target.title,
+              jump.additionalValidation == nil || !episodeNumberingPrivate,
               jump.isCurrent(core: core, profiles: profiles, offer: initialTraktNextEpisodeOffer) else { return }
         didApplySeason = true
         episodeRailInitialPosition.userInteracted(scope: episodeRailScope, season: target.season)
@@ -5002,6 +5002,7 @@ struct iOSDetailView: View {
         func current() -> Bool {
             !Task.isCancelled && chartJump?.id == jump.id && season == target.season &&
                 meta?.id == target.title && !selectingEpisodes && !episodeSectionSuspended &&
+                (jump.additionalValidation == nil || !episodeNumberingPrivate) &&
                 jump.isCurrent(core: core, profiles: profiles, offer: initialTraktNextEpisodeOffer)
         }
         // Let the season and any previous search retire before addressing the new lazy grid or rail.
@@ -5042,6 +5043,12 @@ struct iOSDetailView: View {
                         watched: episodeRailHistoryReady ? localWatchedSet : [], revealed: revealedEpisodeIds,
                         hidden: revealAllEpisodes ? [] : wholeEpisodePage?.index.hidden ?? [],
                         spoilerSafe: spoilerSafe, jump: jumpToChartEpisode)
+                }
+                if !episodeNumberingPrivate, !episodeSectionSuspended, !meta.indicatesLive, profiles.active?.isKids == false {
+                    EpisodeLinksControl(title: meta.id, videos: videos, season: season,
+                                        begin: { cancelPendingQuickWatch() }, jump: jumpToChartEpisode,
+                                        labels: $episodeNumberLabels)
+                        .id("numbering-\(episodeRailScope)")
                 }
             }
             if meta?.type == "series", meta?.indicatesLive == false, !selectingEpisodes,
@@ -5658,6 +5665,17 @@ struct iOSDetailView: View {
         }
     }
 
+    private func queueEpisode(_ video: CoreVideo, candidate: PlaybackTitleQueuePolicy.Candidate,
+                              placement: PlaybackTitleQueuePolicy.Placement, lifetime: UUID,
+                              target: PlaybackTitleQueue.PlaylistImportTarget) {
+        guard lifetime == episodeNavigationLifetime, !episodeSectionSuspended, !selectingEpisodes,
+              let meta, meta.id == candidate.contentID, meta.type == "series",
+              meta.videos?.contains(video) == true, wholeEpisodePage?.index.hidden.contains(video.id) != true else { return }
+        cancelPendingQuickWatch()
+        let queue = PlaybackTitleQueue.shared
+        if !queue.enqueue(candidate, placement: placement, target: target) { moviePlaybackMessage = queue.admissionProblem }
+    }
+
     @ViewBuilder private func episodeActions(_ v: CoreVideo, isWatched: Bool) -> some View {
                 if let page = wholeEpisodePage {
                     let lifetime = episodeNavigationLifetime
@@ -5667,17 +5685,21 @@ struct iOSDetailView: View {
                         return true
                     }, failed: { episodeLabelFailed = true })
                 }
-                if let meta, let candidate = PlaybackTitleQueuePolicy.Candidate(
+                if let meta, meta.type == "series", !meta.indicatesLive, meta.showDetailCredits, meta.permitsRelease,
+                   let season = v.season, let episode = v.episode, season >= 0, episode > 0,
+                   v.permitsDetailPreview, v.permitsRelease,
+                   wholeEpisodePage?.index.hidden.contains(v.id) != true,
+                   let target = PlaybackTitleQueue.shared.capturePlaylistImportTarget(),
+                   let candidate = PlaybackTitleQueuePolicy.Candidate(
                     contentID: meta.id, type: effectiveType, title: meta.name, videoIDHint: v.id,
-                    episodeLabel: "S\(v.season ?? 1)E\(v.episodeNumber) · \(v.episodeTitle)"
+                    episodeLabel: "S\(season)E\(episode)"
                 ) {
+                    let lifetime = episodeNavigationLifetime
                     Button("Play next in queue") {
-                        randomPickPlayIntent?.revoke()
-                        _ = PlaybackTitleQueue.shared.enqueue(candidate, placement: .next)
+                        queueEpisode(v, candidate: candidate, placement: .next, lifetime: lifetime, target: target)
                     }
                     Button("Add to queue") {
-                        randomPickPlayIntent?.revoke()
-                        _ = PlaybackTitleQueue.shared.enqueue(candidate, placement: .last)
+                        queueEpisode(v, candidate: candidate, placement: .last, lifetime: lifetime, target: target)
                     }
                 }
                 Button(isWatched ? "Mark as Unwatched" : "Mark as Watched") {
@@ -5728,9 +5750,10 @@ struct iOSDetailView: View {
         let hidden = spoilerVeiled(v, isWatched: isWatched)
         let rated = !hidden && episodeRatings.title == metaRequestID && episodeRatings.season == (v.season ?? season)
         let title = hidden ? episodeCoordinate(v) : v.episodeTitle
+        let displayed = wholeEpisodePage?.labeledTitle(title, id: v.id) ?? title
         let model = GlassEpisodeCard.Model(
             number: v.episodeNumber,
-            title: wholeEpisodePage?.labeledTitle(title, id: v.id) ?? title,
+            title: episodeNumberingPrivate ? displayed : (episodeNumberLabels?.title(displayed, video: v) ?? displayed),
             overview: hidden || detailOptions.hideSynopsis ? nil : v.overview,
             spoilerHint: hidden ? String(localized: "Tap to reveal") : nil,
             runtime: [episodeRuntimeLabel(v), episodeQualityLabel(v)].compactMap { $0 }.joined(separator: " · "),
@@ -6710,7 +6733,7 @@ struct iOSEpisodeStreams: View {
         })
         }
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
         // iOS-only: a macOS navigationTitle on this pushed episode-streams view crashes the shared NSToolbar.
         #if os(iOS)
         .navigationTitle(shownTitle.addonDisplayText)
@@ -7256,6 +7279,12 @@ struct iOSEpisodeStreams: View {
         return VStack(alignment: .leading, spacing: Theme.Space.md) {
         if !suspended {
             ContentAdvisoryButton(subject: .init(playback: target)) {
+                didAutoPick = true
+                cancelPendingAutoPick()
+                WatchPartyLobby.shared.sources.manualPick(videoID: shownVideo.id)
+            }
+            TrackerActionsButton(expectedID: meta.id, expectedType: meta.type, videoID: shownVideo.id,
+                                season: shownVideo.season, episode: shownVideo.episode) {
                 didAutoPick = true
                 cancelPendingAutoPick()
                 WatchPartyLobby.shared.sources.manualPick(videoID: shownVideo.id)
@@ -10186,7 +10215,7 @@ private struct iOSLibraryChip: View {
 
     var body: some View {
         let saved = core.detailInLibrary
-        Button {
+        TrackerLibraryAction(saved: saved, id: expectedID, type: expectedType) { routes in
             let target = PlaybackMutationTarget.capture(core: core)
             let profileID = profiles.activeID
             let meta = core.metaDetails?.meta
@@ -10198,18 +10227,17 @@ private struct iOSLibraryChip: View {
             libraryAction.start(operation: {
                 guard isCurrent(), let meta else { return false }
                 do {
-                    try await core.setNativeLibraryMembership(
-                        id: meta.id, type: meta.type, name: meta.name, poster: meta.poster,
-                        present: !saved, target: target)
+                    try await TrackerLibrarySelection.$intent.withValue(routes) {
+                        try await core.setNativeLibraryMembership(
+                            id: meta.id, type: meta.type, name: meta.name, poster: meta.poster,
+                            present: !saved, target: target)
+                    }
                     return isCurrent()
                 } catch { return false }
             }, failureMessage: {
                 isCurrent() ? "Couldn't update Library. Please try again."
                             : "Profile or title changed. Please try again."
             })
-        } label: {
-            Label(saved ? "In Library" : "Add to Library",
-                  systemImage: saved ? "bookmark.fill" : "bookmark")
         }
         .buttonStyle(ChipButtonStyle(selected: saved))
         .disabled(libraryAction.isRunning)

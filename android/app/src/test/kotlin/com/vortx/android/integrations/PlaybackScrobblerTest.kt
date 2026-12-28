@@ -1,6 +1,7 @@
 package com.vortx.android.integrations
 
 import com.vortx.android.model.MediaRef
+import com.vortx.android.model.PlaybackContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.runBlocking
@@ -87,11 +88,29 @@ class PlaybackScrobblerTest {
         assertEquals(2, season.getJSONArray("episodes").getJSONObject(0).getInt("number"))
     }
 
+    @Test fun recordedPlaybackMustMatchTheAdmittedTitleEpisodeAndType() {
+        val context = PlaybackContext(
+            PlaybackContext.Owner("owner", true), "tt1234567", "tt1234567:1:2", "series", 1, 2,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null),
+        )
+        assertTrue(episode.matchesTrackerPlayback(context))
+        for (other in listOf(context.copy(contentId = "tt7654321"), context.copy(videoId = "tt1234567:1:3"),
+            context.copy(type = "movie"), context.copy(season = 2), context.copy(hasExplicitSeason = false),
+            context.copy(episode = 3), context.copy(hasExplicitEpisode = false))) {
+            assertTrue(!episode.matchesTrackerPlayback(other))
+        }
+        val film = context.copy(contentId = "tmdb:1234", videoId = "tmdb:1234", type = "movie", season = null, episode = null)
+        assertTrue(movie.matchesTrackerPlayback(film))
+        assertTrue(!movie.matchesTrackerPlayback(film.copy(videoId = "tt7654321")))
+    }
+
     @Test fun neverSendSeriesWideOrUnidentifiedHistory() {
         val recorder = Recorder()
         runBlocking {
             for (bad in listOf(episode.copy(season = null), episode.copy(episode = null), episode.copy(episode = 0),
-                episode.copy(season = -1), movie.copy(tmdb = null))) {
+                episode.copy(season = -1), movie.copy(tmdb = null), movie.copy(tmdb = 0),
+                movie.copy(season = 2), movie.copy(imdb = "tt1234567"), episode.copy(imdb = "tt123456"),
+                episode.copy(imdb = "tt0000000"), episode.copy(imdb = "tt12345678901"))) {
                 val play = player(bad, recorder, recorder)
                 play.start(at(0.0))
                 yield()

@@ -144,6 +144,12 @@ internal fun mapMedia3Tracks(tracks: Tracks, serverFile: Boolean): MappedTracks 
                 title = format.label ?: format.language ?: "Track ${audio.size + subs.size + 1}",
                 lang = format.language,
                 selected = group.isTrackSelected(trackIndex),
+                inspection = if (group.type == C.TRACK_TYPE_TEXT) SubtitleInspection.of(
+                    format.sampleMimeType,
+                    external = format.id?.takeIf { it.isNotBlank() }?.startsWith("vortx-sidecar:"),
+                    protected = format.cryptoType != C.CRYPTO_TYPE_NONE || format.drmInitData != null,
+                    wrappedMime = format.codecs,
+                ) else null,
                 fileAudio = group.type == C.TRACK_TYPE_AUDIO &&
                     (!serverFile ||
                         format.cryptoType == C.CRYPTO_TYPE_NONE && format.drmInitData == null),

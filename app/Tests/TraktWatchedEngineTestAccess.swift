@@ -9,7 +9,9 @@ extension TraktSyncEngine {
         await pullWatched(expectedSession: session, gen: fixtureGeneration())
     }
     func fixtureDrain(_ session: TraktSessionID) async {
-        await drainQueue(expectedSession: session, gen: fixtureGeneration())
+        if let selection = await review(viewer: TrackerViewer(), session: session) {
+            await retry(selection)
+        }
     }
     func fixtureState() -> (Set<String>, Set<String>, String?, Int?, [PendingPush]) {
         cache.withLock { state in

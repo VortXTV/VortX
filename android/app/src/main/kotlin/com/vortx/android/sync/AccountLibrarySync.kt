@@ -9,9 +9,13 @@ import com.vortx.android.account.AccountWatchlistClient
 import com.vortx.android.account.TitleRef
 import com.vortx.android.engine.NativeLibraryMirrorOrigin
 import com.vortx.android.integrations.DurableProviderMirrorCredential
+import com.vortx.android.integrations.NativeProviderAccess
 import com.vortx.android.integrations.SIMKLAuth
 import com.vortx.android.integrations.ScrobbleService
 import com.vortx.android.integrations.TraktAuth
+import com.vortx.android.integrations.TrackerLibraryChoice
+import com.vortx.android.integrations.TrackerOwner
+import com.vortx.android.integrations.TraktPersonal
 import com.vortx.android.model.MediaType
 import com.vortx.android.security.AccountFileProviderWriters
 import com.vortx.android.sync.ProviderRetryOutbox.Provider
@@ -41,24 +45,55 @@ object AccountLibrarySync {
     internal fun onLibraryRemoved(context: Context, origin: NativeLibraryMirrorOrigin, id: String, type: MediaType) =
         mirror(context, origin, add = false, type, id)
 
-    fun drainPending(context: Context) {
-        if (!supportsExistingVault() || !AccountSyncGate.activeProfileSyncsAccount()) return
-        val current = installed?.takeIf { it.isAttached(context) } ?: return
-        // Capture before scheduling. The worker may only open this original Session.
-        val open = current.captureForeground() ?: return
-        AccountFileProviderWriters.launchWriter(scope) {
-            optional {
-                val session = open() ?: return@optional
-                session.use {
-                    for (provider in Provider.entries) optional { current.coordinator.drain(session, provider) }
+    /** One mounted adult owner and one linked service. Opening Settings only reads local state. */
+    internal suspend fun review(
+        context: Context, account: SessionOwnerSnapshot.Account, provider: Provider, current: () -> Boolean,
+    ): ProviderRetryCoordinator.Status? = withForeground(context, account, current) { coordinator, session ->
+        coordinator.review(session, provider)
+    }
+
+    internal suspend fun retry(
+        context: Context, account: SessionOwnerSnapshot.Account, provider: Provider,
+        retry: ProviderRetryCoordinator.Retry, current: () -> Boolean,
+    ): Boolean = withForeground(context, account, current) { coordinator, session ->
+        coordinator.retry(session, provider, retry)
+    } == true
+
+    private suspend fun <T> withForeground(
+        context: Context, account: SessionOwnerSnapshot.Account, current: () -> Boolean,
+        work: suspend (ProviderRetryCoordinator, ProviderRetrySession) -> T,
+    ): T? {
+        if (!supportsExistingVault() || !current() || !AccountSyncGate.activeProfileSyncsAccount()) return null
+        val host = installed?.takeIf { it.isAttached(context) } ?: return null
+        val open = host.captureForeground() ?: return null
+        return try {
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                AccountFileProviderWriters.withEffectfulWriter<T?>(null) {
+                    if (!current()) return@withEffectfulWriter null
+                    val original = open() ?: return@withEffectfulWriter null
+                    original.use {
+                        if (original.owner != account || !current()) return@withEffectfulWriter null
+                        val session = object : ProviderRetrySession by original {
+                            override fun requireCurrent() {
+                                check(current() && installed === host)
+                                original.requireCurrent()
+                            }
+                        }
+                        session.requireCurrent()
+                        work(host.coordinator, session).also { session.requireCurrent() }
+                    }
                 }
             }
-        }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
     }
 
     private fun mirror(context: Context, origin: NativeLibraryMirrorOrigin, add: Boolean, type: MediaType, id: String) {
         if (!AccountSyncGate.activeProfileSyncsAccount() || (type != MediaType.MOVIE && type != MediaType.SERIES)) return
-        val ref = TitleRef.from(id, type)
+        val choice = TrackerLibraryChoice.atCommit() ?: return
+        if (!choice.claim(origin.expectedAccount, type, id, add)) return
+        val title = TraktPersonal.title(type, id) ?: return
+        val ref = TitleRef.from(title.canonicalId, type)
         if (!ref.hasUsableId) return
         val current = installed?.takeIf { it.isAttached(context) } ?: return
         // The native producer enrolls this handoff in the same monitor interval as its checkpoint.
@@ -66,16 +101,15 @@ object AccountLibrarySync {
             optional {
                 if (!origin.admit { current.isAttached(context) && AccountSyncGate.activeProfileSyncsAccount() })
                     return@optional
-                if (!supportsExistingVault()) {
-                    // Keep the original online mirror on devices without authenticated existing-vault reads.
-                    current.sendUnqueued(origin, Provider.TRAKT, add, ref)
-                    if (add) current.sendUnqueued(origin, Provider.SIMKL, true, ref)
-                    return@optional
-                }
-                val session = current.captureCommitted(origin) ?: return@optional
+                val session = if (supportsExistingVault()) current.captureCommitted(origin) ?: return@optional else null
                 session.use {
-                    optional { current.submit(session, origin, Provider.TRAKT, add, ref) }
-                    if (add) optional { current.submit(session, origin, Provider.SIMKL, true, ref) }
+                    for (provider in Provider.entries) {
+                        val epoch = choice.epoch(provider) ?: continue
+                        optional {
+                            if (session == null) current.sendUnqueued(origin, provider, add, ref, epoch)
+                            else current.submit(session, origin, provider, add, ref, choice, epoch)
+                        }
+                    }
                 }
             }
         }
@@ -121,23 +155,42 @@ object AccountLibrarySync {
         fun isAttached(context: Context): Boolean = context.applicationContext === app && app.syncManager === manager
 
         override fun captureCommitted(origin: NativeLibraryMirrorOrigin): ProviderRetrySession? {
+            val viewer = TrackerOwner.capture(origin.expectedAccount) ?: return null
             var open: (() -> VortXSyncManager.ProviderRetryOwner?)? = null
             if (!origin.admit {
-                    if (!isAttached(app)) false
+                    if (!isAttached(app) || !viewer.current()) false
                     else manager.captureProviderRetryOwnerOpener(origin.expectedAccount).also { open = it } != null
                 }) return null
-            return open?.invoke()?.takeIf { isAttached(app) }?.let { Session(it, origin) }
+            return open?.invoke()?.takeIf { isAttached(app) && viewer.current() }?.let { Session(it, origin, viewer) }
         }
 
         override fun captureForeground(): (() -> ProviderRetrySession?)? {
             if (!isAttached(app)) return null
-            val open = manager.captureProviderRetryOwnerOpener() ?: return null
-            return { if (isAttached(app)) open()?.let { Session(it, null) } else null }
+            val account = manager.sessionOwnerPresentation.value as? SessionOwnerSnapshot.Account ?: return null
+            val viewer = TrackerOwner.capture(account) ?: return null
+            val open = manager.captureProviderRetryOwnerOpener(account) ?: return null
+            return { if (isAttached(app) && viewer.current()) open()?.let { Session(it, null, viewer) } else null }
         }
 
         suspend fun submit(
-            session: ProviderRetrySession, origin: NativeLibraryMirrorOrigin, provider: Provider, add: Boolean, ref: TitleRef,
+            original: ProviderRetrySession, origin: NativeLibraryMirrorOrigin, provider: Provider, add: Boolean,
+            ref: TitleRef, choice: TrackerLibraryChoice, epoch: Long,
         ) {
+            val session = object : ProviderRetrySession by original {
+                override fun requireCurrent() {
+                    check(choice.epoch(provider) == epoch)
+                    original.requireCurrent()
+                }
+                override suspend fun prepareCredential(provider: Provider): ProviderRetryCredential? {
+                    requireCurrent()
+                    if (NativeProviderAccess.trackerEpoch(owner, provider) != epoch) return null
+                    val credential = original.prepareCredential(provider) ?: return null
+                    if (choice.epoch(provider) == epoch && NativeProviderAccess.trackerEpoch(owner, provider) == epoch)
+                        return credential
+                    credential.close()
+                    return null
+                }
+            }
             if (!session.isEnabled(provider)) return
             val result = coordinator.submit(session, provider, add, ref)
             Log.d(TAG, "Provider watchlist mirror: ${result.name}")
@@ -148,21 +201,20 @@ object AccountLibrarySync {
                 val missing = session.withDataKey { key ->
                     outbox.readHead(lane, key, session::requireCurrent) == ProviderRetryOutbox.Read.Missing
                 }
-                if (missing) sendUnqueued(origin, provider, add, ref)
+                if (missing && choice.epoch(provider) == epoch) sendUnqueued(origin, provider, add, ref, epoch)
             }
         }
 
-        suspend fun sendUnqueued(origin: NativeLibraryMirrorOrigin, provider: Provider, add: Boolean, ref: TitleRef) {
+        suspend fun sendUnqueued(origin: NativeLibraryMirrorOrigin, provider: Provider, add: Boolean, ref: TitleRef, epoch: Long) {
+            if (NativeProviderAccess.trackerEpoch(origin.expectedAccount, provider) != epoch) return
             if (!origin.admit { isAttached(app) && AccountSyncGate.activeProfileSyncsAccount() } || !enabled(provider)) return
             when (provider) {
                 Provider.TRAKT -> {
                     TraktAuth.init(app)
-                    val epoch = TraktAuth.watchlistEpoch(origin.expectedAccount) ?: return
                     AccountWatchlistClient.traktWatchlist(add, ref, epoch, origin)
                 }
                 Provider.SIMKL -> if (add) {
                     SIMKLAuth.init(app)
-                    val epoch = SIMKLAuth.watchlistEpoch(origin.expectedAccount) ?: return
                     AccountWatchlistClient.simklWatchlistAdd(ref, epoch, origin)
                 }
             }
@@ -174,12 +226,12 @@ object AccountLibrarySync {
         })
 
         private inner class Session(private val lease: VortXSyncManager.ProviderRetryOwner,
-            private val origin: NativeLibraryMirrorOrigin?) : ProviderRetrySession {
+            private val origin: NativeLibraryMirrorOrigin?, private val viewer: TrackerOwner) : ProviderRetrySession {
             override val owner = lease.owner
             @Volatile private var closed = false
 
             override fun requireCurrent() {
-                check(!closed && isAttached(app) && AccountSyncGate.activeProfileSyncsAccount())
+                check(!closed && isAttached(app) && viewer.current())
                 lease.requireCurrent()
             }
 
@@ -202,7 +254,7 @@ object AccountLibrarySync {
                 } ?: return null
                 return try {
                     requireCurrent()
-                    Credential(captured)
+                    Credential(captured.forProfile(viewer.id))
                 } catch (failure: Throwable) {
                     captured.close()
                     throw failure

@@ -355,7 +355,8 @@ enum SettingsChangeLog {
     private static let trackedPrefixes = ["stremiox", "vortx"]
 
     private static func isTracked(_ key: String) -> Bool {
-        !key.hasPrefix(ProfileTrackOptions.prefix) && trackedPrefixes.contains { key.hasPrefix($0) }
+        !key.hasPrefix(ProfileTrackOptions.prefix) && !key.hasPrefix("vortx.local.simpleView.v1.")
+            && trackedPrefixes.contains { key.hasPrefix($0) }
     }
 
     private static func snapshot() -> [String: String] {

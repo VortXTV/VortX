@@ -63,6 +63,8 @@ struct iOSSettingsView: View {
     @State private var serverStatusOwner = StreamingServerConnectionPolicy.StatusOwner()
     /// Blank shows the local arrangement. Search always starts from the complete section inventory.
     @State private var settingsQuery = ""
+    @Environment(\.simpleViewOptions) private var simpleViewOptions
+    @Environment(\.simpleViewVisit) private var simpleViewVisit
     @State private var showAllSettings = false
     #if os(macOS)
     @AppStorage(SettingsSectionLayout<MacSettingsCategory>.key) private var sectionLayout = SettingsSectionLayout<MacSettingsCategory>()
@@ -286,7 +288,25 @@ struct iOSSettingsView: View {
                 // Build one section at a time. A single Form tuple of every branch can
                 // exhaust the main thread stack as SwiftUI resolves its type on iPhone.
                 ForEach(touchVisibleSettingsSections, id: \.self) { section in
-                    settingsSection(section)
+                    if simpleViewOptions.simple, !showAllSettings, !isSearching, let owner = simpleViewVisit {
+                        NavigationLink(value: SimpleSettingsRoute(section: section, owner: owner)) {
+                            HStack {
+                                Text(section.title)
+                                if sectionLayout.pinned.contains(section) {
+                                    Image(systemName: "pin.fill").accessibilityLabel("Pinned")
+                                }
+                            }
+                            .frame(minHeight: simpleViewOptions.controlHeight(44))
+                        }
+                    } else {
+                        settingsSection(section)
+                    }
+                }
+            }
+            .navigationDestination(for: SimpleSettingsRoute.self) { route in
+                SimpleSettingsPage(owner: route.owner, title: route.section.title,
+                                   available: touchVisibleSettingsSections.contains(route.section)) {
+                    settingsSection(route.section)
                 }
             }
             // Grouped form style renders proper inset section cards + headers and a centered column
@@ -299,12 +319,23 @@ struct iOSSettingsView: View {
             // The row's layout insets and background share one gutter owner on every platform.
             .listRowSpacing(0)
             #endif
-            .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).ignoresSafeArea())
+            .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).viewerBackground().ignoresSafeArea())
             .frame(maxWidth: usesWideSettingsLayout ? 1120 : .infinity, alignment: .center)
             .padding(.horizontal, usesWideSettingsLayout ? Theme.Space.sm : 0)
             .phonePartyTitle(String(localized: "Settings"))
             #endif
         }
+            .onValueChange(of: simpleViewVisit) { _ in
+                settingsQuery = ""
+                showAllSettings = false
+            }
+            .onValueChange(of: simpleViewOptions.simple) { _ in
+                settingsQuery = ""
+                showAllSettings = false
+            }
+            .onValueChange(of: showAllSettings) { _ in
+                if simpleViewOptions.simple { settingsQuery = "" }
+            }
             // The whole Form follows the app accent (#49): toggles, segmented selections, picker
             // checkmarks, stepper +/- glyphs, navigation chevrons, and any selected row tint inherit
             // this instead of the system blue/grey, matching how tvOS SettingsView colors its
@@ -516,8 +547,15 @@ struct iOSSettingsView: View {
     }
 
     #if os(iOS)
+    private struct SimpleSettingsRoute: Hashable {
+        let section: SettingsSearchSection
+        let owner: SimpleViewVisit
+    }
+
     private var touchVisibleSettingsSections: [SettingsSearchSection] {
         if isSearching { return SettingsSearchSection.allCases.filter(sectionMatches) }
+        let sectionLayout = simpleViewOptions.settingsLayout(self.sectionLayout, showingAll: showAllSettings,
+                                                             keep: [.language, .playback, .audioSubtitle])
         return sectionLayout.sections(showingAll: showAllSettings)
     }
     #endif
@@ -571,7 +609,7 @@ struct iOSSettingsView: View {
         HStack(spacing: 0) {
             macSettingsCategoryRail
                 .onValueChange(of: macVisibleCategories) { _ in
-                    macSettingsCategory = sectionLayout.selection(macSettingsCategory, showingAll: showAllSettings)
+                    macSettingsCategory = selectedSettingsCategory
                 }
             Rectangle()
                 .fill(Theme.Palette.hairline)
@@ -593,7 +631,7 @@ struct iOSSettingsView: View {
             .safeAreaInset(edge: .top, spacing: 0) { macSettingsSearchField }
             .onDisappear { macSettingsSearchFocused = false }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).ignoresSafeArea())
+            .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).viewerBackground().ignoresSafeArea())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.Palette.canvas.ignoresSafeArea())
@@ -637,7 +675,15 @@ struct iOSSettingsView: View {
     }
 
     private var macVisibleCategories: [MacSettingsCategory] {
-        sectionLayout.sections(showingAll: showAllSettings)
+        let sectionLayout = simpleViewOptions.settingsLayout(self.sectionLayout, showingAll: showAllSettings,
+                                                             keep: [.playback, .subtitles])
+        return sectionLayout.sections(showingAll: showAllSettings)
+    }
+
+    private var selectedSettingsCategory: MacSettingsCategory {
+        let category = sectionLayout.selection(macSettingsCategory, showingAll: showAllSettings)
+        let visible = macVisibleCategories
+        return visible.contains(category) ? category : visible.first ?? .profile
     }
 
     private var macSettingsCategoryRail: some View {
@@ -677,7 +723,8 @@ struct iOSSettingsView: View {
                             Image(systemName: category.symbol)
                                 .frame(width: 18)
                             Text(category.title)
-                                .font(.system(size: 14, weight: macSettingsCategory == category ? .semibold : .medium))
+                                .font(.system(size: simpleViewOptions.comfortable ? 16 : 14,
+                                              weight: macSettingsCategory == category ? .semibold : .medium))
                             Spacer(minLength: 0)
                             if sectionLayout.pinned.contains(category) {
                                 Image(systemName: "pin.fill").accessibilityHidden(true)
@@ -685,7 +732,7 @@ struct iOSSettingsView: View {
                         }
                         .foregroundStyle(macSettingsCategory == category ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
                         .padding(.horizontal, Theme.Space.sm)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: simpleViewOptions.controlHeight(36))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background {
                             RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
@@ -713,7 +760,7 @@ struct iOSSettingsView: View {
         if isSearching {
             return SettingsSearchSection.allCases.filter(sectionMatches)
         }
-        return sectionLayout.selection(macSettingsCategory, showingAll: showAllSettings).sections
+        return selectedSettingsCategory.sections
     }
 
     #endif
@@ -2110,6 +2157,7 @@ struct iOSSettingsView: View {
 
     @ViewBuilder private var appearanceSection: some View {
         Section {
+            SimpleViewLink()
             ContinueWatchingSettingsView()
             WatchPartySettingsToggle()
             BrowseAmbientSettings()
@@ -2487,6 +2535,7 @@ struct iOSSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            UpdateNoticeSettings(updates: updates)
             Button { updates.checkNow() } label: {
                 Label(updates.isManualCheckInProgress ? "Checking for Updates…" : "Check for Updates",
                       systemImage: updates.isManualCheckInProgress ? "arrow.triangle.2.circlepath" : "arrow.clockwise")
@@ -2645,7 +2694,9 @@ private enum SettingsSearchSection: String, SettingsSectionItem {
                               "paired devices", "revoke", "seek anywhere", "use a mac", "mac as engine",
                               "pair a mac"]
         case .tabBar: return ["tab", "discover tab", "live tv tab", "library tab", "search tab"]
-        case .appearance: return ["watch party", "party chat", "invitations", "editorial home rows", "collections on home", "collections on discover",
+        case .appearance: return ["simple view and layout", "simple mode", "typeface", "interface font",
+                                  "comfortable sizing", "background gradient", "top navigation in compact windows",
+                                  "watch party", "party chat", "invitations", "editorial home rows", "collections on home", "collections on discover",
                                   "refresh collections", "streaming services", "discover & region",
                                   "combine discover", "budget & box office", "spoiler", "blur", "poster style",
                                   "theme file", "import theme",
@@ -2659,7 +2710,8 @@ private enum SettingsSearchSection: String, SettingsSectionItem {
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
         case .backup: return ["backup", "restore", "export library", "import library", "watch history", "csv", "json"]
-        case .about: return ["version", "player", "what's new", "update", "libmpv", "mpvkit", "watch stats", "history calendar", "watch history", "viewing history"]
+        case .about: return ["version", "player", "what's new", "update notices", "stable only", "include betas",
+                             "review update", "release notes", "libmpv", "mpvkit", "watch stats", "history calendar", "watch history", "viewing history"]
         case .engine: return ["data engine", "vortx core", "engine", "home rows", "diagnostics"]
         }
     }

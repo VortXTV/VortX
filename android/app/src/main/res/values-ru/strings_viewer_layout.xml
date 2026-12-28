@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="simple_view">Простой режим</string>
+    <string name="simple_view_hint">Посмотреть сокращённый список настроек</string>
+    <string name="simple_view_count">Будет показано %1$d из %2$d доступных разделов. Закреплённые разделы останутся вверху.</string>
+    <string name="simple_view_preview">Анимированные превью, использование сети и фоновая активность останутся без изменений. Настройки постеров, значков и воспроизведения сохранятся.</string>
+    <string name="simple_view_access">В пункте «Все настройки» доступны все разделы, включая скрытые. Чтобы вернуться к сохранённому виду, выключите простой режим.</string>
+    <string name="simple_view_all">Все настройки</string>
+    <string name="simple_view_all_detail">Показать скрытые разделы, сохранив ваш порядок</string>
+    <string name="simple_view_less">Вернуться в простой режим</string>
+    <string name="simple_view_less_detail">Показать основные и закреплённые разделы</string>
+    <string name="simple_view_off">Выключить простой режим</string>
+    <string name="simple_view_off_detail">Вернуться к сохранённому виду</string>
+    <string name="viewer_layout">Текст и расположение</string>
+    <string name="viewer_background">Градиент фона</string>
+    <string name="viewer_background_off">Выкл.</string>
+    <string name="viewer_background_dusk">Сумерки</string>
+    <string name="viewer_background_ocean">Океан</string>
+    <string name="viewer_gradient_paused">При включённом OLED, с импортированной темой, высокой контрастностью или без прозрачности фон остаётся однотонным.</string>
+    <string name="viewer_typeface">Шрифт</string>
+    <string name="viewer_typeface_default">По умолчанию</string>
+    <string name="viewer_typeface_sans">Без засечек</string>
+    <string name="viewer_typeface_serif">С засечками</string>
+    <string name="viewer_comfortable">Крупный текст</string>
+    <string name="viewer_comfortable_hint">Увеличить текст при просмотре каталога на %1$d%% относительно выбранного размера.</string>
+    <string name="viewer_navigation">Навигация</string>
+    <string name="viewer_navigation_auto">Автоматически</string>
+    <string name="viewer_navigation_top">Сверху</string>
+    <string name="viewer_navigation_bottom">Снизу</string>
+    <string name="viewer_navigation_side">Сбоку</string>
+    <string name="viewer_navigation_hint">На широком экране вкладки автоматически располагаются вверху. В узком окне при нехватке места они перемещаются вниз.</string>
+    <string name="viewer_safe">Дополнительные отступы на ТВ</string>
+    <string name="viewer_safe_detail">Сместить элементы управления от обрезанных краёв экрана.</string>
+</resources>

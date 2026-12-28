@@ -21,6 +21,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -32,7 +34,8 @@ import com.vortx.android.player.queue.PlaybackQueueState
 import com.vortx.android.player.queue.PlaybackQueuePresentation
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.ContinueWatchingOwner
-import com.vortx.android.model.Catalog
+import com.vortx.android.player.queue.PlaybackQueuePolicy
+import com.vortx.android.ui.episodes.episodeBookChanges
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +48,7 @@ private data class QueuePresentationSnapshot(
     val owner: ContinueWatchingOwner,
     val profile: UserProfile,
     val policyEpoch: Long,
+    val episodeRevision: Long,
     val visible: PlaybackQueueState,
 )
 
@@ -57,25 +61,26 @@ internal fun rememberPlaybackQueuePresentation(
     profile: UserProfile?,
     policyEpoch: Long,
 ): PlaybackQueueState? {
+    val context = LocalContext.current.applicationContext
+    val episodeRevision by episodeBookChanges.collectAsStateWithLifecycle()
     var published by remember(repo) { mutableStateOf<QueuePresentationSnapshot?>(null) }
-    LaunchedEffect(repo, source, owner, profile, policyEpoch) {
+    LaunchedEffect(repo, source, owner, profile, policyEpoch, episodeRevision) {
         if (source == null || owner == null || profile == null || source.owner != owner || profile.id != owner.profileId) {
             published = null
             return@LaunchedEffect
         }
-        val visible = withContext(Dispatchers.Default) {
+        val visible = withContext(Dispatchers.IO) {
             PlaybackQueuePresentation.project(source, owner, repo::continueWatchingOwner) { items, expected ->
-                repo.admitClientHomeRows(listOf(Catalog("playback-queue", "Playback queue", items)), expected)
-                    .map { rows -> rows.flatMap { it.items } }
+                PlaybackQueuePolicy.visible(repo, context.noBackupFilesDir, expected, items)
             }
         }
         coroutineContext.ensureActive()
-        published = QueuePresentationSnapshot(source, owner, profile, policyEpoch, visible)
+        published = QueuePresentationSnapshot(source, owner, profile, policyEpoch, episodeRevision, visible)
     }
     // A changed policy/roster/queue invalidates the old visible value synchronously, before the new
     // coroutine is scheduled. Recomposition cannot flash an earlier profile's title while admission runs.
     val snapshot = published?.takeIf {
-        it.owner == owner && it.profile == profile && it.policyEpoch == policyEpoch
+        it.owner == owner && it.profile == profile && it.policyEpoch == policyEpoch && it.episodeRevision == episodeRevision
     } ?: return null
     if (snapshot.source === source) return snapshot.visible
     return source?.let { PlaybackQueuePresentation.modeChange(snapshot.source, snapshot.visible, it) }

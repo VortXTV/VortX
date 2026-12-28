@@ -21,7 +21,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.deeplink.ActivityDeepLinkDelivery
-import com.vortx.android.player.PlayerPipBridge
+import com.vortx.android.player.PlayerPipHost
 import com.vortx.android.trailer.PreviewWake
 import com.vortx.android.ui.components.AccountStartupLoading
 import com.vortx.android.ui.VortXApp
@@ -36,6 +36,7 @@ import java.util.Locale
 /// once per process, not per Activity instance) -- see that class's doc comment for why that matters
 /// (engine double-init / event-listener orphaning safety across Activity recreation).
 class MainActivity : ComponentActivity() {
+    internal val pictureHost = PlayerPipHost()
     internal val previewInput = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     internal val previewWake = PreviewWake()
@@ -83,6 +84,7 @@ class MainActivity : ComponentActivity() {
         // uniformly.
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
+        if (!pictureHost.install(this)) return
         deepLinks.restore(savedInstanceState)
         deepLinks.route(intent)
 
@@ -141,17 +143,6 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         deepLinks.save(outState)
         super.onSaveInstanceState(outState)
-    }
-
-    /// Home press during playback -> Picture-in-Picture, on API 26-30 where the params-based
-    /// auto-enter (S+) does not exist. The bridge holds the live player's "am I actually playing"
-    /// probe and entry action ONLY while a player is composed, so this is inert on every other
-    /// screen; on S+ it is a no-op entirely (auto-enter owns the transition there). This override
-    /// is the one piece of PiP that must live on the Activity, because onUserLeaveHint has no
-    /// listener API to reach it from a composable.
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        PlayerPipBridge.onUserLeaveHint()
     }
 
 }

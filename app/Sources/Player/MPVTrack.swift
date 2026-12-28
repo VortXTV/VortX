@@ -18,6 +18,8 @@ struct MPVTrack: Identifiable, Equatable {
     var isAddedSubtitle = false
     var hearingImpaired = false
     var original = false
+    /// Optional encoding reported by the track inventory. Never inferred from a display title.
+    var subtitleCodec: String? = nil
     var isSelectable: Bool { unavailableReason == nil }
 
     var label: String {
@@ -44,7 +46,7 @@ struct MPVTrack: Identifiable, Equatable {
             return MPVTrack(id: track.id, type: track.type, title: track.title, lang: track.lang, selected: false,
                             forced: track.forced, unavailableReason: track.unavailableReason,
                             isAddedSubtitle: track.isAddedSubtitle, hearingImpaired: track.hearingImpaired,
-                            original: track.original)
+                            original: track.original, subtitleCodec: track.subtitleCodec)
         }
     }
 }

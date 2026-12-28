@@ -174,6 +174,32 @@ internal class ProviderRetryOutbox private constructor(
             Read.Pending(Snapshot(issuer, lane, record.rows.first(), record.revision))
         }
 
+    class Inspection(val pending: Int, val uncertain: Int, val unstarted: Snapshot?)
+
+    /** Read only this installation, account epoch and credential. A start marker is a veto even
+     * when no provider receipt survived. Never repair, unlink or make a marked row dispatchable. */
+    fun inspect(lane: Lane, dataKey: ByteArray, proof: ByteArray, requireCurrent: () -> Unit): Inspection? =
+        ordinary(null, requireCurrent) {
+            val names = paths(lane)
+            val keys = namespace(names, create = false) ?: return@ordinary Inspection(0, 0, null)
+            val marker = node(names.start, directory = false)
+            val record = readRecord(names, keys, lane, sealKey(dataKey), marker)
+                ?: return@ordinary if (marker == null) Inspection(0, 0, null) else null
+            val visible = record.rows.filter { row ->
+                val original = row.credentialProof()
+                try { MessageDigest.isEqual(original, proof) } finally { original.fill(0) }
+            }
+            if (visible.isEmpty()) return@ordinary null
+            // Only the original head may advance. A different viewer can count their own
+            // later rows, but cannot see, claim or skip the head.
+            val mine = visible.first() === record.rows.first()
+            if (marker != null) {
+                verifyStart(names, lane, sealKey(dataKey, "start"), record, marker, null)
+                requireRecord(names, keys, record, start = marker)
+                if (mine) Inspection(visible.size - 1, 1, null) else Inspection(visible.size, 0, null)
+            } else Inspection(visible.size, 0, if (mine) Snapshot(issuer, lane, visible.first(), record.revision) else null)
+        }
+
     fun append(lane: Lane, dataKey: ByteArray, row: Row, requireCurrent: () -> Unit): Append =
         ordinary(Append.Unavailable, requireCurrent) {
             require(lane.provider != Provider.SIMKL || row.add)
@@ -431,10 +457,13 @@ internal class ProviderRetryOutbox private constructor(
     }.array()
 
     private fun requireStart(names: Paths, lane: Lane, key: SecretKeySpec, old: Record, started: StartedHead) {
-        val marker = checkNotNull(node(names.start, directory = false))
-        check(marker == started.marker && marker.size == START_SEALED_BYTES.toLong())
+        verifyStart(names, lane, key, old, started.marker, started.markerRevision)
+    }
+
+    private fun verifyStart(names: Paths, lane: Lane, key: SecretKeySpec, old: Record, marker: Node, revision: String?) {
+        check(marker == node(names.start, directory = false) && marker.size == START_SEALED_BYTES.toLong())
         val sealed = readSealed(names.start, marker)
-        check(digest(sealed) == started.markerRevision)
+        if (revision != null) check(digest(sealed) == revision)
         val plaintext = open(key, startAad(lane), sealed)
         val expected = startPayload(old)
         try { check(MessageDigest.isEqual(plaintext, expected)) }

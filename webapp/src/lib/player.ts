@@ -574,6 +574,7 @@ async function mountAndLoad(
   nativeAudio(vid)?.addEventListener?.("addtrack", audio.select);
   nativeAudio(vid)?.addEventListener?.("removetrack", audio.select);
   let manualSubtitle: TextTrack | null | undefined;
+  let lastSubtitle: TextTrack | undefined;
   const originalEnds = new WeakMap<TextTrack, number>();
   let subtitleReason = "Subtitles off";
   let unlistedSubtitles = 0;
@@ -667,8 +668,9 @@ async function mountAndLoad(
     return !installedChoiceCurrent || !sourceAppSubtitles.some(sub => sub.track === track && sub.index !== undefined) ||
       installedChoiceCurrent();
   };
-  const temporary = replayCaptions(vid, () => {
+  const temporary = replayCaptions(vid, preferLast => {
     const settings = trackSettings();
+    if (preferLast) settings.subtitlesMode = "always";
     const matches = installedMatch(settings);
     const candidates = selectableSubtitleTracks(vid).filter(track => {
       if (needsMemberChoice.has(track) || !captionRole(track, settings.subtitlesMode) ||
@@ -691,15 +693,18 @@ async function mountAndLoad(
     });
     const allowed = keepingPreferredSubtitleLanguages(candidates, settings.subtitleLang, settings.subOnlyPreferred,
       track => track.language, settings.subtitleFallbackLang);
+    if (preferLast && lastSubtitle && allowed.includes(lastSubtitle)) return lastSubtitle;
     return languagePick(allowed, settings.subtitleLang, settings.subtitleFallbackLang, settings.sdh, isSDH)?.track ?? allowed[0];
   }, replayTrackCurrent);
   const selectSubtitle = (selected: TextTrack | null) => {
     if (!ownsPlay() || (selected && !selectableSubtitleTracks(vid).includes(selected))) return;
     const file = selected && streamTracks.get(selected);
     if (file && !stillOffered(file)) return;
+    const previous = temporary.borrowedTrack() ? undefined : selectableSubtitleTracks(vid).find(track => track.mode === "showing");
     temporary.cancel();
     subtitleSelection++;
     keepSource();
+    lastSubtitle = selected ?? previous ?? lastSubtitle;
     manualSubtitle = explainedTrack = selected;
     subtitleReason = selected ? "Your choice" : "Subtitles off";
     showOnly(selected);
@@ -824,6 +829,18 @@ async function mountAndLoad(
   controller = mountControls(host, vid, {
     title,
     dismissAdvisory: () => !!dismissAdvisory?.(),
+    display: browse && item && !channel && !opts.privatePlayback && replayId && (replayType === "movie" ||
+      (replayType === "series" && replayEpisode && replayEpisode !== replayId)) ? {
+      id: replayId, type: replayType, dock: !!browse.allowMiniPlayer,
+      current: () => ownsPlay() && positioned && credited() && !dismissLower && episodeAdvance !== "requested" &&
+        !nativePlaybackOwned() && item === opts.item && item.id === replayId && item.type === replayType &&
+        item.resumeId === replayEpisode && browse.item.id === replayId && browse.item.type === replayType &&
+        (replayType !== "series" || browse.episode?.id === replayEpisode) && browse.current() &&
+        !!vid.src && vid.currentSrc === vid.src && (hls ? hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === false
+          : vid.src === new URL(url, globalThis.location?.href).href),
+      suspendNext: () => episodeVideo?.cancel(),
+      close: () => { if (controller?.video === vid) close(); },
+    } : undefined,
     scene: !protectedPlay && !opts.providerBound && !opts.privatePlayback && !channel && replayId &&
       (replayType === "movie" || (replayType === "series" && replayEpisode && replayEpisode !== replayId)) ? {
       identity: [replayType, replayId, replayEpisode ?? replayId, opts.subtitleEpisode?.season ?? null,
@@ -832,12 +849,14 @@ async function mountAndLoad(
     } : undefined,
     replay: item && replayId && !channel && (replayType === "movie" || replayType === "series") ? {
       captions: temporary,
+      rewind: !protectedPlay && !opts.privatePlayback ? trackOwner : null,
       current: () => ownsPlay() && positioned && credited() && episodeAdvance !== "requested" && !dismissLower &&
         item === opts.item && item.id === replayId && item.resumeId === replayEpisode && item.type === replayType &&
         !opts.live && !vid.srcObject && opts.replayEligible?.(url) !== false && (hls ? hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === false :
           vid.src === url && (!vid.currentSrc || vid.currentSrc === url)),
     } : undefined,
     privatePlayback: opts.privatePlayback,
+    protectedPlayback: protectedPlay,
     offlineSource: capture && file && item && !channel && !playlist && !opts.privatePlayback ? {
       url, title: item.name + (opts.subtitleEpisode ? ` · S${opts.subtitleEpisode.season} E${opts.subtitleEpisode.episode}` : ""),
       current: () => !dismissLower && episodeAdvance !== "requested" && !hls && clearPicture() &&
@@ -1094,14 +1113,14 @@ async function mountAndLoad(
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
   wireAudioFailure(host, vid, ownsPlay);
-  wireNextEpisodePreparation(vid, opts, () => episodeAdvance === "ready" && credited() && ownsPlay());
+  wireNextEpisodePreparation(vid, opts, () => !host.classList.contains("pl-mini") && episodeAdvance === "ready" && credited() && ownsPlay());
   const readNext = opts.onPreloadNextEpisode;
   if (readNext && opts.onNextEpisode && opts.item?.type === "series" && !opts.live && !protectedPlay) {
     const pending = new PreparedEpisodeVideo();
     episodeVideo = pending;
     let presented = false;
     vid.addEventListener("playing", () => { presented = true; }, { once: true });
-    const allowed = () => episodeVideo === pending && episodeAdvance === "ready" && credited() && ownsPlay();
+    const allowed = () => !host.classList.contains("pl-mini") && episodeVideo === pending && episodeAdvance === "ready" && credited() && ownsPlay();
     vid.addEventListener("timeupdate", () => {
       if (presented && episodeVideo === pending && episodeAdvance === "ready") void pending.tick(vid, allowed, readNext);
     });
@@ -1722,6 +1741,7 @@ function wireUsenetRecovery(host: HTMLElement, video: HTMLVideoElement, owns: ()
  *  false (and does nothing) when the chain is exhausted, so the caller can show its terminal error. `reason`
  *  drives an honest toast so the user understands WHY the source changed. */
 function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual" | "stall"): boolean {
+  if (host.classList.contains("pl-mini")) { close(); return true; }
   if (sessionOptions.protection !== undefined) return false;
   const guard = sessionOptions.continuity;
   const choose = () => {
@@ -1767,6 +1787,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
 }
 
 function replaceSource(host: HTMLElement, reason: "decode" | "silent" | "manual" | "stall", resumeAt: number, recovered = false) {
+  if (host.classList.contains("pl-mini")) { close(); return true; }
   const guard = sessionOptions.continuity;
   const nextUrl = sessionFallbacks[sessionIndex];
   const myToken = playToken;
@@ -1949,6 +1970,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
 /** Leave the video and its controls intact while the viewer considers this one row.
  *  Never attach a URL to the buttons or focus them as a side effect of buffering. */
 function offerLower(host: HTMLElement, resolution: number, valid: () => boolean, play: () => void): void {
+  if (host.classList.contains("pl-mini")) return;
   const box = document.createElement("div");
   box.className = "pl-notice";
   box.setAttribute("role", "group");
@@ -2104,6 +2126,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
 /** Roll on to the next episode, through the controls so "Still watching?" can ask first after a long run. The
  *  play that follows is marked as this advance, so the count of episodes in a row carries on into it. */
 function advanceAfterEnded(admitted: () => boolean): void {
+  if (controller?.host?.classList.contains("pl-mini")) return close();
   const next = sessionOptions.onNextEpisode;
   const current = () => admitted() && episodeAdvance === "ready" && (sessionOptions.upNext?.automatic() ?? true);
   if (!current()) return;
@@ -2203,6 +2226,7 @@ function wireKeyboard(
   const keyboardShortcutKey = playerShortcuts();
   const discreteKeys = new Set(["Space", "k", "KeyK", "c", "KeyC", "m", "KeyM", "f", "KeyF", "p", "KeyP", "n", "KeyN", "s", "KeyS", "t", "KeyT", "i", "KeyI"]);
   keyHandler = (e: KeyboardEvent) => {
+    if (host.classList.contains("pl-mini")) return;
     const isEscape = e.code === "Escape" || e.key === "Escape";
     // Do not steal browser/app shortcuts, text editing, or native control activation. A focused seek
     // slider is a div role=slider, so its arrows intentionally continue to use the player shortcut.
@@ -2269,12 +2293,8 @@ function wireKeyboard(
         break;
       case "KeyP":
       case "p":
-        if (!clickControl("pl-pip")) {
-          if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => undefined);
-          else if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === "function") {
-            void video.requestPictureInPicture().catch(() => undefined);
-          } else handled = false;
-        }
+        // The mounted button owns the exact video, viewer and output checks.
+        handled = clickVisibleControl("pl-pip");
         break;
       case "KeyN":
       case "n":
@@ -2486,6 +2506,7 @@ interface AttachedSubtitle {
  *  tools), and the TextTrack the browser made from it. Timing rewrites this track's cues in place. */
 export interface AppSubtitle {
   readonly key: string;
+  readonly own?: OwnSubtitleFile;
   readonly sourceNumber?: number;
   readonly lang: string;
   readonly label: string;
@@ -2758,7 +2779,7 @@ function attachOwnSubtitleTrack(
   element.track.mode = "disabled";
   ownTrackElements.set(video, [...(ownTrackElements.get(video) ?? []), element]);
   const { key, lang, label, cues } = own;
-  const sub: AppSubtitle = Object.freeze({ key, lang, label, cues, track: element.track });
+  const sub: AppSubtitle = Object.freeze({ key, lang, label, cues, track: element.track, own });
   return { sub, element };
 }
 

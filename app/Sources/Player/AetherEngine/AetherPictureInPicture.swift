@@ -7,6 +7,7 @@ import Combine
 @MainActor
 final class AetherPictureInPicture: ObservableObject {
     @Published private(set) var state = AVPlayerPictureInPictureState()
+    var pictureInPictureGeneration: UInt64 { state.generation }
     var isPictureInPicturePossible: Bool { state.isAvailable }
     var isPictureInPictureActive: Bool { state.isActive }
     var isPictureInPictureTransitioning: Bool { state.isTransitioning }

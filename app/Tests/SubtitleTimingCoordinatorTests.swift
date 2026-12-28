@@ -815,7 +815,8 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
     check(coordinator.notice == nil, "a file notice clears after its time")
     let key = SubtitleTimingContract.SUBTITLE_KEY_FILE_PREFIX + "0123456789abcdef01234567"
     let url = "https://0123456789abcdef01234567.file.invalid/"
-    coordinator.didMount(subtitleKey: key, kind: .file, url: url, mount: player.action(key))
+    let ownBytes = Data("only my own subtitle".utf8)
+    coordinator.didMount(subtitleKey: key, kind: .file, url: url, mount: player.action(key), viewerData: { ownBytes })
     coordinator.didReceive(.mounted(url: url))
     check(coordinator.state == .checking, "an own file is checked like any external file")
     coordinator.didReceive(.verdict(url: url, .noReference))
@@ -823,6 +824,25 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
     coordinator.nudge(0.1)
     check(player.calls.contains("applyDelay(0.1)"), "the hand steps move an own file")
     check(!player.calls.contains { $0.hasPrefix("postCommunity") }, "an own file's hand value is never posted")
+    check(coordinator.viewerCueFile?.data == ownBytes && coordinator.viewerCueFile?.key == key,
+          "only the approved own file is available for inspection")
+    check(coordinator.viewerCueOffset(key) == 1 && coordinator.viewerCueOffset("file:old") == nil,
+          "preview can adjust only the current viewer file")
+    player.calls = []
+    check(!coordinator.applyViewerCueOffset(key, from: 0, to: 2) && player.calls.isEmpty,
+          "a stale preview cannot replace a newer hand adjustment")
+    check(coordinator.applyViewerCueOffset(key, from: 1, to: -2) && player.calls.contains("applyDelay(-0.2)") &&
+          !player.calls.contains { $0.hasPrefix("postCommunity") }, "applying the viewer draft uses only the normal local delay")
+    coordinator.subtitleEnded()
+    check(coordinator.viewerCueFile == nil && coordinator.viewerCueOffset(key) == nil &&
+          !coordinator.applyViewerCueOffset(key, from: -2, to: 2),
+          "Off revokes the preview")
+    coordinator.didMount(subtitleKey: key, kind: .addon, url: url, mount: nil, viewerData: { ownBytes })
+    check(coordinator.viewerCueFile == nil && coordinator.viewerCueOffset(key) == nil,
+          "matching keys never grant access to an external file")
+    coordinator.didMount(subtitleKey: "file:tv", kind: .file, url: url, eligible: false, mount: nil)
+    check(coordinator.viewerCueOffset("file:tv") == 0 && coordinator.applyViewerCueOffset("file:tv", from: 0, to: 2),
+          "an approved TV transfer supports direct timing without automatic alignment")
 }
 
 @main

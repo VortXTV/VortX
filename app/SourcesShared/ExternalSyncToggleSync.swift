@@ -185,7 +185,7 @@ enum ExternalSyncToggleSync {
                 // pointlessly write.
                 guard ExternalSyncToggle.isOn(t.key, default: t.defaultOn) != want else { continue }
                 defaults.set(want, forKey: t.key)
-                if t.wire == "scrobble" { TrackerPermission.revoke(t.key) }
+                if t.wire == "scrobble" || t.wire == "watchlist" { TrackerPermission.revoke(t.key) }
                 changed = true
             }
         }

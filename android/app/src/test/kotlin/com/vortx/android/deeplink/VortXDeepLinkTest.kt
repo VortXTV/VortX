@@ -281,13 +281,13 @@ class VortXDeepLinkTest {
         (route(deliveryId, rawUrl) as? DeepLinkDeliveryState.IntentAdmission.Accepted)?.event
 
     @Test
-    fun `phone and tv activities forward pre-S home presses to the shared PiP bridge`() {
+    fun `phone and tv leave picture in picture to the explicit player controls`() {
         listOf(
             readProjectFile("src/main/kotlin/com/vortx/android/MainActivity.kt"),
             readProjectFile("src/main/kotlin/com/vortx/android/ui/tv/TvActivity.kt"),
         ).forEach { source ->
-            assertTrue(source.contains("override fun onUserLeaveHint()"))
-            assertTrue(source.contains("PlayerPipBridge.onUserLeaveHint()"))
+            assertFalse(source.contains("PlayerPipBridge.onUserLeaveHint"))
+            assertFalse(source.contains("enterPictureInPictureMode("))
         }
     }
 

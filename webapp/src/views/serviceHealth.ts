@@ -2,6 +2,7 @@ import { clearServiceHealth, forgetMDBListHealth, onServiceHealthChange, resetSe
 import { getSettings } from "../lib/settings";
 import { onSessionAuthority, sessionOwner } from "../lib/vault";
 import { viewerLocal, viewerStorageChanged } from "../lib/viewerLocal";
+import { commentSession, forgetCommentSession } from "./traktReader";
 
 // Resolve ownership only at viewer boundaries. Network readers never inspect storage
 // or retain a session, a profile, a key or the contents of a provider response.
@@ -47,7 +48,7 @@ export const serviceHealthControls = `
 
 const rows = {
   readiness: "Installed add-ons", addons: "Latest add-on request", mdblist: "MDBList", account: "VortX account",
-  trackers: "Trakt and SIMKL", debrid: "Debrid services",
+  trackers: "Trakt and SIMKL tracking", debrid: "Debrid services", comments: "Trakt comments",
 };
 const details = `
   <div class="pa-row"><strong>Last 15 minutes</strong>
@@ -58,6 +59,8 @@ const details = `
     aria-labelledby="health-${key}" aria-describedby="health-${key}-value">
     <strong id="health-${key}">${name}</strong>
     <span id="health-${key}-value" data-health-value="${key}"><span aria-live="polite" aria-labelledby="health-${key}"></span><span data-health-time></span></span></div>`).join("")}
+  <div data-health-client></div>
+  <span data-health-client-status role="status"></span>
   <p>Ready counts add-ons whose details loaded. Times include any cached replies. A response does not guarantee playback.</p>
   <p>Results stay in memory until you switch profile, close this session or clear them.</p>
   <div class="pa-row">
@@ -78,6 +81,7 @@ export function wireServiceHealth(host: HTMLElement, profile: { id: string; nati
     return;
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let clientGeneration: symbol | undefined;
   const current = () => {
     if (retirePanel !== retire || !toggle.isConnected || owner !== viewer.key) return false;
     if (viewer.current()) return true;
@@ -87,6 +91,7 @@ export function wireServiceHealth(host: HTMLElement, profile: { id: string; nati
   const visible = () => !document.hidden && !toggle.closest("[hidden]");
   function close(restore = false) {
     clearTimeout(timer);
+    clientGeneration = undefined;
     panel!.hidden = true;
     panel!.textContent = "";
     toggle!.setAttribute("aria-expanded", "false");
@@ -99,6 +104,19 @@ export function wireServiceHealth(host: HTMLElement, profile: { id: string; nati
     toggle!.textContent = "Reopen Settings";
   }
   retirePanel = retire;
+
+  function clientActions(confirm = false) {
+    const actions = panel!.querySelector<HTMLElement>("[data-health-client]")!;
+    if (!clientGeneration) {
+      actions.textContent = "";
+      return;
+    }
+    actions.innerHTML = confirm ? `<div class="pa-row" id="forget-comment-id">
+      <p id="health-forget-note">Clear the public Trakt client ID from this session? Linked accounts and watch history stay unchanged.</p>
+      <div><button type="button" class="chip" data-health-keep aria-describedby="health-forget-note">Cancel</button>
+        <button type="button" class="chip" data-health-confirm aria-describedby="health-forget-note">Clear ID</button></div></div>` :
+      `<div class="pa-row"><button type="button" class="chip" data-health-forget>Clear public Trakt client ID</button></div>`;
+  }
 
   const paint = () => {
     clearTimeout(timer);
@@ -126,7 +144,20 @@ export function wireServiceHealth(host: HTMLElement, profile: { id: string; nati
       next = Math.min(next, reading.refreshIn ?? Infinity);
     }
     value("account", sessionOwner().mode === "guest" ? "Signed out" : sync().reconnectRequired ? "Sign in again" : "Signed in");
-    value("trackers", "Unsupported on this device");
+    // No tracker write transport or outbox exists in this client. These are
+    // device-local counts only, independent of account sync on other devices.
+    value("trackers", "Unsupported here · No local queue (0 pending, 0 uncertain)");
+    const session = commentSession();
+    if (clientGeneration !== session) {
+      clientGeneration = session;
+      clientActions();
+      write("[data-health-client-status]", "");
+    }
+    if (session) {
+      const reading = serviceHealthReading("comments");
+      value("comments", "Read-only · Public client ID in memory · " + reading.text, reading.timing);
+      next = Math.min(next, reading.refreshIn ?? Infinity);
+    } else value("comments", "Read-only · No public client ID in memory");
     value("debrid", "Unsupported here · Links come from add-ons");
     if (Number.isFinite(next)) timer = setTimeout(paint, next);
   };
@@ -143,8 +174,23 @@ export function wireServiceHealth(host: HTMLElement, profile: { id: string; nati
   const click = (event: MouseEvent) => {
     if (panel.hidden || !visible() || !current()) return;
     const button = (event.target as Element).closest("button");
-    if (button?.hasAttribute("data-health-close")) return close(true);
-    if (!button?.hasAttribute("data-health-clear")) return;
+    if (!button || !panel.contains(button)) return;
+    if (button.hasAttribute("data-health-close")) return close(true);
+    if (button.closest("[data-health-client]")) {
+      if (!clientGeneration || clientGeneration !== commentSession()) return paint();
+      if (button.hasAttribute("data-health-confirm")) {
+        if (!forgetCommentSession(clientGeneration)) return paint();
+        paint();
+        panel.querySelector<HTMLElement>("[data-health-client-status]")!.textContent = "Public Trakt client ID cleared.";
+        panel.querySelector<HTMLButtonElement>("[data-health-close]")!.focus();
+      } else {
+        const confirm = button.hasAttribute("data-health-forget");
+        clientActions(confirm);
+        panel.querySelector<HTMLButtonElement>(confirm ? "[data-health-keep]" : "[data-health-forget]")!.focus();
+      }
+      return;
+    }
+    if (!button.hasAttribute("data-health-clear")) return;
     clearServiceHealth();
     paint();
     panel.querySelector<HTMLElement>("[data-health-status]")!.textContent = "Service history cleared.";
@@ -155,7 +201,10 @@ export function wireServiceHealth(host: HTMLElement, profile: { id: string; nati
     if (event.key !== "Escape" || panel.hidden) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat) close(true);
+    if (event.repeat) return;
+    const cancel = panel.querySelector<HTMLButtonElement>("[data-health-keep]");
+    if (cancel) cancel.click();
+    else close(true);
   };
   const restore = () => {
     if (!toggle.disabled || !current()) return;

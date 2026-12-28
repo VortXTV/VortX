@@ -544,11 +544,13 @@ actor SIMKLAuth {
 
     /// Drop the stored token (the user disconnected). Does not revoke server-side.
     @discardableResult
-    func signOut() async -> Bool {
+    func signOut(expected: SIMKLSessionID? = nil) async -> Bool {
         let capture = ownerCapture()
+        guard expected == nil || currentSessionID(ownerNamespace: capture.namespace) == expected else { return false }
         loginAttempts.invalidate()
         return await performCredentialBoundary {
-            guard CredentialScopeRegistry.shared.isCurrent(capture) else { return false }
+            guard CredentialScopeRegistry.shared.isCurrent(capture),
+                  expected == nil || currentSessionID(ownerNamespace: capture.namespace) == expected else { return false }
             return await clearCredentialsAndPublishBoundary(ownerCapture: capture, explicitNativeDisconnect: true)
         }
     }
@@ -571,6 +573,10 @@ actor SIMKLAuth {
     func validToken() throws -> String {
         let capture = ownerCapture()
         return try validToken(ownerCapture: capture)
+    }
+
+    func hasCurrentAccess(for session: SIMKLSessionID) -> Bool {
+        (try? validToken(for: session)) != nil
     }
 
     func validToken(for expectedSession: SIMKLSessionID) throws -> String {

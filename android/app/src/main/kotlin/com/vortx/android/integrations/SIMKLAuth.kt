@@ -116,6 +116,11 @@ object SIMKLAuth {
         publishSessionBoundary()
     }
 
+    internal fun disconnect(expected: SessionOwnerSnapshot.Account, epoch: Long, current: () -> Boolean) {
+        tokenMutations.invalidateForOwner(expected, epoch, current) { checkNotNull(tokenStore).clear() }
+        publishSessionBoundary()
+    }
+
     /** Stable only for the currently connected credential generation. Contains no credential material. */
     internal val currentSessionEpoch: Long?
         get() = tokenMutations.snapshot {

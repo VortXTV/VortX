@@ -42,7 +42,9 @@ class SubtitleTimingPlayerCapabilityContractTest {
         assertTrue(pick, pick.contains("mountShownSubtitleTiming(track, { admit() && " +
             "engine.state.value.subtitleTracks.singleOrNull { it.id == id } == track &&"))
         assertTrue(pick, pick.contains("id != engine.secondarySubtitleId }) { engine.selectSubtitleTrack(id) }"))
-        assertTrue(pick, pick.contains("if (track == null) {\n            engine.selectSubtitleTrack(id)"))
+        val off = pick.substringAfter("if (track == null) {", "").substringBefore("\n        }\n", "")
+        assertTrue(off, off.contains("rewindInput.rememberTrack(current.seekLoad, it)"))
+        assertTrue(off, off.endsWith("engine.selectSubtitleTrack(id)\n            mountShownSubtitleTiming(null)\n            return"))
         val mount = screen.substringAfter("fun mountShownSubtitleTiming(track: PlayerTrack?, admit: () -> Boolean = { true }, select: () -> Unit = {}) {")
             .substringBefore("\n    }\n")
         assertTrue(mount, mount.contains("latestSubtitleEngine === engine && admit()"))

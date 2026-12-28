@@ -138,6 +138,12 @@ extension ServerSavedOriginal {
         if storage.removeScope(slot) { revision = UUID() }
     }
 
+    /// Keep local matches under the same account/profile retirement boundary as player saves.
+    func matchDirectory(for viewer: OfflineViewer) throws -> URL {
+        guard viewer.currentlyAdmitted else { throw ServerOriginalFailure.denied }
+        return try storage.scope(viewer.slot, create: true).scope(viewer.key, create: true).root
+    }
+
     func copies(for viewer: OfflineViewer) -> [ServerSavedOriginal] {
         guard viewer.currentlyAdmitted, let archive = try? storage.scope(viewer.slot) else { return [] }
         return archive.copies(viewer: viewer.key).filter { $0.validPlayingCopy && $0.offlineRemoved != true }

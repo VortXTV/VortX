@@ -7,7 +7,7 @@ import Foundation
 ///
 /// Marketing versions are compared as numeric components and builds as integers. This avoids lexical traps
 /// such as 0.3.10 sorting before 0.3.9, while the build comparison distinguishes betas that share a marketing
-/// version. Drafts are excluded. Published prereleases remain eligible because VortX betas are public releases.
+/// version. Drafts are excluded. Public betas remain eligible unless this device chooses stable notices only.
 @MainActor
 final class UpdateChecker: ObservableObject {
     static let shared = UpdateChecker()
@@ -15,10 +15,16 @@ final class UpdateChecker: ObservableObject {
     typealias RequestLoader = @Sendable (URLRequest) async throws -> (Data, URLResponse)
     typealias Sleeper = @Sendable (TimeInterval) async -> Void
 
+    enum NoticeChannel: String, CaseIterable {
+        case stableOnly, includeBetas
+    }
+
     struct Release: Codable, Equatable, Identifiable {
         let version: String
         /// Exact public release tag. Marketing version comparison intentionally excludes a beta suffix.
         let tag: String?
+        /// Older caches lack this flag. A public beta can also be published as Latest with the flag off.
+        let prerelease: Bool?
         let build: Int
         let name: String
         let notes: String
@@ -28,10 +34,11 @@ final class UpdateChecker: ObservableObject {
         let size: Int?
         let sha256: String?
 
-        init(version: String, tag: String? = nil, build: Int, name: String, notes: String,
+        init(version: String, tag: String? = nil, prerelease: Bool? = nil, build: Int, name: String, notes: String,
              ipa: String?, altstore: String?, size: Int?, sha256: String?) {
             self.version = version
             self.tag = tag
+            self.prerelease = prerelease
             self.build = build
             self.name = name
             self.notes = notes
@@ -146,6 +153,7 @@ final class UpdateChecker: ObservableObject {
     /// The outcome of the latest explicit check. Automatic monitoring intentionally leaves this untouched so a
     /// background retry never replaces a Settings result the user is reading.
     @Published private(set) var manualOutcome: ManualCheckOutcome = .idle
+    @Published private(set) var noticeChannel: NoticeChannel
 
     var isManualCheckInProgress: Bool { manualOutcome.isChecking }
 
@@ -174,6 +182,7 @@ final class UpdateChecker: ObservableObject {
     private static let lastCheckedKey = "stremiox.update.lastChecked"
     private static let dismissedKey = "stremiox.update.dismissedVersion"
     private static let cachedReleaseKey = "stremiox.update.cachedRelease"
+    private static let noticeChannelKey = "vortx.local.updateNotices.v1.channel"
     private static let appcastURL = "https://vortx.tv/appcast.json"
     private static let releasesURL = "https://api.github.com/repos/VortXTV/VortX/releases?per_page=20"
     private static let maxResponseBytes = 512 * 1024
@@ -207,6 +216,25 @@ final class UpdateChecker: ObservableObject {
         self.buildOverride = currentBuild
         self.versionOverride = currentVersion
         self.liteOverride = isLite
+        // Preserve the previous public-beta policy only when no choice has been made.
+        if let saved = defaults.object(forKey: Self.noticeChannelKey) {
+            noticeChannel = (saved as? String).flatMap(NoticeChannel.init(rawValue:)) ?? .stableOnly
+        } else {
+            noticeChannel = .includeBetas
+        }
+    }
+
+    /// Apply locally without fetching, resetting the scheduler or treating a filtered notice as Later.
+    func setNoticeChannel(_ channel: NoticeChannel) {
+        guard channel != noticeChannel else { return }
+        defaults.set(channel.rawValue, forKey: Self.noticeChannelKey)
+        noticeChannel = channel
+        if let available, validatedRelease(available) == nil {
+            self.available = nil
+            defaults.removeObject(forKey: Self.cachedReleaseKey)
+        }
+        if let prompt, validatedRelease(prompt) == nil { self.prompt = nil }
+        if !isManualCheckInProgress { manualOutcome = .idle }
     }
 
     /// The production loader rejects redirects and oversized payloads while bytes are still arriving. Injected
@@ -474,7 +502,7 @@ final class UpdateChecker: ObservableObject {
         let githubCandidate: Release?
         if case .release(let release, _) = github { githubCandidate = release }
         else { githubCandidate = nil }
-        if let newest = newestRelease(in: [cached, appcastCandidate, githubCandidate]), isNewer(newest) {
+        if let newest = newestRelease(in: [cached, appcastCandidate, githubCandidate]) {
             if case .failure = github { return .release(newest, networkSucceeded: false) }
             return .release(newest, networkSucceeded: true)
         }
@@ -509,6 +537,7 @@ final class UpdateChecker: ObservableObject {
         guard let latest = releases
             .filter({ !$0.draft && $0.publishedAt != nil && $0.assets.count <= Self.maxAssetCount })
             .compactMap({ release(from: $0) })
+            .filter({ isNewer($0) })
             .max(by: { compare($0, $1) == .orderedAscending }) else {
             return .current
         }
@@ -648,7 +677,8 @@ final class UpdateChecker: ObservableObject {
 
     private func release(from entry: AppcastEntry) -> Release? {
         guard entry.artifactType == expectedArtifactType else { return nil }
-        let release = Release(version: entry.version, tag: entry.tag, build: entry.build, name: entry.name, notes: entry.notes,
+        let release = Release(version: entry.version, tag: entry.tag, prerelease: entry.prerelease,
+                              build: entry.build, name: entry.name, notes: entry.notes,
                               ipa: entry.url ?? entry.ipa, altstore: entry.altstore,
                               size: entry.size, sha256: entry.sha256)
         return validatedRelease(release, requiresIntegrity: true)
@@ -664,6 +694,7 @@ final class UpdateChecker: ObservableObject {
     /// own schemas, but nothing reaches `available`, `prompt`, or `openURL` without this exact platform binding.
     private func validatedRelease(_ release: Release?, requiresIntegrity: Bool = false) -> Release? {
         guard let release,
+              noticeChannel == .includeBetas || (release.prerelease == false && release.tag == "v\(release.version)"),
               let version = numericVersion(release.version),
               release.build > 0,
               release.name.count > 0, release.name.count <= Self.maxNameLength,
@@ -759,6 +790,7 @@ final class UpdateChecker: ObservableObject {
 
     private func newestRelease(in candidates: [Release?]) -> Release? {
         candidates.compactMap { validatedRelease($0) }
+            .filter { isNewer($0) }
             .max(by: { compare($0, $1) == .orderedAscending })
     }
 
@@ -769,7 +801,7 @@ final class UpdateChecker: ObservableObject {
               let asset = github.assets.first(where: { $0.name == expectedArtifactFilename(identity.tag) }) else {
             return nil
         }
-        let release = Release(version: identity.version, tag: identity.tag, build: build,
+        let release = Release(version: identity.version, tag: identity.tag, prerelease: github.prerelease, build: build,
                               name: github.name ?? github.tagName,
                               notes: github.body ?? "",
                               ipa: asset.browserDownloadURL,
@@ -782,9 +814,7 @@ final class UpdateChecker: ObservableObject {
     private func isNewer(_ release: Release) -> Bool {
         guard let remote = numericVersion(release.version),
               let installed = numericVersion(currentVersion) else { return false }
-        let versionOrder = compareComponents(remote, installed)
-        return versionOrder == .orderedDescending ||
-            (versionOrder == .orderedSame && release.build > currentBuild)
+        return release.build > currentBuild && compareComponents(remote, installed) != .orderedAscending
     }
 
     private func compare(_ lhs: Release, _ rhs: Release) -> ComparisonResult {
@@ -909,6 +939,7 @@ final class UpdateChecker: ObservableObject {
 
     private struct AppcastEntry: Decodable {
         let tag: String
+        let prerelease: Bool?
         let version: String
         let build: Int
         let name: String

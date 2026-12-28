@@ -21,6 +21,7 @@ import com.vortx.android.ui.prefs.AmbientEffects
 import com.vortx.android.ui.prefs.VisualEffects
 import com.vortx.android.ui.prefs.currentVisualEffects
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.viewerFocusRing
 import com.vortx.android.ui.tv.TvFilterChip
 
 @Composable
@@ -32,7 +33,8 @@ internal fun <T> BrowseChoice(tv: Boolean, label: String, selected: T, options: 
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
             options.forEach { (value, name) ->
                 if (tv) TvFilterChip(name, selected == value, { choose(value) })
-                else Chip(name, selected == value, { choose(value) }, modifier = Modifier.heightIn(min = 48.dp))
+                else Chip(name, selected == value, { choose(value) },
+                    modifier = Modifier.heightIn(min = 48.dp).viewerFocusRing())
             }
         }
     }

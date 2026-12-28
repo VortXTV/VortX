@@ -29,9 +29,26 @@ internal class SettingsMenu<T>(private val query: String = "") {
     }
     operator fun get(slot: SettingsSlot) = entries.getValue(slot)
 
-    fun visible(layout: SettingsOrder, showAll: Boolean = false, searching: Boolean = false): List<SettingsEntry<T>> {
-        val available = if (searching) ids.filter { get(it).matches } else ids
+    fun visible(
+        layout: SettingsOrder,
+        showAll: Boolean = false,
+        searching: Boolean = false,
+        simple: Boolean = false,
+    ): List<SettingsEntry<T>> {
+        val available = when {
+            searching -> ids.filter { get(it).matches }
+            simple && !showAll -> ids.filter { it in essentials || it in layout.pinned }
+            else -> ids
+        }
         return layout.rows(available, showAll, searching).map(::get)
+    }
+
+    private companion object {
+        val essentials = setOf(
+            SettingsSlot.PROFILES, SettingsSlot.PICKER_TOOLS, SettingsSlot.ACCOUNT, SettingsSlot.STREMIO,
+            SettingsSlot.APPEARANCE, SettingsSlot.ADDONS, SettingsSlot.PLAYBACK, SettingsSlot.DOWNLOADS,
+            SettingsSlot.BACKUP,
+        )
     }
 }
 

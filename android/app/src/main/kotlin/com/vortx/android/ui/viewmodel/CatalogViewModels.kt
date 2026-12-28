@@ -1602,6 +1602,7 @@ class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
         private set
 
     internal fun rememberTvCard(focus: TvLibraryFocus, item: MetaItem, open: (() -> Unit)?, mark: Boolean?,
+                                choice: com.vortx.android.integrations.TrackerLibraryChoice?,
                                 onRefresh: (TvLibraryFocus) -> Unit) {
         val library = (_state.value as? UiState.Success)?.data ?: return
         val live = focus.rebind(item, library.owner, library.items) ?: return
@@ -1614,8 +1615,9 @@ class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
         val native = repo as? NativeCatalogRepository ?: return
         val request = currentRequestJson
         viewModelScope.launch {
-            if (mark == null) native.removeLibraryCard(live.id, focus.owner, live.type, focus::current)
-            else native.markLibraryCard(live, mark, focus.owner, focus::current)
+            if (mark == null) com.vortx.android.integrations.TrackerLibraryChoice.run(choice) {
+                native.removeLibraryCard(live.id, focus.owner, live.type) { focus.current() && choice?.current?.invoke() != false }
+            } else native.markLibraryCard(live, mark, focus.owner, focus::current)
             if (tvReturnFocus !== focus || currentRequestJson != request || !focus.current()) return@launch
             val result = repo.library(request)
             if (tvReturnFocus === focus && currentRequestJson == request &&
@@ -1705,9 +1707,17 @@ class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
     /// Remove a title from the Library (the grid's per-poster "x" control). [repo.removeFromLibrary] is
     /// itself a ctx broadcast, so [ctxUpdates] also re-loads independently -- this explicit reload just
     /// keeps the removal feeling instant rather than waiting on the next event tick.
-    fun remove(id: String) {
+    internal fun remove(item: MetaItem, choice: com.vortx.android.integrations.TrackerLibraryChoice?) {
+        val result = (_state.value as? UiState.Success)?.data ?: return
+        if (result.items.none { it === item }) return
         viewModelScope.launch {
-            repo.removeFromLibrary(id)
+            if (choice?.current?.invoke() == false) return@launch
+            com.vortx.android.integrations.TrackerLibraryChoice.run(choice) {
+                if (repo is NativeCatalogRepository) {
+                    val owner = result.owner ?: return@run
+                    repo.removeLibraryCard(item.id, owner, item.type) { choice?.current?.invoke() != false }
+                } else repo.removeFromLibrary(item.id)
+            }
             publishLibrary(repo.library(currentRequestJson))
         }
     }

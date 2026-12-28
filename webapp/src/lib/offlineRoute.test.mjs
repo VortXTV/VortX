@@ -14,7 +14,7 @@ test("a direct Offline launch needs no manifests, account sync or desktop reques
     window, location: { hash:"#/offline" }, history:{}, APP_SHELL:"<main>", el:() => ({}),
     startServiceHealth:noop, startSessionAuthority:noop, sessionOwner:() => ({session:null,revision:0,mode:"guest"}),
     subscribe:noop, onSessionAuthority:noop, activeScope:() => "", setReleaseScope:noop, setReleaseAccount:noop,
-    normalizeApproveEntry:noop, adoptWatchPath:noop, initLocalTheme:noop, dismissSplash:noop, wireGlobalClicks:noop,
+    normalizeApproveEntry:noop, adoptWatchPath:noop, initLocalTheme:noop, initViewLayout:noop, dismissSplash:noop, wireGlobalClicks:noop,
     initSavedPosters:noop, bindFocusLookup:() => ({}), initCardMenu:noop, initTvPlatform:noop, startEpisodeAlerts:noop,
     initControllerInput:noop, ensureValidSession:async () => requested.push("session"), startAccountSync:() => requested.push("sync"),
     observeLiveStorage:noop, isDesktop:() => true, torrentsAvailable:() => false,

@@ -6,7 +6,7 @@ import com.vortx.android.skip.SkipSegment
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
-internal enum class ReplayAction { START, END, CLEAR, SUBTITLES, MUTE, BACKWARD, FORWARD }
+internal enum class ReplayAction { START, END, CLEAR, SUBTITLES, MUTE, REWIND, BACKWARD, FORWARD }
 
 internal val SkipSegment.isReplayTail: Boolean
     get() = kind == SkipSegment.Kind.CREDITS || kind == SkipSegment.Kind.PREVIEW
@@ -76,6 +76,7 @@ internal data class ReplayCommands(
     val seek: (Long) -> Long?,
     val captions: () -> ReplayCaption?,
     val step: ((backward: Boolean) -> Boolean)? = null,
+    val toggleRewind: (() -> Boolean)? = null,
 )
 
 /** Main-thread only, one instance per mounted source and engine load. Never persisted. */
@@ -94,21 +95,28 @@ internal class ReplaySession {
     private var untilMs: Long? = null
     private var muted = false
     private data class Return(val target: Long, val issuedMs: Long)
+    private data class Rewind(
+        val origin: Long, val target: Long, val until: Long, val duration: Long, val deadline: Long,
+        val borrow: (() -> ReplayCaption?)?,
+    )
+    private var rewind: Rewind? = null
     private var failed = false
     internal data class Status(
         val startMs: Long?, val endMs: Long?, val captionsOnMute: Boolean,
         val followClock: Boolean, val pending: Boolean, val closed: Boolean, val failed: Boolean,
+        val rewindUntilMs: Long?, val rewindDeadlineMs: Long?,
     ) {
-        val active get() = followClock || captionsOnMute
+        val active get() = followClock || captionsOnMute || rewindUntilMs != null
     }
 
     val status get() = Status(startMs, endMs, captionsOnMute,
-        endMs != null || untilMs != null || pending != null, pending != null, closed, failed)
+        endMs != null || untilMs != null || pending != null, pending != null, closed, failed,
+        rewind?.until, rewind?.takeIf { it.borrow != null }?.deadline)
 
     fun enabled(action: ReplayAction, clock: ReplayClock): Boolean {
         if (closed) return false
         if (action == ReplayAction.CLEAR) return startMs != null
-        if (action == ReplayAction.MUTE) return true
+        if (action == ReplayAction.MUTE || action == ReplayAction.REWIND) return true
         if (!clock.ready || pending != null) return false
         val start = startMs
         return when (action) {
@@ -132,6 +140,7 @@ internal class ReplaySession {
                 revision = clock.revision
             }
             ReplayAction.END -> {
+                cancelRewind()
                 endMs = clock.positionMs
                 // A repeat cannot run beyond B to complete an earlier caption replay.
                 if ((untilMs ?: 0) > clock.positionMs) finishReplay()
@@ -140,7 +149,8 @@ internal class ReplaySession {
             ReplayAction.CLEAR -> clearLoop()
             ReplayAction.SUBTITLES -> {
                 if (!acquire(commands)) return false
-                untilMs = maxOf(untilMs ?: 0, clock.positionMs)
+                untilMs = maxOf(untilMs ?: 0, rewind?.until ?: 0, clock.positionMs)
+                rewind = null
                 val target = (clock.positionMs - 10_000L).coerceAtLeast(0)
                 checkRange(clock.positionMs)
                 checkRange(target)
@@ -150,18 +160,66 @@ internal class ReplaySession {
                 captionsOnMute = !captionsOnMute
                 if (!captionsOnMute) {
                     muted = false
-                    if (untilMs == null) restore()
+                    if (untilMs == null && rewind == null) restore()
                 }
             }
+            ReplayAction.REWIND -> return commands.toggleRewind?.invoke() == true
             ReplayAction.BACKWARD, ReplayAction.FORWARD ->
                 return commands.step?.invoke(action == ReplayAction.BACKWARD) == true
         }
         return true
     }
 
+    /** Observe an accepted viewer command. Never issue a second seek or infer one from progress. */
+    fun userSeek(before: ReplayClock, accepted: Long, target: Long?, borrow: () -> ReplayCaption?) {
+        if (closed || accepted == before.revision || target == null) return
+        val prior = rewind?.takeIf { revision == before.revision && it.duration == before.durationMs }
+        // Relative taps accumulate against the outstanding destination, not the old playhead.
+        val origin = if (before.seeking || before.busy) {
+            if (prior?.borrow == null || before.targetMs != prior.target) return
+            prior.target
+        } else before.positionMs
+        if (origin !in 0 until before.durationMs || target < 0 || origin - target !in 1_000L..30_000L) return
+        val until = maxOf(origin, prior?.until ?: 0L, untilMs?.takeIf { revision == before.revision } ?: 0L)
+        pending = null
+        untilMs = null
+        revision = accepted
+        // A paused clock may already be past B. Never loop before the saved return point.
+        checkRange(until)
+        checkRange(target)
+        rewind = Rewind(origin, target, until, before.durationMs, before.nowMs + 15_000L, borrow)
+    }
+
+    fun cancelRewind() {
+        if (rewind == null) return
+        rewind = null
+        if (untilMs == null && !muted) restore()
+    }
+
+    private fun advanceRewind(clock: ReplayClock) {
+        val request = rewind ?: return
+        if (clock.durationMs != request.duration || clock.targetMs?.let { it != request.target } == true)
+            return cancelRewind()
+        val borrow = request.borrow
+        if (borrow != null) {
+            if (clock.nowMs >= request.deadline) return cancelRewind()
+            if (clock.seeking || clock.busy || clock.scrubbing) return
+            val landing = clock.landingMs ?: return cancelRewind()
+            // Media3 can confirm a buffered seek with two moving polls. Native seeks clear the target.
+            val matched = abs(landing - request.target) <= 1_000L ||
+                clock.targetMs == request.target && landing - request.target in 0L..5_000L
+            if (!matched || landing < 0 || request.origin - landing !in 1_000L..30_000L) return cancelRewind()
+            if (!clock.ready || clock.positionMs >= request.origin) return
+            if (caption == null) caption = borrow() ?: return cancelRewind()
+            rewind = request.copy(borrow = null)
+        }
+        if (clock.ready && clock.positionMs >= request.until) cancelRewind()
+    }
+
     fun advance(clock: ReplayClock, playerMuted: Boolean, commands: ReplayCommands) {
         if (closed) return
         if (caption?.current?.invoke() == false) {
+            rewind = null
             untilMs = null
             restore()
         }
@@ -169,7 +227,7 @@ internal class ReplaySession {
         val hold = playerMuted && captionsOnMute
         if (muted != hold) {
             muted = hold
-            if (hold) acquire(commands) else if (untilMs == null) restore()
+            if (hold) acquire(commands) else if (untilMs == null && rewind == null) restore()
         }
         if (revision != null && revision != clock.revision) {
             // Another command (including MediaSession, chapter or gesture) supersedes our return.
@@ -178,6 +236,7 @@ internal class ReplaySession {
             (clock.targetMs ?: clock.landingMs)?.let(::checkRange)
         }
         revision = clock.revision
+        advanceRewind(clock)
         // Recheck the whole interval when a late marker arrives, even just after landing at A.
         startMs?.let { if (!clock.allowsLoop(it, endMs ?: (it + 2_000L))) clearLoop() }
         val returning = pending
@@ -248,6 +307,7 @@ internal class ReplaySession {
     }
 
     private fun finishReplay() {
+        rewind = null
         untilMs = null
         if (!muted) restore()
     }

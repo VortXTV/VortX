@@ -29,6 +29,17 @@ final class PrivatePlaybackSession: Identifiable {
         self.current = current
     }
 
+    /// The local review holds a verified file descriptor and an active viewer lease for
+    /// this route. It passes no original catalog metadata, source hint, headers or resume.
+    init?(localFile url: URL, current: @escaping @MainActor () -> Bool) {
+        guard url.isFileURL, (url.host ?? "").isEmpty, url.query == nil, url.fragment == nil,
+              !url.path.utf8.contains(0), current() else { return nil }
+        self.url = url
+        sourceHint = ""
+        headers = nil
+        self.current = current
+    }
+
     func claim(routeCurrent: Bool) -> Bool {
         guard state == .offered else { return false }
         guard routeCurrent, !Task.isCancelled, current() else { end(); return false }

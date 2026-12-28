@@ -53,6 +53,22 @@ import Foundation
         precondition(movie.move(horizontal: 0, vertical: 0, counts: [(.collection, 0), (.related, 3)]))
         precondition(movie.focus == .init(row: .related, index: 0))
         precondition(!movie.move(horizontal: 0, vertical: -1, counts: [(.related, 3)]))
+        // Remote focus moves between transport and catalogue without selecting a title or changing playback.
+        var docked = movie
+        let dockRows: [(Policy.Row, Int)] = [(.mini, 3), (.home, 5), (.related, 3)]
+        docked.focus(.init(row: .mini, index: 0))
+        precondition(docked.move(horizontal: 1, vertical: 0, counts: dockRows))
+        precondition(docked.focus == .init(row: .mini, index: 1))
+        precondition(docked.move(horizontal: 0, vertical: 1, counts: dockRows))
+        precondition(docked.move(horizontal: 1, vertical: 0, counts: dockRows))
+        precondition(docked.move(horizontal: 0, vertical: 1, counts: dockRows))
+        precondition(docked.move(horizontal: 0, vertical: -1, counts: dockRows))
+        precondition(docked.focus == .init(row: .home, index: 1))
+        var refresh = movie
+        precondition(refresh.restoreRemoteSelection(from: docked) && refresh.focus == docked.focus)
+        precondition(refresh.move(horizontal: 0, vertical: -1, counts: dockRows))
+        precondition(refresh.focus == .init(row: .mini, index: 0))
+        precondition(!refresh.move(horizontal: 0, vertical: -1, counts: dockRows))
         // Feedback is a context action. There is no second stop under each recommendation.
         let movies: [(Policy.Row, Int)] = [(.collection, 12), (.related, 3)]
         precondition(movie.move(horizontal: 1, vertical: 0, counts: movies))

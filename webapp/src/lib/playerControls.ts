@@ -32,6 +32,8 @@ import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import { normalSpeed, setRate, speedChoice, SPEEDS, type SpeedMemory } from "./playbackSpeed";
 import { onSessionAuthority } from "./vault";
+import { playerWindow } from "./desktop";
+import { mountMiniPlayer, type PlayerDisplay } from "./miniPlayer";
 import { onProfilesChange } from "./profiles";
 import { savedMoments, type MomentSource } from "./savedMoments";
 import { playbackChoices } from "./playbackChoices";
@@ -44,6 +46,9 @@ import { captionEditor, captionRows, sample, wireCaptionPreview } from "./captio
 import { maskSceneText, mountSceneCare, sceneMuted } from "./sceneCare";
 import { mountCaptions } from "./captionRenderer";
 import { mountReading } from "./captionReading";
+import { mountCuePreview } from "./cuePreview";
+import { pickedSubtitle } from "./subtitleFile";
+import { trackLanguage } from "./subtitleLanguageFilter";
 import { captureLegacyTarget, hasRtl, repairLegacyCaptions } from "./legacyCaptions";
 import {
   advanceAutoSkip,
@@ -61,7 +66,7 @@ import { creditSceneLabel, skipLabel, skipPromptAt, type CreditScenes } from "./
 import { NEAR_CREDITS_REMAINING_SECONDS, nearCredits } from "./nextEpisodeTiming";
 import { STILL_WATCHING_COPY, STILL_WATCHING_POLL_MS, createStillWatchingGuard } from "./stillWatching";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
-import { NOTICE_SECONDS, TIMING_COPY } from "./subtitleTimingContract";
+import { frameRatioById, NOTICE_SECONDS, TIMING_COPY } from "./subtitleTimingContract";
 import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, nextTimeLabelMode, timeLabel } from "./playerTimeLabel";
 
 // A full custom control chrome for the web player's <video>, replacing the bare native controls. Built in
@@ -142,10 +147,12 @@ interface OfferedSubtitle {
 }
 
 export interface PlayerControlsCtx {
+  display?: PlayerDisplay;
   dismissAdvisory?: () => boolean;
   replay?: ReplaySource;
   scene?: { identity: readonly (string | number | null)[]; maySkip(start: number, end: number): boolean };
   privatePlayback?: boolean;
+  protectedPlayback?: boolean;
   browse?: PlayerBrowse;
   address?: string;
   title: string;
@@ -298,6 +305,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let previewTime: number | null = null;
   let previewSource: string | undefined;
   let disposed = false;
+  let mini: ReturnType<typeof mountMiniPlayer> | undefined;
   // pause() and load() can queue events after the next source has reused the same control IDs.
   const mediaListeners: [string, EventListener][] = [];
   const onMedia = (type: string, listener: EventListener, options?: AddEventListenerOptions) => {
@@ -390,6 +398,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
       <div class="pl-menu" id="pl-menu-settings" role="menu" aria-label="Playback settings and more" hidden>
         <button type="button" class="pl-menu-item" role="menuitem" data-action="player-info">Playback info</button>
+        <button type="button" class="pl-menu-item" role="menuitem" id="pl-mini" hidden>Mini player</button>
         <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-player-edit>Customize player controls</button>
         <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-problem-open hidden>Record a problem</button>
         ${ctx.offlineSource && !ctx.privatePlayback && !ctx.live ? '<button type="button" class="pl-menu-item" role="menuitem" id="pl-offline" hidden>Save for offline</button>' : ""}
@@ -502,11 +511,19 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   $("pl-play")!.addEventListener("click", togglePlay);
   $("pl-bigplay")!.addEventListener("click", togglePlay);
+  const manualSeek = (time: number) => {
+    if (replay) replay.manualSeek(time);
+    else video.currentTime = time;
+  };
+  const skipTo = (time: number) => {
+    replay?.stopManual();
+    video.currentTime = time;
+  };
   $("pl-rew")!.addEventListener("click", () => {
-    if (ownsVideo()) video.currentTime = Math.max(0, video.currentTime - ctx.skipStep);
+    if (ownsVideo()) manualSeek(Math.max(0, video.currentTime - ctx.skipStep));
   });
   $("pl-ff")!.addEventListener("click", () => {
-    if (ownsVideo()) video.currentTime = Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep);
+    if (ownsVideo()) manualSeek(Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep));
   });
 
   // ---- seek (preview locally, commit only on release) ----
@@ -568,7 +585,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     renderProgress();
     if (changed && introPromptSeconds) paintSkip();
   };
-  const keys = createKeySeek(video, () => scrubPointer === null && !holdFrom && canSeek(), preview);
+  const keys = createKeySeek(video, () => scrubPointer === null && !holdFrom && canSeek(), preview, manualSeek);
   function cancelSeek(): boolean {
     frames?.hide();
     if (holdFrom?.swipe && holdFrom.dragging) { endHold(); return true; }
@@ -599,7 +616,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (e.pointerId !== scrubPointer) return;
     const time = pointerTime(e.clientX);
     scrubPointer = null;
-    if (time !== null && canSeek() && seek.hasPointerCapture?.(e.pointerId) !== false) video.currentTime = time;
+    if (time !== null && canSeek() && seek.hasPointerCapture?.(e.pointerId) !== false) manualSeek(time);
     preview(null);
   });
   const lost = (e: PointerEvent) => { if (e.pointerId === scrubPointer) cancelSeek(); };
@@ -751,19 +768,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const fullscreen = $("pl-fs")!, pip = $("pl-pip")!;
   const fullscreenAvailable = () => document.fullscreenEnabled !== false &&
     typeof host.requestFullscreen === "function" && typeof document.exitFullscreen === "function";
-  const pipAvailable = () => document.pictureInPictureEnabled && !video.disablePictureInPicture &&
-    typeof video.requestPictureInPicture === "function" && typeof document.exitPictureInPicture === "function";
   fullscreen.hidden = !fullscreenAvailable();
-  pip.hidden = !pipAvailable();
+  pip.hidden = true;
   fullscreen.addEventListener("click", () => {
     if (!canSeek() || !fullscreenAvailable()) return;
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
     else void host.requestFullscreen().catch(() => undefined);
-  });
-  pip.addEventListener("click", () => {
-    if (!canSeek() || !pipAvailable()) return;
-    if (document.pictureInPictureElement === video) void document.exitPictureInPicture().catch(() => undefined);
-    else void video.requestPictureInPicture().catch(() => undefined);
   });
   const receiver = mountReceiver(video, $<HTMLButtonElement>("pl-cast")!, ctx.receiverSource,
     () => canSeek() && scrubPointer === null && previewTime === null, message => flash(message));
@@ -800,7 +810,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const backBtn = stage.querySelector<HTMLElement>(".pl-back");
   let backConsumed = false;
   const renderStay = () => {
-    if (!stayBtn || disposed) return;
+    if (!stayBtn || disposed || mini?.active()) return;
     const t = video.currentTime;
     const card = upcoming?.refresh() ?? false;
     if (nextButton && nextButton.hidden !== card) {
@@ -917,7 +927,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         segment: activeSeg,
         position: t,
         duration: video.duration,
-        playbackActive: playbackActive() && (!titleSkips || !document.hidden && !panelOpen() &&
+        playbackActive: !mini?.active() && playbackActive() && (!titleSkips || !document.hidden && !panelOpen() &&
           !stillWatching.isPrompting() && document.pictureInPictureElement !== video && zoomOutput.local()),
         delaySeconds,
       });
@@ -935,7 +945,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     keepAutoSkip(step.state);
     if (step.decision.kind === "skip") {
-      video.currentTime = step.decision.targetSeconds;
+      skipTo(step.decision.targetSeconds);
       activeSeg = null;
     }
     lastDecision = step.decision;
@@ -1003,7 +1013,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       video.currentTime >= s.start && video.currentTime < s.end - 0.5);
     if (!current || !ownsVideo()) { renderSkip(); return false; }
     keepAutoSkip(completeAutoSkip(autoSkip, current));
-    video.currentTime = current.end;
+    skipTo(current.end);
     renderSkip();
     return true;
   };
@@ -1021,7 +1031,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         return;
       }
       keepAutoSkip(completeAutoSkip(autoSkip, current));
-      video.currentTime = current.end;
+      skipTo(current.end);
     }
     renderSkip();
   });
@@ -1046,6 +1056,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     pause: () => video.pause(),
     resume,
     show: (reason) => {
+      if (mini?.active()) {
+        mini.expand();
+        if (disposed) return;
+      }
       browser?.dismiss(false);
       problem?.dismiss(false);
       info?.dismiss(false);
@@ -1128,6 +1142,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // Only the currently open surface owns a route back. A dismissal, selection or replacement drops it.
   let menuBack: (() => void) | undefined;
   let seasonDialog: ReturnType<typeof openSeasonFiles>;
+  let cuePreview: ReturnType<typeof mountCuePreview>;
+  const dropPreview = () => { cuePreview?.dispose(); cuePreview = undefined; };
   const canReturn = () => ownsVideo() && !document.hidden && !sourceRetired && !stillWatching.isPrompting() &&
     (!actionViewer || actionViewer.current());
   const closeMenus = (restoreFocus = true) => {
@@ -1151,6 +1167,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     subsMenu.querySelectorAll('[data-action="caption-style"][data-value^="preset:"]').forEach(button => button.remove());
     const wasOpen = openMenu !== null;
     openMenu = null;
+    dropPreview();
     timing.menuClosed();
     reading?.close();
     if (restore) actions.more.focus();
@@ -1388,7 +1405,49 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (repair && (repair.target.track !== active.track || !repair.target.current())) clearRepair();
     return repair ? { ...snapshot, active: { ...active, cues: repair.cues } } : snapshot;
   };
+  let protectedCues = ctx.protectedPlayback || !!video.mediaKeys;
+  const cueOwner = ctx.timing && !ctx.privatePlayback && !ctx.live ? viewerLocal("caption-reading") : null;
+  function localCues(snapshot: TimingSnapshot | null) {
+    const file = snapshot?.active?.own;
+    return file && snapshot.active?.track && snapshot.active.cues === file.cues && snapshot.active.key === file.key &&
+      snapshot.state.subtitle?.kind === "file" && snapshot.state.subtitle.key === file.key && pickedSubtitle(file) &&
+      !protectedCues && !video.mediaKeys && !video.srcObject && !video.error && !video.ended && !repairRetired &&
+      !document.hidden && !sourceRetired && ownsVideo() && cueOwner?.current() ? file : undefined;
+  }
+  function closePreview() {
+    dropPreview();
+    if (openMenu !== "subs" || disposed) return;
+    buildSubsMenu();
+    if (canReturn()) (subsMenu.querySelector<HTMLElement>('[data-action="player-cue-preview"]') ??
+      subsMenu.querySelector<HTMLElement>('[aria-checked="true"]'))?.focus();
+  }
+  function openPreview() {
+    const snapshot = timingSnapshot(), file = localCues(snapshot);
+    if (!snapshot || !file) return;
+    const track = snapshot.active?.track, { src, currentSrc, duration } = video;
+    const { phase } = snapshot.state;
+    const current = () => {
+      if (openMenu !== "subs" || subsMenu.hidden || video.src !== src || video.currentSrc !== currentSrc ||
+          !Object.is(video.duration, duration)) return false;
+      const next = timingSnapshot();
+      return localCues(next) === file && next?.active?.track === track;
+    };
+    subsMenu.textContent = "";
+    cuePreview = mountCuePreview(subsMenu, file, {
+      current, position: video.currentTime, hand: phase.kind === "hand" ? phase.handSeconds : 0,
+      ratio: phase.kind === "hand" && phase.ratioId ? frameRatioById(phase.ratioId) : null,
+      mask: text => maskSceneText(video, text),
+      step: deltaSeconds => ctx.onTimingAction?.({ type: "step", deltaSeconds }, true) === true,
+      canExport: () => !!src && src === currentSrc && src === ctx.offlineSource?.url &&
+        Number.isFinite(duration) && duration > 0 && ctx.offlineSource.current(),
+      close: closePreview,
+    });
+    if (!cuePreview) closePreview();
+  }
   const buildSubsMenu = () => {
+    if (cuePreview?.current()) return;
+    const lostPreview = !!cuePreview;
+    dropPreview();
     const focused = focusedItem(subsMenu);
     const panel = reading?.panel();
     if (panel) {
@@ -1425,16 +1484,20 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       ? '<button class="pl-menu-item" role="menuitem" data-action="player-series-remember">Remember this subtitle for this series<span class="pl-menu-detail">On this device. Uses your preferences if unavailable.</span></button>'
       : "") + (seriesButtons?.forget
       ? '<button class="pl-menu-item" role="menuitem" data-action="player-series-forget">Forget series subtitle</button>' : "");
+    const snapshot = timingSnapshot(), active = snapshot?.active;
+    const own = localCues(snapshot);
     const anyShowing = tracks.some((t) => t.mode === "showing");
     const rows = menuItems([{ label: "Off", value: "-1", active: !anyShowing }], "player-subtitle") +
       tracks.map((track, i) => {
         const match = selection?.matches?.get(track);
-        const name = track.label || (track.language || `Track ${i + 1}`).toUpperCase();
+        const tag = trackLanguage(match?.language ?? track.language);
+        const lang = tag && !/^(und|mul|zxx)(-|$)/.test(tag) ? tag.toUpperCase() : "";
+        const safe = track.label && track.label.length <= 128 && !/[\\/\u0000-\u001f\u202a-\u202e\u2066-\u2069]|(?:file|blob|data):/i.test(track.label);
+        const name = safe ? track.label : lang || `Track ${i + 1}`;
         const label = track.label && tracks.some(t => t !== track && t.label === track.label) ? `${name} (${i + 1})` : name;
         const detail: string[] = [];
         if (match) {
-          const language = (match.language ?? track.language)?.toUpperCase();
-          detail.push(match.origin, language && language !== "UND" ? language : "Language unknown");
+          detail.push(match.origin, lang || "Language unknown");
           if (match.forced) detail.push("Forced");
           if (match.sdh) detail.push("SDH");
           if (match.endSeconds !== undefined) {
@@ -1444,12 +1507,26 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
             }
           } else detail.push("Browser timing");
         }
+        if (track.mode === "showing" && match) {
+          if (match.origin === "Embedded") {
+            // TextTrack has no codec API. Look only at text already exposed by the showing
+            // track, never enabling a track or inferring a bitmap from missing cues.
+            let text = false;
+            try {
+              text = !protectedCues && !video.mediaKeys && typeof (track.cues?.[0] as VTTCue | undefined)?.text === "string";
+            } catch { /* Some browser tracks expose no cues. */ }
+            detail.push(text ? "Text" : "Format unknown", "Playback only");
+          } else if (active?.track === track && active.cues.length) {
+            detail.push("Text", active.cues.length + " cues", "Timing available");
+            if (!own) detail.push("Export unavailable");
+          }
+        }
         const remove = match?.local && ctx.onRemoveSubtitle
           ? `<button type="button" class="pl-menu-item" role="menuitem" data-action="player-subtitle-remove" data-value="${i}" aria-label="Remove ${escapeHtml(label)} from this playback">Remove from this playback</button>`
           : "";
         return menuItems([{ label, value: String(i), active: track.mode === "showing", detail: detail.join(" · ") }], "player-subtitle") + remove;
       }).join("");
-    const active = timingSnapshot()?.active;
+    const preview = own ? '<button type="button" class="pl-menu-item" role="menuitem" data-action="player-cue-preview">Preview local cues and timing</button>' : "";
     repairTarget = !repairRetired && active?.track && (repair || hasRtl(active.cues))
       ? repair?.target ?? captureLegacyTarget(active.track) : null;
     const legacy = repairTarget ? `<button type="button" class="pl-menu-item" data-action="player-legacy-rtl"
@@ -1474,7 +1551,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       (reading?.launcher() || explanation(reading || video.mediaKeys ?
         "Second captions are unavailable for protected video. Use the main subtitle track." :
         "Second captions are unavailable for this profile. Use the main subtitle track.")) +
-      legacy + timing.groupMarkup(anyShowing) +
+      legacy + preview + timing.groupMarkup(anyShowing) +
       (ctx.privatePlayback ? explanation("Private playback uses your saved subtitle style. Timing changes stay in this player.") :
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
@@ -1490,7 +1567,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       subsMenu.querySelectorAll<HTMLButtonElement>('[data-action="player-subsize"],[data-action="player-subbg"]')
         .forEach(button => { button.disabled = true; });
     }
-    if (!timing.afterRender()) refocus(subsMenu, focused);
+    if (lostPreview && canReturn()) subsMenu.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+    else if (!timing.afterRender()) refocus(subsMenu, focused);
   };
   // The subtitle Timing group and its tools: drawn in the Subtitles menu, plus the ear bar of their own.
   const timing = createTimingSurfaces({
@@ -1525,7 +1603,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     clearRepair();
     trackChanged();
   };
-  for (const event of ["emptied", "loadstart", "durationchange"]) onMedia(event, timing.clearMatches);
+  onMedia("vortx:scene-mask", () => { if (cuePreview) closePreview(); });
+  const hidePreview = () => { if (cuePreview && document.hidden) closePreview(); };
+  document.addEventListener("visibilitychange", hidePreview);
+  for (const event of ["encrypted", "waitingforkey", "webkitneedkey"]) onMedia(event, () => {
+    protectedCues = true;
+    trackChanged();
+  });
+  for (const event of ["emptied", "loadstart", "durationchange", "error", "ended"]) onMedia(event, () => {
+    if (event !== "error" && event !== "ended") timing.clearMatches();
+    if (cuePreview) closePreview();
+  });
   const offRepair = onSessionAuthority(retireRepair);
   window.addEventListener?.("vortx:profile-changed", retireRepair);
   window.addEventListener?.("vortx:addons-changed", trackChanged);
@@ -1539,6 +1627,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     buildSettingsMenu();
     settingsMenu.hidden = false;
     openMenu = "settings";
+    mini?.refresh();
     menuBack = back ?? (() => {
       const quick = shortcut && stage.querySelector<HTMLElement>(`[data-quick="${shortcut}"]`);
       (quick && !quick.closest("[hidden], [disabled]") ? quick : actions.more).focus();
@@ -1687,6 +1776,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       closeMenus(false);
       return true;
     }
+    if (openMenu === "subs" && cuePreview) { closePreview(); return true; }
     if (openMenu === "subs" && reading?.back()) return true;
     if (timing.escape()) return true;
     if (!openMenu) return dismissUpcoming("back") || cancelCountdown() || !!ctx.dismissAdvisory?.();
@@ -1703,6 +1793,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
     if (e.defaultPrevented) return;
+    if (mini?.active()) {
+      if (e.key === "Escape" && !editingKey(e) && !e.altKey && !e.ctrlKey && !e.metaKey &&
+          !document.querySelector("dialog[open], [aria-modal=true]:not([hidden])")) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat) mini.expand();
+      }
+      return;
+    }
     const field = e.target instanceof HTMLElement && e.target.matches("input[data-scene]") &&
       !e.isComposing && ["ArrowUp", "ArrowDown", "Escape"].includes(e.key) && settingsMenu.contains(e.target);
     if (editingKey(e) && !field) return;
@@ -1890,6 +1989,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       const kind = action === "player-moment-add" ? "add" : action === "player-moment-remove" ? "remove" : "seek";
       const success = shownMoments.act(kind, Number(value));
       if (success && kind === "seek") {
+        replay?.stopManual();
         closeMenus();
         $("pl-settings-btn")?.focus();
         return;
@@ -1920,6 +2020,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       buildSettingsMenu();
     } else if (action === "player-speed") {
       if (openMenu === "settings" && settingsMenu.contains(btn) && !btn.hasAttribute("disabled")) chooseSpeed(value);
+    } else if (action === "player-cue-preview") {
+      if (openMenu === "subs" && !subsMenu.hidden && subsMenu.contains(btn) && !cuePreview) openPreview();
     } else if (action === "player-reading") {
       if (openMenu === "subs" && subsMenu.contains(btn) && !btn.hasAttribute("disabled")) reading?.click(value);
     } else if (action === "player-legacy-rtl") {
@@ -2111,7 +2213,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let tapTimer = 0;
   const seekBy = (delta: number) => {
     if (!onDemand() || !canGesture() || !Number.isFinite(delta)) return;
-    video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + delta));
+    manualSeek(Math.min(video.duration, Math.max(0, video.currentTime + delta)));
     flash(delta < 0 ? `« ${Math.abs(delta)}s` : `${delta}s »`);
   };
   stage.addEventListener("click", (e) => {
@@ -2154,6 +2256,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- auto-hide ----
   const show = () => {
+    if (mini?.active()) return;
     if (stage.classList.contains("pl-hidden")) {
       stage.classList.remove("pl-hidden");
       renderer.controlsChanged();
@@ -2321,7 +2424,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
   }
   const routeSound = () => sound.current() ? sound.refresh() : refreshSound();
-  const zoomOutput = observeOutput(video, () => { postPlay?.dismiss(); resetZoom(); tuning?.reset(); replay?.refresh(); refreshStationOutput(); routeSound(); });
+  const zoomOutput = observeOutput(video, () => { postPlay?.dismiss(); resetZoom(); tuning?.reset(); replay?.refresh(); refreshStationOutput(); routeSound(); mini?.refresh(); });
   onMedia("webkitcurrentplaybacktargetiswirelesschanged", routeSound);
   onMedia("loadedmetadata", sound.refresh);
   onMedia("play", sound.refresh);
@@ -2334,8 +2437,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       skipSegments.some(s => s.kind === "credits" && video.currentTime >= s.start && video.currentTime < s.end)),
     () => { closeMenus(); actions.more.focus(); }, flash) : undefined;
   const refreshReplay = (event: Event) => replay?.refresh(event.type);
-  const replayTrackEvents = ["change", "removetrack"];
+  const replayTrackEvents = ["change", "addtrack", "removetrack"];
   if (replay) {
+    document.addEventListener("visibilitychange", refreshReplay);
     for (const event of ["timeupdate", "progress", "seeking", "seeked", "play", "pause", "volumechange", "durationchange",
       "loadeddata", "ended", "emptied", "loadstart", "error"]) onMedia(event, refreshReplay);
     for (const event of replayTrackEvents) video.textTracks?.addEventListener?.(event, refreshReplay);
@@ -2356,6 +2460,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   }
   const scenes = ctx.scene && ctx.replay && !ctx.privatePlayback && !ctx.live ?
     mountSceneCare(video, settingsMenu, ctx.scene.identity, {
+      beforeSkip: replay?.stopManual,
       changed: () => frames?.clear(),
       current: () => !replayRetired && mounted() && onDemand() && !!ctx.replay?.current(),
       automatic: () => previewTime === null && scrubPointer === null && !pinch && !holdFrom && !openMenu &&
@@ -2534,7 +2639,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       onDemand() && press.swipe.src === video.src && press.swipe.duration === video.duration &&
       !video.seeking && !video.ended && touchSeek.hasPointerCapture?.(press.id) !== false ? previewTime : null;
     endHold();
-    if (commit !== null) video.currentTime = commit;
+    if (commit !== null) manualSeek(commit);
   };
   const focusChanged = (e: FocusEvent) => { if (e.target !== stage) endHold(); };
   stage.addEventListener("pointerdown", onHoldDown);
@@ -2594,7 +2699,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     seekWheel = total;
     if (step !== 0 && Number.isFinite(video.duration)) {
       cancelSeek();
-      video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + step * ctx.skipStep));
+      manualSeek(Math.min(video.duration, Math.max(0, video.currentTime + step * ctx.skipStep)));
     }
     show();
   };
@@ -2748,6 +2853,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!disposed && !wasReady && !speedReady && openMenu === "settings" && !speed.current()) buildSettingsMenu();
   };
   const retireViewer = () => {
+    mini?.revoke();
+    if (disposed) return;
     tuning?.retire();
     frames?.retire();
     // A temporary viewer can still change speed. Repeat and borrowed captions belong
@@ -2762,6 +2869,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     refreshSpeed();
   };
   const refreshViewer = (event: StorageEvent) => {
+    if (ctx.replay?.rewind) replay?.refresh("storage");
     if (event.key === choiceViewer?.key) frames?.clear();
     if (event.key === "vortx.web.settings.v1") frames?.hide();
     reading?.storage(event);
@@ -2849,7 +2957,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // Identity only, polled once a frame. Check the viewer and source at the actual press below.
   const gamepadTarget = () => {
-    if (disposed || !stage.isConnected || video.isConnected === false || document.hidden ||
+    if (disposed || mini?.active() || !stage.isConnected || video.isConnected === false || document.hidden ||
         previewTime !== null || scrubPointer !== null || holdFrom || pinch || heldRate !== null) return null;
     if (seasonDialog) return seasonDialog.panel;
     if (postPlay) return postPlay.root;
@@ -2894,6 +3002,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       upcoming.buttons[0].focus();
       return true;
     }
+    if (root === subsMenu && cuePreview && (action === "moveLeft" || action === "moveRight"))
+      return cuePreview.adjust(move);
     if (root === settingsMenu && (action === "moveLeft" || action === "moveRight") &&
         tuning?.adjust(document.activeElement, move)) return true;
     if (move || action === "select") {
@@ -2919,7 +3029,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (seek) {
       const delta = ctx.skipStep * multiplier;
       if (!Number.isFinite(delta) || delta <= 0) return false;
-      video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + (action === "seekForward" ? delta : -delta)));
+      manualSeek(Math.max(0, Math.min(video.duration, video.currentTime + (action === "seekForward" ? delta : -delta))));
       return true;
     }
     if (action !== "previous" && action !== "next") return false;
@@ -2947,7 +3057,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       hasPreviousEpisode: false, hasNextEpisode: !!ctx.hasNextEpisode && !!ctx.onNextEpisode,
     });
     if (target.kind === "none") return false;
-    if (target.kind === "chapter") video.currentTime = target.seconds;
+    if (target.kind === "chapter") skipTo(target.seconds);
     else ctx.onNextEpisode?.();
     return true;
   };
@@ -2963,6 +3073,30 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       else if (action !== "none") gamepad({ action, multiplier: 1, repeat: false });
     });
   shortcuts?.bindPad(stage);
+
+  const displayViewer = ctx.display && !ctx.privatePlayback && !ctx.live && viewerLocal("player-display");
+  if (ctx.display && displayViewer) {
+    mini = mountMiniPlayer(host, video, ctx.display, {
+      icon, notice: flash, toggle: togglePlay,
+      windowMenu: current => playerWindow(false, current),
+      current: () => ownsVideo() && displayViewer.current(),
+      local: () => zoomOutput.local() && !remoteSound(video),
+      interactive: () => !stillWatching.isPrompting() && !timing.earOpen() && !browser?.panel() &&
+        !problem?.panel() && !info && !postPlay && !seasonDialog && actions.panel.hidden &&
+        (!openMenu || openMenu === "settings") && previewTime === null && !pinch && !holdFrom,
+      enter() {
+        closeMenus(false);
+        shortcuts?.cancel();
+        hideNow();
+        upcoming?.clear();
+      },
+      restore() {
+        stage.focus({ preventScroll: true });
+        show();
+        renderStay();
+      },
+    });
+  } else video.disablePictureInPicture = true;
 
   // initial paint
   syncSpeed();
@@ -3076,6 +3210,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     dispose() {
       disposed = true;
+      dropPreview();
+      document.removeEventListener("visibilitychange", hidePreview);
+      mini?.dispose();
       upcoming?.dispose();
       document.removeEventListener("visibilitychange", renderStay);
       sound.dispose();
@@ -3118,6 +3255,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       titleSkips?.dispose();
       scenes?.dispose();
       replay?.dispose();
+      document.removeEventListener("visibilitychange", refreshReplay);
       for (const event of replayTrackEvents) video.textTracks?.removeEventListener?.(event, refreshReplay);
       zoomOutput.dispose();
       for (const event of zoomTrackEvents) video.textTracks?.removeEventListener?.(event, checkZoomOutput);

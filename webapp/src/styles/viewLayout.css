@@ -1,0 +1,209 @@
+/* Settings can always reach these controls, even if Appearance is hidden. */
+.settings-view-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+.settings-view-heading .settings-title { margin: 0; }
+.settings-page [data-view] {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#simple-view-preview {
+  background: var(--surface);
+  padding: var(--space-md);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#simple-view-preview p { margin: .65rem 0; color: var(--muted); }
+#simple-view-preview .settings-search-tools { margin-top: 1rem; }
+[data-view-status] { line-height: 1.4; color: var(--muted); }
+[data-view-status]:empty { display: none; }
+
+/* Static colour washes over the viewer's own canvas. Leave the player and artwork untouched. */
+:root[data-view-gradient="dusk"] { --view-wash: #230f2d; --view-edge: #25100a; }
+:root[data-view-gradient="ocean"] { --view-wash: #031a25; --view-edge: #0a143a; }
+:root[data-view-gradient] #app,
+:root[data-view-gradient] #detail-host {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(ellipse at 5% 0%, var(--view-wash), transparent 70%),
+    radial-gradient(ellipse at 98% 20%, var(--view-edge), transparent 72%);
+  background-size: 100% 60rem;
+  background-repeat: no-repeat;
+}
+:root[data-view-gradient] #detail-host {
+  background-size: 100% 100%;
+  background-image: radial-gradient(ellipse at right bottom, var(--view-wash), transparent 66%);
+}
+:root[data-solid-canvas="true"] #app, :root[data-solid-canvas="true"] #detail-host {
+  background: var(--bg);
+}
+@media (prefers-contrast: more), (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  :root[data-view-gradient] #app, :root[data-view-gradient] #detail-host { background-image: none; }
+}
+
+:root[data-view-font="rounded"] { --view-font: ui-rounded, "SF Pro Rounded", "Arial Rounded MT Bold", "Trebuchet MS", system-ui, sans-serif; }
+:root[data-view-font="serif"] { --view-font: Georgia, "New York", "Times New Roman", serif; }
+:root[data-view-font] .content, :root[data-view-font] .detail-overlay, :root[data-view-font] .tabbar {
+  --font: var(--view-font);
+  --serif: var(--view-font);
+  font-family: var(--font);
+}
+:root[data-view-font] .settings-select, :root[data-view-font] .field,
+:root[data-view-font] .library-head select, :root[data-view-font] .search-input { font-family: var(--view-font); }
+
+/* Roomier controls honour the text multiplier and each catalogue's poster proportions. */
+:root[data-view-size="comfortable"] :is(.content, .detail-overlay)
+:is(.chip, .btn-primary, .seg, .profile-chip, .field, .search-input, .board-unhide, .rail-hide, .back, .settings-select, .library-head select) {
+  min-height: max(50px, 2.35rem);
+  min-width: min(50px, 100%);
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:root[data-view-size="comfortable"] :is(.settings-row-sub, .settings-scope, .settings-footer, .seg, .board-unhide,
+  .poster-name, .library-head select, .search-input, .detail-body .desc, .detail-body .credits) {
+  font-size: 1rem;
+  line-height: 1.45;
+}
+:root[data-view-size="comfortable"] .rail-title { font-size: 1.3rem; }
+:root[data-view-size="comfortable"] .settings-row { padding-block: max(1.3rem, var(--space-md)); }
+:root[data-view-size="comfortable"] .settings-page { max-width: max(760px, 42rem); }
+:root[data-view-size="comfortable"] .rail-head,
+:root[data-view-size="comfortable"] .search-form { flex-wrap: wrap; }
+:root[data-view-size="comfortable"] .search-input { flex-basis: min(13rem, 100%); }
+:root[data-view-size="comfortable"] .settings-row-control,
+:root[data-view-size="comfortable"] .featured-actions { gap: var(--space-sm); }
+
+/* TV chrome keeps the original title-safe area unless the viewer needs larger insets. */
+.tv[data-view-margin="extra"] {
+  --space-page: 7vw;
+  --space-edge: 7vw;
+  --view-inset: 7vh;
+}
+.tv[data-view-margin="extra"] .brandbar { top: var(--view-inset); height: var(--brandbar-h); }
+.tv[data-view-margin="extra"] .content { padding-top: calc(var(--brandbar-h) + 9vh); }
+.tv[data-view-margin="extra"] .tabbar { bottom: var(--view-inset); max-width: 86vw; }
+.tv[data-view-margin="extra"] .content, .tv[data-view-margin="extra"] .detail-body {
+  padding-bottom: calc(var(--tabbar-h) + 10vh);
+}
+.tv[data-view-margin="extra"] .back { top: calc(var(--brandbar-h) + 9vh); }
+
+/* The same tabs move above the main landmark. On narrow screens the Home tab doubles as the brand link.
+   A horizontally scrollable row keeps full labels reachable at large text sizes. */
+:root[data-view-nav="top"] {
+  --view-inset: env(safe-area-inset-top, 0px);
+  --view-nav-h: max(60px, 3.2rem);
+  --brandbar-h: calc(var(--view-nav-h) + var(--view-inset) + 10px);
+  --tabbar-h: 0px;
+  scroll-padding-top: var(--brandbar-h);
+}
+:root.tv[data-view-nav="top"]:not([data-view-margin="extra"]) {
+  --view-inset: 5vh;
+  --space-page: 5vw;
+  --space-edge: 5vw;
+}
+:root.tv[data-view-nav="top"][data-view-margin="extra"] { --view-inset: 7vh; }
+:root[data-view-nav="top"] .brandbar {
+  top: 0;
+  height: var(--brandbar-h);
+  padding-top: var(--view-inset);
+  padding-bottom: 10px;
+}
+:root[data-view-nav="top"] .tabbar {
+  top: var(--view-inset);
+  left: calc(var(--space-page) + 7rem);
+  right: var(--space-page);
+  bottom: auto;
+  transform: none;
+  z-index: 17;
+  width: auto;
+  max-width: none;
+  height: var(--view-nav-h);
+  padding: 7px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-padding-inline: 7px;
+  background: var(--bg);
+}
+:root[data-view-nav="top"] .tabbar::-webkit-scrollbar { display: none; }
+:root[data-view-nav="top"] .tab {
+  flex: 1 0 auto;
+  flex-flow: row nowrap;
+  min-width: 44px;
+  min-height: 44px;
+  padding: .28rem .55rem;
+  font-size: .9rem;
+  scroll-margin: 0;
+}
+:root[data-view-nav="top"] .content { padding-top: var(--brandbar-h); }
+:root[data-view-nav="top"] .detail-overlay { scroll-padding-top: var(--brandbar-h); }
+:root[data-view-nav="top"] .back { top: calc(var(--brandbar-h) + .5rem); }
+:root[data-view-nav="top"] .featured { margin-top: 0; }
+@media (max-width: 900px) {
+  :root[data-view-nav="top"] .brandbar { display: none; }
+  :root[data-view-nav="top"] .tabbar {
+    left: env(safe-area-inset-left, 0px);
+    right: env(safe-area-inset-right, 0px);
+    border-radius: 0;
+  }
+}
+@media (max-width: 760px) {
+  :root[data-view-nav="top"] .tab {
+    flex-direction: column;
+    font-size: .72rem;
+    padding: 0 .3rem;
+  }
+  :root[data-view-nav="top"] .tab span { max-width: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tv, .tv .rail { scroll-behavior: auto; }
+  .tv .poster:focus { transform: none; }
+}
+
+/* When a device exposes two side-by-side panes, keep navigation in the first pane
+   and reading, editing and title details in the second. A single pane uses the normal layout. */
+@media (horizontal-viewport-segments: 2) {
+  :root {
+    --pane-edge: env(viewport-segment-right 0 0, 49vw);
+    --pane-start: env(viewport-segment-left 1 0, 51vw);
+    --space-page: clamp(16px, 2.5vw, 32px);
+    --space-edge: var(--space-page);
+  }
+  #app .brandbar { display: flex; width: var(--pane-edge); }
+  #app .tabbar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: .5rem;
+    left: var(--space-page);
+    right: auto;
+    bottom: var(--space-page);
+    transform: none;
+    width: calc(var(--pane-edge) - 2 * var(--space-page));
+    height: auto;
+    max-height: calc(100vh - var(--brandbar-h) - 2 * var(--space-page));
+    overflow: auto;
+    padding: .5rem;
+    border-radius: var(--radius-card);
+  }
+  :root[data-view-nav="top"] #app .tabbar { top: var(--brandbar-h); bottom: auto; }
+  #app .tabbar .tab {
+    flex-direction: column;
+    font-size: .9rem;
+    padding: .45rem .15rem;
+    white-space: normal;
+  }
+  #app .tabbar .tab span { white-space: normal; overflow-wrap: anywhere; }
+  #app .content { margin-left: var(--pane-start); padding-block: var(--space-page); min-width: 0; }
+  #app .featured { margin-top: 0; }
+  #app .detail-overlay { left: var(--pane-start); }
+  #app .settings-row { flex-direction: column; align-items: start; }
+  #app .settings-row-control { align-self: stretch; }
+  #app .search-form, #app .rail-head { flex-wrap: wrap; }
+  #app .search-input { min-width: 0; flex-basis: min(100%, 12rem); }
+}

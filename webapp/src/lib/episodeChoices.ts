@@ -31,6 +31,10 @@ function decode(text: string | null): Choices | null {
   } catch { return null; }
 }
 
+export function episodeLabelIdentity(id: string, video: Video) {
+  return canonicalJSONHashSync([id, video.id, video.season, video.episode], "episode-label-v1");
+}
+
 /** A snapshot belongs to a single viewer and a single revision. No title, URL, raw ID,
  *  progress or account document is stored. A failed read never hides an episode. */
 export function episodeChoices(profile: Pick<Profile, "id" | "nativeBinding" | "kids" | "restricted">) {
@@ -72,7 +76,7 @@ export function episodeChoices(profile: Pick<Profile, "id" | "nativeBinding" | "
   function series(id: string, videos: Video[], live: WeakSet<Video>, ambiguous: Set<string>) {
     const prefix = canonicalJSONHashSync(id, "episode-series-v1") + ":";
     const address = (v: Video) => prefix + v.season + ":" + v.episode;
-    const identity = (v: Video) => canonicalJSONHashSync([id, v.id, v.season, v.episode], "episode-label-v1");
+    const identity = (v: Video) => episodeLabelIdentity(id, v);
     const admitted = new Set(videos);
     const canMark = (v: Video) => !!value && admitted.has(v) && !live.has(v) && !ambiguous.has(v.id) &&
       !!v.id && Number.isSafeInteger(v.season) && v.season! > 0 && v.season! <= MAX_SEASON &&
@@ -94,7 +98,11 @@ export function episodeChoices(profile: Pick<Profile, "id" | "nativeBinding" | "
     }
     return { current, kind, mark, canMark, applies, toggle, flags };
   }
-  return { flags, current, invalid: !value, hasEdits: !value || edited(value), toggle, series, reset: () => save(empty()) };
+  function hidden(id: string, season: number, episode: number, identity: string) {
+    const mark = flags.marks[canonicalJSONHashSync(id, "episode-series-v1") + ":" + season + ":" + episode];
+    return !!mark && mark[0] === identity && flags[mark[1]].hide;
+  }
+  return { flags, current, hidden, invalid: !value, hasEdits: !value || edited(value), toggle, series, reset: () => save(empty()) };
 }
 
 export type EpisodeChoices = NonNullable<ReturnType<typeof episodeChoices>>;

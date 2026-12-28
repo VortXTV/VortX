@@ -1808,3 +1808,95 @@ test("Usenet format preview changes only fictional fields, never contacts a prov
   renderSettings(host);
   assert.equal(action("usenet-preview"), null);
 });
+
+test("About shows local web release notes, searchable update advice and the web package version", async t => {
+  const { default: web } = await import("../../package.json", { with: { type: "json" } });
+  const previousFetch = globalThis.fetch, requests = [];
+  globalThis.fetch = url => { requests.push(url); throw Error("offline"); };
+  const key = "vortx.web.updates";
+  t.after(() => { globalThis.fetch = previousFetch; values.delete(key); });
+  values.set(key, JSON.stringify({ beta: true, version: "99.9.9", notes: "<img>", url: "https://invalid.test/" }));
+  const before = new Map(values);
+  renderSettings(host);
+  const about = get('[data-section="about"]');
+  assert.ok(about.textContent.includes("Web client version"));
+  assert.ok(about.textContent.includes(web.version));
+  assert.match(about.textContent, /Reload this page/);
+  assert.match(about.textContent, /Update alerts are unavailable here/);
+  assert.match(about.textContent, /Match a line I heard/);
+  assert.match(about.textContent, /source type/i);
+  assert.doesNotMatch(about.textContent, /99\.9\.9|invalid\.test|beta|up to date|update available/i);
+  assert.equal(about.querySelector("button,select,input,img"), null);
+  for (const term of ["release notes", "updates", "update notifications", "changelog", "what’s new", "version"]) {
+    apply(term);
+    assert.ok(visible().includes("About"), term);
+    search().dispatchEvent(keydown("Enter"));
+    assert.equal(document.activeElement.closest(".settings-section"), about);
+    assert.equal(document.activeElement.dataset.action, undefined);
+  }
+  assert.deepEqual(values, before);
+  assert.deepEqual(requests, []);
+});
+
+test("TV navigation can focus the update guidance without confusing a TV browser with a package", () => {
+  document.documentElement.classList.add("tv");
+  renderSettings(host);
+  const panel = get('[data-section="about"] [role="group"][tabindex="0"]');
+  assert.ok(panel);
+  panel.focus();
+  assert.equal(document.activeElement, panel);
+  assert.match(panel.textContent, /Reload this page/);
+  assert.match(panel.textContent, /Web release notes/);
+});
+
+test("checking for update advice keeps existing episode alert consent and requests no new permission", t => {
+  const before = new Map(values), prompts = [];
+  t.after(() => {
+    delete window.Notification;
+    values.clear();
+    for (const [key, value] of before) values.set(key, value);
+  });
+  window.Notification = { permission: "default", requestPermission: () => { prompts.push("episode alerts"); } };
+  renderSettings(host);
+  assert.equal(action("toggle-alerts").getAttribute("aria-checked"), "false");
+  action("toggle-alerts").click();
+  assert.equal(action("toggle-alerts").getAttribute("aria-checked"), "true");
+  const optedIn = new Map(values);
+  apply("update alerts");
+  assert.deepEqual(visible(), ["About"]);
+  renderSettings(host);
+  assert.equal(action("toggle-alerts").getAttribute("aria-checked"), "true");
+  assert.deepEqual(values, optedIn);
+  assert.deepEqual(prompts, ["episode alerts"]);
+});
+
+test("a hosted desktop shows separate package advice without probing the native bridge", t => {
+  const location = globalThis.location, calls = [];
+  t.after(() => { globalThis.location = location; delete globalThis.__TAURI__; });
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  globalThis.__TAURI__ = { core: { invoke: command => calls.push(command) } };
+  renderSettings(host);
+  const about = get('[data-section="about"]').textContent;
+  assert.match(about, /Web client version/);
+  assert.match(about, /desktop app/);
+  assert.match(about, /installed apps/);
+  assert.doesNotMatch(about, /Reload this page|TV package/);
+  assert.deepEqual(calls, []);
+});
+
+test("local release information follows the current web package after an update and rejects malformed metadata", async () => {
+  const { webReleaseInfo } = await import("../views/webReleaseInfo.ts");
+  for (const version of ["1.2.3", "1.2.4-beta.1", "1.2.4"]) {
+    const next = webReleaseInfo(version, "./", false);
+    assert.equal(next.version, version);
+    assert.match(next.updates, /Samsung Tizen/);
+    assert.match(next.updates, /LG webOS/);
+    assert.match(next.updates, /config\.xml/);
+    assert.match(next.updates, /appinfo\.json/);
+    assert.doesNotMatch(next.updates, /Reload|browser|desktop|up to date|update available/i);
+  }
+  for (const invalid of [null, false, {}, ["1.2.3"], "2.3", "1.2.3-b_ad", "01.2.3", "1.2.3\n<img>", "x".repeat(200),
+    { version: "4.0.0", channel: "stable", notes: "<script>", download: "https://invalid.test" }]) {
+    assert.equal(webReleaseInfo(invalid, "/", false).version, "Unavailable");
+  }
+});

@@ -526,6 +526,7 @@ mod child_supervisor {
 
 mod playback_contract;
 mod player;
+mod player_window;
 mod server;
 
 use serde::Serialize;
@@ -612,6 +613,7 @@ fn mpv_play(
         .map_err(|e| format!("resource dir unavailable: {e}"))?;
     let authority = server::authority();
     let wid = main_window_handle(&app);
+    player_window::stop(&app);
     let generation = player::play(
         &resource_dir,
         &url,
@@ -716,7 +718,8 @@ async fn mpv_choose_track(
 
 /// Stop playback and close the parked supervisor pipe; its direct mpv target is killed and reaped.
 #[tauri::command]
-fn mpv_stop() {
+fn mpv_stop(app: tauri::AppHandle) {
+    player_window::stop(&app);
     player::stop();
 }
 
@@ -785,7 +788,16 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                player_window::reload(webview.app_handle());
+            }
+        })
         .setup(|app| {
+            // A shell without window-level or menu support can still play normally.
+            let _ = player_window::install(app);
             // Start the in-process streaming server on loopback so torrent sources play. Its settings
             // and piece cache live in the OS cache dir.
             let data_dir = app
@@ -828,10 +840,11 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while running the VortX desktop app")
-        .run(|_app_handle, event| {
+        .run(|app_handle, event| {
             // Close the player's supervisor ownership pipe and stop the server on ordinary exit. Crash and
             // SIGKILL close the same OS handles automatically, so the helper kills and waits mpv.
             if let tauri::RunEvent::Exit = event {
+                player_window::stop(app_handle);
                 player::stop();
                 server::stop();
             }

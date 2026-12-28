@@ -609,6 +609,7 @@ struct TVPlayerView: View {
     @State private var audioTracks: [MPVTrack] = []
     @State private var readingSession: CaptionReadingSession?
     @State private var readingPanel: CaptionReadingSession?
+    @State private var cuePreview: SubtitleCuePreviewRequest?
     @State private var subtitleTracks: [MPVTrack] = []
     @State private var automaticInventory = TrackSelector.Inventory<PlayerLoadToken>()
     @State private var appliedAutoTracks = false       // auto-select audio/subtitle once per load
@@ -1164,6 +1165,7 @@ struct TVPlayerView: View {
     @Environment(\.offerPostPlay) private var offerPostPlay
     @State private var postPlayAccess: PostPlayAccess?
     @State private var playerBrowser: PlayerBrowseMenu?
+    @State private var floatingViewer = false
     @State private var failedEpisodeSources: FailedEpisodeSources?
     private static let episodeResolutionDeadlineSeconds = EpisodeResolutionBudget.maximumDuration
     // Bounded terminal (EOF) fallback (diag-22). When the EOF handler cannot advance or exit because the
@@ -1409,6 +1411,7 @@ struct TVPlayerView: View {
 
             if downloadedPlayback == nil || downloadMountAdmitted {
                 playerSurface
+                    .modifier(MiniPlayerSurface(docked: playerBrowser?.mini != nil, remote: true))
                     .environment(\.captionTransportHeight,
                                  showInfo && !showOptions && !loadFailed ? captionTransportHeight : 0)
             }
@@ -1421,6 +1424,7 @@ struct TVPlayerView: View {
                         self.readingSession = nil
                     }
                 }
+                .modifier(MiniPlayerSurface(docked: playerBrowser?.mini != nil, remote: true, fullBleed: false))
                 .onValueChange(of: subtitleTracks) { _ in readingSession.refresh(language: readingLanguage) }
                 .onValueChange(of: subtitlePresentationEpoch) { _ in readingSession.playback.clearLine() }
             }
@@ -1499,7 +1503,10 @@ struct TVPlayerView: View {
             }
             if showInfo && !showOptions && !loadFailed { controlBar }
             if showOptions && panelKind == .episodes, let snapshot = playerBrowser {
-                PlayerBrowserView(snapshot: snapshot, menu: $playerBrowser, activate: activatePlayerCard, close: closePlayerBrowser)
+                PlayerBrowserView(snapshot: snapshot, menu: $playerBrowser, activate: activatePlayerCard,
+                                  close: closePlayerBrowser, paused: isPaused, validMini: {
+                                      playerBrowser?.id == snapshot.id && miniPlayerCurrent
+                                  })
                     .transition(PlayerBrowserView.transition(reduceMotion: accessibilityReduceMotion))
                     .zIndex(1)
             } else if showOptions, panelKind == .stationHUD, let station = stationSession {
@@ -1796,7 +1803,13 @@ struct TVPlayerView: View {
             if lastButton == .partyChat { lastButton = fallback }
         }
         .playerSoundClock(phase: watchPartyScenePhase) { refreshPlayerSound() }
+        .background {
+            MiniPlayerBoundaries(player: coordinator.player, changed: refreshFloatingPlayback,
+                                 routeLost: retireFloatingPlayback)
+        }
+        .onValueChange(of: floatingAccess(checkViewer: false).allowed) { _ in refreshFloatingPlayback() }
         .onChange(of: watchPartyScenePhase) { _, phase in
+            if phase == .background, playerBrowser?.mini != nil { closePlayerBrowser() }
             if phase != .active {
                 liveWatch?.suspend()
                 subtitleTransfer.cancel()
@@ -1864,6 +1877,7 @@ struct TVPlayerView: View {
                 current: { readingSession === session && session.matches(captionReadingScope) })
                 .vortxDialogSurface()
         }
+        .sheet(item: $cuePreview) { SubtitleCuePreviewPanel(request: $0).vortxDialogSurface() }
         .sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0).vortxDialogSurface() }
         .sheet(item: $seasonSubtitles.review) { SeasonSubtitleEditor(review: $0).vortxDialogSurface() }
         .onReceive(NotificationCenter.default.publisher(for: DownloadSubtitleFile.changed)) { _ in
@@ -3449,6 +3463,7 @@ struct TVPlayerView: View {
         case MPVProperty.duration:
             if let d = data as? Double {
                 if d != duration || !d.isFinite || d <= 0 { watchedDwell.reset() }
+                replayTools.durationChanged(d)
                 duration = d
                 retireUnusableSkipLookupDuration(loadToken: loadToken, durationSeconds: d)
                 maybeResume(); refreshSkipSegments(); fetchSkipTimestamps(); fetchAddonSubtitles()
@@ -3840,7 +3855,8 @@ struct TVPlayerView: View {
         }
         if action == .playPause {
             // Keep the TV's Play/Pause behavior for the idle prompt and playback failure.
-            guard !showOptions || panelKind == .replay, !showStreamQR, !refinding else { return false }
+            guard !showOptions || panelKind == .replay || playerBrowser?.mini != nil,
+                  !showStreamQR, !refinding else { return false }
             if !isRepeat { handlePress(.playPause) }
             return true
         }
@@ -3891,7 +3907,7 @@ struct TVPlayerView: View {
     /// When a keyboard or controller command may act: playback has started and nothing else has the remote.
     /// `withPanel` lets a controller's panel buttons act over an open panel, to move on from it or close it.
     private var playerEditorPresented: Bool {
-        readingPanel != nil || sceneCareEditor != nil || seasonSubtitles.review != nil
+        readingPanel != nil || cuePreview != nil || sceneCareEditor != nil || seasonSubtitles.review != nil
     }
 
     private func acceptsPlayerCommand(withPanel: Bool = false) -> Bool {
@@ -4041,13 +4057,15 @@ struct TVPlayerView: View {
         }
         if showOptions, panelKind == .episodes, let menu = playerBrowser {
             guard menu.matches(curMeta, episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
-                  mayBrowsePlayer else { closePlayerBrowser(); return }
+                  mayBrowsePlayer, menu.mini == nil || miniPlayerCurrent else { closePlayerBrowser(); return }
             switch type {
             case .menu:
                 if playerBrowser?.policy.clearEpisodeNavigation(focusEpisode: true) != true { stepBackPanel() }
             case .select:
                 if let cell = menu.policy.focus { activatePlayerCard(menu.id, cell) }
-            case .playPause: toggle()
+            case .playPause:
+                if menu.mini != nil { activatePlayerCard(menu.id, .init(row: .mini, index: MiniPlayerAction.playPause.rawValue)) }
+                else { toggle() }
             case .leftArrow, .rightArrow, .upArrow, .downArrow:
                 let dx = type == .leftArrow ? -1 : type == .rightArrow ? 1 : 0
                 let dy = type == .upArrow ? -1 : type == .downArrow ? 1 : 0
@@ -5046,15 +5064,25 @@ struct TVPlayerView: View {
         case .queue:
             return playbackQueueRows
         case .queueItem:
+            let queue = PlaybackTitleQueue.shared
             guard let id = queueSelectedEntryID,
-                  let entry = PlaybackTitleQueue.shared.upcoming.first(where: { $0.id == id }) else {
+                  let target = queue.capturePlaylistImportTarget(),
+                  let entry = queue.upcoming.first(where: { $0.id == id }) else {
                 return [OptionRow(label: "This queued item is no longer available", isHeader: true)]
+            }
+            guard queue.permitsPlaylistCandidates([entry.candidate]) else {
+                return [OptionRow(label: String(localized: "Unavailable title"), isHeader: true),
+                        OptionRow(label: "Remove") { queue.remove(id, target: target); openPanel(.queue) }]
             }
             return [
                 OptionRow(label: entry.candidate.title, detail: entry.candidate.episodeLabel ?? "", isHeader: true),
-                OptionRow(label: "Move up") { PlaybackTitleQueue.shared.move(id, by: -1) },
-                OptionRow(label: "Move down") { PlaybackTitleQueue.shared.move(id, by: 1) },
-                OptionRow(label: "Remove") { PlaybackTitleQueue.shared.remove(id); openPanel(.queue) }
+                OptionRow(label: String(localized: "Play next"), isEnabled: queue.upcoming.first?.id != id) {
+                    queue.makeNext(id, target: target)
+                    openPanel(.queue)
+                },
+                OptionRow(label: "Move up") { queue.move(id, by: -1, target: target) },
+                OptionRow(label: "Move down") { queue.move(id, by: 1, target: target) },
+                OptionRow(label: "Remove") { queue.remove(id, target: target); openPanel(.queue) }
             ]
         case .audio:
             let viewer = playbackMutationTarget
@@ -6158,7 +6186,7 @@ struct TVPlayerView: View {
             return nil
             #endif
         }
-        if !state.isActive, activeNativeLease != nil || !allowsPictureInPictureInput(curURL ?? url, hint: curHint ?? sourceHint) {
+        if !state.isActive, !mayFloatPlayback || activeNativeLease != nil || !allowsPictureInPictureInput(curURL ?? url, hint: curHint ?? sourceHint) {
             return nil
         }
         guard let command = state.isActive ? state.requestStop() : state.requestStart() else { return nil }
@@ -6273,6 +6301,15 @@ struct TVPlayerView: View {
         rows.append(contentsOf: moreControlRows(more))
         if isEpisodePlaybackContext {
             rows.append(OptionRow(label: "Episode list & refresh  ›") { openPanel(.episodes) })
+        }
+        if let dock = miniPlayerOwner(checkViewer: true) {
+            rows.append(OptionRow(accessibilityID: "player.mini", label: String(localized: "Mini player")) {
+                guard showOptions, panelKind == .playerSettings else { return }
+                if !openPlayerBrowser(dock: dock) {
+                    refreshPanelRowsPreservingAccessibilityFocus()
+                    showEngineNote(String(localized: "Mini player is unavailable for this video."))
+                }
+            })
         }
         if let row = pictureInPictureRow() { rows.append(row) }
         if canChooseLiveAlternative {
@@ -6476,6 +6513,8 @@ struct TVPlayerView: View {
                 if showOptions, panelKind == .subtitleSettings { refreshPanelRowsPreservingAccessibilityFocus() }
             }
             .onReceive(RecommendationFeedback.shared.$revision.dropFirst().receive(on: DispatchQueue.main)) { _ in
+                replayTools.revalidateRewindViewer()
+                if showOptions, panelKind == .replay { refreshPanelRowsPreservingAccessibilityFocus() }
                 reconcileSeekPreviewViewer()
             }
             .onReceive(NotificationCenter.default.publisher(for: SeekPreviewViewer.changed)) { _ in
@@ -6524,6 +6563,7 @@ struct TVPlayerView: View {
                          subtitleAlignmentPresentation == nil && pendingSubtitleReapply == nil,
                      busy: buffering || scrubbing || reconnecting || inFlightSeekTarget != nil ||
                          holdsSeekProgress(token) || postFrameResumeSeekWatchdogTarget != nil || !player.replayReady,
+                     allowsRewind: privatePlayback == nil,
                      preferences: { playbackTrackPreferences })
     }
 
@@ -6536,8 +6576,8 @@ struct TVPlayerView: View {
             return OptionRow(accessibilityID: "replay.\(action.rawValue)", label: item.label,
                              detail: item.detail, isSelected: item.selected) {
                 guard showOptions, panelKind == .replay, acceptsPlayerCommand(withPanel: true) else { return }
-                if action != .onMute { sceneCare.userChangedAudio() }
-                if let target = replayTools.perform(action, shown: shown, current: replayInput) {
+                if action != .onMute && action != .onRewind { sceneCare.userChangedAudio() }
+                if let target = replayTools.perform(action, shown: shown, current: replayInput, rewindRow: item) {
                     issueSeek(to: target, reason: "replay")
                     closePanel()
                 }
@@ -8004,8 +8044,56 @@ struct TVPlayerView: View {
         return rows[optionRow].skipField
     }
 
+    private func floatingAccess(checkViewer: Bool) -> MiniPlayerAccess {
+        let local = true
+        let ordinary = privatePlayback == nil && !isTrailer && !isCurrentLiveStream && liveNavigation == nil
+            && (curMeta?.type == "movie" || curMeta?.usesSeriesLifecycle == true)
+        let settled = !leftPlayback && !loadFailed && hasStartedPlaying && !switchingEpisode
+            && pendingAdvance == nil && supersededAdvance == nil && !hasUncommittedIssuedMedia
+            && avToMPVHandoff == nil && !avToMPVHandoffBlocked && engineSurfaceTransfer == nil
+            && callbackBelongsToCommittedMedia(committedLoadToken)
+        return .current(screen: progressUploadHoldToken, viewer: playbackMutationTarget, player: coordinator.player,
+                        ordinaryVideo: ordinary, local: local, settled: settled,
+                        party: partyLobby.connected || showWatchParty || watchPartyModel != nil || watchPartySleepHold,
+                        unrestricted: checkViewer ? MiniPlayerAccess.permitsViewer(playbackMutationTarget) : floatingViewer)
+    }
+
+    private var mayFloatPlayback: Bool {
+        watchPartyScenePhase == .active && floatingAccess(checkViewer: true).allowed
+    }
+
+    private func miniPlayerOwner(checkViewer: Bool) -> MiniPlayerOwner? {
+        guard !showPlaybackProblem, !showStats, !playerEditorPresented, !refinding else { return nil }
+        guard subtitleTiming.earTool == nil, !reconnecting, !scrubbing, !stillWatching,
+              watchPartyScenePhase != .background, mayBrowsePlayer else { return nil }
+        return floatingAccess(checkViewer: checkViewer).owner(screen: progressUploadHoldToken, viewer: playbackMutationTarget,
+            player: coordinator.player, source: sourceSwitchGeneration, episode: episodeSwitchGeneration)
+    }
+
+    private var miniPlayerCurrent: Bool {
+        guard let menu = playerBrowser, let original = menu.mini, menu.isCurrent else { return false }
+        return original.accepts(miniPlayerOwner(checkViewer: false), access: floatingAccess(checkViewer: true))
+    }
+
+    private func refreshFloatingPlayback() {
+        let allowed = MiniPlayerAccess.permitsViewer(playbackMutationTarget)
+        if floatingViewer != allowed { floatingViewer = allowed }
+        guard floatingAccess(checkViewer: true).allowed else {
+            retireFloatingPlayback()
+            return
+        }
+        reconcilePictureInPictureViewer()
+        if playerBrowser?.mini != nil, !miniPlayerCurrent { closePlayerBrowser() }
+    }
+
+    private func retireFloatingPlayback() {
+        if playerBrowser?.mini != nil { closePlayerBrowser() }
+        retirePictureInPictureForViewerChange(pickerOnly: true)
+    }
+
     private var browserExpired: Bool {
         guard let menu = playerBrowser else { return false }
+        if let visit = menu.mini, visit != miniPlayerOwner(checkViewer: false) { return true }
         return loadFailed || !showOptions || panelKind != .episodes || !mayBrowsePlayer ||
             !menu.matches(curMeta, episode: episodeSwitchGeneration, source: sourceSwitchGeneration)
     }
@@ -8020,7 +8108,8 @@ struct TVPlayerView: View {
     }
 
     @discardableResult
-    private func openPlayerBrowser(refreshing: Bool = false) -> Bool {
+    private func openPlayerBrowser(refreshing: Bool = false, dock: MiniPlayerOwner? = nil) -> Bool {
+        if let dock, watchPartyScenePhase != .active || dock != miniPlayerOwner(checkViewer: true) { return false }
         if refreshing && (playerBrowser == nil || browserExpired) { return false }
         guard mayBrowsePlayer, acceptsPlayerCommand(withPanel: refreshing || invokingPanelRow != nil), let meta = curMeta else { return false }
         let inventory = allEpisodes
@@ -8037,6 +8126,7 @@ struct TVPlayerView: View {
             canOpenTitles: choosePlayerTitle != nil && playbackQueueToken == nil,
             canShuffle: allowsWholeEpisodeChoices) else { return false }
         if refreshing, let previous = playerBrowser, !menu.restoreSelection(from: previous) { return false }
+        if let dock { menu.dock(dock) }
         if !refreshing {
             panelHistory.show(.episodes, from: showOptions ? panelKind : nil, invoking: invokingPanelRow, owner: panelOwner)
         }
@@ -8066,7 +8156,7 @@ struct TVPlayerView: View {
     private func closePlayerBrowser() {
         guard playerBrowser != nil else { return }
         panelHistory.reset()
-        withAnimation(PlayerBrowserView.animation(opening: false, reduceMotion: accessibilityReduceMotion || browserExpired)) {
+        withAnimation(PlayerBrowserView.animation(opening: false, reduceMotion: accessibilityReduceMotion || browserExpired || playerBrowser?.mini != nil)) {
             playerBrowser = nil
             showOptions = false
         }
@@ -8092,6 +8182,17 @@ struct TVPlayerView: View {
         guard mayBrowsePlayer, acceptsPlayerCommand(withPanel: true),
               playerBrowser?.matches(curMeta, episode: episodeSwitchGeneration, source: sourceSwitchGeneration) == true
         else { closePlayerBrowser(); return }
+        if let visit = playerBrowser?.mini {
+            guard watchPartyScenePhase == .active else { closePlayerBrowser(); return }
+            if cell.row == .mini, let action = MiniPlayerAction(rawValue: cell.index) {
+                if !visit.perform(action, current: miniPlayerOwner(checkViewer: false), access: floatingAccess(checkViewer: true),
+                                  restore: closePlayerBrowser, toggle: viewerToggle, close: { leavePlayback() }) {
+                    closePlayerBrowser()
+                }
+                return
+            }
+            guard miniPlayerCurrent else { closePlayerBrowser(); return }
+        }
         guard let pick = playerBrowser?.pick(cell) else { return }
         switch pick {
         case .current:
@@ -8268,7 +8369,8 @@ struct TVPlayerView: View {
                     selected: $0.isSelectable && $0.id == id,
                     forced: $0.forced,
                     unavailableReason: $0.unavailableReason,
-                    isAddedSubtitle: $0.isAddedSubtitle, hearingImpaired: $0.hearingImpaired, original: $0.original)
+                    isAddedSubtitle: $0.isAddedSubtitle, hearingImpaired: $0.hearingImpaired, original: $0.original,
+                    subtitleCodec: $0.subtitleCodec)
             }
         }
         if type == "audio" { audioTracks = remap(audioTracks) } else { subtitleTracks = remap(subtitleTracks) }
@@ -11889,6 +11991,7 @@ struct TVPlayerView: View {
     }
 
     private func selectPrimarySubtitleTrack(_ id: Int, language: String) {
+        if id < 0 { replayTools.rememberPrimary(replayInput) }
         invalidateSubtitleAlignmentPresentation()
         if let player = coordinator.player, let track = transferredSubtitle, track.owns(id, on: player) {
             userPickedSubtitle = true
@@ -12405,6 +12508,19 @@ struct TVPlayerView: View {
         bindSubtitleTiming()
         var rows: [OptionRow] = [OptionRow(label: SubtitleTimingContract.H_TIMING.text, isHeader: true)]
         let page = subtitleTiming.page()
+        if let player = coordinator.player,
+           let info = SubtitleTrackInspection.primary(subtitleTracks, secondary: player.secondarySubtitleID,
+                                                      aligned: player.alignedExternalSubtitle != nil) {
+            rows.append(OptionRow(accessibilityID: "timing.track", label: info.label, isHeader: true, isStatus: true))
+            rows.append(OptionRow(accessibilityID: "timing.capabilities",
+                                  label: info.capabilities(adjustable: page.rows.contains(.stepEarlierFine)),
+                                  isHeader: true, isStatus: true))
+        }
+        if privatePlayback == nil, let scope = subtitleTransferScope, let track = transferredSubtitle,
+           track.file.source.permitsUse(), let offset = subtitleTiming.viewerCueOffset(track.file.subtitleKey) {
+            rows.append(OptionRow(accessibilityID: "timing.preview", label: String(localized: "Preview local subtitles"),
+                                  detail: "›") { openCuePreview(track, scope: scope, offset: offset) })
+        }
         for line in page.lines { rows.append(timingStatusRow(line)) }
         if let visit = playerVideoVisit, subtitleTiming.acceptsDrift, page.rows.contains(.line) {
             if let offer = subtitleTiming.driftOffer {
@@ -12438,6 +12554,26 @@ struct TVPlayerView: View {
             }
         }
         return rows
+    }
+
+    /// The approved transfer carries its own physical load and viewer lifetime. No player URL is opened.
+    private func openCuePreview(_ track: TVTransferredSubtitle, scope: TransferScope, offset: Int64) {
+        let file = track.file, mask = sceneCare.captionMask
+        let current: @MainActor () -> Bool = {
+            privatePlayback == nil && scope == subtitleTransferScope && transferredSubtitle === track &&
+                file.source.permitsUse() && subtitleLoadingURL == nil && subtitleAlignmentPresentation == nil &&
+                subtitleTiming.viewerCueOffset(file.subtitleKey) == offset && sceneCare.captionMask == mask
+        }
+        guard showOptions, panelKind == .subtitleSettings, current(), track.selected(on: coordinator.player) else {
+            showEngineNote(String(localized: "Wait for playback to settle, then try again."))
+            return
+        }
+        let mounted = SubtitleCuePreviewRequest.Mounted(data: file.source.data, initialTenths: offset) { adjusted in
+            guard current(), track.selected(on: coordinator.player) else { return false }
+            return subtitleTiming.applyViewerCueOffset(file.subtitleKey, from: offset, to: adjusted)
+        }
+        cuePreview = .init(position: subtitleTimingPositionMs, current: current, display: { mask.display($0) },
+                           permits: { file.source.permitsUse() }, mounted: mounted)
     }
 
     /// A Timing status line (design 5.10): read only and skipped by focus like a header, but drawn as plain
@@ -17190,7 +17326,7 @@ struct TVPlayerView: View {
         scrubThumbnails.cancelCapture()
         scrubThumbnails.clear()
         if reason != "personal-scene" { sceneCare.seek(to: target) }
-        if reason != "replay" { replayTools.seek(to: target) }
+        let manualRewind = PlayerReplayTools.isManualSeek(reason) ? replayInput : nil
         if target.isFinite && reason != "automatic-skip" { nextSourceJoin?.withdraw() }
         pendingPlayerStep = nil
         #if VORTX_AETHER_ENGINE
@@ -17206,6 +17342,7 @@ struct TVPlayerView: View {
         let sharesUserSeek = ["restart", "scrub", "skip", "automatic-skip", "chapter", "system-seek"].contains(reason)
         let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken
         let handled = handleDeferredResumeUserSeek(.absolute(target))
+        if reason != "replay" { replayTools.seek(to: target, manual: handled ? nil : manualRewind) }
         if let owner = mpvOwner, coordinator.player?.activeLoadToken == owner {
             if reason == "scrub" || reason == "watch-party" || reason == "watch-party-sync" {
                 pendingPlayerStep = PlayerSeekStep(mpvOwner: owner, destination: handled ? currentTime : target,
@@ -17249,6 +17386,7 @@ struct TVPlayerView: View {
         problemRecorder.accept(.seek, read: playbackProblemReading)
         noteTorrentReadSeek()
         if handleDeferredResumeUserSeek(.relative(delta)) {
+            replayTools.seek(to: currentTime)
             pendingPlayerStep = nil
             shareWatchPartyControl("seek", at: currentTime)
             flashControls(); return
@@ -17256,7 +17394,7 @@ struct TVPlayerView: View {
         let step = playerStep(by: delta)
         let partyTarget = step?.target ?? max(0, currentTime + delta)
         sceneCare.seek(to: partyTarget)
-        replayTools.seek(to: partyTarget)
+        replayTools.seek(to: partyTarget, manual: replayInput)
         if let visible = currentSkip, !visible.contains(partyTarget) { currentSkip = nil }
         cancelPendingLibmpvResumeForUserSeek()
         suppressRapidBufferingRecovery(reason: "user relative seek")
@@ -18157,13 +18295,23 @@ struct TVPlayerView: View {
     private var playbackQueueRows: [OptionRow] {
         let queue = PlaybackTitleQueue.shared
         var rows: [OptionRow] = []
-        if let meta = curMeta, let candidate = PlaybackTitleQueuePolicy.Candidate(
+        guard !leftPlayback, !isTrailer, privatePlayback == nil,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let target = queue.capturePlaylistImportTarget() else { return [] }
+        if !isCurrentLiveStream, !partyLobby.connected, downloadedPlayback == nil,
+           let load = coordinator.player?.activeLoadToken, let meta = curMeta,
+           let candidate = PlaybackTitleQueuePolicy.Candidate(
             contentID: meta.libraryId, type: meta.type, title: meta.name,
             videoIDHint: meta.type == "series" ? meta.videoId : nil,
             episodeLabel: meta.season.flatMap { season in meta.episode.map { "S\(season)E\($0)" } }
-        ) {
-            rows.append(OptionRow(label: "Play this item next") { _ = queue.enqueue(candidate, placement: .next) })
-            rows.append(OptionRow(label: "Add this item to end") { _ = queue.enqueue(candidate, placement: .last) })
+        ), queue.canEnqueue(candidate) {
+            func add(_ placement: PlaybackTitleQueuePolicy.Placement) {
+                guard !leftPlayback, !partyLobby.connected, coordinator.player?.activeLoadToken == load,
+                      curMeta == meta, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+                _ = queue.enqueue(candidate, placement: placement, target: target)
+            }
+            rows.append(OptionRow(label: "Play this item next") { add(.next) })
+            rows.append(OptionRow(label: "Add this item to end") { add(.last) })
         }
         if let meta = curMeta, queue.ownsActive(playbackQueueToken, meta: meta), !queue.upcoming.isEmpty {
             rows.append(OptionRow(label: "Play next queued title now") {
@@ -18171,18 +18319,21 @@ struct TVPlayerView: View {
             })
         } else if queue.canStart {
             rows.append(OptionRow(label: "Start queued titles now") {
-                if queue.requestNext() { leavePlayback() }
+                if queue.isCurrentPresentation(target), queue.requestNext() { leavePlayback() }
             })
         }
         rows.append(OptionRow(label: "Up next · \(queue.upcoming.count)", isHeader: true))
+        let unavailable = queue.unavailableEntryIDs(in: queue.upcoming)
         rows += queue.upcoming.map { entry in
-            OptionRow(accessibilityID: "queue.item." + entry.id.uuidString,
-                      label: entry.candidate.title, detail: entry.candidate.episodeLabel ?? "›") {
+            let hidden = unavailable.contains(entry.id)
+            return OptionRow(accessibilityID: "queue.item." + entry.id.uuidString,
+                label: hidden ? String(localized: "Unavailable title") : entry.candidate.title,
+                detail: hidden ? "" : entry.candidate.episodeLabel ?? "›") {
                 queueSelectedEntryID = entry.id
                 openPanel(.queueItem)
             }
         }
-        if !queue.upcoming.isEmpty { rows.append(OptionRow(label: "Clear upcoming titles") { queue.clearUpcoming() }) }
+        if !queue.upcoming.isEmpty { rows.append(OptionRow(label: "Clear upcoming titles") { queue.clearUpcoming(target: target) }) }
         return rows
     }
 
@@ -18273,7 +18424,8 @@ struct TVPlayerView: View {
            let menu = playerBrowser {
             let back = RemoteCatcher.AccessibilityItem(id: "browse.close", label: "Return to playback controls")
             return [back] + menu.cells.map { cell in
-                RemoteCatcher.AccessibilityItem(id: menu.accessibilityID(cell), label: menu.spoken(cell),
+                let label = cell.row == .mini ? MiniPlayerAction(rawValue: cell.index)?.label(paused: isPaused) : nil
+                return RemoteCatcher.AccessibilityItem(id: menu.accessibilityID(cell), label: label ?? menu.spoken(cell),
                     traits: menu.policy.focus == cell ? [.button, .selected] : .button,
                     recommendation: cell.row == .related && menu.recommendationViewer != nil)
             }

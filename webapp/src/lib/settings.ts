@@ -557,6 +557,8 @@ export function applyColours(accent: Pick<Accent, "base" | "bright" | "onAccent"
   root.style.setProperty("--on-accent", accent.onAccent);
   root.style.setProperty("--glow-accent", `0 0 18px ${hexToRgba(accent.base, 0.6)}`);
 
+  // OLED and imported palettes own their canvas, even when a Warm gradient is saved.
+  root.setAttribute?.("data-solid-canvas", String(!!surfaces));
   if (surfaces) {
     root.style.setProperty("--bg", surfaces.bg);
     root.style.setProperty("--surface", surfaces.surface1);

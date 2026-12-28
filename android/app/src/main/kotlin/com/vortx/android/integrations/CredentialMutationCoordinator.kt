@@ -58,6 +58,19 @@ internal class CredentialMutationCoordinator(private val nativeKeys: Set<String>
         }
     }
 
+    /** Disconnect only the link that was shown, while holding the same lock as publication. */
+    fun invalidateForOwner(expected: SessionOwnerSnapshot.Account, epoch: Long,
+                           current: () -> Boolean, mutation: () -> Unit) {
+        synchronized(mutationLock) {
+            check(NativeProviderAccess.disconnectTracker(expected, checkNotNull(nativeKeys), epoch, current) {
+                generation += 1
+                outbound.forEach(ProviderCallTicket::retire)
+                outbound.clear()
+                mutation()
+            }) { "Provider connection changed" }
+        }
+    }
+
     fun invalidate(mutation: () -> Unit) {
         synchronized(mutationLock) {
             generation += 1
@@ -144,12 +157,28 @@ internal class DurableProviderMirrorCredential(
     private val captured: NativeProviderAccess.RetryCredential,
     val operation: CredentialMutationCoordinator.Operation,
     private val eligible: (NativeProviderAccess.RetryCredential) -> Boolean,
+    private val profile: String? = null,
 ) : AutoCloseable {
     init { require(operation.ownsRetryGuard(captured.guard)) }
 
     val guard: NativeProviderAccess.Guard get() = captured.guard
     val bearer: String get() = captured.accessToken
-    fun copyProof(): ByteArray? = captured.copyProof()
+    /** The outbox and the final transport must compare the same viewer-bound proof. Legacy
+     * account-only rows have no positive evidence of which profile created the change. */
+    fun forProfile(id: String): DurableProviderMirrorCredential {
+        require(profile == null && id.isNotBlank())
+        return DurableProviderMirrorCredential(captured, operation, eligible, id)
+    }
+
+    fun copyProof(): ByteArray? {
+        val key = captured.copyProof() ?: return null
+        val viewer = profile ?: return key
+        return try {
+            val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+            mac.init(javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"))
+            mac.doFinal("watchlist.profile.v1:$viewer".toByteArray())
+        } finally { key.fill(0) }
+    }
 
     /** The operation separately rechecks exact owner, vault, selected events and local creation time. */
     fun matches(): Boolean = captured.isOpen() && eligible(captured)

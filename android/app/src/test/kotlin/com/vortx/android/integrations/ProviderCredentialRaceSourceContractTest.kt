@@ -44,24 +44,24 @@ class ProviderCredentialRaceSourceContractTest {
                 "refresh(tokenMutations.operation())",
             ) to simkl,
             trakt.replace(
-                "refresh(snapshot.operation, mirror)",
-                "refresh(tokenMutations.operation(), mirror)",
+                "if (stored.token.isExpired) return MirrorPreparation.Refused",
+                "if (stored.token.isExpired) refresh(snapshot.operation)",
             ) to simkl,
             trakt.replace(
                 "refreshAfterSerialization(operation, tokenStore",
                 "refreshAfterSerialization(tokenMutations.operation(), tokenStore",
             ) to simkl,
             trakt.replace(
-                "performRefresh(operation, current, mirror)",
-                "performRefresh(tokenMutations.operation(), current, mirror)",
+                "performRefresh(operation, current)",
+                "performRefresh(tokenMutations.operation(), current)",
             ) to simkl,
             trakt.replace(
                 "operation = operation,",
                 "operation = tokenMutations.operation(),",
             ) to simkl,
             trakt.replace(
-                "ProviderMirrorTransport.post(mirror.origin, operation,",
-                "ProviderMirrorTransport.post(mirror.origin, tokenMutations.operation(),",
+                "ProviderMirrorTransport.postPlayback(operation,",
+                "ProviderMirrorTransport.postPlayback(tokenMutations.operation(),",
             ) to simkl,
             trakt.replace("operation.publishAfter(", "operation.awaitWithoutFence(") to simkl,
             trakt.replace("tokenMutations.invalidate", "tokenMutations.mutateWithoutInvalidation") to simkl,
@@ -95,11 +95,15 @@ class ProviderCredentialRaceSourceContractTest {
         if (!trakt.contains("refresh(snapshot.operation)")) {
             add("Trakt must carry validToken's captured generation through refresh")
         }
-        if (!trakt.contains("refresh(snapshot.operation, mirror)") ||
-            !trakt.contains("refreshAfterSerialization(operation, tokenStore") ||
-            !trakt.contains("performRefresh(operation, current, mirror)") ||
+        val mirror = trakt.substringAfter("fun prepareWatchlistCredential(").substringBefore("fun playbackPost(")
+        if (!mirror.contains("if (stored.token.isExpired) return MirrorPreparation.Refused") ||
+            mirror.contains("refresh(") || mirror.contains("validToken(")) {
+            add("A library mirror may only use the existing, unexpired token selected for the title")
+        }
+        if (!trakt.contains("refreshAfterSerialization(operation, tokenStore") ||
+            !trakt.contains("performRefresh(operation, current)") ||
             !trakt.contains("return performRefresh(\n            operation = operation,") ||
-            !trakt.contains("ProviderMirrorTransport.post(mirror.origin, operation,")
+            !trakt.contains("ProviderMirrorTransport.postPlayback(operation,")
         ) {
             add("Trakt must carry the same generation from refreshMutex into the network path")
         }

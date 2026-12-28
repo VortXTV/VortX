@@ -67,6 +67,10 @@ struct OfflineHome: View {
                     Text("Apple TV may remove saved videos when storage is low.")
                         .font(Theme.Typography.label)
                     #endif
+                    NavigationLink { LocalVideoRepairView(viewer: viewer) } label: {
+                        Label("Match local videos", systemImage: "link")
+                    }
+                    .buttonStyle(ChipButtonStyle())
                     DownloadDiskButton(offlineViewer: viewer)
                     DownloadTripLink(list: .device)
                     transferControls

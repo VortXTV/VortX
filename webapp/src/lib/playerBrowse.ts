@@ -20,6 +20,7 @@ export interface BrowseSource {
 }
 
 export interface PlayerBrowse {
+  allowMiniPlayer?: boolean;
   item: MetaItem;
   releaseOrder?: boolean;
   watchedMovies?: () => ReadonlySet<string> | null;

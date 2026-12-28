@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mini_player">Мини-плеер</string>
+    <string name="mini_browse">Смотреть список серий и похожих фильмов</string>
+    <string name="mini_restore">Развернуть плеер</string>
+    <string name="mini_close">Закрыть плеер</string>
+    <string name="mini_close_browser">Закрыть список</string>
+    <string name="mini_pip">Картинка в картинке</string>
+    <string name="mini_pip_skip_back">Перемотать назад</string>
+    <string name="mini_pip_skip_forward">Перемотать вперёд</string>
+    <string name="mini_pip_unavailable">Режим «Картинка в картинке» недоступен. Проверьте настройки устройства.</string>
+</resources>

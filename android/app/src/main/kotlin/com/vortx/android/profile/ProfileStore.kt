@@ -558,6 +558,7 @@ class ProfileStore private constructor(context: Context) {
             com.vortx.android.player.forgetCaptionLooks(file, id, account.id, appContext.noBackupFilesDir,
                 personalOnly = next.any { it.id == id } && id !in deletedProfileIDs)
             com.vortx.android.ui.library.forgetTripRules(file, account.id, id)
+            com.vortx.android.ui.episodes.forgetEpisodeOrders(appContext.noBackupFilesDir, account.id, id)
             com.vortx.android.player.subtitles.SeasonCaptionStore.removeViewer(appContext.noBackupFilesDir, account.id, id)
         }
     }

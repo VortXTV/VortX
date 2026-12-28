@@ -43,9 +43,15 @@ internal fun SettingsOrderControls(
     state: SettingsOrderState,
     menu: SettingsMenu<*>,
     searching: Boolean = false,
+    clearSearch: () -> Unit = {},
     row: @Composable (String, String, FocusRequester, () -> Unit) -> Unit,
 ) {
     val keyboard = state.tv || LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    val viewer = LocalViewerLayout.current
+    if (viewer != null) {
+        SimpleViewControls(viewer, state, menu, keyboard, searching, clearSearch, row)
+        if (viewer.value.simple && !viewer.expanded) return
+    }
     val editFocus = remember { FocusRequester() }
     val showFocus = remember { FocusRequester() }
     var editing by remember(state) { mutableStateOf(false) }
@@ -53,7 +59,7 @@ internal fun SettingsOrderControls(
     row(stringResource(R.string.settings_order_edit), stringResource(R.string.settings_order_detail), editFocus) {
         editing = true
     }
-    if (!searching && menu.ids.any { it in state.layout.hidden }) {
+    if (viewer?.value?.simple != true && !searching && menu.ids.any { it in state.layout.hidden }) {
         row(
             stringResource(if (state.showAll) R.string.settings_order_collapse else R.string.settings_order_all),
             stringResource(R.string.settings_order_preview), showFocus,

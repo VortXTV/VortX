@@ -10,8 +10,10 @@ const aliases: Record<string, string> = {
   "Game controller": "gamepad remote joystick",
   "Profiles": "manage switch change household profile avatar add rename remove",
   "Metadata": "api access token ratings",
-  "Service health": "status connection network offline add-ons addons tracker Trakt SIMKL debrid MDBList timeout blocked quota",
+  "Integrations": "Trakt SIMKL tracking tracker scrobble scrobbling movie episode ratings drop series comments disconnect",
+  "Service health": "status connection network offline add-ons addons tracker tracking Trakt SIMKL comments clear public client ID pending uncertain debrid MDBList timeout blocked quota",
   "Appearance": "theme",
+  "About": "changelog change log what's new what’s new package version app updates",
   "Streams": "stream filters",
   "source-move": "source order priority reorder ranking orden de fuentes ordre des sources",
   "toggle-focus-lookup": "focus prefetch preload hover movie details add-on metadata",
@@ -24,6 +26,11 @@ const aliases: Record<string, string> = {
   "set-sub-edge": "outline box shadow",
   "set-sub-size": "font text",
   "set-bg": "dark oled",
+  "view-gradient": "background dusk ocean tint",
+  "view-font": "interface font typeface rounded serif",
+  "view-size": "comfortable controls tap targets text",
+  "view-nav": "top navigation bottom tabs",
+  "view-margin": "safe corners inset overscan edge",
   "toggle-lightweight": "low impact performance smart TV low memory reduce blur posters",
   "set-ambient": "battery power saving dim backdrop motion animation",
   "set-trailer-delay": "preview autoplay seconds wait",
@@ -79,6 +86,7 @@ const aliases: Record<string, string> = {
 // settings lists, including the three account-only overrides and the mixed quality preset.
 const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "audio-lang", "subtitle-lang", "subtitles-mode"]);
 const localProfile = new Set([
+  "view-gradient", "view-font", "view-size", "view-nav", "view-margin",
   "toggle-cinema-intro", "cinema-ratings", "cinema-facts", "cinema-trailer",
   "audio-fallback", "subtitle-fallback", "anime-audio", "anime-subtitle", "anime-mode", "caption-sdh",
   "toggle-night-sound", "sound-ceiling", "sound-start", "sound-end", "sound-codec",
@@ -118,6 +126,7 @@ const owners = new WeakMap<HTMLInputElement, string>();
 export function wireSettingsSearch(
   host: HTMLElement, previous: HTMLInputElement | null, owner: string, signedIn: boolean, accountProfiles: boolean,
   viewer: SectionViewer | null, stopSample: () => void,
+  view?: { hide(section: HTMLElement, hidden: Set<string>): boolean },
 ): (() => void) | undefined {
   const page = host.querySelector<HTMLElement>(".settings-page");
   const input = page?.querySelector<HTMLInputElement>("#settings-search");
@@ -164,10 +173,12 @@ export function wireSettingsSearch(
     return { section, title, heading, rows };
   });
 
+  const tools = page.querySelector<HTMLElement>("[data-view-tools]");
   let first: HTMLElement | undefined;
   const arrange = wireSettingsOrder(page, sections, viewer, filter, stopSample);
   function filter(): void {
-    const terms = normalize(input!.value).split(" ").filter(Boolean);
+    // Keep plain notification searches scoped to the viewer’s available reminder controls.
+    const terms = normalize(input!.value).replace(/\bupdates? (?:notifications?|alerts?)\b/g, "updates").split(" ").filter(Boolean);
     const matches = (words: string) => terms.every(term => words.includes(term));
     const hidden = arrange(terms.length > 0);
     let count = 0;
@@ -175,12 +186,20 @@ export function wireSettingsSearch(
     first?.removeAttribute("aria-label");
     first?.removeAttribute("tabindex");
     first = undefined;
+    if (tools && !tools.hidden && terms.some(term => ["simple", "simplified", "all"].includes(term)) &&
+        matches("simple simplified view all settings turn off")) {
+      first = tools;
+      first.setAttribute("tabindex", "-1");
+      first.setAttribute("role", "group");
+      first.setAttribute("aria-label", "Simple view");
+      count++;
+    }
     // A title such as “Backup & Restore” should outrank a row such as “Backup audio language”.
     const mounted = sections.filter(item => item.section.parentNode === page);
     const titleMatch = terms.length ? mounted.find(item => matches(normalize(item.title))) : undefined;
     for (const { section, title, heading, rows } of mounted) {
       const row = rows.find(item => matches(item.words)) ?? rows.find(item => matches(heading + " " + item.words));
-      const hide = terms.length ? !row && !matches(heading) : hidden.has(section.dataset.section!);
+      const hide = terms.length ? !row && !matches(heading) : view?.hide(section, hidden) ?? hidden.has(section.dataset.section!);
       if (hide && !section.hidden && section.dataset.section === "playback") stopSample();
       section.hidden = hide;
       if (section.hidden) continue;

@@ -17,7 +17,7 @@ type Listen = <T>(event: string, handler: (event: { payload: T }) => void) => Pr
 
 interface TauriGlobal {
   core?: { invoke?: Invoke };
-  event?: { listen?: Listen };
+  event?: { listen?: Listen; emit?: (event: string, data: number[]) => Promise<void> };
 }
 
 function tauriGlobal(): TauriGlobal | undefined {
@@ -469,6 +469,57 @@ export function nativePlaybackOwned(): boolean {
   return nativePlaybackActive() || pendingGeneration !== null && pendingGeneration === requestedGeneration;
 }
 
+// This signal makes a native Player menu item available. Only the user's menu
+// press can raise the window. No media, route or viewer details cross the bridge.
+let windowSequence = 0;
+let releaseWindow: (() => void) | undefined;
+export function playerWindow(native: boolean, current: () => boolean) {
+  const invoke = tauriInvoke(), emit = tauriGlobal()?.event?.emit;
+  const session = native ? Number(activeSession) : 0;
+  if (!invoke || typeof emit !== "function" || (native && (!nativePlaybackActive() ||
+      !Number.isSafeInteger(session) || session <= 0))) return;
+  releaseWindow?.();
+  const generation = ++windowSequence;
+  const playback = native ? captureNativePlayback() : () => !nativePlaybackOwned();
+  let active = false, timer: number | undefined;
+  function signal(available: boolean) {
+    try {
+      void emit!("vortx://player-window", [++windowSequence, available ? generation : 0, available ? session : 0])
+        .catch(() => {}); // The shell also expires a missing or interrupted heartbeat.
+    } catch { /* Older bridges do not have the Player menu. */ }
+  }
+  function refresh(heartbeat = false) {
+    if (releaseWindow !== dispose) return;
+    if (tauriInvoke() !== invoke || tauriGlobal()?.event?.emit !== emit) return dispose();
+    const allowed = !document.hidden && playback() && current();
+    if (allowed === active) {
+      if (heartbeat && active) signal(true);
+      return;
+    }
+    active = allowed;
+    if (allowed) timer = window.setInterval(() => refresh(true), 2000);
+    else window.clearInterval(timer);
+    signal(allowed);
+  }
+  const check = () => refresh();
+  const events: [EventTarget, string, () => void][] = [
+    [window, "storage", check], [window, "vortx:addons-changed", check],
+    [window, "vortx:profile-changed", dispose], [window, "pagehide", dispose],
+    [document, "visibilitychange", check], [window, "hashchange", check],
+  ];
+  function dispose() {
+    if (releaseWindow !== dispose) return;
+    releaseWindow = undefined;
+    for (const [target, name, fn] of events) target.removeEventListener(name, fn);
+    window.clearInterval(timer);
+    if (active) signal(false);
+  }
+  releaseWindow = dispose;
+  for (const [target, name, fn] of events) target.addEventListener(name, fn);
+  refresh();
+  return { refresh: check, dispose };
+}
+
 /** A deferred Watch must not replace a newer native request, even one already stopped. */
 export function captureIdlePlayback(): () => boolean {
   const generation = requestedGeneration, bridge = tauriInvoke(), owner = currentServer();
@@ -573,13 +624,23 @@ export async function setNativePaused(paused: boolean): Promise<void> {
   }
 }
 
-/** Seek the native session by `seconds` (negative rewinds). */
-export async function seekNative(seconds: number): Promise<void> {
-  if (!nativePlaybackActive() || !Number.isFinite(seconds)) return;
+// Allow the shell's two-second command deadline to expire. A lost response must not
+// block the next gesture or become the current inventory after reconciliation.
+async function playerReply<T>(call: Promise<T>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await activeServer?.invoke("mpv_seek_relative", { seconds });
+    return await Promise.race([call, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 2500); })]);
+  } finally { clearTimeout(timer); }
+}
+
+/** Seek the native session by `seconds` (negative rewinds). */
+export async function seekNative(seconds: number): Promise<boolean> {
+  if (!nativePlaybackActive() || !Number.isFinite(seconds)) return false;
+  const current = captureNativePlayback();
+  try {
+    return !!activeServer && !!await playerReply(activeServer.invoke("mpv_seek_relative", { seconds }).then(() => true)) && current();
   } catch {
-    // Transport controls stay best-effort.
+    return false;
   }
 }
 
@@ -602,7 +663,9 @@ export function captureNativePlayback(): (phase?: "afterStop") => boolean {
   };
 }
 
+const subtitleFormats = ["PGS", "VobSub", "DVB", "XSUB", "SRT", "ASS", "SSA", "WebVTT", "TX3G", "TTML", "Plain text"] as const;
 export type NativeTrack = {
+  format?: typeof subtitleFormats[number];
   kind: "audio" | "sub"; id: number; language: string; selected: boolean;
   default: boolean; original: boolean; forced: boolean; commentary: boolean; descriptive: boolean; sdh: boolean;
 };
@@ -611,8 +674,15 @@ function checkedTracks(rows: unknown): NativeTrack[] | null {
   if (!Array.isArray(rows) || rows.length > 128) return null;
   const seen = new Set<string>(), active = new Set<string>();
   const flags = ["selected", "default", "original", "forced", "commentary", "descriptive", "sdh"] as const;
-  for (const row of rows) {
-    if (!row || typeof row !== "object" || Object.keys(row).length !== flags.length + 3 ||
+  // Selection echoes this exact inventory back to the shell. Keep only validated,
+  // immutable values so a later edit cannot attach a label or a locator.
+  const checked: NativeTrack[] = [];
+  for (const raw of rows) {
+    if (!raw || typeof raw !== "object") return null;
+    const row = Object.freeze({ ...raw });
+    const format = Object.prototype.hasOwnProperty.call(row, "format");
+    if (Object.keys(row).length !== flags.length + (format ? 4 : 3) ||
+        (format && (row.kind !== "sub" || !subtitleFormats.includes(row.format))) ||
         (row.kind !== "audio" && row.kind !== "sub") || !Number.isInteger(row.id) || row.id < 1 || row.id > 2147483647 ||
         typeof row.language !== "string" || (row.language && !/^[a-z]{2,3}(?:[-_][a-z]{4})?(?:[-_](?:[a-z]{2}|\d{3}))?$/i.test(row.language)) ||
         flags.some(key => typeof row[key] !== "boolean")) return null;
@@ -620,8 +690,10 @@ function checkedTracks(rows: unknown): NativeTrack[] | null {
     if (seen.has(key) || (row.selected && active.has(row.kind))) return null;
     if (row.selected) active.add(row.kind);
     seen.add(key);
+    checked.push(row);
   }
-  return rows;
+  Object.freeze(checked);
+  return checked;
 }
 
 /** Both commands belong to one negotiated file. Only the most recent complete inventory can make a choice. */
@@ -637,8 +709,9 @@ export function captureNativeTracks() {
     busy = true;
     latest = null;
     try {
-      const reply = change ? await owner.invoke<unknown>("mpv_choose_track", { sessionId, ...change }) :
-        await owner.invoke<unknown>("mpv_tracks", { sessionId });
+      const call = change ? owner.invoke<unknown>("mpv_choose_track", { sessionId, ...change }) :
+        owner.invoke<unknown>("mpv_tracks", { sessionId });
+      const reply = await playerReply(call);
       const rows = current() && checkedTracks(reply);
       if (!rows || (change && rows.some(row => row.kind === change.kind && row.selected !== (row.id === change.id))) ||
           (change?.id && !rows.some(row => row.kind === change.kind && row.id === change.id))) return null;
@@ -656,7 +729,7 @@ export function captureNativeTracks() {
  *  or adapt the coarse Continue Watching clock into a frame or repeat operation. */
 export function captureNativeReplay() {
   const owner = activeServer, sessionId = activeSession;
-  if (!owner?.versioned || !sessionId || !owner.replay || !(owner.replay.range || owner.replay.frame || owner.replay.scenes) ||
+  if (!owner?.versioned || !sessionId || !owner.replay || !(owner.replay.range || owner.replay.frame || owner.replay.scenes || owner.tracks) ||
       !nativePlaybackActive()) return;
   const current = captureNativePlayback();
   const position = async () => {

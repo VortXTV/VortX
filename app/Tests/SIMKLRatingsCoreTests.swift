@@ -168,7 +168,7 @@ func testAbsenceNeverDeletes() {
     // A read-back about a DIFFERENT title must not touch tt400 (rule 1).
     let other = SIMKLRatingsCore.RemoteRating(imdb: "tt401", tmdb: nil, isSeries: true, rating: 6, ratedAt: Date())
     _ = core.merge([other])
-    expectEqual(core.rating(imdb: "tt400", tmdb: nil), 5, "a title absent from the response is untouched")
+    expectEqual(core.rating(imdb: "tt400", tmdb: nil, isSeries: true), 5, "a title absent from the response is untouched")
 }
 
 func testClearIsATombstoneNotADelete() {
@@ -233,11 +233,42 @@ func testOutOfRangeAndIdlessAreRefused() {
     expect(rows.isEmpty, "a rating outside 1...10 is dropped by the flatten")
 }
 
+func testRatingIdentityAndReceipts() {
+    var core = SIMKLRatingsCore()
+    guard let movie = core.write(rating: 8, imdb: "tt0000701", tmdb: 701, isSeries: false) else {
+        failures.append("movie write missing"); return
+    }
+    var first = movie
+    first.pushed = true
+    var second = first
+    second.imdb = "tt0000799"
+    var ambiguous = SIMKLRatingsCore(entries: ["first": first, "second": second])
+    expect(ambiguous.entry(imdb: nil, tmdb: 701, isSeries: false) == nil,
+           "a duplicate provider alias cannot display an arbitrary rating")
+    expect(ambiguous.write(rating: 1, imdb: nil, tmdb: 701, isSeries: false) == nil,
+           "a duplicate provider alias cannot overwrite either candidate")
+    var stale = movie
+    stale.ratedAt = Date(timeIntervalSince1970: floor(movie.ratedAt.timeIntervalSince1970) + 0.001)
+    if stale.ratedAt == movie.ratedAt { stale.ratedAt.addTimeInterval(0.1) }
+    expect(!core.markPushed(stale), "a same-second stale receipt cannot settle a different edit")
+    expect(core.write(rating: 8, imdb: "tt0000799", tmdb: 701, isSeries: false) == nil,
+           "a contradictory IMDb alias never replaces a prior title")
+    guard let series = core.write(rating: 3, imdb: nil, tmdb: 701, isSeries: true) else {
+        failures.append("show write missing"); return
+    }
+    expect(series.imdb == nil && core.entries.count == 2, "TMDB movie and show numbers occupy disjoint namespaces")
+    expect(core.entries.values.contains(movie), "a series edit keeps the pending movie exactly")
+    expect(core.write(rating: 11, imdb: "tt0000702", tmdb: nil, isSeries: false) == nil, "invalid score refused")
+    expect(core.write(rating: 7, imdb: "tmdb:77", tmdb: nil, isSeries: false) == nil, "IMDb rejects catalogue syntax")
+    expect(core.write(rating: 2, imdb: nil, tmdb: -1, isSeries: false) == nil, "negative TMDB refused")
+}
+
 // MARK: - Runner
 
 @main
 struct SIMKLRatingsCoreTests {
     static func main() {
+        testRatingIdentityAndReceipts()
         testMovieRatingSubmitShape()
         testShowRatingSubmitShape()
         testRemoveShapeHasNoRating()

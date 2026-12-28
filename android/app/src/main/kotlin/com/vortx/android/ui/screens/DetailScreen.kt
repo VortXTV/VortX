@@ -231,6 +231,7 @@ import com.vortx.android.ui.theme.GlassIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.viewerCanvas
 import com.vortx.android.ui.theme.artworkFill
 import com.vortx.android.ui.theme.sourceNotice
 import com.vortx.android.ui.theme.glassAction
@@ -889,6 +890,9 @@ fun DetailScreen(
     var order by remember(episodeVisit) { mutableStateOf(EpisodeOrder.ASCENDING) }
     val visibleOrder = if (order == EpisodeOrder.RATING && !navigation.canRate) EpisodeOrder.ASCENDING else order
     val episodeFilters = com.vortx.android.ui.episodes.rememberEpisodeChoiceSnapshot(viewModel, seriesForScores, privateRoom)
+    val numbering = com.vortx.android.ui.episodes.rememberEpisodeOrderAccess(
+        viewModel, seriesForScores, advisoryViewer, privateRoom, viewModel.titleActionsAllowed && !autoWatch && downloadLaunch?.isActive != true,
+    )
     val episodeChoices = episodeFilters?.choices
     val episodes = remember(navigation, visibleOrder, episodeChoices, episodeChoices?.reveal) {
         val rows = navigation.ordered(visibleOrder)
@@ -950,7 +954,7 @@ fun DetailScreen(
             }
         }
     }
-    Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
+    Box(modifier.fillMaxSize().viewerCanvas()) {
         if (onPlayDownloaded != null && downloads.isNotEmpty() && downloadDetail == null &&
             !viewModel.choosingDownloadSource && downloadAvailability.allowsMetadataFallback) {
             DownloadedDetailFallback(
@@ -985,10 +989,14 @@ fun DetailScreen(
                 item { Backdrop(m.data, heroRatings?.imdb, options.artwork(m.data), viewModel.titleActionsAllowed) }
                 item {
                     Column {
+                    val trackerSelection = selectedEpisodeId
                     ActionsCluster(
                         m = m.data,
                         titleActionsAllowed = viewModel.titleActionsAllowed,
                         primaryEpisode = viewModel.primaryEpisode(),
+                        selectedEpisodeId = selectedEpisodeId,
+                        trackerCurrent = { !autoWatch && downloadLaunch?.isActive != true &&
+                            viewModel.canReadTraktComments(m.data, trackerSelection) },
                         comments = {
                             if (!autoWatch && !resolving && playback !is Playback.Ready && downloadLaunch?.isActive != true) {
                                 TraktCommentActions(viewModel, m.data, selectedEpisodeId, tv = false)
@@ -1289,7 +1297,7 @@ fun DetailScreen(
                                     modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
                                 )
                                 EpisodeNavigationControls(
-                                    navigation, episodeVisit, visibleOrder, tv = false,
+                                    navigation, episodeVisit, visibleOrder, tv = false, numbering = numbering,
                                     isCurrent = ::episodeVisitCurrent,
                                     onOrder = { choice ->
                                         order = choice
@@ -1812,6 +1820,8 @@ private fun ActionsCluster(
     m: MetaDetail,
     titleActionsAllowed: Boolean,
     primaryEpisode: Pair<Episode, Boolean>?,
+    selectedEpisodeId: String?,
+    trackerCurrent: () -> Boolean,
     comments: @Composable () -> Unit,
     watchEnabled: Boolean,
     resolving: Boolean,
@@ -1828,7 +1838,7 @@ private fun ActionsCluster(
     playFromStartEnabled: Boolean,
     onPlayFromStart: () -> Unit,
     onToggleSources: () -> Unit,
-    onToggleLibrary: () -> Unit,
+    onToggleLibrary: (MetaDetail, com.vortx.android.integrations.TrackerLibraryChoice?) -> Unit,
     watchlisted: Boolean,
     onToggleWatchlist: () -> Unit,
     onToggleWatched: () -> Unit,
@@ -1891,11 +1901,8 @@ private fun ActionsCluster(
                 PrivatePlaybackAction(tv = false, enabled = !resolving, onClick = onPrivatePlay)
             }
             onPlayDownloaded?.let { Chip(label = "Play Downloaded", selected = false, leadingIcon = VortXIcons.playFill, onClick = it) }
-            if (titleActionsAllowed) Chip(
-                label = if (inLibrary) "Saved" else "Save",
-                selected = inLibrary,
-                leadingIcon = if (inLibrary) VortXIcons.bookmarkFill else VortXIcons.bookmark,
-                onClick = onToggleLibrary,
+            if (titleActionsAllowed) com.vortx.android.ui.components.TrackerLibraryAction(
+                m, inLibrary, tv = false, onToggle = onToggleLibrary, current = trackerCurrent,
             )
             if (titleActionsAllowed && WatchlistStore.isSafeId(m.id)) {
                 Chip(
@@ -1935,11 +1942,12 @@ private fun ActionsCluster(
             }
             if (titleActionsAllowed) TraktManualCheckInAction(
                 detail = m,
-                primaryEpisode = primaryEpisode?.first,
-                resolving = resolving,
-                tv = false,
+                primaryEpisode = if (selectedEpisodeId == null) primaryEpisode?.first
+                    else m.videos.singleOrNull { it.id == selectedEpisodeId },
+                resolving = resolving, tv = false, routeCurrent = trackerCurrent,
             )
-            if (titleActionsAllowed) TraktRatingAction(detail = m, resolving = resolving, tv = false)
+            if (titleActionsAllowed) TraktRatingAction(detail = m, resolving = resolving, tv = false, selected = selectedEpisodeId,
+                routeCurrent = trackerCurrent)
             comments()
             // Movie-level watched toggle (a series marks watched per-episode/season via the
             // SeasonSelector's chips instead, since there's no single "the" episode here).

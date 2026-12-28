@@ -223,6 +223,7 @@ for (const profile of [{ kids: true }, { restricted: true }]) test("No service h
   const f = await screen(t, { profile });
   f.render();
   assert.equal(f.get("[data-health-open]"), null);
+  assert.equal(f.get('[data-section="integrations"]'), null);
 });
 
 test("TV Back and Escape close details before leaving Settings and disposal detaches live updates", async t => {
@@ -624,4 +625,165 @@ for(const scenario of ["active","retired","cleared","shared"]) test(""+scenario+
  if(b) assert.equal(await b,null);
  await flush();
  assert.match(f.read("addons"),scenario==="active"||scenario==="shared"?/Timed out/:/^Unknown$/);
+});
+
+// Only the public comments reader has a transport here. A public client ID never links a tracker.
+async function comments(f, id = "tt1234567") {
+  const { traktReader } = await import("../views/traktReader.ts" + f.query);
+  const host = document.body.appendChild(document.createElement("div"));
+  const owner = { id, type: "movie", meta: { id, type: "movie", name: "Private title" }, liveEpisodes: new WeakSet() };
+  const reader = traktReader(owner, host, () => true);
+  if (!reader) { host.remove(); return; }
+  host.innerHTML = reader.button();
+  reader.open(host.querySelector("button"));
+  const modal = document.getElementById("trakt-reader");
+  return {
+    async submit(value = "b".repeat(64)) {
+      modal.querySelector("input").value = value;
+      modal.querySelector("[data-trakt-load]").click();
+      await flush();
+    },
+    modal,
+    close: () => { reader.close(); host.remove(); },
+  };
+}
+
+test("Tracker status is searchable offline and distinguishes public reads from local tracker writes", async t => {
+  const f = await screen(t, { tv: true });
+  navigator.onLine = false;
+  f.render();
+  const search = f.get("#settings-search");
+  const integrations = f.get('[data-section="integrations"]');
+  for (const query of ["simkl scrobble", "episode rating", "drop series"]) {
+    search.value = query;
+    search.dispatchEvent(new FakeEvent("input"));
+    assert.equal(integrations.hidden, false, query);
+  }
+  assert.match(integrations.textContent, /read.only.*comments/i);
+  assert.match(integrations.textContent, /scrobbl/i);
+  assert.match(integrations.textContent, /ratings.*drop/i);
+  assert.equal(integrations.querySelector("button:not([data-settings-return]), input"), null);
+  search.value = "tracking offline";
+  search.dispatchEvent(new FakeEvent("input"));
+  assert.equal(f.get('[data-section="service-health"]').hidden, false);
+  const panel = f.open();
+  assert.match(f.read("trackers"), /Unsupported.*0 pending.*0 uncertain/i);
+  assert.match(f.read("comments"), /No public client ID/i);
+  assert.match(panel.textContent, /No network connection/);
+  assert.equal(f.get("[data-health-forget]"), null);
+  navigator.onLine = true;
+  window.dispatchEvent(new Event("online"));
+  assert.equal(f.calls(), 0);
+});
+
+test("Service health reports only an admitted comments read and can forget its public ID without contacting Trakt", async t => {
+  const f = await screen(t, { tv: true });
+  const { controllerNavigate } = await import("./tvnav.ts" + f.query);
+  assert.equal(await comments(f, "trakt:1234567"), undefined);
+  const reader = await comments(f);
+  f.respond(async (url, options) => {
+    assert.match(url, /movies\/tt1234567\/comments\//);
+    assert.equal(options.method, "GET");
+    assert.equal(options.credentials, "omit");
+    return Response.json([{ id: 1, comment: "Private comment", user: { username: "Private author" } }]);
+  });
+  await reader.submit("invalid");
+  assert.equal(f.calls(), 0);
+  await reader.submit();
+  reader.close();
+  f.render();
+  const writes = f.local.writes.length;
+  const panel = f.open();
+  assert.match(f.read("comments"), /read.only.*Responded.*ms/i);
+  assert.doesNotMatch(panel.innerHTML, /Private (comment|author|title)|tt1234567|b{64}/);
+  const forget = () => f.get("[data-health-forget]");
+  forget().click();
+  assert.equal(document.activeElement, f.get("[data-health-keep]"));
+  assert.equal(controllerNavigate("back"), true);
+  assert.equal(panel.hidden, false);
+  assert.equal(document.activeElement, forget());
+  assert.match(f.read("comments"), /Responded/);
+  f.get("[data-health-clear]").click();
+  assert.match(f.read("comments"), /Unknown/);
+  forget().click();
+  const confirm = f.get("[data-health-confirm]");
+  const repeat = keydown("Enter", { repeat: true });
+  confirm.dispatchEvent(repeat);
+  assert.equal(repeat.defaultPrevented, true);
+  confirm.click();
+  confirm.click();
+  assert.match(f.read("comments"), /No public client ID/i);
+  assert.equal(forget(), null);
+  assert.equal(document.activeElement, f.get("[data-health-close]"));
+  const next = await comments(f);
+  assert.ok(next.modal.querySelector("input"));
+  next.close();
+  assert.equal(f.calls(), 1);
+  assert.equal(f.local.writes.length, writes);
+});
+
+test("A stale confirmation cannot clear a replacement viewer's ID or retain their predecessor's result", async t => {
+  const f = await screen(t);
+  f.respond(async () => new Response("hidden", { status: 403 }));
+  const reader = await comments(f);
+  await reader.submit();
+  reader.close();
+  f.render();
+  const panel = f.open();
+  assert.match(f.read("comments"), /Check public client ID/i);
+  f.get("[data-health-forget]").click();
+  const stale = f.get("[data-health-confirm]");
+  f.profiles.setActiveProfile("two");
+  assert.equal(panel.hidden, true);
+  assert.doesNotMatch(panel.textContent, /client ID/);
+  const other = await comments(f);
+  assert.ok(other.modal.querySelector("input"));
+  f.respond(async () => Response.json([]));
+  await other.submit();
+  other.close();
+  f.render();
+  f.open();
+  stale.click();
+  assert.match(f.read("comments"), /Responded/);
+  assert.doesNotMatch(f.read("comments"), /Check public client ID/i);
+  assert.equal(f.calls(), 2);
+});
+
+test("A lost account session or cleared reader retires the pending observation with no automatic retry", async t => {
+  const f = await screen(t, { signedIn: true });
+  for (const action of ["clear", "account"]) {
+    const stalled = deferred();
+    f.respond(() => stalled.promise);
+    const reader = await comments(f);
+    await reader.submit();
+    if (action === "clear") reader.modal.querySelector("[data-trakt-clear]").click();
+    else { seedOwned(session("new-owner")); storageEvent(); }
+    stalled.resolve(Response.json([]));
+    await flush();
+    reader.close();
+    f.render();
+    f.open();
+    assert.match(f.read("comments"), /No public client ID/i);
+    assert.doesNotMatch(f.read("comments"), /Responded/);
+    window.dispatchEvent(new Event("online"));
+  }
+  assert.equal(f.calls(), 2);
+});
+
+test("Clearing the comments ID keeps feedback visible alongside earlier add-on results and clears no other history", async t => {
+  const f = await screen(t);
+  f.respond(async () => Response.json({ streams: [] }));
+  await f.addons.fetchStreams([addon], "movie", "synthetic");
+  f.respond(async () => Response.json([]));
+  const reader = await comments(f);
+  await reader.submit();
+  reader.close();
+  f.render();
+  const panel = f.open();
+  f.get("[data-health-forget]").click();
+  f.get("[data-health-confirm]").click();
+  await flush();
+  assert.match(panel.textContent, /public Trakt client ID cleared/i);
+  assert.match(f.read("addons"), /Responded/);
+  assert.equal(f.calls(), 2);
 });

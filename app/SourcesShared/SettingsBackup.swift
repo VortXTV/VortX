@@ -162,6 +162,7 @@ enum SettingsBackup {
     /// shared add-on order's real carrier is the doc's own top-level `addonOrder` key, which
     /// VortXSyncManager writes on push and applies on pull. The blob was never its transport.
     static let deviceLocalKeyPrefixes: [String] = [
+        "vortx.local.updateNotices.v1.", // Public beta notices are a choice for this installation.
         "vortx.episodeReminders.", // Per-viewer alert choices, schedules and spent local-day slots.
         "vortx.sync.",
         "vortx.playbackCheck.", // Undo belongs to the device where playback choices were applied.
@@ -170,6 +171,7 @@ enum SettingsBackup {
         "jsProviders.",
         // A local colour overlay. The profile keeps its portable, built-in appearance.
         "vortx.localTheme.v1.",
+        "vortx.local.simpleView.v1.",
         "vortx.streams.localBadgePack.v1.", // Exported only by the badge editor, without its owner or profile key.
         // Local folder names and source choices belong to one viewer on this installation.
         "vortx.local.homeLayout.v1.",
@@ -187,6 +189,7 @@ enum SettingsBackup {
         "vortx.local.postPlay.v1.",
         "vortx.local.seekPreviews.v1.",
         "vortx.local.detailPresentation.v1.",
+        "vortx.local.rewindCaptions.v1.",
         "vortx.local.downloadTrips.v1.", // An offline budget or deletion consent belongs to this device alone.
         "stremiox.searchHistory.",
         // Never move an install identity, legacy unclaimed collection or private
@@ -234,6 +237,7 @@ enum SettingsBackup {
         "vortx.preferAddonSDH.", "vortx.local.trackOptions.v1.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         "vortx.local.episodeEnd.v1.",
+        "vortx.local.episodeLinks.v1.",
         // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.
         // Device-local until they have a synced per-profile record; the account boundary forgets them with the
         // rest of this device's playback memory.
@@ -568,6 +572,8 @@ enum SettingsBackup {
             let destination = migratedKey(key)
             let tracking = destination == ExternalSyncToggle.traktScrobble
                 || destination == ExternalSyncToggle.simklScrobble || destination == ExternalSyncToggle.traktCheckin
+                || destination == ExternalSyncToggle.simklWatchlist || destination == ExternalSyncToggle.traktWatchlist
+                || destination == ExternalSyncToggle.simklRatings || destination == ExternalSyncToggle.traktRatings
             let defaultOn = destination != ExternalSyncToggle.traktCheckin
             let previous = tracking ? ExternalSyncToggle.isOn(destination, default: defaultOn) : nil
             if profileBadgeKeys.contains(destination) {

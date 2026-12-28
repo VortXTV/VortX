@@ -117,6 +117,11 @@ object TraktAuth {
         publishSessionBoundary()
     }
 
+    internal fun disconnect(expected: SessionOwnerSnapshot.Account, epoch: Long, current: () -> Boolean) {
+        tokenMutations.invalidateForOwner(expected, epoch, current) { checkNotNull(tokenStore).clear() }
+        publishSessionBoundary()
+    }
+
     /** Stable only for the currently connected credential generation. Contains no credential material. */
     internal val currentSessionEpoch: Long?
         get() = tokenMutations.snapshot {
@@ -183,20 +188,9 @@ object TraktAuth {
             if (currentSessionEpoch() == epoch) currentStoredToken() else null
         } ?: return MirrorPreparation.Refused
         val stored = snapshot.value ?: return MirrorPreparation.Refused
-        if (stored.token.isExpired) {
-            val mirror = MirrorRefresh(origin, stored.lineage)
-            val settled = try {
-                refresh(snapshot.operation, mirror)
-                true
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: Exception) { false }
-            // A refresh is not a title request. Neither its success nor its failure
-            // authorizes an old-epoch title retry or adoption of a successor token.
-            val status = mirror.startedStatus ?: return MirrorPreparation.Refused
-            return if (settled && status in 200..299) MirrorPreparation.RefreshSucceeded
-            else MirrorPreparation.RefreshFailed
-        }
+        // This action belongs to the link displayed before the library commit. An expired
+        // token cannot authorize a new grant, even on the online-only fallback path.
+        if (stored.token.isExpired) return MirrorPreparation.Refused
         return MirrorPreparation.Ready(ProviderMirrorCredential(stored.token.accessToken, snapshot.operation) {
             currentSessionEpoch() == epoch && currentStoredToken()?.lineage == stored.lineage && !stored.token.isExpired
         })
@@ -204,6 +198,7 @@ object TraktAuth {
 
     internal fun playbackPost(
         account: SessionOwnerSnapshot.Account, checkInEpoch: Long? = null,
+        checkInReceipt: ((String) -> Unit)? = null,
         onConflict: ((TraktCheckIn.Conflict) -> Unit)? = null,
     ): PlaybackPost? {
         if (!isConfigured) return null
@@ -218,10 +213,11 @@ object TraktAuth {
             val manual = action == TrackerCall.CHECK_IN || action == TrackerCall.DELETE
             if (action == TrackerCall.HISTORY || manual != (checkInEpoch != null) || !current()) return@post null
             if (original.token.isExpired) {
+                if (manual) return@post null
                 // A rotation can help the next playback, but never authorises a pending title or delete.
                 refreshAfterSerialization(snapshot.operation, persistence) { spent ->
                     if (!current() || spent.lineage != original.lineage) throw TraktAuthException.SessionChanged
-                    performRefresh(snapshot.operation, spent, mirror = null, playback = current)
+                    performRefresh(snapshot.operation, spent, playback = current)
                 }
                 return@post null
             }
@@ -236,8 +232,9 @@ object TraktAuth {
                 currentCoroutineContext().ensureActive()
                 reconcileRejectedAccess(response.status, snapshot.operation, epoch, original.lineage, current)
             }
-            if (action == TrackerCall.CHECK_IN && response.status == 409) {
-                onConflict?.invoke(TraktCheckIn.Conflict.from(response.body))
+            if (action == TrackerCall.CHECK_IN) {
+                checkInReceipt?.invoke(response.body)
+                if (response.status == 409) onConflict?.invoke(TraktCheckIn.Conflict.from(response.body))
             }
             response.status
         }
@@ -257,10 +254,7 @@ object TraktAuth {
         } ?: return@withContext TraktPersonal.Unavailable
         val stored = snapshot.value ?: return@withContext TraktPersonal.Unavailable
         if (!current()) return@withContext TraktPersonal.Unavailable
-        if (stored.token.isExpired) {
-            validToken(snapshot)
-            return@withContext TraktPersonal.Unavailable
-        }
+        if (stored.token.isExpired) return@withContext TraktPersonal.Unavailable
         val credential = ProviderMirrorCredential(stored.token.accessToken, snapshot.operation) {
             currentSessionEpoch() == epoch && currentStoredToken()?.lineage == stored.lineage && !stored.token.isExpired
         }
@@ -450,19 +444,10 @@ object TraktAuth {
     /// Exchange the refresh token for a fresh set via `POST /oauth/token`, SINGLE-FLIGHT via [refreshMutex]:
     /// a second concurrent caller re-checks the store under the lock and reuses the winner's fresh token
     /// instead of spending the already-rotated refresh token (which would 401 and drop the session).
-    private class MirrorRefresh(
-        val origin: NativeLibraryMirrorOrigin,
-        val lineage: TokenPersistence.PersistedLineage,
-    ) {
-        var startedStatus: Int? = null
-    }
-
     private suspend fun refresh(
         operation: CredentialMutationCoordinator.Operation,
-        mirror: MirrorRefresh? = null,
     ): TraktToken = refreshAfterSerialization(operation, tokenStore ?: throw TraktAuthException.SecureStorage) { current ->
-        if (mirror != null && current.lineage != mirror.lineage) throw TraktAuthException.NotSignedIn
-        performRefresh(operation, current, mirror)
+        performRefresh(operation, current)
     }
 
     internal suspend fun refreshAfterSerialization(
@@ -492,7 +477,6 @@ object TraktAuth {
     private suspend fun performRefresh(
         operation: CredentialMutationCoordinator.Operation,
         spentToken: TokenPersistence.StoredToken,
-        mirror: MirrorRefresh?,
         playback: (() -> Boolean)? = null,
     ): TraktToken {
         if (!operation.isCurrent()) throw TraktAuthException.NotSignedIn
@@ -512,13 +496,13 @@ object TraktAuth {
             spentToken = spentToken,
             persistence = persistence,
             clearCurrent = ::signOut,
-            awaitSiblingRotation = if (mirror == null) ::delay else null,
+            awaitSiblingRotation = ::delay,
             request = {
                 if (playback != null) {
                     ProviderMirrorTransport.postPlayback(operation,
                         { playback() && currentStoredToken()?.lineage == spentToken.lineage },
                         "$API_BASE/oauth/token", baseHeaders(), body) ?: throw TraktAuthException.SessionChanged
-                } else if (mirror == null) {
+                } else {
                     IntegrationsHttp.request(
                         method = "POST",
                         urlString = "$API_BASE/oauth/token",
@@ -526,16 +510,6 @@ object TraktAuth {
                         body = body,
                         followRedirects = false,
                     )
-                } else {
-                    when (val sent = ProviderMirrorTransport.post(mirror.origin, operation,
-                        { currentStoredToken()?.lineage == spentToken.lineage },
-                        "$API_BASE/oauth/token", baseHeaders(), body)) {
-                        ProviderMirrorResponse.Refused -> throw TraktAuthException.NotSignedIn
-                        is ProviderMirrorResponse.Started -> {
-                            mirror.startedStatus = sent.response.status
-                            sent.response
-                        }
-                    }
                 }
             },
         )

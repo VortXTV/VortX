@@ -89,7 +89,7 @@ struct DiscoverView: View {
                 // Re-selecting the active Discover tab scrolls back to the top.
                 .scrollToTopOnBump(TabScrollKeys.discover)
             }
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
             .background(TVTabStackAnchor(tab: 1))
             .modifier(DiscoverDrawDestination(draws: draws))
             .navigationDestination(item: $detail) { target in

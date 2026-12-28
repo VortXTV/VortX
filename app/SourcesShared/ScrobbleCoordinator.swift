@@ -185,7 +185,7 @@ final class ScrobbleCoordinator: Sendable {
     /// watchlist. Whole-title intent (movie or show), gated on the watchlist toggle.
     @MainActor func addedToLibrary(_ meta: PlaybackMeta) {
         guard passesOwnerGate() else { return }
-        dispatch(meta, progress: 0) { ref, provider, session in
+        dispatch(meta, removing: false, progress: 0) { ref, provider, session in
             guard provider.capabilities.watchlist, provider.watchlistEnabled else { return }
             await provider.addToWatchlist(ref, session: session)
         }
@@ -194,7 +194,7 @@ final class ScrobbleCoordinator: Sendable {
     /// A title was removed from the library from a detail page: remove it from each provider's watchlist.
     @MainActor func removedFromLibrary(_ meta: PlaybackMeta) {
         guard passesOwnerGate() else { return }
-        dispatch(meta, progress: 0) { ref, provider, session in
+        dispatch(meta, removing: true, progress: 0) { ref, provider, session in
             guard provider.capabilities.watchlist, provider.watchlistEnabled else { return }
             await provider.removeFromWatchlist(ref, session: session)
         }
@@ -287,15 +287,7 @@ final class ScrobbleCoordinator: Sendable {
         )
     }
 
-    private func currentProviderSessions(
-    ) -> PlaybackProviderSessionSnapshot<TraktSessionID, SIMKLSessionID> {
-        PlaybackProviderSessionSnapshot(
-            traktSessionID: TraktAuth.storedSessionID,
-            simklSessionID: SIMKLAuth.storedSessionID
-        )
-    }
-
-    private func dispatch(_ meta: PlaybackMeta, progress: Double,
+    @MainActor private func dispatch(_ meta: PlaybackMeta, removing: Bool, progress: Double,
                           _ op: @escaping @Sendable (
                             ExternalMediaRef,
                             ExternalScrobbleProvider,
@@ -306,9 +298,17 @@ final class ScrobbleCoordinator: Sendable {
         // tt id, so without this a tmdb-catalog play on the shipped credential-less build would emit resolver
         // traffic. `isConfigured` is a synchronous constant check.
         guard TraktAuth.isConfigured || SIMKLAuth.isConfigured else { return }
-        let context = dispatchContext(meta, providerSessions: currentProviderSessions())
-        Task.detached(priority: .utility) {
-            await Self.performDispatch(context, progress: progress, op)
+        guard let viewer = TrackerViewer.capture() else { return }
+        guard let selected = TrackerLibrarySelection.intent,
+              selected.id == meta.libraryId, selected.type == meta.type, selected.removing == removing,
+              selected.profileID == viewer.profileID, selected.target == viewer.target,
+              !selected.routes.isEmpty else { return }
+        let routes = selected.routes
+        let context = dispatchContext(meta, providerSessions: .init(traktSessionID: selected.trakt, simklSessionID: selected.simkl))
+        Task.detached(priority: .utility) { [routes] in
+            await TrackerViewer.$origin.withValue(viewer) {
+                await Self.performDispatch(context, progress: progress, libraryViewers: routes, op)
+            }
         }
     }
 
@@ -342,6 +342,7 @@ final class ScrobbleCoordinator: Sendable {
         _ context: DispatchContext,
         progress: Double,
         playbackViewers: [String: TrackerViewer]? = nil,
+        libraryViewers: [String: TrackerViewer]? = nil,
         sample: TrackerSample? = nil,
         _ op: @escaping @Sendable (
             ExternalMediaRef,
@@ -354,6 +355,9 @@ final class ScrobbleCoordinator: Sendable {
         // catalog play. Collect the connected providers here so `op` runs against exactly those.
         var connected: [(ExternalScrobbleProvider, ExternalProviderSession)] = []
         for provider in ExternalScrobbleRegistry.providers {
+            if let libraryViewers {
+                guard provider.watchlistEnabled, await libraryViewers[provider.id]?.isCurrent() == true else { continue }
+            }
             if let playbackViewers {
                 // An explicit completion has no clock sample. A history-only provider
                 // cannot receive a start, pause or sub-threshold stop.
@@ -385,7 +389,7 @@ final class ScrobbleCoordinator: Sendable {
             season: context.season,
             episode: context.episode,
             title: context.title,
-            progress: progress
+            progress: progress, manual: libraryViewers != nil
         ) else { return }
         if let viewer = TrackerViewer.origin, !(await viewer.isCurrent()) { return }
         // ID resolution can suspend. Only a still-connected route with the original
@@ -408,7 +412,12 @@ final class ScrobbleCoordinator: Sendable {
         await withTaskGroup(of: Void.self) { group in
             for (provider, session) in connected {
                 group.addTask {
-                    guard let playbackViewers else { return await op(ref, provider, session) }
+                    if let libraryViewers {
+                        guard let original = libraryViewers[provider.id], await original.isCurrent(),
+                              provider.watchlistEnabled else { return }
+                        return await TrackerViewer.$origin.withValue(original) { await op(ref, provider, session) }
+                    }
+                    guard let playbackViewers else { return }
                     guard history ? provider.capabilities.history : provider.capabilities.liveScrobble,
                           let viewer = playbackViewers[provider.id], await viewer.isCurrent(),
                           provider.scrobbleEnabled else { return }
@@ -441,7 +450,14 @@ final class ScrobbleCoordinator: Sendable {
     /// second copy would drift the moment either side learned a new id form. Callers outside the fan-out
     /// must apply the gates themselves: this resolves an identity, it does not authorize a push.
     static func makeRef(libraryId: String, isSeries: Bool, season: Int?, episode: Int?,
-                        title: String?, progress: Double) async -> ExternalMediaRef? {
+                        title: String?, progress: Double, manual: Bool = false) async -> ExternalMediaRef? {
+        // Manual actions bind to exactly the ID the title offered. No opportunistic cross-provider lookup.
+        if manual {
+            guard let target = TrackerRatingTarget(catalogID: libraryId, type: isSeries ? "series" : "movie",
+                                                   season: season, episode: episode) else { return nil }
+            return ExternalMediaRef(isSeries: isSeries, imdb: target.imdb, tmdb: target.tmdb, season: season,
+                                    episode: episode, title: nil, year: nil, progress: progress)
+        }
         var imdb: String?
         var tmdb: Int?
         if libraryId.range(of: #"^tt\d{6,}$"#, options: .regularExpression) != nil {

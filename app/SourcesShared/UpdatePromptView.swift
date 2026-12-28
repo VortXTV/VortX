@@ -3,6 +3,77 @@ import SwiftUI
 import UIKit
 #endif
 
+/// The same device-local choice controls Settings, launch notices and the Mac menu check.
+struct UpdateNoticeSettings: View {
+    @ObservedObject var updates: UpdateChecker
+    @EnvironmentObject private var profiles: ProfileStore
+
+    private var canChoose: Bool {
+        profiles.active?.isKids == false && !ProfileStore.activeIsKids() &&
+            !profiles.needsPicker && profiles.pickerPresentation().pinChallenge == nil
+    }
+
+    private func choose(_ channel: UpdateChecker.NoticeChannel) {
+        guard canChoose else { return }
+        updates.setNoticeChannel(channel)
+    }
+
+    var body: some View {
+        if canChoose {
+            if let release = updates.available {
+                Button {
+                    guard canChoose, updates.available == release else { return }
+                    updates.presentAvailableIfNeeded(force: true)
+                } label: {
+                    Label("Review update", systemImage: "doc.text")
+                }
+                #if os(tvOS)
+                .buttonStyle(ChipButtonStyle(selected: false))
+                #endif
+            }
+            #if os(tvOS)
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                Text("Update notices")
+                    .font(Theme.Typography.cardTitle)
+                    .foregroundStyle(Theme.Palette.textPrimary)
+                HStack(spacing: Theme.Space.sm) {
+                    ForEach(UpdateChecker.NoticeChannel.allCases, id: \.self) { channel in
+                        let selected = updates.noticeChannel == channel
+                        Button { choose(channel) } label: {
+                            Label(channel.title, systemImage: selected ? "checkmark.circle.fill" : "circle")
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: selected))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                explanation.font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
+            .focusSection()
+            #else
+            Picker("Update notices", selection: Binding(get: { updates.noticeChannel }, set: choose)) {
+                ForEach(UpdateChecker.NoticeChannel.allCases, id: \.self) { channel in
+                    Text(channel.title).tag(channel)
+                }
+            }
+            explanation.font(.footnote).foregroundStyle(.secondary)
+            #endif
+        }
+    }
+
+    private var explanation: Text {
+        Text("This choice applies to checks on this device. Public betas may be less reliable. Updates are installed manually.")
+    }
+}
+
+private extension UpdateChecker.NoticeChannel {
+    var title: LocalizedStringKey {
+        switch self {
+        case .stableOnly: return "Stable only"
+        case .includeBetas: return "Include betas"
+        }
+    }
+}
+
 /// The modal "an update is available" popup, shared by every Apple platform. Bound via `.sheet(item:)` to
 /// `UpdateChecker.shared.prompt`, so it appears automatically once per launch (and again when the hourly
 /// re-check finds a still-newer build) instead of hiding in Settings. "Get the update" opens the install

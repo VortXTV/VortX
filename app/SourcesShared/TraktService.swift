@@ -17,7 +17,7 @@ import Foundation
 /// for; the app sends no `scope` parameter anywhere (see `TraktAuth`), so ratings needs no auth change.
 ///
 /// An actor so the shared instance is safe to call from anywhere (player thread, library actions)
-/// without external locking. Every write goes out with a fresh, auto-refreshed access token.
+/// without external locking. Explicit actions use only the existing access token.
 actor TraktService {
     static let shared = TraktService(auth: .shared)
 
@@ -99,6 +99,7 @@ actor TraktService {
         )
         if status == 422 { throw TraktServiceError.ignored }
         try expectSuccess(status)
+        if beforeDispatch != nil, (try? OwnerHistoryExactJSON.Object(data)) == nil { throw TraktServiceError.decoding }
         return try decode(TraktScrobbleResponse.self, from: data)
     }
 
@@ -247,6 +248,9 @@ actor TraktService {
             expectedSession: expectedSession
         )
         try expectSuccess(status)
+        if TrackerViewer.origin != nil {
+            guard status == 200, (try? OwnerHistoryExactJSON.array(data)) != nil else { throw TraktServiceError.decoding }
+        }
         return try decode([TraktRatingEntry].self, from: data)
     }
 
@@ -255,6 +259,11 @@ actor TraktService {
         items: TraktRatingItems,
         expectedSession: TraktSessionID
     ) async throws -> TraktSyncResponse {
+        guard let attempt = TrackerDestination.attempt,
+              attempt.change.traktItems(at: attempt.date) == items,
+              (attempt.change.action == .remove) == (path == "/sync/ratings/remove") else {
+            throw TraktServiceError.badURL
+        }
         let (data, status) = try await sendSessionBound(
             path: path,
             method: "POST",
@@ -262,6 +271,7 @@ actor TraktService {
             expectedSession: expectedSession
         )
         try expectSuccess(status)
+        guard attempt.change.confirms(status, data) else { throw TraktServiceError.decoding }
         return try decode(TraktSyncResponse.self, from: data)
     }
 
@@ -290,18 +300,42 @@ actor TraktService {
             body: CheckinBody(item: item),
             expectedSession: expectedSession
         )
+        if status == 201 || status == 409 {
+            guard (try? OwnerHistoryExactJSON.Object(data)) != nil else { throw TraktServiceError.decoding }
+        }
         if status == 409 {
-            // A malformed/absent conflict body must not turn a known 409 into a generic server error:
-            // fall through with a nil expiry so the caller still reports the right thing ("already
-            // checked in"), just without a time.
-            let conflict = try? AuthenticatedHTTPTransport.decodeJSON(
-                TraktCheckinConflict.self,
-                from: data
-            )
-            throw TraktServiceError.alreadyCheckedIn(expiresAt: TraktDate.parse(conflict?.expiresAt))
+            // Only a still-live conflict can authorize the destructive replacement prompt.
+            guard let conflict = try? AuthenticatedHTTPTransport.decodeJSON(TraktCheckinConflict.self, from: data),
+                  let until = TraktDate.parse(conflict.expiresAt), until > Date() else {
+                throw TraktServiceError.decoding
+            }
+            throw TraktServiceError.alreadyCheckedIn(expiresAt: until)
         }
         try expectSuccess(status)
-        return try decode(TraktCheckinResponse.self, from: data)
+        let receipt = try decode(TraktCheckinResponse.self, from: data)
+        // A positive, matching check-in is required before we can offer to end it.
+        guard status == 201, let id = receipt.id, id > 0, TraktDate.parse(receipt.watchedAt) != nil,
+              Self.matches(receipt, item: item) else { throw TraktServiceError.decoding }
+        return receipt
+    }
+
+    private static func matches(_ receipt: TraktCheckinResponse, item: TraktScrobbleItem) -> Bool {
+        func identifies(_ actual: TraktIDs?, _ target: TraktIDs) -> Bool {
+            guard let actual, target.imdb != nil || target.tmdb != nil || target.trakt != nil else { return false }
+            return (target.imdb == nil || target.imdb == actual.imdb) &&
+                (target.tmdb == nil || target.tmdb == actual.tmdb) &&
+                (target.trakt == nil || target.trakt == actual.trakt)
+        }
+        switch item {
+        case .movie(let movie):
+            return receipt.show == nil && receipt.episode == nil && identifies(receipt.movie?.ids, movie.ids)
+        case .episodeInShow(let show, let episode):
+            return receipt.movie == nil && identifies(receipt.show?.ids, show.ids) &&
+                receipt.episode?.season == episode.season && receipt.episode?.number == episode.number
+        case .episode(let episode):
+            guard let ids = episode.ids else { return false }
+            return receipt.movie == nil && identifies(receipt.episode?.ids, ids)
+        }
     }
 
     /// Delete the account's active check-in (`DELETE /checkin`, HTTP 204 on success). Trakt answers 404
@@ -354,8 +388,10 @@ actor TraktService {
         try Task.checkCancellation()
         guard let url = URL(string: TraktAuth.apiBase + path) else { throw TraktServiceError.badURL }
         let health = ServiceHealthHistory.shared.begin(.trakt)
-        let token = try await auth.validToken(for: expectedSession)
+        let owner = TrackerViewer.origin
+        let token = try await auth.validToken(for: expectedSession, allowRefresh: owner == nil)
         try Task.checkCancellation()
+        if let owner, !(await owner.isCurrent()) { throw TraktAuthError.sessionChanged }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 20
@@ -420,8 +456,10 @@ actor TraktService {
         let transport = transport
         let health = ServiceHealthHistory.shared.begin(.trakt)
         let viewer = try await TrackerViewer.traktWrite(path: path, method: method)
+        let playback = path.hasPrefix("/scrobble/")
+        let rating = path == "/sync/ratings" || path == "/sync/ratings/remove"
         let result: (Data, Int, String?) = try await auth.performSessionBoundWrite(
-            expectedSession: expectedSession
+            expectedSession: expectedSession, allowRefresh: playback && TraktPlaybackRetry.profileID == nil
         ) { token in
             guard let url = URL(string: TraktAuth.apiBase + path) else {
                 throw TraktServiceError.badURL
@@ -452,7 +490,7 @@ actor TraktService {
                     request,
                     allowedHosts: ["api.trakt.tv"],
                     maxResponseBytes: AuthenticatedHTTPTransport.controlResponseLimit,
-                    reportNotSent: beforeDispatch != nil
+                    reportNotSent: beforeDispatch != nil || rating
                 )
                 ServiceHealthHistory.shared.finish(timing, response.statusCode == 420 ? .rateLimited : .http(response.statusCode))
                 return (response.data, response.statusCode, response.statusCode == 401 ? token : nil)

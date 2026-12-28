@@ -72,10 +72,10 @@ export function bindEpisodeWatch(root: HTMLElement, series: string, inventory: I
       const count = quantity(draft.count);
       button.setAttribute("aria-expanded", "true");
       const question = removing
-        ? "Remove this episode’s watched mark? Playback history and resumes stay unchanged."
+        ? "Remove this episode’s watched mark for this profile on this device? Playback history and resumes stay unchanged."
         : `Mark ${count} through S${anchor.season}E${anchor.episode} as watched for this profile on this device? ` +
           "Resumes stay unchanged. Marks won’t add dates to your history or exports." + gaps;
-      note.innerHTML = `<p id="prefix-question">${escapeHtml(question)}</p>
+      note.innerHTML = `<p id="prefix-question">${escapeHtml(question)} Trakt and SIMKL won’t receive these changes.</p>
         <button type="button" class="chip" data-cancel-prefix aria-describedby="prefix-question">Cancel</button>
         <button type="button" class="chip selected" data-confirm-prefix aria-describedby="prefix-question">${removing ? "Remove mark" : "Mark " + count}</button>`;
       const cancel = note.querySelector<HTMLButtonElement>("[data-cancel-prefix]")!;

@@ -82,6 +82,7 @@ internal fun EpisodeNavigationControls(
     onOrder: (EpisodeOrder) -> Unit,
     onJump: (Episode) -> Unit,
     modifier: Modifier = Modifier,
+    numbering: com.vortx.android.ui.episodes.EpisodeOrderAccess? = null,
 ) {
     if (navigation.all.isEmpty()) return
     SideEffect { visit.observeScores(navigation) }
@@ -120,6 +121,9 @@ internal fun EpisodeNavigationControls(
             val trigger = Modifier.focusRequester(chartTrigger)
             if (tv) TvFilterChip(label, false, open, trigger, leadingIcon = VortXIcons.starFill)
             else Chip(label, false, open, trigger.chartFocus(), leadingIcon = VortXIcons.starFill)
+        }
+        if (numbering != null) item(key = "episode-numbering") {
+            com.vortx.android.ui.episodes.EpisodeOrderControl(numbering, visit, tv, isCurrent, onJump)
         }
         orderChips(navigation, order, tv, dialog = false) { if (isCurrent()) onOrder(it) }
     }

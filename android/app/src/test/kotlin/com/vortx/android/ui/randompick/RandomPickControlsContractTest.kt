@@ -18,7 +18,8 @@ class RandomPickControlsContractTest {
 
     @Test fun episodePickerPreservesPhoneEpisodeFocusAndTvTargets() {
         val phone = source("ui/screens/DetailScreen.kt")
-        assertTrue(phone.contains("item {\n                    Column {\n                    ActionsCluster("))
+        assertTrue(phone.contains("item {\n                    Column {\n" +
+            "                    val trackerSelection = selectedEpisodeId\n                    ActionsCluster("))
         assertTrue(phone.contains("restoreEpisodeFocusId = episode.id"))
         assertTrue(phone.contains("detailListState.scrollToItem(railItemIndex)"))
         val tv = source("ui/tv/TvDetailScreen.kt")

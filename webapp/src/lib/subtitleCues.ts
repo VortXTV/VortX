@@ -12,6 +12,8 @@ export type SubtitleFormat = "srt" | "vtt" | "ass";
 /** One cue: whole milliseconds and plain display text, its lines joined with "\n" and no markup. */
 export type Cue = { readonly startMs: number; readonly endMs: number; readonly text: string };
 
+interface CueCheck { complete: boolean }
+
 export type ParsedSubtitle = { readonly format: SubtitleFormat; readonly cues: readonly Cue[] };
 
 export { readCappedBytes } from "./responseBytes";
@@ -22,37 +24,24 @@ export { readCappedBytes } from "./responseBytes";
  *  positions marks UTF-16 without one; otherwise strict UTF-8, falling back to Windows-1252 (what browsers
  *  decode for Latin-1). Null when the result holds NUL characters, which only binary data (an image, an
  *  archive) produces, or when UTF-16 without a mark does not decode. */
-export function decodeSubtitleBytes(bytes: Uint8Array): string | null {
-  const text = decodeWithByteOrderMark(bytes) ?? decodeUtf16WithoutMark(bytes) ?? decodeUtf8OrLatin1(bytes);
-  return text === null || text.includes("\u0000") ? null : text;
-}
-
-function decodeWithByteOrderMark(bytes: Uint8Array): string | undefined {
-  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return new TextDecoder("utf-8").decode(bytes.subarray(3));
-  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes.subarray(2));
-  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes.subarray(2));
-  return undefined;
-}
-
-/** UTF-16 text with no mark has a zero high byte on its first (ASCII) character; text in UTF-8 or
- *  Latin-1 never starts with a zero byte. Undefined when the bytes do not look like UTF-16. */
-function decodeUtf16WithoutMark(bytes: Uint8Array): string | null | undefined {
-  if (bytes.length < 4) return undefined;
-  const encoding = bytes[0] !== 0 && bytes[1] === 0 ? "utf-16le" : bytes[0] === 0 && bytes[1] !== 0 ? "utf-16be" : null;
-  if (!encoding) return undefined;
+export function decodeSubtitleBytes(bytes: Uint8Array, report?: (encoding: string) => void): string | null {
+  const utf8Mark = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  const leMark = bytes[0] === 0xff && bytes[1] === 0xfe;
+  const beMark = bytes[0] === 0xfe && bytes[1] === 0xff;
+  const skip = utf8Mark ? 3 : leMark || beMark ? 2 : 0;
+  // An ASCII character with a zero high byte identifies unmarked UTF-16.
+  let encoding = leMark || (bytes.length >= 4 && bytes[0] !== 0 && bytes[1] === 0) ? "UTF-16LE"
+    : beMark || (bytes.length >= 4 && bytes[0] === 0 && bytes[1] !== 0) ? "UTF-16BE" : "UTF-8";
+  let text: string;
   try {
-    return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+    text = new TextDecoder(encoding, { fatal: !skip }).decode(bytes.subarray(skip));
   } catch {
-    return null;
+    if (encoding !== "UTF-8") return null;
+    text = new TextDecoder("windows-1252").decode(bytes);
+    encoding = "Windows-1252 (assumed)";
   }
-}
-
-function decodeUtf8OrLatin1(bytes: Uint8Array): string {
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    return new TextDecoder("windows-1252").decode(bytes);
-  }
+  report?.(encoding);
+  return text.includes("\u0000") ? null : text;
 }
 
 // ---- Format ------------------------------------------------------------------------------------------
@@ -93,13 +82,13 @@ function withoutLeadingMark(text: string): string {
  *  .vtt and the text has WebVTT timing lines. Cues that do not start at or after zero, end after they
  *  start, end within the cue timeline and keep some text are skipped. At most LINE_LIST_MAX_CUES are
  *  kept, the first ones in the file. */
-export function parseSubtitle(text: string, nameHint?: string): ParsedSubtitle | null {
+export function parseSubtitle(text: string, nameHint?: string, check?: CueCheck): ParsedSubtitle | null {
   if (text.length > VIEWER_FILE_MAX_BYTES || text.includes("\u0000")) return null;
   const head = withoutLeadingMark(text);
   const format = subtitleFormat(head) ?? (headerlessVtt(head, nameHint) ? "vtt" : null);
   if (!format) return null;
   const lines = head.replace(/\r\n?/g, "\n");
-  const found = format === "ass" ? assCues(lines) : blockCues(lines);
+  const found = format === "ass" ? assCues(lines, check) : blockCues(lines, check);
   return found.length ? { format, cues: [...found].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs) } : null;
 }
 
@@ -111,15 +100,25 @@ const VTT_METADATA_BLOCK = /^(?:WEBVTT|NOTE|STYLE|REGION)(?:[ \t]|$)/;
 
 /** SRT and WebVTT share one block grammar: blocks separated by blank lines, an optional index or cue id,
  *  a timing line, then the cue text. WebVTT header, NOTE, STYLE and REGION blocks are skipped whole. */
-function blockCues(text: string): Cue[] {
+function blockCues(text: string, check?: CueCheck): Cue[] {
   const found: Cue[] = [];
   for (const block of text.split(/\n[ \t]*\n/)) {
-    if (found.length >= LINE_LIST_MAX_CUES) break;
+    if (!block.trim()) continue;
+    if (found.length >= LINE_LIST_MAX_CUES) {
+      if (check) check.complete = false;
+      break;
+    }
     const lines = block.split("\n");
-    if (VTT_METADATA_BLOCK.test(lines[0].trim())) continue;
+    if (VTT_METADATA_BLOCK.test(lines[0].trim())) {
+      if (check && lines.some(line => line.includes("-->") && cueTiming(line))) check.complete = false;
+      continue;
+    }
     const at = lines.findIndex((line) => line.includes("-->"));
-    const timing = at < 0 ? null : cueTiming(lines[at]);
+    const timing = at < 0 ? null : cueTiming(lines[at], check);
     const cue = timing && validCue(timing.startMs, timing.endMs, plainCueText(lines.slice(at + 1)));
+    // Playback may skip malformed blocks. Sidecars must never silently lose or merge them.
+    if (check && (!cue || at > 1 ||
+        lines.slice(at + 1).some(line => line.includes("-->") && cueTiming(line)))) check.complete = false;
     if (cue) found.push(cue);
   }
   return found;
@@ -128,17 +127,18 @@ function blockCues(text: string): Cue[] {
 const TIMESTAMP = /^(?:(\d+):)?(\d{1,2}):(\d{1,2})[,.](\d{1,3})$/;
 
 /** "start --> end", where end may be followed by WebVTT cue settings. Hours are optional. */
-function cueTiming(line: string): { startMs: number; endMs: number } | null {
+function cueTiming(line: string, check?: CueCheck): { startMs: number; endMs: number } | null {
   const arrow = line.indexOf("-->");
-  const startMs = timestampMs(line.slice(0, arrow));
-  const endMs = timestampMs(line.slice(arrow + 3).trim().split(/[ \t]+/)[0]);
+  const startMs = timestampMs(line.slice(0, arrow), check);
+  const endMs = timestampMs(line.slice(arrow + 3).trim().split(/[ \t]+/)[0], check);
   return startMs === null || endMs === null ? null : { startMs, endMs };
 }
 
-function timestampMs(value: string): number | null {
+function timestampMs(value: string, check?: CueCheck): number | null {
   const match = TIMESTAMP.exec(value.trim());
   if (!match) return null;
   const [, hours = "0", minutes, seconds, fraction] = match;
+  if (check && (+minutes >= 60 || +seconds >= 60)) check.complete = false;
   return ((Number(hours) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000 + Number(fraction.padEnd(3, "0"));
 }
 
@@ -190,12 +190,11 @@ const ASS_DEFAULT_FIELDS = ["layer", "start", "end", "style", "name", "marginl",
 const ASS_TIME = /^(\d+):(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$/;
 
 /** ASS/SSA: the Dialogue lines of the [Events] section, in the field order its Format line names. */
-function assCues(text: string): Cue[] {
+function assCues(text: string, check?: CueCheck): Cue[] {
   let fields = ASS_DEFAULT_FIELDS;
   let inEvents = false;
   const found: Cue[] = [];
   for (const raw of text.split("\n")) {
-    if (found.length >= LINE_LIST_MAX_CUES) break;
     const line = raw.trim();
     if (line.startsWith("[")) {
       inEvents = /^\[events\]$/i.test(line);
@@ -207,7 +206,12 @@ function assCues(text: string): Cue[] {
       fields = entry[2].split(",").map((field) => field.trim().toLowerCase());
       continue;
     }
-    const cue = assCue(entry[2], fields);
+    if (found.length >= LINE_LIST_MAX_CUES) {
+      if (check) check.complete = false;
+      break;
+    }
+    const cue = assCue(entry[2], fields, check);
+    if (check && !cue) check.complete = false;
     if (cue) found.push(cue);
   }
   return found;
@@ -215,12 +219,12 @@ function assCues(text: string): Cue[] {
 
 /** One Dialogue value. Text is the last field and keeps its commas; override blocks ({...}) are dropped,
  *  \h is a space, \N and \n break lines. Everything else, "<" included, is literal text in ASS. */
-function assCue(value: string, fields: string[]): Cue | null {
+function assCue(value: string, fields: string[], check?: CueCheck): Cue | null {
   const textAt = fields.indexOf("text");
   const parts = value.split(",");
   if (textAt !== fields.length - 1 || parts.length < fields.length) return null;
-  const start = assTimeMs(parts[fields.indexOf("start")]);
-  const end = assTimeMs(parts[fields.indexOf("end")]);
+  const start = assTimeMs(parts[fields.indexOf("start")], check);
+  const end = assTimeMs(parts[fields.indexOf("end")], check);
   if (start === null || end === null) return null;
   const text = parts
     .slice(textAt)
@@ -234,10 +238,11 @@ function assCue(value: string, fields: string[]): Cue | null {
   return validCue(start, end, text);
 }
 
-function assTimeMs(value: string | undefined): number | null {
+function assTimeMs(value: string | undefined, check?: CueCheck): number | null {
   const match = ASS_TIME.exec((value ?? "").trim());
   if (!match) return null;
   const [, hours, minutes, seconds, fraction = "0"] = match;
+  if (check && (+minutes >= 60 || +seconds >= 60)) check.complete = false;
   return ((Number(hours) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000 + Number(fraction.padEnd(3, "0"));
 }
 

@@ -99,11 +99,13 @@ struct SettingsBackupSecretsTests {
     static let derivedCacheRegions = ["GB", "US"]
     /// Per-device choices and state (effects, Infuse handoffs, network shares) that must never travel either.
     static let deviceOnlyKeys = [
+        "vortx.local.updateNotices.v1.channel",
         "vortx.effects.backdrop", "vortx.effects.glass", "vortx.effects.motion", "vortx.effects.artwork",
         "vortx.infuse.handoffs", "vortx.networkShares.list",
         "vortx.streams.shortlist.v1.00000000-0000-0000-0000-000000000001.viewer.",
         "vortx.local.hiddenRecommendations.v1.00000000-0000-0000-0000-000000000001",
         "vortx.local.postPlay.v1.00000000-0000-0000-0000-000000000001",
+        "vortx.local.rewindCaptions.v1.00000000-0000-0000-0000-000000000001",
         "vortx.local.seekPreviews.v1.00000000-0000-0000-0000-000000000001",
         "vortx.local.downloadTrips.v1.00000000-0000-0000-0000-000000000001.binding",
     ]

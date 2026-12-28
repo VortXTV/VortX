@@ -1240,12 +1240,13 @@ fun PlayerScreen(
         subtitleTimingSeeks.tryEmit(positionMs)
     }
 
+    val rewindInput = remember(playbackSessionKey, engine) { RewindInput() }
     fun userSeekLocalBy(deltaMs: Long) {
         invalidateDownloadedEnd()
         val state = engine.state.value
         invalidateAutoSkipPending(state.positionMs)
         skipSeekRevision++
-        engine.seekBy(deltaMs)
+        if (deltaMs < 0) rewindInput.manual { engine.seekBy(deltaMs) } else engine.seekBy(deltaMs)
         val after = engine.state.value
         if (after.seekRevision == state.seekRevision) return
         val predicted = (after.seekTargetMs ?: after.seekLandingMs
@@ -1854,18 +1855,6 @@ fun PlayerScreen(
         sleepMinutes = null
     }
 
-    DisposableEffect(lifecycleOwner, partySession, controlSheet) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                if (controlSheet.value == ControlSheet.BROWSE) controlSheet.value = ControlSheet.NONE
-                partyPanelOwner = null
-                partySession?.cancelConnecting()
-                partySession?.pauseChat()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
     val partyButtonFocus = remember { FocusRequester() }
     var restorePartyFocus by remember(partySession) { mutableStateOf(false) }
     LaunchedEffect(partyPanelOpen, restorePartyFocus) {
@@ -1879,23 +1868,57 @@ fun PlayerScreen(
         enabled = partyPlayback,
         switching = sourceSwitchState.isSwitching || playerExitRequested || effectiveError || castOwned)
 
-    // PICTURE-IN-PICTURE (issue #77). The handle keeps the hosting activity's PiP params live
-    // (aspect ratio from the real video size, auto-enter armed only while actually rolling, the
-    // play/pause RemoteAction tracking the paused state) and reports [PlayerPipHandle.isInPip] so
-    // every touch surface below can vacate the tiny window. Home-press entry is auto-enter on S+
-    // and MainActivity's onUserLeaveHint -> PlayerPipBridge on 26-30; the chrome's PiP button is
-    // the explicit entry. Fail-soft: an unsupported device/host yields supported=false and the
-    // player renders exactly as before.
-    val pip = rememberPlayerPip(
-        enabled = currentPlayable.privateSession == null,
-        engine = engine,
-        onToggleUserPlayback = {
-            userTogglePlayback()
-        },
-        isActivelyPlaying = !playerState.isPaused && !playerState.hasEnded && !effectiveError,
-        isPaused = playerState.isPaused,
-        durationKnown = playerState.durationMs > 0L,
-    )
+    fun evidenceActive() = !playerExitRequested && !castOwned && !effectiveError && !sourceSwitchState.isSwitching &&
+        sourceSwitchState.sessionKey == playbackSessionKey && originalPlaybackOwner?.isActive == true &&
+        builtEngine === engine && engineHolder.get() === engine &&
+        !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
+
+    var gestureHud by remember(playbackSessionKey) { mutableStateOf<PlayerGestureHud?>(null) }
+    // Keep the presentation effects in a separate method from the large player composition.
+    @Composable
+    fun rememberPicturePresentation(): PlayerPipHandle {
+        DisposableEffect(lifecycleOwner, partySession, controlSheet) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_PAUSE) {
+                    if (controlSheet.value == ControlSheet.BROWSE) controlSheet.value = ControlSheet.NONE
+                    partyPanelOwner = null
+                    partySession?.cancelConnecting()
+                    partySession?.pauseChat()
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+        // Both compact presentations retain this exact source, engine, owner and local intent.
+        val pip = rememberPlayerPip(
+            engine, playbackSessionKey, playerState, playerAuthority, controlSheet, route = { routeChangedAtMs },
+            solo = { canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) },
+            local = { !castManager.state.value.isConnected && !castChooserOpen },
+            current = {
+                evidenceActive() && !stillWatchingPrompt && !controlsLocked && !awaitingQuality &&
+                    sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                    sourceSwitchState.playable === currentPlayable && playbackIntent.isBound(engine) &&
+                    currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                    withCurrentSubtitleOwnerState { true }
+            },
+            onToggleUserPlayback = ::userTogglePlayback, onSeek = ::userSeekLocalBy, onClose = ::exitPlayer,
+        )
+        // Crossing the PiP boundary: entering drops the chrome + any live gesture HUD (dead pixels in
+        // the small window); expanding back restores the controls so the viewer lands oriented.
+        LaunchedEffect(pip.isInPip) {
+            if (pip.isInPip) {
+                partySession?.pauseChat()
+                if (controlSheet.value == ControlSheet.INFO) controlSheet.value = ControlSheet.NONE
+                invalidateAutoSkipPending(engine.state.value.positionMs)
+                controlsVisible = false
+                gestureHud = null
+            } else {
+                showControls()
+            }
+        }
+        return pip
+    }
+    val pip = rememberPicturePresentation()
     val showStartupCover = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,
         playerState.startupEvidence, allowed = !effectiveError && !playerExitRequested && !playerState.hasEnded && !pip.isInPip)
     // The fallback scan only reads the immutable handoff snapshot. Keep it off the first
@@ -1923,21 +1946,6 @@ fun PlayerScreen(
     LaunchedEffect(partyPanelOwner, partyEntryOwner) {
         if (partyPanelOwner != partyEntryOwner) partyPanelOwner = null
     }
-    // Crossing the PiP boundary: entering drops the chrome + any live gesture HUD (dead pixels in
-    // the small window); expanding back restores the controls so the viewer lands oriented.
-    var gestureHud by remember(playbackSessionKey) { mutableStateOf<PlayerGestureHud?>(null) }
-    LaunchedEffect(pip.isInPip) {
-        if (pip.isInPip) {
-            partySession?.pauseChat()
-            if (controlSheet.value == ControlSheet.INFO) controlSheet.value = ControlSheet.NONE
-            invalidateAutoSkipPending(engine.state.value.positionMs)
-            controlsVisible = false
-            gestureHud = null
-        } else {
-            showControls()
-        }
-    }
-
     // No marker request on mount, focus or source change. A new file, engine, duration or viewer
     // retires both the one-playback permission and its server-only prompt boundaries.
     val serverReader = currentPlayable.serverSegmentReader(playerState.durationMs)?.takeIf {
@@ -1964,6 +1972,7 @@ fun PlayerScreen(
         engine = engine,
         playable = currentPlayable,
         speed = speed,
+        rewindInput = rewindInput,
         setUserPlaying = ::userSetPlaying,
         onUserSeek = {
             invalidateDownloadedEnd()
@@ -1998,7 +2007,7 @@ fun PlayerScreen(
             sourceOptions.observations?.failed(currentPlayable, runtimeMismatch, stallError)
         }
         val dispatch = currentOnSourceFailed ?: return@LaunchedEffect
-        if (currentPlayable.privateSession != null) return@LaunchedEffect
+        if (currentPlayable.privateSession != null || pip.isInPip) return@LaunchedEffect
         sourceFailureDispatched = true
         if (!awaitingQuality && latestState.isRejectedPlayerEnd(currentPlayable)) {
             dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs))
@@ -2163,6 +2172,11 @@ fun PlayerScreen(
         rememberSeriesSubtitle(track?.regionalLanguage()?.tag, if (id == null || id < 0) null else com.vortx.android.sources.SeriesSubtitleChoice.Kind.EMBEDDED,
             forced = track?.let { it.forced || it.title.lowercase().contains("forced") } ?: false)
         if (track == null) {
+            if (!engine.hasTemporarySubtitle && !engine.hasUnlistedPrimarySubtitle) {
+                val current = engine.state.value
+                current.subtitleTracks.singleOrNull { it.selected && it.id != engine.secondarySubtitleId }
+                    ?.let { rewindInput.rememberTrack(current.seekLoad, it) }
+            }
             engine.selectSubtitleTrack(id)
             mountShownSubtitleTiming(null)
             return
@@ -2934,11 +2948,6 @@ fun PlayerScreen(
     }
     BindTrackEffects()
 
-    fun evidenceActive() = !playerExitRequested && !castOwned && !effectiveError && !sourceSwitchState.isSwitching &&
-        sourceSwitchState.sessionKey == playbackSessionKey && originalPlaybackOwner?.isActive == true &&
-        builtEngine === engine && engineHolder.get() === engine &&
-        !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
-
     // Keep the existing title lookup and editor independent. Server evidence never enters the
     // shared cache, submit form or provider requests, including when the title has no IMDb mapping.
     val skipTitle = remember(playbackSessionKey) { currentPlayable.mountedSkipIdentity() }
@@ -3006,6 +3015,10 @@ fun PlayerScreen(
 
     val replay = rememberPlayerReplay(
         engine, playbackSessionKey, playerState, controlSheet, trackPreferences,
+        rewindInput = rewindInput,
+        rewindSettings = captionSettings.takeIf {
+            playable.privateSession == null && currentPlayable.privateSession == null && captionSettings.personal
+        },
         eligible = !currentPlayable.isLive && !currentPlayable.isTrailer && !castState.isConnected &&
             (currentPlayable.downloadedPlaybackAdmission == null || downloadedFileMounted) &&
             !castChooserOpen && !pip.isInPip && !controlsLocked && !stillWatchingPrompt && !showSkipEditor &&
@@ -3450,6 +3463,12 @@ fun PlayerScreen(
             }
             // Queue and episode callbacks can retire the owner before disposal can confirm the last tick.
             progressTimeline.finish(s.positionMs, s.durationMs)
+            // An explicit system window is permission for this source alone.
+            if (pip.isInPip) {
+                engine.disarmNextEpisodePrefetch("picture")
+                retirePlayer()
+                return@LaunchedEffect
+            }
             // Sleep timer set to "End of episode": this one finished, so STOP here (leave the player) rather
             // than auto-advancing to the next episode. Mirrors the Apple sleepAtEpisodeEnd branch.
             if (sleepAtEpisodeEnd) {
@@ -3639,7 +3658,7 @@ fun PlayerScreen(
                 if (duration <= 0L || currentPlayable.isLive) return false
                 showControls()
                 val percentage = (keyCode - AndroidKeyEvent.KEYCODE_0) / 10.0
-                userSeekLocalTo((duration * percentage).roundToLong())
+                rewindInput.manual { userSeekLocalTo((duration * percentage).roundToLong()) }
             }
             PlayerKeyboardShortcut.VOLUME_UP, PlayerKeyboardShortcut.VOLUME_DOWN -> {
                 showControls()
@@ -4357,7 +4376,26 @@ fun PlayerScreen(
             }
             .focusable(),
     ) {
-        engine.VideoSurface(modifier = Modifier.fillMaxSize(), emberArgb = emberAccent.toArgb(), scaleMode = scaleMode)
+        val browseAllowed = browseHost != null && !isLocalSession && !currentPlayable.isTrailer &&
+            !currentPlayable.isLive && !controlsLocked && !pip.isInPip && !stillWatchingPrompt &&
+            !showSkipEditor && !castChooserOpen && subtitleTimingUi.ear == null &&
+            canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) && evidenceActive()
+        fun ownsBrowser() = browseAllowed && evidenceActive() && controlSheet.value == ControlSheet.BROWSE &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            !castManager.state.value.let { it.isConnected && it.owner == castOwner } &&
+            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && sourceSwitchState.playable === currentPlayable &&
+            canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+            browseHost?.current() == true
+        val mini = rememberPlayerMini(
+            admitted = browseAllowed && (controlSheet.value == ControlSheet.BROWSE || controlSheet.value == ControlSheet.MORE) &&
+                pip.canDock() && browseHost?.current() == true,
+            sheet = controlSheet, engine = engine, paused = playerState.isPaused, route = { routeChangedAtMs },
+            current = { pip.canDock() && ownsBrowser() }, toggle = ::userTogglePlayback,
+            close = ::exitPlayer, showControls = ::showControls,
+        )
+        val dock = mini?.takeIf { controlSheet.value == ControlSheet.BROWSE }
+        if (dock != null) Box(Modifier.fillMaxSize().background(Color.Black))
+        engine.VideoSurface(modifier = miniVideoSurface(dock), emberArgb = emberAccent.toArgb(), scaleMode = scaleMode)
         if (showStartupCover) PlayerStartupCover(startupArtwork)
 
         // Tap layer: single tap toggles the chrome; double-tap seeks (right half = +10s, left half =
@@ -4431,7 +4469,7 @@ fun PlayerScreen(
                         onVolumeFraction = { setPlayerVolume((it * 100.0)) },
                         onSeekCommit = { target ->
                             showControls()
-                            userSeekLocalTo(target)
+                            rewindInput.manual { userSeekLocalTo(target) }
                         },
                         onHud = {
                             gestureHud = if (it is PlayerGestureHud.Volume)
@@ -4441,16 +4479,6 @@ fun PlayerScreen(
                 },
         )
 
-        val browseAllowed = browseHost != null && !isLocalSession && !currentPlayable.isTrailer &&
-            !currentPlayable.isLive && !controlsLocked && !pip.isInPip && !stillWatchingPrompt &&
-            !showSkipEditor && !castChooserOpen && subtitleTimingUi.ear == null &&
-            canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) && evidenceActive()
-        fun ownsBrowser() = browseAllowed && evidenceActive() && controlSheet.value == ControlSheet.BROWSE &&
-            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-            !castManager.state.value.let { it.isConnected && it.owner == castOwner } &&
-            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && sourceSwitchState.playable === currentPlayable &&
-            canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
-            browseHost?.current() == true
         val localPlayback = !castOwned && !pip.isInPip
         SideEffect { problem?.localPlayback(localPlayback) }
         val stationSource = sourceSwitchState.currentSource
@@ -4487,6 +4515,7 @@ fun PlayerScreen(
             problem = problem.takeIf { localPlayback && !partyPanelOpen && !showSkipEditor &&
                 !stillWatchingPrompt && !castChooserOpen && subtitleTimingUi.ear == null },
             browseHost = browseHost?.takeIf { browseAllowed },
+            miniPlayer = mini,
             onBrowseEpisode = { episode ->
                 if (ownsBrowser()) {
                     requestEpisodeSwitch(episode)
@@ -4769,7 +4798,7 @@ fun PlayerScreen(
             },
             onSwitchEpisode = { requestEpisodeSwitch(it) },
             // The explicit PiP entry (user action); null on devices/hosts that cannot PiP, which
-            // hides the control entirely. Home-press entry rides auto-enter / onUserLeaveHint.
+            // hides the control entirely.
             onEnterPip = if (pip.supported) {
                 { pip.enter() }
             } else {
@@ -5653,7 +5682,10 @@ private fun readOwnSubtitleFile(resolver: ContentResolver, uri: Uri): ViewerSubt
         }
         if (declaredSize > SubtitleTimingContract.VIEWER_FILE_MAX_BYTES) return tooBig
         resolver.openInputStream(uri)?.use { stream ->
-            ViewerSubtitleFile.readCapped(stream)?.let { bytes -> ViewerSubtitleFile.load(bytes, name) } ?: tooBig
+            ViewerSubtitleFile.readCapped(stream)?.let { bytes ->
+                if (uri.isLocalCueDocument()) ViewerSubtitleFile.loadLocal(bytes, name)
+                else ViewerSubtitleFile.load(bytes, name)
+            } ?: tooBig
         } ?: unreadable
     } catch (_: Exception) {
         unreadable

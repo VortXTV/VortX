@@ -131,3 +131,27 @@ test('A rejected operation returning in the foreground keeps a usable planner',a
   assert.equal(q('[data-offline-shelf]').hidden,false);
   assert.ok(q('[data-trip="toggle"]'),'visible shelf lost planner');
 });
+
+test('Offline lets the current viewer preview their own sidecar without opening a second reader or changing playback',async t=>{
+  const {q,dispose,readers}=await fixture();
+  t.after(dispose);
+  q('[data-offline-play]').click();await wait();
+  const video=q('video'); video.currentTime=4; video.onloadedmetadata();
+  const url=video.src;
+  const launch=q('[data-cue-pick]');
+  assert.ok(launch);
+  launch.click();
+  const input=q('[data-cue-file]');
+  input.files=[new File(['00:00:04,000 --> 00:00:05,000\nLocal words'],'private.srt')];
+  input.dispatchEvent(new FakeEvent('change'));
+  for(let i=0;i<20&&!q('[data-cue-text]');i++)await wait();
+  assert.equal(q('[data-cue-text]').textContent,'Local words');
+  q('[data-cue="later"]').click();
+  assert.equal(video.currentTime,4);
+  assert.equal(video.src,url);
+  assert.equal(readers.size,1);
+  video.dispatchEvent(new FakeEvent('encrypted'));await wait();
+  assert.equal(q('[data-cue-text]'),null);
+  assert.equal(readers.size,0);
+  assert.doesNotMatch(document.body.textContent,/Local words|private\.srt/);
+});

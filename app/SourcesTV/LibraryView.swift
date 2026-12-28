@@ -252,7 +252,7 @@ struct LibraryView: View {
                 // Re-selecting the active Library tab scrolls back to the top.
                 .scrollToTopOnBump(TabScrollKeys.library)
             }
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
             .background(TVTabStackAnchor(tab: 2))
             .navigationDestination(isPresented: randomLibraryPresented) { randomLibraryDestination }
         }

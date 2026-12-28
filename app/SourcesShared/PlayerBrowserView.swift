@@ -12,6 +12,8 @@ struct PlayerBrowserView: View {
     let activate: (UUID, Cell) -> Void
     let close: () -> Void
     var onBack: (() -> Void)?
+    var paused = false
+    var validMini: () -> Bool = { false }
     @ObservedObject private var catalog = CatalogPreferences.shared
     @ReducedMotion private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -60,12 +62,23 @@ struct PlayerBrowserView: View {
                     #if !os(tvOS)
                     .onTapGesture(perform: close)
                     #endif
-                drawer(snapshot, width: frame.size.width)
-                    .frame(maxWidth: .infinity, maxHeight: min(frame.size.height, max(286, frame.size.height * 0.72)))
-                    .background {
-                        PlayerBrowseGlass(appearance: appearance)
-                            .ignoresSafeArea(edges: [.horizontal, .bottom])
-                    }
+                if snapshot.mini != nil {
+                    let layout = MiniPlayerLayout(size: frame.size, remote: snapshot.remote)
+                    MiniPlayerControls(snapshot: snapshot, paused: paused, frame: layout.controls,
+                                       valid: validMini, activate: activate)
+                    drawer(snapshot, width: layout.browser.width)
+                        .frame(width: layout.browser.width, height: layout.browser.height)
+                        .background(PlayerBrowseGlass(appearance: appearance))
+                        .clipped()
+                        .position(x: layout.browser.midX, y: layout.browser.midY)
+                } else {
+                    drawer(snapshot, width: frame.size.width)
+                        .frame(maxWidth: .infinity, maxHeight: min(frame.size.height, max(286, frame.size.height * 0.72)))
+                        .background {
+                            PlayerBrowseGlass(appearance: appearance)
+                                .ignoresSafeArea(edges: [.horizontal, .bottom])
+                        }
+                }
             }
             .frame(width: frame.size.width, height: frame.size.height)
         }
@@ -96,6 +109,22 @@ struct PlayerBrowserView: View {
         .onValueChange(of: feedback.revision) { _ in
             guard menu?.id == snapshot.id else { return }
             menu?.refreshRecommendations()
+            menu?.refreshHome()
+        }
+        .onReceive(HomeCatalogueStore.shared.$revision.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if menu?.id == snapshot.id { menu?.refreshHome() }
+        }
+        .onReceive(CoreBridge.shared.$boardRows.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if menu?.id == snapshot.id { menu?.refreshHome() }
+        }
+        .onValueChange(of: catalog.homeCatalogueRegion) { _ in
+            if menu?.id == snapshot.id { menu?.refreshHome() }
+        }
+        .onValueChange(of: catalog.hidden) { _ in
+            if menu?.id == snapshot.id { menu?.refreshHome() }
+        }
+        .onReceive(HomeRailPreferences.shared.$hidden.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if menu?.id == snapshot.id { menu?.refreshHome() }
         }
         .task(id: snapshot.id) { await loadTitles(snapshot) }
         .task(id: snapshot.id) { await loadPosters(snapshot) }
@@ -166,6 +195,9 @@ struct PlayerBrowserView: View {
                         #endif
                         if snapshot.policy.seasons.count > 1 {
                             rail(.seasons, "Seasons", snapshot.policy.seasons.count, snapshot)
+                        }
+                        if !snapshot.home.isEmpty {
+                            rail(.home, String(localized: "From your catalogs"), snapshot.home.count, snapshot)
                         }
                         if !snapshot.collection.isEmpty {
                             rail(.collection, snapshot.collectionTitle, snapshot.collection.count, snapshot)
@@ -575,7 +607,8 @@ private struct PlayerBrowseTile: View {
                 // an unwatched still just to blur it.
                 if !hidden || (!appearance.opaque && snapshot.meta.poster != nil) {
                     PlayerBrowseArtwork(request: art, snapshot: snapshot, opaque: appearance.opaque,
-                                        cachedOnly: cell.row == .collection && snapshot.savedOrderProof != nil)
+                                        cachedOnly: cell.row == .collection && snapshot.savedOrderProof != nil,
+                                        residentOnly: cell.row == .home)
                         .frame(width: width, height: height).clipped()
                         .blur(radius: hidden ? 14 : 0, opaque: true)
                         .opacity(hidden ? 0.5 : 1)
@@ -653,6 +686,7 @@ private struct PlayerBrowseArtwork: View {
     let snapshot: PlayerBrowseMenu
     let opaque: Bool
     let cachedOnly: Bool
+    let residentOnly: Bool
     @State private var loaded: (request: PlayerBrowsePolicy.Artwork, image: VXPosterImage)?
 
     var body: some View {
@@ -677,10 +711,14 @@ private struct PlayerBrowseArtwork: View {
             guard loaded?.request != request, snapshot.isCurrent else { return }
             let result = await request.load(backdrop: { id, type in
                 guard snapshot.isCurrent else { return nil }
-                if cachedOnly { return await LandscapeBackdropCache.shared.cachedBackdrop(id: id, type: type) }
+                if cachedOnly || residentOnly { return await LandscapeBackdropCache.shared.cachedBackdrop(id: id, type: type) }
                 return await LandscapeBackdropCache.backdrop(id: id, type: type)
             }, image: { url -> VXPosterImage? in
                 guard snapshot.isCurrent else { return nil }
+                if residentOnly {
+                    guard let address = URL(string: url) else { return nil }
+                    return PosterImageLoader.cached(address) ?? PosterImageLoader.cached(address, maxPixel: 620)
+                }
                 return await PosterImageLoader.load(url, maxPixel: 620)
             })
             guard !Task.isCancelled, snapshot.isCurrent else { return }

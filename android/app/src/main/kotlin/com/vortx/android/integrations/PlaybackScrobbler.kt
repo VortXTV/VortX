@@ -1,12 +1,35 @@
 package com.vortx.android.integrations
 
 import com.vortx.android.model.MediaRef
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.PlaybackContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+
+/** A play can only be reported for one unambiguous title and the episode actually mounted. */
+internal fun MediaRef.matchesTrackerPlayback(context: PlaybackContext?): Boolean {
+    val type = if (isSeries) MediaType.SERIES else MediaType.MOVIE
+    val imdbId = imdb
+    val id = when {
+        imdbId != null && tmdb == null && imdbId.startsWith("tt") -> imdbId
+        imdb == null && tmdb != null -> "tmdb:$tmdb"
+        else -> return false
+    }
+    val title = TraktPersonal.title(type, id) ?: return false
+    if (isSeries) {
+        if (season !in 0..9999 || episode !in 1..99999) return false
+    } else if (season != null || episode != null) return false
+    if (context == null) return true
+    if (context.type != type.id || context.season != season || context.episode != episode ||
+        TraktPersonal.title(type, context.contentId)?.canonicalId != title.canonicalId) return false
+    if (isSeries && (!context.hasExplicitSeason || !context.hasExplicitEpisode)) return false
+    val suffix = if (isSeries) ":$season:$episode" else ""
+    return context.videoId == context.contentId + suffix || context.videoId == title.canonicalId + suffix
+}
 
 internal enum class TrackerCall(val path: String) {
     START("/scrobble/start"), PAUSE("/scrobble/pause"), STOP("/scrobble/stop"),
@@ -79,8 +102,8 @@ internal class PlaybackScrobbler(
     private var stopped = false
 
     fun start(point: TrackerPosition) {
-        if (stopped || playing || point.durationMs <= 0L || point.positionMs < 0 || !ref.hasUsableId ||
-            ref.isSeries && ((ref.season ?: -1) < 0 || (ref.episode ?: 0) <= 0)) return
+        if (stopped || playing || point.durationMs <= 0L || point.positionMs < 0 ||
+            !ref.matchesTrackerPlayback(null)) return
         playing = true
         dispatch(TrackerCall.START, point)
         started = true

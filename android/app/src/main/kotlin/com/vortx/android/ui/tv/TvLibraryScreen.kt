@@ -160,8 +160,8 @@ fun TvLibraryScreen(
                     viewModel.finishTvFocus(focus)
                     if (restore === focus) restore = null
                 },
-                onRemember = { focus, item, open, mark ->
-                    if (pickerIsActive) viewModel.rememberTvCard(focus, item, open, mark) { restore = it }
+                onRemember = { focus, item, open, mark, choice ->
+                    if (pickerIsActive) viewModel.rememberTvCard(focus, item, open, mark, choice) { restore = it }
                 },
                 landingState = landingState,
                 landingCurrent = { published -> pickerIsActive && landingViewModel.state.value === published },
@@ -213,7 +213,7 @@ private fun TvLibraryContent(
     active: Boolean,
     restore: TvLibraryFocus?,
     onRestore: (TvLibraryFocus) -> Unit,
-    onRemember: (TvLibraryFocus, MetaItem, (() -> Unit)?, Boolean?) -> Unit,
+    onRemember: (TvLibraryFocus, MetaItem, (() -> Unit)?, Boolean?, com.vortx.android.integrations.TrackerLibraryChoice?) -> Unit,
     landingState: UiState<LibraryLandingResult>,
     landingCurrent: (UiState<LibraryLandingResult>) -> Boolean,
     onRetryLanding: () -> Unit,
@@ -260,11 +260,12 @@ private fun TvLibraryContent(
     val keys = remember(shown) { shown.map(::searchResultItemKey).distinct() }
     val target = remember(restore, keys, result.owner) { restore?.target(result.owner, keys) }
     val requester = remember(restore, target) { FocusRequester() }
-    fun rememberTvCard(item: MetaItem, open: (() -> Unit)? = null, mark: Boolean? = null) {
+    fun rememberTvCard(item: MetaItem, open: (() -> Unit)? = null, mark: Boolean? = null,
+                       choice: com.vortx.android.integrations.TrackerLibraryChoice? = null) {
         val owner = result.owner ?: return
         val key = searchResultItemKey(item)
         val y = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }?.offset?.y ?: 0
-        onRemember(TvLibraryFocus(owner, keys, key, y, genreChoice, segment, smartSelected, finish), item, open, mark)
+        onRemember(TvLibraryFocus(owner, keys, key, y, genreChoice, segment, smartSelected, finish), item, open, mark, choice)
     }
     LaunchedEffect(restore, keys, active, landingState, filterScope) {
         if (!active || restore == null) return@LaunchedEffect
@@ -366,7 +367,7 @@ private fun TvLibraryContent(
             timeLabel = if (finish == FinishWithin.OFF) null else finishLabel(plan.times[item.type to item.id]),
             onClick = { rememberTvCard(item, open = { onItem(item) }) },
             onFocused = { focusedItem = item },
-            onRemove = { rememberTvCard(item) },
+            onRemove = { rememberTvCard(item, choice = it) },
             onMarkWatched = { isWatched -> rememberTvCard(item, mark = isWatched) },
         )
     }

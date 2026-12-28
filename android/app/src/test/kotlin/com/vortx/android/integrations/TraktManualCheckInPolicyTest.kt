@@ -11,8 +11,16 @@ import org.junit.Test
 
 class TraktManualCheckInPolicyTest {
     private val movie = MetaDetail(id = "tt1234567", type = MediaType.MOVIE, name = "Film")
-    private val series = MetaDetail(id = "tmdb:tv:42", type = MediaType.SERIES, name = "Show")
-    private val episode = Episode(id = "ep-2", title = "Episode", season = 2, episode = 5)
+    private val episode = Episode(id = "tmdb:tv:42:2:5", title = "Episode", season = 2, episode = 5)
+    private val series = MetaDetail(id = "tmdb:tv:42", type = MediaType.SERIES, name = "Show", videos = listOf(episode))
+
+    @Test fun completedOrUncertainCheckInsCannotBeRepeatedByADoublePress() {
+        val target = TraktManualCheckInPolicy.Owner(1, "owner", "tt1234567", TraktManualCheckInPolicy.Target.Movie("tt1234567"))
+        for (result in listOf(TraktManualCheckInPolicy.RequestState.SUCCESS, TraktManualCheckInPolicy.RequestState.FAILURE)) {
+            try { assertNull(TraktManualCheckInPolicy.begin(result, target)) }
+            finally { TraktManualCheckInPolicy.finish(target) }
+        }
+    }
 
     @Test fun `movie target needs only its title identity`() {
         assertEquals(TraktManualCheckInPolicy.Target.Movie("tt1234567"),
@@ -23,12 +31,14 @@ class TraktManualCheckInPolicyTest {
         assertEquals(TraktManualCheckInPolicy.Target.EpisodeTarget("tmdb:42", 2, 5),
             TraktManualCheckInPolicy.target(series, episode))
         assertNull(TraktManualCheckInPolicy.target(series, null))
+        assertNull(TraktManualCheckInPolicy.target(series.copy(videos = emptyList()), episode))
+        assertNull(TraktManualCheckInPolicy.target(series, episode.copy(id = "tmdb:tv:24:2:5")))
     }
 
     @Test fun `explicitly selected special episode with season zero is valid`() {
-        val special = episode.copy(season = 0, episode = 2)
+        val special = episode.copy(id = "tmdb:tv:42:0:2", season = 0, episode = 2)
         assertEquals(TraktManualCheckInPolicy.Target.EpisodeTarget("tmdb:42", 0, 2),
-            TraktManualCheckInPolicy.target(series, special))
+            TraktManualCheckInPolicy.target(series.copy(videos = listOf(special)), special))
     }
 
     @Test fun `series with no resolved episode and unusable id cannot be offered`() {

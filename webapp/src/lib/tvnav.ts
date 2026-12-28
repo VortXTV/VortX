@@ -69,11 +69,16 @@ function isTextInput(node: EventTarget | null): boolean {
   return node.isContentEditable;
 }
 
+function miniControls() {
+  const player = el("player");
+  return player?.classList.contains("pl-mini") ? el("pl-mini-controls") : null;
+}
+
 /** The focus scope for the current surface. Player open -> [] (yield entirely). A chooser, preview or Detail overlay ->
  *  just the overlay (so the D-pad can't wander onto the surface behind it). Otherwise the persistent
  *  shell: brand, main content, and the tabbar. */
 function scopeRoots(): HTMLElement[] {
-  if (isPlayerOpen()) return [];
+  if (isPlayerOpen() && !miniControls()) return [];
   const intro = el("cinema-intro");
   if (intro) return [intro];
   const recordings = el("live-recordings");
@@ -99,6 +104,8 @@ function scopeRoots(): HTMLElement[] {
   if (brand) roots.push(brand);
   if (main) roots.push(main);
   if (tabbar) roots.push(tabbar);
+  const mini = miniControls();
+  if (mini) roots.push(mini);
   return roots;
 }
 
@@ -248,6 +255,20 @@ function move(dir: Dir): void {
       return;
     }
   }
+  const mini = miniControls();
+  if (mini?.contains(current)) {
+    // Keep adjacent compact controls predictable, even over dense poster rails.
+    const row = Array.from(mini.querySelectorAll<HTMLElement>("button"));
+    const i = row.indexOf(current);
+    if (dir === "left" || dir === "right") {
+      const delta = (dir === "right" ? 1 : -1) * (getComputedStyle(mini).direction === "rtl" ? -1 : 1);
+      const button = row[i + delta];
+      if (button) { button.focus({ preventScroll: true }); return; }
+    } else if (dir === "down") {
+      const tab = document.querySelector<HTMLElement>(".tab.active");
+      if (tab) { focusEl(tab); return; }
+    }
+  }
   const from = current.getBoundingClientRect();
   const candidates = focusablesIn(roots);
   let best: HTMLElement | null = null;
@@ -269,7 +290,7 @@ function move(dir: Dir): void {
  *  playerControls.ts and main.ts, extended with the top-level exit a TV Back button needs. `canExit` is false in
  *  a browser tab, where Home has nowhere further back; the return says whether anything happened. */
 function back(canExit = true): boolean {
-  if (isPlayerOpen()) {
+  if (isPlayerOpen() && !miniControls()) {
     if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
     return true;
   }
@@ -293,6 +314,8 @@ function back(canExit = true): boolean {
   if (detail && detail.classList.contains("active")) {
     const cancelMarks = detail.querySelector<HTMLButtonElement>("[data-cancel-prefix]");
     if (cancelMarks) { cancelMarks.click(); return true; }
+    const numbering = detail.querySelector<HTMLButtonElement>("[data-numbering-back]");
+    if (numbering && !detail.querySelector(".trailer-overlay")) { numbering.click(); return true; }
     const trip = detail.querySelector<HTMLButtonElement>(tripClose);
     if (trip && !detail.querySelector(".trailer-overlay")) { trip.click(); return true; }
     const guide = detail.querySelector<HTMLButtonElement>('[data-action="advisory-edit"][aria-expanded="true"]') ??
@@ -317,7 +340,7 @@ function back(canExit = true): boolean {
       return true;
     }
     navigate({ name: detail.querySelector("[data-on-demand-return]") ? "live" :
-      detail.querySelector("[data-mix-return]") ? "library" : "home" });
+      detail.querySelector("[data-mix-return], [data-queue-return]") ? "library" : "home" });
     return true;
   }
   // Several Settings editors can coexist. The focused one (or its opener)
@@ -326,13 +349,16 @@ function back(canExit = true): boolean {
   const badges = main?.querySelector<HTMLElement>('[data-badge-editor]:not([hidden])');
   const editors = [
     [el("playback-shortcuts"), '[data-shortcut-op="back"]'],
+    [el("simple-view-preview"), '[data-view="cancel"]'],
     [el("settings-order-editor"), '[data-section-op="done"]'],
+    [el("forget-comment-id"), "[data-health-keep]"],
     [el("service-health"), "[data-health-close]"],
     [el("release-calendar"), '[data-cal="close"]'],
     [el("history-stats"), "[data-stats-back]"],
     [el("playback-check"), "[data-check-close]"],
     [el("profile-copy"), "[data-copy-cancel]"],
     [el("search-refinements"), '[data-refine="close"]'],
+    [el("playback-queue"), '[data-queue="cancel"]'],
     [el("series-mixes"), '[data-mix="cancel"]'],
     [main?.querySelector<HTMLElement>(".trip-planner"), tripClose],
     [main?.querySelector<HTMLElement>("[data-episode-reset]:not([hidden])"), '[data-action="cancel-episode-reset"]'],
@@ -365,6 +391,8 @@ function back(canExit = true): boolean {
   const clear = el("discover-filters")?.querySelector<HTMLElement>('[data-browse="clear"]');
   if (clear && !clear.hidden && parseRoute().name === "discover") { clear.click(); return true; }
   if (fallback) { fallback.click(); return true; }
+  const restore = miniControls()?.querySelector<HTMLButtonElement>("#pl-mini-restore");
+  if (restore) { restore.click(); return true; }
   if (parseRoute().name === "offline") {
     const cancel = el("main")?.querySelector<HTMLElement>("[data-offline-cancel]:not([hidden]), [data-offline-stop]");
     if (cancel) cancel.click();
@@ -436,7 +464,7 @@ function onKeydown(e: KeyboardEvent): void {
   }
 
   // While the player is open it owns the arrows / OK (seek, volume, play-pause); we only kept BACK above.
-  if (isPlayerOpen()) return;
+  if (isPlayerOpen() && !miniControls()) return;
 
   switch (e.key) {
     case "ArrowUp":
@@ -477,7 +505,7 @@ export function controllerNavigate(action: string): boolean {
   // At the end of a rail the controller produces neither a DOM key nor a focus change.
   if (el("featured")?.classList.contains("preview-playing")) window.dispatchEvent(new Event("vortx:controller-input"));
   if (action === "back") return back(active);
-  if (isPlayerOpen()) return false;
+  if (isPlayerOpen() && !miniControls()) return false;
   const roots = scopeRoots();
   if (!roots.length) return false;
   const dir = CONTROLLER_DIRECTIONS[action];

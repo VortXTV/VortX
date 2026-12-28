@@ -1,6 +1,5 @@
 package com.vortx.android.ui.tv
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -93,6 +92,7 @@ import com.vortx.android.ui.components.posterMenuFor
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.viewerCanvas
 import com.vortx.android.ui.viewmodel.HomeViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
@@ -271,7 +271,6 @@ private fun TvHomeContent(
     onSurprise: () -> Boolean = { false },
     partyRoom: WatchPartyRoom?,
 ) {
-    val colors = VortXTheme.colors
     val catalogs = genres.catalogs
     val allCatalogs = remember(catalogs) { tvHomeCatalogs(catalogs) }
     val access = rememberHomeLayout()
@@ -402,7 +401,7 @@ private fun TvHomeContent(
         }
     }
 
-    val heroHeight = (LocalConfiguration.current.screenHeightDp * 0.5f).dp.coerceIn(280.dp, 460.dp)
+    val preferredHeroHeight = (LocalConfiguration.current.screenHeightDp * 0.5f).dp.coerceIn(280.dp, 460.dp)
     fun acceptFocus(rowId: String, item: MetaItem) {
         choosingShelf = false
         hasReceivedFocus = true
@@ -416,7 +415,9 @@ private fun TvHomeContent(
     val enrichedHeroItem = if (releaseHero || heroItem != null && (heroItem.serverTitleOnly ||
         !com.vortx.android.home.continueWatchingMayUseGenericEnrichment(heroItem)))
         heroItem else rememberEnrichedHeroItem(heroItem)
-    Box(modifier = modifier.fillMaxSize().background(colors.canvas)) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize().viewerCanvas()) {
+    // The top bar and any extra overscan margin leave less room for the first focusable row.
+    val heroHeight = minOf(preferredHeroHeight, maxHeight * 0.5f)
     Column(modifier = Modifier.fillMaxSize().focusProperties { canFocus = browseCatalogId == null }) {
         // Hook site: the living-backdrop cinematic hero (backdrop crossfade + Ken Burns + ambient trailer +
         // metadata overlay) lives in TvAmbientHero.kt. It follows the enriched focus-driven hero item.

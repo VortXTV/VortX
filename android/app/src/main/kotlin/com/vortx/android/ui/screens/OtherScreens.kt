@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -126,6 +127,7 @@ import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.search.searchResultSectionHeaderKey
 import com.vortx.android.ui.search.searchResultSections
 import com.vortx.android.ui.search.titleResourceId
+import com.vortx.android.ui.settings.LocalViewerLayout
 import com.vortx.android.ui.settings.SettingsMenu
 import com.vortx.android.ui.settings.SettingsOrderControls
 import com.vortx.android.ui.settings.SettingsSlot
@@ -857,7 +859,9 @@ fun SettingsScreen(
         row(SettingsSlot.DIAGNOSTICS, VortXIcons.download, stringResource(R.string.settings_order_diagnostics),
             if (DiagnosticsLog.probeEnabled) "Logging on" else "Logging off", it)
     }
-    row(SettingsSlot.ABOUT, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_news), "Version ${BuildConfig.VERSION_NAME}", onWhatsNewClick)
+    row(SettingsSlot.ABOUT, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_news),
+        if (activeProfile?.isKids == false) stringResource(R.string.update_notices_entry, BuildConfig.VERSION_NAME)
+        else "VortX ${BuildConfig.VERSION_NAME}", onWhatsNewClick)
     if (BuildConfig.DEBUG && onOpenGallery != null) {
         row(SettingsSlot.GALLERY, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_gallery), "Debug", onOpenGallery)
     }
@@ -869,12 +873,15 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
     ) {
         // The passive "update available" banner (sideloaded Android has no store channel). Renders nothing
-        // when up to date or when the user dismissed this build; tapping it opens the install channel.
+        // when up to date or when the user dismissed this build. Tap to review the release notes.
         UpdateAvailableBanner()
         SettingsOrderControls(arrangement, menu) { label, detail, focus, open ->
-            SettingRow(VortXIcons.listBullet, label, detail, open, Modifier.focusRequester(focus))
+            SettingRow(VortXIcons.listBullet, label, detail, open, Modifier.focusRequester(focus), stacked = true)
         }
-        menu.visible(arrangement.layout, arrangement.showAll).forEach { section ->
+        val viewer = LocalViewerLayout.current
+        val simple = viewer?.value?.simple == true
+        val showAll = if (simple) viewer.expanded else arrangement.showAll
+        menu.visible(arrangement.layout, showAll, simple = simple).forEach { section ->
             key(section.slot) { section.body(section.title) }
         }
     }
@@ -887,11 +894,13 @@ private fun SettingRow(
     value: String,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    stacked: Boolean = false,
 ) {
     val colors = VortXTheme.colors
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             // Settings is the compact touch control surface: a direct, high-contrast card edge makes
             // entries easy to scan without turning the page into a stack of floating shadows.
@@ -904,8 +913,15 @@ private fun SettingRow(
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
     ) {
         Icon(icon, contentDescription = null, tint = colors.accent)
-        Text(title, style = VortXTheme.type.cardTitle, modifier = Modifier.fillMaxWidth(0.6f))
-        Text(value, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+        if (stacked) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = VortXTheme.type.cardTitle)
+                Text(value, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+            }
+        } else {
+            Text(title, style = VortXTheme.type.cardTitle, modifier = Modifier.fillMaxWidth(0.6f))
+            Text(value, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+        }
     }
 }
 
@@ -942,7 +958,7 @@ internal fun PosterGrid(
     modifier: Modifier = Modifier,
     emptyHint: String,
     sectioned: Boolean = false,
-    onRemove: ((String) -> Unit)? = null,
+    onRemove: ((MetaItem, com.vortx.android.integrations.TrackerLibraryChoice?) -> Unit)? = null,
     // Library and read-only grids offer only the trailer action. Catalogue grids also offer edits.
     showMenu: Boolean = false,
     // Hoisted so the shell's active-tab re-tap can scroll this grid to the top; null = the grid owns its
@@ -1031,8 +1047,12 @@ internal fun PosterGrid(
                         )
                     }
                     if (onRemove != null) {
+                        var removing by remember(item) { mutableStateOf(false) }
+                        if (removing) com.vortx.android.ui.components.TrackerLibraryRemoval(item, { removing = false }) {
+                            onRemove(item, it)
+                        }
                         RemoveBadge(
-                            onClick = { onRemove(item.id) },
+                            onClick = { removing = true },
                             modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
                         )
                     }

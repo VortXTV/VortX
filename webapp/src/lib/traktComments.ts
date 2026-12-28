@@ -1,4 +1,5 @@
 import { readCappedBytes } from "./responseBytes";
+import { measureService } from "./serviceHealth";
 import type { Video } from "./types";
 import { MAX_EPISODE, MAX_SEASON } from "./vortxLink";
 
@@ -78,7 +79,7 @@ function throttled(): CommentsPage {
 }
 
 export async function readTraktComments(target: TraktTarget, clientID: string, sort: CommentSort, page: number,
-  signal: AbortSignal): Promise<CommentsPage> {
+  signal: AbortSignal, current?: () => boolean): Promise<CommentsPage> {
   const path = commentPath(target);
   if (!path || !publicClientID(clientID) || !commentSorts.includes(sort) || !Number.isInteger(page) ||
       page < 1 || page > maxPage || signal.aborted) return { error: "Comments unavailable." };
@@ -88,12 +89,17 @@ export async function readTraktComments(target: TraktTarget, clientID: string, s
   const cancel = () => controller.abort();
   const timer = setTimeout(cancel, 15_000);
   signal.addEventListener("abort", cancel, { once: true });
+  // Only dispatched reads reach this point. A local refusal or a cancelled
+  // reader must not override the last observed result.
+  const health = measureService("comments");
+  let outcome: number | "unanswered" | "invalid" = "unanswered";
   try {
     const res = await fetch(url, {
       method: "GET", signal: controller.signal, cache: "no-store", credentials: "omit",
       redirect: "error", referrerPolicy: "no-referrer",
       headers: { "Content-Type": "application/json", "trakt-api-key": clientID, "trakt-api-version": "2" },
     });
+    outcome = res.status >= 400 && !res.redirected && (!res.url || res.url === url) ? res.status : "invalid";
     if (controller.signal.aborted || res.redirected || (res.url && res.url !== url) || res.status !== 200 ||
         res.headers.has("content-range") || !/^application\/json(?:\s*;|$)/i.test(res.headers.get("content-type") ?? "")) {
       void res.body?.cancel().catch(() => {});
@@ -111,11 +117,14 @@ export async function readTraktComments(target: TraktTarget, clientID: string, s
     const bytes = await readCappedBytes(res, 512 * 1024, controller.signal);
     if (controller.signal.aborted) return { error: "The comments request timed out. Try again." };
     if (!bytes) return { error: invalid };
-    return decodePage(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)), res.headers, page);
+    const result = decodePage(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)), res.headers, page);
+    if ("rows" in result) outcome = res.status;
+    return result;
   } catch {
     return { error: controller.signal.aborted ? "The comments request timed out. Try again." : unavailable };
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", cancel);
+    if (!signal.aborted) health?.finish(controller.signal.aborted ? "timeout" : outcome, current);
   }
 }

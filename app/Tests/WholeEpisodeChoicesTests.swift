@@ -42,6 +42,10 @@ enum WholeEpisodeChoicesTests {
         book.filler.hide = true
         book.recap.omit = true
         check(page().hidden == [b.id] && page().omitted == [c.id] && route().next == 1, "independent preferences")
+        check(book.hidesQueuedEpisode(series: show, videoID: b.id), "queue respects a hidden exact episode")
+        check(!book.hidesQueuedEpisode(series: show, videoID: c.id), "omission alone leaves explicit queues available")
+        check(!book.hidesQueuedEpisode(series: "different", videoID: b.id), "no cross-series queue restriction")
+        check(!book.hidesQueuedEpisode(series: show, videoID: "other"), "no sibling video restriction")
         let veto = WholeEpisodeIndex(series: show, rows: rows, choices: book, excluded: [b.id, c.id])
         check(veto.labels.isEmpty && veto.hidden.isEmpty && veto.omitted.isEmpty, "provider veto retires old labels")
         check(veto.coordinate(b) == nil && veto.coordinate(c) == nil, "provider veto also prevents new labels")

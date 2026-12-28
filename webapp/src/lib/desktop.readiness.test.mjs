@@ -30,7 +30,7 @@ function page() {
     startSessionAuthority: noop, sessionOwner: () => ({ session: null, revision: 0, mode: "guest" }),
     subscribe: noop, onSessionAuthority: handler => { authority = handler; },
     activeScope: () => "", setReleaseScope: noop, setReleaseAccount: noop,
-    normalizeApproveEntry: noop, adoptWatchPath: noop, initLocalTheme: noop, dismissSplash: noop,
+    normalizeApproveEntry: noop, adoptWatchPath: noop, initLocalTheme: noop, initViewLayout: noop, dismissSplash: noop,
     wireGlobalClicks: noop, initSavedPosters: noop, bindFocusLookup: () => ({}), initCardMenu: noop, initTvPlatform: noop, startServiceHealth: noop,
     startEpisodeAlerts: noop, initControllerInput: noop, ensureValidSession: async () => {}, startAccountSync: noop,
     observeLiveStorage: fn => { liveChange = fn; }, reloadAddonsAndRender: preserve => reloads.push(preserve),

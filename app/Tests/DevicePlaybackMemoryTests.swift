@@ -353,7 +353,7 @@ struct DevicePlaybackMemoryTests {
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
             "vortx.streams.shortlist.v1.", "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix, "vortx.local.trackOptions.v1.",
             "vortx.local.movieWatchCounts.v1.", "vortx.local.cinemaIntro.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
-        ] + Fixture.skipPrefixes + ["vortx.local.episodeEnd.v1.", "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1.", "vortx.local.seekPreviews.v1.", "vortx.local.downloadTrips.v1.", "vortx.local.detailPresentation.v1."] + Fixture.livePrefixes
+        ] + Fixture.skipPrefixes + ["vortx.local.episodeEnd.v1.", "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1.", "vortx.local.seekPreviews.v1.", "vortx.local.rewindCaptions.v1.", "vortx.local.downloadTrips.v1.", "vortx.local.detailPresentation.v1."] + Fixture.livePrefixes
         Fixture.removeEverything()
 
         let looks = "stremiox.profile.subtitleLooks.v1.synthetic." + owner.uuidString
@@ -411,6 +411,10 @@ struct DevicePlaybackMemoryTests {
         let otherPostPlayKey = "vortx.local.postPlay.v1." + second.uuidString
         defaults.set(true, forKey: postPlayKey)
         defaults.set(true, forKey: otherPostPlayKey)
+        let rewindKey = "vortx.local.rewindCaptions.v1." + owner.uuidString
+        let otherRewindKey = "vortx.local.rewindCaptions.v1." + second.uuidString
+        defaults.set("one", forKey: rewindKey)
+        defaults.set("two", forKey: otherRewindKey)
         let previewKey = "vortx.local.seekPreviews.v1." + owner.uuidString
         let otherPreviewKey = "vortx.local.seekPreviews.v1." + second.uuidString
         defaults.set(Data([1]), forKey: previewKey)
@@ -427,6 +431,8 @@ struct DevicePlaybackMemoryTests {
                "deleting a profile purges its own Discover draws")
         expect(defaults.object(forKey: sceneKey) == nil && defaults.string(forKey: otherSceneKey) == "two",
                "only the deleted viewer loses their personal scene rules")
+        expect(defaults.object(forKey: rewindKey) == nil && defaults.string(forKey: otherRewindKey) == "two",
+               "only the deleted viewer loses their rewind caption preference")
         expect(defaults.object(forKey: previewKey) == nil && defaults.data(forKey: otherPreviewKey) == Data([2]),
                "only the deleted viewer loses seek preview choices")
         expect(defaults.object(forKey: postPlayKey) == nil && defaults.bool(forKey: otherPostPlayKey),
@@ -443,6 +449,7 @@ struct DevicePlaybackMemoryTests {
         expect(defaults.object(forKey: otherGuideKey) == nil, "sign-out purges local content advisories")
         expect(defaults.object(forKey: otherDrawKey) == nil, "sign-out purges local Discover draws")
         expect(defaults.object(forKey: otherSceneKey) == nil, "account sign-out forgets scene and word choices")
+        expect(defaults.object(forKey: otherRewindKey) == nil, "sign-out forgets local rewind captions")
         expect(defaults.object(forKey: otherPreviewKey) == nil, "sign-out removes all remaining seek preview choices")
         expect(defaults.object(forKey: otherPostPlayKey) == nil, "sign-out forgets post-play opt-ins")
         expect(defaults.object(forKey: otherShortlistKey) == nil, "sign-out forgets every profile’s shortlist")

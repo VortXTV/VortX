@@ -39,6 +39,20 @@ let checks = [
     (appSource.contains("UpdateChecker.shared.stopMonitoring()"), "iOS and macOS cancel monitoring while inactive"),
     (appSource.contains("UpdateChecker.shared.checkNow()"), "macOS menu uses the explicit manual check API"),
     (tvSettingsSource.contains("updates.checkNow()") && iOSSettingsSource.contains("updates.checkNow()"), "Apple Settings expose an explicit update check"),
+    (tvSettingsSource.contains("UpdateNoticeSettings(updates: updates)") &&
+        iOSSettingsSource.contains("UpdateNoticeSettings(updates: updates)") &&
+        promptSource.contains("profiles.active?.isKids == false") && promptSource.contains("!ProfileStore.activeIsKids()"),
+        "both Apple Settings routes share the adult-only notice choice"),
+    (promptSource.contains("Picker(\"Update notices\"") && promptSource.contains(".isSelected") &&
+        promptSource.contains("Stable only") && promptSource.contains("Include betas"),
+        "the native picker and remote buttons expose the current notice choice"),
+    (promptSource.contains("Review update") && promptSource.contains("updates.presentAvailableIfNeeded(force: true)") &&
+        !promptSource.contains("updates.checkNow()"), "review opens the selected cached notes without another check"),
+    (promptSource.contains("!profiles.needsPicker") && promptSource.contains("profiles.pickerPresentation().pinChallenge == nil") &&
+        promptSource.contains("guard canChoose, updates.available == release"),
+        "a pending profile choice, locked viewer or replaced release cancels review"),
+    (iOSRootSource.contains("u.releasePageURL") && !iOSRootSource.contains("/releases/latest"),
+        "the quiet banner can only open the selected release"),
     (tvSettingsSource.contains("updates.presentAvailableIfNeeded(force: true)") && iOSSettingsSource.contains("updates.presentAvailableIfNeeded(force: true)"), "Settings use the root-owned update sheet without competing bindings"),
     (tvSettingsSource.contains(".accessibilityLabel(\"Check for Updates\")") && iOSSettingsSource.contains(".accessibilityLabel(\"Check for Updates\")"), "manual checks have native accessibility labels"),
     (tvSettingsSource.contains("Unable to check. Try again.") && iOSSettingsSource.contains("You’re up to date"), "Settings visibly report manual check outcomes"),

@@ -52,6 +52,9 @@ internal class AdvisoryViewer(
     private val admit: ((() -> Boolean) -> Boolean)?,
     val current: () -> Boolean,
 ) {
+    // Opaque account epoch and profile/parent binding for separate device-only preferences.
+    internal val localScope: String get() = slot
+
     // The same local viewer binding, backup exclusion and profile retirement cover these switches.
     fun detailOptions(tv: Boolean = false): DetailPreferences? {
         if (!current()) return null

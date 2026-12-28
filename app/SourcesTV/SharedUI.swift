@@ -790,7 +790,7 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
         let visibleID = visible && model.permitsArtwork(focus) ? focus : nil
         let animated = backdropMode == .animated && !reduceMotion && decorations
         ZStack(alignment: .topLeading) {
-            Theme.Palette.canvas.ignoresSafeArea()
+            Theme.Palette.canvas.viewerBackground().ignoresSafeArea()
             if let hero = model.hero, let access = model.artworkAccess, visibleID != nil {
                 if backdropMode != .off {
                     FullBleedBackdrop(url: hero.backdrop, allowsUltraHD: hero.allowsUltraHD ?? false,
@@ -1105,6 +1105,7 @@ struct PosterCard: View {
     /// A rendered catalog card retains the minimum engine preview needed for a menu action after the
     /// backing board/discover/search page has been unloaded. CoreBridge still prefers its resident raw
     /// engine preview and accepts this only after canonical id/type validation.
+    @State private var pendingLibraryRemoval: TrackerLibrarySelection?
     private var catalogPreview: LibraryWatchedMutationPolicy.MetaPreview {
         .init(id: id, type: type, name: title, poster: poster)
     }
@@ -1122,6 +1123,18 @@ struct PosterCard: View {
                                  hasItems: menu != .none, onNotInterested: onNotInterested) {
             menuItems
         }
+        .trackerLibraryConfirmation($pendingLibraryRemoval, id: id, type: type) { routes in
+            guard routes == librarySelection(removing: true) else { return }
+            TrackerLibrarySelection.$intent.withValue(routes) {
+                CoreBridge.shared.removeFromLibraryFromMenu(catalogPreview)
+            }
+        }
+    }
+
+    private func librarySelection(removing: Bool) -> TrackerLibrarySelection {
+        let watchedOnly = removing && CoreBridge.shared.library?.catalog.first { $0.id == id }?.previouslyWatched == true
+        return .capture(id: id, type: type, removing: removing,
+                        localOnly: watchedOnly || privateArtwork || serverTitleOnly)
     }
 
     @ViewBuilder private var cardLink: some View {
@@ -1257,10 +1270,14 @@ struct PosterCard: View {
                 Label("Remove from Continue Watching", systemImage: "minus.circle")
             }
         case .catalog:
+            let routes = librarySelection(removing: false)
             Button {
-                CoreBridge.shared.addToLibraryFromMenu(catalogPreview)
+                guard routes == librarySelection(removing: false), routes.current else { return }
+                TrackerLibrarySelection.$intent.withValue(routes) {
+                    CoreBridge.shared.addToLibraryFromMenu(catalogPreview)
+                }
             } label: {
-                Label("Add to Library", systemImage: "plus.circle")
+                Label(routes.menuLabel, systemImage: "plus.circle")
             }
             Button {
                 CoreBridge.shared.setCatalogWatched(metaId: id, true, fallbackPreview: catalogPreview)
@@ -1284,10 +1301,12 @@ struct PosterCard: View {
                 Label("Mark as Unwatched", systemImage: "circle")
             }
             Divider()
+            let routes = librarySelection(removing: true)
             Button(role: .destructive) {
-                CoreBridge.shared.removeFromLibraryFromMenu(catalogPreview)
+                guard routes == librarySelection(removing: true), routes.current else { return }
+                pendingLibraryRemoval = routes
             } label: {
-                Label("Remove from Library", systemImage: "trash")
+                Label(routes.menuLabel, systemImage: "trash")
             }
         }
     }

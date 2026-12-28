@@ -50,6 +50,12 @@ internal class CaptionSettings(
             true
         }
 
+    fun setRewindCaptions(enabled: Boolean): Boolean =
+        personal && change(looks.copy(captionsOnRewind = enabled))
+
+    fun rewindCaptionsEnabled() = personal && looks.captionsOnRewind && viewer == readViewer() &&
+        readLooks().captionsOnRewind
+
     fun saveNamed(input: String): Boolean {
         if (!personal || looks.named.size >= CAPTION_PRESET_LIMIT) return false
         val name = looks.named.availableName(input) ?: return false

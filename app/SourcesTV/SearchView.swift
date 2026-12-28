@@ -74,7 +74,7 @@ struct SearchView: View {
         ZStack {
             // Search can briefly be smaller than the screen as the keyboard or a pushed
             // detail closes. Keep the canvas independent of the field and result bounds.
-            Theme.Palette.canvas.ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+            Theme.Palette.canvas.viewerBackground().ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
             // TVSearchHost takes no inputs, so redraws of this gate (account or sync state) do not reach it.
             if account.isSignedIn || vortxSync.isSignedIn { TVSearchHost() } else { CoreEmptyState.signedOut }
         }

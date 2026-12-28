@@ -397,7 +397,7 @@ test("a link opens through the same title page path as any other open, for the a
   const start = main.indexOf('case "detail": {');
   const end = main.indexOf("\n    }", start);
   assert.ok(start >= 0 && end > start, "Detail route is present");
-  assert.match(main.slice(start, end), /await openDetail\(host, addons, route\.type, route\.id, undefined, liveChannelLookup\(route\.type, route\.id\), focused, mix, resume, search\);/);
+  assert.match(main.slice(start, end), /await openDetail\(host, addons, route\.type, route\.id, undefined, liveChannelLookup\(route\.type, route\.id\), focused, mix, resume, search, queue\);/);
 });
 
 test("a guarded link lands on the manual chooser and retains its time until a viewer picks a source", async () => {

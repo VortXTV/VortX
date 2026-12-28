@@ -266,3 +266,38 @@ test("sound preferences require a negotiated native contract and cannot follow a
   assert.equal(calls.at(-1)[0], "mpv_stop");
   assert.equal(desktop.captureNativeSound(), undefined);
 });
+
+test("native subtitle format is optional, whitelisted, and tied to the selected inventory", async () => {
+  const row = { kind: "sub", id: 3, language: "", selected: true, default: false,
+    original: false, forced: false, commentary: false, descriptive: false, sdh: false };
+  let result = [row];
+  globalThis.fetch = async () => ({ ok: true });
+  globalThis.__TAURI__ = shell({ ...reply, methods: [...methods, "mpv_tracks", "mpv_choose_track"] });
+  const invoke = globalThis.__TAURI__.core.invoke;
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    if (name === "mpv_tracks") return structuredClone(result);
+    if (name === "mpv_choose_track") {
+      assert.deepEqual(args.expected, result);
+      return result.map(r => ({...r, selected: false}));
+    }
+    return invoke(name, args);
+  };
+  assert.ok(await desktop.primeTorrentServer());
+  assert.ok(await desktop.playTorrent(stream));
+  const bridge = desktop.captureNativeTracks();
+  assert.deepEqual(await bridge.read(), [row]);
+  for (const format of ["PGS", "DVB", "VobSub", "SRT", "ASS", "TX3G", "WebVTT"]) {
+    result = [{ ...row, format }];
+    const seen = await bridge.read();
+    assert.deepEqual(seen, result);
+    assert.throws(() => { seen[0].format = "https://private.invalid/file"; }, TypeError);
+    assert.throws(() => { seen[0].locator = "private"; }, TypeError);
+    assert.throws(() => { seen.push({ ...row, label: "private" }); }, TypeError);
+    assert.equal((await bridge.select(seen, "sub", 0))[0].selected, false);
+  }
+  for (const extra of [{ format: "https://private.invalid/sub" }, { format: "PGS", label: "private" },
+    { format: "SRT", kind: "audio" }, { format: [] }, { format: null }, { locator: "private" }]) {
+    result = [{ ...row, ...extra }];
+    assert.equal(await bridge.read(), null);
+  }
+});

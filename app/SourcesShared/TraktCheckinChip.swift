@@ -20,6 +20,8 @@ struct TraktCheckinChip: View {
     /// hides when none has resolved. Movies pass nil.
     var season: Int?
     var episode: Int?
+    var videoID: String?
+    @ObservedObject private var playback = FullscreenPlaybackGate.shared
 
     @EnvironmentObject private var core: CoreBridge
     @Environment(\.scenePhase) private var scenePhase
@@ -34,21 +36,25 @@ struct TraktCheckinChip: View {
         let receipt: TrackerCheckInReceipt
     }
     @State private var prompt: Prompt?
+    @State private var endPrompt: Prompt?
     @State private var request: Task<Void, Never>?
     @State private var showConflict = false
     @State private var errorMessage: String?
     @State private var showError = false
 
     var body: some View {
-        if enabled, TraktAuth.storedSessionID != nil, let meta = core.metaDetails?.meta,
-           meta.id == expectedID, meta.type == expectedType {
+        if enabled, TraktAuth.storedSessionID != nil, let meta = core.metaDetails?.advisoryMetadata,
+           meta.id == expectedID, meta.type == expectedType, stillDisplayed {
             let isSeries = EpisodePlaybackIdentity.usesSeriesLifecycle(type: meta.type)
             let key = TraktCheckinModel.key(id: meta.id, season: season, episode: episode)
             if TraktCheckinModel.canOffer(isSeries: isSeries, season: season, episode: episode),
                let displayed = TraktCheckinModel.confirmation(key: key) {
                 let active = model.isActive(key) ? model.active?.receipt : nil
                 let isActive = active != nil
-                Button { act(meta, isSeries: isSeries, active: active, displayed: displayed) } label: {
+                Button {
+                    if let active { endPrompt = Prompt(confirmation: displayed, receipt: active) }
+                    else { act(meta, isSeries: isSeries, active: nil, displayed: displayed) }
+                } label: {
                     Label(label(isActive: isActive), systemImage: isActive ? "eye.fill" : "eye")
                 }
                 .buttonStyle(ChipButtonStyle(selected: isActive))
@@ -56,9 +62,21 @@ struct TraktCheckinChip: View {
                 .onDisappear { retire() }
                 .onValueChange(of: scenePhase) { if $0 == .background { retire() } }
                 .onValueChange(of: displayed) { _ in retire() }
+                .onValueChange(of: videoID) { _ in retire() }
+                .confirmationDialog("End Trakt check-in?", isPresented: Binding(
+                    get: { endPrompt != nil }, set: { if !$0 { endPrompt = nil } }
+                ), titleVisibility: .visible, presenting: endPrompt) { shown in
+                    Button("End Trakt check-in", role: .destructive) {
+                        guard shown.confirmation == displayed, active == shown.receipt, scenePhase == .active else { return }
+                        act(meta, isSeries: isSeries, active: shown.receipt, displayed: shown.confirmation)
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: { _ in
+                    Text("Trakt may save your current progress when you end a check-in early.")
+                }
                 .alert("Already watching something", isPresented: $showConflict, presenting: prompt) { shown in
                     Button("Keep it", role: .cancel) { prompt = nil }
-                    Button("Check in here") { replace(meta, isSeries: isSeries, displayed: displayed, shown: shown) }
+                    Button("Replace on Trakt", role: .destructive) { replace(meta, isSeries: isSeries, displayed: displayed, shown: shown) }
                 } message: { shown in
                     Text(conflictMessage(until: shown.receipt.expiresAt))
                 }
@@ -72,30 +90,46 @@ struct TraktCheckinChip: View {
     }
 
     private func label(isActive: Bool) -> String {
-        guard isActive else { return "I'm watching this" }
-        if let until = model.active?.expiresAt {
-            return "Watching until \(until.formatted(date: .omitted, time: .shortened))"
+        guard isActive else {
+            if let season, let episode { return String(localized: "Check in on Trakt · S\(season) E\(episode)") }
+            return String(localized: "Check in on Trakt")
         }
-        return "Watching"
+        if let until = model.active?.expiresAt {
+            return String(localized: "Trakt · Watching until \(until.formatted(date: .omitted, time: .shortened))")
+        }
+        return String(localized: "Trakt · Watching")
     }
 
     /// The conflict copy names the obstacle and its clock, so "Check in here" is a decision rather than a
     /// guess. The vaguer no-expiry wording is used when Trakt did not tell us when the slot frees.
     private func conflictMessage(until: Date?) -> String {
         guard let until else {
-            return "Trakt already shows you as watching something else. Checking in here will stop that."
+            return String(localized: "Replacing your current Trakt check-in ends it and may save its progress.")
         }
-        return "Trakt already shows you as watching something else until \(until.formatted(date: .omitted, time: .shortened)). Checking in here will stop that."
+        return String(localized: "Your Trakt check-in lasts until \(until.formatted(date: .omitted, time: .shortened)). Replacing it may save progress.")
     }
 
     private var stillDisplayed: Bool {
-        core.metaDetails?.meta?.id == expectedID && core.metaDetails?.meta?.type == expectedType
+        guard !playback.playerActive, !core.playerActive, let details = core.metaDetails,
+              let selection = details.selected, selection.liveProvider == nil, selection.metaPath.resource == "meta",
+              selection.metaPath.id == expectedID, selection.metaPath.type == expectedType,
+              let meta = details.advisoryMetadata, meta.id == expectedID, meta.type == expectedType,
+              meta.showDetailCredits, meta.permitsRelease,
+              meta.behaviorHints?.hasScheduledVideos != true,
+              let target = TrackerRatingTarget(catalogID: expectedID, type: expectedType,
+                                               season: season, episode: episode) else { return false }
+        guard target.isSeries else { return videoID == nil }
+        guard let videoID, let videos = meta.videos else { return false }
+        return target.matches(videoID: videoID, rows: videos.map {
+            ($0.id, $0.season, $0.episode, $0.permitsDetailPreview && $0.permitsRelease && $0.labelScope.allows(expectedID))
+        })
     }
 
     private func retire() {
         request?.cancel()
         request = nil
         prompt = nil
+        endPrompt = nil
         showConflict = false
         showError = false
         errorMessage = nil
@@ -132,9 +166,11 @@ struct TraktCheckinChip: View {
     }
 
     private func explainExpiry(_ receipt: TrackerCheckInReceipt, displayed: TraktCheckinModel.Confirmation) {
-        guard !receipt.valid(), !Task.isCancelled, stillDisplayed,
+        guard scenePhase == .active, !Task.isCancelled, stillDisplayed,
               TraktCheckinModel.confirmation(key: displayed.item) == displayed else { return }
-        errorMessage = "This confirmation is out of date. Check Trakt before trying again."
+        errorMessage = receipt.valid()
+            ? String(localized: "Couldn’t confirm the change. Check Trakt before trying again.")
+            : String(localized: "This confirmation is out of date. Check Trakt before trying again.")
         showError = true
     }
 

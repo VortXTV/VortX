@@ -1,8 +1,9 @@
 package com.vortx.android.ui.tv
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,16 +17,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
-import androidx.tv.material3.Border
-import androidx.tv.material3.ClickableSurfaceDefaults
-import androidx.tv.material3.ExperimentalTvMaterial3Api
-import androidx.tv.material3.Surface
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import com.vortx.android.R
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.update.UpdateNoticeSetting
+import com.vortx.android.update.installedUpdateVersion
 import com.vortx.android.whatsnew.ChangelogBlock
 import com.vortx.android.whatsnew.ChangelogBlockKind
 import com.vortx.android.whatsnew.ChangelogParser
@@ -57,7 +63,6 @@ internal fun changelogReleases(blocks: List<ChangelogBlock>): List<ChangelogRele
     return releases
 }
 
-@OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun TvWhatsNewScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     BackHandler(onBack = onBack)
@@ -68,47 +73,43 @@ fun TvWhatsNewScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     LazyColumn(
         modifier = modifier.fillMaxSize().background(colors.canvas),
         contentPadding = PaddingValues(TvDimens.edge),
-        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
     ) {
         item {
             Column {
-                Text("What's New", style = VortXTheme.type.screenTitle)
+                Text(stringResource(R.string.settings_order_news), style = VortXTheme.type.screenTitle)
                 Text(
-                    "You're on VortX ${WhatsNew.version}",
+                    installedUpdateVersion(),
                     style = VortXTheme.type.label.copy(color = colors.textSecondary),
                 )
             }
         }
-        items(releases, key = { it.title }) { release ->
-            Surface(
-                onClick = {},
-                modifier = Modifier.fillMaxWidth(),
-                shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.card),
-                colors = ClickableSurfaceDefaults.colors(
-                    containerColor = colors.control,
-                    contentColor = colors.textPrimary,
-                    focusedContainerColor = colors.control,
-                    focusedContentColor = colors.textPrimary,
-                    disabledContainerColor = colors.control,
-                ),
-                scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
-                border = ClickableSurfaceDefaults.border(
-                    focusedBorder = Border(
-                        border = BorderStroke(2.dp, colors.accentBright),
-                        shape = VortXShapes.card,
-                    ),
-                ),
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(VortXTheme.spacing.lg),
-                    verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
-                ) {
-                    Text(release.title, style = VortXTheme.type.sectionTitle)
-                    release.blocks.forEach { TvChangelogBlock(it) }
+        item { UpdateNoticeSetting() }
+        // Long releases span several screens. Give the remote a stop for each readable block.
+        releases.forEach { release ->
+            item {
+                TvNoteRow {
+                    Text(release.title, style = VortXTheme.type.sectionTitle, modifier = Modifier.semantics { heading() })
                 }
             }
+            items(release.blocks) { block -> TvNoteRow { TvChangelogBlock(block) } }
         }
     }
+}
+
+@Composable
+private fun TvNoteRow(content: @Composable () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val colors = VortXTheme.colors
+    Column(
+        Modifier.fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .semantics(mergeDescendants = true) {}
+            .then(if (focused) Modifier.background(colors.control, VortXShapes.card)
+                .border(TvDimens.focusBorder, colors.accentBright, VortXShapes.card) else Modifier)
+            .padding(horizontal = VortXTheme.spacing.md, vertical = VortXTheme.spacing.sm),
+    ) { content() }
 }
 
 @Composable

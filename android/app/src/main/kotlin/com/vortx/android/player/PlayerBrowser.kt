@@ -279,6 +279,7 @@ internal fun PlayerBrowserSheet(
     onTitle: (MetaItem) -> Unit,
     onBack: () -> Unit,
     dismiss: () -> Unit,
+    mini: PlayerMini? = null,
 ) {
     val original = remember { host.vm }
     val owner = remember { host.owner }
@@ -365,7 +366,7 @@ internal fun PlayerBrowserSheet(
         PlayerBrowseDrawer(
             detail, index, visible, posters, key, protect, tv, accent, ::current, onEpisode, onTitle, dismiss, order,
             recommendations, landscape = landscape, onBack = { if (current()) onBack() else dismiss() },
-            filters = rememberEpisodeChoiceSnapshot(original, detail, playing = index.current),
+            filters = rememberEpisodeChoiceSnapshot(original, detail, playing = index.current), mini = mini,
         )
     }
 }
@@ -412,6 +413,7 @@ internal fun PlayerBrowseDrawer(
     onBack: () -> Unit = dismiss,
     episodeAccess: () -> Any? = { ProfileStore.sharedOrNull()?.preparedPlaybackAccess },
     filters: EpisodeChoiceSnapshot? = null,
+    mini: PlayerMini? = null,
 ) {
     val latestOrder by rememberUpdatedState(order)
     val latestDismiss by rememberUpdatedState(dismiss)
@@ -439,7 +441,8 @@ internal fun PlayerBrowseDrawer(
             includeFinder = tv)
     }
     var deliberate by remember(path) { mutableStateOf<BrowseFocus?>(null) }
-    val focus = deliberate?.takeIf(rows::contains) ?: if (tv) rows.initial() else null
+    var miniFocus by remember(mini?.visit) { mutableStateOf<MiniAction?>(null) }
+    val focus = if (miniFocus != null) null else deliberate?.takeIf(rows::contains) ?: if (tv) rows.initial() else null
     var lastEpisode by remember(path) { mutableStateOf<String?>(null) }
     val activeId = lastEpisode?.takeIf(index.byId::containsKey) ?: index.episodes.getOrNull(index.anchor)?.id
     val season = index.byId[activeId]?.season
@@ -579,7 +582,18 @@ internal fun PlayerBrowseDrawer(
     if (missing && detail.type != MediaType.MOVIE) return
     val latestBack by rememberUpdatedState(onBack)
     fun back() = close { latestBack() }
-    Dialog(onDismissRequest = { back() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    fun chooseMini(action: MiniAction) {
+        if (mini == null || afterExit != null || findIn != null || menu != null || !active()) return
+        if (action != MiniAction.TOGGLE) {
+            pendingTitle?.cancel()
+            held = null
+            jump = null
+        }
+        mini.visit.perform(action)
+    }
+    Dialog(onDismissRequest = { back() }, properties = DialogProperties(
+        usePlatformDefaultWidth = false, decorFitsSystemWindows = mini == null,
+    )) {
         // The panel supplies the only tint. A platform scrim would also dim the uncovered video.
         val window = (LocalView.current.parent as? DialogWindowProvider)?.window
         DisposableEffect(window) {
@@ -655,7 +669,9 @@ internal fun PlayerBrowseDrawer(
             if (!tv && (vertical.isScrollInProgress || episodeScroll.isScrollInProgress)) focusOn(null)
         }
         val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-        Box(Modifier.fillMaxSize().focusRequester(remote)
+        val frame = mini?.layout
+        val outer = if (frame == null) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+        Box(Modifier.fillMaxSize().then(outer).focusRequester(remote)
             .playerSheetBackKeys(path.takeIf { findIn == null && menu == null }, ::back)
             .onPreviewKeyEvent { event ->
             if (afterExit != null) return@onPreviewKeyEvent true
@@ -673,6 +689,17 @@ internal fun PlayerBrowseDrawer(
                 return@onPreviewKeyEvent true
             }
             if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            val button = miniFocus
+            if (tv && button != null && native.hasNoModifiers()) {
+                when {
+                    activate -> if (native.repeatCount == 0) chooseMini(button)
+                    event.key == Key.DirectionDown -> miniFocus = null
+                    event.key == Key.DirectionLeft -> miniFocus = button.move(-1, rtl)
+                    event.key == Key.DirectionRight -> miniFocus = button.move(1, rtl)
+                    event.key != Key.DirectionUp -> return@onPreviewKeyEvent false
+                }
+                return@onPreviewKeyEvent true
+            }
             if (related != null && event.key == Key.F10 && event.isShiftPressed) {
                 if (native.repeatCount == 0) options(related)
                 return@onPreviewKeyEvent true
@@ -694,17 +721,35 @@ internal fun PlayerBrowseDrawer(
                     val x = when (event.key) { Key.DirectionLeft -> -1; Key.DirectionRight -> 1; else -> 0 }
                     val y = when (event.key) { Key.DirectionUp -> -1; Key.DirectionDown -> 1; else -> 0 }
                     val next = rows.move(focus, x, y, activeId, remembered, rtl = rtl)
-                    if (next == null && y < 0) back() else if (next != null) focusOn(next)
+                    if (next == null && y < 0) {
+                        if (mini == null) back() else {
+                            held = null
+                            pendingTitle?.cancel()
+                            miniFocus = MiniAction.RESTORE
+                        }
+                    } else if (next != null) focusOn(next)
                     true
                 }
                 else -> false
             }
         }.focusable(tv)) {
-            Box(Modifier.matchParentSize().focusProperties { canFocus = false }.clickable(
-                interactionSource = null, indication = null, onClickLabel = "Close browsing", onClick = { close() },
-            ))
-            Column(
+            val panelBounds = if (frame == null) {
+                Box(Modifier.matchParentSize().focusProperties { canFocus = false }.clickable(
+                    interactionSource = null, indication = null, onClickLabel = stringResource(R.string.mini_close_browser),
+                    onClick = { close() },
+                ))
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(if (tv) 0.74f else 0.78f)
+            } else {
+                Box(Modifier.align(Alignment.TopStart).offset(y = frame.top.dp).size(frame.videoWidth.dp, frame.videoHeight.dp)
+                    .focusProperties { canFocus = false }.clickable(
+                        interactionSource = null, indication = null, onClickLabel = stringResource(R.string.mini_restore),
+                        onClick = { chooseMini(MiniAction.RESTORE) },
+                    ))
+                MiniPlayerBar(mini, tv, miniFocus, afterExit == null, ::chooseMini)
+                Modifier.align(Alignment.BottomEnd).size(frame.browserWidth.dp, frame.browserHeight.dp)
+            }
+            Column(
+                panelBounds
                     .graphicsLayer {
                         alpha = progress.value
                         translationY = size.height * .16f * (1f - progress.value)
@@ -714,12 +759,14 @@ internal fun PlayerBrowseDrawer(
                     .windowInsetsPadding(WindowInsets.safeDrawing),
             ) {
                 if (!tv) Row(
-                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 16.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(detail.name.displayLabel(), Modifier.weight(1f).semantics { heading() }, color = Color.White, style = browseInk,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    IconButton(onClick = { close() }) { GlassIcon(Icons.Default.ExpandMore, "Close browsing") }
+                    if (mini == null) IconButton(onClick = { close() }) {
+                        GlassIcon(Icons.Default.ExpandMore, stringResource(R.string.mini_close_browser))
+                    }
                 }
                 Box(Modifier.fillMaxWidth().height(4.dp)) {
                     if (pendingTitle != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = accent)

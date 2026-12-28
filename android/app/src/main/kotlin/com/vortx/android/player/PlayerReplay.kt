@@ -23,7 +23,54 @@ internal data class PlayerReplay(
     val menu: ReplayMenu?,
     val scrubbing: MutableState<Boolean>,
     val looping: Boolean,
+    val rewindInput: RewindInput? = null,
 )
+
+/** Only explicit transport gestures pass through this input. A chapter or an engine seek never does. */
+internal class RewindInput {
+    var capture: (() -> (() -> Unit)?)? = null
+    private var last: Pair<Long, PlayerTrack>? = null
+
+    fun manual(seek: () -> Unit) {
+        val accepted = capture?.invoke()
+        seek()
+        accepted?.invoke()
+    }
+
+    fun rememberTrack(load: Long, track: PlayerTrack) {
+        last = load to track.copy(selected = false)
+    }
+
+    fun previous(load: Long) = last?.takeIf { it.first == load }?.second
+
+    /** Freeze the selection receipt and track before seeking. Never substitute a new track on landing. */
+    fun prepare(engine: PlayerEngine, load: Long, preferences: TrackPreferences, allowed: () -> Boolean):
+        (() -> ReplayCaption?)? {
+        fun track(): PlayerTrack? {
+            if (engine.hasUnlistedPrimarySubtitle || engine.state.value.subtitleTracks.any { it.selected }) return null
+            return replayCandidate(engine.replaySubtitleTracks(), preferences, previous(load))
+        }
+        val before = engine.state.value
+        if (before.seekLoad != load || !allowed() || !before.seekPending && !before.hasPlaybackReceipt()) return null
+        val original = engine.captureSubtitleSelection() ?: return null
+        val chosen = if (engine.hasTemporarySubtitle) null else track() ?: return null
+        return {
+            val after = engine.state.value
+            if (chosen == null || after.seekLoad != load || !after.hasPlaybackReceipt() || !allowed() ||
+                !engine.isSubtitleSelectionCurrent(original) || track() != chosen) null
+            else engine.showReplaySubtitle(chosen, original)
+        }
+    }
+}
+
+internal fun replayCandidate(tracks: List<PlayerTrack>, preferences: TrackPreferences, previous: PlayerTrack?): PlayerTrack? {
+    if (tracks.isEmpty()) return null
+    val eligible = tracks.filterNot {
+        it.selected || it.forced || it.disposition.commentary || it.title.contains("forced", ignoreCase = true)
+    }
+    return eligible.singleOrNull { it == previous }
+        ?: TrackSelector.preferredCaption(eligible, preferences, allowForcedFallback = false)
+}
 
 internal class ReplayMenu(
     val owner: Any,
@@ -35,6 +82,7 @@ internal class ReplayMenu(
     val forward: Boolean,
     val enabled: (ReplayAction) -> Boolean,
     val pick: (ReplayAction) -> Boolean,
+    val rewind: Boolean? = null,
 )
 
 /** Same source/engine and local seek path as the transport. No account preference or tracker writes. */
@@ -45,6 +93,8 @@ internal fun rememberPlayerReplay(
     state: PlayerState,
     sheet: MutableState<ControlSheet>,
     preferences: TrackPreferences,
+    rewindInput: RewindInput,
+    rewindSettings: CaptionSettings?,
     eligible: Boolean,
     muted: Boolean,
     automaticTails: List<LongRange>,
@@ -74,9 +124,30 @@ internal fun rememberPlayerReplay(
             scrubbing.value || gestureSeek(), SystemClock.elapsedRealtime(), latestTails)
     }
     fun visible() = engine.hasUnlistedPrimarySubtitle || engine.state.value.subtitleTracks.any { it.selected }
-    fun candidate() = TrackSelector.preferredCaption(engine.replaySubtitleTracks().filterNot {
-        it.forced || it.disposition.commentary || it.title.contains("forced", ignoreCase = true)
-    }, preferences, allowForcedFallback = false)
+    fun candidate(previous: PlayerTrack? = null) = replayCandidate(engine.replaySubtitleTracks(), preferences, previous)
+    val rewindEnabled = rewindSettings?.looks?.captionsOnRewind == true
+    fun rewindTrack() = if (!captionsReady() || visible()) null else candidate(rewindInput.previous(load))
+    val capture by rememberUpdatedState<() -> (() -> Unit)?>(capture@{
+        val borrow = rewindInput.prepare(engine, load, preferences) {
+            valid() && rewindSettings?.rewindCaptionsEnabled() == true && captionsReady()
+        } ?: return@capture null
+        val before = clock()
+        return@capture {
+            val after = engine.state.value
+            if (after.seekLoad == load && after.durationMs == before.durationMs && after.seekRevision == before.revision + 1) {
+                session.userSeek(before, after.seekRevision, after.seekTargetMs, borrow)
+                status = session.status
+            }
+        }
+    })
+    DisposableEffect(session, rewindInput, rewindEnabled) {
+        if (rewindEnabled) rewindInput.capture = { capture() }
+        onDispose {
+            rewindInput.capture = null
+            session.cancelRewind()
+            status = session.status
+        }
+    }
     val commands = ReplayCommands(
         seek = seek@{ target ->
             if (!valid()) return@seek null
@@ -95,6 +166,12 @@ internal fun rememberPlayerReplay(
             else engine.showReplaySubtitle(candidate() ?: return@pick null, original)
         },
         step = { back -> valid() && engine.stepFrame(back) },
+        toggleRewind = {
+            val saved = rewindSettings != null && (rewindEnabled || rewindTrack() != null) &&
+                rewindSettings.setRewindCaptions(!rewindEnabled)
+            if (saved && rewindEnabled) session.cancelRewind()
+            saved
+        },
     )
 
     fun unavailable() = Toast.makeText(context, R.string.player_replay_unavailable, Toast.LENGTH_SHORT).show()
@@ -107,9 +184,16 @@ internal fun rememberPlayerReplay(
         }
         status = session.status
     }
+    // Rewinds use the existing landing and progress events, plus one timeout for a lost receipt.
+    LaunchedEffect(session, status.rewindDeadlineMs) {
+        val deadline = status.rewindDeadlineMs ?: return@LaunchedEffect
+        delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+        tick()
+    }
     // A short loop needs a finer clock than the one-second progress publisher. Idle tools never poll.
     LaunchedEffect(session, status, automaticTails, muted, state.seekRevision, state.seekPending, state.isPaused, state.isBuffering,
-        state.subtitleTracks) {
+        state.subtitleTracks, state.durationMs, state.seekLandingMs, scrubbing.value, gestureSeek(),
+        status.rewindUntilMs?.let { state.positionMs >= it }) {
         if (status.active || status.startMs != null) tick()
         while (status.followClock && (status.pending || !state.isPaused && !state.isBuffering)) {
             delay(125)
@@ -119,10 +203,16 @@ internal fun rememberPlayerReplay(
     val opening = sheet.value == ControlSheet.MORE || sheet.value == ControlSheet.REPLAY
     val menu = if (!opening || status.closed || !valid()) null else {
         val replaySheet = sheet.value == ControlSheet.REPLAY
-        val available = replaySheet && captionsReady() && (visible() || candidate() != null)
+        val ready = replaySheet && captionsReady()
+        val showing = ready && visible()
+        val tracks = if (ready && !showing) engine.replaySubtitleTracks() else emptyList()
+        val available = showing || replayCandidate(tracks, preferences, null) != null
+        val canRewind = replaySheet && rewindSettings != null && (rewindEnabled ||
+            !showing && (available || replayCandidate(tracks, preferences, rewindInput.previous(load)) != null))
         val at = clock()
         ReplayMenu(
             session, status.startMs, status.endMs, status.captionsOnMute, available,
+            rewind = rewindEnabled.takeIf { canRewind },
             backward = replaySheet && state.isPaused && engine.canStepFrame(true),
             forward = replaySheet && state.isPaused && engine.canStepFrame(false),
             enabled = { session.enabled(it, at) },
@@ -141,5 +231,5 @@ internal fun rememberPlayerReplay(
             },
         )
     }
-    return PlayerReplay(menu, scrubbing, status.endMs != null)
+    return PlayerReplay(menu, scrubbing, status.endMs != null, rewindInput)
 }

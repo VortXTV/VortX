@@ -21,7 +21,8 @@ private fun settingsOrderKey(viewerKey: String, tv: Boolean) =
 
 internal fun forgetSettingsOrder(file: SharedPreferences, profile: String, owner: String?) {
     val viewer = CaptionViewer.key(owner, profile) ?: return
-    file.edit().remove(settingsOrderKey(viewer, false)).remove(settingsOrderKey(viewer, true)).apply()
+    file.edit().remove(settingsOrderKey(viewer, false)).remove(settingsOrderKey(viewer, true))
+        .remove(viewerLayoutKey(viewer)).apply()
 }
 
 internal class SettingsOrderState(val tv: Boolean, private val session: SettingsOrderSession?) {

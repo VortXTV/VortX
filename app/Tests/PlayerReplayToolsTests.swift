@@ -3,6 +3,23 @@ import Foundation
 // RAM-only stand-ins for the current player, its revocable load and the viewer's preferences.
 struct PlayerLoadToken: Equatable { let value = UUID() }
 struct PlaybackMutationTarget: Equatable { var value = 1 }
+@MainActor final class RecommendationFeedback {
+    static let shared = RecommendationFeedback()
+    struct Viewer: Equatable {
+        var target = PlaybackMutationTarget()
+        var generation = 0
+    }
+    var viewer: Viewer? = Viewer()
+    var enabled = false
+    var reads = 0
+    func rewindCaptionsEnabled(for owner: Viewer) -> Bool {
+        reads += 1
+        return viewer == owner && enabled
+    }
+    func setRewindCaptions(_ value: Bool, for owner: Viewer) {
+        if viewer == owner { enabled = value }
+    }
+}
 enum SubtitlePoolClient {
     final class ContributionLoad {
         let token = PlayerLoadToken()
@@ -110,10 +127,11 @@ struct TrackPreferences {
         func sample(_ seconds: Double, paused: Bool = false, duration: Double = 300, source: Int = 0,
                     viewer: Int = 1, live: Bool = false, trailer: Bool = false, shared: Bool = false,
                     upNext: Bool = false, mute: Bool? = false, ready: Bool = true,
-                    busy: Bool = false, session: String = "one") -> Replay.Input? {
+                    busy: Bool = false, session: String = "one", allowsRewind: Bool = true) -> Replay.Input? {
             Replay.Input(player: player, viewer: .init(value: viewer), session: session, source: source, episode: 0,
                          position: seconds, duration: duration, paused: paused, live: live, trailer: trailer,
-                         shared: shared, upNext: upNext, mute: mute, captionsReady: ready, busy: busy)
+                         shared: shared, upNext: upNext, mute: mute, captionsReady: ready, busy: busy,
+                         allowsRewind: allowsRewind)
         }
         func act(_ action: Replay.Action, _ input: Replay.Input?, now: Double = 0) -> Double? {
             replay.perform(action, shown: input!, current: input, now: now)
@@ -125,6 +143,229 @@ struct TrackPreferences {
             replay.items(input).contains { $0.action == action }
         }
 
+        let settings = RecommendationFeedback.shared
+        func rewindRow(_ input: Replay.Input?) -> Replay.Item? {
+            replay.items(input).first { $0.action == .onRewind }
+        }
+        func toggleRewind(_ input: Replay.Input?) {
+            guard let input, let row = rewindRow(input) else { check(false, "rewind switch missing"); return }
+            _ = replay.perform(.onRewind, shown: input, current: input, rewindRow: row)
+        }
+        func rewind(_ origin: Double, _ target: Double, now: Double = 0, busy: Bool = false) {
+            replay.seek(to: target, manual: sample(origin, busy: busy), now: now)
+        }
+        check(Replay.isManualSeek("relative") && Replay.isManualSeek("system-seek") && Replay.isManualSeek("scrub") &&
+              ["chapter", "chapter-previous", "chapter-next", "automatic-skip", "restart", "preview-start",
+               "editor-end", "watch-party", "personal-scene", "replay", "skip", "unknown"].allSatisfy { !Replay.isManualSeek($0) },
+              "manual transport allowlist excludes chapter, editor, skip and automatic commands")
+        let row = rewindRow(sample(55))!
+        check(!row.selected && row.detail == String(localized: "Off") &&
+              row.label == String(localized: "Subtitles on rewind"), "separate accessible switch, default off")
+        rewind(55, 45)
+        _ = tick(45, 1)
+        check(player.subtitleWrites.isEmpty && !replay.isActive, "default off does not arm transport")
+        check(rewindRow(sample(55, allowsRewind: false)) == nil && rewindRow(sample(55, ready: false)) == nil &&
+              rewindRow(sample(55, upNext: true)) == nil && rewindRow(sample(0, duration: 0.5)) == nil,
+              "private, unavailable or too short has no switch")
+        player.windows = [54.9..<55.2]
+        check(rewindRow(sample(55)) == nil, "no switch without even one seekable second")
+        player.windows = [0..<300]
+        settings.viewer = nil
+        check(rewindRow(sample(55)) == nil, "no switch for a restricted viewer")
+        settings.viewer = .init(generation: 1)
+        _ = replay.perform(.onRewind, shown: sample(55)!, current: sample(55), rewindRow: row)
+        check(!settings.enabled, "stale switch cannot enable a replacement viewer")
+        player.blocked = [1, 3]
+        check(rewindRow(sample(55)) == nil, "no switch without a local permitted track")
+        player.blocked = []
+        player.inventory[2].forced = true
+        player.hiddenPrimarySubtitleID = 3
+        player.blocked = [1]
+        check(rewindRow(sample(55)) == nil, "forced-only tracks do not promise dialogue captions")
+        player.blocked = []
+        player.inventory[2].forced = false
+        player.hiddenPrimarySubtitleID = -1
+        toggleRewind(sample(55, mute: nil))
+        check(settings.enabled && rewindRow(sample(55))?.selected == true &&
+              rewindRow(sample(55))?.detail == String(localized: "On"), "TV rewind opt-in is independent of mute")
+        _ = tick(45, 1)
+        check(player.subtitleWrites.isEmpty && !replay.isActive, "timeline drift never arms captions")
+        for target: Double in [55, 65, 54.01, 24.99, -1, .infinity, .nan] {
+            rewind(55, target)
+            check(!replay.isActive, "no invalid, long, tiny or forward seek")
+        }
+        for (target, actual) in [(54.0, 54.5), (25, 24.5), (25, 23.5)] {
+            rewind(55, target)
+            _ = tick(actual, 0.5)
+            check(player.subtitleWrites.isEmpty && !replay.isActive, "landing also respects actual 1 to 30 seconds")
+        }
+        rewind(55, 45)
+        _ = replay.tick(sample(45, duration: 299), settled: true, now: 1)
+        check(player.subtitleWrites.isEmpty && !replay.isActive, "changed duration invalidates pending rewind")
+        rewind(55, 45)
+        _ = tick(45, 1)
+        _ = replay.tick(sample(45, paused: true, duration: 301), settled: true, now: 2)
+        check(player.subtitleWrites == [3, -1] && !replay.isActive, "changed duration releases paused borrow")
+        player.subtitleWrites = []
+        rewind(55, 45, busy: true)
+        check(!replay.isActive, "do not infer a rewind from a pending recovery")
+        player.windows = [0..<48, 52..<300]
+        rewind(55, 45)
+        check(!replay.isActive, "do not arm across a gap")
+        player.windows = [0..<300]
+        rewind(55, 45)
+        _ = tick(45, 0.2, settled: false)
+        _ = tick(55, 0.5)
+        _ = replay.tick(sample(45, busy: true), settled: true, now: 0.8)
+        check(replay.isActive && !replay.controlsTimeline && player.subtitleWrites.isEmpty,
+              "optimistic, buffering and stale positions do not show captions or block scene tools")
+        _ = tick(45, 1)
+        check(player.subtitleWrites == [3] && replay.ownsTemporarySubtitle(on: player) && !replay.controlsTimeline,
+              "a confirmed rewind borrows exactly one preferred track")
+        let reads = settings.reads
+        for index in 0..<50 { _ = tick(46, 2 + Double(index), paused: true) }
+        check(player.subtitleWrites == [3] && settings.reads == reads, "no polling or timeout while paused")
+        _ = tick(54.9, 67)
+        _ = tick(56, 68)
+        check(player.subtitleWrites == [3, -1] && !replay.isActive, "release by media time at any rate")
+        player.subtitleWrites = []
+        player.replayPrimaryID = 1
+        player.replaySubtitleRevision? += 1
+        replay.rememberPrimary(sample(55))
+        player.replayPrimaryID = -1
+        player.replaySubtitleRevision? += 1
+        rewind(55, 25)
+        rewind(55, 15, now: 0.4, busy: true)
+        _ = tick(25, 0.5)
+        check(player.subtitleWrites.isEmpty, "a superseded landing is inert")
+        _ = tick(15, 1)
+        check(player.subtitleWrites == [1], "rapid relative steps use last explicit track before language fallback")
+        rewind(17, 16, now: 2)
+        _ = tick(16, 2.2)
+        _ = tick(17, 3)
+        check(player.subtitleWrites == [1], "one-second repeat holds the original return point")
+        _ = tick(55, 4)
+        check(player.subtitleWrites == [1, -1], "one restoration after repeated manual rewinds")
+        player.subtitleWrites = []
+        player.blocked = [1]
+        rewind(42, 32)
+        _ = tick(32, 1)
+        check(player.subtitleWrites == [3], "unavailable previous track falls back to eligible language")
+        replay.seek(to: 33)
+        check(player.subtitleWrites == [3, -1], "other transport releases before original return")
+        player.blocked = []
+        player.subtitleWrites = []
+        rewind(42, 32)
+        player.blocked = [1]
+        _ = tick(32, 1)
+        check(player.subtitleWrites.isEmpty && !replay.isActive, "do not substitute a different track after dispatch")
+        player.blocked = []
+        rewind(42, 32)
+        replay.subtitleChoiceChanged()
+        _ = tick(32, 1)
+        check(player.subtitleWrites.isEmpty && !replay.isActive, "manual Off while waiting cancels")
+        rewind(42, 32)
+        player.replaySubtitleRevision? += 1
+        _ = tick(32, 1)
+        check(player.subtitleWrites.isEmpty && !replay.isActive, "a later caption preset or track revision wins")
+        rewind(42, 32)
+        _ = tick(32, 1)
+        player.setReplaySubtitle(1)
+        _ = tick(42, 2)
+        check(player.subtitleWrites == [1, 1] && !replay.isActive, "same track repick wins over automatic restore")
+        player.subtitleWrites = []
+        rewind(42, 32)
+        _ = tick(32, 1)
+        player.replayPrimaryID = -1
+        player.secondarySubtitleID = 1
+        rewind(42, 32)
+        _ = tick(32, 1)
+        check(player.subtitleWrites.isEmpty && !replay.isActive, "existing primary and secondary untouched")
+        player.secondarySubtitleID = -1
+        rewind(42, 32)
+        _ = tick(42, 13)
+        check(!replay.isActive && player.subtitleWrites.isEmpty, "failed seek expires without a subtitle write")
+        for other in [sample(32, source: 1), sample(32, session: "two"), sample(32, viewer: 2),
+                      sample(32, duration: 40), sample(32, allowsRewind: false), sample(32, ready: false), nil] {
+            rewind(42, 32)
+            _ = replay.tick(other, settled: true, now: 1)
+            check(!replay.isActive && player.subtitleWrites.isEmpty, "changed grant, source or duration refuses landing")
+        }
+        rewind(42, 32)
+        toggleRewind(sample(42, busy: true))
+        _ = tick(32, 1)
+        check(!replay.isActive && !settings.enabled && player.subtitleWrites.isEmpty,
+              "turning off while seeking cancels the pending request")
+        toggleRewind(sample(42))
+        rewind(42, 32)
+        _ = tick(32, 1)
+        toggleRewind(sample(32))
+        check(player.subtitleWrites.suffix(2) == [3, -1] && !replay.isActive, "turning off restores a borrowed track")
+        toggleRewind(sample(42))
+        _ = act(.onMute, sample(42))
+        replay.muteChanged(sample(42, mute: true))
+        replay.seek(to: 32, manual: sample(42, mute: true), now: 0)
+        _ = replay.tick(sample(32, mute: true), settled: true, now: 1)
+        replay.muteChanged(sample(33))
+        check(player.replayPrimaryID == 3, "a mute borrow survives unmute until the rewind ends")
+        _ = tick(42, 2)
+        check(player.replayPrimaryID == -1, "mute and rewind restore once")
+        rewind(42, 32)
+        _ = replay.tick(sample(32, mute: true), settled: true, now: 1)
+        _ = tick(33, 2)
+        check(player.replayPrimaryID == 3, "a mute starting on the landing shares caption ownership")
+        _ = tick(42, 3)
+        check(player.replayPrimaryID == -1, "mute overlapping a landing restores once")
+        let regularInventory = player.inventory
+        for flagged in [true, false] {
+            player.inventory = [.init(id: 3, type: "sub", title: flagged ? "French" : "French Forced",
+                                      lang: "fra", selected: false, forced: flagged)]
+            replay.muteChanged(sample(55, mute: true))
+            check(player.replayPrimaryID == 3, "ordinary mute keeps its existing forced-only fallback")
+            check(rewindRow(sample(55, mute: true)) == nil, "forced-only mute never enables rewind")
+            replay.seek(to: 45, manual: sample(55, mute: true), now: 0)
+            _ = replay.tick(sample(45, mute: true), settled: true, now: 1)
+            _ = tick(46, 2)
+            check(player.replayPrimaryID == -1, "forced-only mute ends on unmute even after a rewind")
+            player.inventory.append(regularInventory[0])
+            rewind(55, 45)
+            _ = replay.tick(sample(45, mute: true), settled: true, now: 1)
+            _ = tick(46, 2)
+            check(player.replayPrimaryID == -1, "a forced track acquired on landing cannot extend past mute")
+            rewind(55, 45)
+            replay.muteChanged(sample(55, mute: true))
+            replay.muteChanged(sample(55))
+            check(player.replayPrimaryID == -1, "a forced track acquired before landing ends at unmute")
+            _ = tick(45, 1)
+            check(player.replayPrimaryID == -1, "late landing cannot resurrect the retired selection")
+        }
+        player.inventory = regularInventory
+        _ = act(.onMute, sample(42))
+        rewind(42, 32)
+        _ = tick(32, 1)
+        _ = act(.subtitles, sample(35), now: 2)
+        _ = tick(25, 3)
+        toggleRewind(sample(25))
+        check(player.replayPrimaryID >= 0 && replay.controlsTimeline, "disabling automatic cannot cancel explicit replay")
+        _ = tick(42, 4)
+        replay.cancel()
+        player.subtitleWrites = []
+        toggleRewind(sample(55))
+        player.replayPrimaryID = 1
+        player.replaySubtitleRevision? += 1
+        replay.rememberPrimary(sample(55))
+        player.replayPrimaryID = -1
+        player.replaySubtitleRevision? += 1
+        settings.viewer = .init(generation: 2)
+        replay.revalidateRewindViewer()
+        rewind(55, 45)
+        _ = tick(45, 1)
+        check(player.subtitleWrites == [3], "replacement viewer cannot inherit a prior track")
+        settings.enabled = false
+        replay.revalidateRewindViewer()
+        check(player.subtitleWrites == [3, -1] && !replay.isActive, "revoked opt-in releases even while paused")
+        replay.cancel()
+        player.subtitleWrites = []
         check(sample(.nan) == nil && sample(-1) == nil && sample(2, duration: 0) == nil &&
               sample(301) == nil && sample(3, duration: .infinity) == nil, "invalid media clock")
         check(sample(2, live: true) == nil && sample(2, trailer: true) == nil &&

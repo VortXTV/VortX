@@ -12,6 +12,8 @@
     <string name="player_replay_no_track">Подходящие субтитры не загружены</string>
     <string name="player_replay_mute">Субтитры без звука</string>
     <string name="player_replay_viewing">Для этого видео при отключении звука в плеере</string>
+    <string name="player_replay_rewind">Субтитры при перемотке назад</string>
+    <string name="player_replay_rewind_detail">При перемотке назад от 1 до 30 секунд субтитры видны до прежней позиции. Только для этого профиля на устройстве.</string>
     <string name="player_replay_previous">Предыдущий кадр</string>
     <string name="player_replay_next">Следующий кадр</string>
     <string name="player_replay_unavailable">Повтор недоступен. Проверьте воспроизведение и повторите попытку.</string>

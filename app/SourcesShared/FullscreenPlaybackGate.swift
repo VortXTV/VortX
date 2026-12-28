@@ -30,6 +30,8 @@ final class FullscreenPlaybackGate: ObservableObject {
     /// True while at least one fullscreen player screen is mounted.
     var playerActive: Bool { activePlayers > 0 }
 
+    func ownsOnlyPlayer(_ screen: UUID) -> Bool { mounted.count == 1 && mounted.contains(screen) }
+
     @MainActor func playerDidAppear(_ screen: UUID) {
         guard mounted.insert(screen).inserted else { return }
         activePlayers = mounted.count

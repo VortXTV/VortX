@@ -135,7 +135,7 @@ final class TraktCheckinModel: ObservableObject {
         guard confirmation.viewer.isCurrent(), TraktAuth.storedSessionID == sessionID else { return .unavailable }
         guard let ref = await ScrobbleCoordinator.makeRef(libraryId: id, isSeries: isSeries,
                                                           season: season, episode: episode,
-                                                          title: title, progress: 0),
+                                                          title: title, progress: 0, manual: true),
               let item = TraktProvider.scrobbleItem(ref) else { return .unavailable }
         return await send(confirmation: confirmation, item: item, sessionID: sessionID)
     }
@@ -228,6 +228,9 @@ final class TraktCheckinModel: ObservableObject {
                 let receipt = TrackerCheckInReceipt(expiresAt: until)
                 conflict = (confirmation, receipt, item)
                 return .conflict(receipt)
+            }
+            if error == .decoding {
+                return .failed(String(localized: "Couldn’t confirm the check-in. Check Trakt before trying again."))
             }
             return .failed(error.errorDescription ?? "\(error)")
         } catch {

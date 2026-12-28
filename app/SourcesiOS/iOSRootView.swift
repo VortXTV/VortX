@@ -10,6 +10,7 @@ import AppKit
 /// Mac/wide iPad and a compact bottom bar on phones/narrow iPad. One route owner still drives
 /// every destination; overflow never creates a second Settings or Add-ons presentation host.
 struct iOSRootView: View {
+    @Environment(\.simpleViewOptions) private var simpleViewOptions
     let launchReady: Bool
 
     /// The seven destinations, in display order: Home · Discover · Live · Library · Search · Add-ons
@@ -308,6 +309,7 @@ struct iOSRootView: View {
     /// observation and presentation modifiers do not all participate in one SwiftUI type-check.
     private var shellPresentation: some View {
         controllerNavigationShell
+        .modifier(ViewerTypography())
         .modifier(PosterTrailerHost(enabled: posterTrailerShellVisible))
         .trailerAutoplayCovered(!launchReady || !shellVisible || controllerMenuOpen
                                 || quickViewPresenter.presentation != nil || updates.prompt != nil || showSeedingNag)
@@ -756,6 +758,7 @@ struct iOSRootView: View {
                     } navigation: {
                         bottomTabBarRow
                     }
+                    .environment(\.cinemaCompactTopNavigation, simpleViewOptions.compactTop)
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
@@ -900,13 +903,13 @@ struct iOSRootView: View {
                         }
                     }
                 Text(item.title)
-                    .font(.system(size: 14, weight: selected ? .bold : .semibold))
+                    .font(.system(size: simpleViewOptions.comfortable ? 16 : 14, weight: selected ? .bold : .semibold))
                     .fixedSize(horizontal: true, vertical: false)
             }
             .foregroundStyle(selected ? Theme.Palette.onAccent : .white)
             .vortxGlassInk(!selected)
             .padding(.horizontal, 14)
-            .frame(minHeight: 44)
+            .frame(minHeight: simpleViewOptions.controlHeight(44))
             .vortxGlassActive(selected, in: Capsule())
             .contentShape(Rectangle())
         }
@@ -973,7 +976,8 @@ struct iOSRootView: View {
 
     private var compactTabLayout: (primary: [Tab], overflow: [Tab]) {
         TabBarPrefs.compactLayout(visible: visibleTabs, preferred: [.home, .discover, .library, .search],
-                                  maximumItems: controllerEnabled ? 4 : 5)
+                                  maximumItems: simpleViewOptions.compactTabLimit(controller: controllerEnabled,
+                                                                                   label: compactLabelSize))
     }
 
     private var overflowTabMenu: some View {
@@ -1019,7 +1023,8 @@ struct iOSRootView: View {
                                  downloadBadge: Bool = false) -> some View {
         CinemaCompactTabLabel(title: title, icon: icon, selected: selected,
                               downloadBadge: downloadBadge ? activeDownloadCount : nil,
-                              fontSize: compactLabelSize)
+                              fontSize: simpleViewOptions.comfortable ? max(13, compactLabelSize) : compactLabelSize,
+                              minimumHeight: simpleViewOptions.controlHeight(44))
     }
 
     /// Quiet, persistent "You're offline" strip (#120), shown across every tab while the device has no
@@ -1052,7 +1057,7 @@ struct iOSRootView: View {
     }
 
     /// Quiet update strip shown across every tab when a newer release is available and not yet
-    /// dismissed for that version. Tapping opens the downloads page; the × remembers this version.
+    /// dismissed for that version. Open only its exact release page. The × remembers this version.
     @ViewBuilder private var updateBanner: some View {
         // Suppress while the modal popup is pending so the user isn't nagged twice; the banner is the quiet
         // fallback for after the popup is dismissed (dismissing it sets dismissedUpdateVersion, so the banner
@@ -1063,15 +1068,25 @@ struct iOSRootView: View {
             // matches the offline strip's treatment (surface fill + bottom hairline) while still reading as
             // actionable via the accent icon and title.
             HStack(spacing: 10) {
-                Image(systemName: "arrow.down.circle.fill").font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(Theme.Palette.accent)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Update available").font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Theme.Palette.accent)
-                    Text("\(u.name) · tap to get it")
-                        .font(.system(size: 12)).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+                Button {
+                    guard updates.available == u, let url = u.releasePageURL else { return }
+                    openURL(url)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.down.circle.fill").font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(Theme.Palette.accent)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Update available").font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(Theme.Palette.accent)
+                            Text("\(u.name) · tap to get it")
+                                .font(.system(size: 12)).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                    }
+                    .contentShape(Rectangle())
                 }
-                Spacer(minLength: 8)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Update available: \(u.name). Opens the downloads page.")
                 Button { dismissedUpdateVersion = u.key } label: {
                     Image(systemName: "xmark").font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Theme.Palette.textSecondary)
@@ -1087,20 +1102,8 @@ struct iOSRootView: View {
                         Rectangle().fill(Theme.Palette.hairline).frame(height: 0.5)
                     }
             }
-            .contentShape(Rectangle())
-            .onTapGesture { openReleasesPage() }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Update available: \(u.name). Opens the downloads page.")
-            .accessibilityAddTraits(.isButton)
             .transition(.move(edge: .top).combined(with: .opacity))
         }
-    }
-
-    /// Open the GitHub releases page (where the signed IPA / dmg lives) in the browser. Cross-platform
-    /// via SwiftUI's openURL, so no UIKit/AppKit import is needed here.
-    private func openReleasesPage() {
-        guard let url = URL(string: "https://github.com/VortXTV/VortX/releases/latest") else { return }
-        openURL(url)
     }
 
     #if !os(tvOS)
@@ -1155,6 +1158,8 @@ private enum CinemaCompactBottomInsetKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    @Entry var cinemaCompactTopNavigation = false
+
     var cinemaCompactBottomInset: CGFloat {
         get { self[CinemaCompactBottomInsetKey.self] }
         set { self[CinemaCompactBottomInsetKey.self] = newValue }
@@ -1164,6 +1169,7 @@ extension EnvironmentValues {
 /// Shipping and offline render fixtures share the same inset owner, so the floating pill reserves
 /// scroll clearance while the screen's safe-area background can continue behind and around it.
 struct CinemaCompactNavigationShell<Screen: View, Navigation: View>: View {
+    @Environment(\.cinemaCompactTopNavigation) private var compactTop
     @ViewBuilder let screen: Screen
     @ViewBuilder let navigation: Navigation
 
@@ -1173,7 +1179,7 @@ struct CinemaCompactNavigationShell<Screen: View, Navigation: View>: View {
                 .environment(\.cinemaCompactBottomInset, viewport.safeAreaInsets.bottom)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { navigation }
+        .safeAreaInset(edge: compactTop ? .top : .bottom, spacing: 0) { navigation }
     }
 }
 
@@ -1205,6 +1211,7 @@ struct CinemaCompactTabLabel: View {
     let selected: Bool
     var downloadBadge: Int? = nil
     var fontSize: CGFloat = 12
+    var minimumHeight: CGFloat = 44
 
     var body: some View {
         VStack(spacing: 4) {
@@ -1235,7 +1242,7 @@ struct CinemaCompactTabLabel: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
-        .frame(maxWidth: .infinity, minHeight: 44)
+        .frame(maxWidth: .infinity, minHeight: minimumHeight)
         .padding(.bottom, 2)
         .contentShape(Rectangle())
     }
@@ -2048,7 +2055,7 @@ struct iOSHomeView: View {
             }
             .onValueChange(of: feedback.revision) { _ in if isActive && path.isEmpty { restoreWatchingFocus() } }
             #endif
-            .background(homeAmbientCanvas.ignoresSafeArea())
+            .background(homeAmbientCanvas.viewerBackground().ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Home"), isActive: isActive, showsPhoneParty: false)
             // iOS-only: a runtime insert/remove of this trailing toolbar item when sign-in flips also
             // trips the shared-window NSToolbar on macOS (same crash class as the principal item). On
@@ -3506,7 +3513,7 @@ struct iOSLibraryView: View {
                 }
                 .padding(.horizontal, Theme.Space.md)
                 .padding(.bottom, Theme.Space.lg)
-                .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent))
+                .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).viewerBackground())
                 #endif
                 if let shelf = libraryContinueWatching, !shelf.items.isEmpty {
                     let display = CWDisplayProjection(source: .local, target: shelf.owner, active: isActive && path.isEmpty)
@@ -3606,7 +3613,7 @@ struct iOSLibraryView: View {
             .disablePosterTrailers(!isActive || !path.isEmpty || showAccountRecovery
                 || randomLibraryPreview != nil || randomLibraryRoute != nil
                 || downloadPlayer != nil || continueWatchingRequestID != nil)
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Library"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
@@ -4887,7 +4894,7 @@ struct iOSSearchView: View {
             #elseif os(macOS)
             .safeAreaInset(edge: .top, spacing: 0) { macInlineSearchField }
             #endif
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Search"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
@@ -5371,7 +5378,7 @@ struct iOSDiscoverView: View {
             // button can't strand over search results.
             .backToTopButton(key: TabScrollKeys.discover,
                              active: isActive && !(mergeDiscoverSearch && hasSearchQuery))
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .modifier(DiscoverDrawDestination(draws: draws))
             .liveTVProfileBinding()
@@ -8121,6 +8128,7 @@ private struct PosterContextMenu: ViewModifier {
     let menu: iOSPosterMenu
     var restricted = false
     private var id: String { item.id }
+    @State private var pendingLibraryRemoval: TrackerLibrarySelection?
     private var catalogPreview: LibraryWatchedMutationPolicy.MetaPreview {
         .init(id: item.id, type: item.type, name: item.name, poster: item.poster)
     }
@@ -8134,6 +8142,18 @@ private struct PosterContextMenu: ViewModifier {
         content.posterTitleMenu(type: item.type, id: item.id, title: item.name,
                                 restricted: restricted || !item.permitsFocusLookup || item.recentFocusID != nil,
                                 hasItems: menu != .none, onNotInterested: onNotInterested) { items }
+        .trackerLibraryConfirmation($pendingLibraryRemoval, id: id, type: item.type) { routes in
+            guard routes == librarySelection(removing: true) else { return }
+            TrackerLibrarySelection.$intent.withValue(routes) {
+                CoreBridge.shared.removeFromLibraryFromMenu(catalogPreview)
+            }
+        }
+    }
+
+    private func librarySelection(removing: Bool) -> TrackerLibrarySelection {
+        let watchedOnly = removing && CoreBridge.shared.library?.catalog.first { $0.id == id }?.previouslyWatched == true
+        return .capture(id: id, type: item.type, removing: removing,
+                        localOnly: watchedOnly || restricted || !item.permitsFocusLookup || item.recentFocusID != nil)
     }
 
     @ViewBuilder private var items: some View {
@@ -8153,10 +8173,14 @@ private struct PosterContextMenu: ViewModifier {
                 Label("Remove from Continue Watching", systemImage: "minus.circle")
             }
         case .catalog:
+            let routes = librarySelection(removing: false)
             Button {
-                CoreBridge.shared.addToLibraryFromMenu(catalogPreview)
+                guard routes == librarySelection(removing: false), routes.current else { return }
+                TrackerLibrarySelection.$intent.withValue(routes) {
+                    CoreBridge.shared.addToLibraryFromMenu(catalogPreview)
+                }
             } label: {
-                Label("Add to Library", systemImage: "plus.circle")
+                Label(routes.menuLabel, systemImage: "plus.circle")
             }
             Button {
                 CoreBridge.shared.setCatalogWatched(metaId: id, true, fallbackPreview: catalogPreview)
@@ -8180,10 +8204,12 @@ private struct PosterContextMenu: ViewModifier {
                 Label("Mark as Unwatched", systemImage: "circle")
             }
             Divider()
+            let routes = librarySelection(removing: true)
             Button(role: .destructive) {
-                CoreBridge.shared.removeFromLibraryFromMenu(catalogPreview)
+                guard routes == librarySelection(removing: true), routes.current else { return }
+                pendingLibraryRemoval = routes
             } label: {
-                Label("Remove from Library", systemImage: "trash")
+                Label(routes.menuLabel, systemImage: "trash")
             }
         }
     }

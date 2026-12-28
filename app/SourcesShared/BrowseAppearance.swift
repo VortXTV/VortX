@@ -68,6 +68,7 @@ struct BrowseAppearanceRoot: ViewModifier {
         let decorated = mode.decorates(choice: ambient, savingPower: power.saving,
                                        accessible: reduceTransparency || contrast == .increased)
         content
+            .modifier(SimpleViewHost(effects: !lightweight && ambient != "off"))
             .environment(\.browseRendering, mode)
             .environment(\.browseDecorations, decorated)
             .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)

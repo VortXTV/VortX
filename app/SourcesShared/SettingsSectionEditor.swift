@@ -1,6 +1,6 @@
 import SwiftUI
 
-private extension SettingsLayoutViewer {
+extension SettingsLayoutViewer {
     @MainActor static func current(_ profiles: ProfileStore, _ account: StremioAccount) -> Self? {
         Self(profileID: profiles.active?.id,
              unlocked: !profiles.needsPicker && profiles.pickerPresentation().pinChallenge == nil,
@@ -15,11 +15,13 @@ struct SettingsSectionControls<Item: SettingsSectionItem>: View {
     @Binding var layout: SettingsSectionLayout<Item>
     @Binding var showAll: Bool
     let searching: Bool
+    @Environment(\.simpleViewOptions) private var options
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var account: StremioAccount
 
     var body: some View {
         Group {
+            SimpleViewRecovery(showAll: $showAll)
             if let viewer = SettingsLayoutViewer.current(profiles, account) {
                 NavigationLink {
                     SettingsSectionEditor(layout: $layout, showAll: $showAll, owner: viewer)
@@ -28,19 +30,19 @@ struct SettingsSectionControls<Item: SettingsSectionItem>: View {
                         #endif
                 } label: {
                     Label("Customize Settings", systemImage: "slider.horizontal.3")
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: options.controlHeight(44), alignment: .leading)
                         .padding(.horizontal, Theme.Space.sm)
                         .contentShape(Rectangle())
                 }
                 .vortxCardButton()
             }
-            if !searching, !layout.hidden.isEmpty {
+            if !searching, !layout.hidden.isEmpty, !options.simple {
                 Button {
                     showAll.toggle()
                 } label: {
                     Label(showAll ? String(localized: "Use custom layout") : String(localized: "Show all sections"),
                           systemImage: showAll ? "eye.slash" : "eye")
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .frame(maxWidth: .infinity, minHeight: options.controlHeight(44), alignment: .leading)
                         .padding(.horizontal, Theme.Space.sm)
                         .contentShape(Rectangle())
                 }
@@ -92,6 +94,7 @@ private struct SettingsSectionEditor<Item: SettingsSectionItem>: View {
                         Text("Changes apply on this device. Pinned sections stay at the top. Search includes hidden sections.")
                             .font(.subheadline).foregroundStyle(Theme.Palette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
+                        SimpleViewLink()
                         ForEach(layout.sections(showingAll: true), id: \.self) { item in
                             row(item).id(item)
                         }

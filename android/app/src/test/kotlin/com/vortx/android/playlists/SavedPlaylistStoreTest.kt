@@ -6,6 +6,7 @@ import com.vortx.android.engine.NativePlaylist
 import com.vortx.android.engine.NativePlaylistCloudReceiptLedger
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.player.queue.PlaybackQueueCodec
 import com.vortx.android.player.queue.PlaybackQueueEntry
 import com.vortx.android.player.queue.PlaybackQueueModel
@@ -41,6 +42,8 @@ class SavedPlaylistStoreTest {
     private val actorID = "00000000-0000-0000-0000-000000000222"
     private val owner = ContinueWatchingOwner(profileID, "native", "account.$accountID", true, 7L)
     private val otherOwner = owner.copy(profileId = "guest", revision = 8L)
+
+    private val permit: (ContinueWatchingOwner, List<MetaItem>) -> Boolean = { _, _ -> true }
 
     private class MemoryQueuePersistence : PlaybackQueuePersistence {
         val values = mutableMapOf<String, String>()
@@ -264,6 +267,275 @@ class SavedPlaylistStoreTest {
         ),
     )
 
+    @Test fun `new saved episodes need a durable video key and round trip without changing identity`() = runTest {
+        val gateway = FakeGateway(accountID, profileID, actorID, JSONObject())
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { owner }, dispatcher)
+        queue.bindOwner(owner)
+        val store = SavedPlaylistStore(gateway, queue, this, { owner }, dispatcher, admitTitles = permit)
+        try {
+            runCurrent()
+            val catalog = requireNotNull(store.catalog(owner))
+            for (video in listOf(null, "tt1234567:2:8", "tt7654321:2:7")) {
+                val item = MetaItem("tt1234567", MediaType.SERIES, "Series",
+                    preferredEpisode = PreferredEpisode(2, 7, video))
+                assertTrue(queue.add(owner, item))
+                val create = store.captureCreateFromQueue(owner, catalog.creationHandle, "Tonight")
+                if (create != null) assertEquals(SavedPlaylistWriteResult.Superseded, store.commit(create))
+                assertTrue(queue.remove(owner, queue.state.value.entries.single().id))
+            }
+            assertEquals(0, gateway.writes)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test fun `absolute Kitsu identities and shared descriptive labels reopen without season substitution`() = runTest {
+        val id = UUID(21L, 3L)
+        val field = NativePlaylist.field(id)
+        val original = document(id.toString(), "Series", 2)
+        val first = original.entries.first().copy(type = "series", contentID = "kitsu:42", videoIDHint = "kitsu:42:4",
+            episodeLabel = "S1E4 · The fourth chapter")
+        val second = original.entries.last().copy(type = "series", contentID = "tt1234567", videoIDHint = "video-9",
+            episodeLabel = "S0E9 · Special")
+        val playlist = original.copy(entries = listOf(first, second))
+        val gateway = FakeGateway(accountID, profileID, actorID, JSONObject()
+            .put(field, register(NativePlaylist.encodedValue(playlist))))
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { owner }, dispatcher)
+        queue.bindOwner(owner)
+        val store = SavedPlaylistStore(gateway, queue, this, { owner }, dispatcher, admitTitles = permit)
+        try {
+            runCurrent()
+            val handle = playlistHandle(store, owner, field)
+            val next = requireNotNull(store.captureImport(owner, handle))
+            assertEquals(SavedPlaylistImportResult.LOCAL_QUEUE_WRITE_ADMITTED, store.importIntoQueue(next))
+            assertEquals(listOf(PreferredEpisode(1, 4, "kitsu:42:4"), PreferredEpisode(0, 9, "video-9")),
+                queue.state.value.entries.map { it.item.preferredEpisode })
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test fun `a restricted raw queue cannot become a playlist or overwrite an existing one`() = runTest {
+        val id = UUID(21L, 5L)
+        val field = NativePlaylist.field(id)
+        val original = document(id.toString(), "Original", 2)
+        val gateway = FakeGateway(accountID, profileID, actorID, JSONObject()
+            .put(field, register(NativePlaylist.encodedValue(original))))
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { owner }, dispatcher)
+        queue.bindOwner(owner)
+        var deny = false
+        val store = SavedPlaylistStore(gateway, queue, this, { owner }, dispatcher,
+            admitTitles = { _, items -> !deny || items.all { it.id == "tt1" } })
+        try {
+            runCurrent()
+            assertTrue(queue.add(owner, queueEntry(1).item))
+            val catalog = requireNotNull(store.catalog(owner))
+            val handle = catalog.playlists.single().handle
+            val create = requireNotNull(store.captureCreateFromQueue(owner, catalog.creationHandle, "New"))
+            val replace = requireNotNull(store.captureReplaceFromQueue(owner, handle))
+            assertNull(store.captureCreateFromQueue(owner, catalog.creationHandle, "passphrase=fixture"))
+            assertNull(store.captureRename(owner, handle, "Bearer fixture"))
+            deny = true
+            assertEquals(SavedPlaylistWriteResult.Superseded, store.commit(create))
+            assertEquals(SavedPlaylistWriteResult.Superseded, store.commit(replace))
+            assertTrue(store.movieLists(owner).orEmpty().isEmpty())
+            assertEquals(0, gateway.writes)
+            assertEquals(1, queue.state.value.entries.size)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test fun `reorder and remove exact duplicate occurrences in one certified save without touching the queue`() = runTest {
+        val id = UUID(19L, 4L)
+        val field = NativePlaylist.field(id)
+        val duplicate = duplicateDocument(id.toString(), "Tonight")
+        val special = NativePlaylist.Entry(UUID(19L, 99L).toString(), "tt1234567", "series", "Pilot", "video-A", "S0E4 · Pilot")
+        val original = duplicate.copy(entries = duplicate.entries + special)
+        val gateway = FakeGateway(accountID, profileID, actorID, JSONObject()
+            .put(field, register(NativePlaylist.encodedValue(original))))
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { owner }, dispatcher)
+        queue.bindOwner(owner)
+        val store = SavedPlaylistStore(gateway, queue, this, { owner }, dispatcher, admitTitles = permit)
+        try {
+            runCurrent()
+            val handle = playlistHandle(store, owner, field)
+            val detail = store.detail(owner, handle) as SavedPlaylistDetail.Supported
+            val (a, b, c) = detail.entries
+            val moved = detail.entries.edited(c.entryID, PlaylistEntryAction.UP)
+            assertEquals(listOf(a, c, b), moved)
+            assertEquals(moved, moved.edited(a.entryID, PlaylistEntryAction.UP))
+            assertEquals(moved, moved.edited(b.entryID, PlaylistEntryAction.DOWN))
+            assertEquals(moved, moved.edited("unknown", PlaylistEntryAction.REMOVE))
+            val kept = moved.edited(a.entryID, PlaylistEntryAction.REMOVE)
+            assertEquals(listOf(c, b), kept)
+            val ids = kept.map { it.entryID }.toMutableList()
+            assertNull(store.captureEntryOrder(owner, handle, ids + b.entryID))
+            assertNull(store.captureEntryOrder(owner, handle, ids + "unknown"))
+            assertNull(store.captureEntryOrder(otherOwner, handle, ids))
+            assertNull(store.captureEntryOrder(owner, handle, detail.entries.map { it.entryID }))
+            gateway.nativeAccessForbidden = true
+            val update = requireNotNull(store.captureEntryOrder(owner, handle, ids))
+            gateway.nativeAccessForbidden = false
+            ids.clear()
+            assertEquals(0, gateway.writes)
+            assertTrue(store.commit(update) is SavedPlaylistWriteResult.Accepted)
+            runCurrent()
+            assertEquals(1, gateway.writes)
+            val current = store.detail(owner, playlistHandle(store, owner, field)) as SavedPlaylistDetail.Supported
+            assertEquals(kept, current.entries)
+            assertEquals(detail.name, current.name)
+            assertNull(store.captureEntryOrder(owner, handle, listOf(a.entryID)))
+            assertTrue(queue.state.value.entries.isEmpty())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test fun `play next inserts only the selected exact episode ahead of the local playback order`() = runTest {
+        val id = UUID(19L, 5L)
+        val field = NativePlaylist.field(id)
+        val original = document(id.toString(), "Tonight", 2).let { doc ->
+            doc.copy(entries = doc.entries.mapIndexed { i, row ->
+                row.copy(contentID = "tt1234567", type = "series", title = "Series",
+                    episodeLabel = "S1E${i + 1}", videoIDHint = "tt1234567:1:${i + 1}")
+            })
+        }
+        val gateway = FakeGateway(accountID, profileID, actorID, JSONObject()
+            .put(field, register(NativePlaylist.encodedValue(original))))
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val disk = MemoryQueuePersistence()
+        val queue = PlaybackQueueStore(disk, this, { owner }, dispatcher)
+        queue.bindOwner(owner)
+        val store = SavedPlaylistStore(gateway, queue, this, { owner }, dispatcher, admitTitles = permit)
+        try {
+            runCurrent()
+            assertTrue(queue.appendCandidates(owner, (1..2).map { queueEntry(it).item }))
+            runCurrent()
+            assertTrue(queue.toggleOrder(queue.state.value, QueueOrderAction.SHUFFLE, 123))
+            assertTrue(queue.toggleOrder(queue.state.value, QueueOrderAction.REPEAT_ALL))
+            val previous = queue.state.value
+            val handle = playlistHandle(store, owner, field)
+            val selected = original.entries.last().entryID
+            assertNull(store.capturePlayNext(owner, handle, "unknown"))
+            assertNull(store.capturePlayNext(otherOwner, handle, selected))
+            gateway.nativeAccessForbidden = true
+            val intent = requireNotNull(store.capturePlayNext(owner, handle, selected))
+            gateway.nativeAccessForbidden = false
+            assertEquals(SavedPlaylistImportResult.LOCAL_QUEUE_WRITE_ADMITTED, store.importIntoQueue(intent))
+            runCurrent()
+            val now = queue.state.value
+            val entry = now.entries.first()
+            assertEquals(previous.entries, now.entries.drop(1))
+            assertEquals(entry, now.order.ordered(now.entries).first())
+            assertEquals(PreferredEpisode(1, 2, "tt1234567:1:2"), entry.item.preferredEpisode)
+            assertFalse(original.entries.any { it.entryID == entry.id })
+            assertEquals(2, disk.writes.size)
+            assertEquals(0, gateway.writes)
+            assertEquals(now.entries, PlaybackQueueCodec.decode(disk.writes.last().second))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test fun `new restrictions and stale owners reject edits and imports even after a valid gesture`() = runTest {
+        val id = UUID(19L, 6L)
+        val field = NativePlaylist.field(id)
+        val original = document(id.toString(), "Tonight", 2)
+        val gateway = FakeGateway(accountID, profileID, actorID, JSONObject()
+            .put(field, register(NativePlaylist.encodedValue(original))))
+        var active = owner
+        var hidden = false
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val disk = MemoryQueuePersistence()
+        val queue = PlaybackQueueStore(disk, this, { active }, dispatcher)
+        queue.bindOwner(owner)
+        val store = SavedPlaylistStore(gateway, queue, this, { active }, dispatcher,
+            admitTitles = { expected, items -> expected == active && (!hidden || items.none { it.id == "tt2" }) })
+        try {
+            runCurrent()
+            val handle = playlistHandle(store, owner, field)
+            val selected = original.entries.last().entryID
+            val importAll = requireNotNull(store.captureImport(owner, handle))
+            val next = requireNotNull(store.capturePlayNext(owner, handle, selected))
+            val edit = requireNotNull(store.captureEntryOrder(owner, handle, listOf(original.entries.first().entryID)))
+            assertTrue(store.detail(owner, handle) is SavedPlaylistDetail.Supported)
+            hidden = true
+            assertNull(store.detail(owner, handle))
+            assertEquals(SavedPlaylistImportResult.SUPERSEDED, store.importIntoQueue(next))
+            assertEquals(SavedPlaylistImportResult.SUPERSEDED, store.importIntoQueue(importAll))
+            assertEquals(SavedPlaylistWriteResult.Superseded, store.commit(edit))
+            hidden = false
+            active = owner.copy(revision = owner.revision + 1)
+            assertEquals(SavedPlaylistImportResult.SUPERSEDED, store.importIntoQueue(next))
+            assertEquals(SavedPlaylistWriteResult.Superseded, store.commit(edit))
+            assertEquals(0, gateway.writes)
+            assertTrue(disk.writes.isEmpty())
+            assertTrue(queue.state.value.entries.isEmpty())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test fun `malformed or conflicting identities never fall back to another episode`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { owner }, dispatcher)
+        queue.bindOwner(owner)
+        val id = UUID(19L, 7L)
+        val field = NativePlaylist.field(id)
+        val original = document(id.toString(), "Tonight")
+        val sample = original.entries.single().copy(type = "series", contentID = "tt1234567", episodeLabel = "S1E2")
+        for (invalid in listOf(sample.copy(videoIDHint = "tt1234567:1:3"), sample.copy(videoIDHint = "tt7654321:1:2"),
+            sample.copy(videoIDHint = "tt1234567:1:0"), sample.copy(videoIDHint = "tt1234567"),
+            sample.copy(videoIDHint = "https://video.invalid/path?key=synthetic"),
+            sample.copy(videoIDHint = "opaque", episodeLabel = null),
+            sample.copy(contentID = "https://movie.invalid/path"), sample.copy(title = "https://unsafe.invalid")
+        )) {
+            val doc = original.copy(entries = listOf(invalid))
+            val gateway = FakeGateway(accountID, profileID, actorID, JSONObject()
+                .put(field, register(NativePlaylist.encodedValue(doc))))
+            val store = SavedPlaylistStore(gateway, queue, this, { owner }, dispatcher, admitTitles = permit)
+            try {
+                runCurrent()
+                val handle = playlistHandle(store, owner, field)
+                val next = store.capturePlayNext(owner, handle, invalid.entryID)
+                if (next != null) assertEquals(SavedPlaylistImportResult.SUPERSEDED, store.importIntoQueue(next))
+                assertTrue(queue.state.value.entries.isEmpty())
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test fun `saved provider episode with an opaque key retains exact season and video when reopened`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { owner }, dispatcher)
+        queue.bindOwner(owner)
+        val gateway = FakeGateway(accountID, profileID, actorID, JSONObject())
+        val store = SavedPlaylistStore(gateway, queue, this, { owner }, dispatcher, admitTitles = permit)
+        try {
+            runCurrent()
+            val episode = MetaItem("tt3344556", MediaType.SERIES, "Special",
+                preferredEpisode = PreferredEpisode(0, 4, "provider-video-4"))
+            assertTrue(queue.add(owner, episode))
+            val collection = requireNotNull(store.catalog(owner)).creationHandle
+            val save = requireNotNull(store.captureCreateFromQueue(owner, collection, "Tonight"))
+            assertTrue(store.commit(save) is SavedPlaylistWriteResult.Accepted)
+            runCurrent()
+            assertTrue(queue.remove(owner, queue.state.value.entries.single().id))
+            val saved = requireNotNull(store.catalog(owner)).playlists.single()
+            val import = requireNotNull(store.captureImport(owner, saved.handle))
+            assertEquals(SavedPlaylistImportResult.LOCAL_QUEUE_WRITE_ADMITTED, store.importIntoQueue(import))
+            assertEquals(episode, queue.state.value.entries.single().item)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test fun movieListsAreReadOnlyAndRequireTheOriginalOwnerRegisterAndGeneration() = runTest {
         val id = UUID(8L, 41L)
         val field = NativePlaylist.field(id)
@@ -278,7 +550,7 @@ class SavedPlaylistStoreTest {
         val persistence = MemoryQueuePersistence()
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queue = PlaybackQueueStore(persistence, this, { active }, dispatcher)
-        val store = SavedPlaylistStore(gateway, queue, this, { active }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { active }, dispatcher, admitTitles = permit)
         runCurrent()
         val revision = store.changes.value
         val calls = gateway.publications
@@ -333,7 +605,7 @@ class SavedPlaylistStoreTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queue = PlaybackQueueStore(persistence, this, { currentOwner }, dispatcher)
         queue.bindOwner(owner)
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
 
         val visible = requireNotNull(store.catalog(owner))
@@ -363,7 +635,7 @@ class SavedPlaylistStoreTest {
         val queue = PlaybackQueueStore(persistence, this, { currentOwner }, dispatcher)
         queue.bindOwner(owner)
         val ids = ArrayDeque((400L..420L).map { UUID(0L, it) })
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher) { ids.removeFirst() }
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit) { ids.removeFirst() }
         runCurrent()
 
         val rename = requireNotNull(store.captureRename(owner, playlistHandle(store, owner, field), "My edit"))
@@ -409,7 +681,7 @@ class SavedPlaylistStoreTest {
         assertTrue(queue.appendCandidates(owner, listOf(MetaItem("tt-save", MediaType.MOVIE, "Saved"))))
         runCurrent()
         val ids = ArrayDeque((500L..520L).map { UUID(0L, it) })
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher) { ids.removeFirst() }
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit) { ids.removeFirst() }
         runCurrent()
 
         val intent = requireNotNull(store.captureCreateFromQueue(
@@ -455,7 +727,7 @@ class SavedPlaylistStoreTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { currentOwner }, dispatcher)
         queue.bindOwner(owner)
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
 
         val deletion = requireNotNull(store.captureDelete(owner, playlistHandle(store, owner, field)))
@@ -482,7 +754,7 @@ class SavedPlaylistStoreTest {
         runCurrent()
         assertTrue(queue.appendCandidates(owner, listOf(MetaItem("tt-unknown", MediaType.MOVIE, "Unknown"))))
         runCurrent()
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
 
         val accepted = async { store.commit(requireNotNull(store.captureCreateFromQueue(
@@ -506,7 +778,7 @@ class SavedPlaylistStoreTest {
         runCurrent()
         assertTrue(queue.appendCandidates(owner, listOf(MetaItem("tt-pending", MediaType.MOVIE, "Pending"))))
         runCurrent()
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
 
         val intent = requireNotNull(store.captureCreateFromQueue(
@@ -544,7 +816,7 @@ class SavedPlaylistStoreTest {
         runCurrent()
         assertTrue(queue.appendCandidates(owner, listOf(MetaItem("tt-cut", MediaType.MOVIE, "Cut"))))
         runCurrent()
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
         val intent = requireNotNull(store.captureCreateFromQueue(
             owner, requireNotNull(store.catalog(owner)).creationHandle, "Cut receipt",
@@ -581,7 +853,7 @@ class SavedPlaylistStoreTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { currentOwner }, dispatcher)
         queue.bindOwner(owner)
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
 
         val rendered = requireNotNull(store.detail(owner, playlistHandle(store, owner, field)))
@@ -614,7 +886,7 @@ class SavedPlaylistStoreTest {
         runCurrent()
         assertTrue(queue.add(owner, MetaItem("queue-original", MediaType.MOVIE, "Original")))
         runCurrent()
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
         val catalog = requireNotNull(store.catalog(owner))
         val handle = catalog.playlists.single().handle
@@ -645,7 +917,7 @@ class SavedPlaylistStoreTest {
         queue.bindOwner(owner)
         runCurrent()
         assertTrue(queue.add(owner, queueEntry(1).item))
-        val store = SavedPlaylistStore(gateway, queue, this, { owner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { owner }, dispatcher, admitTitles = permit)
         runCurrent()
         val catalog = requireNotNull(store.catalog(owner))
         val handle = catalog.playlists.single().handle
@@ -679,7 +951,7 @@ class SavedPlaylistStoreTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, ownerLookup, dispatcher)
         queue.bindOwner(owner)
-        val store = SavedPlaylistStore(gateway, queue, this, ownerLookup, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, ownerLookup, dispatcher, admitTitles = permit)
         runCurrent()
 
         val firstHandle = playlistHandle(store, owner, field)
@@ -722,7 +994,7 @@ class SavedPlaylistStoreTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { currentOwner }, dispatcher)
         queue.bindOwner(owner)
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
 
         val detail = requireNotNull(store.detail(owner, playlistHandle(store, owner, field)))
@@ -766,7 +1038,7 @@ class SavedPlaylistStoreTest {
             }
         }
         val store = SavedPlaylistStore(
-            gateway, queue, this, { currentOwner }, dispatcher, authorityRaceTestHook = raceHook,
+            gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit, authorityRaceTestHook = raceHook,
         )
         runCurrent()
 
@@ -798,7 +1070,7 @@ class SavedPlaylistStoreTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queue = PlaybackQueueStore(persistence, this, { currentOwner }, dispatcher)
         queue.bindOwner(owner)
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
         val intent = requireNotNull(store.captureImport(owner, playlistHandle(store, owner, field)))
         val publications = gateway.publications
@@ -826,7 +1098,7 @@ class SavedPlaylistStoreTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queue = PlaybackQueueStore(MemoryQueuePersistence(), this, { currentOwner }, dispatcher)
         queue.bindOwner(owner)
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
 
         var admitted = 0
@@ -861,7 +1133,7 @@ class SavedPlaylistStoreTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queue = PlaybackQueueStore(persistence, this, { currentOwner }, dispatcher)
         queue.bindOwner(owner)
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
 
         val imported = async {
@@ -925,7 +1197,7 @@ class SavedPlaylistStoreTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val queue = PlaybackQueueStore(persistence, this, { currentOwner }, dispatcher)
         queue.bindOwner(owner)
-        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher)
+        val store = SavedPlaylistStore(gateway, queue, this, { currentOwner }, dispatcher, admitTitles = permit)
         runCurrent()
         val before = queue.state.value
 

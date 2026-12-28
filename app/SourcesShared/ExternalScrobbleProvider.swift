@@ -270,11 +270,7 @@ struct TraktProvider: ExternalScrobbleProvider {
         }
     }
 
-    /// Queue a failed push for offline retry, but ONLY for TRANSIENT failures (offline / rate-limit /
-    /// server / transport). A terminal outcome is dropped so the queue never carries a push that can never
-    /// succeed: `.ignored` (too little watched, HTTP 422) is a legitimate skip, and `.unauthorized` (HTTP
-    /// 401) needs a reconnect, not a blind replay that would 401 forever (and could drain into the next
-    /// account). The live scrobble start/pause/stop are ephemeral and never reach here.
+    /// Retain ambiguous watchlist outcomes for this viewer's local count. Never replay these rows.
     private func enqueueIfTransient(
         _ ref: ExternalMediaRef,
         _ kind: TraktSyncEngine.PendingPush.Kind,
@@ -285,7 +281,7 @@ struct TraktProvider: ExternalScrobbleProvider {
         if error as? TraktAuthError == .sessionChanged { return }
         TraktSyncEngine.shared.enqueue(TraktSyncEngine.PendingPush(
             kind: kind, isSeries: ref.isSeries, imdb: ref.imdb, tmdb: ref.tmdb,
-            season: ref.season, episode: ref.episode, sessionID: sessionID))
+            season: ref.season, episode: ref.episode, sessionID: sessionID, watchProfileID: TrackerViewer.origin?.profileID))
     }
 
     // MARK: Mapping neutral ref -> Trakt wire types

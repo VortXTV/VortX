@@ -1,7 +1,7 @@
 import { setText } from "./domText";
 import { formatMediaTime } from "./playerTimeLabel";
 
-type ReplayAction = "a" | "b" | "clear" | "captions" | "mute" | "frame";
+type ReplayAction = "a" | "b" | "clear" | "captions" | "mute" | "rewind" | "frame";
 
 export interface ReplayState {
   a?: number;
@@ -10,6 +10,7 @@ export interface ReplayState {
   frame: boolean;
   captions?: boolean;
   onMute?: boolean;
+  onRewind?: boolean;
   busy?: boolean;
 }
 
@@ -19,7 +20,7 @@ export function replayMenu(menu: HTMLElement, current: () => boolean, act: (acti
   const root = document.createElement("div");
   root.hidden = true;
   const row = (key: ReplayAction, label: string, detail = "") =>
-    `<button type="button" class="pl-menu-item pl-menu-two" data-replay="${key}" role="${key === "mute" ? "menuitemcheckbox" : "menuitem"}">${label}` +
+    `<button type="button" class="pl-menu-item pl-menu-two" data-replay="${key}" role="${key === "mute" || key === "rewind" ? "menuitemcheckbox" : "menuitem"}">${label}` +
     (detail ? `<span class="pl-menu-detail">${detail}</span>` : "") + "</button>";
   root.innerHTML = `<button type="button" class="pl-menu-item pl-menu-two" role="menuitem" data-replay="tools"
       aria-controls="pl-replay-options" aria-expanded="false">Replay tools<span class="pl-menu-detail" aria-live="polite" aria-atomic="true"></span></button>
@@ -28,6 +29,7 @@ export function replayMenu(menu: HTMLElement, current: () => boolean, act: (acti
       ${row("b", "Set B · Repeat from A", "Choose a point at least 2 seconds after A.")}
       ${row("clear", "Clear A–B")}
       ${row("captions", "Replay with subtitles", "Go back 10 seconds with temporary subtitles.")}
+      ${row("rewind", "Subtitles on rewind", "Go back 1–30 seconds to show subtitles until you catch up. Saved for you on this device.")}
       ${row("mute", "Subtitles when muted", "For this viewing only.")}
       ${row("frame", "Next frame")}
       <div class="pl-menu-empty" role="status" data-replay-status hidden></div>
@@ -38,7 +40,7 @@ export function replayMenu(menu: HTMLElement, current: () => boolean, act: (acti
   const options = root.querySelector<HTMLElement>("#pl-replay-options")!;
   const status = root.querySelector<HTMLElement>("[data-replay-status]")!;
   const buttons = { a: button("a"), b: button("b"), clear: button("clear"), captions: button("captions"),
-    mute: button("mute"), frame: button("frame") };
+    mute: button("mute"), rewind: button("rewind"), frame: button("frame") };
   const notice = (message: string) => {
     status.hidden = !message;
     setText(status, message);
@@ -78,6 +80,9 @@ export function replayMenu(menu: HTMLElement, current: () => boolean, act: (acti
     buttons.captions.hidden = !state.captions;
     buttons.mute.hidden = state.onMute === undefined;
     buttons.mute.setAttribute("aria-checked", String(!!state.onMute));
+    buttons.rewind.hidden = state.onRewind === undefined;
+    buttons.rewind.setAttribute("aria-checked", String(!!state.onRewind));
+    buttons.rewind.classList.toggle("is-active", !!state.onRewind);
     buttons.frame.hidden = !state.frame;
     for (const button of Object.values(buttons)) {
       if (state.busy && button !== buttons.clear) button.setAttribute("aria-disabled", "true");

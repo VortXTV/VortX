@@ -83,10 +83,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.data.AuthRepository
@@ -238,11 +235,15 @@ import com.vortx.android.ui.screens.signInDiagnosticAccess
 import com.vortx.android.ui.screens.WhatsNewScreen
 import com.vortx.android.ui.screens.WhosWatchingScreen
 import com.vortx.android.ui.screens.WatchlistScreen
-import com.vortx.android.sync.AccountLibrarySync
 import com.vortx.android.sync.VortXSyncManager
 import com.vortx.android.sync.presentationKey
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.GlassDropdownMenu
+import com.vortx.android.ui.settings.LocalViewerLayout
+import com.vortx.android.ui.settings.ViewerLayout
+import com.vortx.android.ui.settings.ViewerSettingsVisit
+import com.vortx.android.ui.theme.viewerFocusRing
+import com.vortx.android.ui.theme.viewerCanvas
 import com.vortx.android.ui.theme.NavigationIcon
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.vortxMenuChoice
@@ -417,6 +418,7 @@ fun VortXApp(
         VortXTheme(
             accentId = accentId,
             oled = oled,
+            useViewerLayout = playing == null && !fileRecoveryPausedNow(),
         ) {
             // WHY audit R02: save enum identity, not ordinal, so shell selection survives process death safely.
             var savedTabName by rememberSaveable { mutableStateOf(Tab.HOME.name) }
@@ -824,12 +826,6 @@ fun VortXApp(
             if (fileRecoveryPausedNow()) return@LaunchedEffect
             appearancePrefs.applyProfile(activeProfile)
         }
-        val watchlistLifecycle = LocalLifecycleOwner.current.lifecycle
-        LaunchedEffect(watchlistLifecycle, activeProfile?.id, syncManager, vortxSessionUi) {
-            watchlistLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                if (!fileRecoveryPausedNow()) AccountLibrarySync.drainPending(appContext)
-            }
-        }
 
         DisposableEffect(homeDiscoverPrefs) {
             val stop = homeDiscoverPrefs.observeChanges {
@@ -973,8 +969,12 @@ fun VortXApp(
                 onOrder = { action -> queueOwner?.let { owner ->
                     if (showPlaybackQueue && queueOwnerIsSelected(owner)) playbackQueue?.toggleOrder(visibleQueue, action)
                 } },
-                onMove = { id, delta -> queueOwner?.let { if (queueOwnerIsSelected(it)) playbackQueue?.move(it, id, delta) } },
-                onRemove = { id -> queueOwner?.let { if (queueOwnerIsSelected(it)) playbackQueue?.remove(it, id) } },
+                onMove = { id, delta -> queueOwner?.let {
+                    if (showPlaybackQueue && queueOwnerIsSelected(it)) playbackQueue?.moveVisible(visibleQueue, id, delta)
+                } },
+                onRemove = { id -> queueOwner?.let {
+                    if (showPlaybackQueue && queueOwnerIsSelected(it)) playbackQueue?.removeVisible(visibleQueue, id)
+                } },
                 onRetry = { queueOwner?.let { if (queueOwnerIsSelected(it)) playbackQueue?.retryLoad(it) } },
             )
         }
@@ -1105,6 +1105,8 @@ fun VortXApp(
                         queue = requireNotNull(playbackQueue),
                         owner = playlistOwner,
                         ownerIsCurrent = queueOwner == playlistOwner,
+                        visibleQueue = visibleQueueState,
+                        policyEpoch = queuePolicyForComposition,
                         onOpenQueue = {
                             if (savedPlaylistOwner == playlistOwner && queueOwnerIsSelected(playlistOwner)) {
                                 savedPlaylistOwner = null
@@ -2291,6 +2293,9 @@ fun VortXApp(
                 val randomRequestForDetail = pendingRandomTitlePlayRequest?.takeIf {
                     it.type == current.type && it.id == current.id && it.detailGeneration == detailGeneration
                 }
+                val queueTokenForDetail = pendingQueueToken?.takeIf {
+                    it.entry.item.type == current.type && it.entry.item.id == current.id && randomRequestForDetail != null
+                }
                 val mixLaunch = randomRequestForDetail?.mixLaunch
                 val detailVm: DetailViewModel = viewModel(
                     viewModelStoreOwner = detailVmOwner,
@@ -2311,6 +2316,9 @@ fun VortXApp(
                             current.continueWatchingAdmission,
                             liveStation = liveVisit?.selectionFor(detailGeneration, current),
                             seriesMix = mixLaunch,
+                            queueAdmission = queueTokenForDetail?.let {
+                                com.vortx.android.player.queue.PlaybackQueuePolicy.openingCheck(appContext, repo, playbackQueue, it)
+                            },
                         ),
                         appContext = appContext,
                     ),
@@ -2340,9 +2348,6 @@ fun VortXApp(
                 }
                 fun acceptsMixEpisode(loaded: MetaDetail? = null) = mixLaunch?.acceptsMixEpisode(
                     detailVm.meta.value, detailVm.selectedEpisodeId.value, loaded) != false
-                val queueTokenForDetail = pendingQueueToken?.takeIf {
-                    it.entry.item.type == current.type && it.entry.item.id == current.id && randomRequestForDetail != null
-                }
                 val quickWatchForDetail = quickWatchIdentity?.takeIf { it.matches(current.type, current.id, detailGeneration) }
                 val randomDetailGeneration = detailGeneration
                 val randomDetailRouteIsCurrent: () -> Boolean = {
@@ -2492,13 +2497,21 @@ fun VortXApp(
                         }
                     },
                     onQueueAdd = { meta, episode, playNext ->
-                        val item = MetaItem(meta.id, meta.type, meta.name, meta.poster,
-                            preferredEpisode = episode?.let { PreferredEpisode(it.season, it.episode, it.id) })
                         val owner = queueOwner
-                        if (owner == null || !queueOwnerIsSelected(owner) ||
-                            !detailVm.isRouteAdmissionCurrent() || !randomDetailRouteIsCurrent() ||
-                            meta.id != current.id || meta.type != current.type || playbackQueue?.add(owner, item, playNext) != true) {
-                            android.widget.Toast.makeText(appContext, "This title could not be added to the queue.", android.widget.Toast.LENGTH_SHORT).show()
+                        val selected = detailVm.selectedEpisodeId.value
+                        appScope.launch {
+                            val added = owner != null && playbackQueue != null &&
+                                com.vortx.android.player.queue.PlaybackQueuePolicy.addFromDetail(
+                                    appContext, repo, playbackQueue, owner, meta, episode, selected, playNext,
+                                ) {
+                                    queueOwnerIsSelected(owner) && randomDetailRouteIsCurrent() &&
+                                        detailVm.isRouteAdmissionCurrent() && meta.id == current.id && meta.type == current.type &&
+                                        detailVm.selectedEpisodeId.value == selected && (detailVm.meta.value as? UiState.Success)?.data === meta
+                                }
+                            if (!added && randomDetailRouteIsCurrent()) {
+                                android.widget.Toast.makeText(appContext, com.vortx.android.R.string.playlist_add_failed,
+                                    android.widget.Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
                     autoWatch = randomRequestForDetail?.consumed == false ||
@@ -2580,14 +2593,19 @@ fun VortXApp(
         }
         // Resize changes only chrome. The Scaffold/content call remains at this same composition path,
         // preserving screen state, ViewModel keys and effect subscriptions in either window layout.
-        BoxWithConstraints(Modifier.fillMaxSize()) {
-        val navigation = cinemaWindowNavigation(maxWidth.value, visibleSlots)
+        ViewerSettingsVisit(tab == Tab.SETTINGS)
+        BoxWithConstraints(Modifier.fillMaxSize().viewerCanvas()) {
+        val viewer = LocalViewerLayout.current?.value ?: ViewerLayout()
+        val fontScale = LocalDensity.current.fontScale
+        val navigation = cinemaWindowNavigation(maxWidth.value, visibleSlots, viewer, fontScale)
         val modesOnHome = mergeHomeDiscover && !hiddenTabs.hideDiscover
         Scaffold(
+            containerColor = Color.Transparent,
             topBar = {
                 if (navigation.topNavigation) {
                     CinemaWideNavigation(
                         tabs = visibleTabs,
+                        showWordmark = maxWidth >= 640.dp * fontScale.coerceAtLeast(1f),
                         selected = tab,
                         onSelect = selectTab,
                         onSwitchProfile = switchProfile,
@@ -2838,6 +2856,7 @@ internal fun CinemaCompactTopBar(title: String, partyRoom: WatchPartyRoom?, onSw
 @Composable
 private fun CinemaWideNavigation(
     tabs: List<Tab>,
+    showWordmark: Boolean,
     selected: Tab,
     onSelect: (Tab) -> Unit,
     onSwitchProfile: () -> Unit,
@@ -2858,7 +2877,7 @@ private fun CinemaWideNavigation(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         ) {
-            Wordmark()
+            if (showWordmark) Wordmark()
             LazyRow(
                 state = tabsState,
                 modifier = Modifier.weight(1f).selectableGroup(),
@@ -2871,7 +2890,7 @@ private fun CinemaWideNavigation(
                         selected = destination == selected,
                         onClick = { onSelect(destination) },
                         leadingIcon = destination.icon,
-                        modifier = Modifier.heightIn(min = 48.dp),
+                        modifier = Modifier.heightIn(min = 48.dp).viewerFocusRing(),
                     )
                 }
             }

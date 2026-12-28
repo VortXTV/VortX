@@ -86,6 +86,24 @@ afterEach(async () => {
 });
 
 const remove = id => find('[data-action="remove-mark"][data-video-id="' + id + '"]');
+test("watched mark and withdrawal confirmations name the local destination and exclude both trackers", async () => {
+  await show([one, two]);
+  ask(two);
+  const check = () => {
+    assert.match(find("#prefix-question").textContent, /this profile on this device/i);
+    assert.match(find("#prefix-question").textContent, /Trakt.*SIMKL/);
+    assert.equal(document.activeElement, cancel());
+  };
+  check();
+  confirm().click();
+  await tick();
+  remove(two.id).click();
+  check();
+  cancel().click();
+  assert.deepEqual(marked(one, two), [one.id, two.id]);
+  assert.equal(pushes, 0);
+});
+
 test("withdraw just one manual mark, even with future recording off, without changing playback history", async () => {
   await show([one, two, three]);
   ask(two);

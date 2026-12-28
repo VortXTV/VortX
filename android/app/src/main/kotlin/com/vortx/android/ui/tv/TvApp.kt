@@ -21,10 +21,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme as TvMaterialTheme
@@ -53,7 +50,6 @@ import com.vortx.android.ui.ContinueWatchingProgress
 import com.vortx.android.ui.ContinueWatchingRequest
 import com.vortx.android.downloads.DownloadedContinueWatchingResult
 import com.vortx.android.model.Episode
-import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.VortXApplication
 import com.vortx.android.player.atSourceSwitchPosition
 import com.vortx.android.player.queue.PlaybackQueueState
@@ -116,6 +112,8 @@ import com.vortx.android.ui.detailViewModelKey
 import com.vortx.android.ui.detailEpisodeRouteKey
 import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.prefs.normalizeAppearanceTextScale
+import com.vortx.android.ui.theme.ViewerPresentation
 import com.vortx.android.ui.randompick.RandomTitlePlayRequest
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.Playback
@@ -257,12 +255,6 @@ fun TvApp(
         }
 
         val queueApplicationContext = LocalContext.current.applicationContext
-        val watchlistLifecycle = LocalLifecycleOwner.current.lifecycle
-        LaunchedEffect(watchlistLifecycle, activeProfile?.id, syncManager, sessionUiState) {
-            watchlistLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                if (!fileRecoveryPausedNow()) com.vortx.android.sync.AccountLibrarySync.drainPending(queueApplicationContext)
-            }
-        }
         val playbackQueue = remember(queueApplicationContext) {
             (queueApplicationContext as? VortXApplication)?.playbackQueue
         }
@@ -641,10 +633,14 @@ fun TvApp(
                     }
                 },
                 onMove = { id, delta ->
-                    if (queueOwnerIsSelected(currentQueueOwner)) playbackQueue?.move(currentQueueOwner, id, delta)
+                    if (showingPlaybackQueueFor == currentQueueOwner && queueOwnerIsSelected(currentQueueOwner)) {
+                        playbackQueue?.moveVisible(visibleQueueState, id, delta)
+                    }
                 },
                 onRemove = { id ->
-                    if (queueOwnerIsSelected(currentQueueOwner)) playbackQueue?.remove(currentQueueOwner, id)
+                    if (showingPlaybackQueueFor == currentQueueOwner && queueOwnerIsSelected(currentQueueOwner)) {
+                        playbackQueue?.removeVisible(visibleQueueState, id)
+                    }
                 },
                 onRetry = {
                     if (queueOwnerIsSelected(currentQueueOwner)) playbackQueue?.retryLoad(currentQueueOwner)
@@ -664,7 +660,9 @@ fun TvApp(
                         store = playlistStore,
                         queue = requireNotNull(playbackQueue),
                         owner = playlistOwner,
-                        ownerIsCurrent = currentQueueOwner == playlistOwner,
+                        ownerIsCurrent = selectedQueueOwner == playlistOwner,
+                        visibleQueue = visibleQueueState,
+                        policyEpoch = queuePolicyForComposition,
                         onOpenQueue = {
                             if (showingSavedPlaylistFor == playlistOwner && queueOwnerIsSelected(playlistOwner)) {
                                 showingSavedPlaylistFor = null
@@ -1179,6 +1177,10 @@ fun TvApp(
             },
             LocalSavedPosters provides rememberSavedPosters(repo, pickerRoster),
         ) {
+        ViewerPresentation(
+            enabled = !fileRecoveryPausedNow(),
+            profileScale = normalizeAppearanceTextScale(activeProfile?.textScale ?: 1.0).toFloat(),
+        ) {
         TvMaterialTheme(colorScheme = tvDarkColorScheme()) {
             // The launch update prompt (sideload channel): floated over the browse/detail shell but never the
             // player (this block only composes when nothing is playing -- the player branch returns above).
@@ -1237,6 +1239,9 @@ fun TvApp(
                                 current.continueWatchingAdmission,
                                 liveStation = liveVisit?.selectionFor(detailGeneration, current),
                                 seriesMix = mixLaunch,
+                                queueAdmission = queuePlayRequest?.let {
+                                    com.vortx.android.player.queue.PlaybackQueuePolicy.openingCheck(appContext, repo, playbackQueue, it)
+                                },
                             ),
                             appContext = appContext,
                         ),
@@ -1444,16 +1449,21 @@ fun TvApp(
                         } == true,
                         onQueueAdd = { loaded, episode, playNext ->
                             val owner = visibleQueueState?.owner
-                            if (owner != null && detailGeneration == routeGeneration && detail?.id == current.id &&
-                                detail?.type == current.type && loaded.id == current.id && loaded.type == current.type &&
-                                detailVm.isRouteAdmissionCurrent() && queueOwnerIsSelected(owner) &&
-                                (loaded.type == MediaType.MOVIE || loaded.type == MediaType.SERIES)) {
-                                playbackQueue?.add(owner, MetaItem(
-                                    id = loaded.id, type = loaded.type, name = loaded.name, poster = loaded.poster,
-                                    preferredEpisode = episode?.takeIf { loaded.type == MediaType.SERIES }?.let {
-                                        PreferredEpisode(it.season, it.episode, it.id)
-                                    },
-                                ), playNext)
+                            val selected = detailVm.selectedEpisodeId.value
+                            appScope.launch {
+                                val added = owner != null && playbackQueue != null &&
+                                    com.vortx.android.player.queue.PlaybackQueuePolicy.addFromDetail(
+                                        appContext, repo, playbackQueue, owner, loaded, episode, selected, playNext,
+                                    ) {
+                                        detailGeneration == routeGeneration && detail === current && queueOwnerIsSelected(owner) &&
+                                            detailVm.isRouteAdmissionCurrent() && loaded.id == current.id && loaded.type == current.type &&
+                                            detailVm.selectedEpisodeId.value == selected &&
+                                            (detailVm.meta.value as? com.vortx.android.ui.UiState.Success)?.data === loaded
+                                    }
+                                if (!added && detailGeneration == routeGeneration && detail === current) {
+                                    android.widget.Toast.makeText(appContext, com.vortx.android.R.string.playlist_add_failed,
+                                        android.widget.Toast.LENGTH_SHORT).show()
+                                }
                             }
                         },
                         onShowQueue = visibleQueueState?.let { {
@@ -1543,6 +1553,7 @@ fun TvApp(
                     )
                 }
             }
+        }
         }
         }
     }

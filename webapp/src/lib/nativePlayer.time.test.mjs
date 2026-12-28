@@ -977,3 +977,34 @@ test("provider-bound desktop playback leaves the general resume point and comple
     }
   });
 });
+
+test("native More keeps a local sidecar separate and Back restores its launcher before closing the menu", async () => {
+  await withTimers(async () => {
+    const ui = await open(() => true);
+    const { dismissNativeBrowser, nativeGamepadTarget } = await import("./nativePlayer.ts");
+    const find = selector => ui.host.querySelector(selector);
+    const seeks = bridge.seeks.length, pauses = bridge.paused.length;
+    find("[data-player-more]").click();
+    const launcher = find("[data-cue-pick]");
+    assert.ok(launcher);
+    launcher.click();
+    const input = find("[data-cue-file]");
+    input.files = [new File(["00:10:00,000 --> 00:10:01,000\nLocal words"], "private.srt")];
+    input.dispatchEvent(new FakeEvent("change"));
+    for (let i = 0; i < 20 && !find("[data-cue-text]"); i++) await flush();
+    assert.equal(find("[data-cue-text]").textContent, "Local words");
+    document.activeElement.dispatchEvent(keydown("ArrowLeft"));
+    assert.match(find("[data-cue-total]").textContent, /-0\.1/);
+    assert.equal(nativeGamepadTarget()({ action: "moveRight", repeat: false }), true);
+    assert.match(find("[data-cue-total]").textContent, /\+0\.0/);
+    assert.equal(bridge.seeks.length, seeks);
+    assert.equal(bridge.paused.length, pauses);
+    assert.equal(dismissNativeBrowser(), true);
+    assert.equal(document.activeElement, launcher);
+    assert.equal(find(".pa-native").hidden, false);
+    assert.equal(find("[data-cue-text]"), null);
+    assert.equal(dismissNativeBrowser(), true);
+    assert.equal(find(".pa-native").hidden, true);
+    await ui.close();
+  });
+});

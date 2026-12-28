@@ -8,12 +8,15 @@ import "./styles/cinemaIntro.css";
 import "./styles/tv.css"; // 10-foot presentation; scoped under html.tv, inert unless the TV layer turns on
 import "./styles/controller.css"; // game controller focus ring; scoped under html.controller-focus
 
+import "./styles/viewLayout.css";
+import { initViewLayout } from "./lib/viewLayout";
 import type { Addon } from "./lib/types";
 import { loadInstalledAddons } from "./lib/store";
 import { actionOf, el } from "./lib/dom";
 import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRailCount, setAccountWatchlist, nativeWatchlistItems } from "./lib/store";
 import { adoptWatchPath, hashFor, navigate, onRouteChange, parseRoute, replaceRoute, type Route } from "./lib/router";
 import { editingKey } from "./lib/playerSeek";
+import { installMiniPlayerNavigation, keepMiniPlayer } from "./lib/miniPlayer";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
 import { isDesktop, nativePlaybackOwned, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
 import { icon } from "./lib/icons";
@@ -34,6 +37,7 @@ import { disposeLibrary, renderLibrary } from "./views/library";
 import { renderOffline } from "./views/offline";
 import type { SearchVisit } from "./lib/searchIntent";
 import type { ResumeVisit } from "./views/homeWatch";
+import type { QueueVisit } from "./lib/playbackQueue";
 import type { MixVisit } from "./views/seriesMixes";
 import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
 import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
@@ -63,6 +67,7 @@ let addonReloadGeneration = 0;
 let startRouting: (() => void) | undefined;
 let disposeOffline: (() => void) | undefined;
 
+let queueReturn: QueueVisit["returning"] | undefined;
 let pendingMix: MixVisit | undefined;
 let mixReturn: MixVisit["returning"] | undefined;
 function playbackBusy() { return isPlayerOpen() || nativePlaybackOwned() || !!document.pictureInPictureElement; }
@@ -70,7 +75,18 @@ function showLibrary() {
   renderLibrary(mainHost(), addons, {
     busy: playbackBusy, returning: mixReturn,
     open(visit) { pendingMix = visit; navigate(visit.route); },
+  }, {
+    busy: playbackBusy, returning: queueReturn,
+    open(visit) {
+      if (playbackBusy() || document.hidden || !visit.current()) return false;
+      // Keep the selection in this activation. A replayed URL never owns a queue row.
+      try { history.pushState(null, "", hashFor(visit.route)); }
+      catch { return false; }
+      void renderRoute(visit.route, undefined, undefined, visit);
+      return true;
+    },
   });
+  queueReturn = undefined;
   mixReturn = undefined;
 }
 
@@ -152,8 +168,23 @@ function pageTitle(route: Route): string {
   }
 }
 
+installMiniPlayerNavigation({
+  parseRoute, hashFor,
+  browse: route => void renderRoute(route),
+  restore(route) {
+    disposeFeatured();
+    disposeSearch();
+    disposeDiscover();
+    disposeLibrary();
+    markActiveNav(route);
+  },
+  release: () => setDetailVisible(false),
+});
+
 /** Render a route. Async surfaces paint a shell synchronously, then stream content in. */
-async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVisit): Promise<void> {
+async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVisit, queue?: QueueVisit): Promise<void> {
+  if (queue && playbackBusy()) return replaceRoute({ name: "library" });
+  if (route.name !== "library") queueReturn = queue?.returning;
   const incoming = pendingMix;
   pendingMix = undefined;
   const mix = incoming && route.name === "detail" && route.type === "series" && route.id === incoming.route.id &&
@@ -164,16 +195,16 @@ async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVi
   if (route.name !== "library") mixReturn = mix?.returning;
   const focused = focusLookup.take(route);
   disposeLogin(); disposeApprove(); disposeSettingsHistory();
-  // A route change (e.g. browser back/forward) while the player overlay is open means the user navigated
-  // away from playback, so tear the player down: otherwise it stays on top of the new route, the video
-  // keeps playing audio, and its global key handler keeps capturing keystrokes.
-  if (isPlayerOpen()) closePlayer();
+  // An explicit mini player retains its own hidden Detail and the original media.
+  // Every other navigation revokes playback before drawing the next surface.
+  const browsing = isPlayerOpen() && keepMiniPlayer(route);
+  if (!browsing && isPlayerOpen()) closePlayer();
 
   markActiveNav(route);
   document.title = pageTitle(route);
 
   // Leaving Detail for any non-detail route tears the overlay down.
-  if (route.name !== "detail") setDetailVisible(false);
+  if (!browsing && route.name !== "detail") setDetailVisible(false);
 
   // Stop the Home featured-hero rotation before painting any route; the Home case re-arms it. Without
   // this the rotation interval keeps firing against a detached DOM after the user navigates away.
@@ -189,7 +220,7 @@ async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVi
     case "home": {
       const order = renderBoardShell(mainHost(), addons);
       await loadBoard(addons, order, visit => {
-        if (playbackBusy() || document.hidden || !visit.current()) return;
+        if (playbackBusy() || document.hidden || !visit.current()) return false;
         const { type, id } = visit.entry;
         const target = { name: "detail", type, id } as const;
         // Deliver the press synchronously. Back, reload and shared links carry only the plain title.
@@ -249,7 +280,7 @@ async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVi
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
-      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused, mix, resume, search);
+      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused, mix, resume, search, queue);
       return;
     }
   }
@@ -382,7 +413,7 @@ function wireGlobalClicks(): void {
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape" || ev.defaultPrevented || ev.repeat) return;
     if (isPlayerOpen()) {
-      if (editingKey(ev)) return;
+      if (editingKey(ev) || el("player")?.classList.contains("pl-mini")) return;
       closePlayer();
       return;
     }
@@ -394,7 +425,7 @@ function wireGlobalClicks(): void {
         return;
       }
       navigate({ name: el("detail-host")?.querySelector("[data-on-demand-return]") ? "live" :
-        el("detail-host")?.querySelector("[data-mix-return]") ? "library" : "home" });
+        el("detail-host")?.querySelector("[data-mix-return], [data-queue-return]") ? "library" : "home" });
     }
   });
 }
@@ -441,6 +472,7 @@ async function start(): Promise<void> {
   initLocalTheme(); // Apply presets and this viewer's local colours before first paint.
   dismissSplash();
   app.innerHTML = APP_SHELL;
+  initViewLayout();
   wireGlobalClicks();
   initSavedPosters();
   focusLookup = bindFocusLookup(() => addons);

@@ -111,6 +111,25 @@ struct PlayerBrowseMenu {
         let revision: Int
     }
     var shuffleRequest: ShuffleRequest?
+    #if os(macOS)
+    private(set) var windowLease = MiniPlayerWindowLease()
+    #endif
+    private(set) var mini: MiniPlayerOwner?
+    private(set) var home: [MetaPreview] = []
+
+    mutating func dock(_ visit: MiniPlayerOwner) {
+        mini = visit
+        if allowsTitles { home = MiniPlayerHome.titles(for: viewer, excluding: meta) }
+        if remote { policy.focus(.init(row: .mini, index: 0)) }
+    }
+
+    mutating func refreshHome() {
+        guard mini != nil, !home.isEmpty else { return }
+        let current = MiniPlayerHome.titles(for: viewer, excluding: meta)
+        guard !home.allSatisfy(current.contains) else { return }
+        home.removeAll()
+        if policy.focus?.row == .home { policy.focus(.init(row: .mini, index: 0)) }
+    }
     var policy: PlayerBrowsePolicy
     var posters = [Int: String]()
     var ratings: [Int: [Int: Double]] { policy.ratings }
@@ -197,8 +216,9 @@ struct PlayerBrowseMenu {
     }
 
     var counts: [(Row, Int)] {
-        [(.episodes, policy.episodes.count), (.navigator, navigatorCount),
-         (.seasons, policy.seasons.count > 1 ? policy.seasons.count : 0),
+        [(.mini, mini == nil ? 0 : MiniPlayerAction.allCases.count),
+         (.episodes, policy.episodes.count), (.navigator, navigatorCount),
+         (.seasons, policy.seasons.count > 1 ? policy.seasons.count : 0), (.home, home.count),
          (.collection, collection.count), (.related, similar.count)]
     }
 
@@ -218,6 +238,12 @@ struct PlayerBrowseMenu {
               previous.matches(meta, episode: episodeGeneration, source: sourceGeneration),
               policy.restoreRemoteSelection(from: previous.policy) else { return false }
         if previous.policy.focus?.row == .navigator, previous.allowsShuffle != allowsShuffle { return false }
+        #if os(macOS)
+        windowLease = previous.windowLease
+        #endif
+        mini = previous.mini
+        home = previous.home
+        refreshHome()
         posters = previous.posters
         if !previous.loading || !previous.collection.isEmpty {
             guard previous.savedOrderProof?.revalidate() != false else { return false }
@@ -254,6 +280,7 @@ struct PlayerBrowseMenu {
     func title(_ cell: Cell) -> MetaPreview? {
         guard contains(cell), allowsTitles else { return nil }
         switch cell.row {
+        case .home: return home[cell.index]
         case .collection: return collection[cell.index]
         case .related: return similar[cell.index]
         default: return nil
@@ -281,7 +308,8 @@ struct PlayerBrowseMenu {
             if cell.index < firstSection { return String(localized: "Show all episodes") }
             return policy.sections[cell.index - firstSection].label
         case .seasons: return "Season \(policy.seasons[cell.index])"
-        case .collection, .related: return title(cell)?.name.addonDisplayText ?? ""
+        case .mini: return MiniPlayerAction(rawValue: cell.index)?.label(paused: false) ?? ""
+        case .home, .collection, .related: return title(cell)?.name.addonDisplayText ?? ""
         }
     }
 
@@ -453,8 +481,12 @@ struct PlayerBrowseMenu {
             let episode = policy.episodes[cell.index]
             guard (episode.released ?? .distantPast) <= Date() else { return nil }
             return episode.id == policy.current ? .current : .episode(episode.id)
-        case .collection, .related:
+        case .mini: return nil
+        case .home, .collection, .related:
             guard let title = title(cell) else { return nil }
+            if cell.row == .home {
+                guard mini != nil, MiniPlayerHome.titles(for: viewer, excluding: meta).contains(title) else { return nil }
+            }
             if cell.row == .related {
                 guard let recommendationViewer, recommendationViewer == RecommendationFeedback.shared.viewer,
                       RecommendationFeedback.shared.mask?.allows(type: title.type, id: title.id) == true else { return nil }

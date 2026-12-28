@@ -1,4 +1,5 @@
 import { escapeHtml } from "./dom";
+import type { OwnSubtitleFile } from "./subtitleFile";
 import { retimeCues, type Cue } from "./subtitleCues";
 import {
   ALIGN_MAX_MEDIAN_RESIDUAL_MS,
@@ -57,7 +58,7 @@ export interface TimingSnapshot {
   readonly state: TimingState;
   readonly status: string;
   /** The app-attached file showing now and its parsed cues, or null (subtitles off, or a browser track). */
-  readonly active: { readonly key: string; readonly cues: readonly Cue[]; readonly track?: TextTrack } | null;
+  readonly active: { readonly key: string; readonly cues: readonly Cue[]; readonly track?: TextTrack; readonly own?: OwnSubtitleFile } | null;
 }
 
 // ---- Markup ---------------------------------------------------------------------------------------------

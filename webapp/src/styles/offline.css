@@ -38,3 +38,17 @@
   background: #000;
   margin-block: var(--space-sm);
 }
+.offline-repair {
+  max-width: 42rem;
+  margin-block: var(--space-md);
+  padding: var(--space-md);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+.offline-repair label:not([hidden]) {
+  display: grid;
+  gap: var(--space-xs);
+  margin-block: var(--space-sm);
+}
+.offline-repair .settings-select { min-height: 44px; min-width: 0; width: 100%; }
+.offline-repair .chip { margin-block: var(--space-xs); }

@@ -1044,3 +1044,276 @@ test("a finite live link keeps its explicit start without using a saved VOD posi
   ui.player.close();
   assert.ok(![...localStorage.values].some(([key]) => key.startsWith("vortx.web.cw.") || key.startsWith("vortx.history.")));
 });
+
+function rewind(ui, control = "#pl-rew") {
+  if (!ui.find("#pl-menu-settings").hidden) ui.player.dismissPlayerSurface();
+  ui.find(control).click();
+}
+
+test("Subtitles on rewind is per viewer, off by default and only borrows on confirmed manual landings", async t => {
+  const ui = await fixture(t);
+  document.documentElement.classList.add("tv");
+  const en = track(), fr = track("fr");
+  const video = await ui.play({}, [en, fr]);
+  ui.open();
+  const toggle = ui.button("rewind");
+  assert.ok(ui.visible("rewind"));
+  assert.equal(toggle.getAttribute("role"), "menuitemcheckbox");
+  assert.equal(toggle.getAttribute("aria-checked"), "false");
+  assert.match(toggle.textContent, /Subtitles on rewind/);
+  rewind(ui); ui.event("seeked");
+  assert.equal(fr.mode, "disabled");
+  ui.open();
+  toggle.focus();
+  toggle.dispatchEvent(keydown("Select"));
+  assert.equal(document.activeElement, toggle);
+  assert.equal(toggle.getAttribute("aria-checked"), "true");
+  toggle.dispatchEvent(keydown("Enter", { repeat: true }));
+  assert.equal(toggle.getAttribute("aria-checked"), "true");
+  const settings = ui.settings.getSettings();
+  ui.at(60); ui.at(50, "seeking"); ui.event("seeked");
+  assert.equal(fr.mode, "disabled", "an unowned backward seek does not qualify");
+  fr.mode = "hidden";
+  rewind(ui);
+  assert.equal(video.currentTime, 50 - settings.skipStep);
+  ui.event("seeking"); ui.event("timeupdate");
+  assert.equal(fr.mode, "hidden", "a moving clock is not a receipt");
+  ui.event("seeked");
+  assert.equal(fr.mode, "showing");
+  assert.equal(en.mode, "disabled");
+  video.pause();
+  video.playbackRate = 2;
+  ui.event("ratechange");
+  ui.at(44);
+  assert.equal(fr.mode, "showing");
+  rewind(ui); ui.event("seeked");
+  ui.at(49.99);
+  assert.equal(fr.mode, "showing");
+  ui.at(50);
+  assert.equal(fr.mode, "hidden");
+  assert.deepEqual(ui.settings.getSettings(), settings);
+  assert.equal(video.playbackRate, 2);
+  assert.ok(video.paused);
+  const next = track("fr");
+  await ui.play({}, [next]);
+  ui.open();
+  assert.equal(ui.button("rewind").getAttribute("aria-checked"), "true");
+  rewind(ui); ui.event("seeked");
+  assert.equal(next.mode, "showing");
+  ui.profiles.setActiveProfile("second");
+  assert.equal(next.mode, "disabled");
+  await ui.play({}, [track()]);
+  ui.open();
+  assert.equal(ui.button("rewind").getAttribute("aria-checked"), "false");
+});
+
+test("Subtitles on rewind prefers the last eligible choice, respects Off, same-track picks, mute and explicit Replay", async t => {
+  const ui = await fixture(t);
+  const en = track(), fr = track("fr");
+  const video = await ui.play({}, [en, fr]);
+  const select = index => {
+    ui.find("#pl-subs-btn").click();
+    ui.find('[data-action="player-subtitle"][data-value="' + index + '"]').click();
+  };
+  ui.press("rewind");
+  select(0);
+  rewind(ui); ui.event("seeked"); ui.at(25);
+  assert.equal(en.mode, "showing", "an enabled track stays enabled");
+  select(-1);
+  rewind(ui); ui.event("seeked");
+  assert.deepEqual([en.mode, fr.mode], ["showing", "disabled"]);
+  select(0); ui.at(26);
+  assert.equal(en.mode, "showing");
+  select(-1); rewind(ui); select(-1); ui.event("seeked");
+  assert.equal(en.mode, "disabled", "a newer Off wins while seeking");
+  ui.at(60); rewind(ui); ui.event("seeked"); select(1); ui.at(65);
+  assert.deepEqual([en.mode, fr.mode], ["disabled", "showing"]);
+  select(-1); ui.press("mute"); video.muted = true; ui.event("volumechange");
+  rewind(ui); ui.event("seeked"); ui.at(66);
+  assert.equal(fr.mode, "showing");
+  video.muted = false; ui.event("volumechange");
+  assert.equal(fr.mode, "disabled");
+  ui.press("captions"); ui.event("seeked");
+  ui.press("rewind");
+  assert.equal(fr.mode, "showing", "turning off automatic rewind must not cancel Replay");
+  ui.at(66);
+  assert.equal(fr.mode, "disabled");
+});
+
+test("Subtitles on rewind rejects seek errors, stale tracks, stale duration, jumps and late receipts", async t => {
+  const ui = await fixture(t);
+  const fr = track("fr");
+  const video = await ui.play({}, [fr]);
+  ui.press("rewind");
+  ui.at(40);
+  rewind(ui);
+  const deadline = [...ui.timers.values()].findLast(job => job.ms === 15000);
+  assert.ok(deadline);
+  deadline.fn(); ui.event("seeked");
+  assert.equal(fr.mode, "disabled");
+  ui.at(60); rewind(ui); ui.at(55, "seeked");
+  assert.equal(fr.mode, "disabled");
+  rewind(ui); video.duration++; ui.event("durationchange"); ui.event("seeked");
+  assert.equal(fr.mode, "disabled");
+  rewind(ui);
+  const other = track();
+  video.textTracks.splice(0, 1, other);
+  ui.event("seeked");
+  assert.equal(other.mode, "disabled", "a late fallback is not the requested track");
+  ui.at(80); rewind(ui); ui.event("seeked"); deadline.fn();
+  assert.equal(other.mode, "showing");
+  rewind(ui, "#pl-ff"); ui.event("seeked");
+  assert.equal(other.mode, "disabled");
+  ui.at(0.75); rewind(ui); ui.event("seeked");
+  assert.equal(other.mode, "disabled");
+  ui.at(1); rewind(ui); ui.event("seeked");
+  assert.equal(other.mode, "showing");
+  ui.at(1);
+  assert.equal(other.mode, "disabled");
+  ui.at(70);
+  Object.defineProperty(video, "currentTime", { configurable: true, get: () => 70, set() { throw Error("refused"); } });
+  rewind(ui); ui.event("seeked");
+  assert.equal(other.mode, "disabled");
+  Object.defineProperty(video, "currentTime", { writable: true, value: 70 });
+  rewind(ui); ui.item.resumeId = "replacement"; ui.event("seeked");
+  assert.equal(other.mode, "disabled");
+});
+
+test("Subtitles on rewind accepts committed keyboard, scrub and gamepad seeks and ignores previews and chapters", async t => {
+  const ui = await fixture(t);
+  const sub = track();
+  const video = await ui.play({}, [sub, { kind: "chapters", mode: "hidden", cues: [{ startTime: 51, endTime: 61 }] }]);
+  ui.press("rewind"); ui.player.dismissPlayerSurface();
+  const stage = ui.find(".pl-stage");
+  ui.at(60);
+  stage.focus();
+  stage.dispatchEvent(keydown("j"));
+  assert.equal(video.currentTime, 60);
+  assert.equal(sub.mode, "disabled");
+  stage.dispatchEvent(new FakeEvent("keyup", { key: "j", code: "KeyJ", bubbles: true }));
+  [...ui.timers.values()].findLast(job => job.ms === 200).fn();
+  ui.event("seeked");
+  assert.equal(sub.mode, "showing");
+  ui.at(60);
+  const seek = ui.find("#pl-seek");
+  seek.getBoundingClientRect = () => ({ left: 0, width: 1800 });
+  seek.setPointerCapture = () => {};
+  seek.releasePointerCapture = () => {};
+  seek.hasPointerCapture = () => true;
+  const pointer = (event, x) => seek.dispatchEvent(new FakeEvent(event, { button: 0, pointerId: 42, clientX: x }));
+  pointer("pointerdown", 35); pointer("pointercancel", 35); ui.event("seeked");
+  assert.equal(sub.mode, "disabled");
+  pointer("pointerdown", 29); pointer("pointerup", 29); ui.event("seeked");
+  assert.equal(sub.mode, "disabled", "31 seconds is not a short rewind");
+  ui.at(60); pointer("pointerdown", 30); pointer("pointerup", 30); ui.event("seeked");
+  assert.equal(sub.mode, "showing", "30 seconds qualifies");
+  ui.at(60);
+  assert.ok(ui.player.handlePlayerGamepad({ action: "previous", repeat: false, multiplier: 1 }));
+  ui.event("seeked");
+  assert.equal(sub.mode, "disabled");
+  assert.ok(ui.player.handlePlayerGamepad({ action: "seekBack", repeat: false, multiplier: 1 }));
+  ui.event("seeked");
+  assert.equal(sub.mode, "showing");
+});
+
+test("Subtitles on rewind stays unavailable to private, kids, live, restricted and unloaded sources", async t => {
+  for (const kids of [false, true]) {
+    const ui = await fixture(t, kids);
+    const cases = kids ? [[{}, track()]] : [[{ privatePlayback: true }, track()], [{ live: true }, track()],
+      [{ replayEligible: () => false }, track()], [{}, { ...track(), cues: null }], [{}, { ...track(), label: "Commentary" }]];
+    for (const [options, sub] of cases) {
+      await ui.play(options, [sub]);
+      ui.open();
+      assert.ok(!ui.visible("rewind"));
+    }
+  }
+});
+
+test("Subtitles on rewind gives chapter commands priority and cannot be trapped behind B", async t => {
+  const ui = await fixture(t);
+  const sub = track();
+  const video = await ui.play({}, [sub, { kind: "chapters", mode: "hidden", cues: [{ startTime: 40, endTime: 51 }] }]);
+  ui.press("rewind");
+  ui.at(50); rewind(ui);
+  video.currentTime = 50;
+  assert.ok(ui.player.handlePlayerGamepad({ action: "previous", repeat: false, multiplier: 1 }));
+  assert.equal(video.currentTime, 40);
+  ui.event("seeking"); ui.event("seeked");
+  assert.equal(sub.mode, "disabled");
+  ui.at(20); ui.press("a"); ui.at(40); ui.press("b"); ui.event("seeked");
+  video.pause(); ui.at(40.8, "pause"); rewind(ui); ui.event("seeked");
+  assert.equal(sub.mode, "showing");
+  await video.play(); ui.at(40.1);
+  assert.equal(video.currentTime, 40.1);
+  ui.at(40.8);
+  assert.equal(sub.mode, "disabled");
+});
+
+test("Subtitles on rewind cancels before an encrypted picture and after a cross-tab opt-out", async t => {
+  const ui = await fixture(t);
+  const sub = track();
+  await ui.play({}, [sub]);
+  ui.press("rewind");
+  rewind(ui); ui.event("seeked");
+  assert.equal(sub.mode, "showing");
+  const key = [...localStorage.values.keys()].find(key => key.startsWith("vortx.web.track-preferences."));
+  assert.ok(key);
+  const saved = localStorage.getItem(key);
+  assert.doesNotMatch(saved, /episode|Title|http|series|invalid|Line/);
+  localStorage.removeItem(key);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+  assert.equal(sub.mode, "disabled");
+  localStorage.setItem(key, saved);
+  await ui.play({}, [sub]);
+  rewind(ui); ui.event("encrypted"); ui.event("seeked");
+  assert.equal(sub.mode, "disabled");
+  ui.open();
+  assert.ok(!ui.visible("rewind"));
+});
+
+test("Subtitles on rewind never changes an existing opt-in after failed storage or selection admission", async t => {
+  const ui = await fixture(t);
+  const sub = track();
+  await ui.play({}, [sub]);
+  localStorage.fault = (phase, key) => {
+    if (phase === "before-set" && key.startsWith("vortx.web.track-preferences.")) throw Error("quota");
+  };
+  ui.press("rewind");
+  assert.equal(ui.button("rewind").getAttribute("aria-checked"), "false");
+  assert.match(ui.find("[data-replay-status]").textContent, /Could not save/);
+  rewind(ui); ui.event("seeked");
+  assert.equal(sub.mode, "disabled");
+});
+
+test("Subtitles on rewind uses full dialogue even when forced signs are the regular preference", async t => {
+  const ui = await fixture(t);
+  ui.settings.updateSettings({ subtitlesMode: "forced" });
+  const forced = { ...track("fr"), label: "French forced", kind: "forced" };
+  const full = track("en");
+  await ui.play({}, [forced, full]);
+  ui.press("rewind");
+  ui.find("#pl-subs-btn").click();
+  ui.find('[data-action="player-subtitle"][data-value="-1"]').click();
+  rewind(ui); ui.event("seeked");
+  assert.deepEqual([forced.mode, full.mode], ["disabled", "showing"]);
+  ui.at(25);
+  assert.equal(full.mode, "disabled");
+  await ui.play({}, [forced]);
+  ui.open();
+  assert.ok(!ui.visible("rewind"));
+});
+
+test("Subtitles on rewind never extends a forced mute track after the sound returns", async t => {
+  const ui = await fixture(t);
+  const sub = track(), forced = { ...track("fr"), kind: "forced", label: "French forced" };
+  ui.settings.updateSettings({ subtitlesMode: "forced" });
+  const video = await ui.play({}, [forced, sub]);
+  ui.find("#pl-subs-btn").click();
+  ui.find('[data-action="player-subtitle"][data-value="-1"]').click();
+  ui.press("rewind");
+  ui.press("mute"); video.muted = true; ui.event("volumechange");
+  assert.equal(forced.mode, "showing");
+  rewind(ui); ui.event("seeked");
+  video.muted = false; ui.event("volumechange");
+  assert.equal(forced.mode, "disabled");
+});

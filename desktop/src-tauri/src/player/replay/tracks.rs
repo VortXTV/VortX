@@ -1,6 +1,8 @@
 //! Bounded, typed selection on one loaded file. Raw track titles and external filenames stay in the player.
 use super::*;
 
+mod format;
+
 const MAX_ROWS: usize = 128;
 const NO_TRACKS: &str = "tracks unavailable";
 
@@ -17,6 +19,8 @@ pub(crate) struct Row {
     kind: Kind,
     id: u32,
     language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
     selected: bool,
     default: bool,
     original: bool,
@@ -189,6 +193,14 @@ fn inventory(player: &Transport) -> Result<Vec<Row>, String> {
             id,
             kind,
             selected,
+            format: if kind == Kind::Sub {
+                item["codec"]
+                    .as_str()
+                    .and_then(format::subtitle_format)
+                    .map(str::to_owned)
+            } else {
+                None
+            },
             language: language(item["lang"].as_str().unwrap_or_default(), &title),
             default: item["default"] == true,
             original: item["original"] == true || word("original"),

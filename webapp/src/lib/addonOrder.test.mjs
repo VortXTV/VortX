@@ -5097,6 +5097,8 @@ async function openingAtBoot(t, route) {
   const { bindFocusLookup } = await import("./focusLookup.ts");
   const env = {
     bindFocusLookup(read) { const lookup = bindFocusLookup(read); t.after(lookup.dispose); return lookup; },
+    installMiniPlayerNavigation: noop, keepMiniPlayer: () => false,
+    hashFor: (await import("./router.ts")).hashFor,
     el: () => host, closeDetail,
     disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
     markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, disposeLibrary, liveChannelLookup: noop,

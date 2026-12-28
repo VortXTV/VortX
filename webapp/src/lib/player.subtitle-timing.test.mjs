@@ -622,6 +622,9 @@ test("an own file shows at once, takes timing, survives a source fallback, and i
   assert.match(snapshot.active.key, /^file:[0-9a-f]{64}$/, "keyed by the hash of its bytes");
   assert.deepEqual(snapshot.active.cues.map((cue) => cue.text), ["Mine one", "Mine two"], "its lines are kept for the tools");
   assert.equal(snapshot.state.subtitle.kind, "file", "the machine knows it is an own file");
+  const { pickedSubtitle } = await import("./subtitleFile.ts");
+  assert.equal(pickedSubtitle(snapshot.active.own)?.format, "SRT", "the exact local read is retained with this track");
+  assert.equal(snapshot.active.own.cues, snapshot.active.cues);
   assert.equal(status(), TIMING_COPY.ST_ORIGINAL_PLAYER);
   const ownElement = first.video.trackLabelled("Movie.en.srt");
   const oldCues = await browserLoads(ownElement);

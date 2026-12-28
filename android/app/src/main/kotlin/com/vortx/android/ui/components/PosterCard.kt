@@ -263,17 +263,21 @@ internal fun PosterQuickActionMenu(
 ) {
     val releaseDay = LocalHomeReleaseDay.current
     val owner = if (releaseDay == null) null else releaseDay.discoveryOwner ?: LocalHomeWatch.current?.owner
+    val targets = if (expanded && menu == PosterCardMenu.CATALOG) trackerCardTargets(item, add = true) else null
     // A null watched flag is the explicit Add to Library action.
-    fun fire(watched: Boolean?) {
+    fun fire(watched: Boolean?, choice: com.vortx.android.integrations.TrackerLibraryChoice? = null) {
         val repo = repository() ?: return
         onDismiss()
         posterActionScope.launch {
             try {
-                if (releaseDay == null) {
-                    if (watched == null) repo.saveToLibrary(item) else repo.setCatalogWatched(item, watched)
-                } else if (owner != null && repo is NativeCatalogRepository && releaseDay.accepts(item)) {
-                    if (watched == null) repo.saveLibraryCard(item, owner) { releaseDay.accepts(item) }
-                    else repo.markLibraryCard(item, watched, owner) { releaseDay.accepts(item) }
+                if (choice?.current?.invoke() == false) return@launch
+                com.vortx.android.integrations.TrackerLibraryChoice.run(choice) {
+                    if (releaseDay == null) {
+                        if (watched == null) repo.saveToLibrary(item) else repo.setCatalogWatched(item, watched)
+                    } else if (owner != null && repo is NativeCatalogRepository && releaseDay.accepts(item)) {
+                        if (watched == null) repo.saveLibraryCard(item, owner) { releaseDay.accepts(item) }
+                        else repo.markLibraryCard(item, watched, owner) { releaseDay.accepts(item) }
+                    }
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -293,8 +297,11 @@ internal fun PosterQuickActionMenu(
                     )
                 }
                 DropdownMenuItem(
-                    text = { Text("Add to Library") },
-                    onClick = { fire(watched = null) },
+                    text = {
+                        Text(if (targets == null || targets.names.isEmpty()) "Add to Library"
+                            else androidx.compose.ui.res.stringResource(com.vortx.android.R.string.tracker_card_add, targets.names))
+                    },
+                    onClick = { targets?.confirm { fire(watched = null, choice = it) } },
                 )
                 DropdownMenuItem(
                     text = { Text("Mark as Watched") },

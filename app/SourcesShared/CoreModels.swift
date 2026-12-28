@@ -1774,6 +1774,58 @@ struct CoreMetaItem: Decodable, Sendable {
     let permitsRelease: Bool
     let liveAllowance: CoreLink.LiveAllowance
 
+    /// An alternate inventory is optional display evidence. Malformed numbering must
+    /// never discard the ordinary episode list or become a fallback playback list.
+    struct DeclaredOrder: Decodable, Equatable, Sendable {
+        let order: String
+        let seriesID: String
+        let videos: [CoreVideo]
+        private enum Key: String, CodingKey {
+            case order, seriesId, videos, episodeOrders, parentId, showId, id, type
+        }
+        init(from decoder: Decoder) throws {
+            let input = try decoder.container(keyedBy: Key.self)
+            order = try input.decode(String.self, forKey: .order)
+            let seriesID = try input.decode(String.self, forKey: .seriesId)
+            self.seriesID = seriesID
+            guard try CoreVideo.allowsAirInventory(decoder, titleID: seriesID),
+                  try CoreVideo.permitsNumbering(decoder, titleID: seriesID, order: order),
+                  !input.contains(.episodeOrders),
+                  (try input.decodeIfPresent(String.self, forKey: .type) ?? "series") == "series",
+                  try [Key.parentId, .showId, .id].allSatisfy({ key in
+                      try !input.contains(key) || input.decode(String.self, forKey: key).utf8.elementsEqual(seriesID.utf8)
+                  }) else { throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid episode order")) }
+            var list = try input.nestedUnkeyedContainer(forKey: .videos)
+            guard let count = list.count, (1...10_000).contains(count) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid order size"))
+            }
+            var records = [CoreVideo]()
+            while !list.isAtEnd {
+                let row = try list.superDecoder()
+                guard try CoreVideo.permitsNumbering(row, titleID: seriesID, order: order) else {
+                    throw DecodingError.dataCorrupted(.init(codingPath: row.codingPath, debugDescription: "Conflicting episode order"))
+                }
+                records.append(try CoreVideo(from: row))
+            }
+            videos = records
+        }
+    }
+    let episodeOrders: [DeclaredOrder]?
+
+    private static func declaredOrders(_ decoder: Decoder, title: String) throws -> [DeclaredOrder]? {
+        enum Key: String, CodingKey { case episodeOrders }
+        guard try CoreVideo.permitsNumbering(decoder, titleID: title) else { return nil }
+        let input = try decoder.container(keyedBy: Key.self)
+        guard input.contains(.episodeOrders) else { return [] }
+        var list = try input.nestedUnkeyedContainer(forKey: .episodeOrders)
+        guard let count = list.count, count <= 3 else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Too many episode orders"))
+        }
+        var orders = [DeclaredOrder]()
+        while !list.isAtEnd { orders.append(try list.decode(DeclaredOrder.self)) }
+        return orders
+    }
+
     init(from decoder: Decoder) throws {
         let row = try decoder.container(keyedBy: CodingKeys.self)
         id = try row.decode(String.self, forKey: .id)
@@ -1822,6 +1874,7 @@ struct CoreMetaItem: Decodable, Sendable {
         permitsAirInventory = (try? CoreVideo.allowsAirInventory(decoder, titleID: id)) == true
         permitsRelease = (try? CoreVideo.ReleasePermission(from: decoder).allowed) == true
         liveAllowance = CoreLink.LiveAllowance(from: decoder)
+        episodeOrders = try? Self.declaredOrders(decoder, title: id)
     }
 
     /// A title ID is not a version of its metadata. A higher-priority add-on can finish later with
@@ -1833,7 +1886,7 @@ struct CoreMetaItem: Decodable, Sendable {
             && description == other.description && releaseInfo == other.releaseInfo
             && runtime == other.runtime && links == other.links && videos == other.videos
             && contentAdvisories == other.contentAdvisories && indicatesLive == other.indicatesLive
-            && permitsAirInventory == other.permitsAirInventory && permitsRelease == other.permitsRelease
+            && permitsAirInventory == other.permitsAirInventory && permitsRelease == other.permitsRelease && episodeOrders == other.episodeOrders
             && liveAllowance == other.liveAllowance
             && detailCastCredits == other.detailCastCredits && directors == other.directors && writers == other.writers
             && showDetailCredits == other.showDetailCredits
@@ -2547,6 +2600,8 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
     let advisoryScope: LabelScope
     /// Additional provider aliases affect shuffle only, never labels, advisories or Next.
     let shuffleVeto: Bool
+    /// Empty means absent. A failed or contradictory alias disables numbering review.
+    private(set) var alternateNumbers: [String: Int]? = [:]
     private(set) var indicatesLive = false
 
     init(id: String, title: String?, released: String?, overview: String?, thumbnail: String?, season: Int?, episode: Int?) {
@@ -2574,6 +2629,9 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
         case metaID, seriesID, parentID, videoID, titleId, titleID, episodeId, episodeID
         case meta_id, series_id, parent_id, video_id, title_id, episode_id, is_live, is_trailer, has_scheduled_videos
         case live, isLive, scheduled, isScheduled, hasScheduledVideos
+        case airedSeason, aired_season, airedEpisode, aired_episode, airedEpisodeNumber, aired_episode_number
+        case dvdSeason, dvd_season, dvdEpisode, dvd_episode, dvdEpisodeNumber, dvd_episode_number
+        case absoluteNumber, absolute_number
     }
 
     init(from decoder: Decoder) throws {
@@ -2600,7 +2658,79 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
             ? ((try? Self.scope(row, id: id, forecast: true).label) ?? .refused) : labelScope
         advisoryScope = scope?.advisory ?? .refused
         shuffleVeto = (try? Self.vetoesShuffle(row)) ?? true
+        alternateNumbers = (try? Self.permitsNumbering(decoder)) == true ? try? Self.numbers(row) : nil
         contentAdvisories = try? row.decodeIfPresent(Advisories.self, forKey: .contentAdvisories)
+    }
+
+    fileprivate static func permitsNumbering(_ decoder: Decoder, titleID: String? = nil, order: String? = nil) throws -> Bool {
+        enum Key: String, CodingKey {
+            case behaviorHints, behavior_hints, restricted, isRestricted, is_restricted
+            case blocked, isBlocked, is_blocked, deleted, isDeleted, is_deleted
+            case locked, isLocked, is_locked, hasAired, has_aired, isAired, is_aired
+            case unavailable, isUnavailable, is_unavailable, geoBlocked, regionBlocked
+            case upcoming, isUpcoming, is_upcoming, unreleased, isUnreleased, is_unreleased
+            case future, isFuture, is_future, unaired, isUnaired, is_unaired
+            case parentId, parentID, parent_id, showId, showID, show_id
+            case source, sourceId, sourceID, source_id, provider, providerId, providerID, provider_id
+            case addon, addonId, addonID, addon_id, installationId, installationID, installation_id
+            case manifestUrl, manifestURL, manifest_url, sourceUrl, sourceURL, source_url
+            case addonUrl, addonURL, addon_url, addonBase, addon_base, providerUrl, providerURL, provider_url
+            case transportUrl, transportURL, transport_url, order, episodeOrder, episode_order
+        }
+        let input = try decoder.container(keyedBy: Key.self)
+        var layers = [input]
+        var declared = order
+        for key: Key in [.behaviorHints, .behavior_hints] where input.contains(key) {
+            if try !input.decodeNil(forKey: key) { layers.append(try input.nestedContainer(keyedBy: Key.self, forKey: key)) }
+        }
+        for layer in layers {
+            for key in layer.allKeys {
+                switch key {
+                case .behaviorHints, .behavior_hints: continue
+                case .parentId, .parentID, .parent_id, .showId, .showID, .show_id:
+                    if let titleID, try !layer.decode(String.self, forKey: key).utf8.elementsEqual(titleID.utf8) { return false }
+                case .source, .sourceId, .sourceID, .source_id, .provider, .providerId, .providerID, .provider_id,
+                     .addon, .addonId, .addonID, .addon_id, .installationId, .installationID, .installation_id,
+                     .transportUrl, .transportURL, .transport_url,
+                     .manifestUrl, .manifestURL, .manifest_url, .sourceUrl, .sourceURL, .source_url,
+                     .addonUrl, .addonURL, .addon_url, .addonBase, .addon_base, .providerUrl, .providerURL, .provider_url:
+                    // Only the selected installation's request can attest the source.
+                    return false
+                case .order, .episodeOrder, .episode_order:
+                    let value = try layer.decode(String.self, forKey: key)
+                    guard ["provider", "aired", "dvd", "absolute"].contains(value),
+                          declared == nil || declared == value else { return false }
+                    declared = value
+                case .hasAired, .has_aired, .isAired, .is_aired:
+                    if try !layer.decode(Bool.self, forKey: key) { return false }
+                default:
+                    if try layer.decode(Bool.self, forKey: key) { return false }
+                }
+            }
+        }
+        return true
+    }
+
+    private static func numbers(_ row: KeyedDecodingContainer<Field>) throws -> [String: Int]? {
+        var sources = [row]
+        for key: Field in [.behaviorHints, .behavior_hints] where row.contains(key) {
+            if try !row.decodeNil(forKey: key) { sources.append(try row.nestedContainer(keyedBy: Field.self, forKey: key)) }
+        }
+        var result = [String: Int]()
+        for aliases: [Field] in [[.airedSeason, .aired_season],
+                                 [.airedEpisode, .aired_episode, .airedEpisodeNumber, .aired_episode_number],
+                                 [.dvdSeason, .dvd_season], [.dvdEpisode, .dvd_episode, .dvdEpisodeNumber, .dvd_episode_number],
+                                 [.absoluteNumber, .absolute_number]] {
+            let name = aliases[0].rawValue
+            for source in sources {
+                for key in aliases where source.contains(key) {
+                    let value = try source.decode(Int.self, forKey: key)
+                    guard result[name] == nil || result[name] == value else { return nil }
+                    result[name] = value
+                }
+            }
+        }
+        return result
     }
 
     private static func vetoesShuffle(_ row: KeyedDecodingContainer<Field>) throws -> Bool {

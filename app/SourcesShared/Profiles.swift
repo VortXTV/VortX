@@ -675,6 +675,7 @@ final class ProfileStore: ObservableObject {
             UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + badgeKey)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + badgeKey)
             LocalThemeFile.remove(viewerKey: badgeKey)
+            SimpleViewVisit.remove(viewerKey: badgeKey)
             PlayerShortcutVisit.remove(viewerKey: badgeKey)
             SeriesMixBook.purge(viewer: badgeKey)
             nativeProfileError = nil; return true
@@ -2024,6 +2025,7 @@ final class ProfileStore: ObservableObject {
             UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + prefix + id)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)
             LocalThemeFile.remove(viewerKey: prefix + id)
+            SimpleViewVisit.remove(viewerKey: prefix + id)
             PlayerShortcutVisit.remove(viewerKey: prefix + id)
             SeriesMixBook.purge(viewer: prefix + id)
         }

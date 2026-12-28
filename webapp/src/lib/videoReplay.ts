@@ -1,9 +1,11 @@
 import type { replayCaptions } from "./replayCaptions";
 import { replayMenu } from "./replayMenu";
+import type { trackEditor } from "./trackPreferences";
 
 export interface ReplaySource {
   current(): boolean;
   captions: ReturnType<typeof replayCaptions>;
+  rewind?: ReturnType<typeof trackEditor>;
 }
 
 function seekRange(video: HTMLVideoElement, from: number, to: number): boolean {
@@ -26,6 +28,9 @@ export function mountVideoReplay(video: HTMLVideoElement, menu: HTMLElement, sou
   let stepping: Promise<void> | undefined;
   let stepTimer: number | undefined;
   let pending: { target: number; repeat: boolean; timer: number } | undefined;
+  let manual: { from: number; target: number; until: number; duration: number; timer: number;
+    apply: (position: number) => boolean } | undefined;
+  let manualDuration: number | undefined;
   const valid = () => !disposed && current() && source.current() && !video.error && !video.ended &&
     Number.isFinite(video.duration) && video.duration > 0 && Number.isFinite(video.currentTime) &&
     video.currentTime >= 0 && video.currentTime < video.duration;
@@ -39,7 +44,7 @@ export function mountVideoReplay(video: HTMLVideoElement, menu: HTMLElement, sou
       clear();
       return refresh();
     }
-    if (pending || stepping || video.seeking || !ready()) return;
+    if (pending || manual || stepping || video.seeking || !ready()) return;
     const time = video.currentTime;
     if (action === "a" && !nearEnd()) {
       a = time;
@@ -57,6 +62,11 @@ export function mountVideoReplay(video: HTMLVideoElement, menu: HTMLElement, sou
       if (!captions.rewind(time)) return panel.notice("These subtitles are unavailable.");
       if (a !== undefined && b !== undefined && (target < a || time >= b)) clear();
       if (seek(target, false)) close();
+    } else if (action === "rewind" && source.rewind && !video.mediaKeys && captions.canBorrow()) {
+      const enabled = source.rewind.rewind();
+      if (enabled === undefined || !source.rewind.save("rewindCaptions", enabled ? "off" : "on")) {
+        panel.notice("Could not save your rewind preference.");
+      } else if (enabled) stopManual();
     } else if (action === "mute" && (captions.automatic() || captions.available())) {
       if (!captions.toggle()) panel.notice("These subtitles are unavailable.");
     } else if (action === "frame" && canStep()) {
@@ -90,6 +100,34 @@ export function mountVideoReplay(video: HTMLVideoElement, menu: HTMLElement, sou
       seekRange(video, video.currentTime, video.currentTime);
   }
   function clear() { a = b = undefined; }
+  function stopManual() {
+    if (manual) window.clearTimeout(manual.timer);
+    manual = undefined;
+    if (manualDuration !== undefined) captions.stopManual();
+    manualDuration = undefined;
+  }
+  // Only transport controls call this path. Seeking events, resume, chapters and scene tools
+  // cannot create a request. Keep the original end across a series of short backward steps.
+  function manualSeek(target: number) {
+    const from = video.currentTime, duration = video.duration;
+    const previous = manual;
+    if (previous) window.clearTimeout(previous.timer);
+    manual = undefined;
+    const continuing = previous && previous.duration === duration && Math.abs(from - previous.target) <= 0.5;
+    const apply = from - target >= 1 && from - target <= 30 && source.rewind?.rewind() &&
+      !document.hidden && !video.mediaKeys && !pending && !stepping && valid() &&
+      (continuing || (!video.seeking && ready())) && seekRange(video, target, from) ? captions.prepare() : undefined;
+    if (apply) {
+      const timer = window.setTimeout(() => {
+        if (manual?.timer === timer) { stopManual(); refresh(); }
+      }, 15000);
+      manual = { from, target, until: continuing ? previous.until : from, duration, apply, timer };
+    } else stopManual();
+    try {
+      video.currentTime = target;
+      if (manual && !video.seeking && Math.abs(video.currentTime - target) > 0.5) stopManual();
+    } catch { stopManual(); flash("Cannot seek here."); }
+  }
   function settle(success: boolean) {
     if (!pending) return;
     const { timer, repeat } = pending;
@@ -117,6 +155,7 @@ export function mountVideoReplay(video: HTMLVideoElement, menu: HTMLElement, sou
   }
   function reset() {
     clear();
+    stopManual();
     endStep();
     if (pending) window.clearTimeout(pending.timer);
     pending = undefined;
@@ -126,32 +165,47 @@ export function mountVideoReplay(video: HTMLVideoElement, menu: HTMLElement, sou
   function refresh(event = "") {
     if (disposed) return;
     if (["emptied", "loadstart", "ended", "error"].includes(event)) return reset();
-    if (a === undefined && !captions.active() && !stepping && !pending && menu.hidden) return;
+    if (a === undefined && !captions.active() && !manual && !stepping && !pending && menu.hidden) return;
     if (!valid()) return reset();
     const time = video.currentTime;
     const seeking = video.seeking || event === "seeking";
     // A finite, sliding playlist can lose its beginning without changing duration.
     if (!seeking && !seekRange(video, 0.25, 0.25)) return reset();
+    if ((manual && manual.duration !== video.duration) || (manualDuration !== undefined && manualDuration !== video.duration) ||
+        document.hidden || video.mediaKeys || (event === "storage" && !source.rewind?.rewind())) stopManual();
+    if (manual && !seeking && event === "seeked") {
+      const request = manual;
+      window.clearTimeout(request.timer);
+      manual = undefined;
+      if (Math.abs(time - request.target) <= 0.5 && request.from - time >= 1 && request.from - time <= 30 &&
+          seekRange(video, time, request.from) && source.rewind?.rewind() && request.apply(request.until)) {
+        if (b !== undefined && request.until >= b) clear();
+        manualDuration = video.duration;
+      } else stopManual();
+    }
     if (pending && !seeking && (event === "seeked" || event === "timeupdate")) {
       settle(Math.abs(time - pending.target) <= 0.5);
-    } else if (!pending && event === "seeking") captions.stopRewind();
+    } else if (!pending && !manual && event === "seeking") captions.stopRewind();
     if (a !== undefined && (nearEnd() || (b !== undefined && (
       time < a - 0.25 || time > b + (seeking || event === "seeked" ? 0.25 : 1.5) ||
       (!seeking && !seekRange(video, a, b)))))) clear();
-    if (captions.active()) captions.sync(!seeking && !pending);
+    if (captions.active()) captions.sync(!seeking && !pending && !manual);
     if (a !== undefined && b !== undefined && event === "timeupdate" && time >= b &&
-        !pending && !seeking && !video.paused && !scrubbing() && !document.hidden && ready()) {
+        !pending && !manual && !seeking && !video.paused && !scrubbing() && !document.hidden && ready()) {
       seek(a, true);
     }
     if (menu.hidden) return;
     if (!seeking && !ready()) return panel.render(null);
     const available = captions.available();
     const marks = !nearEnd(), frame = canStep();
-    panel.render(marks || frame || available || captions.automatic() ? {
+    const onRewind = source.rewind && !video.mediaKeys && captions.canBorrow() ? source.rewind.rewind() : undefined;
+    panel.render(marks || frame || available || captions.automatic() || onRewind !== undefined ? {
       a, b, marks, frame, captions: available && time > 0,
+      onRewind,
       onMute: (available || captions.automatic()) && typeof video.muted === "boolean" ? captions.automatic() : undefined,
-      busy: !!pending || !!stepping || seeking,
+      busy: !!pending || !!manual || !!stepping || seeking,
     } : null);
   }
-  return { refresh, busy: () => a !== undefined || !!pending || !!stepping, dispose() { disposed = true; reset(); panel.dispose(); } };
+  return { refresh, manualSeek, stopManual, busy: () => a !== undefined || !!pending || !!manual || !!stepping,
+    dispose() { disposed = true; reset(); panel.dispose(); } };
 }

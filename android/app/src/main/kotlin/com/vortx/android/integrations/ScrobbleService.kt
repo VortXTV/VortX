@@ -119,15 +119,16 @@ object ScrobbleService {
     internal fun playback(
         app: VortXApplication, viewer: TrackViewer, ref: MediaRef, context: PlaybackContext?,
     ): PlaybackScrobbler? {
-        if (!TraktAuth.isConfigured && !SIMKLAuth.isConfigured) return null
+        if (!TraktAuth.isConfigured && !SIMKLAuth.isConfigured || !ref.matchesTrackerPlayback(context)) return null
         if (context != null && (context.owner.profileId != viewer.profileId || !context.owner.usesEngineHistory)) return null
         val manager = app.syncManager ?: return null
         val store = ProfileStore.sharedOrNull() ?: return null
         val native = app.nativeStreamingAccounts()
         val account = store.pickerRoster.value?.account ?: return null
+        val owner = TrackerOwner.capture(account) ?: return null
         fun current(): Boolean {
             val roster = store.pickerRoster.value ?: return false
-            return PlaybackOwnerEpoch.isCurrent(viewer.epoch) && app.syncManager === manager &&
+            return owner.current() && PlaybackOwnerEpoch.isCurrent(viewer.epoch) && app.syncManager === manager &&
                 manager.sessionUiState.value is VortXSyncManager.SessionUiState.SignedIn &&
                 manager.sessionOwnerPresentation.value == account && roster.account == account &&
                 roster.activeID == viewer.profileId && store.preparedPlaybackAccess === viewer.access &&

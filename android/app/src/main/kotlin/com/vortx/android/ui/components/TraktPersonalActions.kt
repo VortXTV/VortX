@@ -1,6 +1,20 @@
 package com.vortx.android.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import com.vortx.android.R
+import com.vortx.android.integrations.NativeProviderAccess
+import com.vortx.android.integrations.SIMKLAuth
+import com.vortx.android.integrations.TrackerActions
+import com.vortx.android.integrations.TrackerOwner
+import com.vortx.android.model.MediaType
+import com.vortx.android.sync.ProviderRetryOutbox.Provider
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -51,19 +65,30 @@ internal class PersonalViewer(
     val account: SessionOwnerSnapshot.Account,
     val epoch: Long,
     val profileId: String,
+    val service: Provider,
+    private val tracking: Boolean,
+    private val requireValid: Boolean,
     val current: () -> Boolean,
 ) {
     // Check secure storage outside the transport's first-I/O lock, including on the main thread
     // after the response crosses dispatchers. An unavailable credential cannot publish a result.
-    fun admitted() = current() && TraktAuth.watchlistEpoch(account) == epoch && current()
+    val ledger = NativeProviderAccess.trackerActions(account, profileId, epoch, service)
+    fun admitted() = current() && when {
+        tracking -> NativeProviderAccess.trackerEpoch(account, service, requireValid) == epoch
+        service == Provider.TRAKT -> TraktAuth.watchlistEpoch(account) == epoch
+        else -> false
+    } && current()
     fun resumeAdmitted() = current() && TraktAuth.resumePermission(account, epoch) && current()
 }
 
 @Composable
-internal fun personalViewer(ratings: Boolean): PersonalViewer? {
-    if (!TraktAuth.isConfigured) return null
+internal fun personalViewer(
+    ratings: Boolean, service: Provider = Provider.TRAKT, tracking: Boolean = ratings,
+    requireValid: Boolean = true,
+): PersonalViewer? {
+    if (if (service == Provider.TRAKT) !TraktAuth.isConfigured else !SIMKLAuth.isConfigured) return null
     val app = LocalContext.current.applicationContext as? VortXApplication ?: return null
-    remember(app) { TraktAuth.init(app) }
+    remember(app, service) { if (service == Provider.TRAKT) TraktAuth.init(app) else SIMKLAuth.init(app) }
     val token = PlaybackOwnerEpoch.capture() ?: return null
     val manager = app.syncManager ?: return null
     val store = ProfileStore.sharedOrNull() ?: return null
@@ -74,50 +99,79 @@ internal fun personalViewer(ratings: Boolean): PersonalViewer? {
     if (!app.isPickerRosterCurrent(manager, roster)) return null
     val account = roster.account
     val proof = TraktPersonal.viewerProof(roster, store.profiles, store.active, store.needsPicker) ?: return null
+    store.preparedPlaybackChanges.collectAsState().value
     val access = store.preparedPlaybackAccess ?: return null
     val boundary = TraktAuth.sessionBoundary.collectAsState().value
-    val settings = if (ratings) ScrobbleService.toggleChanges.collectAsState().value else null
-    return remember(manager, token, proof, access, boundary, settings) {
+    val settings = if (tracking) ScrobbleService.toggleChanges.collectAsState().value else null
+    return remember(manager, token, proof, access, boundary, settings, service, tracking, ratings, requireValid) {
         if (ratings && !ScrobbleService.watchlistEnabled(app, ScrobbleService.KEY_TRAKT_RATINGS)) return@remember null
-        val epoch = TraktAuth.watchlistEpoch(account) ?: return@remember null
+        val owner = if (tracking) TrackerOwner.capture(account) ?: return@remember null else null
+        val epoch = when {
+            tracking -> NativeProviderAccess.trackerEpoch(account, service, requireValid)
+            service == Provider.TRAKT -> TraktAuth.watchlistEpoch(account)
+            else -> null
+        } ?: return@remember null
         // First-I/O admission already holds the credential guard. Compare publications only here.
-        PersonalViewer(account, epoch, roster.activeID) {
+        PersonalViewer(account, epoch, roster.activeID, service, tracking, requireValid) {
             val live = store.pickerRoster.value
             PlaybackOwnerEpoch.isCurrent(token) && app.syncManager === manager &&
                 manager.sessionUiState.value is VortXSyncManager.SessionUiState.SignedIn &&
                 store.preparedPlaybackAccess === access && TraktAuth.sessionBoundary.value == boundary &&
                 live != null && live.account == account && native.isPickerMountCurrent(live.mount, account) &&
                 TraktPersonal.viewerProof(live, store.profiles, store.active, store.needsPicker) === proof &&
-                (!ratings || ScrobbleService.toggleChanges.value == settings)
+                (owner == null || owner.current()) && (!tracking || ScrobbleService.toggleChanges.value == settings)
         }
     }?.takeIf { it.current() }
 }
 
 @Composable
-private fun dialogGate(viewer: PersonalViewer, close: () -> Unit): TraktPersonal.Gate {
-    val gate = remember(viewer) { TraktPersonal.Gate(viewer.current) }
+private fun dialogGate(viewer: PersonalViewer, close: () -> Unit, route: () -> Boolean = { true }): TraktPersonal.Gate {
+    val gate = remember(viewer) { TraktPersonal.Gate { viewer.current() && route() } }
     DisposableEffect(gate) { onDispose { gate.retire() } }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { gate.retire(); close() }
     return gate
 }
 
 @Composable
-internal fun TraktRatingAction(detail: MetaDetail, resolving: Boolean, tv: Boolean) {
+internal fun TraktRatingAction(
+    detail: MetaDetail, resolving: Boolean, tv: Boolean, selected: String?, routeCurrent: () -> Boolean,
+) {
+    if (detail.liveEvidence || detail.hasEpisodeChoices || resolving || !routeCurrent()) return
     val title = remember(detail.type, detail.id) { TraktPersonal.title(detail.type, detail.id) } ?: return
-    val viewer = personalViewer(ratings = true) ?: return
-    key(viewer, title, resolving) {
-        var opened by remember { mutableStateOf(false) }
-        val open = { if (!resolving && viewer.admitted()) opened = true }
-        val label = "Rate on Trakt"
-        if (tv) TvFilterChip(label, false, open, enabled = !resolving)
-        else Chip(label, false, open, enabled = !resolving)
-        if (opened) RatingDialog(viewer, title, detail.name) { opened = false }
+    val episode = remember(detail, selected) { TraktPersonal.episode(detail, selected) }
+    val viewer = personalViewer(ratings = true)
+    key(detail, selected) {
+        if (viewer != null) {
+            RatingOpener(viewer, title, detail, tv, routeCurrent)
+            if (episode != null) RatingOpener(viewer, episode, detail, tv, routeCurrent)
+        }
+        if (detail.type == MediaType.SERIES) TrackerActionDrop(detail, tv, routeCurrent)
     }
 }
 
 @Composable
-private fun RatingDialog(viewer: PersonalViewer, title: TraktPersonal.Title, name: String, close: () -> Unit) {
-    val gate = dialogGate(viewer, close)
+private fun RatingOpener(
+    viewer: PersonalViewer, title: TraktPersonal.Title, detail: MetaDetail, tv: Boolean, current: () -> Boolean,
+) {
+    val label = when {
+        title.season != null -> stringResource(R.string.tracker_episode, title.season, requireNotNull(title.number))
+        detail.type == MediaType.SERIES -> stringResource(R.string.tracker_series)
+        else -> stringResource(R.string.tracker_movie)
+    }
+    key(viewer, title) {
+        var opened by remember { mutableStateOf(false) }
+        val open = { if (current() && viewer.admitted()) opened = true }
+        if (tv) TvFilterChip(label, false, open) else Chip(label, false, open)
+        if (opened) RatingDialog(viewer, title, detail, label, current) { opened = false }
+    }
+}
+
+@Composable
+private fun RatingDialog(
+    viewer: PersonalViewer, title: TraktPersonal.Title, detail: MetaDetail, label: String,
+    routeCurrent: () -> Boolean, close: () -> Unit,
+) {
+    val gate = dialogGate(viewer, close, routeCurrent)
     val scope = rememberCoroutineScope()
     val dismiss = { gate.retire(); close() }
     var choice by remember { mutableStateOf<Int?>(null) }
@@ -127,13 +181,24 @@ private fun RatingDialog(viewer: PersonalViewer, title: TraktPersonal.Title, nam
     val done = result == TraktPersonal.Saved || result == TraktPersonal.Removed
     var checking by remember { mutableStateOf(false) }
     fun perform(request: TraktPersonal.Request) {
-        if (pending || done) return
+        if (pending || done || (result == TraktPersonal.Uncertain && request.body != null)) return
         if (!gate.current() || !viewer.admitted()) { dismiss(); return }
         checking = request.body == null
-        if (checking) { choice = null; removing = false }
+        val desired = when {
+            checking -> null
+            removing -> "remove"
+            else -> "rating:" + (choice ?: return)
+        }
+        choice = null
+        removing = false
         pending = true
         scope.launch {
-            gate.run({ current -> TraktAuth.personalAction(viewer.account, viewer.epoch, request, current) }) {
+            gate.run({ current ->
+                if (!viewer.resumeAdmitted()) return@run TraktPersonal.Blocked
+                TrackerActions.perform(viewer.ledger, title.receiptKey, desired, current) {
+                    TraktAuth.personalAction(viewer.account, viewer.epoch, request, current)
+                }
+            }) {
                 if (!viewer.admitted()) { dismiss(); return@run }
                 pending = false
                 result = it
@@ -141,52 +206,113 @@ private fun RatingDialog(viewer: PersonalViewer, title: TraktPersonal.Title, nam
         }
     }
     val submit: () -> Unit = submit@{
-        val request = if (removing) title.remove() else choice?.let { title.rate(it) } ?: return@submit
+        val request = if (removing && title.canRemove) title.remove() else choice?.let { title.rate(it) } ?: return@submit
         perform(request)
     }
     AlertDialog(
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         onDismissRequest = dismiss,
-        title = { Text("Rate on Trakt", maxLines = 1) },
+        title = { Text(label) },
         text = {
-            Column {
-                Text(name, maxLines = 2)
-                if (!done && !pending) {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(detail.name, maxLines = 2)
+                if (detail.type == MediaType.SERIES) {
+                    Text(stringResource(if (title.canRemove) R.string.tracker_series_note else R.string.tracker_episode_note))
+                }
+                if (!done && !pending && result != TraktPersonal.Uncertain) {
                     for (start in listOf(1, 6)) Row(Modifier.fillMaxWidth()) {
                         for (score in start..start + 4) TextButton(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).semantics { selected = choice == score },
                             contentPadding = PaddingValues(0.dp),
                             onClick = { choice = score; removing = false; result = null },
-                        ) { Text(score.toString()) }
+                        ) { Text(score.toString(), color = if (choice == score) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.primary, modifier = Modifier.background(
+                                if (choice == score) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                            ).padding(6.dp)) }
                     }
-                    Row(Modifier.fillMaxWidth()) {
-                        TextButton(onClick = { perform(title.rating()) }) { Text("Check rating") }
-                        TextButton(onClick = { choice = null; removing = true; result = null }) { Text("Remove rating") }
+                    if (title.canRemove) TextButton(onClick = { choice = null; removing = true; result = null }) {
+                        Text(stringResource(R.string.tracker_rating_remove))
                     }
+                }
+                if (!done && !pending) TextButton(onClick = { perform(title.rating()) }) {
+                    Text(stringResource(R.string.tracker_rating_check))
                 }
                 val answer = result
                 Text(when {
-                    pending && checking -> "Checking Trakt…"
-                    pending -> "Sending…"
-                    answer is TraktPersonal.Rating -> "Your rating on Trakt is ${answer.score}/10."
-                    answer === TraktPersonal.Rejected -> "Reconnect Trakt in Settings."
-                    checking && answer == TraktPersonal.Unavailable -> "Could not verify a rating for this title."
-                    answer == TraktPersonal.Saved -> "Rating saved on Trakt."
-                    answer == TraktPersonal.Removed -> "Rating removed from Trakt."
-                    answer == TraktPersonal.Unavailable -> "Could not confirm. Check Trakt before trying again."
-                    removing -> "Remove your rating for this title?"
-                    choice != null -> "Save $choice/10 on Trakt?"
-                    else -> "Choose a score from 1 to 10."
-                })
+                    pending && checking -> stringResource(R.string.tracker_checking)
+                    pending -> stringResource(R.string.tracker_send, "Trakt")
+                    answer is TraktPersonal.Rating -> stringResource(R.string.tracker_rating_current, answer.score)
+                    answer === TraktPersonal.Rejected -> stringResource(R.string.tracker_reconnect)
+                    answer == TraktPersonal.Saved -> stringResource(R.string.tracker_rating_saved)
+                    answer == TraktPersonal.Removed -> stringResource(R.string.tracker_rating_removed)
+                    answer == TraktPersonal.Blocked -> stringResource(R.string.tracker_blocked)
+                    answer == TraktPersonal.Uncertain -> stringResource(R.string.tracker_rating_uncertain)
+                    answer == TraktPersonal.Unavailable -> stringResource(R.string.tracker_rating_unknown)
+                    removing -> stringResource(R.string.tracker_rating_remove_prompt)
+                    choice != null -> stringResource(R.string.tracker_rating_save, requireNotNull(choice))
+                    else -> stringResource(R.string.tracker_rating_choose)
+                }, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         },
         confirmButton = {
-            if (!done) TextButton(onClick = submit, enabled = !pending && (removing || choice != null)) {
-                Text(if (removing) "Remove from Trakt" else "Save rating")
-            }
+            if (!done && result != TraktPersonal.Uncertain) TextButton(
+                onClick = submit, enabled = !pending && (removing || choice != null),
+            ) { Text(stringResource(if (removing) R.string.tracker_rating_remove_confirm else R.string.tracker_rating_save_confirm)) }
         },
-        dismissButton = { TextButton(onClick = dismiss) { Text("Close") } },
+        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.tracker_close)) } },
     )
+}
+
+@Composable
+private fun TrackerActionDrop(detail: MetaDetail, tv: Boolean, routeCurrent: () -> Boolean) {
+    val target = remember(detail) { TrackerActions.dropTarget(detail) } ?: return
+    val app = LocalContext.current.applicationContext
+    val viewer = personalViewer(ratings = false, service = Provider.SIMKL, tracking = true) ?: return
+    if (!ScrobbleService.watchlistEnabled(app, ScrobbleService.KEY_SIMKL_WATCHLIST)) return
+    key(viewer, target) {
+        val label = stringResource(R.string.tracker_drop)
+        var opened by remember { mutableStateOf(false) }
+        val open = { if (routeCurrent() && viewer.admitted()) opened = true }
+        if (tv) TvFilterChip(label, false, open) else Chip(label, false, open)
+        if (opened) {
+            val gate = dialogGate(viewer, { opened = false }, routeCurrent)
+            val dismiss = { gate.retire(); opened = false }
+            val scope = rememberCoroutineScope()
+            var pending by remember { mutableStateOf(false) }
+            var result by remember { mutableStateOf<TraktPersonal.Result?>(null) }
+            AlertDialog(
+                properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+                onDismissRequest = dismiss, title = { Text(label) },
+                text = {
+                    Text(when {
+                        pending -> stringResource(R.string.tracker_send, "SIMKL")
+                        result == TraktPersonal.Saved -> stringResource(R.string.tracker_drop_success)
+                        result == TraktPersonal.Blocked -> stringResource(R.string.tracker_blocked)
+                        result != null -> stringResource(R.string.tracker_drop_unknown)
+                        else -> stringResource(R.string.tracker_drop_prompt, detail.name)
+                    }, Modifier.verticalScroll(rememberScrollState()).semantics { liveRegion = LiveRegionMode.Polite })
+                },
+                confirmButton = {
+                    if (result == null) TextButton(enabled = !pending, onClick = {
+                        if (!pending && result == null && gate.current() && viewer.admitted()) {
+                            pending = true
+                            scope.launch {
+                                gate.run({ current ->
+                                    TrackerActions.drop(viewer.account, viewer.profileId, viewer.epoch, target, current)
+                                }) {
+                                    if (!viewer.admitted()) { dismiss(); return@run }
+                                    pending = false
+                                    result = it
+                                }
+                            }
+                        }
+                    }) { Text(label) }
+                },
+                dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(
+                    if (result == null && !pending) R.string.tracker_cancel else R.string.tracker_close)) } },
+            )
+        }
+    }
 }
 
 @Composable

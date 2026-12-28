@@ -1,6 +1,6 @@
 // One observation per channel for the active viewer. Callers supply only a status or
 // two counts, never a request, error, address, response body or provider identity.
-type Channel = "readiness" | "addons" | "mdblist";
+type Channel = "readiness" | "addons" | "mdblist" | "comments";
 type Outcome = number | "timeout" | "quota" | "invalid" | "unanswered";
 type Reading = { at: number; elapsed: number; summary: string };
 const minute = 60_000;
@@ -8,8 +8,8 @@ const lifetime = 15 * minute;
 let enabled = false;
 let sequence = 0;
 const latest: Partial<Record<Channel, Reading | null>> = {};
-const accepted = { readiness: 0, addons: 0, mdblist: 0 };
-const generation = { addons: Symbol(), mdblist: Symbol() };
+const accepted = { readiness: 0, addons: 0, mdblist: 0, comments: 0 };
+const generation = { addons: Symbol(), mdblist: Symbol(), comments: Symbol() };
 const listeners = new Set<() => void>();
 let queued = false;
 
@@ -34,12 +34,20 @@ export function forgetMDBListHealth() {
   changed();
 }
 
+export function forgetCommentHealth() {
+  generation.comments = Symbol();
+  accepted.comments = ++sequence;
+  delete latest.comments;
+  changed();
+}
+
 export function clearServiceHealth() {
   generation.addons = Symbol();
   accepted.addons = accepted.readiness = ++sequence;
   delete latest.addons;
   delete latest.readiness;
   forgetMDBListHealth();
+  forgetCommentHealth();
 }
 
 export function resetServiceHealth(active: boolean) {
@@ -98,7 +106,8 @@ export function measureService(channel: keyof typeof generation, initial = gener
       // An unavailable viewer must never change the original request's result.
       if (initial !== generation[channel]) return;
       try { if (current && !current()) return; } catch { return; }
-      request.finish(describe(result));
+      request.finish(channel === "comments" && (result === 401 || result === 403)
+        ? "Check public client ID and allowed origins" : describe(result));
     },
   };
 }

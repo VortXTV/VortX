@@ -2866,3 +2866,255 @@ test("a finite live window cannot consume a saved resume or write desktop progre
   assert.equal(f.movieEnds, 0);
   assert.deepEqual(f.starts, [null]);
 });
+
+async function desktopRewind(t, { tracks = true, position = true } = {}) {
+  const f = await setup("#/watch/movie/tt5");
+  const invoke = globalThis.__TAURI__.core.invoke;
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("track-preferences").key;
+  const old = localStorage.getItem(key);
+  localStorage.removeItem(key);
+  f.trackSettings = { subtitlesMode: "off", subtitleLang: "fr", subtitleFallbackLang: "en" };
+  t.after(() => {
+    delete f.trackSettings;
+    if (old !== null) localStorage.setItem(key, old);
+    else localStorage.removeItem(key);
+  });
+  const row = (id, language) => ({ kind: "sub", id, language, selected: false, default: false, forced: false,
+    commentary: false, descriptive: false, original: false, sdh: false });
+  const state = { rows: [row(6, "en"), row(9, "fr")], picks: [], landed: true, positionMs: 65000,
+    durationMs: 1800000, paused: false, delayedPick: null, lostPick: false };
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    const reply = await invoke(name, args);
+    if (name === "server_base_url") {
+      if (tracks) reply.methods.push("mpv_tracks", "mpv_choose_track");
+      if (position) reply.methods.push("mpv_replay_position", "mpv_step_frame", "mpv_set_replay_range");
+    }
+    if (name === "mpv_seek_relative" && state.landed) state.positionMs = Math.max(0, state.positionMs + args.seconds * 1000);
+    if (name === "mpv_seek_relative" && state.delayedSeek) await state.delayedSeek.promise;
+    if (name === "mpv_replay_position") {
+      assert.equal(args.sessionId, "1");
+      if (state.delayedPosition) await state.delayedPosition.promise;
+      return { positionMs: state.positionMs, durationMs: state.durationMs, paused: state.paused };
+    }
+    if (name === "mpv_tracks" || name === "mpv_choose_track") {
+      assert.equal(args.sessionId, "1");
+      if (name === "mpv_choose_track") {
+        assert.deepEqual(args.expected, state.rows);
+        state.picks.push(args.id);
+        state.rows = state.rows.map(row => ({ ...row, selected: row.id === args.id }));
+        if (state.delayedPick && args.id) await state.delayedPick.promise;
+        if (state.lostPick && args.id) throw Error("lost reply");
+      }
+      return structuredClone(state.rows);
+    }
+    return reply;
+  };
+  assert.ok(await desktop.primeTorrentServer());
+  await press();
+  await flush();
+  const find = selector => f.player.querySelector(selector);
+  const toggle = () => find('[data-replay="rewind"]');
+  const open = async () => {
+    if (find(".pa-native").hidden) find("[data-player-more]").click();
+    await flush();
+    const tools = find('[data-replay="tools"]');
+    if (tools && tools.getAttribute("aria-expanded") === "false") tools.click();
+  };
+  const enable = async () => {
+    await open();
+    assert.ok(toggle() && !toggle().closest("[hidden]"), "embedded subtitle controls and exact position are available");
+    assert.equal(toggle().getAttribute("aria-checked"), "false");
+    toggle().click();
+    await flush();
+    assert.equal(toggle().getAttribute("aria-checked"), "true");
+  };
+  const seek = async (action = "back10") => {
+    if (!find(".pa-native").hidden) native.dismissNativeBrowser();
+    f.player.onclick({ target: find('[data-native-action="' + action + '"]') });
+    await flush();
+  };
+  const select = async id => {
+    await open();
+    find('[data-native-track="sub:' + id + '"]').click();
+    await flush();
+  };
+  return { f, state, enable, open, toggle, seek, select };
+}
+
+test("desktop rewind captions need negotiated tracks and an exact replay position", async t => {
+  const ui = await desktopRewind(t, { tracks: false });
+  await ui.open();
+  assert.ok(!ui.toggle() || ui.toggle().closest("[hidden]"));
+});
+
+test("desktop rewind captions retire a missing seek acknowledgement without blocking the next gesture", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const lost = ui.state.delayedSeek = later();
+  await ui.seek();
+  t.mock.timers.tick(15000);
+  await flush();
+  assert.deepEqual(ui.state.picks, []);
+  ui.state.delayedSeek = null;
+  await ui.seek();
+  const landed = ui.state.positionMs;
+  lost.release();
+  await flush();
+  assert.equal(landed, 45000);
+  assert.deepEqual(ui.state.picks, [9]);
+});
+
+test("desktop rewind captions must not seek a new viewer while awaiting the original position", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  ui.state.delayedPosition = later();
+  await ui.seek();
+  leaveAndReturn();
+  ui.state.delayedPosition.release();
+  await flush();
+  assert.equal(ui.state.positionMs, 65000);
+  assert.deepEqual(ui.state.picks, []);
+});
+
+test("desktop rewind captions retain one expiry during a delayed track change and two quick rewinds", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  ui.state.delayedPick = later();
+  await ui.seek();
+  await ui.seek();
+  assert.equal(ui.state.positionMs, 45000);
+  ui.state.delayedPick.release();
+  await flush();
+  ui.state.positionMs = 56000;
+  await pollStatus();
+  assert.deepEqual(ui.state.picks, [9]);
+  ui.state.positionMs = 65000;
+  await pollStatus();
+  assert.deepEqual(ui.state.picks, [9, 0]);
+});
+
+test("desktop rewind captions preserve both rapid transport commands when the first sample is pending", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  ui.state.delayedPosition = later();
+  await ui.seek();
+  await ui.seek();
+  ui.state.delayedPosition.release();
+  await flush();
+  assert.equal(ui.state.positionMs, 45000);
+  assert.deepEqual(ui.state.picks, [9]);
+});
+
+test("desktop rewind captions recover even when the shell applies a pick without replying", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  ui.state.delayedPick = later();
+  await ui.seek();
+  assert.deepEqual(ui.state.picks, [9]);
+  t.mock.timers.tick(5500);
+  await flush();
+  ui.state.positionMs = 65000;
+  await pollStatus();
+  assert.deepEqual(ui.state.picks, [9, 0]);
+  ui.state.delayedPick.release();
+  await flush();
+  assert.deepEqual(ui.state.picks, [9, 0]);
+});
+
+test("desktop rewind captions borrow after the actual move, keep the last track and release at media time", async t => {
+  const ui = await desktopRewind(t);
+  const { state } = ui;
+  await ui.seek();
+  assert.deepEqual(state.picks, []);
+  await ui.enable();
+  await ui.select(6); await ui.select(0);
+  state.landed = false;
+  await ui.seek();
+  assert.deepEqual(state.picks, [6, 0]);
+  state.landed = true;
+  await ui.seek();
+  assert.deepEqual(state.picks, [6, 0, 6]);
+  await ui.seek();
+  state.paused = true; state.positionMs = 54000;
+  await pollStatus();
+  assert.deepEqual(state.picks, [6, 0, 6]);
+  state.paused = false; state.positionMs = 55000;
+  await pollStatus();
+  assert.deepEqual(state.picks, [6, 0, 6, 0]);
+  await ui.seek();
+  await ui.select(6);
+  state.positionMs = 60000;
+  await pollStatus();
+  assert.equal(state.rows[0].selected, true, "an explicit pick of the same track survives");
+  await ui.seek();
+  assert.equal(state.rows[0].selected, true);
+});
+
+test("desktop rewind captions ignore replaced inventory, forward jumps and stale ownership", async t => {
+  const ui = await desktopRewind(t);
+  const { state } = ui;
+  await ui.enable();
+  await ui.seek();
+  assert.deepEqual(state.picks, [9]);
+  await ui.seek("fwd10");
+  assert.deepEqual(state.picks, [9, 0]);
+  await ui.seek();
+  state.rows[1].language = "de";
+  await pollStatus();
+  state.positionMs = 66000;
+  await pollStatus();
+  assert.deepEqual(state.picks, [9, 0, 9], "a different track using the same id must not be switched off");
+  leaveAndReturn();
+  await ui.seek();
+  assert.deepEqual(state.picks, [9, 0, 9]);
+});
+
+for (const failure of ["lost", "retired"]) test("desktop rewind captions reconcile a " + failure + " selection reply", async t => {
+  const ui = await desktopRewind(t);
+  const { state } = ui;
+  await ui.enable();
+  if (failure === "lost") state.lostPick = true;
+  else state.delayedPick = later();
+  await ui.seek();
+  assert.equal(state.picks[0], 9);
+  if (state.delayedPick) {
+    leaveAndReturn();
+    state.delayedPick.release();
+    await flush();
+  } else {
+    state.positionMs = 66000;
+    await pollStatus();
+  }
+  assert.deepEqual(state.picks, [9, 0], "only the confirmed temporary selection is released");
+});
+
+test("desktop rewind captions follow an updated inventory while the same menu stays open", async t => {
+  const ui = await desktopRewind(t);
+  await ui.open();
+  assert.ok(ui.toggle() && !ui.toggle().closest("[hidden]"));
+  ui.toggle().focus();
+  const rows = ui.state.rows;
+  ui.state.rows = [];
+  await pollStatus();
+  assert.ok(ui.toggle().closest("[hidden]"));
+  assert.equal(document.activeElement.dataset.replay, "tools");
+  ui.state.rows = rows;
+  await pollStatus();
+  assert.ok(!ui.toggle().closest("[hidden]"));
+});
+
+test("desktop rewind captions cancel a queued step after a newer forward command", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  ui.state.delayedPosition = later();
+  await ui.seek();
+  await ui.seek();
+  await ui.seek("fwd10");
+  ui.state.delayedPosition.release();
+  await flush();
+  assert.equal(ui.state.positionMs, 75000);
+  assert.deepEqual(ui.state.picks, []);
+});

@@ -1544,6 +1544,26 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   .episode-flags .chip { transition: none; }
   .episode-flags .chip:active { transform: none; }
 }
+.numbering-content, .numbering-columns, .numbering-columns > div {
+  display: grid;
+  gap: .75rem;
+  min-width: 0;
+  align-content: start;
+  overflow-wrap: anywhere;
+}
+.numbering-content {
+  background: var(--bg);
+  color: var(--text);
+  padding: 1rem;
+  border-radius: var(--radius-card);
+  box-shadow: var(--glass-rim);
+}
+.numbering-columns { grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
+.numbering-review .chip { max-width: 100%; }
+.numbering-review .chip[aria-pressed="true"] { box-shadow: var(--glass-active); }
+.numbering-review .chip:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
+.numbering-label { color: var(--text); font-size: .85rem; overflow-wrap: anywhere; }
+
 /* Season chart uses the viewer's text and surface colours. The check and
    spoken count carry the same information as the accent track. */
 .episode-chart, .chart-season { display: grid; min-width: 0; gap: .75rem; }
@@ -3339,6 +3359,17 @@ a.poster, .featured-actions a[data-trailer-title] { -webkit-touch-callout: none;
   outline: 3px solid var(--accent);
   outline-offset: -3px;
 }
+#playback-queue { min-width: 0; overflow-wrap: anywhere; }
+#playback-queue button { min-width: 2.75rem; }
+#playback-queue .queue-line { margin-block: var(--space-sm); }
+#playback-queue .queue-stack .queue-line {
+  margin: 0;
+  padding: var(--space-sm);
+  background: var(--glass-fill);
+  border-radius: var(--space-md);
+}
+#playback-queue .queue-line label { min-width: 0; }
+#playback-queue .queue-stack,
 #series-mixes .mix-stack {
   display: grid;
   gap: var(--space-md);
@@ -3347,6 +3378,7 @@ a.poster, .featured-actions a[data-trailer-title] { -webkit-touch-callout: none;
   padding: 0;
   min-width: 0;
 }
+#playback-queue .queue-line,
 #series-mixes .mix-line {
   display: flex;
   align-items: center;
@@ -3355,11 +3387,13 @@ a.poster, .featured-actions a[data-trailer-title] { -webkit-touch-callout: none;
   min-width: 0;
   overflow-wrap: anywhere;
 }
-#series-mixes strong { flex: 1 1 16rem; min-width: 0; }
+#playback-queue strong, #series-mixes strong { flex: 1 1 16rem; min-width: 0; }
 #series-mixes small { display: block; margin-top: 0.25rem; font-weight: 400; }
-#series-mixes small, #series-mixes p { color: var(--muted); }
+#playback-queue p, #series-mixes small, #series-mixes p { color: var(--muted); }
+#playback-queue button, #queue-name,
 #series-mixes button, #mix-name { min-height: 2.75rem; max-width: 100%; white-space: normal; }
-#series-mixes button:disabled { opacity: 0.6; cursor: default; }
+#playback-queue button:disabled, #series-mixes button:disabled { opacity: 0.6; cursor: default; }
+#playback-queue button:focus-visible, #queue-name:focus-visible,
 #series-mixes button:focus-visible, #mix-name:focus-visible {
   outline: 3px solid var(--accent-bright);
   outline-offset: 3px;
@@ -4044,6 +4078,39 @@ a.poster, .featured-actions a[data-trailer-title] { -webkit-touch-callout: none;
 .pl-line-text { white-space: pre-line; overflow-wrap: anywhere; }
 /* The marked line: the viewer's own, or the match nearest to it under a search. */
 .pl-menu-item.pl-line.is-best { box-shadow: inset 3px 0 0 var(--accent-bright, #f59e0b); }
+/* Keep the time axis physical even when a cue's language is right-to-left. */
+.pl-cue-preview, .pl-cue-file { max-width: 25rem; overflow-wrap: anywhere; }
+.pl-cue-preview, .offline-home .pl-cue-file {
+  border-radius: .65rem; padding: .6rem; background: #191817; color: #fff;
+  line-height: 1.35; font-variant-numeric: tabular-nums;
+}
+.pl-cue-preview .pl-menu-h { padding: 0; margin-bottom: .2rem; color: inherit; }
+.pl-cue-preview p, .pl-cue-file > p { font-size: .86rem; color: #e1dfdb; margin: .35rem 0; }
+.pl-cue-preview p:empty, .pl-cue-file > p:empty { display: none; }
+.pl-cue-preview button, .pl-cue-file button, [data-action="player-cue-preview"] {
+  min-height: 44px; justify-content: center; text-align: center; line-height: 1.3;
+}
+.pl-cue-preview button { background: #343230; margin-top: .28rem; }
+.pl-cue-preview button[aria-disabled="true"] { background: transparent; color: #bfbbb5; }
+.pl-cue-preview button:focus, .pl-cue-file button:focus { outline: 2px solid #fff; outline-offset: -3px; }
+.pl-cue-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .3rem; }
+.pl-cue-text { white-space: pre-line; font-size: 1.05rem; padding: .4rem 0; max-height: 7em; overflow-y: auto; }
+[data-cue-ruler] { margin: .45rem 0; direction: ltr; font-size: .78rem; }
+[data-cue-scale] { display: flex; justify-content: space-between; border-bottom: 1px solid #898783; }
+[data-cue-wave] { display: block; height: 3.25rem; width: 100%; color: #94dce9; }
+[data-cue-marks] { position: relative; height: 1.9rem; margin-top: .2rem; }
+[data-cue-marks] span {
+  position: absolute; min-width: 2px; border-radius: .2rem; line-height: 1.6rem;
+  overflow: hidden; background: #575452; color: #fff; text-align: center;
+}
+[data-cue-marks] span[aria-current] { z-index: 1; font-weight: 700; color: #15120e; background: #ffbe55; }
+.tv .pl-cue-preview button { min-height: 3rem; font-size: 1rem; }
+@media (orientation: landscape) and (max-height: 540px) {
+  .pl-cue-preview { padding: .4rem; }
+  .pl-cue-text { max-height: 3.2em; }
+  [data-cue-wave] { height: 2rem; }
+}
+
 .pl-line-search {
   display: flex;
   align-items: center;

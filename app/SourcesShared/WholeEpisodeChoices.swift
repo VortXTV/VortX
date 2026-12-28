@@ -19,6 +19,14 @@ struct WholeEpisodeChoices: Codable, Equatable {
     var hasMarks: Bool { !marks.isEmpty }
     var count: Int { marks.values.reduce(0) { $0 + $1.count } }
 
+    /// A saved row has no trusted season inventory. An exact hidden video can veto
+    /// that row, but its stored display label never grants permission to play.
+    func hidesQueuedEpisode(series: String, videoID: String) -> Bool {
+        guard filler.hide || recap.hide, let episodes = marks[ReleaseAgenda.digest([series])] else { return false }
+        let video = ReleaseAgenda.digest([videoID])
+        return episodes.values.contains { $0.video == video && rule($0.kind).hide }
+    }
+
     static func restore(_ data: Data?) -> Self? {
         guard let data else { return Self() }
         guard data.count <= 900_000, let value = try? JSONDecoder().decode(Self.self, from: data),

@@ -745,6 +745,7 @@ struct RootView: View {
 /// player no longer depends on the shell being a custom bar, it locks focus on its own catcher while up,
 /// so the native tab bar can't steal the remote.
 struct RootTabView: View {
+    @Environment(\.simpleViewOptions) private var simpleViewOptions
     let launchReady: Bool
 
     @Environment(\.scenePhase) private var scenePhase
@@ -902,6 +903,9 @@ struct RootTabView: View {
         // entire tab above the notices so Home retains its full scrolling viewport.
         VStack(spacing: 0) {
             browsingTabs
+                .modifier(ViewerTypography())
+                .padding(.horizontal, simpleViewOptions.tvHorizontalInset)
+                .padding(.vertical, simpleViewOptions.tvVerticalInset)
                 .environment(\.tvTabNavigation, navigation)
                 .environment(\.tvShellCovered, shellCovered || updates.prompt != nil || showSeedingNag)
                 .disablePosterTrailers(updates.prompt != nil || showSeedingNag)

@@ -53,7 +53,7 @@ private struct PrivatePlaybackPrompt: ViewModifier {
             if choice.available {
                 Text("Play from the beginning. VortX won’t save progress, history or source choices. Close the player to end the session. Next, in-app casting, external players and Watch Party are off. Providers can still see requests. System audio and screen mirroring are unchanged.")
             } else {
-                Text("Use a direct video link with an unlocked adult profile. Leave Watch Party and stop casting first. Private playback is unavailable for media servers, transfers, downloads, queues and tracker offers.")
+                Text("Use a direct video link with an unlocked adult profile. Leave Watch Party and stop casting first. This picker can’t use servers, transfers, downloads, queues or tracker offers. For eligible local files, open Offline and choose Match local videos.")
             }
         }
         .alert("Private playback unavailable", isPresented: $changed) {

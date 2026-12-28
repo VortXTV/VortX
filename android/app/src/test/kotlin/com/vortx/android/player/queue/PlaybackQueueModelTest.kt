@@ -22,6 +22,16 @@ class PlaybackQueueModelTest {
         requireNotNull(PlaybackQueueModel.add(state, owner, movie(n), false, id(n)))
     }
 
+    @Test fun `display text and catalog keys cannot carry credentials or encoded network locations`() {
+        for (unsafe in listOf("access_token=fixture", "Bearer fixture", "//example.invalid/source", "file:local",
+            "auth:fixture", "%68%74%74%70%73%3A%2F%2Fexample.invalid", "magnet:?xt=fixture")) {
+            for (item in listOf(movie(1).copy(name = unsafe), movie(1).copy(id = unsafe),
+                MetaItem("tt1", MediaType.SERIES, "Series", preferredEpisode = PreferredEpisode(1, 1, unsafe)))) {
+                assertTrue(unsafe, runCatching { PlaybackQueueModel.catalogOnly(item) }.isFailure)
+            }
+        }
+    }
+
     @Test fun `append and play-next retain stable entry UUID and explicit order`() {
         val first = requireNotNull(PlaybackQueueModel.add(initial(), owner, movie(1), false, id(1)))
         val appended = requireNotNull(PlaybackQueueModel.add(first, owner, movie(2), false, id(2)))

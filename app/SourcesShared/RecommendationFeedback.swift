@@ -10,8 +10,10 @@ import Foundation
     private static let readingPrefix = "vortx.local.readingGlossary.v1."
     private static let prefix = "vortx.local.hiddenRecommendations.v1."
     private static let drawPrefix = "vortx.local.discoverDraws.v1."
+    private static let rewindPrefix = "vortx.local.rewindCaptions.v1."
     private static let postPlayPrefix = "vortx.local.postPlay.v1."
     private static let tripPrefix = "vortx.local.downloadTrips.v1."
+    private static let episodeLinksPrefix = "vortx.local.episodeLinks.v1."
     private static let introPrefix = "vortx.local.cinemaIntro.v1."
 
     struct Viewer: Equatable {
@@ -110,11 +112,13 @@ import Foundation
         let recents = "vortx.live.recents."
         if key.hasPrefix(recents) { return UUID(uuidString: String(key.dropFirst(recents.count))) }
         let prefix: String
+        if key.hasPrefix(rewindPrefix) { return UUID(uuidString: String(key.dropFirst(rewindPrefix.count))) }
         if key.hasPrefix(postPlayPrefix) { return UUID(uuidString: String(key.dropFirst(postPlayPrefix.count))) }
         if key.hasPrefix(drawPrefix) { prefix = drawPrefix }
         else if key.hasPrefix(detailPrefix) { prefix = detailPrefix }
         else if key.hasPrefix(readingPrefix) { prefix = readingPrefix }
         else if key.hasPrefix(tripPrefix) { prefix = tripPrefix }
+        else if key.hasPrefix(episodeLinksPrefix) { prefix = episodeLinksPrefix }
         else if key.hasPrefix(introPrefix) { prefix = introPrefix }
         else if key.hasPrefix(live) { prefix = live }
         else { return nil }
@@ -198,7 +202,7 @@ import Foundation
             CaptionLookStorage.reconcile(binding: (active.profileID, stamp))
         }
         installation = (target, stamp, key)
-        let slots = [Self.drawPrefix, Self.introPrefix, Self.readingPrefix, Self.tripPrefix, Self.detailPrefix].map { $0 + active.profileID.uuidString + "." }
+        let slots = [Self.drawPrefix, Self.introPrefix, Self.readingPrefix, Self.tripPrefix, Self.detailPrefix, Self.episodeLinksPrefix].map { $0 + active.profileID.uuidString + "." }
             + ["vortx.live.layout." + active.profileID.uuidString + ".stationPlayback."]
         let guide = "vortx.live.layout." + active.profileID.uuidString + "."
         let replaced = defaults.dictionaryRepresentation().keys.filter { key in
@@ -211,9 +215,11 @@ import Foundation
                 for key in replaced { defaults.removeObject(forKey: key) }
             }
         }
-        let consent = Self.postPlayPrefix + active.profileID.uuidString
-        if let saved = defaults.string(forKey: consent), saved != stamp {
-            VortXSyncManager.suppressHousekeeping { [defaults] in defaults.removeObject(forKey: consent) }
+        for prefix in [Self.postPlayPrefix, Self.rewindPrefix] {
+            let consent = prefix + active.profileID.uuidString
+            if let saved = defaults.string(forKey: consent), saved != stamp {
+                VortXSyncManager.suppressHousekeeping { [defaults] in defaults.removeObject(forKey: consent) }
+            }
         }
         if let data = defaults.data(forKey: key), read(data, stamp: stamp) == nil {
             // A later return to the same slot cannot resurrect a replaced viewer's labels.
@@ -307,6 +313,22 @@ import Foundation
     func entries(for owner: Viewer) -> [Entry] {
         guard viewer == owner, let data = defaults.data(forKey: owner.key) else { return [] }
         return read(data, stamp: owner.stamp)?.entries ?? []
+    }
+
+    /// The opt-in stores only this binding's stamp. Track identity stays in the current player.
+    func rewindCaptionsEnabled(for owner: Viewer) -> Bool {
+        guard viewer == owner, case .native(let active?) = owner.target else { return false }
+        return defaults.string(forKey: Self.rewindPrefix + active.profileID.uuidString) == owner.stamp
+    }
+
+    func setRewindCaptions(_ enabled: Bool, for owner: Viewer) {
+        guard viewer == owner, case .native(let active?) = owner.target else { return }
+        let key = Self.rewindPrefix + active.profileID.uuidString
+        VortXSyncManager.suppressHousekeeping { [defaults] in
+            if enabled { defaults.set(owner.stamp, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        revision &+= 1
     }
 
     func postPlayEnabled(for owner: Viewer) -> Bool {

@@ -13,7 +13,7 @@ struct PlayerBrowsePolicy {
         var title: String? = nil
     }
 
-    enum Row: String, Hashable { case episodes, navigator, seasons, collection, related }
+    enum Row: String, Hashable { case mini, episodes, navigator, seasons, home, collection, related }
 
     struct Appearance {
         let reduceMotion: Bool
@@ -281,7 +281,7 @@ struct PlayerBrowsePolicy {
         if let cell, cell.row == .episodes, !episodes.indices.contains(cell.index) { return }
         if let cell, cell.row == .seasons, !seasons.indices.contains(cell.index) { return }
         if !seed { navigated = true }
-        if let cell, cell.row == .collection || cell.row == .related { titlePositions[cell.row] = cell.index }
+        if let cell, cell.row == .collection || cell.row == .related || cell.row == .home { titlePositions[cell.row] = cell.index }
         if let cell, cell.row == .episodes {
             if !navigation.filtered { activeSeason = episodes[cell.index].season }
             episodeStart = cell.index
@@ -438,7 +438,7 @@ struct PlayerBrowsePolicy {
         case .seasons:
             guard seasons.count > 1, let index = seasons.firstIndex(of: previous.seasons[cell.index]) else { return false }
             focus(Cell(row: .seasons, index: index))
-        case .related, .collection:
+        case .mini, .home, .related, .collection:
             // The menu retains the exact ordered title lists for the refreshed drawer.
             focus(cell)
         }

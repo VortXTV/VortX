@@ -94,6 +94,7 @@ internal data class CaptionLooks(
     val lockPosition: Boolean = false,
     val lockSize: Boolean = false,
     val hasFont: Boolean = false,
+    val captionsOnRewind: Boolean = false,
 ) {
     fun withoutFont(): CaptionLooks {
         fun SubtitleStyle.clearFont() = copy(adjustments = adjustments.copy(localFont = false))
@@ -119,6 +120,7 @@ internal data class CaptionLooks(
             put("named", JSONArray().apply {
                 named.take(CAPTION_PRESET_LIMIT).forEach { put(JSONObject().put("name", it.name).put("style", encodeLook(it.style))) }
             })
+            if (captionsOnRewind) put("captionsOnRewind", true)
             put("lockPosition", lockPosition).put("lockSize", lockSize).put("hasFont", hasFont)
         }.toString()
     }
@@ -149,7 +151,8 @@ internal data class CaptionLooks(
                 }
             }
             val result = CaptionLooks(active, slot(obj.optJSONObject("first")), slot(obj.optJSONObject("second")), named,
-                obj.opt("lockPosition") == true, obj.opt("lockSize") == true, obj.opt("hasFont") == true)
+                obj.opt("lockPosition") == true, obj.opt("lockSize") == true, obj.opt("hasFont") == true,
+                obj.opt("captionsOnRewind") == true)
             return if (result.hasFont) result else result.withoutFont()
         }
     }
@@ -199,10 +202,10 @@ internal fun captionFile(context: Context): SharedPreferences =
 internal fun SharedPreferences.captionLooks(viewer: CaptionViewer?): CaptionLooks {
     if (viewer == null) return CaptionLooks()
     val saved = CaptionLooks.read(runCatching { getString(viewer.key, null) }.getOrNull())
-    if (!saved.hasFont && saved.named.isEmpty()) return saved
+    if (!saved.hasFont && saved.named.isEmpty() && !saved.captionsOnRewind) return saved
     val marker = runCatching { getString(SCOPE_PREFIX + viewer.key, null) }.getOrNull()
     return if (viewer.personal && (viewer.binding == null || marker?.substringAfter('.') == viewer.binding)) saved
-        else saved.withoutFont().copy(named = emptyList())
+        else saved.withoutFont().copy(named = emptyList(), captionsOnRewind = false)
 }
 
 // The legacy profile digest cannot be reversed on a cold roster refresh. Record an opaque account
@@ -222,8 +225,8 @@ private fun forgetLookKey(file: SharedPreferences, key: String, root: File?, per
         file.edit().remove(key).remove(episodeEndKey(key)).remove(SCOPE_PREFIX + key).apply()
     } else {
         val saved = CaptionLooks.read(runCatching { file.getString(key, null) }.getOrNull())
-        if (saved.hasFont || saved.named.isNotEmpty()) {
-            file.edit().putString(key, saved.withoutFont().copy(named = emptyList()).encode()).apply()
+        if (saved.hasFont || saved.named.isNotEmpty() || saved.captionsOnRewind) {
+            file.edit().putString(key, saved.withoutFont().copy(named = emptyList(), captionsOnRewind = false).encode()).apply()
         }
     }
 }

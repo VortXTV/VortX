@@ -62,6 +62,7 @@ internal class EngineSessionPlayer(
     private val setUserPlaying: (Boolean) -> Unit,
     private val onUserSeek: () -> Unit,
     looper: Looper,
+    private val rewindInput: RewindInput,
 ) : SimpleBasePlayer(looper) {
 
     /// The playback speed the chrome last applied (the engine does not republish it). Feeds the
@@ -153,7 +154,11 @@ internal class EngineSessionPlayer(
         onUserSeek()
         // TIME_UNSET is "the default position" (a seek-to-start class command); everything else is
         // an absolute target, which the engine clamps against its own duration.
-        engine.seekTo(if (positionMs == C.TIME_UNSET) 0L else positionMs.coerceAtLeast(0L))
+        val target = if (positionMs == C.TIME_UNSET) 0L else positionMs.coerceAtLeast(0L)
+        if (positionMs != C.TIME_UNSET && positionMs >= 0L &&
+            (seekCommand == Player.COMMAND_SEEK_BACK || seekCommand == Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
+            rewindInput.manual { engine.seekTo(target) }
+        } else engine.seekTo(target)
         return Futures.immediateVoidFuture()
     }
 
@@ -243,13 +248,14 @@ internal fun PlayerMediaSessionEffect(
     speed: Float,
     setUserPlaying: (Boolean) -> Unit,
     onUserSeek: () -> Unit,
+    rewindInput: RewindInput,
 ) {
     if (playable.privateSession != null) return
     val context = LocalContext.current
     val currentSpeed by rememberUpdatedState(speed)
-    DisposableEffect(engine, playable.url) {
+    DisposableEffect(engine, playable.url, rewindInput) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        val player = EngineSessionPlayer(engine, playable, setUserPlaying, onUserSeek, Looper.getMainLooper())
+        val player = EngineSessionPlayer(engine, playable, setUserPlaying, onUserSeek, Looper.getMainLooper(), rewindInput)
         // Fail-soft: a session build failure (an OEM MediaSessionManager quirk) must never take
         // playback down with it; the player simply runs session-less, as it did before this file.
         val session = runCatching {

@@ -118,6 +118,7 @@ import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.vortxMenuChoice
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.viewerCanvas
 import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.DetailNavigationFence
@@ -330,8 +331,7 @@ fun TvDetailScreen(
         }
     }
 
-    val colors = VortXTheme.colors
-    Box(modifier = modifier.fillMaxSize().background(colors.canvas)) {
+    Box(modifier = modifier.fillMaxSize().viewerCanvas(tv = true)) {
         if (onPlayDownloaded != null && downloads.isNotEmpty() && downloadDetail == null &&
             !viewModel.choosingDownloadSource && downloadAvailability.allowsMetadataFallback) {
             val localFocus = remember { FocusRequester() }
@@ -816,6 +816,9 @@ private fun TvDetailContent(
                 viewModel.bestSource()?.let(torrentLabel)?.let { route ->
                     Text(route, style = VortXTheme.type.label)
                 }
+                val trackerSelection = selectedEpisodeId
+                val trackerCurrent = { !playbackPending && !openingDownload &&
+                    viewModel.canReadTraktComments(detail, trackerSelection) }
                 // Keep the primary Watch CTA in its own fixed row. Secondary actions can outgrow the
                 // standard 52% TV pane, so they live in a focus-aware LazyRow that D-pad scrolls instead
                 // of clipping the trailing Save/Watchlist actions off-screen.
@@ -837,13 +840,16 @@ private fun TvDetailContent(
                     if (viewModel.titleActionsAllowed) item {
                         TraktManualCheckInAction(
                             detail = detail,
-                            primaryEpisode = viewModel.primaryEpisode()?.first,
-                            resolving = playback is Playback.Resolving,
-                            tv = true,
+                            primaryEpisode = if (trackerSelection == null) viewModel.primaryEpisode()?.first
+                                else detail.videos.singleOrNull { it.id == trackerSelection },
+                            resolving = playback is Playback.Resolving, tv = true, routeCurrent = trackerCurrent,
                         )
                     }
                     if (viewModel.titleActionsAllowed) item {
-                        TraktRatingAction(detail = detail, resolving = playback is Playback.Resolving, tv = true)
+                        Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                            TraktRatingAction(detail = detail, resolving = playback is Playback.Resolving, tv = true,
+                                selected = trackerSelection, routeCurrent = trackerCurrent)
+                        }
                     }
                     if (!playbackPending && !openingDownload && !resolving) item(key = "trip-review") {
                         com.vortx.android.ui.library.TripDetailButton(
@@ -864,11 +870,9 @@ private fun TvDetailContent(
                         }
                     }
                     if (viewModel.titleActionsAllowed) item {
-                        TvFilterChip(
-                            label = if (detail.libraryItem?.savedToLibrary == true) "Saved" else "Save",
-                            selected = detail.libraryItem?.savedToLibrary == true,
-                            onClick = viewModel::toggleLibrary,
-                            modifier = saveModifier,
+                        com.vortx.android.ui.components.TrackerLibraryAction(
+                            detail, detail.libraryItem?.savedToLibrary == true, tv = true,
+                            onToggle = viewModel::toggleLibrary, current = trackerCurrent, modifier = saveModifier,
                         )
                     }
                     if (seriesAction != null) item {
@@ -1120,8 +1124,13 @@ private fun TvDetailContent(
                             val markThrough = if (viewModel.titleActionsAllowed && !playbackPending && !openingDownload) {
                                 rememberEpisodePrefixAction(viewModel, detail, visit, episodeViewer, tv = true, ::visitCurrent)
                             } else null
+                            val numbering = com.vortx.android.ui.episodes.rememberEpisodeOrderAccess(
+                                viewModel, detail, advisoryViewer, partyRoom,
+                                viewModel.titleActionsAllowed && !playbackPending && !openingDownload,
+                            )
                             TvSeasonEpisodeSection(
                                 catalogId = catalogId,
+                                numbering = numbering,
                                 episodeChoices = episodeChoices,
                                 onEditEpisodes = onQueueInteraction,
                                 detail = detail,

@@ -135,7 +135,9 @@ enum SettingsSearchSection: CaseIterable, Hashable {
                               "external engine", "use a mac", "mac as engine", "engine host",
                               "seek anywhere", "pair a mac"]
         case .tabBar: return ["tab", "discover tab", "live tv tab", "library tab", "search tab"]
-        case .appearance: return ["watch party", "party chat", "invitations", "accent", "background", "oled", "app language", "language",
+        case .appearance: return ["simple view and layout", "simple mode", "typeface", "interface font",
+                                  "comfortable sizing", "background gradient", "extra tv edge space",
+                                  "watch party", "party chat", "invitations", "accent", "background", "oled", "app language", "language",
                                   "cinematic catalog cards", "hide poster labels", "poster style",
                                   "collections on home", "collections on discover", "refresh collections",
                                   "streaming services", "discover & region", "budget & box office", "spoiler",
@@ -151,7 +153,8 @@ enum SettingsSearchSection: CaseIterable, Hashable {
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
         case .backup: return ["backup", "restore", "export library", "import library"]
-        case .about: return ["version", "player", "what's new", "update", "libmpv", "mpvkit", "watch stats", "history calendar", "watch history", "viewing history"]
+        case .about: return ["version", "player", "what's new", "update notices", "stable only", "include betas",
+                             "review update", "release notes", "libmpv", "mpvkit", "watch stats", "history calendar", "watch history", "viewing history"]
         }
     }
 }

@@ -44,30 +44,6 @@ private final class FakePictureInPictureController {
     }
 }
 
-private struct PictureInPictureOwnershipProjection {
-    private(set) var controllerIdentifier: String? = "stable-layer-controller"
-    private(set) var controllerGeneration: UInt64 = 17
-    private(set) var currentItemIdentifier: String? = "series:s1e10"
-    private(set) var observedNilCurrentItem = false
-
-    mutating func apply(
-        _ event: AVPlayerPictureInPictureOwnershipEvent,
-        replacementItemIdentifier: String? = nil
-    ) {
-        if event.invalidatesController {
-            controllerIdentifier = nil
-            controllerGeneration &+= 1
-        }
-        if event.clearsCurrentItemBeforeAttach {
-            currentItemIdentifier = nil
-            observedNilCurrentItem = true
-        }
-        if let replacementItemIdentifier {
-            currentItemIdentifier = replacementItemIdentifier
-        }
-    }
-}
-
 private func sourceText(_ relativePath: String) -> String? {
     let appRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -145,46 +121,26 @@ private func testRepeatedToggle() {
 }
 
 private func testItemReplacementLifetime() {
-    var active = PictureInPictureOwnershipProjection()
-    active.apply(
-        .itemReplacement(isActive: true, isTransitioning: false),
-        replacementItemIdentifier: "series:s2e1")
-    check("item replacement: active PiP retains its controller",
-          active.controllerIdentifier == "stable-layer-controller")
-    check("item replacement: active PiP retains its controller generation",
-          active.controllerGeneration == 17)
-    check("item replacement: active PiP never observes a nil current item",
-          !active.observedNilCurrentItem && active.currentItemIdentifier == "series:s2e1")
-
-    var transitioning = PictureInPictureOwnershipProjection()
-    transitioning.apply(
-        .itemReplacement(isActive: false, isTransitioning: true),
-        replacementItemIdentifier: "source:replacement")
-    check("item replacement: transitioning PiP retains its controller and non-nil item",
-          transitioning.controllerIdentifier == "stable-layer-controller"
-            && transitioning.controllerGeneration == 17
-            && !transitioning.observedNilCurrentItem
-            && transitioning.currentItemIdentifier == "source:replacement")
-
-    var inactive = PictureInPictureOwnershipProjection()
-    inactive.apply(
-        .itemReplacement(isActive: false, isTransitioning: false),
-        replacementItemIdentifier: "inactive:replacement")
-    check("item replacement: inactive PiP retains controller identity across early item retirement",
-          inactive.controllerIdentifier == "stable-layer-controller"
-            && inactive.controllerGeneration == 17
-            && inactive.observedNilCurrentItem
-            && inactive.currentItemIdentifier == "inactive:replacement")
-
-    var stopped = PictureInPictureOwnershipProjection()
-    stopped.apply(.engineStop)
-    check("engine stop: PiP controller is invalidated",
-          stopped.controllerIdentifier == nil && stopped.controllerGeneration == 18)
-
-    var replacedLayer = PictureInPictureOwnershipProjection()
-    replacedLayer.apply(.layerReplacement)
-    check("layer replacement: PiP controller is invalidated",
-          replacedLayer.controllerIdentifier == nil && replacedLayer.controllerGeneration == 18)
+    for active in [false, true] {
+        var state = AVPlayerPictureInPictureState()
+        let generation = state.attach(supported: true, possible: true, active: false)
+        check("item replacement: explicit entry", state.requestStart() == .start(generation))
+        if active {
+            check("item replacement: enter active presentation",
+                  state.didStart(possible: true, active: true, generation: generation))
+        }
+        let event = AVPlayerPictureInPictureOwnershipEvent.itemReplacement(
+            isActive: state.isActive, isTransitioning: state.isTransitioning)
+        if event.invalidatesController { state.invalidate() }
+        check("item replacement: active and pending presentations retire",
+              state.generation != generation && !state.isActive && !state.isTransitioning)
+        check("item replacement: pending PiP cannot land over a new source",
+              !state.didStart(possible: true, active: true, generation: generation) && !state.isActive)
+    }
+    check("item replacement: idle layers can remain bound without starting playback",
+          !AVPlayerPictureInPictureOwnershipEvent.itemReplacement(isActive: false, isTransitioning: false).invalidatesController)
+    check("engine stop: PiP controller is invalidated", AVPlayerPictureInPictureOwnershipEvent.engineStop.invalidatesController)
+    check("layer replacement: PiP controller is invalidated", AVPlayerPictureInPictureOwnershipEvent.layerReplacement.invalidatesController)
 }
 
 private func testHostileFakeTrace() {
@@ -283,8 +239,8 @@ private func testSourceContracts() {
 
     check("engine source: unsupported devices fail closed",
           engine.contains("AVPictureInPictureController.isPictureInPictureSupported()"))
-    check("engine source: automatic inline PiP is enabled",
-          engine.contains("canStartPictureInPictureAutomaticallyFromInline = true"))
+    check("engine source: backgrounding never requests inline PiP",
+          engine.contains("canStartPictureInPictureAutomaticallyFromInline = false"))
     check("engine source: background playback policy is explicit",
           engine.contains("audiovisualBackgroundPlaybackPolicy"))
     check("engine source: start action is exposed",
@@ -361,18 +317,13 @@ private func testSourceContracts() {
         in: engine,
         from: "func loadFile(_ url: URL",
         to: "private func pendingLoadIsCurrent") ?? ""
-    check("engine source: item replacement does not reset the PiP controller",
-          loadFile.contains("AVPlayerPictureInPictureOwnershipEvent.itemReplacement")
-            && !loadFile.contains("resetPictureInPictureController"))
-    check("engine source: active PiP replacement avoids the nil-currentItem gap",
-          containsInOrder(loadFile, [
-            "if pictureInPictureReplacement.clearsCurrentItemBeforeAttach {",
-            "replaceContributionPlayerItem(with: nil)",
-            "}"
-          ]) && containsInOrder(engine, [
-            "private func replaceContributionPlayerItem(with replacement: AVPlayerItem?)",
-            "player.replaceCurrentItem(with: replacement)"
-          ]) && !loadFile.contains("player.replaceCurrentItem(with: nil)"))
+    check("engine source: all physical item changes retire a floating presentation",
+          containsInOrder(engine, ["private func advanceContributionItemGeneration()",
+              "resetPictureInPictureController(for: .itemReplacement(", "itemGeneration &+= 1"]))
+    check("engine source: a new source never retains the previous player's item",
+          containsInOrder(loadFile, ["advanceContributionItemGeneration()", "player.pause()",
+              "replaceContributionPlayerItem(with: nil)"]) && !loadFile.contains("player.replaceCurrentItem(with: nil)"))
+    check("engine source: reattach a settled layer without invoking start", engine.contains("reconcileInlinePictureInPicture()"))
     let stop = section(in: engine, from: "func stop()", to: "func setOrientation") ?? ""
     check("engine source: engine stop still resets the PiP controller",
           stop.contains("resetPictureInPictureController(for: .engineStop)"))

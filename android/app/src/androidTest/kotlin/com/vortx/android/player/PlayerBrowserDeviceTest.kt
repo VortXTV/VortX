@@ -60,6 +60,7 @@ class PlayerBrowserDeviceTest {
         reducedMotion: Boolean = false,
         rtl: Boolean = false,
         filters: EpisodeChoiceSnapshot? = null,
+        mini: PlayerMini? = null,
         episodeAccess: () -> Any? = { ProfileStore.shared.preparedPlaybackChanges.value },
     ) {
         val detail = if (movie) show.copy(type = MediaType.MOVIE, videos = emptyList()) else show
@@ -73,7 +74,7 @@ class PlayerBrowserDeviceTest {
                     detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else episodes, extras, emptyMap(),
                     null, true, tv, Color.Yellow, { admitted }, { played = it.id }, { opened = it.id },
                     { closing = true; showing = false }, order, landscape = landscape,
-                    episodeAccess = episodeAccess, filters = filters,
+                    episodeAccess = episodeAccess, filters = filters, mini = mini,
                 )
             }
         }
@@ -117,6 +118,40 @@ class PlayerBrowserDeviceTest {
         compose.onNode(isFocused()).assertIsDisplayed()
         compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
         compose.runOnIdle { assertEquals("browse", opened) }
+    }
+
+    private fun dock(actions: MutableList<MiniAction>) = PlayerMini(
+        requireNotNull(miniPlayerLayout(300, 360)),
+        MiniPlayerVisit({ admitted }, { actions.add(MiniAction.TOGGLE) },
+            { actions.add(MiniAction.RESTORE) }, { actions.add(MiniAction.CLOSE) }),
+        paused = true,
+    )
+
+    @Test fun miniTouchRestoresWithoutStartingAPausedTitle() {
+        val actions = mutableListOf<MiniAction>()
+        mount(mini = dock(actions), reducedMotion = true)
+        compose.onNodeWithContentDescription("Play").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Close player").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Restore player").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(listOf(MiniAction.RESTORE), actions); assertNull(played) }
+    }
+
+    @Test fun remoteCanToggleAndCloseTheMiniPlayerWithoutSelectingAnEpisode() {
+        val actions = mutableListOf<MiniAction>()
+        mount(tv = true, mini = dock(actions), reducedMotion = true)
+        press(Key.DirectionUp)
+        compose.onNodeWithContentDescription("Restore player").assertIsSelected()
+        press(Key.DirectionLeft)
+        press(Key.DirectionCenter)
+        press(Key.DirectionRight)
+        press(Key.DirectionRight)
+        compose.onNodeWithContentDescription("Close player").assertIsSelected()
+        press(Key.DirectionCenter)
+        compose.runOnIdle {
+            assertEquals(listOf(MiniAction.TOGGLE, MiniAction.CLOSE), actions)
+            assertNull(played)
+            assertNull(opened)
+        }
     }
 
     @Test fun finaleCanLeadTheRowAndStillMoveBack() {

@@ -13,10 +13,20 @@ export interface OfflineItem {
   unavailable?: true;
   expected?: number;
   removed?: true;
+  match?: { current: string | null; undo?: string | null };
 }
-interface Copy extends Omit<OfflineItem, "position"> { file: Blob; scope: string }
+interface Copy extends Omit<OfflineItem, "position" | "match"> { file: Blob; scope: string }
+export type OfflineReview = import("./managedMedia").MediaReview | { state: "Changed"; verified: 0 };
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const validId = /^[a-f0-9]{64}$/;
+// Keep the association separate from both the original Blob and its resume
+// position. The entire store already follows this viewer's private file slot.
+const linkKey = (id: string) => "match." + id;
+function association(match: OfflineItem["match"]) {
+  const key = (v: unknown) => v === null || (typeof v === "string" && validId.test(v));
+  if (!match || !key(match.current) || (match.undo !== undefined && !key(match.undo))) return {};
+  return { match: match.undo === undefined ? { current: match.current } : { current: match.current, undo: match.undo } };
+}
 const failed = (): never => { throw new Error("unavailable"); };
 function check(signal?: AbortSignal) {
   if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
@@ -237,7 +247,7 @@ export function offlineInventory(viewer: OfflineViewer) {
       };
     });
   }
-  function receipt(row: Copy, place: number, listing = false): OfflineItem {
+  function receipt(row: Copy, place: number, listing = false, link?: OfflineItem["match"]): OfflineItem {
     const {id, title, bytes, duration, savedAt} = row;
     if (row.scope !== scope || typeof id !== "string" || !validId.test(id) ||
         ("removed" in row && row.removed !== true) || (!listing && row.removed)) failed();
@@ -247,11 +257,71 @@ export function offlineInventory(viewer: OfflineViewer) {
         !Number.isSafeInteger(bytes) || bytes <= 0 || !Number.isFinite(duration) || duration <= 0 ||
         !Number.isSafeInteger(savedAt) || !Number.isFinite(new Date(savedAt).getTime())) {
       if (!listing) failed();
-      return { id, title: "Unavailable video", bytes: row.file instanceof Blob ? row.file.size : 0,
+      return { id, title: videoTitle(title), bytes: row.file instanceof Blob ? row.file.size : 0,
         duration: 0, savedAt: Number.isSafeInteger(savedAt) ? savedAt : 0, position: 0, unavailable: true,
-        expected: Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0, ...removed };
+        expected: Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0, ...removed, ...association(link) };
     }
-    return {id, title, bytes, duration, savedAt, position: position(place, duration), ...removed};
+    return {id, title, bytes, duration, savedAt, position: position(place, duration), ...removed, ...association(link)};
+  }
+
+  function readCopy(id: string, signal: AbortSignal, listing = false) {
+    guard(signal);
+    if (!validId.test(id)) failed();
+    return transaction<{ item: OfflineItem; file: Blob }>(false, (files, places, done) => {
+      const copy = files.get(id), seek = places.get(id), link = places.get(linkKey(id));
+      link.onsuccess = () => {
+        try {
+          const row: Copy = copy.result;
+          const item = receipt(row, seek.result, listing, link.result);
+          if (item.id !== id) failed();
+          done({ item, file: row.file });
+        } catch { files.transaction.abort(); }
+      };
+    }, signal);
+  }
+
+  // Re-read the exact selected receipt in the same transaction as the edit.
+  function edit(files: IDBObjectStore, places: IDBObjectStore, item: OfflineItem, signal: AbortSignal | undefined,
+    change: (row: Copy) => void) {
+    const copy = files.get(item.id), seek = places.get(item.id), link = places.get(linkKey(item.id));
+    link.onsuccess = () => {
+      try {
+        guard(signal);
+        const row: Copy = copy.result;
+        if (JSON.stringify(receipt(row, seek.result, true, link.result)) !== JSON.stringify(item)) failed();
+        change(row);
+      } catch { files.transaction.abort(); }
+    };
+  }
+
+  async function reviewCopy(item: OfflineItem, signal: AbortSignal) {
+    if (item.removed) failed();
+    const actual = await readCopy(item.id, signal, true);
+    guard(signal);
+    if (JSON.stringify(actual.item) !== JSON.stringify(item)) failed();
+    if (item.unavailable) return item.bytes ? "Incomplete" : "Missing";
+    const id = await fingerprint(actual.file, () => guard(signal));
+    guard(signal);
+    if (id !== item.id) return "Changed";
+    await checkMP4(actual.file, signal);
+    guard(signal);
+    return "Verified";
+  }
+
+  async function prepare(input: Blob, signal: AbortSignal, observed?: Picture) {
+    const live = () => guard(signal);
+    live();
+    if (!(input instanceof Blob) || !/^(?:video\/(?:mp4|x-m4v))?$/i.test(input.type)) failed();
+    await capacity(input.size);
+    live();
+    // Do not structured-clone a File: that also saves its original name.
+    const file = input.slice(0, input.size, "video/mp4");
+    await checkMP4(file, signal);
+    live();
+    const duration = await playable(file, signal, observed);
+    const id = await fingerprint(file, live);
+    live();
+    return { file, id, duration };
   }
 
   // The slot is opaque. One shared lock covers a local reader until playback
@@ -286,32 +356,29 @@ export function offlineInventory(viewer: OfflineViewer) {
     async list(includeRemoved = false): Promise<OfflineItem[]> {
       guard();
       if (!slot) return [];
-      const rows = await transaction<[Copy, number][]>(false, (files, places, done) => {
-        const result: [Copy, number][] = [];
+      const rows = await transaction<OfflineItem[]>(false, (files, places, done) => {
+        const result: OfflineItem[] = [];
         const cursor = files.openCursor();
         cursor.onsuccess = () => {
           const row = cursor.result;
           if (!row) return done(result);
-          const read = places.get(row.primaryKey);
-          read.onsuccess = () => { result.push([row.value, read.result]); row.continue(); };
+          const read = places.get(row.primaryKey), link = places.get(linkKey(String(row.primaryKey)));
+          link.onsuccess = () => {
+            try {
+              if (row.value.id !== row.primaryKey) failed();
+              result.push(receipt(row.value, read.result, true, link.result));
+              row.continue();
+            } catch { files.transaction.abort(); }
+          };
         };
       });
       guard();
-      return rows.map(([file, place]) => receipt(file, place, true)).filter(row => includeRemoved || !row.removed)
+      return rows.filter(row => includeRemoved || !row.removed)
         .sort((a, b) => b.savedAt - a.savedAt);
     },
     async save(input: Blob, label: string, start: number, signal: AbortSignal, observed?: Picture) {
       const live = () => guard(signal);
-      live();
-      if (!(input instanceof Blob) || !/^(?:video\/(?:mp4|x-m4v))?$/i.test(input.type)) failed();
-      await capacity(input.size);
-      live();
-      // Do not structured-clone a File: that also saves its original name.
-      const file = input.slice(0, input.size, "video/mp4");
-      await checkMP4(file, signal);
-      live();
-      const duration = await playable(file, signal, observed);
-      const id = await fingerprint(file, live);
+      const { file, id, duration } = await prepare(input, signal, observed);
       live();
       const copy: Copy = {scope, id, file, bytes:file.size, title:videoTitle(label), duration, savedAt:Date.now()};
       if (slot === null) {
@@ -319,46 +386,74 @@ export function offlineInventory(viewer: OfflineViewer) {
         localStorage.setItem(key, next);
         slot = next;
       }
-      const write = () => transaction<void>(true, (files, places) => {
-        const previous = files.get(id);
-        previous.onsuccess = () => {
+      const write = () => transaction<OfflineItem>(true, (files, places, done) => {
+        const previous = files.get(id), seek = places.get(id), link = places.get(linkKey(id));
+        link.onsuccess = () => {
           try {
             live();
             if (previous.result) {
               if (!navigator.locks?.request || previous.result.scope !== scope || previous.result.removed) failed();
-            } else places.put(position(start, duration), id);
+              done(receipt(copy, seek.result, false, link.result));
+            } else {
+              places.delete(linkKey(id));
+              places.put(position(start, duration), id);
+              done(receipt(copy, start));
+            }
             files.put(copy);
           } catch { files.transaction.abort(); }
         };
       }, signal);
-      await (typeof navigator.locks?.request === "function" ? exclusive(write) : write());
+      const item = await (typeof navigator.locks?.request === "function" ? exclusive(write) : write());
       live();
-      return receipt(copy, start);
+      return item;
     },
     async open(id: string, signal: AbortSignal) {
+      const opened = await readCopy(id, signal);
+      if (await fingerprint(opened.file, () => guard(signal)) !== id) failed();
+      await checkMP4(opened.file, signal);
       guard(signal);
-      if (!validId.test(id)) failed();
-      const [row, place] = await transaction<[Copy, number]>(false, (files, places, done) => {
-        const copy = files.get(id), seek = places.get(id);
-        seek.onsuccess = () => done([copy.result, seek.result]);
-      }, signal);
-      const item = receipt(row, place);
-      if (item.id !== id || await fingerprint(row.file, () => guard(signal)) !== id) failed();
-      await checkMP4(row.file, signal);
-      guard(signal);
-      return {item, file:row.file};
+      return opened;
     },
-    async inspect(item: OfflineItem, signal: AbortSignal): Promise<import("./managedMedia").MediaReview> {
+    reviewCopy,
+    async relink(item: OfflineItem, choice: string | null, valid: (key: string) => boolean, signal: AbortSignal) {
+      const current = item.match?.current ?? null;
+      const next = choice === "undo" ? item.match?.undo : choice;
+      if (next === undefined || next === current || (next !== null && !validId.test(next))) failed();
+      await exclusive(async () => {
+        if (await reviewCopy(item, signal) !== "Verified") failed();
+        await transaction<void>(true, (files, places) => edit(files, places, item, signal, () => {
+          // A listing can be replaced during a long fingerprint check.
+          if (next && !valid(next)) failed();
+          guard(signal);
+          if (choice === "undo" && !next) places.delete(linkKey(item.id));
+          else places.put(choice === "undo" ? { current: next } : { current: next, undo: current }, linkKey(item.id));
+        }), signal);
+      });
+    },
+    async reconnect(item: OfflineItem, input: File, signal: AbortSignal) {
+      guard(signal);
+      if (item.removed || !validId.test(item.id) || !/\.(?:mp4|m4v)$/i.test(input.name)) failed();
+      const { file, id, duration } = await prepare(input, signal);
+      if (id !== item.id) failed();
+      await exclusive(async () => {
+        if (await reviewCopy(item, signal) === "Verified") failed();
+        await transaction<void>(true, (files, places) => edit(files, places, item, signal, row => {
+          const restored: Copy = { scope, id, file, bytes: file.size, duration,
+            title: videoTitle(row.title), savedAt: Date.now() };
+          files.put(restored);
+        }), signal);
+      });
+    },
+    async inspect(item: OfflineItem, signal: AbortSignal): Promise<OfflineReview> {
       guard(signal);
       if (item.removed) failed();
-      if (item.unavailable) return { state: item.bytes ? "Partial" : "Missing", verified: 0 };
       try {
-        const opened = await this.open(item.id, signal);
-        if (opened.item.savedAt !== item.savedAt || opened.item.bytes !== item.bytes) return { state: "Unchecked", verified: 0 };
-        return { state: "Complete", verified: opened.file.size };
-      } catch (error) {
+        const state = await reviewCopy(item, signal);
+        if (state === "Verified") return { state: "Complete", verified: item.bytes };
+        return { state: state === "Incomplete" ? "Partial" : state, verified: 0 };
+      } catch {
         guard(signal);
-        return { state: error instanceof Error && error.message === "unavailable" ? "Partial" : "Unchecked", verified: 0 };
+        return { state: "Unchecked", verified: 0 };
       }
     },
     async resume(item: OfflineItem, seconds: number) {
@@ -379,22 +474,14 @@ export function offlineInventory(viewer: OfflineViewer) {
       // Compare the exact confirmed rows in the same transaction. A later save
       // or a changed position invalidates the request, including Remove all.
       await exclusive(() => transaction<void>(true, (files, places) => {
-        for (const item of items) {
-          const copy = files.get(item.id), seek = places.get(item.id);
-          seek.onsuccess = () => {
-            try {
-              guard(signal);
-              const row: Copy = copy.result;
-              if (JSON.stringify(receipt(row, seek.result, true)) !== JSON.stringify(item)) failed();
-              if (action === "purge") { files.delete(item.id); places.delete(item.id); }
-              else {
-                if (action === "restore") delete row.removed;
-                else row.removed = true;
-                files.put(row);
-              }
-            } catch { files.transaction.abort(); }
-          };
-        }
+        for (const item of items) edit(files, places, item, signal, row => {
+          if (action === "purge") { files.delete(item.id); places.delete(item.id); places.delete(linkKey(item.id)); }
+          else {
+            if (action === "restore") delete row.removed;
+            else row.removed = true;
+            files.put(row);
+          }
+        });
       }, signal));
     },
   };

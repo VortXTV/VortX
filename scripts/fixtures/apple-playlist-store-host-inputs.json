@@ -4,23 +4,23 @@
   "inputs": [
     {
       "path": "app/SourcesShared/SavedPlaylistStore.swift",
-      "sha256": "c9a7cd938c4560187c8c0866a5a01d3584349e94190230cfe3b8c2a2ba34eb2f"
+      "sha256": "a01cd5308acd12f566b04580be4d5cc7a22724b9d7a0fdfe9417d5ca29d21521"
     },
     {
       "path": "app/SourcesShared/PlaybackTitleQueuePolicy.swift",
-      "sha256": "5b185a359445777197c4501140860547e4dcbd63e98ed53ba910e1631e989269"
+      "sha256": "901d817a050296a493d1355b4bdc0746e4b1961483479b8ad48b1c4f3658f3e1"
     },
     {
       "path": "app/SourcesShared/VortxNativeHostFieldMutation.swift",
-      "sha256": "feb86e7d098152265abc05273a2091bd76666808f7a87c8b08c9c5f2961edb9e"
+      "sha256": "7ede1f2c563c2b0fa0a6db3b55b4058a06f2eb8fc2fe1f22ed74f48019685a3d"
     },
     {
       "path": "app/SourcesShared/VortxNativePlaylist.swift",
-      "sha256": "03776e435d442eab3a98d1b8265d9b02d51ec3cb8d9db95762297340575d7c4d"
+      "sha256": "bda88843e04c448c847f6997af04added424a50d170b9727221b6ecede8de80b"
     },
     {
       "path": "app/SourcesShared/OwnerHistoryExactJSON.swift",
-      "sha256": "84a6a4db137a134ce282e10347ac3537e9591af45adab93cc5efb11727d18c9d"
+      "sha256": "99e2603007239ab4227a99332a97bfddc03c828e16530369f23d89276e89dfab"
     },
     {
       "path": "app/SourcesShared/NativePlaylistCloudReceiptLedger.swift",
@@ -32,7 +32,7 @@
     },
     {
       "path": "app/SourcesShared/VortxResourceBridge.swift",
-      "sha256": "0d3f7301a39b74cddd9d5cd81fd630ff0c96147b9034659a04fda5f5ad5b29f0"
+      "sha256": "2763dd1e7016d434ae0a950aee64b19e0b1904dafcbd4264982747f9882cf79d"
     },
     {
       "path": "app/SourcesShared/VortxNativeRuntime.swift",
@@ -40,7 +40,7 @@
     },
     {
       "path": "app/SourcesShared/VortxNativeHostPreferences.swift",
-      "sha256": "349465f712a20524dc2265a26c35fe1eb72ef10388fd1f0bdffa55304f5cb876"
+      "sha256": "54f14f331683756b90f6bd626b0a2423690e5e65f23f68f75bce1f754e5fd36a"
     }
   ],
   "definitions": [
@@ -49,8 +49,8 @@
       "source": "app/SourcesShared/VortxResourceBridge.swift",
       "start": "indirect enum VortxJSON: Codable, Equatable, Sendable {\n",
       "end": "\nstruct VortxResourceRequest:",
-      "sha256": "3f1287e06138d05ee6e9ebaadeb5e55b8c6c70035f476535b1574f266ecb573b",
-      "bytes": 1683
+      "sha256": "756e7217ea775f296d43c47aec0720e71f171f6a38daa76f4c49590bc29b7134",
+      "bytes": 2176
     },
     {
       "name": "VortxNativeError",
@@ -63,9 +63,9 @@
     {
       "name": "maxClock",
       "source": "app/SourcesShared/VortxNativeHostPreferences.swift",
-      "literal": "    static let maxClock: UInt64 = 9_007_199_254_740_991\n",
-      "sha256": "7332cfbe805f26cf3138dac7348a3e9b189b0b9d84dc0386c42fc62cfc6776d1",
-      "bytes": 56
+      "literal": "    static let maxClock: UInt64 = VortxRawHostRegister.maximumClock\n",
+      "sha256": "7a72995c6227896039b9d45ca8a7b92b5db9ced11ebf178cd6da5c6ebb90dd56",
+      "bytes": 68
     },
     {
       "name": "validActor",
@@ -78,11 +78,11 @@
   "fixtures": [
     {
       "path": "app/Tests/SavedPlaylistStoreHostCollaborators.swift",
-      "sha256": "aefe2d3919dabec2e4e54628d6b6d6d18a3f519410b03c93a244cfe2c7d0e854"
+      "sha256": "0581b68e59ea085eafd9fd11ec8be26e9cddb4c2a19d0ce954bb90b4b14fc066"
     },
     {
       "path": "app/Tests/SavedPlaylistStoreHostTests.swift",
-      "sha256": "50399980054d58670ab762cf698adb2e3b8077560625f37a84987678f1769369"
+      "sha256": "70ea87406baf96e23f0e46e67cf24106579de8584ac19a0daf28f02202851062"
     }
   ]
 }

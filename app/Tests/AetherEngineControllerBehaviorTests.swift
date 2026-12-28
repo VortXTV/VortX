@@ -18,6 +18,7 @@ struct MPVTrack {
     let id: Int; let type: String; let title: String; let lang: String; let selected: Bool; let forced: Bool
     var unavailableReason: String? = nil
     var isAddedSubtitle = false
+    var subtitleCodec: String? = nil
 }
 struct MPVChapter { let title: String; let start: Double }
 enum AudioOutputMode { case automatic }
@@ -697,6 +698,13 @@ enum SubtitleFileFetcher {
             check(!controller.hdrAvailable, "unmeasured format cannot claim HDR")
             fake.videoWidth = 3840; fake.videoHeight = 2160; fake.videoDynamicRange = "pq"
             check(controller.hdrAvailable, "observed PQ presentation enables HDR")
+            fake.subtitleTracks = [["id": 7, "language": "fra", "codec": "hdmv_pgs_subtitle"],
+                                   ["id": 9, "language": "eng", "codec": "xsub"]]
+            fake.activeSubtitleTrackID = 7
+            let captions = controller.tracks(ofType: "sub")
+            check(captions.first?.subtitleCodec == "hdmv_pgs_subtitle" && captions.first?.selected == true &&
+                  captions.last?.unavailableReason != nil && fake.selections.isEmpty,
+                  "inspection carries real subtitle encoding without selecting a blocked track")
             fake.audioTracks = [["id": 2, "language": "eng", "codec": "eac3", "channels": 6]]
             fake.activeAudioTrackID = 2
             let facts = controller.playbackMetadataFacts()

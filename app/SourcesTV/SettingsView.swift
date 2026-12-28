@@ -30,6 +30,8 @@ struct SettingsView: View {
     @State private var serverStatusOwner = StreamingServerConnectionPolicy.StatusOwner()
     /// Empty shows the category landing page. A query searches every section, across all categories.
     @State private var settingsQuery = ""
+    @Environment(\.simpleViewOptions) private var simpleViewOptions
+    @Environment(\.simpleViewVisit) private var simpleViewVisit
     @State private var showAllSettings = false
     @AppStorage(SettingsSectionLayout<TVSettingsCategory>.key) private var sectionLayout = SettingsSectionLayout<TVSettingsCategory>()
     @AppStorage("stremiox.hdrToneMapMode") private var hdrToneMapMode = "auto"   // auto / on / off
@@ -191,6 +193,17 @@ struct SettingsView: View {
                     settingsSearchPage(destination)
                 }
         }
+        .onValueChange(of: simpleViewVisit) { _ in
+            settingsQuery = ""
+            showAllSettings = false
+        }
+        .onValueChange(of: simpleViewOptions.simple) { _ in
+            settingsQuery = ""
+            showAllSettings = false
+        }
+        .onValueChange(of: showAllSettings) { _ in
+            if simpleViewOptions.simple { settingsQuery = "" }
+        }
         .onChange(of: profiles.activeID) { settingsQuery = "" }
         .onChange(of: account.credentialBoundaryGeneration) { settingsQuery = "" }
         .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)) { _ in
@@ -289,12 +302,14 @@ struct SettingsView: View {
             .padding(.vertical, Theme.Space.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
     }
 
     /// Native links keep remote Back and focus restoration on the existing navigation stack.
     private var settingsCategories: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.md) {
+        let sectionLayout = simpleViewOptions.settingsLayout(self.sectionLayout, showingAll: showAllSettings,
+                                                             keep: [.playback, .audioSubtitles])
+        return VStack(alignment: .leading, spacing: Theme.Space.md) {
             ForEach(sectionLayout.sections(showingAll: showAllSettings)) { category in
                 NavigationLink(value: category) {
                     HStack(spacing: Theme.Space.md) {
@@ -305,10 +320,10 @@ struct SettingsView: View {
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
                             Text(category.title)
-                                .font(Theme.Typography.cardTitle)
+                                .font(simpleViewOptions.comfortable ? Theme.Typography.body.bold() : Theme.Typography.cardTitle)
                                 .foregroundStyle(Theme.Palette.textPrimary)
                             Text(category.summary)
-                                .font(Theme.Typography.label)
+                                .font(simpleViewOptions.comfortable ? Theme.Typography.body : Theme.Typography.label)
                                 .foregroundStyle(Theme.Palette.textSecondary)
                         }
                         Spacer(minLength: 0)
@@ -345,7 +360,7 @@ struct SettingsView: View {
             .padding(.vertical, Theme.Space.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
     }
 
     // Keep routing type-erased like section(); avoid a sixteen-case opaque SwiftUI return type.
@@ -437,7 +452,7 @@ struct SettingsView: View {
                 .padding(.horizontal, Theme.Space.screenEdge)
                 .padding(.vertical, Theme.Space.xl)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
     }
 
     /// The focusable search field at the top of Settings. Focusing it opens the tvOS keyboard; typing
@@ -1153,6 +1168,7 @@ struct SettingsView: View {
 
     private var appearanceSection: some View {
         section("Appearance") {
+            SimpleViewLink()
             ContinueWatchingSettingsView()
             WatchPartySettingsToggle()
             ThemeAccentPicker(selection: $theme.accentID).focusSection()
@@ -1883,6 +1899,7 @@ struct SettingsView: View {
                 }
                 .padding(.vertical, Theme.Space.xs)
             }
+            UpdateNoticeSettings(updates: updates)
             Button { updates.checkNow() } label: {
                 Label(updates.isManualCheckInProgress ? "Checking for Updates…" : "Check for Updates",
                       systemImage: updates.isManualCheckInProgress ? "arrow.triangle.2.circlepath" : "arrow.clockwise")

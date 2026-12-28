@@ -629,24 +629,14 @@ struct DetailView: View {
         )
     }
 
-    /// The numeric TMDB id when this page was opened from a TMDB-keyed catalog ("tmdb:123",
-    /// "tmdb:movie:123"). Carried alongside `ratingsImdbID` so a title whose tt id has not resolved (or
-    /// does not exist) can still be rated, and so the rating stays findable once the tt id does arrive.
-    /// Same extraction rule as `ScrobbleCoordinator.numericTMDB`, applied to the catalog id.
-    private var ratingTMDBID: Int? {
-        guard id.lowercased().hasPrefix("tmdb") else { return nil }
-        return id.lowercased().split(separator: ":").compactMap { Int($0) }.first
-    }
-
-    /// "Your rating" chip. The SHARED control (SourcesShared/TraktRatingControl.swift), the same view the
-    /// iPhone/iPad/Mac detail page mounts, so the two surfaces cannot drift. It renders nothing unless
-    /// Trakt is configured + connected and the ratings toggle is on, so this is a no-op on a
-    /// credential-less build. Series rate at the SHOW level, matching the title-level watchlist writes.
-    @ViewBuilder private var ratingChip: some View {
-        TraktRatingChip(imdb: ratingsImdbID, tmdb: ratingTMDBID, isSeries: effectiveType == "series")
-        // SIMKL's own rating chip (SourcesShared/SIMKLRatingControl.swift), each gated on its own service, so a
-        // SIMKL-only user finally gets a rating control and a both-connected user sees each score. Self-hiding.
-        SIMKLRatingChip(imdb: ratingsImdbID, tmdb: ratingTMDBID, isSeries: effectiveType == "series")
+    @ViewBuilder private func ratingChip(videoID: String?) -> some View {
+        if presenter.request == nil, liveChannelPage == nil {
+            TrackerActionsButton(expectedID: metaRequestID, expectedType: effectiveType) {
+                downloadLaunchID = nil
+                randomPlayIntent?.revoke()
+                WatchPartyLobby.shared.sources.manualPick(videoID: videoID)
+            }
+        }
     }
 
     /// The pool `content_key` for this title (P1). Movies/series key on the imdb id (no season/episode here,
@@ -1565,7 +1555,8 @@ struct DetailView: View {
                         } else {
                             HStack(spacing: Theme.Space.md) {
                                 SeriesReminderButton(meta: meta).id(meta.id)
-                                if let candidate = PlaybackTitleQueuePolicy.Candidate(
+                                if !meta.indicatesLive, meta.showDetailCredits, meta.permitsRelease,
+                                   let candidate = PlaybackTitleQueuePolicy.Candidate(
                                     contentID: meta.id, type: effectiveType, title: meta.name
                                 ) { PlaybackTitleQueueButton(candidate: candidate, onInteraction: { randomPlayIntent?.revoke() }) }
                             }
@@ -1578,6 +1569,8 @@ struct DetailView: View {
                                                  initialContinueWatchingIntent: initialTraktNextEpisodeOffer == nil ? nil : initialContinueWatchingIntent,
                                                  initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
                                                  playbackQueueToken: playbackQueueToken,
+                                                 episodeNumberingPrivate: initialTraktSessionID != nil ||
+                                                     initialContinueWatchingIntent?.source.isPrivate == true,
                                                  onSeasonPickerFocus: {
                                                      proxy.scrollTo(CoreSeasonedEpisodes.seasonPickerAnchor, anchor: .center)
                                                  }, onShuffle: { selectRandomEpisode($0) }, detailSeason: $detailSeason)
@@ -1771,7 +1764,7 @@ struct DetailView: View {
     /// canvas-fade seam stays seamless) and easing off toward the bottom. nil tint = today's flat canvas.
     private var dominantColorBackground: some View {
         ZStack {
-            Theme.Palette.canvas
+            Theme.Palette.canvas.viewerBackground()
             if let dominantTint {
                 LinearGradient(stops: [
                     .init(color: .clear, location: 0.0),
@@ -2020,7 +2013,7 @@ struct DetailView: View {
                                 downloadLaunchID = nil
                                 randomPlayIntent?.revoke()
                             }
-                            ratingChip
+                            ratingChip(videoID: primaryEpisode?.id)
                             if presenter.request == nil, liveChannelPage == nil {
                                 TraktCommentsButton(expectedID: metaRequestID, expectedType: effectiveType) {
                                     downloadLaunchID = nil
@@ -2032,7 +2025,7 @@ struct DetailView: View {
                             // into an EPISODE, so it passes the same episode the Play button above would start;
                             // a movie has none and passes nil. Hidden unless Trakt is connected and the action
                             // was turned on, so this costs a movie page nothing by default.
-                            TraktCheckinChip(expectedID: metaRequestID, expectedType: effectiveType, season: primaryEpisode?.season, episode: primaryEpisode?.episode)
+                            TraktCheckinChip(expectedID: metaRequestID, expectedType: effectiveType, season: primaryEpisode?.season, episode: primaryEpisode?.episode, videoID: primaryEpisode?.id)
                         }
                     }
                 }
@@ -2314,7 +2307,8 @@ struct DetailView: View {
             orderedIDs: ordered.map(\.id), initialVideoID: validInitialVideoID,
             initialResumeSeconds: validInitialResumeSeconds, newerPlaybackID: newerPlaybackVideoID,
             localWatched: localWatched, watched: watched,
-            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil,
+            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil
+                || (initialVideoID != nil && playbackQueueToken != nil),
             mayAdvanceTo: { ReleaseAgenda.episodeHasAired(ordered[$0].released) }),
            let video = ordered.first(where: { $0.id == preferred.videoID }) {
             return (video, preferred.isResume)
@@ -2390,6 +2384,7 @@ struct CoreSeasonedEpisodes: View {
     var initialContinueWatchingIntent: HomeContinueWatchingSelection.Intent? = nil
     var initialTraktNextEpisodeOffer: TraktNextEpisodeOffer? = nil
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
+    var episodeNumberingPrivate = false
     /// Scroll the season picker into the parent viewport before this view seats focus on its selected chip.
     /// Only the first episode row requests this; deeper rows keep native previous-row navigation.
     var onSeasonPickerFocus: (() -> Void)?
@@ -2419,6 +2414,7 @@ struct CoreSeasonedEpisodes: View {
     @State private var didApplyInitial = false   // once the initial-season hint lands (or the user taps a season), stop re-applying it
     @State private var seasonClampPending = false   // the next season change is the programmatic validity clamp, not a real pick, so it must not lock the hint
     @FocusState private var focusedEpisode: String?   // drives focus (and tvOS auto-scroll) to the current episode
+    @State private var numberedFocus: String?
     @FocusState private var focusedSeason: Int?
     @State private var seasonFocusRequest = 0
     @State private var focusInteractionGeneration: UInt64 = 0
@@ -2461,6 +2457,7 @@ struct CoreSeasonedEpisodes: View {
     @State private var episodeRatings = EpisodeRatingsState()
     @State private var chartScores = EpisodeChart.Scores()
     @State private var chartJump: EpisodeChartJump?
+    @State private var episodeNumberLabels: EpisodeNumberLabels?
     /// The episode grid's column count; the first row owns the Up escape to the season posters.
     static let episodeColumns = 4
     /// Four glass cards across the 1920pt screen inside the screen edges.
@@ -2528,17 +2525,22 @@ struct CoreSeasonedEpisodes: View {
         let season: Int
         let videoID: String
         let target: PlaybackMutationTarget
+        let validation: (@MainActor () -> Bool)?
+
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.generation == rhs.generation }
     }
 
     private func focusRequestIsCurrent(_ request: EpisodeFocusRequest) -> Bool {
         pendingFocusEpisode == request && request.scope == episodeScope && request.season == season
             && presenter.request == nil && request.target.stillOwnsCurrentContext(core: core)
+            && request.validation?() != false
             && episodes.contains { $0.id == request.videoID }
     }
 
-    private func requestEpisodeFocus(_ id: String) {
+    private func requestEpisodeFocus(_ id: String, validation: (@MainActor () -> Bool)? = nil) {
         guard episodes.contains(where: { $0.id == id }) else { return }
-        pendingFocusEpisode = .init(scope: episodeScope, season: season, videoID: id, target: .capture(core: core))
+        pendingFocusEpisode = .init(scope: episodeScope, season: season, videoID: id,
+                                    target: .capture(core: core), validation: validation)
     }
 
     private func noteEpisodeInteraction() {
@@ -2626,7 +2628,9 @@ struct CoreSeasonedEpisodes: View {
     private func jumpToChartEpisode(_ jump: EpisodeChartJump) {
         let target = jump.target
         guard presenter.request == nil, meta.id == target.title,
+              jump.additionalValidation == nil || !episodeNumberingPrivate,
               jump.isCurrent(core: core, profiles: profiles, offer: initialTraktNextEpisodeOffer) else { return }
+        numberedFocus = jump.additionalValidation == nil ? nil : target.videoID
         if target.season != season {
             // The ordinary season change rebuilds the grid and clears any pending focus request.
             chartJump = jump
@@ -2642,7 +2646,7 @@ struct CoreSeasonedEpisodes: View {
             episodeNavigation.search("")
             refreshEpisodePage()
         }
-        requestEpisodeFocus(target.videoID)
+        requestEpisodeFocus(target.videoID, validation: jump.additionalValidation)
     }
 
     @ViewBuilder private var episodeShuffleControl: some View {
@@ -2717,6 +2721,16 @@ struct CoreSeasonedEpisodes: View {
             // single-season shows with no season or series level mark-watched at all.
             if !seasons.isEmpty {
                 if meta.type == "series" {
+                    if !episodeNumberingPrivate, !meta.indicatesLive, initialTraktNextEpisodeOffer == nil,
+                       playbackQueueToken == nil, presenter.request == nil, profiles.active?.isKids == false,
+                       !WatchPartyLobby.shared.isPartyPage(watchPartyPage) {
+                        EpisodeLinksControl(title: meta.id, videos: videos, season: season,
+                                            begin: noteEpisodeInteraction, jump: jumpToChartEpisode,
+                                            labels: $episodeNumberLabels)
+                            .id("numbering-\(episodeScope)")
+                            .padding(.horizontal, Theme.Space.screenEdge)
+                            .focusSection()
+                    }
                     HStack(spacing: Theme.Space.sm) {
                         if meta.behaviorHints?.hasScheduledVideos != true {
                             episodeShuffleControl
@@ -2910,7 +2924,10 @@ struct CoreSeasonedEpisodes: View {
             didApplyInitial = true
             requestEpisodeFocus(request.ids[index])
         }
-        .onChange(of: focusedEpisode) {
+        .onChange(of: focusedEpisode) { previous, _ in
+            if let previous, previous == numberedFocus, pendingFocusEpisode?.videoID != previous {
+                numberedFocus = nil
+            }
             guard let id = focusedEpisode else { return }
             lastFocusedEpisode = id
             if id != pendingFocusEpisode?.videoID { noteEpisodeInteraction() }
@@ -2953,6 +2970,7 @@ struct CoreSeasonedEpisodes: View {
             focusInteractionGeneration &+= 1
             chartScores = .init()
             chartJump = nil
+            numberedFocus = nil
             manualWatchedAction.cancel()
             focusedEpisode = nil
             lastFocusedEpisode = nil
@@ -3079,9 +3097,9 @@ struct CoreSeasonedEpisodes: View {
 
     /// Spoiler-safe veil for one episode on the detail list: mode ON, the episode is NOT watched, and it is
     /// NOT the currently focused row. Read-only against `watched` (never a write), so it honours the
-    /// per-profile watch invariant. tvOS reveals by FOCUS, so the focused row is always un-veiled.
+    /// per-profile watch invariant. Keep a programmatic numbering jump covered until the viewer returns.
     private func spoilerVeiled(_ v: CoreVideo, isWatched: Bool) -> Bool {
-        spoilerSafe && !isWatched && focusedEpisode != v.id
+        spoilerSafe && !isWatched && (focusedEpisode != v.id || numberedFocus == v.id)
     }
 
     /// The only row-level handler belongs to row zero. Its two owned directions have explicit destinations:
@@ -3130,10 +3148,13 @@ struct CoreSeasonedEpisodes: View {
             let number = v.episode ?? 0
             let rated = !hidden && episodeRatings.title == meta.id && episodeRatings.season == (v.season ?? season)
             let title = hidden ? "S\(v.season ?? season) · E\(number)" : episodeTitle(v)
+            let displayed = wholeEpisodePage?.labeledTitle(title, id: v.id) ?? title
             GlassEpisodeCard(
-                model: .init(number: number, title: wholeEpisodePage?.labeledTitle(title, id: v.id) ?? title,
+                model: .init(number: number, title: episodeNumberingPrivate ? displayed :
+                                (episodeNumberLabels?.title(displayed, video: v) ?? displayed),
                              overview: hidden || detailOptions.hideSynopsis ? nil : v.overview,
-                             spoilerHint: hidden ? String(localized: "Focus to reveal") : nil,
+                             spoilerHint: hidden ? (numberedFocus == v.id ? String(localized: "Move away and back to reveal")
+                                : String(localized: "Focus to reveal")) : nil,
                              runtime: meta.runtime, aired: EpisodeAirDate.short(v.released),
                              isWatched: isWatched, isUpNext: v.id == upNextEpisodeID, progress: progress,
                              scores: rated ? episodeRatings.byEpisode[number]?.ratings : nil,
@@ -3221,7 +3242,7 @@ struct CoreSeasonedEpisodes: View {
         // Hide future-episode imagery until watched OR revealed. On tvOS the reveal is FOCUS, and only in the
         // new spoiler-safe mode: gating focus-reveal on `spoilerSafe` keeps the legacy thumbnail-blur setting
         // behaving exactly as shipped (blurred regardless of focus) when the new mode is off.
-        let revealed = isWatched || (spoilerSafe && focusedEpisode == v.id)
+        let revealed = isWatched || (spoilerSafe && !spoilerVeiled(v, isWatched: isWatched))
         let blurArt = !revealed && (spoilerSafe || SpoilerBlurSetting.isEnabled)
         // Was a bare `AsyncImage`, which decodes the add-on's FULL-SIZE still (commonly 780x439, ~1.4 MB
         // uncompressed) on the main thread and keeps it at full resolution behind a 300x170 frame. Shared
@@ -3601,7 +3622,7 @@ struct CoreEpisodeStreams: View {
         }
         }
         .environment(\.tvDetailEntry, entryFocus)
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
         .onAppear {
             guard offeredVideoIsCurrent else { return }
             // A manual recovery starts from CoreStreamList after it binds the auxiliary contributors.
@@ -3721,6 +3742,7 @@ struct TVBackdropRequest: Equatable {
 /// band anywhere), with canvas scrims that keep the lower text block and the leading edge readable
 /// while the image stays vivid up top. Content scrolls over it.
 struct FullBleedBackdrop: View {
+    @Environment(\.viewerGradient) private var gradient
     @Environment(\.browseRendering) private var rendering
     let url: String?
     var fallbackURLs: [String?] = []
@@ -3753,6 +3775,7 @@ struct FullBleedBackdrop: View {
     }
 
     var body: some View {
+        let edgeColor = gradient.tint ?? Theme.Palette.canvas
         let request = TVBackdropRequest(candidates: artworkCandidates, maxPixel: maxPixel, focus: focus)
         Color.clear
             .overlay {
@@ -3771,12 +3794,12 @@ struct FullBleedBackdrop: View {
                 // canvas at the bottom for rows and at the leading edge for the text block.
                 LinearGradient(stops: [
                     .init(color: .clear, location: 0.0),
-                    .init(color: Theme.Palette.canvas.opacity(0.18), location: 0.50),
-                    .init(color: Theme.Palette.canvas.opacity(0.55), location: 0.78),
-                    .init(color: Theme.Palette.canvas.opacity(0.88), location: 1.0),
+                    .init(color: edgeColor.opacity(0.18), location: 0.50),
+                    .init(color: edgeColor.opacity(0.55), location: 0.78),
+                    .init(color: edgeColor.opacity(0.88), location: 1.0),
                 ], startPoint: .top, endPoint: .bottom))
             .overlay(
-                LinearGradient(colors: [Theme.Palette.canvas.opacity(0.6), .clear],
+                LinearGradient(colors: [edgeColor.opacity(0.6), .clear],
                                startPoint: .leading, endPoint: .center))
             .ignoresSafeArea()
             .task(id: request) {
@@ -3877,34 +3900,13 @@ struct CoreStreamList: View {
         SourceIndexIdentity.resolve(identityRoles)
     }
 
-    /// The title's numeric TMDB id when this page came from a TMDB-keyed catalog ("tmdb:123",
-    /// "tmdb:movie:123"). Same extraction rule as `DetailView.ratingTMDBID`, applied to the library id, so
-    /// a title whose tt id never resolved can still be rated from this row.
-    private var ratingTMDBID: Int? {
-        guard let libraryId = meta?.libraryId.lowercased(), libraryId.hasPrefix("tmdb") else { return nil }
-        return libraryId.split(separator: ":").compactMap { Int($0) }.first
-    }
-
-    /// "Your rating" chip for the sources row, the SAME shared control the hero row and the iPhone/iPad/Mac
-    /// detail page mount, so no surface can drift from another.
-    ///
-    /// This list is the ONLY chip row an episode page has (it never renders the hero row), so without this
-    /// the whole rating feature would be unreachable while bingeing a series, which is exactly where it is
-    /// most wanted. It is declared here rather than borrowed from `DetailView` because this is a separate
-    /// struct: the identifier is not in scope across the type boundary, however adjacent the two rows look.
-    ///
-    /// The resolved identity is the SHOW-level title id (the episode page states the show as its catalog role,
-    /// not the episode), which is the exact level ratings are recorded at, so an episode page rates its show
-    /// and matches the title-level intent of the watchlist writes. It is a bare "tt..." or nothing, which is
-    /// also what `TraktRatingChip` needs: the previous property could carry a tmdb value straight into a
-    /// parameter labelled `imdb`.
     @ViewBuilder private var ratingChip: some View {
-        TraktRatingChip(imdb: titleIdentity.titleID, tmdb: ratingTMDBID,
-                        isSeries: (meta?.type ?? "") == "series")
-        // SIMKL's own rating chip (SourcesShared/SIMKLRatingControl.swift), so the episode/sources row rates on
-        // SIMKL too while bingeing. Each chip is gated on its own service and self-hides otherwise.
-        SIMKLRatingChip(imdb: titleIdentity.titleID, tmdb: ratingTMDBID,
-                        isSeries: (meta?.type ?? "") == "series")
+        if let meta, !isLive, liveChannelPage == nil, presenter.request == nil, privateOffer == nil {
+            TrackerActionsButton(expectedID: meta.libraryId, expectedType: meta.type, videoID: episodeStreamId,
+                                 season: meta.season, episode: meta.episode) {
+                cancelForReview(videoID: meta.videoId)
+            }
+        }
     }
 
     @EnvironmentObject private var core: CoreBridge
@@ -4545,7 +4547,8 @@ struct CoreStreamList: View {
                             cancelForReview(videoID: meta.videoId)
                         }
                     }
-                    if let meta, let candidate = PlaybackTitleQueuePolicy.Candidate(
+                    if let meta, !isLive, liveChannelPage == nil, presenter.request == nil, privateOffer == nil,
+                       let candidate = PlaybackTitleQueuePolicy.Candidate(
                         contentID: meta.libraryId, type: meta.type, title: meta.name,
                         videoIDHint: meta.type == "series" ? meta.videoId : nil,
                         episodeLabel: meta.season.flatMap { season in meta.episode.map { "S\(season)E\($0)" } }
@@ -6344,7 +6347,8 @@ struct LibraryChip: View {
     var body: some View {
         let saved = core.detailInLibrary
         // The button stays the root view so the caller's focus wrapper keeps attaching to it.
-        Button {
+        TrackerLibraryAction(saved: saved, id: core.metaDetails?.meta?.id ?? "",
+                             type: core.metaDetails?.meta?.type ?? "", failed: libraryAction.errorMessage != nil) { routes in
             // The acknowledged native path, as on iPhone and iPad: the change is saved first, then mirrored
             // to Trakt/SIMKL watchlists, and only while this profile and title still own the gesture.
             let target = PlaybackMutationTarget.capture(core: core)
@@ -6357,22 +6361,17 @@ struct LibraryChip: View {
             libraryAction.start(operation: {
                 guard isCurrent(), let meta else { return false }
                 do {
-                    try await core.setNativeLibraryMembership(
-                        id: meta.id, type: meta.type, name: meta.name, poster: meta.poster,
-                        present: !saved, target: target)
+                    try await TrackerLibrarySelection.$intent.withValue(routes) {
+                        try await core.setNativeLibraryMembership(
+                            id: meta.id, type: meta.type, name: meta.name, poster: meta.poster,
+                            present: !saved, target: target)
+                    }
                     return isCurrent()
                 } catch { return false }
             }, failureMessage: {
                 isCurrent() ? "Couldn't update Library. Please try again."
                             : "Profile or title changed. Please try again."
             })
-        } label: {
-            if libraryAction.errorMessage != nil {
-                Label("Library: try again", systemImage: "exclamationmark.circle")
-            } else {
-                Label(saved ? "In Library" : "Add to Library",
-                      systemImage: saved ? "bookmark.fill" : "bookmark")
-            }
         }
         .buttonStyle(ChipButtonStyle(selected: saved))
         .disabled(libraryAction.isRunning)

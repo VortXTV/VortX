@@ -5,7 +5,7 @@ enum TraktCheckinVisibilityContractTests {
     static func main() throws {
         let chip = try String(contentsOfFile: "app/SourcesShared/TraktCheckinChip.swift", encoding: .utf8)
         let model = try String(contentsOfFile: "app/SourcesShared/TraktCheckinModel.swift", encoding: .utf8)
-        precondition(chip.contains("if enabled, TraktAuth.storedSessionID != nil, let meta = core.metaDetails?.meta"))
+        precondition(chip.contains("if enabled, TraktAuth.storedSessionID != nil, let meta = core.metaDetails?.advisoryMetadata"))
         let mobile = try String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
         let tv = try String(contentsOfFile: "app/SourcesTV/DetailView.swift", encoding: .utf8)
         let binding = "TraktCheckinChip(expectedID: metaRequestID, expectedType: effectiveType"

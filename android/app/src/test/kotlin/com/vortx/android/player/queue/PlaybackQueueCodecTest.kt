@@ -17,10 +17,26 @@ class PlaybackQueueCodecTest {
     private fun document(): JSONObject = JSONObject(PlaybackQueueCodec.encode(listOf(entry(1), entry(2))))
     private fun rejects(raw: String) = assertTrue("Expected complete queue refusal", runCatching { PlaybackQueueCodec.decode(raw) }.isFailure)
 
+    @Test fun `legacy artwork is readable but untrusted posters and links are never queued again`() {
+        val unsafe = "https://images.invalid/path?token=synthetic"
+        val item = entry(1).item.copy(poster = unsafe)
+        val raw = document().also { it.getJSONArray("entries").getJSONObject(0).put("poster", unsafe) }
+        val restored = PlaybackQueueCodec.decode(raw.toString())
+        assertEquals(listOf(entry(1), entry(2)), restored)
+        val encoded = PlaybackQueueCodec.encode(listOf(PlaybackQueueEntry(id(1), item)))
+        assertFalse("poster" in encoded)
+        assertFalse("synthetic" in encoded)
+        for (bad in listOf(item.copy(id = unsafe), item.copy(name = unsafe),
+            item.copy(type = MediaType.SERIES, preferredEpisode = PreferredEpisode(1, 1, unsafe)),
+            item.copy(type = MediaType.SERIES, preferredEpisode = PreferredEpisode(1, 1, " ")))) {
+            assertTrue(runCatching { PlaybackQueueCodec.encode(listOf(PlaybackQueueEntry(id(1), bad))) }.isFailure)
+        }
+    }
+
     @Test fun `empty missing storage and complete metadata round trip are distinct from malformed storage`() {
         assertEquals(emptyList<PlaybackQueueEntry>(), PlaybackQueueCodec.decode(null))
         assertEquals(emptyList<PlaybackQueueEntry>(), PlaybackQueueCodec.decode(PlaybackQueueCodec.encode(emptyList())))
-        val expected = listOf(entry(1), PlaybackQueueEntry(id(2), MetaItem("show", MediaType.SERIES, "你好 😀", "poster.jpg",
+        val expected = listOf(entry(1), PlaybackQueueEntry(id(2), MetaItem("show", MediaType.SERIES, "你好 😀",
             preferredEpisode = PreferredEpisode(2, 7, "opaque-episode"))))
         assertEquals(expected, PlaybackQueueCodec.decode(PlaybackQueueCodec.encode(expected)))
         rejects("")
@@ -79,9 +95,9 @@ class PlaybackQueueCodecTest {
 
     @Test fun `UTF8 byte budget is enforced independently of entry and UTF16 field limits`() {
         rejects(" ".repeat(768 * 1024 + 1))
-        val heavy = (1..100).map { n -> entry(n).copy(item = entry(n).item.copy(
-            name = "😀".repeat(256), poster = "https://example.invalid/" + "😀".repeat(2000))) }
-        assertTrue(runCatching { PlaybackQueueCodec.encode(heavy) }.isFailure)
+        val legacy = JSONArray((1..100).map { n -> JSONObject().put("entryId", id(n)).put("id", "tt$n")
+            .put("type", "movie").put("name", "😀".repeat(256)).put("poster", "😀".repeat(2000)) })
+        rejects(JSONObject().put("schema", 1).put("entries", legacy).toString())
     }
 
     @Test fun `whole input must be consumed and literal NUL cannot hide a suffix`() {

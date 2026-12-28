@@ -16,7 +16,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.vortx.android.sync.ProviderRetryOutbox.Provider
+import com.vortx.android.ui.components.personalViewer
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -99,12 +107,17 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
     var simklScrobble by remember { mutableStateOf(true) }
 
     // Reflect the persisted connection + toggle state on open (both are synchronous reads).
+    LaunchedEffect(appContext) {
+        ScrobbleService.init(appContext)
+        if (SIMKLAuth.isConfigured) {
+            SIMKLAuth.sessionBoundary.collect {
+                simklState = reconcileTraktConnection(simklState, SIMKLAuth.connectionState,
+                    SIMKLException.SecureStorage.message ?: "Secure storage is unavailable.")
+            }
+        }
+    }
     LaunchedEffect(Unit) {
         ScrobbleService.init(appContext)
-        simklState = initialProviderState(
-            SIMKLAuth.connectionState,
-            SIMKLException.SecureStorage.message ?: "Secure storage is unavailable.",
-        )
         traktScrobble = ScrobbleService.isTraktScrobbleEnabled()
         simklScrobble = ScrobbleService.isSimklScrobbleEnabled()
         if (TraktAuth.isConfigured) {
@@ -176,6 +189,7 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
 
             ProviderCard(
                 name = "Trakt",
+                service = Provider.TRAKT,
                 description = "Scrobble movies and episodes as you watch, and record what you finish.",
                 configured = TraktAuth.isConfigured,
                 state = traktState,
@@ -201,8 +215,10 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                         },
                     )
                 },
-                onDisconnect = {
-                    traktState = disconnectProvider(TraktAuth::signOut)
+                onDisconnect = { viewer ->
+                    traktState = disconnectProvider {
+                        TraktAuth.disconnect(viewer.account, viewer.epoch, viewer.current)
+                    }
                 },
                 onRetryStorage = {
                     traktState = retryStorageUnavailable(
@@ -217,6 +233,7 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
 
             ProviderCard(
                 name = "SIMKL",
+                service = Provider.SIMKL,
                 description = "Record movies and episodes you finish to your SIMKL history.",
                 configured = SIMKLAuth.isConfigured,
                 state = simklState,
@@ -226,11 +243,14 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                     ScrobbleService.setSimklScrobbleEnabled(it)
                 },
                 syncToggles = simklSyncToggles,
-                onOpenUrl = { uriHandler.openUri(it) },
+                onOpenUrl = { try { uriHandler.openUri(it) } catch (_: IllegalArgumentException) { } },
                 onConnect = {
                     runConnect(
                         scope = scope,
-                        onState = { simklState = it },
+                        onState = { next ->
+                            simklState = reconcileTraktConnection(next, SIMKLAuth.connectionState,
+                                SIMKLException.SecureStorage.message ?: "Secure storage is unavailable.")
+                        },
                         requestCode = {
                             val pin = SIMKLAuth.requestPin()
                             ConnectStep(
@@ -243,8 +263,10 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                         },
                     )
                 },
-                onDisconnect = {
-                    simklState = disconnectProvider(SIMKLAuth::signOut)
+                onDisconnect = { viewer ->
+                    simklState = disconnectProvider {
+                        SIMKLAuth.disconnect(viewer.account, viewer.epoch, viewer.current)
+                    }
                 },
                 onRetryStorage = {
                     simklState = retryStorageUnavailable(
@@ -315,7 +337,10 @@ internal fun initialProviderState(
 
 /** Provider revisions are shared across integrations. An unrelated change must not erase
  * a live code or an actionable error while Trakt itself remains disconnected. */
-internal fun reconcileTraktConnection(current: ConnectUi, state: CredentialConnectionState): ConnectUi =
+internal fun reconcileTraktConnection(
+    current: ConnectUi, state: CredentialConnectionState,
+    storageError: String = TraktAuthException.SecureStorage.message ?: "Secure storage is unavailable.",
+): ConnectUi =
     when (state) {
         CredentialConnectionState.CONNECTED -> current as? ConnectUi.Connected ?: ConnectUi.Connected()
         CredentialConnectionState.DISCONNECTED -> when (current) {
@@ -323,7 +348,7 @@ internal fun reconcileTraktConnection(current: ConnectUi, state: CredentialConne
             else -> current
         }
         CredentialConnectionState.STORAGE_UNAVAILABLE ->
-            ConnectUi.StorageUnavailable(TraktAuthException.SecureStorage.message ?: "Secure storage is unavailable.")
+            ConnectUi.StorageUnavailable(storageError)
     }
 
 internal fun retryStorageUnavailable(
@@ -345,7 +370,7 @@ internal val traktSyncToggles: List<SyncToggle> = listOf(
     SyncToggle("Show watched badges", "Show Trakt badges on the owner profile’s Home posters. Local history stays unchanged.", ScrobbleService.KEY_TRAKT_IMPORT_WATCHED, false),
     SyncToggle("Trakt ratings", "Check, set or remove your rating on a title’s details page.", ScrobbleService.KEY_TRAKT_RATINGS, true),
     SyncToggle("Sync watchlist", "Mirror your Library to your Trakt watchlist.", ScrobbleService.KEY_TRAKT_WATCHLIST, true),
-    SyncToggle("Check-in action", "Offer an I'm watching this action on detail pages.", ScrobbleService.KEY_TRAKT_CHECKIN, false),
+    SyncToggle("Check-in action", "Offer manual check-in on Trakt. Trakt can mark the title watched when its running time ends.", ScrobbleService.KEY_TRAKT_CHECKIN, false),
 )
 
 /// SIMKL granular toggles, Apple keys + defaults.
@@ -363,6 +388,7 @@ internal const val SYNC_TOGGLES_FOOTER =
 @Composable
 private fun ProviderCard(
     name: String,
+    service: Provider,
     description: String,
     configured: Boolean,
     state: ConnectUi,
@@ -371,7 +397,7 @@ private fun ProviderCard(
     syncToggles: List<SyncToggle>,
     onOpenUrl: (String) -> Unit,
     onConnect: () -> Unit,
-    onDisconnect: () -> Unit,
+    onDisconnect: (com.vortx.android.ui.components.PersonalViewer) -> Unit,
     onRetryStorage: () -> Unit,
 ) {
     val colors = VortXTheme.colors
@@ -390,6 +416,12 @@ private fun ProviderCard(
                 )
 
                 state is ConnectUi.Connected -> {
+                    val viewer = personalViewer(ratings = false, service = service, tracking = true, requireValid = false)
+                    if (viewer == null) {
+                        Text(stringResource(R.string.tracker_counts_unavailable), style = VortXTheme.type.body)
+                        return@Column
+                    }
+                    TrackerActionStatus(viewer, name, scrobbleEnabled)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
@@ -407,15 +439,15 @@ private fun ProviderCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "Scrobble playback",
+                            stringResource(R.string.tracker_scrobble, name),
                             style = VortXTheme.type.body,
                             modifier = Modifier.fillMaxWidth(0.7f),
                         )
-                        Switch(checked = scrobbleEnabled, onCheckedChange = onScrobbleChange)
+                        Switch(checked = scrobbleEnabled, onCheckedChange = { if (viewer.admitted()) onScrobbleChange(it) })
                     }
                     // Granular sync legs (SET-4), each on Apple's exact key + default.
                     syncToggles.forEach { toggle ->
-                        SyncToggleRow(toggle)
+                        SyncToggleRow(toggle, viewer::admitted)
                     }
                     if (syncToggles.isNotEmpty()) {
                         Text(
@@ -423,7 +455,30 @@ private fun ProviderCard(
                             style = VortXTheme.type.label.copy(color = colors.textTertiary),
                         )
                     }
-                    PrimaryButton(text = "Disconnect", onClick = onDisconnect, modifier = Modifier.fillMaxWidth())
+                    var confirm by remember(viewer) { mutableStateOf(false) }
+                    val label = stringResource(R.string.tracker_disconnect, name)
+                    PrimaryButton(text = label, onClick = { if (viewer.admitted()) confirm = true },
+                        modifier = Modifier.fillMaxWidth())
+                    if (confirm) {
+                        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { confirm = false }
+                        AlertDialog(
+                            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+                            onDismissRequest = { confirm = false },
+                            title = { Text(label) },
+                            text = { Text(stringResource(R.string.tracker_disconnect_confirm, name)) },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    if (confirm && viewer.admitted()) {
+                                        confirm = false
+                                        onDisconnect(viewer)
+                                    }
+                                }) { Text(label) }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.tracker_cancel)) }
+                            },
+                        )
+                    }
                 }
 
                 state is ConnectUi.Awaiting -> {
@@ -486,7 +541,7 @@ private fun ProviderCard(
 
 /// One granular sync switch, seeded from [ScrobbleService.isToggleOn] and written back on change.
 @Composable
-private fun SyncToggleRow(toggle: SyncToggle) {
+private fun SyncToggleRow(toggle: SyncToggle, current: () -> Boolean) {
     val colors = VortXTheme.colors
     var checked by remember(toggle.key) { mutableStateOf(ScrobbleService.isToggleOn(toggle.key, toggle.default)) }
     Row(
@@ -501,8 +556,10 @@ private fun SyncToggleRow(toggle: SyncToggle) {
         Switch(
             checked = checked,
             onCheckedChange = {
-                checked = it
-                ScrobbleService.setToggle(toggle.key, it)
+                if (current()) {
+                    checked = it
+                    ScrobbleService.setToggle(toggle.key, it)
+                }
             },
         )
     }

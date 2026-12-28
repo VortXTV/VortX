@@ -91,6 +91,8 @@ import Foundation
         store.open()
         try await loaded()
         let beforeB = core.fieldsForCurrentOwner()
+        try check(store.prepareSaveCurrentQueue(named: "Late gesture", ownerGeneration: oldGeneration) == nil,
+                  "stale library gesture created a write under B")
         await store.perform(intent)
         try check(core.saveCalls == 0 && core.fieldsForCurrentOwner() == beforeB, "old prepared gesture wrote B")
         try check(store.visibleDrafts.isEmpty, "A draft leaked into B")
@@ -315,6 +317,114 @@ import Foundation
         // autoplay, persistence and playback are deliberately outside this Store fixture.
     }
 
+    private static func editSavedEntries() async throws {
+        let first = PlaybackTitleQueuePolicy.Entry(id: UUID(), candidate: candidate(42))
+        let second = PlaybackTitleQueuePolicy.Entry(id: UUID(), candidate: candidate(42))
+        let episode = PlaybackTitleQueuePolicy.Entry(id: UUID(), candidate: .init(contentID: "tt1000001",
+            type: "series", title: "Example", videoIDHint: "tt1000001:2:3", episodeLabel: "S2E3")!)
+        let document = VortxNativePlaylist.Document(id: UUID(), name: "Saved", entries: [first, second, episode])
+        let field = try required(try await fresh(seed: document), "edit field")
+        let original = try required(store.record(field: field), "edit record")
+        let owner = try generation()
+        let pending = queue.policy.upcoming
+        for ids in [[first.id, first.id], [UUID()], [second.id, UUID()]] {
+            try check(store.prepareEdit(record: original, to: "Edited", entryIDs: ids, ownerGeneration: owner) == nil,
+                      "duplicate or unknown membership was admitted")
+        }
+        try check(store.prepareEdit(record: original, to: "https://example.invalid", entryIDs: [second.id],
+                                    ownerGeneration: owner) == nil, "locator admitted as a playlist name")
+        try check(store.prepareSaveCurrentQueue(named: "Session=fixture") == nil, "credential in playlist name")
+        guard case .object(var wire) = try VortxNativePlaylist.encodedValue(document) else {
+            throw Assertion(message: "unexpected playlist shape")
+        }
+        for unsafe in ["Session=fixture", "Credentials: fixture", "https%253A%252F%252Fexample.invalid"] {
+            wire["name"] = .string(unsafe)
+            try check(VortxNativePlaylist.projection(field: field, value: .object(wire)) == .unsupported,
+                      "revealing saved name was projected")
+        }
+        var staged = PlaybackTitleQueuePolicy()
+        try check(staged.restorePending(document.entries) && staged.remove(first.id) && staged.move(episode.id, by: -1),
+                  "could not stage removal and reorder")
+        let ids = staged.upcoming.map(\.id)
+        let intent = try required(store.prepareEdit(record: original, to: "Edited", entryIDs: ids,
+            ownerGeneration: owner), "staged edit")
+        try check(core.writes.isEmpty && store.record(field: field) == original, "editing wrote before Save")
+        var callbacks = 0
+        await store.perform(intent) { callbacks += 1 }
+        try await loaded()
+        try check(callbacks == 1, "successful local edit did not acknowledge its own presentation")
+        let edited = try required(store.record(field: field), "updated record")
+        try check(edited.document == .init(id: document.id, name: "Edited", entries: [episode, second]),
+            "reopen lost episode metadata, entry identity, name or ordering")
+        try check(queue.policy.upcoming == pending && core.writes.count == 1, "playlist edit changed live queue")
+        try check(store.prepareEdit(record: original, to: "Stale", entryIDs: ids, ownerGeneration: owner) == nil,
+                  "stale row edited a fresh record")
+        let conflict = try required(store.prepareEdit(record: edited, to: "My edit", entryIDs: [episode.id],
+            ownerGeneration: owner), "conflict edit")
+        try core.peerReplace(document)
+        await store.perform(conflict) { callbacks += 1 }
+        try check(callbacks == 1, "failed edit dismissed the recovery presentation")
+        try check(core.writes.count == 1 && store.visibleDrafts.first?.document?.entries == [episode],
+                  "concurrent edit overwrote the peer or lost the original draft")
+    }
+
+    private static func selectedSavedEpisode() async throws {
+        let episode = PlaybackTitleQueuePolicy.Entry(id: UUID(), candidate: .init(contentID: "tt1000001",
+            type: "series", title: "Show", videoIDHint: "tt1000001:1:2", episodeLabel: "S1E2")!)
+        let document = VortxNativePlaylist.Document(id: UUID(), name: "Two items",
+            entries: [.init(id: UUID(), candidate: candidate(15)), episode])
+        let field = try required(try await fresh(seed: document), "selection field")
+        let original = try required(store.record(field: field), "selection record")
+        let owner = try generation()
+        let pending = queue.policy.upcoming
+        store.addToQueue(record: original, ownerGeneration: owner, playNext: UUID())
+        try check(queue.policy.upcoming == pending, "missing selection fell back to adding every row")
+        queue.hiddenIDs = [episode.candidate.contentID]
+        store.addToQueue(record: original, ownerGeneration: owner, playNext: episode.id)
+        store.addToQueue(record: original, ownerGeneration: owner)
+        try check(queue.policy.upcoming == pending, "hidden row or partial list was imported")
+        try check(store.prepareEdit(record: original, to: "Edited", entryIDs: [episode.id],
+            ownerGeneration: owner) == nil, "a hidden entry could be written again")
+        queue.hiddenIDs = []
+        store.addToQueue(record: original, ownerGeneration: owner, playNext: episode.id)
+        let after = queue.policy.upcoming
+        try check(after.count == pending.count + 1 && after.first?.candidate == episode.candidate &&
+            after.first?.id != episode.id && Array(after.dropFirst()) == pending && queue.policy.active == nil,
+            "Play next did not mint one exact pending identity without starting")
+        queue.configure(candidates: (0..<100).map { candidate($0) })
+        let full = queue.policy.upcoming
+        store.addToQueue(record: original, ownerGeneration: owner, playNext: episode.id)
+        try check(queue.policy.upcoming == full, "full queue was changed")
+        queue.configure(candidates: [])
+        try core.peerReplace(.init(id: document.id, name: "Peer edition", entries: document.entries))
+        store.addToQueue(record: original, ownerGeneration: owner, playNext: episode.id)
+        try check(queue.policy.count == 0, "a stale selection survived an unannounced register change")
+        selectB()
+        store.profileBoundaryWillChange()
+        _ = try core.seed(document)
+        queue.configure(candidates: [])
+        store.open()
+        try await loaded()
+        store.addToQueue(record: original, ownerGeneration: owner, playNext: episode.id)
+        try check(queue.policy.count == 0 && core.writes.isEmpty, "old selection crossed into another owner")
+
+        let legacy = PlaybackTitleQueuePolicy.Entry(id: UUID(), candidate: .init(contentID: "tt1000001",
+            type: "series", title: "Show", episodeLabel: "S1E3")!)
+        let old = VortxNativePlaylist.Document(id: UUID(), name: "Older playlist", entries: [legacy, episode])
+        let oldField = try required(try await fresh(seed: old), "legacy playlist field")
+        let reopened = try required(store.record(field: oldField), "legacy playlist record")
+        let generation = try generation()
+        let before = queue.policy.upcoming
+        store.addToQueue(record: reopened, ownerGeneration: generation, playNext: legacy.id)
+        try check(queue.policy.upcoming == before && queue.appendCalls == 0,
+                  "episode without an ID was treated as playable")
+        let repair = try required(store.prepareEdit(record: reopened, to: old.name,
+            entryIDs: [episode.id], ownerGeneration: generation), "legacy item could not be removed")
+        await store.perform(repair)
+        try await loaded()
+        try check(store.record(field: oldField)?.document?.entries == [episode], "legacy removal lost a valid sibling")
+    }
+
     private static func run(_ name: String, _ body: @MainActor () async throws -> Void) async throws {
         try await body()
         print("PASS \(name)")
@@ -331,8 +441,10 @@ import Foundation
             try await run("pending/saved/unknown and exact observer tokens") { try await receiptTokensAndRefresh() }
             try await run("hint coalescing and canceled old load") { try await hintCoalescingAndCanceledLoad() }
             try await run("Store queue admission conservation") { try await queueAdmissionIsConservative() }
+            try await run("ordered playlist edits and conflict preservation") { try await editSavedEntries() }
+            try await run("selected episode, visibility, capacity and stale input") { try await selectedSavedEpisode() }
             try await cleanupDrafts()
-            print("PASS 10 actual-Store host fixture groups; synthetic authority/transport, no native/UI/cloud proof")
+            print("PASS 12 actual-Store host fixture groups; synthetic authority/transport, no native/UI/cloud proof")
         } catch {
             print("FAIL actual-Store host fixture: \(error)")
             exit(1)

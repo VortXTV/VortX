@@ -137,6 +137,19 @@ test("no private, kids or stale Detail control can open a reader", async () => {
   assert.equal(requests.length, 0);
 });
 
+test("Trakt identifies its read-only role before a viewer chooses to share a movie or episode ID", async () => {
+  for (const item of [movie, series]) {
+    await open(item);
+    if (item === series) await press(action("open-episode"));
+    assert.match(button().textContent, /Trakt comments.*read.only/i);
+    await press(button());
+    assert.match(reader().textContent, /doesn’t link.*account/i);
+    assert.match(reader().textContent, /scrobbl/i);
+    assert.equal(requests.length, 0);
+    find("[data-trakt-close]").click();
+  }
+});
+
 test("public ID needs a deliberate submission, never persists or appears in markup, and can be forgotten", async () => {
   await open();
   const before = [localStorage.writes.length, sessionStorage.writes.length];

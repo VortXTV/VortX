@@ -3,6 +3,7 @@ package com.vortx.android.player.mpv
 import com.vortx.android.player.DolbyVisionInput
 import com.vortx.android.player.declaredDolbyVision
 import com.vortx.android.player.PlayerTrack
+import com.vortx.android.player.SubtitleInspection
 import com.vortx.android.player.TrackDisposition
 import org.json.JSONArray
 import org.json.JSONObject
@@ -60,6 +61,9 @@ internal fun parseMpvTrackSnapshot(json: String?, selectedVideoId: Int? = null):
                 },
                 lang = track.optString("lang").ifEmpty { null },
                 selected = track.optBoolean("selected", false),
+                inspection = if (type == "sub") SubtitleInspection.of(
+                    track.opt("codec") as? String, external = track.opt("external") as? Boolean,
+                ) else null,
                 fileAudio = type == "audio" && track.opt("external") == false &&
                     track.opt("selected") == true && track.opt("lang") is String && track.opt("id") == id,
                 forced = track.optBoolean("forced", false),

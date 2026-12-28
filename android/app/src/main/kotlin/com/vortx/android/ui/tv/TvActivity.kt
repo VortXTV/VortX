@@ -19,7 +19,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.vortx.android.player.PlayerPipBridge
+import com.vortx.android.player.PlayerPipHost
 import com.vortx.android.trailer.PreviewWake
 import com.vortx.android.ui.components.AccountStartupLoading
 import androidx.lifecycle.Lifecycle
@@ -65,6 +65,7 @@ internal val LocalTvListHost = staticCompositionLocalOf<TvActivity?> { null }
 /// way the phone does (the source ranking's `isKids` gate lives inside [DetailViewModel], so it applies on
 /// TV with no extra code). Splash + edge-to-edge mirror [com.vortx.android.MainActivity].
 class TvActivity : ComponentActivity() {
+    internal val pictureHost = PlayerPipHost()
     internal val previewInput = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     internal val previewWake = PreviewWake()
@@ -131,6 +132,7 @@ class TvActivity : ComponentActivity() {
         // the default fade is fine at 10 feet.
         installSplashScreen()
         super.onCreate(savedInstanceState)
+        if (!pictureHost.install(this)) return
         deepLinks.restore(savedInstanceState)
         requestId = savedInstanceState?.getLong("vortx.preview.request")?.takeIf { it > 0 }
         listToken = savedInstanceState?.getString("vortx.preview.token")
@@ -199,13 +201,6 @@ class TvActivity : ComponentActivity() {
         listToken = null
         if (!routePreview(intent)) deepLinks.route(intent, forceNewDelivery = true)
         setIntent(intent)
-    }
-
-    /// TV shares the phone Activity's pre-S Home-press PiP bridge. The bridge is intentionally a no-op
-    /// on API 31+ where params-based auto-enter owns the transition.
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        PlayerPipBridge.onUserLeaveHint()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

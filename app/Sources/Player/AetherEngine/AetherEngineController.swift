@@ -500,7 +500,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
                          selected: track.id == active, forced: track.isForced,
                          unavailableReason: track.codec.lowercased() == "xsub"
                             ? String(localized: "This subtitle format is unavailable in AetherEngine") : nil,
-                         isAddedSubtitle: externalRecords[track.id] != nil)
+                         isAddedSubtitle: externalRecords[track.id] != nil, subtitleCodec: track.codec)
             }
         default:
             return []

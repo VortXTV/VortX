@@ -6,10 +6,11 @@ struct EpisodeChartJump: Identifiable {
     let id = UUID()
     let target: EpisodeChart.Target
     let access: RandomPickUIAccess
+    var additionalValidation: (@MainActor () -> Bool)? = nil
 
     @MainActor
     func isCurrent(core: CoreBridge, profiles: ProfileStore, offer: TraktNextEpisodeOffer?) -> Bool {
-        guard access.isNavigationCurrent(profiles: profiles, core: core), !core.playerActive,
+        guard additionalValidation?() != false, access.isNavigationCurrent(profiles: profiles, core: core), !core.playerActive,
               let details = core.metaDetails, let meta = details.meta, meta.type == "series",
               meta.behaviorHints?.hasScheduledVideos != true, let videos = meta.videos,
               target.isCurrent(title: meta.id, videos: videos) else { return false }

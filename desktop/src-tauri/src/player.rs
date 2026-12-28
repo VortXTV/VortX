@@ -100,6 +100,7 @@ pub enum PlayerState {
 struct Player {
     supervisor: Arc<Mutex<Option<SupervisedChild>>>,
     generation: u64,
+    embedded: bool,
     // A single IPC sample spans multiple property reads. A seek on this same file invalidates it.
     seek_revision: u64,
     seeks_pending: usize,
@@ -228,6 +229,18 @@ pub fn status() -> PlayerState {
         .unwrap_or(PlayerState::Failed {
             reason: "status lock poisoned".to_owned(),
         })
+}
+
+/// Zero denotes the in-page video. A separate player window must never pin the shell.
+pub(crate) fn owns_window(generation: u64) -> bool {
+    PLAYER.lock().is_ok_and(|guard| match guard.as_ref() {
+        None => generation == 0 && !matches!(status(), PlayerState::Playing),
+        Some(player) => {
+            player.embedded
+                && player.generation == generation
+                && matches!(status(), PlayerState::Playing)
+        }
+    })
 }
 
 /// Read one fixed set of properties over a short-lived connection. A caller can
@@ -622,6 +635,7 @@ fn play_native(
         Player {
             supervisor: Arc::clone(&supervisor),
             generation,
+            embedded: wid.is_some(),
             seek_revision: 0,
             seeks_pending: 0,
             replay: Arc::new(replay::State::with_sound(policy)),
@@ -1273,6 +1287,7 @@ mod tests {
         let player = Player {
             supervisor: Arc::new(Mutex::new(None)),
             generation: 123,
+            embedded: false,
             seek_revision: 0,
             seeks_pending: 0,
             replay: Arc::default(),
@@ -1384,6 +1399,7 @@ mod tests {
             Player {
                 supervisor: Arc::new(Mutex::new(Some(SupervisedChild::unsupervised(child)))),
                 generation,
+                embedded: false,
                 seek_revision: 0,
                 seeks_pending: 0,
                 replay: Arc::default(),
@@ -1858,6 +1874,7 @@ mod tests {
         let player = Player {
             supervisor: Arc::new(Mutex::new(None)),
             generation,
+            embedded: false,
             seek_revision: 0,
             seeks_pending: 0,
             replay: Arc::default(),
@@ -2062,6 +2079,7 @@ mod tests {
             Player {
                 supervisor: Arc::clone(&supervisor),
                 generation,
+                embedded: false,
                 seek_revision: 0,
                 seeks_pending: 0,
                 replay: Arc::default(),

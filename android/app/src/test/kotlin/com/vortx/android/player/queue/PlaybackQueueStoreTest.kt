@@ -1,8 +1,18 @@
 package com.vortx.android.player.queue
 
+import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.data.PreviewCatalogRepository
+import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.model.PreferredEpisode
+import com.vortx.android.ui.episodes.EpisodeBook
+import com.vortx.android.ui.episodes.EpisodeBookStore
+import com.vortx.android.ui.episodes.EpisodeKey
+import com.vortx.android.ui.episodes.EpisodeRule
+import com.vortx.android.ui.episodes.WholeKind
+import com.vortx.android.ui.episodes.episodeDigest
 import java.util.UUID
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -42,6 +52,61 @@ class PlaybackQueueStoreTest {
             values[key] = value
             return true
         }
+    }
+
+    @Test fun `profile episode changes hide exact rows and retire already captured launch capabilities`() = runTest {
+        val viewer = a.copy(principal = "account.example")
+        val repo = object : CatalogRepository by PreviewCatalogRepository(0) {
+            override fun continueWatchingOwner() = viewer
+            override fun admitClientHomeRows(rows: List<Catalog>, expectedOwner: ContinueWatchingOwner) =
+                Result.success(if (expectedOwner == viewer) rows else emptyList())
+        }
+        val root = java.nio.file.Files.createTempDirectory("queue-episodes").toFile()
+        try {
+            val queue = PlaybackQueueStore(MemoryPersistence(), this, { viewer }, StandardTestDispatcher(testScheduler))
+            queue.bindOwner(viewer)
+            runCurrent()
+            val item = MetaItem("tt1234567", MediaType.SERIES, "Series",
+                preferredEpisode = PreferredEpisode(1, 4, "tt1234567:1:4"))
+            assertTrue(queue.add(viewer, item))
+            val visible = queue.state.value
+            val token = requireNotNull(queue.captureVisible(visible, visible.entries.single()))
+            assertEquals(listOf(item), PlaybackQueuePolicy.visible(repo, root, viewer, listOf(item)).getOrThrow())
+            val book = EpisodeBookStore(root, "example", viewer.profileId)
+            val key = EpisodeKey(episodeDigest(item.id), 1, 4, false)
+            val next = EpisodeBook(recap = EpisodeRule(hide = true), labels = mapOf(key to WholeKind.RECAP))
+            assertTrue(book.save(EpisodeBook(), next) { true })
+            assertTrue(PlaybackQueuePolicy.visible(repo, root, viewer, listOf(item)).getOrThrow().isEmpty())
+            assertFalse(queue.accepts(token))
+            assertFalse(queue.consumeAfterAccepted(token))
+            assertEquals(visible, queue.state.value)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun `visible edits swap adjacent admitted entries around hidden rows and reject retired clicks`() = runTest {
+        val disk = MemoryPersistence()
+        val queue = PlaybackQueueStore(disk, this, { a }, StandardTestDispatcher(testScheduler))
+        queue.bindOwner(a)
+        runCurrent()
+        assertTrue(queue.appendCandidates(a, (1..3).map(::movie)))
+        val original = queue.state.value
+        val visible = PlaybackQueuePresentation.project(original, a, { a }) { items, _ ->
+            Result.success(items.filterNot { it.id == "tt2" })
+        }
+        val (one, hidden, three) = original.entries
+        assertFalse(queue.removeVisible(visible, hidden.id))
+        assertFalse(queue.moveVisible(visible, hidden.id, -1))
+        assertTrue(queue.moveVisible(visible, three.id, -1))
+        assertEquals(listOf(three, hidden, one), queue.state.value.entries)
+        assertFalse(queue.removeVisible(visible, one.id))
+        assertFalse(queue.moveVisible(visible, three.id, -1))
+        val current = queue.state.value
+        assertTrue(queue.toggleOrder(current, QueueOrderAction.REPEAT_ALL))
+        assertFalse(queue.removeVisible(current, one.id))
+        assertTrue(queue.removeVisible(queue.state.value, one.id))
+        assertEquals(listOf(three, hidden), queue.state.value.entries)
     }
 
     @Test fun `bind is initially unavailable then loads only its owner namespace without writing`() = runTest {

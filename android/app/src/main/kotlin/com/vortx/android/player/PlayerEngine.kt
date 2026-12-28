@@ -390,6 +390,8 @@ data class PlayerTrack(
     val disposition: TrackDisposition = TrackDisposition(),
     /** A supported audio stream of this input. A sidecar or unknown origin supplies no evidence. */
     val fileAudio: Boolean = false,
+    /** Metadata only. This confers no access to samples, rendered text or file exports. */
+    val inspection: SubtitleInspection? = null,
 )
 
 /** True only for roles explicitly reported by the engine. Selection is a separate, mutable fact. */

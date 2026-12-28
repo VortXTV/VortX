@@ -64,6 +64,7 @@ internal class PlaybackQueueToken internal constructor(
     val revision: Long,
     val entry: PlaybackQueueEntry,
     val orderEpoch: Long = 0,
+    val episodeRevision: Long? = null,
 ) {
     val proof = Any()
     private var mounted: WeakReference<Any>? = null
@@ -75,9 +76,9 @@ internal class PlaybackQueueToken internal constructor(
 internal object PlaybackQueueModel {
     const val MAX_ENTRIES = 100
 
-    fun capture(state: PlaybackQueueState, owner: ContinueWatchingOwner, id: String): PlaybackQueueToken? =
+    fun capture(state: PlaybackQueueState, owner: ContinueWatchingOwner, id: String, episodeRevision: Long? = null): PlaybackQueueToken? =
         state.takeIf { it.ready && it.owner == owner }?.entries?.firstOrNull { it.id == id }
-            ?.let { PlaybackQueueToken(owner, state.revision, it, state.order.epoch) }
+            ?.let { PlaybackQueueToken(owner, state.revision, it, state.order.epoch, episodeRevision) }
 
     fun accepts(state: PlaybackQueueState, currentOwner: ContinueWatchingOwner, token: PlaybackQueueToken): Boolean =
         state.ready && currentOwner == token.owner && state.owner == token.owner &&
@@ -141,14 +142,18 @@ internal object PlaybackQueueModel {
         return changed(state, state.entries.filterNot { it.id == id })
     }
 
-    fun move(state: PlaybackQueueState, owner: ContinueWatchingOwner, id: String, delta: Int): PlaybackQueueState? {
-        if (state.order.repeatAll || state.order.shuffle != null) return null
-        if (!state.ready || state.owner != owner || delta !in listOf(-1, 1)) return null
-        val from = state.entries.indexOfFirst { it.id == id }
-        val to = from + delta
-        if (from < 0 || to !in state.entries.indices) return null
+    fun move(state: PlaybackQueueState, owner: ContinueWatchingOwner, id: String, delta: Int,
+             visible: List<PlaybackQueueEntry> = state.entries): PlaybackQueueState? {
+        if (state.order.active || !state.ready || state.owner != owner || (delta != -1 && delta != 1)) return null
+        val index = visible.indexOfFirst { it.id == id }
+        if (index < 0) return null
+        val neighbor = visible.getOrNull(index + delta) ?: return null
+        val from = state.entries.indexOf(visible[index])
+        val to = state.entries.indexOf(neighbor)
+        if (from < 0 || to < 0 || (to - from) * delta <= 0) return null
+        // A hidden row between two visible titles keeps its original position.
         val entries = state.entries.toMutableList()
-        entries.add(to, entries.removeAt(from))
+        java.util.Collections.swap(entries, from, to)
         return changed(state, entries)
     }
 
@@ -202,16 +207,29 @@ internal object PlaybackQueueModel {
         return raw
     }
 
+    private val unsafeText = Regex(
+        """//|\\\\|%[0-9a-f]{2}|[\u202a-\u202e\u2066-\u2069]|\b(?:https?|ftp|file|content|data|magnet|rtsp|smb):|\bwww\.|\bbearer\s+|(?:^|\W)(?:auth(?:orization)?|access[_-]?token|refresh[_-]?token|session|cookie|token|password|passphrase|secret|api[_-]?key|key|credentials?)\s*[:=]""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun catalogText(value: String) = value.isNotBlank() && value.length <= 1024 &&
+        value.none(Char::isISOControl) && !unsafeText.containsMatchIn(value)
+
+    private fun String.catalogKey() = catalogText(this) &&
+        none { it.isWhitespace() || it.isISOControl() || it in "/?#@&=\\" }
+
     internal fun catalogOnly(item: MetaItem): MetaItem {
         require(item.type == MediaType.MOVIE || item.type == MediaType.SERIES)
-        require(item.id.isNotBlank() && item.id.length <= 1024 && item.id.none { it.code < 32 })
-        require(item.name.isNotBlank() && item.name.length <= 512 && '\u0000' !in item.name)
+        require(item.id.catalogKey())
+        require(item.name.length <= 512 && catalogText(item.name))
+        require(!item.liveEvidence && item.liveSource == null)
+        // Accept bounded legacy artwork on read, but never persist or reopen a provider URL.
         require(item.poster == null || (item.poster.length <= 4096 && '\u0000' !in item.poster))
         val hint = item.preferredEpisode?.also {
             require(item.type == MediaType.SERIES && it.season >= 0 && it.episode > 0)
-            require(it.videoIdentity == null || (it.videoIdentity.length <= 1024 && it.videoIdentity.none { c -> c.code < 32 }))
+            require(it.videoIdentity == null || it.videoIdentity.catalogKey())
         }?.copy(upNext = false)
-        return MetaItem(id = item.id, type = item.type, name = item.name, poster = item.poster, preferredEpisode = hint)
+        return MetaItem(id = item.id, type = item.type, name = item.name, preferredEpisode = hint)
     }
 }
 
@@ -270,7 +288,6 @@ internal object PlaybackQueueCodec {
             val item = PlaybackQueueModel.catalogOnly(entry.item)
             val o = JSONObject().put("entryId", PlaybackQueueModel.validUuid(entry.id)).put("id", item.id)
                 .put("type", item.type.id).put("name", item.name)
-            item.poster?.let { o.put("poster", it) }
             item.preferredEpisode?.let { e ->
                 val hint = JSONObject().put("season", e.season).put("number", e.episode)
                 e.videoIdentity?.let { hint.put("videoId", it) }

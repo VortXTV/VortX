@@ -41,7 +41,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.prefs.AppLanguage
 import com.vortx.android.ui.prefs.AppearancePrefs
+import com.vortx.android.ui.settings.ViewerLayoutControls
 import com.vortx.android.ui.theme.LocalProfileTheme
+import com.vortx.android.ui.theme.viewerCanvas
+import androidx.compose.ui.graphics.Color
 import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
@@ -62,6 +65,8 @@ fun AppearanceScreen(
     val percent = (appearance.textScale * 100).roundToInt()
 
     Scaffold(
+        modifier = Modifier.viewerCanvas(),
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
                 title = { Text("Appearance", style = VortXTheme.type.cardTitle) },
@@ -82,6 +87,7 @@ fun AppearanceScreen(
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
             val localTheme = LocalProfileTheme.current
+            ViewerLayoutControls(isTv)
             ThemeImportControls(localTheme, isTv)
             if (!isTv) com.vortx.android.party.WatchPartySetting { label, detail, checked, change ->
                 SettingsSection(title = "Navigation", footer = detail) {

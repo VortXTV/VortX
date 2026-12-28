@@ -128,7 +128,7 @@ final class SavedPlaylistStore: ObservableObject {
     /// Receipt states come from the existing exact cloud-candidate matcher. Local register readback alone
     /// never changes an item to saved; no receipt or a retired volatile receipt remains unknown.
     var canBrowseCurrentProfile: Bool {
-        guard let target, let receiptOwner, target.profileID == ProfileStore.shared.activeID else { return false }
+        guard queue.hasEligibleViewer, let target, let receiptOwner, target.profileID == ProfileStore.shared.activeID else { return false }
         return core.nativePlaylistTargetIsCurrent(target) && core.nativePlaylistReceiptOwnerIsCurrent(receiptOwner)
     }
 
@@ -281,7 +281,7 @@ final class SavedPlaylistStore: ObservableObject {
     }
 
     var visibleDrafts: [SavedPlaylistDraft] {
-        guard let target, let receiptOwner, core.nativePlaylistTargetIsCurrent(target),
+        guard canBrowseCurrentProfile, let target, let receiptOwner, core.nativePlaylistTargetIsCurrent(target),
               core.nativePlaylistReceiptOwnerIsCurrent(receiptOwner) else { return [] }
         return drafts.values.filter {
             $0.accountIdentity == receiptOwner.credentialNamespace && $0.profileID == target.profileID
@@ -289,7 +289,7 @@ final class SavedPlaylistStore: ObservableObject {
     }
 
     func draft(_ id: UUID) -> SavedPlaylistDraft? {
-        guard let draft = drafts[id], let target, let receiptOwner,
+        guard canBrowseCurrentProfile, let draft = drafts[id], let target, let receiptOwner,
               core.nativePlaylistTargetIsCurrent(target), core.nativePlaylistReceiptOwnerIsCurrent(receiptOwner),
               draft.accountIdentity == receiptOwner.credentialNamespace, draft.profileID == target.profileID else { return nil }
         return draft
@@ -314,12 +314,13 @@ final class SavedPlaylistStore: ObservableObject {
     }
 
     /// Capture the queue, owner and profile target synchronously from the Save Queue button action.
-    func prepareSaveCurrentQueue(named rawName: String) -> SavedPlaylistWriteIntent? {
+    func prepareSaveCurrentQueue(named rawName: String, ownerGeneration expectedGeneration: UUID? = nil)
+        -> SavedPlaylistWriteIntent? {
         guard let name = Self.validName(rawName) else {
             message = "Enter a playlist name of up to 160 UTF-8 bytes."
             return nil
         }
-        guard let context = capturedWriteContext(),
+        guard let context = capturedWriteContext(expectedGeneration: expectedGeneration),
               let queueTarget = queue.capturePlaylistImportTarget(),
               let snapshot = queue.playlistSnapshot(for: queueTarget),
               context.target.profileID == ProfileStore.shared.activeID else {
@@ -336,33 +337,66 @@ final class SavedPlaylistStore: ObservableObject {
 
     /// Add is one synchronous admitted queue transaction. The originating detail view's generation is
     /// required so an old detail cannot switch to a successor profile that happens to share this field.
-    func addToQueue(record observedRecord: SavedPlaylistRecord, ownerGeneration expectedGeneration: UUID) {
+    func addToQueue(record observedRecord: SavedPlaylistRecord, ownerGeneration expectedGeneration: UUID,
+                    playNext entryID: UUID? = nil) {
         guard let context = capturedWriteContext(observedRecord: observedRecord, expectedGeneration: expectedGeneration) else { return }
         guard let document = observedRecord.document, let queueTarget = queue.capturePlaylistImportTarget() else {
             message = "This playlist or queue is not available for the original profile. Nothing changed."
             return
         }
         let currentRegister = try? core.nativePlaylistRegisters(target: context.target)[observedRecord.field]
-        guard core.nativePlaylistTargetIsCurrent(context.target), currentRegister == observedRecord.register else {
+        guard core.nativePlaylistTargetIsCurrent(context.target),
+              VortxNativeHostFieldEvidence.json(currentRegister, observedRecord.register) else {
             message = "This playlist changed. Refresh it before adding it to the queue."
             return
         }
-        guard queue.appendCandidates(document.entries.map(\.candidate), target: queueTarget) else {
+        let candidates: [PlaybackTitleQueuePolicy.Candidate]
+        if let entryID {
+            guard let entry = document.entries.first(where: { $0.id == entryID }) else {
+                message = String(localized: "This playlist item is no longer available.")
+                return
+            }
+            candidates = [entry.candidate]
+        } else {
+            candidates = document.entries.map(\.candidate)
+        }
+        guard queue.permitsPlaylistCandidates(candidates) else {
+            message = String(localized: "This selection contains an unavailable title. The queue hasn’t changed.")
+            return
+        }
+        guard queue.appendCandidates(candidates, target: queueTarget, placement: entryID == nil ? .last : .next) else {
             message = queue.admissionProblem
             return
         }
-        message = "Added to the queue. Choose Play queue when you’re ready."
+        message = entryID == nil ? "Added to the queue. Choose Play queue when you’re ready."
+            : String(localized: "This item is next in the queue.")
     }
 
     func prepareRename(record observedRecord: SavedPlaylistRecord, to rawName: String,
                        ownerGeneration expectedGeneration: UUID) -> SavedPlaylistWriteIntent? {
+        guard let document = observedRecord.document else { return nil }
+        return prepareEdit(record: observedRecord, to: rawName, entryIDs: document.entries.map(\.id),
+                           ownerGeneration: expectedGeneration)
+    }
+
+    /// Only an ordered subset of the opened document can be saved. Never accept replacement
+    /// metadata from a row, use its title as identity, or transfer a queue ticket to the register.
+    func prepareEdit(record observedRecord: SavedPlaylistRecord, to rawName: String, entryIDs: [UUID],
+                     ownerGeneration expectedGeneration: UUID) -> SavedPlaylistWriteIntent? {
         guard let context = capturedWriteContext(observedRecord: observedRecord, expectedGeneration: expectedGeneration) else { return nil }
         guard let document = observedRecord.document else { return nil }
         guard let name = Self.validName(rawName) else {
             message = "Enter a playlist name of up to 160 UTF-8 bytes."
             return nil
         }
-        let replacement = VortxNativePlaylist.Document(id: document.id, name: name, entries: document.entries)
+        let originals = Dictionary(uniqueKeysWithValues: document.entries.map { ($0.id, $0) })
+        guard entryIDs.count <= originals.count, Set(entryIDs).count == entryIDs.count,
+              entryIDs.allSatisfy({ originals[$0] != nil }) else {
+            message = String(localized: "This playlist item is no longer available.")
+            return nil
+        }
+        let replacement = VortxNativePlaylist.Document(id: document.id, name: name,
+            entries: entryIDs.compactMap { originals[$0] })
         return makeWriteIntent(document: replacement, field: observedRecord.field, expectedRegister: observedRecord.register,
             operation: .save, context: context)
     }
@@ -396,7 +430,7 @@ final class SavedPlaylistStore: ObservableObject {
 
     /// The confirmation action passes the already prepared immutable intent to this async method.
     /// It never captures or substitutes a target after Task starts.
-    func perform(_ intent: SavedPlaylistWriteIntent) async {
+    func perform(_ intent: SavedPlaylistWriteIntent, onSaved: @MainActor () -> Void = {}) async {
         let draft = SavedPlaylistDraft(
             id: UUID(), ownerGeneration: intent.ownerGeneration,
             accountIdentity: intent.receiptOwner.credentialNamespace,
@@ -405,7 +439,7 @@ final class SavedPlaylistStore: ObservableObject {
             value: intent.value, operation: intent.operation
         )
         await persist(draft, using: intent.target, receiptOwner: intent.receiptOwner,
-                      retainedSourceDraft: intent.retainedSourceDraft)
+                      retainedSourceDraft: intent.retainedSourceDraft, onSaved: onSaved)
     }
 
     /// Save-as-copy is prepared from the visible same-scope draft and current original generation.
@@ -511,6 +545,7 @@ final class SavedPlaylistStore: ObservableObject {
 
     private func capturedWriteContext(expectedGeneration: UUID? = nil)
         -> (target: CoreBridge.NativePlaylistTarget, receiptOwner: NativePlaylistReceiptOwner, ownerGeneration: UUID)? {
+        guard queue.hasEligibleViewer else { return nil }
         if let expectedGeneration {
             guard ownerGeneration == expectedGeneration,
                   let target, let receiptOwner,
@@ -539,6 +574,10 @@ final class SavedPlaylistStore: ObservableObject {
                                            receiptOwner: NativePlaylistReceiptOwner,
                                            ownerGeneration: UUID),
                                  retainedSourceDraft: UUID? = nil) -> SavedPlaylistWriteIntent? {
+        guard Self.validName(document.name) != nil, queue.permitsPlaylistCandidates(document.entries.map(\.candidate)) else {
+            message = String(localized: "Remove unavailable items before saving this playlist.")
+            return nil
+        }
         do {
             let value = try VortxNativePlaylist.encodedValue(document)
             return SavedPlaylistWriteIntent(target: context.target, receiptOwner: context.receiptOwner,
@@ -565,6 +604,7 @@ final class SavedPlaylistStore: ObservableObject {
     }
 
     private func targetForNewGesture() -> CoreBridge.NativePlaylistTarget? {
+        guard queue.hasEligibleViewer else { return nil }
         if let target {
             let ownerIsCurrent = receiptOwner.map { core.nativePlaylistReceiptOwnerIsCurrent($0) } ?? false
             guard core.nativePlaylistTargetIsCurrent(target), ownerIsCurrent,
@@ -669,7 +709,7 @@ final class SavedPlaylistStore: ObservableObject {
 
     private func persist(_ draft: SavedPlaylistDraft, using captured: CoreBridge.NativePlaylistTarget,
                          receiptOwner capturedReceiptOwner: NativePlaylistReceiptOwner,
-                         retainedSourceDraft: UUID? = nil) async {
+                         retainedSourceDraft: UUID?, onSaved: @MainActor () -> Void) async {
         guard draft.accountIdentity == capturedReceiptOwner.credentialNamespace,
               draft.profileID == captured.profileID,
               draft.ownerGeneration == ownerGeneration,
@@ -697,7 +737,9 @@ final class SavedPlaylistStore: ObservableObject {
             try Task.checkCancellation()
             let budget = try await core.prepareNativePlaylistExportBudget(target: captured)
             try Task.checkCancellation()
-            guard draft.ownerGeneration == ownerGeneration, self.receiptOwner == capturedReceiptOwner,
+            guard queue.hasEligibleViewer,
+                  draft.operation == .delete || queue.permitsPlaylistCandidates(draft.document?.entries.map(\.candidate) ?? []),
+                  draft.ownerGeneration == ownerGeneration, self.receiptOwner == capturedReceiptOwner,
                   core.nativePlaylistTargetIsCurrent(captured),
                   core.nativePlaylistReceiptOwnerIsCurrent(capturedReceiptOwner) else {
                 throw VortxNativeError.superseded
@@ -739,6 +781,7 @@ final class SavedPlaylistStore: ObservableObject {
             if let retainedSourceDraft { drafts.removeValue(forKey: retainedSourceDraft) }
             message = "Saved to this profile. Cloud acceptance is not confirmed."
             readRegisters(using: captured)
+            onSaved()
         } catch {
             // Keep the exact draft and expected raw register. Offer recovery actions only when their original
             // captured session is still current; never imply that a retired generation can write or reload.
@@ -790,8 +833,7 @@ final class SavedPlaylistStore: ObservableObject {
 
     private static func validName(_ raw: String) -> String? {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value.utf8.count <= 160,
-              !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        guard PlaybackTitleQueuePolicy.Candidate.valid(value, limit: 160) else { return nil }
         return value
     }
 

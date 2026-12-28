@@ -5123,6 +5123,7 @@ final class MPVMetalViewController: PlatformViewController {
             var id = 0, type = "", title = "", lang = ""
             var selected = false, forced = false, dependent = false, external = false
             var hearingImpaired = false, original = false
+            var subtitleCodec: String?
             var seen = Set<String>()
             for field in 0..<Int(fields.pointee.num) {
                 guard let keyPointer = fields.pointee.keys[field] else { return nil }
@@ -5140,6 +5141,10 @@ final class MPVMetalViewController: PlatformViewController {
                     if key == "type" { type = text }
                     else if key == "title" { title = text }
                     else { lang = text }
+                case "codec":
+                    if value.format == MPV_FORMAT_STRING, let codec = value.u.string {
+                        subtitleCodec = String(cString: codec)
+                    }
                 case "selected", "forced", "dependent", "external", "hearing-impaired", "original":
                     guard seen.insert(key).inserted, value.format == MPV_FORMAT_FLAG else { return nil }
                     let flag = value.u.flag > 0
@@ -5155,7 +5160,8 @@ final class MPVMetalViewController: PlatformViewController {
             guard matches(type), !dependent else { continue }
             result.append(MPVTrack(id: id, type: type, title: title, lang: lang,
                                    selected: selected, forced: forced, isAddedSubtitle: type == "sub" && external,
-                                   hearingImpaired: hearingImpaired, original: original))
+                                   hearingImpaired: hearingImpaired, original: original,
+                                   subtitleCodec: type == "sub" ? subtitleCodec : nil))
         }
         return result
     }

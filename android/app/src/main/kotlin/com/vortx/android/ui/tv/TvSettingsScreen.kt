@@ -131,6 +131,7 @@ import com.vortx.android.profile.UserProfile
 import com.vortx.android.stats.WatchStatsScreen
 import com.vortx.android.stats.rememberWatchStatsViewer
 import com.vortx.android.tv.TopShelfSettings
+import com.vortx.android.ui.settings.LocalViewerLayout
 import com.vortx.android.ui.settings.SettingsMenu
 import com.vortx.android.ui.settings.SettingsOrderControls
 import com.vortx.android.ui.settings.SettingsSlot
@@ -649,6 +650,9 @@ fun TvSettingsScreen(
 
             section(SettingsSlot.APPEARANCE, stringResource(R.string.settings_order_appearance), show(
                     "appearance", "theme", "accent", "oled", "text size", "app language", "badge style", "badge colours",
+                    "font", "gradient", "layout", "margins", "navigation", "comfort",
+                    stringResource(R.string.viewer_typeface), stringResource(R.string.viewer_navigation),
+                    stringResource(R.string.viewer_layout), stringResource(R.string.viewer_safe),
                     "home", "discover", "collections", "spoiler", "poster", "continue watching", "watch party",
                     "streaming", "services",
                 )) { title ->
@@ -1163,10 +1167,11 @@ fun TvSettingsScreen(
                 }
             }
 
-            section(SettingsSlot.ABOUT, stringResource(R.string.settings_order_about), show("about", "diagnostics", "logging", "log", "version", "what's new", "whats new", "update")) { title ->
+            section(SettingsSlot.ABOUT, stringResource(R.string.settings_order_about), show("about", "diagnostics", "logging", "log", "version", "what's new", "whats new", "update", "beta", "stable",
+                stringResource(R.string.settings_order_news), stringResource(R.string.update_notices_entry, BuildConfig.VERSION_NAME))) { title ->
                 TvSettingsSection(title) {
                     // The passive "update available" banner (sideloaded, no store channel). Renders nothing
-                    // when up to date or dismissed; focusing + selecting it opens the install channel.
+                    // when up to date or dismissed. Select to review the release notes.
                     UpdateAvailableBanner()
                     TvSettingsNavigationRow(
                         label = "Diagnostics",
@@ -1174,14 +1179,18 @@ fun TvSettingsScreen(
                         onClick = { route = TvSettingsRoute.DIAGNOSTICS },
                     )
                     TvSettingsNavigationRow(
-                        label = "What's New",
-                        detail = "VortX ${BuildConfig.VERSION_NAME}",
+                        label = stringResource(R.string.settings_order_news),
+                        detail = if (activeProfile?.isKids == false) stringResource(R.string.update_notices_entry, BuildConfig.VERSION_NAME)
+                            else "VortX ${BuildConfig.VERSION_NAME}",
                         onClick = { route = TvSettingsRoute.WHATS_NEW },
                     )
                 }
             }
         }
-        val visible = menu.visible(arrangement.layout, arrangement.showAll, searching = trimmedQuery.isNotEmpty())
+        val viewer = LocalViewerLayout.current
+        val simple = viewer?.value?.simple == true
+        val visible = menu.visible(arrangement.layout, if (simple) viewer.expanded else arrangement.showAll,
+            searching = trimmedQuery.isNotEmpty(), simple = simple)
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             state = settingsListState,
@@ -1196,7 +1205,8 @@ fun TvSettingsScreen(
 
             item(key = "arrange") {
                 Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
-                    SettingsOrderControls(arrangement, menu, searching = trimmedQuery.isNotEmpty()) { label, detail, focus, open ->
+                    SettingsOrderControls(arrangement, menu, searching = trimmedQuery.isNotEmpty(),
+                        clearSearch = { settingsQuery = "" }) { label, detail, focus, open ->
                         TvSettingsNavigationRow(label, detail, onClick = open, focusRequester = focus)
                     }
                 }

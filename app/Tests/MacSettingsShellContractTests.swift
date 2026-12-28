@@ -63,7 +63,9 @@ require(rootView.contains("ViewThatFits(in: .horizontal)") && rootView.contains(
         "wide horizontal navigation hugs its destinations with a scrolling overflow fallback")
 require(rootView.contains("if topNavigation {\n                    CinemaNavigationShell {")
         && rootView.contains("CinemaCompactNavigationShell {\n                        measuredTabContent\n                    } navigation: {\n                        bottomTabBarRow")
-        && rootView.contains(".safeAreaInset(edge: .bottom, spacing: 0) { navigation }"),
+        && rootView.contains(".safeAreaInset(edge: compactTop ? .top : .bottom, spacing: 0) { navigation }")
+        && rootView.contains("@Entry var cinemaCompactTopNavigation = false")
+        && rootView.contains(".environment(\\.cinemaCompactTopNavigation, simpleViewOptions.compactTop)"),
         "mobile shell reserves real top/bottom chrome space outside the detail viewport")
 require(rootView.contains("ScrollView(.horizontal, showsIndicators: false)") && rootView.contains("proxy.scrollTo(item.rawValue, anchor: .center)"),
         "narrow desktop navigation scrolls selected routes into view")

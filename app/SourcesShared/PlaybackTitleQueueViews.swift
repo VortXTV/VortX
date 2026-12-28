@@ -7,20 +7,34 @@ struct PlaybackTitleQueueButton: View {
     var onInteraction: () -> Void = {}
     @ObservedObject private var queue = PlaybackTitleQueue.shared
     @State private var showActions = false
+    @State private var selection: Selection?
     @State private var message: String?
 
+    private struct Selection {
+        let candidate: PlaybackTitleQueuePolicy.Candidate
+        let target: PlaybackTitleQueue.PlaylistImportTarget
+    }
+
     var body: some View {
-        Button { onInteraction(); queue.activateCurrentOwner(); showActions = true } label: {
+        Button {
+            onInteraction()
+            queue.activateCurrentOwner()
+            selection = queue.capturePlaylistImportTarget().map { Selection(candidate: candidate, target: $0) }
+            showActions = true
+        } label: {
             Label("Queue", systemImage: "text.line.first.and.arrowtriangle.forward")
         }
         .buttonStyle(ChipButtonStyle())
+        .disabled(!queue.hasEligibleViewer)
         .accessibilityHint("Play this title next, add it to the end, or edit the playback queue.")
         .onAppear { queue.activateCurrentOwner() }
         .confirmationDialog("Playback queue", isPresented: $showActions, titleVisibility: .visible) {
-            Button("Play next") { add(.next) }
-                .disabled(!queue.canEditQueue)
-            Button("Add to end") { add(.last) }
-                .disabled(!queue.canEditQueue)
+            if let selection, selection.candidate == candidate, queue.canEnqueue(candidate) {
+                Button("Play next") { add(.next, selection: selection) }
+                    .disabled(!queue.canEditQueue)
+                Button("Add to end") { add(.last, selection: selection) }
+                    .disabled(!queue.canEditQueue)
+            }
             Button("Open queue") { queue.showEditor() }
         }
         .alert("Playback queue", isPresented: Binding(
@@ -28,10 +42,67 @@ struct PlaybackTitleQueueButton: View {
         )) { Button("OK", role: .cancel) {} } message: { Text(message ?? "") }
     }
 
-    private func add(_ placement: PlaybackTitleQueuePolicy.Placement) {
-        if !queue.enqueue(candidate, placement: placement) {
+    private func add(_ placement: PlaybackTitleQueuePolicy.Placement, selection: Selection) {
+        if selection.candidate != candidate || !queue.enqueue(selection.candidate, placement: placement, target: selection.target) {
             message = queue.admissionProblem
         }
+    }
+}
+
+/// Keep row buttons independent inside a Form, including on touch devices where
+/// the default list button style would otherwise invoke every action at once.
+@MainActor
+struct PlaybackQueueEntryRow: View {
+    let entry: PlaybackTitleQueuePolicy.Entry
+    let index: Int
+    let count: Int
+    let available: Bool
+    let playNext: (() -> Void)?
+    let move: (Int) -> Void
+    let remove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text((index + 1).formatted()).monospacedDigit().foregroundStyle(.secondary)
+                if available {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: entry.candidate.title).font(.headline)
+                        if let label = entry.candidate.episodeLabel {
+                            Text(verbatim: label).font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    Text("Unavailable title").foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { controls }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 12) { controls }
+            }
+            .font(.callout)
+            .buttonStyle(.bordered)
+        }
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .contain)
+        #if os(tvOS)
+        .focusSection()
+        #endif
+    }
+
+    @ViewBuilder private var controls: some View {
+        if available {
+            if let playNext {
+                Button(action: playNext) { Label("Play next", systemImage: "text.insert") }
+                    .accessibilityHint("Put this item first in the queue without starting playback.")
+            }
+            Button { move(-1) } label: { Label("Move up", systemImage: "arrow.up") }
+                .disabled(index == 0)
+            Button { move(1) } label: { Label("Move down", systemImage: "arrow.down") }
+                .disabled(index + 1 == count)
+        }
+        Button(role: .destructive, action: remove) { Label("Remove", systemImage: "minus.circle") }
     }
 }
 
@@ -40,12 +111,19 @@ struct PlaybackTitleQueueButton: View {
 @MainActor
 struct PlaybackTitleQueueEditor: View {
     @ObservedObject private var queue = PlaybackTitleQueue.shared
+    @ObservedObject private var feedback = RecommendationFeedback.shared
+    @ObservedObject private var episodes = WholeEpisodeStore.shared
+    @ObservedObject private var privacy = LiveStationPrivacy.shared
+    @ObservedObject private var preferences = CatalogPreferences.shared
     @Environment(\.dismiss) private var dismiss
     #if os(tvOS)
     @State private var showSavedPlaylists = false
     #endif
 
     var body: some View {
+        let upcoming = queue.upcoming
+        let unavailable = queue.unavailableEntryIDs(in: upcoming)
+        let target = queue.capturePlaylistImportTarget()
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 HStack {
@@ -78,23 +156,33 @@ struct PlaybackTitleQueueEditor: View {
                     Button("Retry saving") { _ = queue.retryPersistence() }
                 }
                 if let active = queue.activeEntry {
+                    let available = queue.permitsPlaylistCandidates([active.candidate])
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Current item").font(.headline)
-                        title(active)
-                        if queue.completionPaused {
+                        if available {
+                            title(active)
+                        } else {
+                            Text("Unavailable title").foregroundStyle(.secondary)
+                        }
+                        if !available && !FullscreenPlaybackGate.shared.playerActive {
+                            Button("Remove", role: .destructive) { queue.remove(active.id, target: target) }
+                                .disabled(!queue.canEditQueue)
+                        } else if queue.completionPaused {
                             Text("Playback finished. Save the queue, then continue when you’re ready.")
                                 .font(.callout).foregroundStyle(.secondary)
                             Button(queue.upcoming.isEmpty ? "Finish queue" : "Continue queue") {
-                                _ = queue.continueCompletedQueue()
+                                if queue.isCurrentPresentation(target) { _ = queue.continueCompletedQueue() }
                             }
                             .disabled(!queue.canContinueCompletedQueue)
                         } else if !FullscreenPlaybackGate.shared.playerActive {
-                            Button("Retry current item") { _ = queue.retryCurrent() }
-                                .disabled(!queue.canUseQueue)
+                            Button("Retry current item") {
+                                if queue.isCurrentPresentation(target) { _ = queue.retryCurrent() }
+                            }
+                            .disabled(!queue.canEditQueue)
                         }
                     }
                 }
-                if queue.upcoming.isEmpty {
+                if upcoming.isEmpty {
                     Text("Add titles from their detail page to build your queue.")
                         .foregroundStyle(.secondary)
                 } else {
@@ -103,26 +191,23 @@ struct PlaybackTitleQueueEditor: View {
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     if queue.canStart {
-                        Button { _ = queue.requestNext() } label: { Label("Play queue", systemImage: "play.fill") }
+                        Button {
+                            if queue.isCurrentPresentation(target) { _ = queue.requestNext() }
+                        } label: { Label("Play queue", systemImage: "play.fill") }
                     }
-                    Text("Up next · \(queue.upcoming.count)").font(.headline)
-                    ForEach(Array(queue.upcoming.enumerated()), id: \.element.id) { index, entry in
-                        VStack(alignment: .leading, spacing: 10) {
-                            title(entry)
-                            HStack(spacing: 18) {
-                                Button { queue.move(entry.id, by: -1) } label: { Label("Move up", systemImage: "arrow.up") }
-                                    .disabled(index == 0 || !queue.canEditQueue)
-                                Button { queue.move(entry.id, by: 1) } label: { Label("Move down", systemImage: "arrow.down") }
-                                    .disabled(index + 1 == queue.upcoming.count || !queue.canEditQueue)
-                                Button(role: .destructive) { queue.remove(entry.id) } label: { Label("Remove", systemImage: "minus.circle") }
-                                    .disabled(!queue.canEditQueue)
-                            }
-                            .font(.callout)
-                        }
-                        .padding(.vertical, 10)
+                    Text("Up next · \(upcoming.count)").font(.headline)
+                    ForEach(Array(upcoming.enumerated()), id: \.element.id) { index, entry in
+                        PlaybackQueueEntryRow(entry: entry, index: index, count: upcoming.count,
+                            available: !unavailable.contains(entry.id),
+                            playNext: index == 0 ? nil : target.map { target in
+                                { queue.makeNext(entry.id, target: target) }
+                            },
+                            move: { queue.move(entry.id, by: $0, target: target) },
+                            remove: { queue.remove(entry.id, target: target) })
+                            .disabled(!queue.canEditQueue)
                         Divider()
                     }
-                    Button("Clear upcoming titles", role: .destructive) { queue.clearUpcoming() }
+                    Button("Clear upcoming titles", role: .destructive) { queue.clearUpcoming(target: target) }
                         .disabled(!queue.canEditQueue)
                 }
             }

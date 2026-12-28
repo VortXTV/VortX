@@ -2,6 +2,7 @@ package com.vortx.android.integrations
 
 import com.vortx.android.engine.OHJson
 import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
 import com.vortx.android.profile.AdmittedPickerRoster
 import com.vortx.android.profile.UserProfile
 import kotlinx.coroutines.CancellationException
@@ -21,6 +22,8 @@ internal object TraktPersonal {
     object Removed : Result
     object Unavailable : Result
     object Rejected : Result
+    object Uncertain : Result
+    object Blocked : Result
 
     /** Only the transport can attest that this status came from the exact submitted request. */
     fun failure(status: Int): Result = if (status == 401) Rejected else Unavailable
@@ -69,15 +72,36 @@ internal object TraktPersonal {
         return roster?.comparisonAccess(profiles, active, needsPicker, active.id)
     }
 
-    fun title(type: MediaType, id: String): Title? {
+    fun title(type: MediaType, id: String): Title? = parseTitle(type, id, readOnly = false)
+
+    // A linked media server can have older catalogue IDs. Only expose a GET to the
+    // resume comparison, never a wider Title that can be sent to a write operation.
+    fun resumePlayback(type: MediaType, id: String, season: Int?, episode: Int?, durationMs: Long): Request? =
+        parseTitle(type, id, readOnly = true)?.playback(season, episode, durationMs)
+
+    private fun parseTitle(type: MediaType, id: String, readOnly: Boolean): Title? {
         if (type != MediaType.MOVIE && type != MediaType.SERIES) return null
         val series = type == MediaType.SERIES
         val bucket = if (series) "shows" else "movies"
-        if (id.matches(Regex("tt[0-9]{6,12}")) && id.any { it in '1'..'9' }) return Title(bucket, id, null)
+        val imdb = if (readOnly) Regex("tt[0-9]{6,12}") else Regex("tt[0-9]{7,10}")
+        if (id.matches(imdb) && id.any { it in '1'..'9' }) return Title(bucket, id, null)
         val prefix = if (series) "tv" else "movie"
         val number = Regex("tmdb:(?:$prefix:)?([1-9][0-9]{0,9})").matchEntire(id)?.groupValues?.get(1)
             ?.toIntOrNull() ?: return null
         return Title(bucket, null, number)
+    }
+
+    /** Only a selected, unique catalog row with explicit coordinates and a corroborating parent. */
+    fun episode(detail: MetaDetail, selected: String?): Title? {
+        if (selected.isNullOrBlank() || detail.type != MediaType.SERIES || detail.hasEpisodeChoices ||
+            detail.videos.size !in 1..10_000) return null
+        val row = detail.videos.singleOrNull { it.id == selected } ?: return null
+        val parent = title(detail.type, detail.id) ?: return null
+        if (!row.hasExplicitSeason || !row.hasExplicitEpisode || row.season !in 0..9999 || row.episode !in 1..99999 ||
+            detail.videos.count { it.season == row.season && it.episode == row.episode } != 1) return null
+        if (selected != "${detail.id}:${row.season}:${row.episode}" &&
+            selected != "${parent.canonicalId}:${row.season}:${row.episode}") return null
+        return parent.withEpisode(row.season, row.episode)
     }
 
     private const val MOVIE_PLAYBACK = "/sync/playback/movies?extended=full"
@@ -85,7 +109,14 @@ internal object TraktPersonal {
     class Pause(val positionMs: Long, val pausedAt: java.time.Instant, val playbackId: Long? = null,
                 val progress: String? = null) : Result
 
-    class Title(private val bucket: String, private val imdb: String?, private val tmdb: Int?) {
+    class Title(private val bucket: String, private val imdb: String?, private val tmdb: Int?,
+                val season: Int? = null, val number: Int? = null) {
+        val canonicalId get() = imdb ?: "tmdb:$tmdb"
+        val receiptKey get() = "$bucket|$canonicalId|$season|$number"
+        val canRemove get() = season == null
+        internal fun withEpisode(season: Int, number: Int) = Title(bucket, imdb, tmdb, season, number)
+        fun ids(): JSONObject = if (imdb != null) JSONObject().put("imdb", imdb) else JSONObject().put("tmdb", tmdb)
+
         /** Trakt records a percentage for a title, never an edition-bound file position. */
         fun playback(season: Int?, episode: Int?, durationMs: Long): Request? {
             val series = bucket == "shows"
@@ -130,9 +161,14 @@ internal object TraktPersonal {
             require(status == 200)
             val type = if (bucket == "shows") "show" else "movie"
             val match = OHJson.array(bytes).asSequence().map { OHJson.Obj(it) }.singleOrNull { row ->
-                if (row.text("type") != type) return@singleOrNull false
-                require("episode" !in row.keys && "season" !in row.keys &&
-                    (if (type == "show") "movie" else "show") !in row.keys)
+                if (row.text("type") != (if (season != null) "episode" else type)) return@singleOrNull false
+                require("season" !in row.keys && (if (type == "show") "movie" else "show") !in row.keys)
+                if (season == null) require("episode" !in row.keys)
+                else {
+                    val item = row.obj("episode")
+                    if (OHJson.integer(item.raw("season")) != season.toLong() ||
+                        OHJson.integer(item.raw("number")) != number?.toLong()) return@singleOrNull false
+                }
                 val ids = row.obj(type).obj("ids")
                 val id = ids[if (imdb != null) "imdb" else "tmdb"] ?: return@singleOrNull false
                 if (OHJson.utf8(id) == "null") return@singleOrNull false
@@ -144,19 +180,28 @@ internal object TraktPersonal {
         }
 
         fun rate(score: Int) = if (score in 1..10) submit(score) else null
-        fun remove() = submit(null)
+        fun remove(): Request {
+            // Without an episode-specific ID, a removal could clear the entire show rating.
+            check(canRemove)
+            return submit(null)
+        }
 
         private fun submit(score: Int?): Request {
-            val ids = if (imdb != null) JSONObject().put("imdb", imdb) else JSONObject().put("tmdb", tmdb)
-            val row = JSONObject().put("ids", ids)
-            if (score != null) row.put("rating", score)
+            val row = JSONObject().put("ids", ids())
+            val affected = if (season != null) "episodes" else bucket
+            if (season != null) {
+                val episode = JSONObject().put("number", number).put("rating", requireNotNull(score))
+                val group = JSONObject().put("number", season).put("episodes", JSONArray().put(episode))
+                row.put("seasons", JSONArray().put(group))
+            } else if (score != null) row.put("rating", score)
             val body = JSONObject().put(bucket, JSONArray().put(row)).toString()
             val remove = score == null
             return Request(if (remove) "/sync/ratings/remove" else "/sync/ratings", body) { status, bytes ->
                 require(status == if (remove) 200 else 201)
                 val receipt = OHJson.Obj(bytes)
                 val missing = receipt.obj("not_found")
-                require(bucket in missing.keys && missing.keys.all { OHJson.array(missing.raw(it)).isEmpty() })
+                require(affected in missing.keys && missing.keys.all { OHJson.array(missing.raw(it)).isEmpty() })
+                if (season != null) require(receipt.keys == setOf("added", "not_found"))
                 var confirmed = false
                 for (action in receipt.keys - "not_found") {
                     require(action in setOf("added", "updated", "deleted", "existing"))
@@ -164,7 +209,7 @@ internal object TraktPersonal {
                     for (kind in counts.keys) {
                         val count = OHJson.integer(counts.raw(kind))
                         if (count == 0L) continue
-                        require(!confirmed && count == 1L && kind == bucket)
+                        require(!confirmed && count == 1L && kind == affected)
                         require(if (remove) action == "deleted" else action == "added" || action == "updated")
                         confirmed = true
                     }

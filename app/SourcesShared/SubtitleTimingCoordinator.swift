@@ -62,6 +62,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         let onMounted: (@MainActor () -> Void)?
         let prepare: SubtitleTimingPreparedMountAction?
         let cues: SubtitleTimingCueSource?
+        let viewerData: (@MainActor () -> Data?)?
         let language: String?
         let candidates: SubtitleCandidateProvider?
         var rawOnScreen = false
@@ -218,12 +219,14 @@ final class SubtitleTimingCoordinator: ObservableObject {
     func didMount(subtitleKey: String, kind: SubtitleMountKind, url: String?, eligible: Bool = true,
                   mount: SubtitleTimingMountAction?, onMounted: (@MainActor () -> Void)? = nil,
                   prepare: SubtitleTimingPreparedMountAction? = nil, cues: SubtitleTimingCueSource? = nil,
-                  language: String? = nil, candidates: SubtitleCandidateProvider? = nil) {
+                  language: String? = nil, candidates: SubtitleCandidateProvider? = nil,
+                  viewerData: (@MainActor () -> Data?)? = nil) {
         saves.flush()
         ratioListOpen = false
         closeTools()
         mounting = Mounting(subtitleKey: subtitleKey, url: url, action: mount, onMounted: onMounted,
-                            prepare: prepare, cues: cues, language: language, candidates: candidates)
+                            prepare: prepare, cues: cues, viewerData: kind == .file ? viewerData : nil,
+                            language: language, candidates: candidates)
         let record = saves.record(scope: scope, profile: profile, subtitleKey: subtitleKey)
         var timingMount = SubtitleTimingMount(subtitleKey: subtitleKey, kind: kind, eligible: eligible, record: record)
         timingMount.preparesFiles = prepare != nil && cues != nil
@@ -326,6 +329,31 @@ final class SubtitleTimingCoordinator: ObservableObject {
     var handSeconds: Double {
         if case .hand(let record) = machine.state { return record.handSeconds }
         return 0
+    }
+
+    /// Only a manual file mount supplies this reader. Its plain copy is for preview, never export.
+    var viewerCueFile: (key: String, data: Data)? {
+        guard let pick = mounting, viewerCueOffset(pick.subtitleKey) != nil, let data = pick.viewerData?() else {
+            return nil
+        }
+        return (pick.subtitleKey, data)
+    }
+
+    /// A preview may adjust only the same unmodified viewer file on the original timing base.
+    /// The presenting player separately checks that its own transfer is still the selected track.
+    func viewerCueOffset(_ key: String) -> Int64? {
+        guard waiting == nil, linePicker == nil, earTool == nil, mounting?.subtitleKey == key,
+              machine.activeMount?.kind == .file, machine.activeMount?.subtitleKey == key,
+              let start = machine.toolStart, start.base == .original, page().rows.contains(.stepEarlierFine)
+        else { return nil }
+        return start.tenths
+    }
+
+    func applyViewerCueOffset(_ key: String, from original: Int64, to adjusted: Int64) -> Bool {
+        guard original != adjusted, adjusted.magnitude <= UInt64(C.HAND_MAX_ABS_S * 10),
+              viewerCueOffset(key) == original else { return false }
+        nudge(Double(adjusted - original) / 10)
+        return viewerCueOffset(key) == adjusted
     }
 
     /// The Timing page: its status lines (drawn as status rows, never as headers) and the rows this build acts

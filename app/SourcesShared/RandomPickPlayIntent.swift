@@ -24,6 +24,11 @@ final class PlaybackTitleQueueToken {
 
     fileprivate func recordSourceAdmission() { sourceAdmitted = true }
 
+    /// Metadata can veto a pending selection without granting a first-frame capability.
+    func permitsSelection(contentID: String, videoID: String, type: String) -> Bool {
+        authorizesResolvedSource(contentID, videoID, type)
+    }
+
     /// Pure routing identity only. A different explicit episode detaches the queue capability; a
     /// matching but stale capability stays attached so its original final ownership gate still denies.
     /// Never invoke the live authorizer here: a failed owner check must not become ordinary admission.
@@ -36,7 +41,7 @@ final class PlaybackTitleQueueToken {
     /// Called at the ordinary resolver's final synchronous handoff, including a manual source/quality
     /// choice. Revoking automatic selection must not discard the viewer's still-current queue entry.
     func admitResolvedSource(contentID: String, videoID: String, type: String) -> Bool {
-        guard authorizesResolvedSource(contentID, videoID, type) else { return false }
+        guard permitsSelection(contentID: contentID, videoID: videoID, type: type) else { return false }
         sourceAdmitted = true
         return true
     }
@@ -88,6 +93,8 @@ final class RandomPickPlayIntent {
     func bind(meta: CoreMetaItem, video: CoreVideo?, core: CoreBridge, profiles: ProfileStore) -> Bool {
         guard policy.state == .pending, access.isCurrent(profiles: profiles, core: core),
               originIsCurrent?() == true else { revoke(); return false }
+        guard playbackQueueToken?.permitsSelection(contentID: meta.id, videoID: video?.id ?? meta.id,
+                                                   type: meta.type) != false else { revoke(); return false }
         let incoming = RandomPickPolicy.EpisodeSource(meta)
         if let source {
             guard source == incoming, self.video == video else { revoke(); return false }
@@ -136,7 +143,12 @@ final class RandomPickPlayIntent {
     }
 
     func consume(_ claim: UUID, core: CoreBridge, profiles: ProfileStore, sourceIsCurrent: Bool) -> Bool {
-        let current = sourceIsCurrent && isCurrent(core: core, profiles: profiles)
+        var current = sourceIsCurrent && isCurrent(core: core, profiles: profiles)
+        if let playbackQueueToken {
+            guard let source else { revoke(); return false }
+            current = current && playbackQueueToken.permitsSelection(contentID: source.identity.id,
+                videoID: video?.id ?? source.identity.id, type: source.identity.type)
+        }
         let admitted = policy.consume(claim, current: current)
         if admitted { playbackQueueToken?.recordSourceAdmission() }
         if !requiresFullAccess { releasePendingEvidence() }

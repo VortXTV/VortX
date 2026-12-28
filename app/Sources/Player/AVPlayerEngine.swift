@@ -92,10 +92,8 @@ enum AVPlayerPictureInPictureCommand: Equatable, Sendable {
     case stop(UInt64)
 }
 
-/// PiP is bound to the AVPlayerLayer, not to one AVPlayerItem. Replacing an episode or source on the same
-/// layer normally keeps the controller generation alive. The TV presentation can also retire when the
-/// viewer or supported route changes. Active/transitioning PiP keeps the old item until the prepared replacement
-/// is attached, avoiding a transient nil currentItem that can make AVKit tear down the floating session.
+/// An idle AVKit attachment can follow its layer. An explicit presentation belongs
+/// to exactly one physical item, including while the start callback is pending.
 enum AVPlayerPictureInPictureOwnershipEvent: Equatable, Sendable {
     case itemReplacement(isActive: Bool, isTransitioning: Bool)
     case engineStop
@@ -104,17 +102,8 @@ enum AVPlayerPictureInPictureOwnershipEvent: Equatable, Sendable {
 
     var invalidatesController: Bool {
         switch self {
-        case .itemReplacement: false
+        case .itemReplacement(let active, let transitioning): active || transitioning
         case .engineStop, .layerReplacement, .presentationRetired: true
-        }
-    }
-
-    var clearsCurrentItemBeforeAttach: Bool {
-        switch self {
-        case let .itemReplacement(isActive, isTransitioning):
-            !isActive && !isTransitioning
-        case .engineStop, .layerReplacement, .presentationRetired:
-            true
         }
     }
 }
@@ -170,7 +159,7 @@ struct AVPlayerPictureInPictureState: Equatable, Sendable {
     @discardableResult
     mutating func willStart(generation callbackGeneration: UInt64) -> Bool {
         // The delegate callback is AVKit's authoritative start decision; a possible-state KVO update may still
-        // be queued behind it, so do not reject an otherwise current automatic inline start on stale `isPossible`.
+        // be queued behind it, so do not reject a current explicit start on stale `isPossible`.
         guard isCurrent(callbackGeneration), !isActive, transition != .stopping else { return false }
         transition = .starting
         return true
@@ -541,6 +530,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func advanceContributionItemGeneration() {
+        resetPictureInPictureController(for: .itemReplacement(
+            isActive: pipState.isActive || pipController?.isPictureInPictureActive == true,
+            isTransitioning: pipState.isTransitioning))
         retireSubtitleContributionLoad()
         #if os(iOS)
         setPictureZoom(1)
@@ -1579,9 +1571,6 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         invalidateSeekRequests()
         eventOwnedRecoveryTask?.cancel()
         eventOwnedRecoveryTask = nil
-        let pictureInPictureReplacement = AVPlayerPictureInPictureOwnershipEvent.itemReplacement(
-            isActive: pipState.isActive || pipController?.isPictureInPictureActive == true,
-            isTransitioning: pipState.isTransitioning)
         let preparedCandidate = configuredPreparedRemux
         configuredPreparedRemux = nil
         let sameLogicalRequest = loadToken != nil && loadToken == activeLoadToken
@@ -1680,14 +1669,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         teardownRemux()
         localRemuxPlaylistURL = nil
         remuxTimelineOrigin = 0
-        // Native-DV criteria loading is asynchronous. Normally retire the old item now so it cannot keep
-        // playing behind the new title's preflight. Active/transitioning PiP is the exception: its controller
-        // owns this stable AVPlayerLayer, so keep a paused non-nil currentItem until attachPreparedItem performs
-        // the direct replacement. This preserves AVKit's PiP session without weakening the guarded attach.
+        // A preflight can wait on display criteria. The old title cannot keep playing during that wait.
         player.pause()
-        if pictureInPictureReplacement.clearsCurrentItemBeforeAttach {
-            replaceContributionPlayerItem(with: nil)
-        }
+        replaceContributionPlayerItem(with: nil)
         item = nil
         videoOutput = nil
         isReady = false; didStart = false; pendingSeek = nil; fatalErrorEmitted = false
@@ -2102,7 +2086,6 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
         videoOutput = output
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
-        // During PiP the prior item can stay attached until replacement.
         // Revoke access before a private item can replace the old one. Only
         // reopen after the new public item owns the actual player.
         let allowsVideo = mountedNextVideo == nil && !isRemuxMounted && permitsAirPlayVideo(for: newItem)
@@ -3639,12 +3622,32 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     #endif
 
+    #if !os(tvOS)
+    var pictureInPictureGeneration: UInt64 { pipState.generation }
+
+    func reconcileInlinePictureInPicture() {
+        guard pipController == nil, let item, player.currentItem === item,
+              let playerLayer, playerLayer.player === player, activeLoadToken != nil,
+              nativeMediaAdmission?() != false, !fatalErrorEmitted, !terminalLatch.hasEmitted else { return }
+        installPictureInPictureController(on: playerLayer)
+    }
+
+    func retireInlinePictureInPicture() {
+        if pipController != nil { resetPictureInPictureController(for: .presentationRetired) }
+    }
+    #endif
+
     /// Start PiP only when the current controller says it is possible. The state latch suppresses a second
     /// request while AVKit is still deciding, so repeated taps cannot queue duplicate starts.
     @discardableResult
     func startPictureInPicture() -> Bool {
         #if os(tvOS)
         guard tvPictureInPictureState != nil else { return false }
+        #else
+        guard let item, player.currentItem === item, activeLoadToken != nil, !player.isExternalPlaybackActive,
+              let playerLayer, playerLayer.player === player, playerLayer.isReadyForDisplay,
+              pipController?.playerLayer === playerLayer, nativeMediaAdmission?() != false,
+              !fatalErrorEmitted, !terminalLatch.hasEmitted, isReady else { return false }
         #endif
         guard let pictureInPictureController = pipController,
               let generation = pictureInPictureGeneration(for: pictureInPictureController) else { return false }
@@ -3907,7 +3910,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     && source.renditionIndex != nil
                     && source.renditionIndex == selectedRendition,
                 forced: source.isForced,
-                unavailableReason: source.unavailableReason)
+                unavailableReason: source.unavailableReason, subtitleCodec: source.codec)
         }
     }
 
@@ -5694,10 +5697,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
         pipDelegate = callback
         pictureInPictureController.delegate = callback
-        // Allow AVKit to enter PiP automatically when this inline layer backgrounds. Explicit starts still go
-        // through startPictureInPicture(), so the manual button and automatic entry share the same state truth.
+        // Only an explicit, admitted player action can start PiP. Background audio has its own policy.
         #if os(iOS)
-        pictureInPictureController.canStartPictureInPictureAutomaticallyFromInline = true
+        pictureInPictureController.canStartPictureInPictureAutomaticallyFromInline = false
         #endif
         pipController = pictureInPictureController
         let generation = pipState.attach(
@@ -5710,8 +5712,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         observePictureInPicture(pictureInPictureController, generation: generation, callback: callback)
     }
 
-    /// Retire every KVO/delegate edge only when its owning engine or physical layer is going away. The old
-    /// controller is stopped after its delegate is cleared, so a late AVKit callback cannot revive state.
+    /// Retire callbacks before stopping the presentation so a late AVKit event cannot revive it.
     private func resetPictureInPictureController(for event: AVPlayerPictureInPictureOwnershipEvent) {
         guard event.invalidatesController else { return }
         let retiredController = pipController
@@ -5812,6 +5813,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         #endif
         #if os(tvOS)
         if owns(item, loadToken: loadToken) { reconcileTVPictureInPicture() }
+        #else
+        if owns(item, loadToken: loadToken) { reconcileInlinePictureInPicture() }
         #endif
         let observedGeneration = itemGeneration
         nativeStartupClock.reset(generation: observedGeneration)
@@ -7142,7 +7145,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                      unavailableReason: opt.isPlayable ? nil : String(localized: "This track cannot play on this device."),
                      hearingImpaired: opt.hasMediaCharacteristic(.describesMusicAndSoundForAccessibility)
                         || opt.hasMediaCharacteristic(.transcribesSpokenDialogForAccessibility),
-                     original: opt.hasMediaCharacteristic(.isOriginalContent))
+                     original: opt.hasMediaCharacteristic(.isOriginalContent),
+                     subtitleCodec: type == "sub" ? SubtitleTrackInspection.codec(opt.mediaSubTypes) : nil)
         }
     }
 

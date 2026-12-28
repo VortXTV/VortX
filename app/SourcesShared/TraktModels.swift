@@ -375,10 +375,19 @@ struct TraktRatedMovie: Codable, Sendable, Equatable {
     }
 }
 
-/// A show carrying a rating, for `POST /sync/ratings`. Show-level (not season/episode), matching the
-/// title-level intent of the detail page's rating control and of `TraktProvider.titleItems`.
+/// An episode score is nested under the show. Its parent must never carry the score.
+struct TraktRatedSeason: Codable, Sendable, Equatable {
+    struct Episode: Codable, Sendable, Equatable {
+        let number: Int
+        let rating: Int
+    }
+    let number: Int
+    let episodes: [Episode]
+}
+
 struct TraktRatedShow: Codable, Sendable, Equatable {
     var ids: TraktIDs
+    var seasons: [TraktRatedSeason]?
     var rating: Int?
     var ratedAt: String?
 
@@ -389,7 +398,7 @@ struct TraktRatedShow: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case ids, rating
+        case ids, rating, seasons
         case ratedAt = "rated_at"
     }
 }

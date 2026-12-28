@@ -30,6 +30,13 @@ private enum PlaybackTitleQueueSourceAdmissionTests {
                     && contentID == "tt1" && videoID == "tt1:1:2" && type == "series"
             }
 
+        expect(token.permitsSelection(contentID: "tt1", videoID: "tt1:1:2", type: "series"),
+               "exact current metadata accepted for selection")
+        ownerIsCurrent = false
+        expect(!token.permitsSelection(contentID: "tt1", videoID: "tt1:1:2", type: "series"),
+               "metadata check denies owner retirement")
+        ownerIsCurrent = true
+        authorizationCalls = 0
         expect(!token.sourceAdmitted, "constructing a route is not source admission")
         expect(token.routingToken(contentID: "tt1", videoID: "tt1:1:2", type: "series") === token,
                "matching manual navigation preserves the exact original capability")

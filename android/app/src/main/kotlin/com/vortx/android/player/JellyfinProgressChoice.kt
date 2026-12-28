@@ -143,8 +143,8 @@ internal class JellyfinProgressChoice(
 
     private fun comparisonRequest(check: Check): TraktPersonal.Request? {
         if (context == null || answer?.exactTitle != true || !lease.ownsProgress(context)) return null
-        return TraktPersonal.title(MediaType.fromId(context.type), context.contentId)
-            ?.playback(context.season, context.episode, check.durationMs)
+        return TraktPersonal.resumePlayback(MediaType.fromId(context.type), context.contentId,
+            context.season, context.episode, check.durationMs)
     }
 
     fun canCompare() = pending.get()?.let { comparisonRequest(it) } != null

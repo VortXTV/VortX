@@ -456,9 +456,15 @@ extension AppleOfflineHomeTests {
         for _ in 0..<500 where restored.transfer(for: current) != nil { try await Task.sleep(for: .milliseconds(10)) }
         let beforeDelete = restored.copies(for: current).first!
         let account = PlaybackMutationTarget.Binding.Credential(scope: .account(one))
+        let matches = try restored.matchDirectory(for: current).appendingPathComponent("matches-v1.local")
+        try Data("fixture".utf8).write(to: matches)
+        precondition((try? restored.matchDirectory(for: owner)) == nil, "a revoked visit reopened matches")
         restored.retire(profile: UUID(), namespace: account.namespace)
         precondition(restored.open(beforeDelete, viewer: current) != nil)
+        precondition(FileManager.default.fileExists(atPath: matches.path))
         restored.retire(profile: profile, namespace: account.namespace)
+        precondition(!FileManager.default.fileExists(atPath: matches.path))
+        print("PASS local matches follow exact viewer revocation and profile retirement")
         install(one)
         let recreated = OfflineViewer.current!
         precondition(restored.copies(for: recreated).isEmpty && restored.open(beforeDelete, viewer: recreated) == nil)
@@ -580,6 +586,10 @@ struct DownloadTripLink: View {
 @MainActor final class FullscreenPlaybackGate {
     static let shared = FullscreenPlaybackGate()
     var playerActive = false
+}
+struct LocalVideoRepairView: View {
+    let viewer: OfflineViewer
+    var body: some View { EmptyView() }
 }
 struct DownloadDiskButton: View {
     var record: DownloadRecord?

@@ -7,7 +7,7 @@ import { hasArchive, archiveNotice } from "../lib/archiveSource";
 import { liveLocks, LIVE_LOCKS_KEY, LIVE_MEMBERSHIP_CHANGED } from "../lib/liveLocks";
 import { recordingDenied, recordingVeto, type LiveChannelLookup } from "../lib/liveGuide";
 import { onDemandVisit } from "../lib/onDemandVisit";
-import { stationAllowed } from "../lib/liveMultiviewPolicy";
+import { releaseWithheld, stationAllowed } from "../lib/liveMultiviewPolicy";
 import type { LiveStationPanel } from "../lib/liveStation";
 import type { ResumeVisit } from "./homeWatch";
 import { continueInventoryAvailable, rememberContinueEpisodes } from "../lib/continueView";
@@ -83,6 +83,8 @@ import { captureReleaseQuality, rememberReleases } from "../lib/releaseCalendar"
 import { seriesAlerts } from "../lib/episodeAlerts";
 import { flagEpisodeConflicts, prefixInventory } from "../lib/episodePrefix";
 import { bindEpisodeWatch, episodeWatchButton } from "./episodeWatch";
+import { episodeOrders } from "../lib/episodeOrders";
+import { episodeOrderReview } from "./episodeOrderReview";
 import { episodeChoices, episodeSequence, type EpisodeKind, type SeriesChoices } from "../lib/episodeChoices";
 import { episodeFailure, episodeNames, episodeOptions, episodeToggle, labelButtons } from "./episodeOptions";
 import { cinemaCards, cinemaFilm, cinemaPreferences, cinemaTrailer } from "../lib/cinemaIntro";
@@ -95,6 +97,7 @@ import { castPage, castRail, forgetCastVisit } from "./castRail";
 import { openSeasonFiles } from "../lib/seasonFilesView";
 import { seasonSubtitles } from "../lib/seasonSubtitles";
 import { ambiguousEpisodeIds, chartable, SeasonChart, seasonLabel } from "./seasonChart";
+import { playbackQueue, queueLimit, queueTarget, type QueueVisit } from "../lib/playbackQueue";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
 import { usenetRecovery } from "../lib/usenetRecovery";
 import { hasUsenetLinks, orderUsenetRows, usenetOrders, type UsenetOrder } from "../lib/usenetSort";
@@ -160,6 +163,7 @@ interface DetailLookup extends StreamLookup {
 }
 
 interface DetailState {
+  searchBound?: boolean;
   advisories?: ReturnType<typeof detailAdvisories>;
   trip?: ReturnType<typeof mountWatchTrip>;
   cinemaCurrent?: () => boolean;
@@ -202,6 +206,11 @@ interface DetailState {
   measured?: ReturnType<typeof sourceMeasurements>;
   marks?: ReturnType<typeof sourceMarks>;
   mix?: MixVisit;
+  queue?: QueueVisit;
+  fromQueue?: boolean;
+  queueMeta?: MetaItem;
+  queueViewer?: ReturnType<typeof playbackQueue>;
+  queueAction?: { hash: string; video: Video | null };
   resuming?: boolean;
   castPage: ReturnType<typeof castPage>;
   castRail?: ReturnType<typeof castRail>;
@@ -238,6 +247,7 @@ interface DetailState {
   shuffleBlocked?: ReadonlySet<string>;
   episodeChart?: SeasonChart;
   labels?: SeriesChoices;
+  numbering?: ReturnType<typeof episodeOrderReview>;
   editingLabels?: boolean;
   revealAll?: boolean;
   ambiguousEpisodes?: Set<string>;
@@ -314,6 +324,7 @@ export async function openDetail(
   mix?: MixVisit,
   resume?: ResumeVisit,
   search?: SearchVisit,
+  queue?: QueueVisit,
 ): Promise<void> {
   state?.comments?.close();
   seasonDialog?.dispose();
@@ -367,6 +378,7 @@ export async function openDetail(
     metadata: new AbortController(),
     castPage: castPage(type, id),
     onDemand: demand?.visible,
+    searchBound: !!search,
     liveChannel,
     type,
     id,
@@ -401,7 +413,14 @@ export async function openDetail(
     torrentRejected: false,
   };
   const page = state;
-  const offered = !mix && !station && !liveChannel && !link && resume?.entry.id === id &&
+  const queueHere = () => !!queue && location.hash === hashFor(queue.route) && queue.current() &&
+    installed.includes(queue.provider) && queue.route.id === id && queue.route.type === type;
+  if (queue) {
+    if (!queueHere() || demand || mix || resume || search || liveChannel || station) return queueUnavailable(host);
+    page.queue = queue;
+    page.fromQueue = true;
+  }
+  const offered = !demand && !mix && !station && !liveChannel && !link && resume?.entry.id === id &&
     resume.entry.type === type ? resume : undefined;
   const checks = offered && captureSourceChecks();
   const routeHere = () => location.hash === hashFor({ name: "detail", type, id });
@@ -423,6 +442,10 @@ export async function openDetail(
       navigate({ name: "home" });
     });
     cancel?.focus({ preventScroll: true });
+  } else if (queue) {
+    host.innerHTML = `<div class="detail"><div class="detail-loading"><div><p role="status">Loading queue item…</p>
+      <a class="chip" href="#/library" data-queue-return>Cancel</a></div></div></div>`;
+    host.querySelector<HTMLElement>("[data-queue-return]")?.focus();
   } else host.innerHTML = `<div class="detail">${castBack()}<div class="detail-loading">Loading…</div></div>`;
   if (state.castPage.blocked) {
     focused?.cancel();
@@ -456,6 +479,7 @@ export async function openDetail(
   const current = () => {
     if (demand && !demand.current()) return false;
     if (!sameOwner() || activeProfile().restricted || (!locks.current() && listingBlocked(openedState, liveLocks()))) return false;
+    if (page.queue && !queueHere()) return false;
     if (search && (search.type !== type || search.id !== id || !routeHere() || !search.current() ||
         search.provider && !installed.includes(search.provider))) return false;
     if (station && (listing.length !== 1 || !liveChannel?.accepts?.(station, listing[0].transportUrl))) return false;
@@ -467,7 +491,7 @@ export async function openDetail(
   openedState.postersCurrent = sameOwner;
   const grant = captureMetadataScope();
   const metadataCurrent = () => current() && (!grant || grant());
-  const detail = () => fetchMeta(search?.provider ? [search.provider] : installed, type, id, {
+  const detail = () => fetchMeta(queue ? [queue.provider] : search?.provider ? [search.provider] : installed, type, id, {
     current, owner: grant, signal: openedState.metadata.signal, onDemand: demand?.visible, remaining: list => { remaining = list; },
     acceptsStation: transport => acceptsStation(openedState, transport),
     received: (addon, incomplete) => {
@@ -478,7 +502,7 @@ export async function openDetail(
   });
   // Only a deliberate poster activation can transfer this read. IMDb movies cannot be
   // retargeted by movieVideoID. Keep conditional backups on the ordinary metadata-first path.
-  const offer = focused && !search && !link && !liveChannel && !station && type === "movie" && focused.id === id &&
+  const offer = focused && !queue && !search && !link && !liveChannel && !station && type === "movie" && focused.id === id &&
     focused.installed === installed && metadataCurrent() && focused.current() ? focused : undefined;
   if (offer) openedState.metadata.signal.addEventListener("abort", offer.cancel, { once: true });
   else focused?.cancel();
@@ -504,6 +528,7 @@ export async function openDetail(
   if (!meta || !metadataCurrent()) {
     if (!demand && type === "series" && metadataCurrent()) rememberContinueEpisodes(id, undefined, [], undefined, grant);
     cancelLookups(openedState);
+    if (queue) return queueUnavailable(host);
     if (mix) return mixUnavailable();
     const alternatives = !kids && metadataCurrent() ? linkedChannels(openedState) : "";
     if (alternatives) {
@@ -522,8 +547,12 @@ export async function openDetail(
   const series = isSeries(type);
   state.meta = meta;
   state.sourcesCurrent = current;
+  if (!demand && !kids && !station && !liveChannel && grant && !mix && state.metaSource && meta.id === id && meta.type === type) {
+    state.queueViewer = playbackQueue(installed);
+    if (state.queueViewer) state.queueMeta = meta;
+  }
   if (!demand && !kids && !station && !liveChannel && meta.id === id && meta.type === type) {
-    if (state.metaSource && !state.privatePlayback && !mix && !state.incompleteEpisodes && metadataCurrent())
+    if (state.metaSource && !queue && !state.privatePlayback && !mix && !state.incompleteEpisodes && metadataCurrent())
       rememberReleases(state.metaSource, [meta], true);
     state.advisories = detailAdvisories(meta, metadataCurrent);
     if ((type === "series" || type === "movie") && !isSchedule(meta)) {
@@ -550,9 +579,10 @@ export async function openDetail(
     const videos = listedEpisodes(state, meta, "original");
     if (!demand && !kids && !station && !liveChannel && meta.id === id && meta.type === type) {
       rememberContinueEpisodes(id, meta.videos, continueInventoryAvailable(meta) ? videos : [],
-        state.ambiguousEpisodes, grant, state.liveEpisodes);
+        state.ambiguousEpisodes, grant, state.liveEpisodes, meta);
     }
     state.meta = { ...meta, videos };
+    if (!demand) bindNumbering(state, meta, videos);
     if (!demand && !kids && !station && !liveChannel && meta.id === id) state.alerts = seriesAlerts(state.meta, state.liveEpisodes);
     if (!videos.length && !kids && remaining.length && !isSchedule(meta)) {
       state.episodeChoice = { remaining, current: metadataCurrent, grant, pending: null, link };
@@ -560,6 +590,7 @@ export async function openDetail(
   }
   if (series && link && !station && !mix) state.labels = seriesLabels(state);
   if (link) landLink(state, state.meta, link, series);
+  if (queue && !queue.accepts(queueSelection(state))) return queueUnavailable(host);
   if (mix) {
     const video = state.openEpisode;
     if (!video || video.id !== mix.videoId || isSchedule(meta) || state.liveEpisodes.has(video) ||
@@ -688,6 +719,33 @@ function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" |
   return videos;
 }
 
+/** Keep alternate inventories on this visit. No provider extension flows into a saved title
+ *  or the rows used by playback, progress, recommendations or external tracking. */
+function bindNumbering(owner: DetailState, sourceMeta: MetaItem, videos: Video[]) {
+  if (!owner.meta) return;
+  Reflect.deleteProperty(owner.meta, "episodeOrders");
+  const source = owner.episodeSource ?? owner.metaSource;
+  const ambiguous = owner.ambiguousEpisodes;
+  if (!owner.chartCurrent || !source || !ambiguous || !videos.length || owner.incompleteEpisodes) return;
+  const admitted = () => {
+    const route = parseRoute();
+    const profile = activeProfile();
+    return state === owner && route.name === "detail" && route.type === "series" && route.id === owner.id &&
+      !route.station && !profile.kids && !profile.restricted && !owner.liveChannel && !owner.mix &&
+      !owner.metadata.signal.aborted && !!owner.chartCurrent?.() && owner.meta?.videos === videos &&
+      owner.meta.id === owner.id && owner.meta.type === "series" && !isSchedule(owner.meta) &&
+      !owner.incompleteEpisodes && owner.ambiguousEpisodes === ambiguous && (owner.episodeSource ?? owner.metaSource) === source;
+  };
+  // Watching intentionally vetoes flagged specials. Check their identities separately
+  // for this read-only presentation, without relaxing any playback or history gate.
+  const conflicts = ambiguous.size && videos.every(v => v.season === 0 || !ambiguous.has(v.id))
+    ? ambiguousEpisodeIds(owner.id, videos) : ambiguous;
+  const model = episodeOrders(sourceMeta, videos, source, addons, conflicts, owner.liveEpisodes, admitted);
+  if (model) owner.numbering = episodeOrderReview(model, () => admitted() && !concealStarts(owner) &&
+    !owner.openEpisode && !owner.episodeChart && !document.hidden && !isPlayerOpen() && !desktop.nativePlaybackOwned() &&
+    !seasonDialog && !dismissBadges && !owner.comments?.isOpen() && !hostEl?.querySelector(".trailer-overlay"));
+}
+
 /** Ask just the next installed add-on, once per press. Keep the original title and its artwork. */
 async function findEpisodes(button: HTMLElement): Promise<boolean> {
   const owner = state;
@@ -712,7 +770,11 @@ async function findEpisodes(button: HTMLElement): Promise<boolean> {
     render();
     return true;
   }
+  if (owner.queueViewer && peer && owner.queueMeta && !releaseWithheld(owner.queueMeta) &&
+      stationAllowed(owner.queueMeta) && owner.queueMeta.name === peer.name) owner.queueMeta = peer;
+  else owner.queueMeta = undefined;
   owner.meta = { ...owner.meta, videos };
+  if (peer && !owner.onDemand) bindNumbering(owner, peer, videos);
   owner.labels = seriesLabels(owner);
   choice.remaining = [];
   if (choice.link) landLink(owner, owner.meta, choice.link, true);
@@ -952,6 +1014,7 @@ function resetListSession(s: DetailState): void {
   s.shortlist?.retire();
   s.shortlist = s.measured = undefined;
   s.privatePlayback = undefined;
+  s.queue = undefined;
   cancelTorrentCheck(s);
   cancelFollowUps(s);
   s.torrentRejected = false;
@@ -1149,7 +1212,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   };
   const read: typeof fetchStreams = (providers, kind, target, listing) =>
     fetchStreams(providers, kind, target, {
-      current: listing?.current ?? current, refind, signal: listing?.signal ?? controller.signal, onDemand: owner.onDemand,
+      current: listing?.current ?? current, refind, signal: listing?.signal ?? controller.signal, onDemand: owner.onDemand ?? owner.fromQueue,
       acceptsStation: transport => acceptsStation(owner, transport), titleId: owner.id,
       get foreground() { return owner.openEpisode === episode; },
       watchedInstallation: listing?.watchedInstallation,
@@ -1276,7 +1339,7 @@ async function retryProvider(node: HTMLElement): Promise<boolean> {
   const { signal } = owner.followUps ??= new AbortController();
   const [result] = await fetchStreams([addon], owner.type, id, {
     current: () => browserOnline() && current(), movieVideoID: hint, signal, refind: true,
-    acceptsStation: transport => acceptsStation(owner, transport), titleId: owner.id, onDemand: owner.onDemand });
+    acceptsStation: transport => acceptsStation(owner, transport), titleId: owner.id, onDemand: owner.onDemand ?? owner.fromQueue });
   // Reconnecting can start a new retry for this very group before the abandoned read settles.
   if (signal.aborted || token !== streamReqToken || !owner.retrying?.delete(group) || !sourcesCurrent(owner)) return true;
   if (!current()) {
@@ -1392,6 +1455,10 @@ export function closeDetail(): void {
 /** A profile or add-on change can leave this overlay mounted while its replacement loads. */
 function sourcesCurrent(owner: DetailState): boolean {
   if (state !== owner) return false;
+  if (owner.queue && !owner.queue.current() && hostEl) {
+    queueUnavailable(hostEl);
+    return false;
+  }
   if (owner.similarCurrent && !owner.similarCurrent()) {
     owner.similarCurrent = undefined;
     owner.similarAliases = undefined;
@@ -1403,6 +1470,8 @@ function sourcesCurrent(owner: DetailState): boolean {
   if (owner.chartCurrent && !owner.chartCurrent()) {
     owner.chartCurrent = undefined;
     owner.episodeChart = undefined;
+    owner.numbering = undefined;
+    hostEl?.querySelectorAll(".numbering-review, .numbering-label").forEach(node => node.remove());
     owner.prefix = undefined;
     hostEl?.querySelectorAll(".episode-watch").forEach(node => node.remove());
     hostEl?.querySelector(".episode-chart")?.remove();
@@ -1497,6 +1566,11 @@ if (typeof window !== "undefined") {
       if (!key || key.endsWith(".marked")) state?.refreshEpisodeMarks?.();
     }
     if (!key || key.startsWith("vortx.web.cw.removed.") || key.startsWith("vortx.history.")) refreshChart();
+    if (state?.numbering && (!key || key === state.numbering.key) && !state.numbering.current()) {
+      state.numbering = undefined;
+      hostEl?.querySelectorAll(".numbering-review, .numbering-label").forEach(node => node.remove());
+      state.refreshEpisodeMarks?.();
+    }
     if (state?.labels && !state.labels.current()) {
       state.preparing?.request.cancel();
       state.preparing = state.prepared = null;
@@ -1603,6 +1677,22 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   if (hit.action === "private-playback" && (!hostEl?.contains(hit.node) || isPlayerOpen() || !privateAvailable(state))) return true;
   // A queued Watch from the previous title must never use its replacement's viewing mode.
   if (hit.action === "play-best" && !hostEl?.contains(hit.node)) return true;
+  if (hit.action === "queue-add" || hit.action === "queue-next") {
+    if (!hostEl?.contains(hit.node) || document.hidden || isPlayerOpen() || desktop.nativePlaybackOwned() ||
+        document.pictureInPictureElement || dismissBadges || hostEl.querySelector(".trailer-overlay") ||
+        state.privatePlayback || state.fromQueue || hit.node.closest("[hidden]")) return true;
+    const choice = state.queueAction;
+    if (!choice || choice.hash !== location.hash || (state.openEpisode && choice.video !== state.openEpisode) ||
+        !queueListing(state) || (state.episodeChoice && !state.episodeChoice.current())) return true;
+    const snapshot = state.queueViewer?.read();
+    const row = queueSelection(state, choice.video);
+    const next = hit.action === "queue-next";
+    if (!snapshot || !row || !snapshot.available(row)) announceOnPage("This title is no longer available for the queue.");
+    else if (snapshot.queue.length >= queueLimit) announceOnPage("The queue is full. Remove an item in Library.");
+    else if (!snapshot.enqueue([row], next)) announceOnPage("Could not save the queue. Check your profile and device storage.");
+    else announceOnPage(next ? "First in the playback queue." : "Added to the playback queue.");
+    return true;
+  }
   if (hit.action === "trakt-comments") {
     disarmLinkFocus();
     state.comments?.open(hit.node);
@@ -1878,7 +1968,7 @@ function render(focus?: DetailState["renderedFocus"]): void {
   // Every draw replaces the overlay's buttons, so on the TV the remote's place is carried across it.
   const editing = state.renderedSources ? hostEl.querySelector<HTMLInputElement>(".source-query") : null;
   const caret = editing && editing === document.activeElement ? [editing.selectionStart, editing.selectionEnd] : null;
-  const keepFocus = !focus && (tvFocusOn() || focusWishes[0]?.action === "usenet-sort" || focusWishes[0]?.action.startsWith("detail-") ||
+  const keepFocus = !focus && (tvFocusOn() || document.activeElement?.closest?.(".numbering-review") || focusWishes[0]?.action === "usenet-sort" || focusWishes[0]?.action.startsWith("detail-") ||
     document.activeElement?.closest?.(".detail-tools, .detail-synopsis, .credits") || focusWishes[0]?.action === "source-shortlist" || document.activeElement?.closest?.(".content-advisories") || document.activeElement?.closest?.("[data-similar]") || focusWishes[0]?.action === "season-chart" ||
     (state.labels && (focusWishes.some(wish => wish.action === "episode-options") ||
       document.activeElement?.closest?.(".episode-options, .episode-label-row"))) ||
@@ -1906,9 +1996,11 @@ function render(focus?: DetailState["renderedFocus"]): void {
   const tripFocus = active?.closest?.(".trip-planner") ? (active as HTMLElement).dataset.trip : undefined;
   state.trip?.dispose();
   state.refreshEpisodeMarks = undefined;
+  state.queueAction = undefined;
   if (isSeries(state.type)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
   bindTrip(hostEl, state);
+  if (state?.queueViewer) hostEl.querySelectorAll<HTMLElement>("[data-queue-action]").forEach(node => node.addEventListener("keydown", blockHeldActivation));
   paintAdvisories(state);
   if (state.presentation) bindDetailReaders(hostEl);
   state.paintSimilar?.();
@@ -2272,7 +2364,8 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
        ? '<section class="episode-chart" aria-label="Ratings and progress"></section>'
        : seasonSelector(seasons, !!owner.chartCurrent && videos.some(v =>
            !owner.ambiguousEpisodes?.has(v.id) && chartable(v, owner.liveEpisodes))) +
-         options + '<div class="episode-nav"></div><div class="episodes"></div>'}</div>` : "", moreLikeThis())}`,
+         options + (owner.numbering ? '<section class="numbering-review episode-options" aria-label="Episode numbering"></section>' : "") +
+         '<div class="episode-nav"></div><div class="episodes"></div>'}</div>` : "", moreLikeThis())}`,
   );
   if (owner.episodeChart) {
     const root = host.querySelector<HTMLElement>(".episode-chart")!;
@@ -2514,6 +2607,7 @@ function setPrivatePlayback(owner: DetailState, enabled: boolean, blocked = fals
   const slot = owner.prefix && hostEl.querySelector<HTMLElement>("[data-episode-watch]");
   const held = owner.privatePlayback?.position;
   owner.privatePlayback = enabled ? owner.privatePlayback ?? {} : undefined;
+  if (state?.queueViewer) hostEl.querySelectorAll<HTMLElement>("[data-queue-action]").forEach(node => { node.hidden = enabled; });
   owner.trip?.dispose();
   if (!enabled) bindTrip(hostEl, owner);
   if (enabled) owner.comments?.close();
@@ -2544,11 +2638,65 @@ function setPrivatePlayback(owner: DetailState, enabled: boolean, blocked = fals
   if (blocked) announceOnPage(PRIVATE_UNAVAILABLE);
 }
 
+function queueUnavailable(host: HTMLElement) {
+  closeDetail();
+  document.title = "VortX";
+  host.innerHTML = `<div class="detail"><div class="detail-loading"><p role="status">This queue item is unavailable.
+    Check the title, profile and add-ons.</p><a class="chip" href="#/library" data-queue-return>Back to queue</a></div></div>`;
+  host.querySelector<HTMLElement>("[data-queue-return]")?.focus();
+}
+
+function queueSelection(owner: DetailState, video = owner.openEpisode) {
+  const meta = owner.queueMeta, provider = owner.episodeSource ?? owner.metaSource;
+  if (!meta || !provider || owner.liveChannel || owner.privatePlayback || owner.id !== meta.id || owner.type !== meta.type ||
+      (video && (owner.ambiguousEpisodes?.has(video.id) || owner.liveEpisodes.has(video) || !owner.meta?.videos?.includes(video)))) return;
+  return queueTarget(meta, provider, video);
+}
+
+// An explicit refusal also applies to indirect sources. A transport such as a torrent
+// can still be selected through the normal player and its own checks.
+function queuePermission(row: unknown, depth = 0): boolean {
+  if (!row || typeof row !== "object" || Array.isArray(row) || depth > 3) return false;
+  return Object.entries(row).every(([name, value]) => {
+    const key = name.replace(/[\s_.-]/g, "").toLowerCase();
+    if (/^(?:behaviou?rhints|permissions|rights|limits|userinfo)$/.test(key)) return queuePermission(value, depth + 1);
+    if (/^(?:is|allow|can)?(?:play|playable|playback|available|allowed)(?:allowed|enabled)?$/.test(key)) return value === true;
+    if (/^(?:(?:no|disable|disallow)(?:play|playback)|(?:is)?unavailable)$/.test(key)) return value === false;
+    return true;
+  });
+}
+
+function queueSource(row: Stream) {
+  return !hasArchive(row) && !declaresProtection(row) && !releaseWithheld(row) && queuePermission(row) &&
+    !isSchedule(row as Parameters<typeof isSchedule>[0]);
+}
+
+function queueListing(owner: DetailState) {
+  if (owner.type === "series" && !owner.openEpisode) return !!owner.chartCurrent?.() && !owner.editingLabels && !owner.episodeChart;
+  return !owner.streamsLoading && owner.listingCurrent?.() &&
+    (!owner.groups.some(g => g.streams.length) || owner.groups.some(g => g.streams.some(queueSource)));
+}
+
+function queueButtons(owner: DetailState, pick?: Video) {
+  if (owner.fromQueue) return '<a class="chip" href="#/library" data-queue-return>Back to queue</a>';
+  if (!owner.queueViewer || !queueListing(owner)) return "";
+  const video = pick ?? owner.openEpisode;
+  const target = queueSelection(owner, video);
+  if (!target || !owner.queueViewer.read()?.available(target)) return "";
+  const route = parseRoute();
+  if (route.name !== "detail" || route.id !== owner.id || route.type !== owner.type) return "";
+  owner.queueAction = { hash: location.hash, video };
+  const code = pick ? " · S" + pick.season + "E" + pick.episode : "";
+  return `<button type="button" class="chip" data-queue-action data-action="queue-add">Add to queue${code}</button>
+    <button type="button" class="chip" data-queue-action data-action="queue-next">Play next${code}</button>
+    <a class="chip" data-queue-action href="#/library">View queue</a>`;
+}
+
 /** The action cluster: the one primary CTA (Watch / Resume / loading / no-source) + Quality + Sources +
  *  the extra chips (Save / Share / Trailer), all one wrapping, equal-height row. */
 function heroActions(groups: RankedGroup[], extraActions: string): string {
   if (!state) return "";
-  extraActions += state.comments?.button() ?? "";
+  extraActions += queueButtons(state) + (state.comments?.button() ?? "");
   if (privateAvailable(state)) {
     const armed = !!state.privatePlayback;
     extraActions += `<button type="button" class="chip${armed ? " selected" : ""}" data-action="private-playback"
@@ -3345,7 +3493,8 @@ function seasonSelector(seasons: number[], withChart: boolean): string {
 function seriesPrimaryButton(videos: Video[]): string {
   const pick = seriesPrimaryEpisode(videos);
   if (!pick) return "";
-  return `<button class="btn-primary" data-action="open-episode" data-video-id="${escapeHtml(pick.video.id)}">${icon("play")}<span>${escapeHtml(pick.label)}</span></button>`;
+  return `<button class="btn-primary" data-action="open-episode" data-video-id="${escapeHtml(pick.video.id)}">${icon("play")}<span>${escapeHtml(pick.label)}</span></button>` +
+    (state ? queueButtons(state, pick.video) : "");
 }
 
 /** Pick the episode the hero action should target: the series' in-progress episode (Resume), else the
@@ -3469,16 +3618,22 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
       delete owner.episodeNavigation?.chartPick;
       draw(project());
     }, () => list.querySelector<HTMLElement>(".episode") ?? undefined) : null;
+  const review = host.querySelector<HTMLElement>(".numbering-review");
   const draw = (page: ReturnType<typeof episodePage>) => {
+    if (owner.numbering && !owner.numbering.current()) {
+      owner.numbering = undefined;
+      if (review) review.innerHTML = '<p role="status">Episode numbering changed. Reopen this series to review it.</p>';
+    }
     tools?.paint(page, season);
     const covers = new Map<string, () => string>();
     list.innerHTML = page.items.map(v => {
       const conceal = !readable(v), position = positions.get(v.id) ?? 0;
       const kind = owner.labels?.kind(v);
-      if (conceal) covers.set(v.id, () => episodeContent(v, position, false, kind));
+      const number = owner.numbering?.label(v);
+      if (conceal) covers.set(v.id, () => episodeContent(v, position, false, kind, false, number));
       const picked = v === owner.episodeNavigation?.chartPick ? ' aria-current="true"' : "";
       const card = `<button class="episode" data-action="open-episode" data-video-id="${escapeHtml(v.id)}"${picked}>
-        ${episodeContent(v, position, conceal, kind, watched.has(v.id))}
+        ${episodeContent(v, position, conceal, kind, watched.has(v.id), number)}
       </button>`;
       if (owner.editingLabels && owner.labels?.canMark(v)) {
         return '<div class="episode-label-row">' + card + labelButtons(v, kind) + "</div>";
@@ -3516,6 +3671,7 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
   });
   guardEpisodeScroll(list);
   draw(initial);
+  if (review) owner.numbering?.mount(review, () => draw(project()), video => selectSeason(review, video));
   if (returning && !isPlayerOpen() && !document.hidden && initial.items.includes(returning)) {
     const card = Array.from(list.querySelectorAll<HTMLElement>(".episode")).find(el => el.dataset.videoId === returning.id);
     card?.focus({ preventScroll: true });
@@ -3535,7 +3691,7 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
   }
 }
 
-function episodeContent(v: Video, prog: number, conceal: boolean, kind?: EpisodeKind, watched = false): string {
+function episodeContent(v: Video, prog: number, conceal: boolean, kind?: EpisodeKind, watched = false, number?: string): string {
   const epNum = v.episode ?? 0;
   const season = v.season ?? 0;
   const code = `S${season}E${epNum}`;
@@ -3557,6 +3713,7 @@ function episodeContent(v: Video, prog: number, conceal: boolean, kind?: Episode
   return `${art}
       <span class="episode-text">
         <span class="episode-meta">${escapeHtml(meta)}${kind ? ' · <strong class="episode-kind">' + episodeNames[kind] + "</strong>" : ""}</span>
+        ${number ? '<span class="numbering-label">' + escapeHtml(number) + '</span>' : ""}
         <span class="episode-title">${escapeHtml(title)}</span>
         ${overviewHtml}${bar}
       </span>`;
@@ -3823,6 +3980,14 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   if (hasArchive(stream)) return;
   const owner = state;
   if (owner?.onDemand && !owner.sourcesCurrent?.()) return;
+  const queued = !privatePlayback && how === "viewer" && owner?.queue;
+  // The queue entry is consumed on first playback. Its source restrictions last for the entire visit.
+  const allowedForQueue = (row: Stream) => !owner?.fromQueue || queueSource(row);
+  if (!allowedForQueue(stream) || (owner?.queue && (!owner.queue.current() || !owner.sourcesCurrent?.() ||
+      (queued && !queued.accepts(queueSelection(owner)))))) {
+    announceOnPage("This queue item is unavailable. Return to the queue and try again.");
+    return;
+  }
   const locks = liveLocks();
   if (locks.restricted && (!owner || (owner.liveChannel ? !owner.sourcesCurrent?.() :
       !locks.forSource(owner.groups.find(group => group.streams.includes(stream))?.transportUrl)(stream) ||
@@ -3873,6 +4038,14 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     render();
   }
   const groupsAtPlay = owner?.groups;
+  const confirmQueue = (row: Stream) => {
+    if (queued && owner?.queue === queued && !owner.privatePlayback && owner.groups === groupsAtPlay &&
+        groupsAtPlay?.some(g => g.streams.includes(row)) && queueSource(row) && owner.sourcesCurrent?.() &&
+        owner.listingCurrent?.() && queued.accepts(queueSelection(owner))) {
+      queued.played();
+      owner.queue = undefined;
+    }
+  };
   const episode = state?.openEpisode ?? undefined;
   const title = episode
     ? `${state?.meta?.name ?? ""} · S${episode.season ?? 0}E${episode.episode ?? 0}`
@@ -3915,6 +4088,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       !owner.incompleteEpisodes && !owner.ambiguousEpisodes?.size && owner.recommendations && owner.similarCurrent?.()
       ? postPlaySetting(profileID, nativeBinding) : null;
     return {
+      // Provider-bound visits own the detail route for their entire lifetime.
+      allowMiniPlayer: !owner.searchBound && !owner.onDemand && !owner.fromQueue && !owner.queue && !owner.mix && !owner.episodeChoice && !owner.liveChannel &&
+        !scheduledSource && !owner.castPage?.back,
       seasonFiles: !privatePlayback && episode ? seasonFilesFor(owner, episode.season, () =>
         ownsSelection() && ownsProfile() && owner.groups === groupsAtPlay && !owner.streamsLoading &&
         !!owner.listingCurrent?.() && !owner.liveEpisodes.has(episode)) : undefined,
@@ -3955,7 +4131,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       sources: (address, compatibleOnly = !!owner.compatibleOnly) => {
         if (!current()) return [];
         const selected = address ? playing(address) : stream;
-        const allowed = (row: Stream) => isPlayable(row) && !declaresProtection(row) && !hasArchive(row);
+        const allowed = (row: Stream) => isPlayable(row) && !declaresProtection(row) && !hasArchive(row) && allowedForQueue(row);
         const snapshot = releases();
         const settings = getSettings(), guarded = sourcePreferences().guardAutoQuality;
         const top = watchPick(playableGroups(filteredGroups(), snapshot), snapshot);
@@ -4047,9 +4223,12 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       privatePlayback,
       advisory: privatePlayback ? undefined : owner?.advisories?.start(episode ?? null),
       browse: browser(() => token, null, () => stream),
-      onSourceStart: owner && !kids && checkedFile && checkedFile.index === stream.fileIdx ? outcome => {
+      onSourceStart: owner && !kids && checkedFile && (queued || checkedFile.index === stream.fileIdx) ? outcome => {
         if (ownsSelection() && ownsProfile() && owner.groups === groupsAtPlay && token === currentPlayToken() &&
-            stream.fileIdx === checkedFile.index && stream.infoHash === file.infoHash) observeStart(owner, stream, outcome);
+            file.fileIdx === checkedFile.index && stream.infoHash?.toLowerCase() === file.infoHash) {
+          if (outcome === "started" && queued && checkedFile.permits(file, episode?.id ?? nativeMeta?.id)) confirmQueue(stream);
+          if (stream.fileIdx === checkedFile.index && stream.infoHash === file.infoHash) observeStart(owner, stream, outcome);
+        }
       } : undefined,
       checkedFile,
       canControl: () => ownsSelection() && ownsProfile() && currentPlayToken() === token,
@@ -4102,7 +4281,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     const chainGroups = admittedGroups(continuityGroups(installed), anchor, memory, stream);
     for (const candidate of playbackFallbacks(chainGroups, settings.sourceOrder, memory, settings.preferKeywords)) {
       if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url) &&
-          !declaresProtection(candidate) && (!privatePlayback || privateSource(candidate)) &&
+          allowedForQueue(candidate) && !declaresProtection(candidate) && (!privatePlayback || privateSource(candidate)) &&
           (!fromHome || resumeSource(candidate, episode ?? null, memory))) byUrl.set(candidate.url, candidate);
     }
   }
@@ -4139,7 +4318,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         const height = resolutionOf(row);
         if ((privatePlayback && !privateSource(row)) || !height || height >= max || (best && height <= resolutionOf(best)!) ||
             !row.url || row.url === url || anchor.sameMedia(row) || /\.m3u8(?:[?#]|$)/i.test(row.url) ||
-            count.get(row.url) !== 1 || !allowed.has(row) ||
+            count.get(row.url) !== 1 || !allowed.has(row) || !allowedForQueue(row) ||
             row.behaviorHints?.bingeGroup !== anchor.release || !linkAvailability(row) ||
             snapshot.verdict(row) === "dead" || !isWebReady(row) || !automaticQualityAllowed(row)) continue;
         // This offered switch must not rely on a browser decoding a Dolby Digital alias.
@@ -4182,7 +4361,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       ranked: groups => {
         const memory = releases(), settings = getSettings();
         return playbackFallbacks(continuityGroups(groups), settings.sourceOrder, memory, settings.preferKeywords)
-          .filter(row => !minimum?.sameMedia(row) && !declaresProtection(row) && memory.verdict(row) !== "dead" &&
+          .filter(row => !minimum?.sameMedia(row) && allowedForQueue(row) && !declaresProtection(row) && memory.verdict(row) !== "dead" &&
             (!fromHome || resumeSource(row, episode ?? null, memory)));
       },
       refresh: choice === "refound" ? undefined : async (valid, signal) => {
@@ -4190,7 +4369,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         if (providers.length !== 1 || !valid()) return [];
         const id = episode?.id ?? meta.id;
         return fetchStreams(providers, meta.type, id, { current: valid, refind: true, foreground: true, signal, titleId: meta.id,
-          movieVideoID: movieVideoID(meta.type, id, meta, episode ?? null, false), onDemand: owner.onDemand });
+          movieVideoID: movieVideoID(meta.type, id, meta, episode ?? null, false), onDemand: owner.onDemand ?? owner.fromQueue });
       },
       accept: (row, url) => {
         byUrl.set(url, row);
@@ -4497,6 +4676,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         if (!station.panel || panel) station.confirmPlayback?.();
         panel?.confirm();
       }
+      if (played && played.url === url && outcome.kind === "played") confirmQueue(played);
       if (!privatePlayback && owner?.mix && how === "viewer" && episode?.id === owner.mix.videoId && played && outcome.kind === "played") {
         owner.mix.played();
       }
@@ -5059,7 +5239,7 @@ function chartAction(action: string, node: HTMLElement): boolean {
 
 function selectSeason(node: HTMLElement, target?: Video): boolean {
   if (!state) return true;
-  const raw = node.dataset.season;
+  const raw = target ? String(target.season) : node.dataset.season;
   if (raw === undefined) return true;
   // Use the card list's own order, including incomplete neighbours, never episode number
   // arithmetic. A chart jump only seats focus. The ordinary reveal and source actions follow.
@@ -5093,6 +5273,7 @@ async function showEpisode(episode: Video, privately = false): Promise<boolean> 
   if (!state?.meta || (privately && !privateAvailable({ ...state, openEpisode: episode }))) return true;
   cancelLookups(state);
   state.episodeChart = undefined;
+  state.numbering?.close();
   // Drop search and preview state. On Back, find this exact row again in the displayed order.
   const order = state.episodeNavigation?.order;
   state.episodeNavigation = order && !privately ? { order, query: "", page: 0 } : undefined;

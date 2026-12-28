@@ -47,6 +47,7 @@ impl Fixture {
             seek_revision: 0,
             seeks_pending: 0,
             ipc_path: path,
+            embedded: false,
             replay: Arc::default(),
             _ipc_directory: Some(dir),
         };

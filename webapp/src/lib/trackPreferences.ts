@@ -19,6 +19,7 @@ type TrackPreferences = {
   audioFallback?: string; subtitleFallback?: string;
   animeAudio: string; animeSubtitle: string; animeMode: "profile" | "always" | "off";
   sdh: SDHChoice;
+  rewindCaptions?: "on" | "off";
 };
 const defaults: TrackPreferences = { audioVariant: "", subtitleVariant: "", animeAudio: "", animeSubtitle: "",
   animeMode: "profile", sdh: "auto" };
@@ -31,6 +32,7 @@ function valid(field: string, value: unknown) {
     case "animeAudio": return value === "original" || languages.has(value);
     case "animeMode": return ["profile", "always", "off"].includes(value);
     case "sdh": return ["auto", "prefer", "avoid"].includes(value);
+    case "rewindCaptions": return value === "on" || value === "off";
     default: return false;
   }
 }
@@ -46,6 +48,11 @@ export function trackEditor(viewer: { key: string; current(): boolean } | null) 
     const values: TrackPreferences = { ...defaults, ...parsed };
     return {
       values, current: viewer.current,
+      rewind() {
+        try {
+          if (localStorage.getItem(viewer.key) === raw && viewer.current()) return values.rewindCaptions === "on";
+        } catch { /* Do not carry an unreadable preference into playback. */ }
+      },
       save(field: keyof TrackPreferences, value: string) {
         try {
           if (!valid(field, value) || !viewer.current() || localStorage.getItem(viewer.key) !== raw || !viewer.current()) return false;

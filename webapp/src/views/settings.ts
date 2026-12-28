@@ -83,10 +83,14 @@ import { wirePlayerEditors } from "../lib/playerActions";
 import { wireShortcutEditor } from "./playbackShortcuts";
 import { hiddenRecommendations } from "../lib/hiddenRecommendations";
 import { wireSettingsSearch } from "./settingsSearch";
+import { webReleaseInfo } from "./webReleaseInfo";
+import webPackage from "../../package.json" with { type: "json" };
 import { soundControls } from "./soundSettings";
 import { copyButton, copyPanel, wireProfileCopy } from "./profileCopy";
 import type { Addon } from "../lib/types";
 import { wirePlaybackCheck } from "../lib/playbackCheck";
+import { viewLayoutEditor } from "../lib/viewLayout";
+import { simpleControls, simplePreview, viewRows, wireViewLayout } from "./viewLayout";
 import { sectionEditor } from "./settingsOrder";
 import { playbackSample } from "../lib/playbackSample";
 import { captionEditor, captionRows, focusCaptionControl, sample, watchCaptionNames, wireCaptionPreview } from "../lib/captionStyle";
@@ -177,6 +181,7 @@ let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
 let cinemaEditor: ReturnType<typeof cinemaPreferences>;
 let advisoryEditor: ReturnType<typeof advisoryPreferences>;
 let closeFilmSettings: (() => void) | undefined;
+let viewControls: ReturnType<typeof wireViewLayout> | undefined;
 let refreshSettingsSearch: ReturnType<typeof wireSettingsSearch>;
 let alertEditor: ReturnType<typeof episodeAlertSettings> = null;
 let posters: ReturnType<typeof playerPosterSetting>;
@@ -254,6 +259,8 @@ function checkFilmSettings() {
 export function disposeSettingsHistory(): void {
   previewSettings = undefined;
   posters = null;
+  viewControls?.dispose();
+  viewControls = undefined;
   refreshSettingsSearch = undefined;
   closeFilmSettings?.();
   closeFilmSettings = advisoryEditor = cinemaEditor = undefined;
@@ -286,6 +293,8 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   sourceEditor = sourcePreferenceEditor();
   if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
+  const editor = unavailable || active.kids ? undefined : viewLayoutEditor();
+  const view = editor?.id === active.id && editor.binding === active.nativeBinding ? editor : undefined;
   const previewViewer = unavailable || active.kids ? null : viewerLocal("playback-choices");
   previewSettings = previewViewer && previewViewer.id === active.id && previewViewer.binding === active.nativeBinding
     ? playbackChoices(previewViewer) : undefined;
@@ -320,7 +329,11 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   const look = packSettings(s, badgeEditor?.pack());
   target.innerHTML = `
     <div class="settings-page">
-      <h1 class="t-screen settings-title">Settings</h1>
+      <div class="settings-view-heading">
+        <h1 class="t-screen settings-title">Settings</h1>
+        ${view ? simpleControls : ""}
+      </div>
+      ${view ? simplePreview : ""}
       <div class="settings-search" role="search" aria-label="Settings">
         <p class="settings-identity">${unavailable ? "Profile unavailable" : `Active profile · <strong>${escapeHtml(active.name)}</strong>`}</p>
         <div class="settings-search-tools">
@@ -335,8 +348,10 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       ${sectionEditor}
       ${profilesSection(!unavailable && !active.kids && !!currentSession())}
       ${accountSection()}
-      ${group("integrations", "Integrations", row("Trakt", "",
-        "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen. Playback here does not scrobble to Trakt."))}
+      ${unavailable || active.kids ? "" : group("integrations", "Integrations",
+        row("Trakt", "", "Read-only public comments are available on supported titles. Open Service health to check the last request or clear the public client ID.",
+          "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen.") +
+        row("Trakt and SIMKL tracking", "", "This app doesn’t scrobble playback, send movie or episode ratings, or drop a series on either service. Manage linked accounts on the device where you connected them."))}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
       ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds, endEditor?.enabled, upNextRows())}
       ${cinemaSection()}
@@ -348,7 +363,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       ${unavailable || active.kids ? "" : notificationsSection()}
       ${streamsSection(s)}
       ${usenetReleasesSection(!unavailable && !active.kids)}
-      ${appearanceSection(s.accentID, s.background, s.textScale, s.performance, badgeEditor ? look : null)}
+      ${appearanceSection(s.accentID, s.background, s.textScale, s.performance, badgeEditor ? look : null, view ? viewRows(row) : "")}
       ${audioSubtitlesSection(languages.audioLang, languages.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming,
         s.subOnlyPreferred, languages.audioFallbackLang, languages.subtitleFallbackLang, tracks, sound?.html)}
       ${subtitleStyleSection(style.subtitleScale, style.subtitleFont, style.subtitleColor, style.subtitleEdge, style.subBrightness,
@@ -389,8 +404,10 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   closeServiceHealth = wireServiceHealth(target, active, accountSyncStatus);
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable, !!active.kids]);
   const layout = unavailable || active.kids ? null : viewerLocal("settings-order");
+  if (view) viewControls = wireViewLayout(target.querySelector<HTMLElement>(".settings-page")!, view, previous,
+    () => refreshSettingsSearch?.());
   refreshSettingsSearch = wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles(),
-    layout?.id === active.id && layout.binding === active.nativeBinding ? layout : null, () => diagnostic?.dispose());
+    layout?.id === active.id && layout.binding === active.nativeBinding ? layout : null, () => diagnostic?.dispose(), viewControls);
   badgePanel = wireBadgeEditor(target, badgeEditor, s, preview, rerender);
   playbackCheck = wirePlaybackCheck(target, active, isDesktop(), () => diagnostic?.dispose());
   diagnostic = playbackSample(target, active, playbackCheck?.report);
@@ -1008,7 +1025,7 @@ function usenetReleasesSection(showPreview: boolean): string {
   );
 }
 
-function appearanceSection(accentID: string, background: string, textScale: number, performance: Performance, badges: Settings | null): string {
+function appearanceSection(accentID: string, background: string, textScale: number, performance: Performance, badges: Settings | null, display: string): string {
   const { lightweightBrowsing, ambientEffects } = getSettings();
   const swatches = ACCENTS.map(
     (a) =>
@@ -1037,7 +1054,7 @@ function appearanceSection(accentID: string, background: string, textScale: numb
       badgeEditorPanel + '</div>' : row("Custom source badges", "", "Unavailable for this profile or browser.")) +
     row("Personal source badges", markControls(markEditor, badges ?? getSettings()),
       "Choose a detail for each symbol. Badges only label matching sources and leave playback and list order unchanged.") +
-    row("Background", bg) +
+    row("Background", bg) + display +
     (posters ? row("Player poster orientation", segmented([
       { value: "auto", label: "Auto", on: posters.value === "auto" },
       { value: "portrait", label: "Portrait", on: posters.value === "portrait" },
@@ -1198,8 +1215,15 @@ function backupSection(): string {
 }
 
 function aboutSection(): string {
+  const { version, updates } = webReleaseInfo(webPackage.version, import.meta.env?.BASE_URL, isDesktop());
+  const notes = row("Web client version", `<span class="settings-row-sub">${escapeHtml(version)}</span>`) +
+    row("Updates", "", updates, "Update alerts are unavailable here.") +
+    row("Web release notes", "",
+      "To line up captions with speech, open Subtitles, then Timing and choose “Match a line I heard”.",
+      "VortX now ranks sources using your saved order for source types.");
   const body =
-    row("Version", `<span class="settings-row-sub">VortX for Web · 0.1</span>`) +
+    (globalThis.document?.documentElement?.classList?.contains?.("tv")
+      ? `<div role="group" aria-label="Web client updates and release notes" tabindex="0">${notes}</div>` : notes) +
     row("Player", `<span class="settings-row-sub">hls.js · native &lt;video&gt;</span>`) +
     row("Website", `<a class="inline-link" href="https://vortx.tv" target="_blank" rel="noopener">vortx.tv</a>`);
   return group("about", "About", body);

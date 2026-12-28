@@ -124,6 +124,11 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             queue = playbackQueue,
             scope = applicationScope,
             currentQueueOwner = { catalogRepository.continueWatchingOwner() },
+            admitTitles = { owner, items ->
+                com.vortx.android.player.queue.PlaybackQueuePolicy.visible(
+                    catalogRepository, noBackupFilesDir, owner, items,
+                ).getOrNull() == items
+            },
         )
     }
     internal val savedPlaylistStore: com.vortx.android.playlists.SavedPlaylistStore
@@ -653,13 +658,17 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     private fun captureNativeLibraryMirrorOrigin(session: VortxNativeSession,
         owner: com.vortx.android.engine.VortxNativeOwner): com.vortx.android.engine.NativeLibraryMirrorOrigin? {
         val manager = syncManager ?: return null
+        val choice = com.vortx.android.integrations.TrackerLibraryChoice.atCommit() ?: return null
         val mounted = nativeAccounts.captureLibraryMirrorMount(session) ?: return null
+        if (choice.account != mounted.account || !choice.current()) return null
         if (com.vortx.android.integrations.NativeProviderVault.scope(mounted.account) != owner.scope.accountID) return null
+        val viewer = com.vortx.android.integrations.TrackerOwner.capture(mounted.account) ?: return null
+        if (viewer.id != owner.profileID) return null
         val original = manager.captureProviderMirrorCallAuthority() ?: return null
         // Verify persistence with the captured generation held, before the library dispatch.
         if (!original.admit { syncManager === manager && manager.sessionOwnerSnapshot() == mounted.account }) return null
         return com.vortx.android.engine.NativeLibraryMirrorOrigin(session, owner, mounted.account,
-            { action -> original.admit { syncManager === manager && action() } }, mounted::admit, original.acquire)
+            { action -> original.admit { syncManager === manager && viewer.current() && choice.current() && action() } }, mounted::admit, original.acquire)
     }
 
     /** Typed native mount plus persistence-backed VortX credential epoch, captured before any query. */

@@ -39,10 +39,13 @@ internal fun forgetEpisodeBook(root: File, account: String, profile: String) = s
 internal class EpisodeBookStore(root: File, account: String, profile: String) {
     private val file = episodeFile(root, account, profile)
 
-    suspend fun read(): EpisodeBook = withContext(Dispatchers.IO) {
-        if (!file.exists()) return@withContext EpisodeBook()
+    suspend fun read(): EpisodeBook = withContext(Dispatchers.IO) { readSnapshot() }
+
+    /** Shared with the off-main queue admission check. */
+    internal fun readSnapshot(): EpisodeBook {
+        if (!file.exists()) return EpisodeBook()
         require(file.length() in 1..(12L + LIMIT * 76L))
-        DataInputStream(file.inputStream().buffered()).use { input ->
+        return DataInputStream(file.inputStream().buffered()).use { input ->
             require(input.readInt() == FORMAT)
             fun flag() = when (input.readUnsignedByte()) {
                 0 -> false

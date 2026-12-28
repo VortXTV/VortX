@@ -17,10 +17,11 @@ internal object PlaybackQueuePresentation {
         val allowed = runCatching { admit(source.entries.map { it.item }, owner).getOrThrow() }.getOrNull()
             ?: return unavailable()
         if (runCatching(currentOwner).getOrNull() != owner) return unavailable()
-        val originalTargets = source.entries.map { it.item.type to it.item.id }.toSet()
-        val admittedTargets = allowed.map { it.type to it.id }.toSet()
+        fun target(item: MetaItem) = Triple(item.type, item.id, item.preferredEpisode)
+        val originalTargets = source.entries.map { target(it.item) }.toSet()
+        val admittedTargets = allowed.map(::target).toSet()
         if (!originalTargets.containsAll(admittedTargets)) return unavailable()
-        return filtered(source) { (it.item.type to it.item.id) in admittedTargets }
+        return filtered(source) { target(it.item) in admittedTargets }
     }
 
     /** During a mode toggle keep the dialog mounted. Reuse only exact rows from the same policy snapshot. */

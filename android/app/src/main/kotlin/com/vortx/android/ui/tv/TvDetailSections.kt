@@ -119,6 +119,7 @@ internal fun TvSeasonEpisodeSection(
     onEditEpisodes: () -> Boolean,
     visit: EpisodeVisit,
     visitCurrent: () -> Boolean,
+    numbering: com.vortx.android.ui.episodes.EpisodeOrderAccess? = null,
     onJumpEpisode: (Episode) -> Unit,
     readingPage: DetailPage,
     castMembers: List<CastMember>,
@@ -258,7 +259,7 @@ internal fun TvSeasonEpisodeSection(
             episodeChoices, tv = true, manual = onEditEpisodes, modifier = Modifier.padding(horizontal = TvDimens.edge),
         )
         EpisodeNavigationControls(
-            navigation, visit, visibleOrder, tv = true, isCurrent = visitCurrent,
+            navigation, visit, visibleOrder, tv = true, isCurrent = visitCurrent, numbering = numbering,
             onOrder = { choice ->
                 order = choice
                 val rows = navigation.ordered(choice)

@@ -163,9 +163,9 @@ class PlayerControlEditorTest {
         compose.runOnIdle { assertEquals(ControlSheet.NONE, sheet.value) }
     }
 
-    private fun replayMenu(actions: MutableList<ReplayAction>) = PlayerReplay(
+    private fun replayMenu(actions: MutableList<ReplayAction>, rewind: Boolean? = null) = PlayerReplay(
         ReplayMenu(Any(), null, null, captionsOnMute = false, hasCaptions = true, backward = false, forward = false,
-            enabled = { it != ReplayAction.END }, pick = actions::add),
+            enabled = { it != ReplayAction.END }, pick = actions::add, rewind = rewind),
         mutableStateOf(false), looping = false,
     )
 
@@ -177,11 +177,42 @@ class PlayerControlEditorTest {
         option(R.string.player_replay_start).assertHeightIsAtLeast(48.dp)
         compose.onNodeWithText(context.getString(R.string.player_replay_next)).assertDoesNotExist()
         compose.onNodeWithText(context.getString(R.string.player_replay_previous)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.player_replay_rewind)).assertDoesNotExist()
         option(R.string.player_replay_mute).performClick()
         option(R.string.player_replay_start).performClick()
         compose.runOnIdle {
             assertEquals(listOf(ReplayAction.MUTE, ReplayAction.START), actions)
             assertEquals(ControlSheet.NONE, sheet.value)
+        }
+    }
+
+    @Test fun rewindOptInIsAnIndependentTouchSwitchAndKeepsTheToolsOpen() {
+        val actions = mutableListOf<ReplayAction>()
+        mount(replay = replayMenu(actions, rewind = false))
+        icon(R.string.player_controls_more).performClick()
+        option(R.string.player_replay_tools).performClick()
+        option(R.string.player_replay_rewind).assertHeightIsAtLeast(48.dp).assertIsOff().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(ReplayAction.REWIND), actions)
+            assertEquals(ControlSheet.REPLAY, sheet.value)
+        }
+    }
+
+    @Test fun remoteCanReachTheRewindSwitchAndChangeItWithoutSeeking() {
+        val actions = mutableListOf<ReplayAction>()
+        mount(tv = true, replay = replayMenu(actions, rewind = true))
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        icon(R.string.player_controls_more).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+            .performKeyInput { pressKey(Key.DirectionCenter) }
+        option(R.string.player_replay_tools).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+            .performKeyInput { pressKey(Key.DirectionCenter) }
+        option(R.string.player_replay_rewind).assertIsOn()
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+            .assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
+        option(R.string.player_replay_rewind).assertIsFocused()
+        compose.runOnIdle {
+            assertEquals(listOf(ReplayAction.REWIND), actions)
+            assertEquals(ControlSheet.REPLAY, sheet.value)
         }
     }
 

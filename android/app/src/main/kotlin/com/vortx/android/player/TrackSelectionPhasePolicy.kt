@@ -27,10 +27,10 @@ internal data class TrackSelectionPhases(
     private val audioInventory: List<PlayerTrack> = emptyList(),
     private val subtitleInventory: List<PlayerTrack> = emptyList(),
 ) {
-    /** Selection echoes do not constitute a new inventory. A late variant or a reused ID does. */
+    /** Ignore selection echoes and display details. A late variant or reused ID can change defaults. */
     fun observing(audioTracks: List<PlayerTrack>, subtitleTracks: List<PlayerTrack>): TrackSelectionPhases {
         val voices = audioTracks.map { it.copy(selected = false, fileAudio = false) }
-        val captions = subtitleTracks.map { it.copy(selected = false) }
+        val captions = subtitleTracks.map { it.copy(selected = false, inspection = null) }
         if (voices == audioInventory && captions == subtitleInventory) return this
         val retryAudio = voices != audioInventory && audio == DefaultTrackPhase.DEFAULT_APPLIED
         val retryCaption = !poolAttempted && subtitle == DefaultTrackPhase.DEFAULT_APPLIED

@@ -13,6 +13,7 @@ import type { LibraryTiming } from "../lib/libraryTime";
 import { openHomeViewer } from "../lib/homeChoices";
 import { onSessionAuthority } from "../lib/vault";
 import type { Addon, MetaItem } from "../lib/types";
+import { mountPlaybackQueue, type QueueControls } from "./playbackQueue";
 import { mountSeriesMixes, type MixControls } from "./seriesMixes";
 import { removableCard, posterCard } from "./board";
 import { mdblistSectionHtml, mountMdblistLists } from "./mdblistLists";
@@ -92,7 +93,7 @@ function finishControls(): string {
 }
 
 /** Library sort choices affect only the active profile's view on this device. */
-export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: MixControls): void {
+export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: MixControls, queue?: QueueControls): void {
   // A watchlist edit can repaint the same visit. Navigation and viewer changes start at Off.
   const previous = visit?.resume(host) ?? 0;
   const restore = previous ? preserveFocus(host) : undefined;
@@ -202,9 +203,10 @@ export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: M
   }).join("");
   const note = native ? `<p>Account Watchlist changes sync automatically and stay queued offline. Save keeps a separate browser-local bookmark; native Account Library membership is managed in VortX.</p>` : "";
   const trip = viewer && hasTitles ? '<section data-library-trip aria-label="Trip planning"></section>' : "";
+  const queueSection = queue ? '<section class="rail-section" id="playback-queue" tabindex="-1" aria-labelledby="queue-title" hidden></section>' : "";
   const mixSection = '<section class="rail-section" id="series-mixes" aria-labelledby="mix-title" hidden></section>';
   const offline = offlineSupported() ? '<div><a class="chip" href="#/offline">Offline</a></div>' : "";
-  host.innerHTML = `<div class="board">${offline}${viewer ? statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${viewer ? calendarMount : ""}${trip}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
+  host.innerHTML = `<div class="board">${offline}${queueSection}${viewer ? statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${viewer ? calendarMount : ""}${trip}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, capturePosterViewer());
   if (board && viewer) mountLibraryCalendar(board, addons, lifetime.signal);
@@ -218,6 +220,8 @@ export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: M
   const badges = board && viewer ? bindMovieWatchBadges(board) : undefined;
   if (badges) lifetime.signal.addEventListener("abort", badges.dispose, { once: true });
   for (const mount of bind) mount();
+  const queueRoot = board?.querySelector<HTMLElement>("#playback-queue");
+  if (queueRoot && queue) mountPlaybackQueue(queueRoot, addons, queue, lifetime.signal);
   mountSeriesMixes(host, addons, mixes);
   mountMdblistLists(host);
 

@@ -1,8 +1,11 @@
 import { localVideoSound } from "../lib/localVideoSound";
-import { copyMedia, folderHint, mediaBytes as bytes, mediaPicker, type MediaReview } from "../lib/managedMedia";
+import { copyMedia, folderHint, mediaBytes as bytes, mediaPicker } from "../lib/managedMedia";
+import { mountFilePreview } from "../lib/cuePreview";
 import { mountLocalTrip, tripChoices } from "./tripPlanner";
 import { escapeHtml } from "../lib/dom";
-import { freeSpace, offlineInventory, type OfflineItem } from "../lib/offlineInventory";
+import { freeSpace, offlineInventory, type OfflineItem, type OfflineReview } from "../lib/offlineInventory";
+import { matchLabels, offlineTitles } from "../lib/offlineMatches";
+import { describeMatch, showOfflineRepair, type RepairChoice } from "./offlineRepair";
 import { currentOfflineHost, offlineStatus, offlineSupported } from "../lib/offlineStorage";
 import { offlineViewer } from "../lib/offlineViewer";
 import { onSessionAuthority } from "../lib/vault";
@@ -15,11 +18,12 @@ function clock(seconds: number) {
     ":" + String(whole % 60).padStart(2, "0");
 }
 
-function card(row: OfflineItem, manage: boolean, result?: MediaReview) {
-  const title = escapeHtml(row.title);
+function card(row: OfflineItem, manage: boolean, name: string, labels: Map<string, string>, result?: OfflineReview) {
+  const title = escapeHtml(name);
   const size = bytes(row.expected ?? row.bytes) + " estimated";
   const info = result ? result.state + " · " + bytes(result.verified) + " verified · " : "";
   const playable = !row.unavailable && (!result || result.state === "Complete");
+  const match = row.match?.current && !row.removed ? describeMatch(row, labels, playable) : "";
   const copy = result?.state === "Complete" && mediaPicker();
   if (row.removed) return `<li class="offline-row"><div><h2>${title}</h2><p class="muted">${size}</p></div>
     ${manage ? `<div class="offline-actions"><button class="chip" data-offline-restore aria-label="Restore ${title}">Restore</button>
@@ -27,11 +31,14 @@ function card(row: OfflineItem, manage: boolean, result?: MediaReview) {
   return `<li class="offline-row">
     <div><h2>${title}</h2><p class="muted">${info}${size} · ${playable ?
       clock(row.duration) + " · Saved " + new Date(row.savedAt).toLocaleDateString() :
-      row.unavailable ? "Incomplete copy. Keep your original." : "Check this copy again."}</p>
-    ${row.position ? `<progress value="${row.position}" max="${row.duration}" aria-label="Progress for ${title}"></progress>` : ""}</div>
+      row.unavailable ? (row.bytes ? "Incomplete copy." : "File missing.") + " Reconnect the original." :
+        result?.state === "Changed" ? "File changed. Reconnect the original." : "Check this copy again."}</p>
+    ${match ? `<p data-offline-match>${escapeHtml(match)}</p>` : ""}
+    ${playable && row.position ? `<progress value="${row.position}" max="${row.duration}" aria-label="Progress for ${title}"></progress>` : ""}</div>
     <div class="offline-actions">
       ${playable ? `<button class="chip" data-offline-play aria-label="${row.position ? "Resume" : "Play"} ${title}">${row.position ? "Resume at " + clock(row.position) : "Play"}</button>` : ""}
       ${playable && row.position ? `<button class="chip" data-offline-restart aria-label="Restart ${title}">Start over</button>` : ""}
+      <button class="chip" data-offline-repair aria-label="Repair or match ${title}">Repair or match</button>
       ${copy ? `<button class="chip" data-offline-copy aria-label="Copy ${title} to folder">Copy to folder</button>` : ""}
       ${copy && manage ? `<button class="chip" data-offline-move aria-label="Move ${title} to folder">Move to folder…</button>` : ""}
       ${manage ? `<button class="chip" data-offline-delete aria-label="Remove ${title}">Remove…</button>` : ""}
@@ -90,10 +97,14 @@ export function renderOffline(host: HTMLElement): () => void {
   const persist = get<HTMLButtonElement>("persist");
   const review = get<HTMLButtonElement>("review"), trash = get("trash");
   let selected: OfflineItem[] = [];
+  const changedCopies = new Set<string>();
   const life = new AbortController();
   const current = () => !life.signal.aborted && root.isConnected && viewer.current();
   let active: AbortController | undefined;
+  let repairJob: AbortController | undefined;
+  let pickerReturn: (() => void) | undefined;
   let stopVideo: ((remember: boolean) => Promise<void>) | undefined;
+  let sidecar: ReturnType<typeof mountFilePreview> | undefined;
   let generation = 0;
   const tripBudget = tripChoices();
   let trip: ReturnType<typeof mountLocalTrip> | undefined;
@@ -120,7 +131,7 @@ export function renderOffline(host: HTMLElement): () => void {
     if (current()) get("keep").textContent = kept ? "Persistent storage enabled" : "The browser may clear files when space runs low.";
   }
 
-  async function refresh(text = "", focus?: string, reports?: Map<string, MediaReview>) {
+  async function refresh(text = "", focus?: string, reports?: Map<string, OfflineReview>, repaired = false) {
     const mine = ++generation;
     trip?.dispose();
     trip = remountTrip = undefined;
@@ -130,16 +141,31 @@ export function renderOffline(host: HTMLElement): () => void {
       const rows = all.filter(item => !item.removed), removed = all.filter(item => item.removed);
       if (!current() || mine !== generation) return;
       selected = rows;
-      const result = (row: OfflineItem) => reports?.get(JSON.stringify(row));
+      const labels = rows.some(row => row.match?.current) ? matchLabels(offlineTitles(rows)) : new Map<string, string>();
+      if (!current() || mine !== generation) return;
+      const copies = new Map<string, number>(), seen = new Map<string, number>();
+      for (const row of rows) copies.set(row.title, (copies.get(row.title) ?? 0) + 1);
+      const names = rows.map(row => {
+        const index = (seen.get(row.title) ?? 0) + 1;
+        seen.set(row.title, index);
+        return row.title + (copies.get(row.title)! > 1 ? " · Copy " + index + " of " + copies.get(row.title) : "");
+      });
+      for (const row of rows) {
+        const state = reports?.get(JSON.stringify(row))?.state;
+        if (state === "Changed") changedCopies.add(row.id);
+        if (state === "Complete") changedCopies.delete(row.id);
+      }
+      const result = (row: OfflineItem): OfflineReview | undefined => changedCopies.has(row.id) ?
+        { state: "Changed", verified: 0 } : reports?.get(JSON.stringify(row));
       const verified = rows.reduce((sum, row) => sum + (result(row)?.verified ?? 0), 0);
       get("total").textContent = rows.length + (rows.length === 1 ? " video" : " videos") + " · " +
         bytes(all.reduce((sum, row) => sum + (row.expected ?? row.bytes), 0)) + " estimated including Recently removed";
       get("report").textContent = (reports ? bytes(verified) + " verified in saved videos. " +
         (mediaPicker() ? folderHint : "Verified folder copies are unavailable here.") : "") +
         (library.canManage ? "" : " Removal and moves need a browser that can protect active playback across tabs.");
-      list.innerHTML = rows.map(row => card(row, library.canManage, result(row))).join("");
+      list.innerHTML = rows.map((row, i) => card(row, library.canManage, names[i], labels, result(row))).join("");
       get("removed").hidden = !removed.length;
-      trash.innerHTML = removed.map(row => card(row, library.canManage)).join("");
+      trash.innerHTML = removed.map(row => card(row, library.canManage, row.title, labels)).join("");
       [...trash.children].forEach((node, index) => {
         const restore = node.querySelector<HTMLButtonElement>("[data-offline-restore]");
         const purge = node.querySelector<HTMLButtonElement>("[data-offline-purge]");
@@ -152,6 +178,8 @@ export function renderOffline(host: HTMLElement): () => void {
         if (play) play.onclick = () => void open(row, play);
         const restart = node.querySelector<HTMLButtonElement>("[data-offline-restart]");
         if (restart) restart.onclick = () => void open(row, restart, true);
+        const edit = node.querySelector<HTMLButtonElement>("[data-offline-repair]")!;
+        edit.onclick = () => void repair(row, names[index], edit);
         const remove = node.querySelector<HTMLButtonElement>("[data-offline-delete]");
         if (remove) remove.onclick = () => confirm(remove, [row], "remove");
         const copy = node.querySelector<HTMLButtonElement>("[data-offline-copy]");
@@ -164,12 +192,12 @@ export function renderOffline(host: HTMLElement): () => void {
       add.disabled = false;
       const saved = rows.flatMap((row, index) => {
         const play = list.children[index]?.querySelector<HTMLButtonElement>("[data-offline-play]");
-        return play && !row.removed && !row.unavailable ? [{ row, play }] : [];
+        return play && !row.removed && !row.unavailable ? [{ row, play, label: names[index] }] : [];
       });
       if (saved.length) remountTrip = () => mountLocalTrip(get("trip"), {
         current: () => current() && mine === generation,
-        entries: saved.map(({ row }) => ({
-          key: row.id, label: row.title, durationMs: Math.round(row.duration * 1000),
+        entries: saved.map(({ row, label }) => ({
+          key: row.id, label, durationMs: Math.round(row.duration * 1000),
           positionMs: Math.round(row.position * 1000), bytes: row.bytes, openLabel: row.position ? "Resume" : "Play",
         })),
         async verify(index, signal) {
@@ -197,7 +225,8 @@ export function renderOffline(host: HTMLElement): () => void {
       announce(text || (rows.length ? "" : "No saved videos yet."));
       if (focus === "trash") restore(trash.querySelector<HTMLElement>("[data-offline-restore]") ?? add);
       else if (focus === "review") restore(review);
-      else if (focus) restore(list.children[rows.findIndex(row => row.id === focus)]?.querySelector("[data-offline-play]") ?? add);
+      else if (focus) restore(list.children[rows.findIndex(row => row.id === focus)]?.querySelector(
+        repaired ? "[data-offline-repair]" : "[data-offline-play]") ?? add);
     } catch {
       if (!current() || mine !== generation) return;
       list.replaceChildren();
@@ -256,10 +285,68 @@ export function renderOffline(host: HTMLElement): () => void {
     return job;
   }
 
+  async function repair(row: OfflineItem, label: string, target: HTMLElement) {
+    if (!current() || active || shelf.hidden || !list.contains(target) || document.hidden) return;
+    const job = repairJob = begin("Checking this copy…");
+    const live = () => active === job && !job.signal.aborted && current() && !document.hidden && list.contains(target);
+    let editing = false;
+    function close() {
+      if (active !== job) return;
+      active = repairJob = undefined;
+      pickerReturn = undefined;
+      if (current()) { reset(target); announce(""); }
+    }
+    job.signal.addEventListener("abort", () => {
+      if (!editing) return;
+      close();
+      if (current() && !document.hidden && changedCopies.has(row.id)) void refresh("", row.id, undefined, true);
+    }, { once: true });
+    async function submit(choice: RepairChoice) {
+      if (!editing || !live()) return;
+      editing = false;
+      const reconnect = choice instanceof File;
+      prompt.innerHTML = '<button class="chip" data-offline-cancel>Cancel</button>';
+      const cancel = get("cancel");
+      cancel.onclick = () => job.abort();
+      cancel.focus();
+      announce(reconnect ? "Checking the original file…" : "Verifying the file and match…");
+      let message: string;
+      try {
+        if (reconnect) {
+          await library.reconnect(row, choice, job.signal);
+          changedCopies.delete(row.id);
+        } else await library.relink(row, choice, key => live() && matchLabels(offlineTitles([row])).has(key), job.signal);
+        message = reconnect ? "Original reconnected." : choice === "undo" ? "Last change undone." :
+          choice ? "Match saved on this device." : "Local match removed.";
+      } catch (error) {
+        message = job.signal.aborted ? "Repair cancelled." : (error as Error)?.name === "QuotaExceededError" ?
+          "Not enough space to reconnect the original." : reconnect ?
+          "Couldn’t reconnect. Choose the exact original MP4 or M4V and check storage access." :
+          "Couldn’t change the match. Check the saved title, file and playback in other tabs.";
+      }
+      close();
+      if (current()) await refresh(message, row.id, undefined, true);
+    }
+    try {
+      const state = await library.reviewCopy(row, job.signal);
+      if (!live()) return close();
+      if (state === "Changed") changedCopies.add(row.id);
+      if (state === "Verified") changedCopies.delete(row.id);
+      editing = true;
+      announce("");
+      showOfflineRepair(prompt, row, label, state, library.canManage, live, () => job.abort(), submit,
+        resume => { if (active === job) pickerReturn = resume; });
+    } catch {
+      close();
+      if (current()) await refresh(job.signal.aborted ? "Cancelled." : "Couldn’t verify this copy. Check storage and try again.",
+        row.id, undefined, true);
+    }
+  }
+
   review.onclick = async () => {
     if (!current() || active || shelf.hidden || document.hidden || review.disabled) return;
     const job = begin("Checking saved videos…");
-    const reports = new Map<string, MediaReview>();
+    const reports = new Map<string, OfflineReview>();
     try {
       const rows = await library.list();
       for (const [index, row] of rows.entries()) {
@@ -310,16 +397,25 @@ export function renderOffline(host: HTMLElement): () => void {
   }
 
   async function open(row: OfflineItem, target: HTMLElement, restart = false) {
-    if (!current() || !list.contains(target) || active || shelf.hidden || document.hidden) return;
+    if (!current() || !list.contains(target) || active || shelf.hidden || document.hidden || changedCopies.has(row.id)) return;
     const job = begin("Checking saved video…");
     try {
       await library.protect(job.signal);
       const {item, file} = await library.open(row.id, job.signal);
       if (!current() || job.signal.aborted || document.hidden) throw Error();
+      if (item.savedAt !== row.savedAt || JSON.stringify(item.match) !== JSON.stringify(row.match)) {
+        job.abort();
+        reset();
+        await refresh("This copy changed. Check it before playing.", row.id);
+        return;
+      }
+      const match = item.match?.current ? describeMatch(item, matchLabels(offlineTitles([item]))) : "";
+      if (!current() || job.signal.aborted || document.hidden) throw Error();
       reset();
       shelf.hidden = true;
       player.hidden = false;
       player.innerHTML = `<h2>${escapeHtml(item.title)}</h2>
+        ${match ? `<p data-offline-match>${escapeHtml(match)}</p>` : ""}
         <video controls playsinline disablepictureinpicture disableremoteplayback controlslist="nodownload noremoteplayback" aria-label="${escapeHtml(item.title)}"></video>
         <div class="offline-actions"><button class="chip" data-offline-stop>Stop</button>
           <button class="chip" data-offline-back>Back 10s</button>
@@ -332,6 +428,7 @@ export function renderOffline(host: HTMLElement): () => void {
       const url = URL.createObjectURL(file);
       let last = 0, ready = false;
       const owns = () => current() && !job.signal.aborted && video.isConnected && video.src === url;
+      job.signal.addEventListener("abort", () => { sidecar?.dispose(); sidecar = undefined; }, { once: true });
       const save = () => {
         if (!ready || !owns() || video.seeking) return;
         last = performance.now();
@@ -369,6 +466,8 @@ export function renderOffline(host: HTMLElement): () => void {
         if (!owns()) return;
         if (!restart && item.position) video.currentTime = item.position;
         ready = true;
+        sidecar ??= mountFilePreview(player, () => owns() && (!video.currentSrc || video.currentSrc === url) &&
+          !video.srcObject && !video.error && !video.mediaKeys && !video.ended, () => video.currentTime);
         void play();
       };
       video.onplay = () => { if (owns()) { toggle.textContent = "Pause"; announce(""); } };
@@ -402,6 +501,7 @@ export function renderOffline(host: HTMLElement): () => void {
     const job = begin("Checking and saving " + bytes(file.size) + "…");
     try {
       const row = await library.save(file, file.name.replace(/\.[^.]+$/, ""), 0, job.signal);
+      changedCopies.delete(row.id);
       if (current()) { reset(); await refresh("Saved on this device.", row.id); }
     } catch (error) {
       if (!current()) return;
@@ -439,10 +539,20 @@ export function renderOffline(host: HTMLElement): () => void {
     host.innerHTML = `<p role="status">${unavailable}</p><a href="#/library" class="chip">Back to Library</a>`;
   }
   const options = { signal:life.signal };
+  const titlesChanged = () => {
+    if (!current()) return retire();
+    repairJob?.abort();
+    for (const match of root.querySelectorAll("[data-offline-match]")) match.remove();
+    if (!active && !shelf.hidden && !document.hidden && !add.disabled && selected.some(row => row.match?.current))
+      void refresh();
+  };
   window.addEventListener("vortx:profile-changed", retire, options);
-  window.addEventListener("vortx:addons-changed", () => { if (!current()) retire(); }, options);
+  for (const event of ["vortx:addons-changed", "vortx:library-changed", "vortx:live-membership"])
+    window.addEventListener(event, titlesChanged, options);
   window.addEventListener("storage", event => {
     if (viewerStorageChanged(event) || event.key === viewer.key || !current()) retire();
+    else if (event.key?.startsWith("vortx.web.library.v1") || event.key?.startsWith("vortx.web.addons.v1") ||
+      event.key === "vortx.web.live-locks.v1") titlesChanged();
   }, options);
   window.addEventListener("pagehide", dispose, options);
   document.addEventListener("visibilitychange", () => {
@@ -451,14 +561,16 @@ export function renderOffline(host: HTMLElement): () => void {
       trip?.dispose();
       trip = undefined;
       tripBudget.expanded = false;
-      active?.abort();
+      if (!pickerReturn) active?.abort();
       void stopVideo?.(true);
-    } else if (!active && !shelf.hidden && !add.disabled) void refresh();
+    } else if (pickerReturn) pickerReturn();
+    else if (!active && !shelf.hidden && !add.disabled) void refresh();
   }, options);
   document.addEventListener("keydown", event => {
     if (event.repeat && (event.key === "Enter" || event.key === " ") && event.target instanceof HTMLElement &&
         root.contains(event.target) && event.target.matches("button")) { event.preventDefault(); return; }
     if (event.key !== "Escape" || event.repeat || event.defaultPrevented) return;
+    if (sidecar?.back()) { event.preventDefault(); return; }
     const back = get("cancel") || get("stop");
     if (back && !back.hidden) { event.preventDefault(); back.click(); }
   }, options);

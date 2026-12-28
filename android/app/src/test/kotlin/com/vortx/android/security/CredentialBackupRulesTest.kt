@@ -156,6 +156,7 @@ class CredentialBackupRulesTest {
             "vortx_watch_party_device.xml",
             // Preview uploads need an explicit grant for the viewer on this device.
             "vortx_preview_consent.xml",
+            "vortx_update_observations.xml",
         )
 
         val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles

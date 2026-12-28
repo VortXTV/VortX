@@ -60,7 +60,8 @@ enum CaptionMenu {
         return MPVTrack(id: track.id, type: track.type, title: fields.joined(separator: " · "),
                  lang: TrackLanguage.resolve(track.lang, title: track.title)?.code ?? "und",
                  selected: track.selected, forced: track.forced, unavailableReason: track.unavailableReason,
-                 isAddedSubtitle: track.isAddedSubtitle, hearingImpaired: track.hearingImpaired, original: track.original)
+                 isAddedSubtitle: track.isAddedSubtitle, hearingImpaired: track.hearingImpaired, original: track.original,
+                 subtitleCodec: track.subtitleCodec)
     }
 
     static func sections(_ tracks: [MPVTrack], language: String) -> [(added: Bool, tracks: [MPVTrack])] {

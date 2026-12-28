@@ -88,7 +88,7 @@ enum EpisodeChart {
         }
     }
 
-    private struct Coordinate: Hashable {
+    struct Coordinate: Hashable {
         let season: Int
         let episode: Int
 

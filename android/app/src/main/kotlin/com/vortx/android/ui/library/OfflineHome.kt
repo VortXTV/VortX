@@ -166,6 +166,7 @@ internal fun OfflineHome(
                 Row(Modifier.horizontalScroll(rememberScrollState()).padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(spacing.sm)) {
                     if (manage != null) OfflineButton(stringResource(R.string.offline_manage), tv, enabled = !working, onClick = manage)
+                    if (manage != null) LocalRepairButton(tv, current, enabled = !working)
                     if (!planner.failed) OfflineButton(stringResource(R.string.offline_refresh), tv, enabled = !working) {
                         notice = null
                         planner.retry()
