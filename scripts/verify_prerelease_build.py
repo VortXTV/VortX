@@ -440,6 +440,50 @@ def verify_apple(plan, files, directory, gate, steps, log):
             frameworks(key, aether_proof, accepted["bundlePayload"], app)
 
 
+def distribution(row, source, plans):
+    """Both hosted approvals must describe the same tag, build and complete release inventory."""
+    tag, rid = row["tag_name"], row["id"]
+    require(tag == CURRENT and set(plans) == set(assets.WORKFLOWS), "missing platform approval")
+    expected = {}
+    for lane, plan in plans.items():
+        assets.validate_plan(plan)
+        require(plan["lane"] == lane and plan["source"] == source and plan["release_id"] == rid and
+                plan["tag"] == tag and plan["build"] == "313" and "recovery" not in plan,
+                "approval belongs to another release")
+        roster = assets.packages(tag, lane)
+        sums, proof = assets.metadata(lane)
+        for name, info in plan["files"].items():
+            expected[roster[name]] = (info["size"], "sha256:" + info["sha256"])
+        checksums = "".join(f"{plan['files'][key]['sha256']}  {roster[key]}\n" for key in sorted(roster))
+        for name, data in [(proof, json.dumps(plan, sort_keys=True, indent=2) + "\n"), (sums, checksums)]:
+            body = data.encode()
+            expected[name] = (len(body), "sha256:" + hashlib.sha256(body).hexdigest())
+    inventory = {a["name"]: (positive(a["id"]), positive(a["size"]), a["digest"]) for a in row["assets"]}
+    require(len(row["assets"]) == len(inventory) == len({record[0] for record in inventory.values()}) and
+            {name: record[1:] for name, record in inventory.items()} == expected,
+            "release assets differ from approved packages and checksums")
+    return inventory
+
+
+def verify_public_files(row, source):
+    tag, rid = row["tag_name"], row["id"]
+    plans = {}
+    with tempfile.TemporaryDirectory() as work:
+        for lane in assets.WORKFLOWS:
+            name = assets.metadata(lane)[1]
+            matches = [a for a in row["assets"] if a["name"] == name]
+            require(len(matches) == 1 and positive(matches[0]["size"]) <= 65536, "missing or oversized approval")
+            path = Path(work) / name
+            direct.api_download(f"releases/assets/{positive(matches[0]['id'])}", path, matches[0]["size"],
+                                "application/octet-stream")
+            plans[lane] = direct.read_json(path)
+    expected = distribution(row, source, plans)
+    require(distribution(assets.release(rid, tag, source), source, plans) == expected, "release inventory changed")
+    for name, (_, size, digest) in expected.items():
+        assets.public_readback(tag, name, size, digest.removeprefix("sha256:"))
+    require(distribution(assets.release(rid, tag, source), source, plans) == expected, "published asset replaced")
+
+
 def check_handoff(plan):
     # The read-only completion job cannot list drafts. Verify the live attempt and tag here.
     # The dispatch and the approval-gated writer both check the exact draft, including the ID
@@ -505,9 +549,7 @@ if __name__ == "__main__":
         require(assets.release_build(row) == build == assets.release_build(assets.release(rid, tag, source)),
                 "release build marker differs from source")
         if tag == assets.STAGED_TAG:
-            needed = {name for lane in assets.WORKFLOWS for name in
-                      (*assets.packages(tag, lane).values(), *assets.metadata(lane))}
-            require({a["name"] for a in row["assets"]} == needed, "missing approved Beta 4 assets")
+            verify_public_files(row, source)
         print("Verified published prerelease and exact build.")
     elif sys.argv[1] == "dispatch":
         admit(sys.argv[2])

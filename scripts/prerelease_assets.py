@@ -227,10 +227,14 @@ def upload(rid, file):
 
 
 def readback(tag, file):
+    public_readback(tag, file.name, file.stat().st_size, digest(file))
+
+
+def public_readback(tag, name, expected, checksum):
     version(tag)
-    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", file.name), "invalid asset name")
-    url = f"https://github.com/{REPO}/releases/download/{tag}/{file.name}"
-    expected = positive(file.stat().st_size)
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid asset name")
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
+    require(positive(expected) <= 2 * 1024**3 and re.fullmatch("[0-9a-f]{64}", checksum), "invalid public asset")
     size, hashed = 0, hashlib.sha256()
     command = ["curl", "-q", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "4",
                "--proto", "=https", "--proto-redir", "=https", "--max-time", "600",
@@ -240,8 +244,8 @@ def readback(tag, file):
             size += len(chunk)
             require(size <= expected, "public asset exceeds approved size")
             hashed.update(chunk)
-        require(download.wait() == 0, f"public read failed for {file.name}")
-    require(size == expected and hashed.hexdigest() == digest(file), f"public bytes differ for {file.name}")
+        require(download.wait() == 0, f"public read failed for {name}")
+    require(size == expected and hashed.hexdigest() == checksum, f"public bytes differ for {name}")
 
 
 def draft_readback(asset, file):

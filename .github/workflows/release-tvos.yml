@@ -1968,6 +1968,7 @@ jobs:
       apple_only: ${{ steps.identity.outputs.apple_only }}
     if: >-
       always() && !cancelled() && github.event_name == 'workflow_dispatch' && !inputs.prerelease_id &&
+      github.ref != 'refs/tags/v0.5.8-beta.4' && inputs.release_tag != 'v0.5.8-beta.4' &&
       github.ref != 'refs/tags/v0.5.6-beta.13' && inputs.release_tag != 'v0.5.6-beta.13' &&
       !startsWith(github.ref, 'refs/tags/v0.5.6-beta.13-candidate.') &&
       !startsWith(inputs.release_tag, 'v0.5.6-beta.13-candidate.') &&
@@ -2866,13 +2867,13 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify the opted-in public prerelease before platform attachments
+      - name: Verify the published prerelease and staged downloads
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/verify_prerelease_build.py published

@@ -499,6 +499,9 @@ class Workflow(unittest.TestCase):
         for lane, filename in assets.WORKFLOWS.items():
             workflow = (ROOT / filename).read_text()
             self.assertIn("environment: engine-ci", workflow)
+            start = "  attach-release:" if lane == "apple" else "- name: Create or append to the draft release"
+            condition = workflow.split(start)[1].split("    concurrency:" if lane == "apple" else "        env:")[0]
+            self.assertIn("github.ref != 'refs/tags/v0.5.8-beta.4' && inputs.release_tag != 'v0.5.8-beta.4'", condition)
             self.assertIn("VortX prerelease {0}", workflow)
             self.assertIn("verify_prerelease_build.py dispatch " + lane, workflow)
             self.assertLess(workflow.index("verify_prerelease_build.py dispatch " + lane),
@@ -614,6 +617,21 @@ class Attach(unittest.TestCase):
                 self.attach(payload, directory, current=lambda p: {**staged(p), "draft": False})
         self.assertEqual(len(self.remote), 11)
         self.assertEqual(len(self.writes), 11)
+        row = {**staged(payload), "draft": False, "published_at": "2026-12-28T18:00:00Z"}
+        plans = {lane: json.loads(self.remote[assets.metadata(lane)[1]]) for lane in assets.WORKFLOWS}
+        def download(endpoint, path, size, accept):
+            self.assertEqual(accept, "application/octet-stream")
+            path.write_bytes(self.remote[path.name])
+        with patch.object(verify.direct, "api_download", side_effect=download), \
+             patch.object(assets, "release", return_value=row), patch.object(assets, "public_readback") as check:
+            verify.verify_public_files(row, SOURCE)
+            self.assertEqual({call.args[1] for call in check.call_args_list}, set(self.remote))
+        self.assertEqual(len(verify.distribution(row, SOURCE, plans)), 11)
+        for altered in ([*row["assets"][:-1]], [{**row["assets"][0], "digest": "sha256:" + "0"*64}, *row["assets"][1:]]):
+            with self.assertRaises(ValueError):
+                verify.distribution({**row, "assets": altered}, SOURCE, plans)
+        with self.assertRaises(ValueError):
+            verify.distribution(row, "a" * 40, plans)
 
     def test_independent_lanes_are_additive_and_replay_safe(self):
         for lane in ("android", "apple"):
