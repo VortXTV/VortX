@@ -189,7 +189,7 @@ jobs:
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked --all-targets
 
       - name: Build the app
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         with:
           projectPath: desktop
           args: --bundles ${{ matrix.bundles }}
