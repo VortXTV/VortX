@@ -128,7 +128,6 @@ internal fun PlaybackKeyEditor(
         val labels = playbackKeyLabels()
         val active = editing
         val hold = pickingHold
-        val binding = active?.let { draft[it] }
         val title = when {
             active == null -> stringResource(R.string.playback_keys_title)
             hold == null -> labels.getValue(active)
@@ -162,7 +161,7 @@ internal fun PlaybackKeyEditor(
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite; error(message) })
                 }
                 when {
-                    active == null || binding == null -> {
+                    active == null -> {
                         Text(stringResource(R.string.playback_keys_hint), style = VortXTheme.type.label)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             for (section in KeyGroup.entries) {
@@ -219,31 +218,34 @@ internal fun PlaybackKeyEditor(
                             }
                         }
                     }
-                    hold == null -> {
-                        ShortcutChoice(stringResource(R.string.playback_keys_short), target(!returnHold),
-                            assignmentLabel(binding.tap, playback)) { returnHold = false; pickingHold = false }
-                        ShortcutChoice(stringResource(R.string.playback_keys_long), target(returnHold),
-                            binding.hold?.let { assignmentLabel(it, playback) } ?: stringResource(R.string.playback_keys_off)) {
-                            returnHold = true
-                            pickingHold = true
-                        }
-                        ShortcutChoice(stringResource(R.string.playback_keys_reset_key, labels.getValue(active)),
-                            enabled = active in draft.overrides) {
-                            draft = draft.reset(active)
-                            refocus++
-                        }
-                    }
                     else -> {
-                        val chosen = if (hold) binding.hold else binding.tap
-                        if (hold) ShortcutChoice(stringResource(R.string.playback_keys_off), target(chosen == null),
-                            checked = chosen == null) {
-                            draft = draft.edit(active, binding.copy(hold = null))
-                            back()
-                        }
-                        for (action in PlaybackAction.entries) {
-                            ShortcutChoice(assignmentLabel(action, playback), target(chosen == action), checked = chosen == action) {
-                                draft = draft.edit(active, if (hold) binding.copy(hold = action) else binding.copy(tap = action))
+                        val key: PlaybackKey = active
+                        val binding = draft[key]
+                        if (hold == null) {
+                            ShortcutChoice(stringResource(R.string.playback_keys_short), target(!returnHold),
+                                assignmentLabel(binding.tap, playback)) { returnHold = false; pickingHold = false }
+                            ShortcutChoice(stringResource(R.string.playback_keys_long), target(returnHold),
+                                binding.hold?.let { assignmentLabel(it, playback) } ?: stringResource(R.string.playback_keys_off)) {
+                                returnHold = true
+                                pickingHold = true
+                            }
+                            ShortcutChoice(stringResource(R.string.playback_keys_reset_key, labels.getValue(key)),
+                                enabled = key in draft.overrides) {
+                                draft = draft.reset(key)
+                                refocus++
+                            }
+                        } else {
+                            val chosen = if (hold) binding.hold else binding.tap
+                            if (hold) ShortcutChoice(stringResource(R.string.playback_keys_off), target(chosen == null),
+                                checked = chosen == null) {
+                                draft = draft.edit(key, binding.copy(hold = null))
                                 back()
+                            }
+                            for (action in PlaybackAction.entries) {
+                                ShortcutChoice(assignmentLabel(action, playback), target(chosen == action), checked = chosen == action) {
+                                    draft = draft.edit(key, if (hold) binding.copy(hold = action) else binding.copy(tap = action))
+                                    back()
+                                }
                             }
                         }
                     }

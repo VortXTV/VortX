@@ -72,9 +72,14 @@ internal data class DiscoverTaste(
         val labels = item.genres.mapTo(mutableSetOf()) { it.trim().lowercase(Locale.ROOT) } + facts.extraGenres
         if (labels.none(String::isNotBlank) && (facts.keywords.isEmpty() || likes.isNotEmpty() || dislikes.isNotEmpty() ||
             mood != null || anime == GenreFilterState.EXCLUDE || anthology == GenreFilterState.EXCLUDE)) return false
-        fun accepts(tag: String, state: GenreFilterState) =
-            state == GenreFilterState.OFF ||
-                ((tag in labels || tag in facts.keywords) == (state == GenreFilterState.INCLUDE))
+        fun accepts(tag: String, state: GenreFilterState): Boolean {
+            val present = tag in labels || tag in facts.keywords
+            return when (state) {
+                GenreFilterState.OFF -> true
+                GenreFilterState.INCLUDE -> present
+                GenreFilterState.EXCLUDE -> !present
+            }
+        }
         if (!accepts("anime", anime) || !accepts("anthology", anthology)) return false
         if (likes.isEmpty() && dislikes.isEmpty() && mood == null) return true
         val genres = labels.mapNotNullTo(hashSetOf()) {
