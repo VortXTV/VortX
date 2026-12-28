@@ -572,6 +572,8 @@ struct WatchPartyPanelModelAsyncTestRunner {
             ("0.5.8", "307", true, true), ("0.5.8", "307", false, false),
             ("0.5.8", "310", true, true), ("0.5.8", "311", true, true),
             ("0.5.8", "311", false, false), ("0.5.8", "310", false, false),
+            ("0.5.8", "313", true, true), ("0.5.8", "313", false, false),
+            ("0.5.8", "0313", true, false), ("0.5.8", "314", true, false),
             ("0.5.8", "312", true, false), ("0.5.8", "309", true, false),
             ("0.5.8", "0311", true, false), ("0.5.9", "311", true, false),
             ("0.5.8", "304", true, false), ("0.5.8", "305", true, false),

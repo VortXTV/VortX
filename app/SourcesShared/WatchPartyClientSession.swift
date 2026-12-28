@@ -187,7 +187,7 @@ final class WatchPartyClientSession {
     }()
 
     static func supportsBeta(version: String?, build: String?, enabled: Bool) -> Bool {
-        enabled && version == "0.5.8" && (build == "307" || build == "310" || build == "311")
+        enabled && version == "0.5.8" && (build == "307" || build == "310" || build == "311" || build == "313")
     }
 
     /// The same ephemeral, no-redirect transport as room requests, without account headers.

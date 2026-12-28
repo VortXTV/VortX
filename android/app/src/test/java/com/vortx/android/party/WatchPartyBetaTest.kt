@@ -25,12 +25,12 @@ class WatchPartyBetaTest {
             assertEquals("watchPartyBeta2", key)
             fallback
         })
-        for (code in listOf(307, 310, 311)) {
+        for (code in listOf(307, 310, 311, 313)) {
             assertTrue(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> true })
             assertFalse(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> false })
             if (code != BuildConfig.VERSION_CODE) assertFalse(accept(valid.replace(currentBuild, code.toString())))
         }
-        for (code in listOf(309, 312)) assertFalse(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> true })
+        for (code in listOf(309, 312, 314)) assertFalse(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> true })
     }
 
     @Test fun anonymousReadinessIsBoundToTheBetaRouteAndCannotSendCredentials() {

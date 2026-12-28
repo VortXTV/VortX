@@ -54,7 +54,7 @@ internal object WatchPartyBeta {
     private val BUILD = com.vortx.android.BuildConfig.VERSION_CODE
 
     fun allowed(version: String, build: Int, feature: (String, Boolean) -> Boolean): Boolean =
-        version == "0.5.8" && (build == 307 || build == 310 || build == 311) && feature("watchPartyBeta2", true)
+        version == "0.5.8" && (build == 307 || build == 310 || build == 311 || build == 313) && feature("watchPartyBeta2", true)
 
     fun http(path: String): Request.Builder = Request.Builder().url("$ROOT$path")
         .header("X-VortX-Party-Build", BUILD.toString())
