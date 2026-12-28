@@ -1005,6 +1005,8 @@ export interface StreamGroup {
   transportUrl: string;
   streams: Stream[];
   recordingBlocked?: true;
+  /** A discarded or redacted row cannot be compared with a direct episode file. */
+  incompleteIdentity?: true;
   /** A short, safe explanation for an empty group. Raw provider data never goes in this field. */
   issue?: string;
 }
@@ -1124,6 +1126,8 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
         else recordingRows.set(key, [row]);
       }
       group = { addonName, transportUrl, streams };
+      if (type === "series" && (streams.length !== data.streams.length ||
+          streams.some((row, index) => row !== rows[index]))) group.incompleteIdentity = true;
       if (observe && (hidden || !stationAllowed(data))) streams.forEach(hideStation);
       if (blocked) group.recordingBlocked = true;
     } catch (error) {

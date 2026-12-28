@@ -27,7 +27,10 @@ internal fun StreamLoadUpdate.readyForAdvance(target: Episode, installation: Sou
 
 /** This signal is a network settlement, not an empty coalescer/UI publication. Tokens reject ABA. */
 internal data class EpisodeSourceSettlement(val request: SourceRequestFence.Token? = null, val settled: Boolean = false,
-    val partial: StreamLoadUpdate? = null)
+    val partial: StreamLoadUpdate? = null, val freshPublication: String? = null) {
+    fun admitsFresh(request: SourceRequestFence.Token, publication: String?): Boolean =
+        this.request === request && settled && freshPublication != null && freshPublication == publication
+}
 internal suspend fun awaitEpisodeSourceSettlement(state: StateFlow<EpisodeSourceSettlement>, request: SourceRequestFence.Token,
     earlyMatch: (StreamLoadUpdate) -> Boolean = { false }) =
     state.first { it.request === request && (it.settled || it.partial?.let(earlyMatch) == true) }
@@ -63,6 +66,7 @@ internal class EpisodeResolutionBudget(
         advance: Boolean,
         isCurrent: () -> Boolean,
         refresh: () -> Boolean,
+        afterFreshMiss: (() -> List<T>)? = null,
         collect: suspend (remaining: () -> Long) -> List<T>,
     ): List<T>? {
         currentCoroutineContext().ensureActive()
@@ -77,7 +81,11 @@ internal class EpisodeResolutionBudget(
         if (!refresh() || !isCurrent()) return null
         val fresh = collect { minOf(remainingMs(), (window - (nowMs() - refreshedAt).coerceAtLeast(0L)).coerceAtLeast(0L)) }
         currentCoroutineContext().ensureActive()
-        return fresh.takeIf { isCurrent() }
+        if (!isCurrent()) return null
+        if (fresh.isNotEmpty() || afterFreshMiss == null) return fresh
+        val recovered = afterFreshMiss()
+        currentCoroutineContext().ensureActive()
+        return recovered.takeIf { isCurrent() }
     }
 
     private class Produced<T>(val value: T)

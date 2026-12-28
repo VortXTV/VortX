@@ -15878,6 +15878,12 @@ struct TVPlayerView: View {
                 )
             }
             let handoff = EpisodeSourceReceipt(videoID: v.id, owner: sourceOwner)
+            if origin == .automatic, resolutionBudget.origin == .automatic {
+                let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
+                handoff.expectDirectNext(from: m, route: automaticEpisodeRoute,
+                    rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
+                    audio: selected?.lang ?? observedAudioLanguage)
+            }
             let wantedAddon = choice?.addon
             let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
             @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
@@ -15892,13 +15898,16 @@ struct TVPlayerView: View {
                 retainEpisodeSources(settledGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
                 let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
                                                          season: v.season, episode: v.episode,
-                                                         cachedHashes: debridCachedHashes, directOnly: false)
+                                                         cachedHashes: debridCachedHashes, directOnly: false, cold: handoff)
+                return (groups, rank(groups))
+            }
+            @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
                 // Same sticky + provider-health terms the preload ranks with, so the fallback lane cannot
                 // quietly pick a different provider than the preload would have for the same episode. This
                 // is an ADVANCE: preserve the manually chosen release before generic quality scoring,
                 // retaining alternate sources after it for failure/missing-release fallback.
                 // Keep this in lockstep with resolvePreloadedEpisode.
-                let candidates = StreamRanking.rankedCandidates(
+                return StreamRanking.rankedCandidates(
                     groups, continuity: curHint, binge: curBinge, pin: sourcePin,
                     sticky: choice?.source, stickyAuthoritative: false,
                     preserveChosenRelease: true,
@@ -15909,12 +15918,12 @@ struct TVPlayerView: View {
                     providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                     debridCachedHashes: debridCachedHashes
                 ).filter { !rejectedStreams.contains($0.id) }
-                return (groups, candidates)
             }
             guard let (groups, candidates) = await resolutionBudget.collectRanked(
                 firstDeadline: firstDeadline,
                 refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-                isCurrent: admitted, collect: rankedSources
+                isCurrent: admitted, ifExhausted: { handoff.recoverDirectNext(v, choice: choice, rank: rank) },
+                collect: rankedSources
             ) else { return }
             resolution: do {
                     let hint = episodeHint(for: newMeta)
@@ -15972,6 +15981,10 @@ struct TVPlayerView: View {
                         await account.resumeOffset(for: newMeta)
                     }) else { return }
                     guard admitted(), resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
+                    if handoff.directNext?.ranked.isEmpty == false {
+                        guard selected.ref == nil, handoff.admitsDirectNext(s, url: u, base: engineAddonBase(for: s, groups: groups),
+                                                                          meta: newMeta, choice: choice) else { break resolution }
+                    }
                     DiagnosticsLog.log("binge", "auto-next selected desiredAudio=\(choice?.audioLanguage ?? "unknown") wantedAddon=\(VXProbeRedaction.identityToken(choice?.addon ?? "")) wantedRelease=\(VXProbeRedaction.identityToken(choice?.bingeGroup ?? "")) gotRelease=\(VXProbeRedaction.identityToken(s.behaviorHints?.bingeGroup ?? ""))")
                     pendingAdvance?.url = u
                     pendingAdvance?.debridRef = selected.ref

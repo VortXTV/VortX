@@ -1105,10 +1105,15 @@ export function sourceExpired(url: URL, now = Date.now()): boolean {
 /** A deliberate resume names the video but not a release. Refuse contradictory file labels
  *  without requiring an add-on to supply language or binge metadata for a first selection. */
 export function matchesResumeFile(row: Stream, episode: Video | null): boolean {
+  return matchesDirectFile(row, episode, "incoming");
+}
+
+// A played link supplies file identity only. It is never reopened after the episode ends.
+export function matchesDirectFile(row: Stream, episode: Video | null, use: "played" | "incoming"): boolean {
   if ("archive" in row || !linkAvailability(row) || !isWebReady(row)) return false;
   try {
     const url = new URL(row.url!);
-    if (url.username || url.password || sourceExpired(url)) return false;
+    if (url.username || url.password || (use === "incoming" && sourceExpired(url))) return false;
     const members = [decodeURIComponent(url.pathname)];
     for (const [name, value] of url.searchParams) {
       if (/^(?:file(?:name)?|name|path)$/i.test(name)) members.push(value);
@@ -1160,6 +1165,35 @@ function exactAudioMember(stream: Stream, episode: Video, language: string, path
 /** Only unambiguous, instant rows can be considered for automatic playback. A cache
  *  marker on a raw torrent never turns it into a ready HTTP file. */
 export function continuityFacts(stream: Stream, episode?: Video | null): { language: string; tier: "direct" | "cached" } | null {
+  return continuityEvidence(stream, episode, false);
+}
+
+// Only a genuinely absent declaration can use an observed track. Keep every veto
+// in the normal parser, including conflicting fields outside the technical tags.
+export function englishDirectEvidence(stream: Stream, episode: Video, path: string, seriesPrefix?: string): "declared" | "absent" | null {
+  // A filename often occurs in both the description and the hints. Remove the
+  // verified title only from copies of that exact file, never from other claims.
+  const file = seriesPrefix && stream.behaviorHints?.filename?.toLowerCase();
+  const audioText = (text: string) => file && seriesPrefix
+    ? text.replaceAll(file, () => file.slice(seriesPrefix.length)) : text;
+  const facts = continuityEvidence(stream, episode, true, audioText);
+  if (!facts || facts.tier !== "direct" || (facts.language && facts.language !== "en")) return null;
+  const text = audioText(reportedText(stream, "\n") + "\n" + path.toLowerCase());
+  const outsideName = [stream.title, stream.description, stream.behaviorHints?.filename, path].join("\n").toLowerCase();
+  if (DEBRID_TAG_RE.test(outsideName) || DEBRID_SERVICE_NAME_RE.test(outsideName) ||
+      UNSUPPORTED_LANGUAGE.test(text) || SUBTITLE_LABEL.test(text) || isMultiLanguage(text) ||
+      bounded(text, "dub|dubbed|subbed|subs?|und|unknown|commentary|multi|dual|fr|es|de|ja|zh|hi|it|ru|pt|ko|ar") ||
+      bounded(text, "nl|nld|dut|pl|pol|tr|tur|th|tha|vi|vie|ind|sv|swe|da|dan|fi|fin|nor|nb|nn|cy|cym|wel") ||
+      audioLanguageCodes(text).some(code => code !== "en") ||
+      /[\u{1f1e6}-\u{1f1ff}]/u.test(text.replace(/🇬🇧|🇺🇸/gu, ""))) return null;
+  for (const [tag] of text.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
+    if (AUDIO_ISO_CODES[tag] && AUDIO_ISO_CODES[tag] !== "en") return null;
+  }
+  return facts.language ? "declared" : "absent";
+}
+
+function continuityEvidence(stream: Stream, episode: Video | null | undefined, allowAbsent: boolean,
+  audioText?: (text: string) => string) {
   if (hasArchive(stream)) return null;
   const text = qualityText(stream);
   const tier = instantTier(stream, text);
@@ -1171,7 +1205,7 @@ export function continuityFacts(stream: Stream, episode?: Video | null): { langu
   for (const match of measures.matchAll(HEIGHT)) if (isHeight(measures, match)) sizes.add(match[1]);
   if (bounded(text, "4k") || bounded(text, "uhd")) sizes.add("2160");
   if (sizes.size > 1) return null;
-  const tags = streamTechnicalTags(stream, withoutRowNoise);
+  const tags = streamTechnicalTags(stream, audioText ? text => withoutRowNoise(audioText(text)) : withoutRowNoise);
   if (isMultiLanguage(tags) || bounded(tags, "(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado")) return null;
   if (bounded(text, "dub|dubbed") && isMultiLanguage(text)) return null;
   // A second language outside the row parser's supported set is still a conflict.
@@ -1187,6 +1221,7 @@ export function continuityFacts(stream: Stream, episode?: Video | null): { langu
       if (!languages.length) languages.push(track.language);
     } else if (conflictingEpisode(text, episode) || conflictingEpisode(path, episode)) return null;
   }
+  if (allowAbsent && !languages.length) return { language: "", tier };
   if (languages.length !== 1) return null;
   for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
     const code = AUDIO_ISO_CODES[token];

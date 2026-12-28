@@ -145,6 +145,24 @@ struct EpisodeSourceProvider: Equatable, Sendable {
 @MainActor final class EpisodeSourceReceipt {
     let videoID: String
     let owner: EpisodeSourceOwner
+    /// Only the player that proved an immediate successor may arm this cold attempt.
+    /// Its selected rows never enter a prepared pick or another episode's lookup.
+    struct DirectNext {
+        let seriesID: String
+        let title: String
+        let season: Int
+        let episode: Int
+        let current: CoreStream
+        let excluded: Set<URL>
+        let audio: String
+        var ranked: [CoreStream] = []
+    }
+    var directNext: DirectNext?
+    func watchedReply(seriesID: String) -> CoreStreamSourceGroup? {
+        guard let pending, pending.seriesID == seriesID, pending.provider.streamID == videoID,
+              pending.provider.matchesWatchedInstallation == true else { return nil }
+        return pending.group
+    }
     private(set) var groups: [CoreStreamSourceGroup]?
     private var pending: (seriesID: String, provider: EpisodeSourceProvider, group: CoreStreamSourceGroup,
                           deadline: TimeInterval)?
@@ -155,6 +173,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     init(videoID: String, owner: EpisodeSourceOwner) { self.videoID = videoID; self.owner = owner }
     func accept(_ groups: [CoreStreamSourceGroup], videoID: String) {
         guard self.videoID == videoID, owner.isCurrent else { return }
+        directNext?.ranked = []
         self.groups = groups
         panelReads = nil
         pending = nil
@@ -165,6 +184,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     func acceptWatched(_ group: CoreStreamSourceGroup, seriesID: String,
                        provider: EpisodeSourceProvider, deadline: TimeInterval) {
         guard videoID == provider.videoID, owner.isCurrent else { return }
+        directNext?.ranked = []
         panelReads = nil
         groups = EpisodeSourceCollection.displayGroups([group])
         pending = (seriesID, provider, group, deadline)

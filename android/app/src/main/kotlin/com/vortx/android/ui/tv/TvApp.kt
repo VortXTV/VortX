@@ -975,7 +975,7 @@ fun TvApp(
                     }
                 },
                 onSwitchEpisode = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { episodeId, playAdmission, automatic, advance, requestCurrent ->
+                    { episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         upNext = null
@@ -984,7 +984,7 @@ fun TvApp(
                         val target = NextEpisodePreloadPolicy.Target(episodeId, identity.acceptedRevision)
                         advancingEpisode = true
                         try {
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance) { remaining, publication, current ->
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish) { remaining, publication, current ->
                                 preloadTaskOwner.handoff(preloadPolicy, target, publication, remaining) {
                                     requestCurrent() && ownsReplacement() && historyIdentity === identity &&
                                         sequence == episodeResolveSequence && !retryingSource && !manualSourcePick && current()

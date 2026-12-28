@@ -123,7 +123,8 @@ import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 import { hashFor, navigate, parseRoute, replaceRoute, type Route } from "../lib/router";
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
-import { admittedGroups, allowAutomaticPlayback, bingePick, reanchor, sourceAnchor, type WatchedSource } from "../lib/bingePick";
+import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, reanchor, sourceAnchor,
+  type ColdSource, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
 import { networkUse, watchNetworkUse } from "../lib/networkUse";
 import { preparedFresh } from "../lib/nextEpisodeTiming";
@@ -3973,11 +3974,12 @@ function claimListing(owner: DetailState): boolean {
 
 /** A deliberate play always opens the chosen row. Automatic recovery and next-episode
  *  selection need separate evidence of continuity (see bingePick). */
-async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" | ResumeStart = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
+async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" | "cold" | ResumeStart = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
   checkedFile?: desktop.CheckedTorrentFile, selectedPosition?: number, privatePlayback = !!state?.privatePlayback): Promise<void> {
   // Watch/Resume is a user gesture, but the app still picked the actual row.
   const fromHome = typeof choice === "object" ? choice : undefined;
-  const how: PlayHow = choice === "binge" || choice === "refound" ? "binge" : "viewer";
+  const refreshed = choice === "refound" || choice === "cold";
+  const how: PlayHow = choice === "binge" || refreshed ? "binge" : "viewer";
   if (hasArchive(stream)) return;
   const owner = state;
   if (owner?.onDemand && !owner.sourcesCurrent?.()) return;
@@ -4073,7 +4075,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     : undefined;
   const selectionReason = (row: Stream) => row !== stream ? "Matching backup" :
     choice === "viewer" ? "Your choice" : choice === "binge" ? "Next episode match" :
-      choice === "refound" ? "Refreshed matching release" : "";
+      refreshed ? "Refreshed matching release" : "";
   function browser(session: () => number, watchedSource: (() => WatchedSource | null) | null,
     playing: (url: string) => Stream | undefined): PlayerBrowse | undefined {
     const item = owner?.meta;
@@ -4264,7 +4266,12 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     useLinkOffer(episode?.id ?? state?.meta?.id) : undefined;
 
   const anchor = sourceAnchor(groupsAtPlay ?? [], stream, audio, episode);
+  const member = () => JSON.stringify([groupsAtPlay?.find(group => group.streams.includes(stream))?.transportUrl,
+    stream.url, stream.name, stream.title, stream.description, stream.behaviorHints]);
+  const memberAtPlay = target && typeof stream.behaviorHints?.bingeGroup === "string" &&
+    stream.behaviorHints.bingeGroup.startsWith("torrentio|") ? member() : undefined;
   let watched: WatchedSource | null = null;
+  let english: { width: number; height: number; current: () => boolean } | undefined;
   // A delayed seek still belongs to the original press. Once a picture is confirmed,
   // recording progress must not retire the play that wrote it.
   let startingResume = fromHome;
@@ -4368,7 +4375,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
           .filter(row => !minimum?.sameMedia(row) && allowedForQueue(row) && !declaresProtection(row) && memory.verdict(row) !== "dead" &&
             (!fromHome || resumeSource(row, episode ?? null, memory)));
       },
-      refresh: choice === "refound" ? undefined : async (valid, signal) => {
+      refresh: refreshed ? undefined : async (valid, signal) => {
         const providers = addons.filter(addon => anchor.installedAt(addon.transportUrl));
         if (providers.length !== 1 || !valid()) return [];
         const id = episode?.id ?? meta.id;
@@ -4594,12 +4601,14 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       automatic: () => automatic() && (resumeAt === undefined || !!watched || (!tvFocusOn() && !!sameListing())),
       requiredStart: startingResume?.position || resumeAt,
       reviewLower: resumeAt === undefined && checksCurrent && !tvFocusOn() ? reviewLower : undefined,
-      language: anchor?.language,
+      language: anchor?.language ?? (choice === "cold" ? minimum?.language : undefined),
+      requireMainEnglish: choice === "cold" && !anchor,
       audioChanged: () => { audioChanged = true; },
       measured: (width, height) => {
         if (current() && token === currentPlayToken()) {
           startingResume = undefined;
           watched = reanchor(identity, width, height, watched);
+          if (english) english = { ...english, width: Math.max(english.width, width), height: Math.max(english.height, height) };
         }
       },
       choose: reason => {
@@ -4636,8 +4645,19 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       return false;
     } : undefined,
     onNextEpisode: owner && next ? reason => {
-      if (current()) void playEpisodeById(next, owner, token, ownsProfile, () => automatic() ? watched : null,
-        "next", reason === "eof" ? allowedAtEnd : exact);
+      if (!current()) return;
+      // A manual Next or preload never sees the observed-track exception. Pin the
+      // original row before the episode switch replaces its listing.
+      const claim = reason === "eof" && episode && target && groupsAtPlay && owner.groups === groupsAtPlay &&
+        memberAtPlay && owner.listingCurrent?.() && owner.sourcesCurrent?.() &&
+        automatic() && !owner.onDemand && !owner.fromQueue
+        ? { groups: groupsAtPlay, episode, target, title: meta?.name, rules: sourceRules(getSettings()), valid: captureSourceChecks() } : null;
+      const cold = () => claim?.valid() && claim.title === meta?.name && member() === memberAtPlay &&
+        automatic() && sourceRules(getSettings()) === claim.rules
+        ? coldSource(claim.groups, stream, audio, claim.episode, claim.target, watched, english?.current() ? english : undefined,
+          !getSettings().preferredAudioOnly && !sourcePreferences().hideUnknownAudio, claim.title) : null;
+      void playEpisodeById(next, owner, token, ownsProfile, () => automatic() ? watched : null,
+        "next", reason === "eof" ? allowedAtEnd : exact, claim ? cold : undefined);
     } : undefined,
     onPrepareNextEpisode: owner && next && next !== "choose" ? () => {
       if (current() && automatic() && token === currentPlayToken() && exact()) prepareNextEpisode(owner, next,
@@ -4684,6 +4704,11 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
           nextStream(groups, watched, next) === row;
       } };
     } : undefined,
+    onMainEnglish: memberAtPlay && owner && !privatePlayback && !kids && !liveProgramme ? (url, proof) => {
+      if (url === watchedAddress && current() && token === currentPlayToken() && owner.groups === groupsAtPlay && proof.current()) {
+        english = proof;
+      }
+    } : undefined,
     onSourceMedia: owner && meta && !privatePlayback && !kids && !liveProgramme ? (url, media) => {
       const row = byUrl.get(url);
       if (!row || row.url !== url || !current() || token !== currentPlayToken() || owner.meta !== meta ||
@@ -4712,8 +4737,10 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       }
       // A playlist or segment error describes this attempt, not the long-term health of a Usenet link.
       if (outcome.kind === "played" || !outcome.hls) rememberSourceOutcome(played, outcome);
-      if (outcome.kind === "failed") { if (!recovery) watched = null; }
-      else if (played && outcome.width && outcome.height) watched = reanchor(identity, outcome.width, outcome.height, watched);
+      if (outcome.kind === "failed") {
+        english = undefined;
+        if (!recovery) watched = null;
+      } else if (played && outcome.width && outcome.height) watched = reanchor(identity, outcome.width, outcome.height, watched);
       if (owner && !kids && !liveProgramme && played && played.url === url && owner.groups === groupsAtPlay) {
         const result = outcome.kind === "played" ? "started" : outcome.code === 2 ? "network" :
           outcome.code === 3 ? "decode" : outcome.code === 4 ? "load" : null;
@@ -4907,7 +4934,8 @@ function nextStream(groups: StreamGroup[], watched: WatchedSource | null, episod
 /** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one
  *  watched, nothing starts: the player gives way to the episode's sources and a note, focus (the TV remote's too)
  *  lands on the first source, and the note is read out once. With no rows, focus goes to Refresh on the incoming episode. */
-async function playNextPick(owner: DetailState, watched: (() => WatchedSource | null) | null, current: () => boolean): Promise<void> {
+async function playNextPick(owner: DetailState, watched: (() => WatchedSource | null) | null, current: () => boolean,
+  cold?: () => ColdSource | null): Promise<void> {
   if (state !== owner || !current()) return;
   const episode = owner.openEpisode;
   let anchor = watched?.() ?? null;
@@ -4916,13 +4944,19 @@ async function playNextPick(owner: DetailState, watched: (() => WatchedSource | 
   // Skip the extra await on a warm hit. A miss gets one complete provider re-list for this viewer.
   // Native desktop has no measured picture. It can refresh an empty picker but cannot start a file.
   const emptyNativePicker = !watched && streamCount(rankedFiltered()) === 0;
-  if (!top && (anchor || emptyNativePicker) && episode && allowAutomaticPlayback() &&
+  if (!top && (anchor || cold?.() || emptyNativePicker) && episode && allowAutomaticPlayback() &&
       owner.listingCurrent?.() && owner.sourcesCurrent?.()) {
     if (!await loadStreams(owner.type, episode.id, current, watched ?? undefined, true)) return;
     if (!current() || owner.openEpisode !== episode || !owner.listingCurrent?.() || !owner.sourcesCurrent?.()) return;
     refound = true;
     anchor = watched?.() ?? null;
     top = nextStream(owner.groups, anchor, episode);
+    const fallback = !top && cold?.();
+    if (fallback) {
+      const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
+      top = coldPick(owner.groups, continuityGroups(owner.groups), fallback, preferredQuality, sourceOrder, releases(), preferKeywords);
+      if (top) return playStream(top, "cold", fallback.minimum);
+    }
   }
   if (top && anchor) return playStream(top, refound ? "refound" : "binge", anchor);
   const rows = desktop.isDesktop() ? displayedGroups(shownReleases()).flatMap(group => group.streams) : [];
@@ -5040,7 +5074,8 @@ function removePageStatus(): void {
 /** Open the next episode (the player's Next Episode action and its end of episode). Mirrors
  *  openEpisode's state setup; prepared sources start it in the same turn, keeping the press's gesture. */
 async function playEpisodeById(episode: Video | "choose", owner: DetailState, token: number, admitted: () => boolean,
-  watched: (() => WatchedSource | null) | null, action: "next" | "drawer" | "sources", exact?: () => boolean): Promise<void> {
+  watched: (() => WatchedSource | null) | null, action: "next" | "drawer" | "sources", exact?: () => boolean,
+  cold?: () => ColdSource | null): Promise<void> {
   const fromDrawer = action === "drawer";
   const selected = () => state === owner && token === currentPlayToken() && admitted();
   if (!owner.meta || !selected()) return;
@@ -5100,7 +5135,7 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
   // Dispatch the watched row before ranking the full manual list, in the same gesture on a warm hit.
   // A refresh or a held choice has already drawn the appropriate page and focus.
   const groups = owner.groups;
-  const starting = playNextPick(owner, anchor, current);
+  const starting = playNextPick(owner, anchor, current, cold);
   if (state === owner && owner.openEpisode === episode && owner.groups === groups && !owner.bingeHeld) render();
   await starting;
   if (withdrawn()) return choose();

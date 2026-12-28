@@ -140,6 +140,8 @@ export interface PlayOptions {
   onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
   /** Only the currently playing file can report its duration and in-band language codes. */
   onSourceMedia?: (url: string, media: SourceMedia) => void;
+  /** Separate from the inventory. The same enabled main track must still own this direct file at EOF. */
+  onMainEnglish?: (url: string, proof: { width: number; height: number; current: () => boolean }) => void;
   /** Where to start, in seconds, in place of the saved place. A source switch can explicitly request zero. Needs `item`. Used once, by the
    *  first source of this play that loads; a source that fails before loading passes it on to the next one. */
   startSeconds?: number;
@@ -171,6 +173,7 @@ export interface PlayOptions {
     minimumHeight: number | null;
     minimumFloor: number | null;
     language?: string;
+    requireMainEnglish?: boolean;
     audioChanged: () => void;
     current: () => boolean;
     automatic: () => boolean;
@@ -548,7 +551,8 @@ async function mountAndLoad(
       refuseSwitch();
       return false;
     }
-    if (guard.language && playing && !matchesAudio(vid, guard.language)) {
+    if (guard.language && playing && (!matchesAudio(vid, guard.language) ||
+        (guard.requireMainEnglish && (vid.currentSrc !== new URL(url).href || !mainEnglishTrack(vid))))) {
       if (requiredHeight !== null) {
         guard.choose();
         return false;
@@ -1171,6 +1175,11 @@ async function mountAndLoad(
           audio: Array.from(nativeAudio(vid) ?? [], track => subtitleLanguage(track.language ?? "")),
           captions: selectableSubtitleTracks(vid).filter(track => !attached.has(track))
             .map(track => subtitleLanguage(track.language)),
+        });
+        const main = opts.onMainEnglish && mainEnglishTrack(vid);
+        if (main && ownsPlay()) opts.onMainEnglish?.(url, {
+          width: outcome.width, height: outcome.height,
+          current: () => isCurrentSource() && !vid.error && vid.currentSrc === new URL(url).href && mainEnglishTrack(vid) === main,
         });
       }
     } catch {
@@ -2380,6 +2389,17 @@ function matchesAudio(video: HTMLVideoElement, expected: string): boolean {
 type NativeAudio = { enabled: boolean; original?: boolean; language?: string; label?: string; kind?: string };
 function nativeAudio(video: HTMLVideoElement) {
   return (video as HTMLVideoElement & { audioTracks?: ArrayLike<NativeAudio> & EventTarget }).audioTracks;
+}
+
+function mainEnglishTrack(video: HTMLVideoElement): NativeAudio | undefined {
+  if (hls) return;
+  const enabled = Array.from(nativeAudio(video) ?? []).filter(track => track.enabled === true);
+  if (enabled.length !== 1) return;
+  const track = enabled[0], kind = track.kind?.toLowerCase(), label = track.label ?? "";
+  if (kind ? kind !== "main" && kind !== "original" : !track.original && !/^(?:main|original)$/i.test(label)) return;
+  const words = label.toLowerCase().match(/\p{L}+/gu) ?? [];
+  if (words.some(word => !/^(?:main|original|english|eng|en|us|gb|uk|stereo|surround|aac|opus|flac)$/.test(word))) return;
+  return /^(?:eng|english|en(?:[-_][a-z0-9]{2,8})*)$/i.test(track.language ?? "") ? track : undefined;
 }
 
 // A manual correction belongs to this play, not to a numeric index that can change on the next source.

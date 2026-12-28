@@ -8,6 +8,8 @@ import com.vortx.android.mediaserver.ServerSegmentReader
 
 import android.app.Activity
 import com.vortx.android.engine.ArchiveReplayPolicy
+import com.vortx.android.engine.EpisodeAudioReceipt
+import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.iptv.LivePlayerChannels
 import com.vortx.android.ui.components.rememberLiveBackupAction
 import com.vortx.android.ui.components.rememberLiveRecording
@@ -284,7 +286,7 @@ fun PlayerScreen(
     /// Resolve the chosen episode's best source without tearing down the healthy engine, exactly like
     /// [onSwitchSource]. Null keeps the episode picker inert (no resolver wired).
     onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?, automatic: Boolean,
-        advance: Boolean, requestCurrent: () -> Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
+        advance: Boolean, confirmedEnglish: ((Playable) -> Boolean)?, requestCurrent: () -> Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Fired when an episode switch is ACCEPTED, so the host can advance its own history identity (a new
     /// engine playback session for the new episode) even when the replacement Playable is value-equal.
     onEpisodeSwitched: (Playable, acceptedRevision: Long, automatic: Boolean) -> Unit = { _, _, _ -> },
@@ -1409,6 +1411,11 @@ fun PlayerScreen(
         // Drain a superseded offer as well, without touching the resolver that won.
         currentOnEpisodeHandoffQueued(request.sequence)
     }
+    val episodeAudio = remember(playbackSessionKey, engine) {
+        if (!isLocalSession && currentPlayable.privateSession == null && currentPlayable.watchPartyVideoId != null &&
+            currentPlayable.playbackContext?.isSeriesEpisode == true && WatchedRelease.observeEpisodeAudio(sourceSwitchState.currentSource))
+            EpisodeAudioReceipt(currentPlayable) else null
+    }
     val pendingEpisodeSwitch = sourceSwitchState.pendingEpisodeSwitch
     LaunchedEffect(pendingEpisodeSwitch?.authority) {
         val pending = pendingEpisodeSwitch ?: return@LaunchedEffect
@@ -1421,7 +1428,13 @@ fun PlayerScreen(
             coordinator = sourceSwitchCoordinator,
             pending = pending,
             resolver = { episode ->
-                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance) {
+                val confirmedEnglish: ((Playable) -> Boolean)? = if (pending.automatic && pending.advance && !pending.retry &&
+                    !isLocalSession && currentPlayable.privateSession == null) { mounted ->
+                    !playerExitRequested && sourceSwitchCoordinator.isCurrent(pending.authority) &&
+                        sourceSwitchState.pendingEpisodeSwitch === pending && engineHolder.get() === engine &&
+                        sourceSwitchState.playable === currentPlayable && episodeAudio?.accepts(mounted, engine.state.value) == true
+                } else null
+                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance, confirmedEnglish) {
                     !playerExitRequested && !sourceSwitchState.playable.serverAccessEnded() &&
                         sourceSwitchCoordinator.isCurrent(pending.authority) &&
                         sourceSwitchState.pendingEpisodeSwitch === pending && sourceSwitchState.revision == outgoingRevision
@@ -2182,6 +2195,7 @@ fun PlayerScreen(
         trackSelectionPhases = trackSelectionPhases.holdAudio().copy(
             audioChoice = TrackChoice(id, R.string.track_reason_manual))
         val intent = PlaybackAudioIntent.fromTrack(track)
+        episodeAudio?.clear()
         admission.holdAudio(intent)
         engine.selectAudioTrack(id)
         liveEdits?.audio(track)
@@ -3772,7 +3786,8 @@ fun PlayerScreen(
         !awaitingQuality && !partyFollower() && playerState.hasPlaybackReceipt() && evidenceActive() &&
         !isJunkDuration(playerState.durationMs, currentPlayable) &&
         admission.canRemember(engine, playerState.audioTracks, trackSelectionPhases.audio)) {
-        LaunchedEffect(playbackSessionKey, engine, castOwner) {
+        LaunchedEffect(playbackSessionKey, engine, castOwner,
+            episodeAudio?.let { playerState.audioTracks }, episodeAudio?.let { playerState.metadata }) {
             withCurrentSubtitleOwnerState {
                 val state = engine.state.value
                 if (!evidenceActive() || admission.pending.value || sourceSwitchState.playable !== currentPlayable ||
@@ -3781,6 +3796,7 @@ fun PlayerScreen(
                     !state.hasPlaybackReceipt() || isJunkDuration(state.durationMs, currentPlayable) ||
                     !admission.canRemember(engine, state.audioTracks, trackSelectionPhases.audio)
                 ) return@withCurrentSubtitleOwnerState false
+                episodeAudio?.observe(state)
                 currentOnSourcePresented(currentPlayable, castOwner)
                 true
             }

@@ -63,7 +63,10 @@ class ProviderPlayCallerContractTest {
     @Test fun bothPlayerSwitchesCarryManualIntentAndRejectExpiredAuthorityBeforeDispatch() {
         val player = source("player/PlayerScreen")
         assertTrue(player.contains("resolver?.invoke(source, playAdmission, pending.automatic)"))
-        assertTrue(player.contains("resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance)"))
+        assertTrue(player.contains("resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance, confirmedEnglish)"))
+        assertTrue(player.contains("pending.automatic && pending.advance && !pending.retry"))
+        assertTrue(player.contains("episodeAudio?.accepts(mounted, engine.state.value)"))
+        assertTrue(player.contains("episodeAudio?.observe(state)"))
         assertTrue(player.contains("if (pending.automatic) null else"))
         assertTrue(player.contains("if (pending.automatic || pending.retry) null else"))
         assertTrue(player.contains("beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority, retry = true)"))
@@ -75,7 +78,7 @@ class ProviderPlayCallerContractTest {
         for (shell in listOf("ui/VortXApp", "ui/tv/TvApp")) {
             val app = source(shell)
             assertTrue(app.contains("vm.resolveSourceSwitch(source, playAdmission, automatic)"))
-            assertTrue(app.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance)"))
+            assertTrue(app.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish)"))
         }
         val vm = source("ui/viewmodel/DetailViewModel")
         val switches = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("private fun preparedEpisodeResolution(")

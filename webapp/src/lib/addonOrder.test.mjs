@@ -6628,3 +6628,50 @@ for (const mode of ["usual", "always"]) test(`focus lookup adopted by Detail sur
   assert.ok(find('[data-action="play-best"]'));
   assert.equal(f.calls.length, 3);
 });
+
+test("an incomplete series listing cannot hide a conflicting raw member from automatic Next", async () => {
+  const { fetchStreams } = await import("./addon.ts");
+  const first = direct("alpha", 1);
+  for (const extra of [[], [{ ...first, name: {} }], [{ ...first, rarUrls: [] }]]) {
+    streamReply = () => Response.json({ streams: [first, ...extra] });
+    const [group] = await fetchStreams([A], "series", "tt123:1:1");
+    assert.deepEqual(group.streams[0], first);
+    assert.equal(!!group.incompleteIdentity, !!extra.length);
+    if (extra.length) assert.equal(group.streams.filter(row => row.url).length, 1);
+  }
+});
+
+test("desktop EOF consumes the fresh direct episode without opening the native torrent player", async t => {
+  const location = globalThis.location, commands = [];
+  globalThis.location = { ...location, origin: "https://web.vortx.tv" };
+  globalThis.__TAURI__ = { core: { invoke: async command => commands.push(command) } };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
+  const desktop = await import("./desktop.ts");
+  assert.ok(desktop.isDesktop());
+  globalThis.episodePlays = [];
+  let reads = 0;
+  const source = direct("alpha", 1);
+  source.behaviorHints.bingeGroup = "torrentio|" + "a".repeat(40);
+  source.url = "https://media.invalid/1001.mp4";
+  streamReply = (id, path) => {
+    if (id !== "alpha") return Response.json({ streams: [] });
+    if (path.endsWith(":1.json")) return Response.json({ streams: [source] });
+    const row = direct(++reads === 1 ? "old" : "new", 2);
+    row.url = `https://media.invalid/${1001 + reads}.mp4`;
+    row.name = row.name.replace("English ", "");
+    row.behaviorHints.bingeGroup = "torrentio|" + "b".repeat(40);
+    return Response.json({ streams: [row, { infoHash: "c".repeat(40), fileIdx: 0 }] });
+  };
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  play.onSourceOutcome(source.url, { kind: "played", width: 1920, height: 1080 });
+  play.onMainEnglish?.(source.url, { width: 1920, height: 1080, current: () => true });
+  play.onSourceMedia(source.url, { width: 1920, height: 1080, audio: ["en"], captions: [], seconds: 1200 });
+  play.onNextEpisode("eof");
+  await tick(); await tick();
+  assert.equal(reads, 2);
+  assert.deepEqual(episodePlays[1]?.fallbacks, ["https://media.invalid/1003.mp4"]);
+  assert.deepEqual(commands, []);
+});

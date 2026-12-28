@@ -7,6 +7,43 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EpisodeResolutionBudgetTest {
+    @Test fun freshMissRequiresTheSameRefreshedRequestAndPublication() {
+        val fence = SourceRequestFence("owner")
+        val first = fence.begin("owner", "next")
+        val fresh = requireNotNull(fence.beginRefresh("owner", "next"))
+        val receipt = EpisodeSourceSettlement(fresh, settled = true, freshPublication = "fresh")
+        assertTrue(receipt.admitsFresh(fresh, "fresh"))
+        assertFalse(receipt.admitsFresh(first, "fresh"))
+        assertFalse(receipt.admitsFresh(fresh, "initial"))
+        assertFalse(receipt.admitsFresh(fresh, null))
+        assertFalse(receipt.copy(settled = false).admitsFresh(fresh, "fresh"))
+        assertFalse(receipt.copy(freshPublication = null).admitsFresh(fresh, null))
+        assertFalse(receipt.admitsFresh(fence.begin("another", "next"), "fresh"))
+    }
+
+    @Test fun `cold exception runs only on a current exhausted refresh`() = runBlocking {
+        for (advance in listOf(false, true)) for (hit in listOf(1, 2, 3)) {
+            var attempts = 0
+            var misses = 0
+            val result = EpisodeResolutionBudget().collectRanked(advance, { true }, { true }, afterFreshMiss = {
+                misses++
+                listOf("fallback")
+            }) {
+                if (++attempts == hit) listOf("strict") else emptyList()
+            }
+            val expected = when {
+                hit == 1 || advance && hit == 2 -> listOf("strict")
+                advance -> listOf("fallback")
+                else -> emptyList()
+            }
+            assertEquals(expected, result)
+            assertEquals(if (advance && hit == 3) 1 else 0, misses)
+        }
+        var current = true
+        assertNull(EpisodeResolutionBudget().collectRanked<Int>(true, { current }, { true },
+            afterFreshMiss = { current = false; listOf(1) }) { emptyList() })
+    }
+
     @Test fun `empty ranked advance gets one re-find within the original budget`() = kotlinx.coroutines.test.runTest {
         val budget = EpisodeResolutionBudget(nowMs = { testScheduler.currentTime })
         var refreshes = 0

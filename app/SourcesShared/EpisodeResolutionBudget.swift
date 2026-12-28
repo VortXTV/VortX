@@ -41,18 +41,23 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         refindEnabled: () -> Bool,
         isCurrent: () -> Bool,
         now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        ifExhausted: () -> (groups: Groups, candidates: [Candidate])? = { nil },
         collect: (TimeInterval, Bool) async -> (groups: Groups, candidates: [Candidate])?
     ) async -> (groups: Groups, candidates: [Candidate])? {
         guard !Task.isCancelled, isCurrent(),
               let first = await collect(firstDeadline, false),
               !Task.isCancelled, isCurrent() else { return nil }
-        guard origin == .automatic, first.candidates.isEmpty, refindEnabled() else { return first }
+        guard origin == .automatic, first.candidates.isEmpty else { return first }
+        // The alternate only reads the final listing. Never use the initial reply when
+        // a refresh was requested but could not complete inside this attempt's budget.
+        guard refindEnabled() else { return now() < candidateDeadline ? ifExhausted() ?? first : first }
         let current = now()
         let deadline = min(current + (firstDeadline - startedAt), candidateDeadline - Self.fallbackSeconds)
         guard deadline > current else { return first }
         guard let fresh = await collect(deadline, true),
               !Task.isCancelled, isCurrent() else { return nil }
-        return fresh
+        guard fresh.candidates.isEmpty, now() < candidateDeadline else { return fresh }
+        return ifExhausted() ?? fresh
     }
 
     /// Preserve the real 35s first local NNTP phase after 20s contributor settlement. When

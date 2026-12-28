@@ -2960,3 +2960,53 @@ test("matching subtitle coordinates cannot overrule the selected playback episod
   playFor(6);
   assert.equal(v.currentTime, 46);
 });
+
+test("only a confirmed active main English track supplies revocable EOF evidence, separate from the full inventory", async () => {
+  const url = "https://media.test/episode.mp4";
+  const main = { kind: "main", language: "en-GB", enabled: true };
+  for (const [tracks, confirmed] of [
+    [[main], true], [[main, { language: "fr", enabled: false, kind: "main" }], true],
+    [[{ ...main, enabled: false }], false], [[{ ...main, kind: "commentary" }], false],
+    [[{ ...main, label: "Director commentary" }], false], [[{ ...main, kind: "descriptions" }], false],
+    [[{ ...main, language: "nl" }], false], [[{ ...main, label: "NLD" }], false],
+    [[{ ...main, kind: "" }], false], [[main, main], false], [[], false],
+  ]) {
+    let evidence, inventory;
+    await player.play(url, "Title", {
+      onSourceMedia: (_, media) => { inventory = media; },
+      onMainEnglish: (_, value) => { evidence = value; },
+    });
+    const v = video();
+    Object.assign(v, { currentSrc: url, videoWidth: 1920, videoHeight: 1080, audioTracks: structuredClone(tracks) });
+    v.dispatchEvent(new FakeEvent("playing"));
+    assert.equal(inventory.audio.length, tracks.length);
+    assert.equal(!!evidence, confirmed);
+    if (confirmed) {
+      assert.equal(evidence.current(), true);
+      v.audioTracks[0].enabled = false;
+      assert.equal(evidence.current(), false);
+      v.audioTracks[0].enabled = true;
+      v.audioTracks[0].label = "Audio description";
+      assert.equal(evidence.current(), false);
+    }
+    player.close();
+    if (confirmed) assert.equal(evidence.current(), false);
+  }
+});
+
+test("an automatically matched unlabelled file must confirm its main English audio before playback is credited", async () => {
+  const url = "https://media.test/episode.mp4";
+  for (const [tracks, ok] of [[[], false], [[{ enabled: false, language: "en", kind: "main" }], false],
+    [[{ enabled: true, language: "en", kind: "commentary" }], false], [[{ enabled: true, language: "en", kind: "main" }], true]]) {
+    let choices = 0, measured = 0;
+    await player.play(url, "Title", {
+      continuity: { language: "en", requireMainEnglish: true, minimumHeight: 1080, minimumFloor: 1080,
+        current: () => true, automatic: () => true, measured: () => measured++, choose: () => choices++ },
+    });
+    const v = video();
+    Object.assign(v, { currentSrc: url, videoWidth: 1920, videoHeight: 1080, audioTracks: tracks });
+    v.dispatchEvent(new FakeEvent("playing"));
+    assert.deepEqual([measured, choices], ok ? [1, 0] : [0, 1]);
+    player.close();
+  }
+});

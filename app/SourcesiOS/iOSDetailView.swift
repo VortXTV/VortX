@@ -192,8 +192,11 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
             refind: refind, isCurrent: admitted), admitted() else { return nil }
         let groups = preserveChosenRelease
             ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
-                                          cachedHashes: providers?.hashes ?? [], directOnly: false)
+                                          cachedHashes: providers?.hashes ?? [], directOnly: false, cold: EpisodeSourceCollection.receipt)
             : settledGroups
+        return (groups, rank(groups))
+    }
+    @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
         let pin = SourcePinStore.shared.effectivePin(SourcePinContext(metaId: seriesId, isSeries: true))
         // The SAME sticky (read above) + provider-health terms the player and the preload rank with (diag-21). This
         // is the lane a viewer actually hits by tapping an episode (and the one a Continue-Watching resume uses), so
@@ -202,7 +205,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         // is the show id, the same key `pin` above uses, and this whole function is series-only by construction
         // (`loadMeta(type: "series", …)`). @MainActor, so reading the main-actor store here needs no snapshot.
         // The resume player's automatic successor follows the same source constraints as its warm pick.
-        let candidates = StreamRanking.rankedCandidates(groups, continuity: continuity, binge: binge, pin: pin,
+        return StreamRanking.rankedCandidates(groups, continuity: continuity, binge: binge, pin: pin,
                                             sticky: sticky, stickyAuthoritative: false,
                                             preserveChosenRelease: preserveChosenRelease,
                                             desiredAudioLanguage: SeriesSourceSticky.resolvingChoice?.audioLanguage,
@@ -212,12 +215,14 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                                             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                             debridCachedHashes: providers?.hashes ?? [])
             .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
-        return (groups, candidates)
     }
     guard let (groups, candidates) = await resolutionBudget.collectRanked(
         firstDeadline: firstDeadline,
         refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-        isCurrent: admitted, collect: rankedSources
+        isCurrent: admitted, ifExhausted: {
+            guard preserveChosenRelease else { return nil }
+            return EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
+        }, collect: rankedSources
     ) else { return nil }
     DiagnosticsLog.log("binge", "episode resolve sources settled origin=\(resolutionBudget.origin.rawValue) candidates=\(candidates.count) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
     let targetSeason = v.season ?? defaultSeason
@@ -8169,8 +8174,11 @@ struct iOSEpisodeStreams: View {
                 refind: refind, isCurrent: admitted), admitted() else { return nil }
             // A source selected automatically for a different episode must still match the watched release.
             let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
-                                                    cachedHashes: providers.hashes, directOnly: false)
-            let candidates = StreamRanking.rankedCandidates(groups, continuity: rememberedQuality, binge: lastBinge, pin: sourcePin,
+                                                    cachedHashes: providers.hashes, directOnly: false, cold: EpisodeSourceCollection.receipt)
+            return (groups, rank(groups))
+        }
+        @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
+            return StreamRanking.rankedCandidates(groups, continuity: rememberedQuality, binge: lastBinge, pin: sourcePin,
                                                 sticky: sticky, stickyAuthoritative: false,
                                                 preserveChosenRelease: true,
                                                 desiredAudioLanguage: choice.audioLanguage,
@@ -8179,12 +8187,13 @@ struct iOSEpisodeStreams: View {
                                                 providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                                 debridCachedHashes: providers.hashes)
                 .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
-            return (groups, candidates)
         }
         guard let (groups, candidates) = await resolutionBudget.collectRanked(
             firstDeadline: firstDeadline,
             refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-            isCurrent: admitted, collect: rankedSources
+            isCurrent: admitted, ifExhausted: {
+                EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
+            }, collect: rankedSources
         ) else { return nil }
         DiagnosticsLog.log("binge", "episode resolve sources settled origin=\(resolutionBudget.origin.rawValue) candidates=\(candidates.count) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
         let targetSeason = v.season ?? season

@@ -12562,6 +12562,12 @@ struct PlayerScreen: View {
                     )
                 }
                 if let resolverRoute {
+                    if autoAdvance, resolutionBudget.origin == .automatic, let current = curMeta {
+                        let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
+                        sourceReceipt.expectDirectNext(from: current, route: automaticEpisodeRoute,
+                            rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
+                            audio: selected?.lang ?? observedAudioLanguage)
+                    }
                     resolved = await EpisodeSourceCollection.$receipt.withValue(sourceReceipt) {
                         await EpisodeResolutionBudget.$current.withValue(resolutionBudget) {
                             await SeriesSourceSticky.resolveIfCurrent(choice) {
@@ -12598,7 +12604,8 @@ struct PlayerScreen: View {
             guard let es = resolved, resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime),
                   es.debridRef != nil || sourceOwner.watchedRelease(choice)?.admitsPrepared(
                     es.stream, url: es.url, base: es.engineAddonBase
-                  ) == true else {
+                  ) == true || sourceReceipt.admitsDirectNext(es.stream, url: es.url, base: es.engineAddonBase,
+                                                            meta: es.meta, choice: choice) else {
                 invalidateEpisodeResolution()
                 episodeResolveGeneration = nil
                 srcProbe("goToEpisode(\(videoId)) resolve returned nil (autoAdvance=\(autoAdvance ? "Y" : "N"))")

@@ -8,7 +8,19 @@ import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.player.PlaybackAudioIntent
+import com.vortx.android.player.PlaybackMetadata
+import com.vortx.android.player.PlaybackStartupEvidence
+import com.vortx.android.player.hasPlaybackReceipt
+import com.vortx.android.player.PlayerState
+import com.vortx.android.player.isKnownAudioLanguage
+import com.vortx.android.player.matchesDecodedAudio
+import com.vortx.android.player.warm.NextVideoBuffer
+import com.vortx.android.player.warm.SourceWarmer
+import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.usenet.UsenetReleaseMemory
+import java.util.Locale
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Keep opaque providers usable. Reject a contradictory or malformed structured ID
@@ -69,6 +81,54 @@ internal class FailedReleaseRows {
     }
 }
 
+/** The outgoing decoder and selected in-file track must agree on this exact load. */
+internal fun PlayerState.confirmedEpisodeEnglish(mounted: Playable, outgoing: Playable): Boolean {
+    if (mounted.mountIdentity == null || mounted.mountIdentity !== outgoing.mountIdentity ||
+        mounted.url != outgoing.url || mounted.watchPartyVideoId != outgoing.watchPartyVideoId ||
+        mounted.privateSession != null || outgoing.privateSession != null || outgoing.audioUrl != null ||
+        hasError || engineFallbackReason != null || seekPending || metadata.audioCodec.isNullOrBlank() ||
+        startupEvidence != PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME &&
+        startupEvidence != PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK || !matchesDecodedAudio()) return false
+    val track = audioTracks.singleOrNull { it.selected } ?: return false
+    return track.fileAudio && audioTracks.count { it.id == track.id } == 1 &&
+        englishTag.matches(track.lang.orEmpty()) && englishTag.matches(metadata.audioLanguage.orEmpty()) &&
+        PlaybackAudioIntent.fromTrack(track).role == PlaybackAudioIntent.Role.MAIN
+}
+
+private val englishTag = Regex("""(?i)eng?(?:[-_][a-z]{2}|[-_][0-9]{3})?""")
+
+/** One outgoing engine load. At natural EOF a decoder may clear its metadata before
+ * announcing the end. An empty terminal snapshot alone can never establish a language. */
+internal class EpisodeAudioReceipt(private val video: Playable) {
+    private var confirmed: Pair<Long, Int>? = null
+
+    private fun PlayerState.retainsTrack(id: Int): Boolean {
+        if (audioTracks.isEmpty()) return true
+        val track = audioTracks.singleOrNull { it.selected } ?: return false
+        return track.id == id && audioTracks.count { it.id == id } == 1 && track.fileAudio &&
+            englishTag.matches(track.lang.orEmpty()) && PlaybackAudioIntent.fromTrack(track).role == PlaybackAudioIntent.Role.MAIN
+    }
+
+    fun observe(state: PlayerState) {
+        val previous = confirmed
+        if (previous != null && previous.first == state.seekLoad && state.metadata == PlaybackMetadata() &&
+            !state.hasError && !state.seekPending && state.engineFallbackReason == null && state.retainsTrack(previous.second)) return
+        confirmed = if (state.hasPlaybackReceipt() && state.confirmedEpisodeEnglish(video, video))
+            state.seekLoad to state.audioTracks.single { it.selected }.id else null
+    }
+
+    fun clear() { confirmed = null }
+
+    fun accepts(mounted: Playable, state: PlayerState): Boolean {
+        val (load, id) = confirmed ?: return false
+        if (load != state.seekLoad || video.mountIdentity !== mounted.mountIdentity || video.url != mounted.url ||
+            video.watchPartyVideoId != mounted.watchPartyVideoId || state.hasError || state.engineFallbackReason != null ||
+            state.seekPending || mounted.privateSession != null) return false
+        if (state.hasEnded && state.metadata == PlaybackMetadata()) return state.retainsTrack(id)
+        return state.audioTracks.singleOrNull { it.selected }?.id == id && state.confirmedEpisodeEnglish(mounted, video)
+    }
+}
+
 /** Captured from the accepted player. No pin, label or handle alone establishes a release. */
 internal class WatchedRelease private constructor(
     val source: StreamSource,
@@ -79,6 +139,8 @@ internal class WatchedRelease private constructor(
     private val renewal: ProviderRenewal?,
     private val floor: Int,
     private val watchedFile: StreamRanking.EpisodeFile,
+    private val observedOnly: Boolean,
+    private val playedUrl: String,
 ) {
     private enum class Tier { DIRECT, CACHED, PEER, OWNED }
 
@@ -94,6 +156,7 @@ internal class WatchedRelease private constructor(
         releases: UsenetReleaseMemory.Snapshot,
         failed: (StreamSource) -> Boolean,
     ): List<StreamGroup> {
+        if (observedOnly) return emptyList()
         val group = groups.singleOrNull { g -> g.streams.any { it.sourceInstallation === source.sourceInstallation } }
             ?.takeIf { it.base.isNotBlank() } ?: return emptyList()
         val expected = successor?.let { DebridResolver.Episode(it.season, it.episode) }
@@ -119,6 +182,105 @@ internal class WatchedRelease private constructor(
             }?.takeIf { directFileAgrees(it, expected) }
         } ?: return emptyList()
         return listOf(group.copy(streams = listOf(candidate)))
+    }
+
+    /** A complete refreshed publication is the only place an episode-specific group can change.
+     * Inspect the unfiltered rows before intersecting with the viewer's admitted display rows. */
+    fun freshEpisode(
+        raw: List<StreamGroup>, visible: List<StreamGroup>, detail: MetaDetail, next: Episode,
+        prefs: SourcePrefsSnapshot, observedEnglish: Boolean, releases: UsenetReleaseMemory.Snapshot,
+        failed: (StreamSource) -> Boolean,
+    ): List<StreamGroup> {
+        if (tier != Tier.DIRECT || language != "en" || !observedEnglish || prefs.isKids ||
+            playedUrl != source.url || !source.directEpisode() || !source.englishCompatible() ||
+            detail.automaticEpisode(next.id) != next ||
+            automaticSuccessor(detail.videos, target) != next) return emptyList()
+        val group = raw.singleOrNull { g -> g.streams.any { it.sourceInstallation === source.sourceInstallation } }
+            ?.takeIf { it.base.isNotBlank() && it.addon == source.addon } ?: return emptyList()
+        val expected = DebridResolver.Episode(next.season, next.episode)
+        val previous = source.member() ?: return emptyList()
+        val origin = detail.automaticEpisode(target) ?: return emptyList()
+        val current = DebridResolver.Episode(origin.season, origin.episode)
+        val series = seriesPrefix(previous) ?: return emptyList()
+        if (DebridFileSelection.episodeClaim(previous, current) != true ||
+            listOfNotNull(source.title, source.quality, source.description).any {
+                DebridFileSelection.episodeClaim(it, current) == false || !it.consistentSeries(series)
+            }) return emptyList()
+        val edition = StreamRanking.mediaFileTags(previous).retaining(watchedFile)
+        val service = StreamRanking.provider(StreamRanking.signature(source))
+        val played = playedUrl.toHttpUrlOrNull() ?: return emptyList()
+        if (!source.consistentService(service) || !played.validFor(current, edition, service, series, previous, outgoing = true)) return emptyList()
+        val rows = group.streams.filter { it.sourceInstallation === source.sourceInstallation }
+        val candidate = rows.singleOrNull { row ->
+            if (row.addon != source.addon || row.nativePlaybackToken.isNullOrBlank() ||
+                !row.directEpisode() || !row.englishCompatible() || failed(row) ||
+                StreamRanking.releaseVerdict(row, releases) == UsenetReleaseMemory.Verdict.DEAD ||
+                StreamRanking.provider(StreamRanking.signature(row)) != service || !row.consistentService(service) ||
+                StreamRanking.knownResolution(row)?.let { quality(it) >= floor } != true ||
+                !distinctEpisode(row, expected) || !directFileAgrees(row, expected)) return@singleOrNull false
+            val declared = StreamRanking.continuityLanguage(row)
+            if (declared == null && prefs.preferredAudioOnly && !row.hasEnglishOption() ||
+                !observedOnly && declared == language && source.bingeGroup == row.bingeGroup) return@singleOrNull false
+            val member = row.member() ?: return@singleOrNull false
+            val file = StreamRanking.mediaFileTags(member).retaining(StreamRanking.episodeFile(row))
+            val link = row.url?.toHttpUrlOrNull() ?: return@singleOrNull false
+            seriesPrefix(member) == series && DebridFileSelection.episodeClaim(member, expected) == true &&
+                row.quality?.let { DebridFileSelection.episodeClaim(it, expected) } != false &&
+                listOfNotNull(row.title, row.quality, row.description).all {
+                    it.consistentSeries(series) && edition.accepts(StreamRanking.mediaFileTags(it), floor)
+                } &&
+                edition.accepts(file, floor, multiple = true) && watchedFile.accepts(file, floor, multiple = true) &&
+                encoderTeam(previous) == encoderTeam(member) && link.validFor(expected, file, service, series, member)
+        } ?: return emptyList()
+
+        // Never let filtering (including a contrary episode or failed URL) break a physical-identity tie.
+        val link = candidate.url?.toHttpUrlOrNull() ?: return emptyList()
+        fun samePath(other: HttpUrl) = other.host == link.host && other.pathSegments == link.pathSegments
+        if (samePath(played) || group.streams.count { peer ->
+                peer.nativePlaybackToken == candidate.nativePlaybackToken ||
+                    peer.url?.toHttpUrlOrNull()?.let(::samePath) == true ||
+                    !candidate.videoHash.isNullOrBlank() && peer.videoHash.equals(candidate.videoHash, true) ||
+                    peer.bingeGroup.equals(candidate.bingeGroup, true) ||
+                    peer.infoHash.equals(candidate.bingeGroup?.substringAfter('|'), true)
+            } != 1) return emptyList()
+        if (visible.none { it.base == group.base && it.addon == group.addon && it.streams.any { shown -> shown == candidate } }) return emptyList()
+        return listOf(group.copy(streams = listOf(candidate)))
+    }
+
+    private fun HttpUrl.validFor(expected: DebridResolver.Episode, edition: StreamRanking.EpisodeFile,
+                                 service: StreamRanking.ServiceProvider, series: String, member: String,
+                                 outgoing: Boolean = false): Boolean {
+        val name = host.trimEnd('.')
+        if (!isHttps || username.isNotEmpty() || password.isNotEmpty() || fragment != null ||
+            name.isEmpty() || name == "localhost" || name.endsWith(".localhost") || name.endsWith(".local") ||
+            name.split('.').any { it.startsWith("0x") && it.drop(2).all { c -> c.digitToIntOrNull(16) != null } } ||
+            runCatching { PublicAddressPolicy.requireLiteralPublicOrHostname(name) }.isFailure ||
+            NextVideoBuffer.expiresAt(this)?.let { it <= 0 || !outgoing && it <= System.currentTimeMillis() } == true ||
+            !name.agreesWith(service)) return false
+        // HttpUrl has decoded the components once. A named file supplies independent
+        // evidence, so it cannot silently select a different movie, edition or track.
+        val leaf = pathSegments.last()
+        if (pathSegments.any { part -> part.any { it in "/\\?#%;&" || it.isISOControl() } ||
+                !part.agreesWith(service) || !part.consistentSeries(series) || !part.compatibleAudio() ||
+                extra.containsMatchIn(part) || DebridFileSelection.episodeClaim(part, expected) == false } ||
+            pathSegments.dropLast(1).any { it.substringAfterLast('.', "").lowercase() in mediaExtensions ||
+                !edition.accepts(StreamRanking.mediaFileTags(it), floor) }) return false
+        val file = StreamRanking.mediaFileTags(leaf, direct = true)
+        if (DebridFileSelection.episodeClaim(leaf, expected) == true) {
+            if (!leaf.substringAfterLast('.', "").equals(member.substringAfterLast('.'), true) ||
+                !edition.accepts(file, floor) || file.team != null && file.team != edition.team ||
+                file.grade != null && edition.grade != null && file.grade != edition.grade ||
+                encoderTeam(leaf)?.let { it != encoderTeam(member) } == true ||
+                episodeTitle(leaf)?.let { it != episodeTitle(member) } == true) return false
+        } else if (!opaqueId.matches(leaf) || file.height != null || file.grade != null ||
+            SourceTitleMatch.year(leaf) != null && !leaf.all(Char::isDigit)) return false
+        // No free-form selector can override the episode, track or destination. Query values
+        // are solely opaque delivery credentials or expiry fields checked above.
+        val seen = hashSetOf<String>()
+        return (0 until querySize).all { index ->
+            val key = queryParameterName(index).lowercase()
+            seen.add(key) && deliveryField.matches(key) && opaqueValue.matches(queryParameterValue(index).orEmpty())
+        }
     }
 
     private fun distinctEpisode(row: StreamSource, expected: DebridResolver.Episode): Boolean {
@@ -172,6 +334,112 @@ internal class WatchedRelease private constructor(
     }
 
     companion object {
+        private val opaqueId = Regex("""[A-Za-z0-9]+|(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{8,}""")
+        private val releaseStart = Regex("""(?i)(?<![a-z0-9])(?:[0-9]{3,4}[pi]|4k|uhd|web|blu[ ._-]?ray|remux|[xh]26[45]|hevc|av1|hdr|eng(?:lish)?)(?![a-z0-9])""")
+        private fun episodeTitle(file: String): String? {
+            val marker = episodeMarker.find(file) ?: return null
+            val tail = file.substringBeforeLast('.').drop(marker.range.last + 1)
+            val start = minOf(releaseStart.find(tail)?.range?.first ?: tail.length,
+                audioPair.find(tail)?.range?.first ?: tail.length)
+            return SourceTitleMatch.normalized(tail.take(start))
+                .takeIf { it.isNotEmpty() }
+        }
+
+        private val deliveryField = Regex("""token|auth|sig|signature|policy|key-pair-id|expires|expire|expiry|exp|e|x-(?:amz|goog)-(?:algorithm|credential|date|expires|signedheaders|signature|security-token)""")
+        private val opaqueValue = Regex("""[a-zA-Z0-9._~@+/-]+={0,2}""")
+        private const val SERVICES = "rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio"
+        private val serviceMarker = Regex("""(?i)real[ ._-]?debrid|all[ ._-]?debrid|premiumize|torbox|debrid[ ._-]?link|offcloud|easynews|(?<![a-z0-9])(?:$SERVICES)\+|\[(?:$SERVICES)]""")
+        // Ranking deliberately returns the first service. Automatic continuation needs every
+        // claim to agree, including secondary badges in the release or delivery path.
+        private fun String.agreesWith(service: StreamRanking.ServiceProvider) = serviceMarker.findAll(this).all {
+            val name = it.value.lowercase().filter(Char::isLetter)
+            val claim = StreamRanking.provider(if (name.length == 2) "[$name+]" else name)
+            claim != StreamRanking.ServiceProvider.UNKNOWN && claim == service
+        }
+
+        private fun StreamSource.consistentService(service: StreamRanking.ServiceProvider) =
+            listOfNotNull(addon, title, description, quality, filename).all { it.agreesWith(service) }
+
+        private val perFile = Regex("""torrentio\|[a-fA-F0-9]{40}""")
+        private val extra = Regex("""(?i)(?<![\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?)\d*(?![\p{L}\p{N}])""")
+        private val encoder = Regex("""(?i)\b(?:x26[45]|hevc|av1)[ ._-]+\d{1,2}bit[ ._-]+([a-z][a-z0-9_-]{1,23})(?=\)|\.[a-z0-9]{2,4}$)""")
+        private fun encoderTeam(name: String) = encoder.find(name)?.groupValues?.get(1)?.lowercase()
+        private val episodeMarker = Regex("""(?i)(?<![a-z0-9])(?:s[0-9]+e[0-9]+|[0-9]{1,2}x[0-9]{1,3}|season[ ._-]+[0-9]+[ ._-]+episode[ ._-]+[0-9]+)""")
+        private fun seriesPrefix(member: String): String? {
+            val name = member.substringAfterLast('/').substringAfterLast('\\')
+            val marker = episodeMarker.find(name) ?: return null
+            return SourceTitleMatch.normalized(name.take(marker.range.first)).takeIf { it.isNotEmpty() }
+        }
+
+        private fun String.consistentSeries(series: String) = lineSequence().all { line ->
+            line.split('/', '\\', '|').all { part ->
+                seriesPrefix(part)?.let { it == series } != false && episodeMarker.findAll(part).drop(1).none()
+            }
+        }
+
+        private val ambiguous = Regex("""(?i)(?<![a-z0-9])(?:only|dub(?:bed)?|subs?|subtitles?|cc|sdh|captions?|und|unknown|no[ ._-]+english)(?![a-z0-9])|[\x{1F1E6}-\x{1F1FF}]""")
+        private val labels = Regex("""(?<![a-zA-Z0-9])[a-zA-Z]{2,}(?![a-zA-Z0-9'’])""")
+        private val legacyLanguageCodes = setOf("in", "iw", "ji")
+        private val foreignNames by lazy {
+            (Locale.getISOLanguages().toSet() - "en").mapTo(hashSetOf()) { Locale.forLanguageTag(it).getDisplayLanguage(Locale.ENGLISH).lowercase() }
+        }
+        private fun foreignAudio(value: String) = labels.findAll(value).any { token ->
+            val word = token.value
+            val code = word.lowercase()
+            // Java also recognizes legacy two-letter aliases such as “in”. A lowercase
+            // alias inside a title is ordinary prose, unlike a standalone or bracketed tag.
+            code in foreignNames || code != "eng" && code != "en" && word.length <= 3 &&
+                (word.all(Char::isUpperCase) || word == code && code !in legacyLanguageCodes ||
+                    value.getOrNull(token.range.first - 1) != ' ' || value.getOrNull(token.range.last + 1) != ' ') &&
+                isKnownAudioLanguage(code)
+        }
+
+        fun observeEpisodeAudio(row: StreamSource?) = row?.sourceInstallation != null &&
+            !row.nativePlaybackToken.isNullOrBlank() && row.directEpisode()
+
+        private fun StreamSource.directEpisode() = perFile.matches(bingeGroup.orEmpty()) &&
+            addon.substringBefore('.').equals("torrentio", true) && !isMediaServer && vortxProvider == null && !liveEvidence && url?.startsWith("https://") == true &&
+            SourceWarmer.canStageLocally(this) && StreamRanking.isCachedSource(this)
+
+        private val audioPair = Regex("""(?i)(?<![a-z0-9])([a-z]{2,})\s*[,/+&|]\s*(?=([a-z]{2,})(?![a-z0-9]))""")
+        private fun String.hasEnglishOption() = audioPair.findAll(this).any {
+            val pair = it.groupValues.drop(1).map(String::lowercase)
+            pair.any { token -> token == "english" || englishTag.matches(token) } &&
+                pair.all { token -> token == "english" || token in foreignNames || isKnownAudioLanguage(token) }
+        }
+
+        private fun StreamSource.hasEnglishOption() =
+            listOfNotNull(title, description, quality, filename).any { it.hasEnglishOption() }
+
+        private fun String.compatibleAudio(): Boolean {
+            // A corroborated series prefix such as Russian Doll is a title, never an audio tag.
+            val line = episodeMarker.find(this)?.let { substring(it.range.last + 1) } ?: this
+            if (ambiguous.containsMatchIn(line)) return false
+            if (line.hasEnglishOption()) return true
+            return !foreignAudio(line) && !StreamRanking.isMultiLanguage(line.lowercase()) &&
+                StreamRanking.languageCodesAdvertised(line).all { it == "en" }
+        }
+
+        private fun StreamSource.englishCompatible(): Boolean {
+            val text = StreamRanking.signature(this)
+            val series = member()?.let(::seriesPrefix) ?: return false
+            fun accepts(value: String?, mayNameSeries: Boolean) = value == null || value.lineSequence().all { line ->
+                line.compatibleAudio() || mayNameSeries && SourceTitleMatch.normalized(line) == series
+            }
+            return ("audio" !in text || StreamRanking.continuityLanguage(this) == "en" || hasEnglishOption()) &&
+                !extra.containsMatchIn(text) && accepts(title, true) && accepts(description, true) &&
+                accepts(quality, false) && accepts(filename, false)
+        }
+
+        // Some listings put the media basename on the first description line, ahead of size and seeders.
+        private fun StreamSource.member(): String? {
+            fun video(name: String) = name.substringAfterLast('.', "").lowercase() in mediaExtensions &&
+                name.substringAfterLast('.', "").lowercase() !in setOf("m3u8", "mpd")
+            if (filename != null && !video(filename)) return null
+            return listOfNotNull(filename, title, description).distinct().flatMap { it.lines() }
+                .map { it.trim() }.filter(::video).distinct().singleOrNull()
+        }
+
         private val packTitle = Regex("""(?i)[^/%\\]*\bs[0-9]{1,4}e[0-9]{1,4}[ ._]*\p{Pd}[ ._]*e[0-9]{1,4}\s*""")
         private val mediaExtensions = setOf("mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd")
         private val absoluteEpisode = Regex("""(?i)(?:^|\s+\p{Pd}\s+)[0-9]{1,4}(?:v[0-9]+)?(?=[ ._\[]|$)""")
@@ -188,11 +456,14 @@ internal class WatchedRelease private constructor(
 
         fun capture(source: StreamSource, playable: Playable, height: Int, audio: String?, cacheRevision: Long,
                     decodedClass: Int = height,
-                    file: StreamRanking.EpisodeFile = StreamRanking.episodeFile(source)): WatchedRelease? {
+                    file: StreamRanking.EpisodeFile = StreamRanking.episodeFile(source),
+                    observedEnglish: Boolean = false): WatchedRelease? {
             if (height <= 0 || source.sourceInstallation == null || source.nativePlaybackToken.isNullOrBlank() ||
                 source.bingeGroup.isNullOrBlank() || playable.isLive || playable.isTrailer || !playable.providerIsCurrent()) return null
             val target = playable.watchPartyVideoId?.takeIf(String::isNotBlank) ?: return null
-            val language = StreamRanking.continuityLanguage(source) ?: return null
+            val declared = StreamRanking.continuityLanguage(source)
+            val language = declared ?: if (observedEnglish && source.directEpisode() && source.englishCompatible() &&
+                source.url == playable.url && playable.privateSession == null && playable.mountIdentity != null) "en" else return null
             if (audio != null && audio != language) return null
             val tier = when {
                 playable.providerRenewal != null -> Tier.OWNED
@@ -200,7 +471,7 @@ internal class WatchedRelease private constructor(
                 else -> accessTier(source, cacheRevision) ?: return null
             }
             val floor = maxOf(height, quality(decodedClass), quality(StreamRanking.knownResolution(source) ?: return null))
-            return WatchedRelease(source, target, height, language, tier, playable.providerRenewal, floor, file)
+            return WatchedRelease(source, target, height, language, tier, playable.providerRenewal, floor, file, declared == null, playable.url)
         }
     }
 }

@@ -110,7 +110,7 @@ const hints = new Set(["filename", "bingeGroup", "notWebReady", "videoSize", "vi
 
 // Preserve the player's separate protection and installation gates too. Unknown transport
 // extensions (including alternate routes, headers and licences) stay with the manual rows.
-function directPath(row: Stream): string | undefined {
+export function directPath(row: Stream): string | undefined {
   const url = row.url;
   if (!url || !/^https?:\/\/[^/]/i.test(url) || /[\s\\\p{Cc}]/u.test(url) || hasArchive(row) ||
       Object.keys(row).some(key => !fields.has(key)) || row.behaviorHints?.notWebReady ||

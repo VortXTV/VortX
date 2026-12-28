@@ -1589,7 +1589,8 @@ class DetailViewModel(
         }
     }
 
-    private fun automaticChoice(target: String, exactRetry: Boolean = false, deliberate: Boolean = false): AutomaticChoice? {
+    private fun automaticChoice(target: String, exactRetry: Boolean = false, deliberate: Boolean = false,
+                                observedEnglish: ((Playable) -> Boolean)? = null): AutomaticChoice? {
         if ((_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return null
         val mount = acceptedMount ?: return null
         val access = automaticAccess() ?: return null
@@ -1597,7 +1598,8 @@ class DetailViewModel(
         if (mount.access.profile !== access.profile || mount.access.credentialRevision != access.credentialRevision ||
             mount.access.metered != access.metered) return null
         val proof = WatchedRelease.capture(mount.source, mount.playable, mount.height, access.language,
-            DebridKeys.credentialRevision.value, mount.decodedClass, mount.file) ?: return null
+            DebridKeys.credentialRevision.value, mount.decodedClass, mount.file,
+            observedEnglish = observedEnglish?.invoke(mount.playable) == true) ?: return null
         return AutomaticChoice(mount, proof, access, target, exactRetry, deliberate).takeIf { it.current() }
     }
 
@@ -2702,7 +2704,10 @@ class DetailViewModel(
                     }
                     showServerProgress(progress?.copy(pending = progress.pending || !update.selectionReady,
                         canRetry = progress.canRetry && update.terminal))
-                    if (update.selectionReady) sourceSettlement.value = EpisodeSourceSettlement(request, settled = true)
+                    if (update.selectionReady) sourceSettlement.value = EpisodeSourceSettlement(request, settled = true,
+                        freshPublication = update.sourcePublicationId?.takeIf {
+                            forceRefresh && advance != null && !update.timedOut && !update.selectionOnly && !update.manualMovieRowsOnly
+                        })
                     else if (type == MediaType.SERIES && !sourceSettlement.value.settled)
                         sourceSettlement.value = EpisodeSourceSettlement(request,
                             partial = update.takeIf { it.settledEpisodeSources.isNotEmpty() })
@@ -3720,6 +3725,7 @@ class DetailViewModel(
         switchIsCurrent: (() -> Boolean)? = null,
         automatic: Boolean = false,
         advance: Boolean = false,
+        confirmedEnglish: ((Playable) -> Boolean)? = null,
         settleWarm: (suspend (Long, Deferred<Unit>?, () -> Boolean) -> Boolean)? = null,
     ): Result<PlayerSourceSwitchResolution> {
         if (type != MediaType.SERIES || _playback.value is Playback.Resolving) {
@@ -3730,7 +3736,12 @@ class DetailViewModel(
         val target = detail.videos.firstOrNull { it.id == episodeId }
             ?: return Result.failure(IllegalStateException())
         // Play now and keyboard Next are deliberate gestures, but neither chooses a different release.
+        val observedEnglish = confirmedEnglish?.takeIf {
+            automatic && advance && episodeAdvance == null && titleActionsAllowed && nextEpisode() == target &&
+                sourcePresentation?.progressOwner != null && ProfileStore.sharedOrNull()?.active?.isKids == false
+        }
         val selection = if (automatic || advance) automaticChoiceForAdvance(target.id)
+            ?: observedEnglish?.let { automaticChoice(target.id, observedEnglish = it) }?.takeIf { it.proof.target != target.id }
             ?: (if (!automatic && episodeAdvance != null && switchIsCurrent != null)
                 automaticChoiceForAdvance(target.id, deliberate = true) else null)
             ?: return Result.failure(IllegalStateException("Choose a source to continue this episode.")) else null
@@ -3811,8 +3822,37 @@ class DetailViewModel(
                 _selectedEpisodeId.value == target.id && sourceSwitchCommitGate.isValid() &&
                 isActionOwnerCurrent(actionOwner) && audioRevision == playbackAudioPreference.revision &&
                 selection?.current() != false
+            // This proof belongs only to an exhausted automatic advance. Never promote it to a
+            // prepared pick, a deliberate Next, a retry, or an entitlement to start a provider job.
+            var recovered: StreamSource? = null
+            fun freshGroups(): List<StreamGroup> {
+                val current = (_meta.value as? UiState.Success)?.data ?: return emptyList()
+                if (observedEnglish == null || selection == null || !ownsTarget() || episodeAdvance != null ||
+                    current.id != detail.id || current.type != type || prefs.cacheTag != playbackSourcePreferences().cacheTag ||
+                    selection.inheritedAudioIntent?.role != PlaybackAudioIntent.Role.MAIN ||
+                    !sourceSettlement.value.admitsFresh(request, sourcePublicationBridge.publicationId(request)))
+                    return emptyList()
+                val raw = sourcePublicationBridge.currentGroups(request) ?: return emptyList()
+                val assembled = sourceModel.state.value
+                if (assembled.requestGeneration != request.generation || assembled.streamId != target.id ||
+                    !sourceModel.observationSettled(assembled) || !assembled.rankedForAudio(lastCtx?.prefs)) return emptyList()
+                val shown = sourcePublicationBridge.visibleGroups(request, assembled.groups)
+                if (selection.eligible(shown).isNotEmpty()) return emptyList()
+                val now = System.nanoTime() / 1_000_000L
+                return selection.proof.freshEpisode(raw, shown, current, target, prefs, observedEnglish(selection.mount.playable),
+                    UsenetReleaseMemory.installed()?.snapshot() ?: _releaseMemory.value) { row ->
+                    failedRows.contains(target.id, row, now) || handleOf(row) in failedHandlesByTarget[target.id].orEmpty()
+                }
+            }
+            fun refused(candidate: StreamSource) = if (recovered == null) selection?.accepts(candidate) == false
+                else candidate !== recovered || freshGroups().singleOrNull()?.streams?.singleOrNull() !== candidate
             val ranked = budget.collectRanked(
                 advance = selection != null,
+                afterFreshMiss = {
+                    StreamRanking.rankedCandidates(freshGroups(), lastPlayedSource?.let(StreamRanking::signature),
+                        lastPlayedSource?.bingeGroup, pin = currentPin(), sticky = preference, prefs = prefs,
+                        keepInstantSource = instantOnly, automaticBinge = true).also { recovered = it.singleOrNull() }
+                },
                 isCurrent = ::ownsTarget,
                 refresh = {
                     // The refresh owns a new generation. Transfer only this switch's rollback lease.
@@ -3868,7 +3908,7 @@ class DetailViewModel(
             val picked = budget.candidate(discard = { it?.second?.getOrNull()?.playbackLease?.close() }) {
                 withBingeTransport(instantOnly) {
                     BingeCandidates.firstPlayable(BingeCandidates.ordered(ranked.first(), ranked), instantOnly) { candidate ->
-                        if (selection?.accepts(candidate) == false) {
+                        if (refused(candidate)) {
                             return@firstPlayable Result.failure(IllegalStateException("Choose a source to continue this episode."))
                         }
                         resolvePlaybackChoice(playAdmission.takeIf { candidate === ranked.first() }) {
@@ -3881,8 +3921,8 @@ class DetailViewModel(
             val result = picked?.second
                 ?: Result.failure(IllegalStateException("Episode preparation timed out. Try this episode again."))
             if (
-                selection?.accepts(source) == false || !isActionOwnerCurrent(actionOwner) ||
-                !sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) ||
+                refused(source) ||
+                !isActionOwnerCurrent(actionOwner) || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) ||
                 audioRevision != playbackAudioPreference.revision
             ) {
                 result.getOrNull()?.playbackLease?.close()
@@ -3898,6 +3938,14 @@ class DetailViewModel(
             val resolution = result.mapOwnedPlayable { resolved ->
                 if (resolved.url.isBlank() || (instantOnly && resolved.isTorrent) || selection?.proof?.permits(resolved) == false)
                     throw IllegalStateException()
+                if (recovered != null) {
+                    val context = resolved.playbackContext
+                    if (resolved.url != source.url || resolved.transportUrl != null || resolved.viaStreamingServer ||
+                        resolved.providerRenewal != null || resolved.audioUrl != null || context?.videoId != target.id ||
+                        context.contentId != detail.id || context.type != type.id || context.season != target.season ||
+                        context.episode != target.episode || context.owner.profileId != request.profileId ||
+                        context.nativeSessionRevision != selection?.mount?.owner?.revision) throw IllegalStateException()
+                }
                 val incoming = resolved.copy(
                         mountIdentity = Any(),
                         bingeMeasuredHeight = selection?.proof?.measuredHeight,
@@ -3919,8 +3967,8 @@ class DetailViewModel(
                     resolvedSource = source,
                     commitGate = sourceSwitchCommitGate,
                     commitAuthorityIsCurrent = {
-                        selection?.accepts(source) != false && isActionOwnerCurrent(actionOwner) &&
-                            sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+                        !refused(source) &&
+                            isActionOwnerCurrent(actionOwner) && sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
                             audioRevision == playbackAudioPreference.revision &&
                             _selectedEpisodeId.value == target.id
                     },
