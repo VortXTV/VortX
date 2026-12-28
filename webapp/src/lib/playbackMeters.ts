@@ -48,7 +48,7 @@ export async function readTransfer(response: Response, expected: number, signal:
 
 export function timeRange(start: unknown, end: unknown) {
   if (measured(start, 604800) && measured(end, 604800, start)) {
-    return Number(start.toFixed(1)) + " – " + Number(end.toFixed(1)) + " s";
+    return Number(start.toFixed(1)) + " to " + Number(end.toFixed(1)) + " s";
   }
 }
 
@@ -74,7 +74,7 @@ export function meterHistory() {
     if (sample.ahead !== undefined && ahead.length > 1)
       rows.push(["Buffer low / high", timeRange(Math.min(...ahead), Math.max(...ahead)), ahead]);
     if (sample.input !== undefined && input.length > 1)
-      rows.push(["Input low / high", decimal(Math.min(...input) / 125000) + " – " + inputSpeed(Math.max(...input)), input]);
+      rows.push(["Input low / high", decimal(Math.min(...input) / 125000) + " to " + inputSpeed(Math.max(...input)), input]);
     if (first !== undefined && sample.dropped !== undefined && points[points.length - 2].dropped !== undefined)
       rows.push(["Output drops", String(sample.dropped - first)]);
     for (const key of ["video", "audio"] as const) {

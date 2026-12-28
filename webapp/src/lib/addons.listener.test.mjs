@@ -15,7 +15,8 @@ registerHooks({
 });
 
 const { Storage, session, seedOwned, storageEvent } = await import("./auth-adoption.fixtures.mjs");
-globalThis.sessionStorage = new Storage();
+const tab = new Storage();
+globalThis.sessionStorage = tab;
 const values = new Map();
 globalThis.localStorage = {
   getItem: (key) => (values.has(key) ? values.get(key) : null),
@@ -612,7 +613,7 @@ test("disabled and installed rows stay unavailable and a rebound or restricted v
   render(); click(host, "load"); await turn();
   assert.equal(find(host, "review"), null);
   values.delete(installed);
-  seedOwned(session("fixture"));
+  seedOwned(session("fixture"), { local: values, tab: tab.values });
   storageEvent();
   assert.equal(sessionOwner().mode, "persisted");
   t.after(() => { setNativeProfiles("", null); delete globalThis.window; });

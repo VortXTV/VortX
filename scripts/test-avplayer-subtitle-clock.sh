@@ -69,14 +69,22 @@ if (supportsAlignment) {
     '    func addExternalSubtitle(', '    private func disableExternalSubtitle(', '    func setSubDelay('];
   const statementLines = marker => body(marker).split(/\n/).map(line => line.trim()).filter(Boolean);
   const contributionLoadExists = source.includes('    private func retireSubtitleContributionLoad()');
-  if (ref === 'current' && statementLines('    private func advanceContributionItemGeneration()')[0] !== 'retireSubtitleContributionLoad()') {
-    throw Error('A physical remount must retire caption contributions before resetting zoom');
+  if (ref === 'current') {
+    const remount = statementLines('    private func advanceContributionItemGeneration()');
+    const retire = remount.indexOf('retireSubtitleContributionLoad()');
+    if (remount[0] !== 'resetPictureInPictureController(for: .itemReplacement(' ||
+        retire !== 3 || remount[retire + 1] !== '#if os(iOS)' || remount[retire + 2] !== 'setPictureZoom(1)') {
+      throw Error('A physical remount must retire caption contributions after PiP teardown and before resetting zoom');
+    }
   }
   for (let index = 0; index < entryMarkers.length; index++) {
     const marker = entryMarkers[index], lines = statementLines(marker);
     let expected;
     if (index < 2 && contributionLoadExists) {
       expected = ['retireSubtitleContributionLoad()', alignmentRetirement];
+      if (index === 1 && (ref === 'current' || lines[0] === 'let initialAudioLanguages = nextAudioLanguages')) {
+        expected.unshift('let initialAudioLanguages = nextAudioLanguages', 'nextAudioLanguages = nil');
+      }
     } else {
       expected = [alignmentRetirement];
     }
@@ -115,9 +123,27 @@ if (supportsAlignment) {
   const afterGuard = hasZoom ? withoutComments(admitted.slice(zoom.length)) : admitted;
   if (automaticRequests) {
     const expectedStart = 'if let original = automaticSubtitleRequest, ownsAutomaticSubtitle(original),';
-    if (!afterGuard.startsWith(expectedStart)) throw Error('Selection notification lost its owned-request exemption');
+    const automaticStart = once(afterGuard, expectedStart);
+    const audioOnly = afterGuard.slice(0, automaticStart).replace(/\s+/g, ' ').trim();
+    if (ref === 'current' || audioOnly) {
+      const expectedAudioOnly = [
+        'let snapshot = audioCaptionSnapshot audioCaptionSnapshot = nil',
+        'if let snapshot, let audioGroup, !externalSubtitleSettlement.hasPendingIntent,',
+        '!externalSubActive || snapshot.subtitle == nil,',
+        'nativeMediaAdmission?() != false, externalSubtitlePermit?() != false,',
+        'alignedSubtitlePublication?.isRevoked != true,',
+        'snapshot.matches(audio: Self.selectedIndex(in: audioGroup, item: changedItem),',
+        'subtitle: subGroup.flatMap { Self.selectedIndex(in: $0, item: changedItem) },',
+        'group: subGroup.map(ObjectIdentifier.init),',
+        'generation: itemGeneration, mount: playbackMountIdentity,',
+        'revision: subtitleSelectionRevision, alignment: subtitleAlignmentGeneration) {',
+        'retireBadgeMetadata() refreshSelectionTracks(for: changedItem) publishTrackListIfTopologyReady() return }'
+      ].join(' ');
+      if (audioOnly !== expectedAudioOnly) throw Error('Only an owned audio-only change may precede subtitle settlement');
+    }
     const retirement = once(afterGuard, '        retireSubtitleAlignment()');
-    const exemption = afterGuard.slice(0, retirement);
+    if (retirement <= automaticStart) throw Error('Selection notification lost its owned-request exemption');
+    const exemption = afterGuard.slice(automaticStart, retirement);
     for (const marker of ['original.selectionRevision == subtitleSelectionRevision',
       'changedItem.currentMediaSelection.selectedMediaOption(in: group) == nil',
       'externalSubtitleSettlement.consumeIfNativeDeselected(',

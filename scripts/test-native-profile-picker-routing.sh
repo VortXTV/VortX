@@ -144,8 +144,12 @@ replacements.each do |marker, value|
   template = template.sub(marker) { value }
 end
 raise 'Unresolved extraction marker' if template.include?('/* ACTUAL_')
+draft_path = File.join(root, 'app/SourcesShared/ProfilePreferenceCopy.swift')
+draft = File.read(draft_path).lines.grep(/^    static func newDraft\(\) -> UserProfile \{ .* \}$/)
+raise 'Missing unique profile draft constructor' unless draft.one?
+template << "\nenum ProfilePreferenceCopy {\n#{draft.first}}\n"
 File.write(File.join(out, 'NativeProfilePickerRouting.generated.swift'), template)
-paths = [source_path, store_path, ios_root_path, tv_root_path, account_controls_path, template_path, runner_path,
+paths = [source_path, draft_path, store_path, ios_root_path, tv_root_path, account_controls_path, template_path, runner_path,
          File.join(root, 'app/SourcesShared/NativeProfileActionPreparation.swift'),
          File.join(root, 'app/SourcesShared/ProfileMutationPresentation.swift'),
          File.join(root, 'app/SourcesShared/ProfilePickerToolsAccess.swift')]

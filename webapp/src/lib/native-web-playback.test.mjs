@@ -2828,7 +2828,7 @@ test("desktop meters reuse foreground status, show measured cache flow and resta
     await flush();
     assert.equal(requests.at(-1)?.meters, true);
     const panel = f.player.querySelector(".pl-info");
-    assert.match(panel.textContent, /Cached range10 – 48.5 s/);
+    assert.match(panel.textContent, /Cached range10 to 48\.5 s/);
     assert.match(panel.textContent, /Player input10.00 Mb\/s/);
     assert.match(panel.textContent, /Forward cache2.00 MB/);
     assert.match(panel.textContent, /A\/V offset-12 ms/);

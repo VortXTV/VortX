@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -991,8 +992,12 @@ test("native More keeps a local sidecar separate and Back restores its launcher 
     const input = find("[data-cue-file]");
     input.files = [new File(["00:10:00,000 --> 00:10:01,000\nLocal words"], "private.srt")];
     input.dispatchEvent(new FakeEvent("change"));
-    for (let i = 0; i < 20 && !find("[data-cue-text]"); i++) await flush();
-    assert.equal(find("[data-cue-text]").textContent, "Local words");
+    // Reading and hashing the file runs outside the overlay's fake timers.
+    const deadline = performance.now() + 5000;
+    while (!find("[data-cue-text]") && performance.now() < deadline) await wait(10);
+    const cue = find("[data-cue-text]");
+    assert.ok(cue, "the local subtitle preview mounted");
+    assert.equal(cue.textContent, "Local words");
     document.activeElement.dispatchEvent(keydown("ArrowLeft"));
     assert.match(find("[data-cue-total]").textContent, /-0\.1/);
     assert.equal(nativeGamepadTarget()({ action: "moveRight", repeat: false }), true);

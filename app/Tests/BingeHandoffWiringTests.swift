@@ -132,7 +132,10 @@ private enum BingeHandoffWiringTests {
                    && openStats.contains("BingeHandoff.recorder.mark(.loaded, owner: loadToken)")
                    && openStats.contains("DiagnosticsLog.log(\"player\""),
                "open stats carry the demuxer, the open time from loadfile and the byte-level seek count")
-        expect(snapshot.contains("case \"fw-bytes\", \"debug-low-level-seeks\", \"debug-byte-level-seeks\":"),
+        let byteCounters = region(snapshot, from: "case \"raw-input-rate\" where includeMeterData,", to: "case \"debug-seeking\":")
+        expect(byteCounters.contains("\"fw-bytes\", \"debug-low-level-seeks\", \"debug-byte-level-seeks\":")
+                   && byteCounters.contains("value.format == MPV_FORMAT_INT64, value.u.int64 >= 0")
+                   && byteCounters.contains("Int(exactly: value.u.int64) { integers[key] = integer }"),
                "the cache snapshot reads the byte-level seek counter")
         let audio = region(controller, from: "private nonisolated func pollNegotiatedAudio(", to: "private nonisolated func checkError(")
         expect(precedes(audio, "let ao = self.getString(\"current-ao\")", "if ao != nil { BingeHandoff.recorder.mark(.audio, owner: loadToken) }"),

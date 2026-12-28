@@ -18850,7 +18850,7 @@ struct PlayerScreen: View {
         #if os(iOS)
         guard !loadFailed, !isLocked, !playbackExited, !castOwnsPlayback else { return }
         returningTouchOption = row
-        hideTask?.cancel()
+        hideTask?.cancel(); hideTask = nil
         controlsVisible = true
         touchOptionsVisible = true
         #endif

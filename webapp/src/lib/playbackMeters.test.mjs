@@ -33,11 +33,11 @@ test("30 second history expires old extrema, isolates discontinuities and retain
     if (n !== 40) continue;
     assert.deepEqual(rows.find(([key]) => key === "Buffer low / high")[2], Array.from({length:31},(_, i) => i+10));
     assert.equal(rows.find(([key]) => key === "Output drops")[1], "30");
-    assert.equal(rows.find(([key]) => key === "Input low / high")[1], "10.00 – 40.00 Mb/s");
+    assert.equal(rows.find(([key]) => key === "Input low / high")[1], "10.00 to 40.00 Mb/s");
   }
   const rendered = rows => rows.map(([,value]) => value).filter(Boolean);
   assert.deepEqual(rendered(sample(41000, {ahead:0, dropped:0, input:0})), []);
-  assert.match(rendered(sample(42000, {ahead:0, dropped:0, input:0})).join(" "), /0 – 0 s/);
+  assert.match(rendered(sample(42000, {ahead:0, dropped:0, input:0})).join(" "), /0 to 0 s/);
   assert.deepEqual(rendered(sample(90000, {dropped:1, ahead:42})), []);
 });
 

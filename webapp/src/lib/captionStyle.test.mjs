@@ -547,10 +547,11 @@ test("a cue arriving after a silent ownership loss is never moved by the previou
 test("a malformed account update retires the open preview and placement on the add-ons event alone", async () => {
   // The real projection path and the real account module share the profile and store modules above.
   const { Storage, session, seedOwned } = await import("./auth-adoption.fixtures.mjs");
-  globalThis.sessionStorage = new Storage();
+  const tab = new Storage();
+  globalThis.sessionStorage = tab;
   globalThis.fetch = async () => { throw Error("unexpected transport"); };
   const user = session();
-  seedOwned(user);
+  seedOwned(user, { local: values, tab: tab.values });
   const account = await import("./account.ts");
   assert.equal(account.currentSession()?.account.id,user.account.id);
   authority.session = user;

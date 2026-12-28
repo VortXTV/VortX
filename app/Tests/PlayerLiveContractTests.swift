@@ -4927,14 +4927,27 @@ enum PlayerLiveContractTests {
             tvPlayer,
             from: "case MPVProperty.endFileEof:",
             to: "default: break")
+        let boundaryPause = sourceSection(
+            tvPlayer,
+            from: "case MPVProperty.pause:",
+            to: "case MPVProperty.timePos:")
         check("wiring: EOF while paused persists completion but parks the boundary until play",
               sourceContainsInOrder(eofHandler, [
+                "core.markPlaybackWatched(",
                 "if isPaused",
                 "pendingBoundaryAdvanceAfterPlay = true",
                 "EOF completion parked until explicit play",
+                "return",
+                "autoAdvance()",
               ])
-                  && tvPlayer?.contains("else if pendingBoundaryAdvanceAfterPlay") == true
-                  && tvPlayer?.contains("queueIncomingTransportIntent(paused: true)") == true)
+                  && sourceContainsInOrder(boundaryPause, [
+                    "if let b = data as? Bool, b != isPaused",
+                    "queueIncomingTransportIntent(paused: true)",
+                    "if b, privatePlayback == nil",
+                    "else if !b, pendingBoundaryAdvanceAfterPlay",
+                    "pendingBoundaryAdvanceAfterPlay = false",
+                    "autoAdvance()",
+                  ]))
         check("wiring: periodic playhead reporting never enters the publication lock",
               playheadReceipt?.contains("playbackClockLock.lock()") == true
                   && sourceSection(

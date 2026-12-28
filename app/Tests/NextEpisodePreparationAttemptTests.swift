@@ -686,11 +686,19 @@ enum PlayerEngineRouter {
     static func shouldPlainRemux(url: URL) -> Bool { false }
 }
 
+// This ownership fixture has no saved language preferences.
+enum PlayerAutomaticCaptionChoice {
+    @MainActor static func preparedAudio(_ media: PlaybackMeta, episodeAudio: String?) -> [String] {
+        episodeAudio.map { [$0] } ?? []
+    }
+}
+
 enum AVPlayerEngineController {
     static func prepareRemuxTransport(input: URL, headers: [String: String]?,
                                       mode: VortXPreparedRemuxCallerPolicy.Mode?,
                                       startAtSeconds: Double,
-                                      ownerIdentity: VortXPreparedRemuxOwnerIdentity)
+                                      ownerIdentity: VortXPreparedRemuxOwnerIdentity,
+                                      initialAudioLanguages: [String]? = nil)
         async -> VortXPreparedRemuxHandle? {
         await FixtureWorld.media.record("remux")
         return nil

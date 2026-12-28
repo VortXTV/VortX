@@ -192,7 +192,7 @@ let shortcut = section(player, from: "private var problemShortcutAvailable:", to
 check.require(
     touchPlayer.contains("showEntry: false")
         && touchPlayer.contains("Label(problemRecorder.problemTitle")
-        && touchPlayer.contains("Row(label: problemRecorder.problemTitle")
+        && touchPlayer.contains("Row(id: \"player.problem\", label: problemRecorder.problemTitle")
         && shortcut.contains("problemControlsAvailable && problemRecorder.offersTVShortcut(")
         && shortcut.contains("controlsHidden: controlsHidden || refinding")
         && player.contains("showEntry: problemShortcutAvailable")

@@ -76,7 +76,7 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -n
   sed -n '1,/^struct VortXAetherTrack {/ { /^struct VortXAetherTrack {/d; /^@MainActor enum UserDefaults {/,/^}/d; p; }' \
     app/Tests/AetherLoadCallbackIsolationTests.swift
   echo 'extension AetherTVTrackPublicationTests { func publishTrackDecisions() {'
-  sed -n '/^            let firstAutomaticTrackPass = /,/^            if let loadToken,/ { /^            if let loadToken,/!p; }' \
+  sed -n '/^            let firstAutomaticTrackPass = /,/^            if isCurrentLiveStream, let loadToken, callbackBelongsToCommittedMedia(loadToken) {/ { /^            if isCurrentLiveStream, let loadToken, callbackBelongsToCommittedMedia(loadToken) {/!p; }' \
     app/SourcesTV/TVPlayerView.swift
   echo '} }'
 } > "$observation_dir/tv-tracks.swift"

@@ -2102,7 +2102,7 @@ test("Live meters isolate the contiguous buffer, short frame history, route and 
     ui.stage.dispatchEvent(keydown("Info"));
     const panel = ui.host.querySelector(".pl-info");
     const button = document.activeElement;
-    assert.match(panel.textContent, /Buffered range580 – 606.3 s/);
+    assert.match(panel.textContent, /Buffered range580 to 606\.3 s/);
     assert.doesNotMatch(panel.textContent, /700|900|p95|NaN/);
     for (let i = 0; i <= 20; i++) frame(i + 1, wall + i * 40);
     frame(23, wall + 995); // skipped callback is not a frame-time observation

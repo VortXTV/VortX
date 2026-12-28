@@ -105,7 +105,7 @@ async function reloadAccountGraph(bootSession) {
   });
   // Explicit synthetic boot only: install an already-owned pair after retiring the old realm,
   // without publishing a new auth adoption to its still-imported Account subscriber.
-  if (bootSession) seedOwned(bootSession);
+  if (bootSession) seedOwned(bootSession, { local, tab: session });
   vault = await import("./vault.ts" + query);
   account = await import("./account.ts" + query);
   store = await import("./store.ts" + query);

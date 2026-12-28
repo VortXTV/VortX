@@ -448,6 +448,7 @@ function frameSourceContracts(core, facade, exact, receipts = [], historical = f
         );
     }
     const reuse = !historical || core.includes('struct NativeStreamDecodeReuse:');
+    const stationPrivacy = !historical || publish.includes('LiveStationPrivacy.shared.revision');
     const decodeSteps = reuse ? [
         'let (details, reuse) = try NativeStreamDecodeReuse.decode(value, reusing: previousStreams)'
     ] : [
@@ -512,10 +513,15 @@ function frameSourceContracts(core, facade, exact, receipts = [], historical = f
             'commitOwnedMetadataOverlay(merged, expectedProposal: proposal.metadata',
             'isCurrent: owns, finalAdmission: sourceAdmission',
             'return // no sources/status/epoch/phase settlement from a library marker',
-            'let details = sample.details',
+            ...(stationPrivacy ? [
+                'let privacy = LiveStationPrivacy.shared.revision',
+                'let details = sample.details.map { Self.protectedMetadata($0, membership: LiveStationPrivacy.membership) }'
+            ] : ['let details = sample.details']),
             'guard commitOwnedMetadataFrame(details: details, status: sample.status,',
-            'expectedProposal: proposal.metadata, isCurrent: owns,',
+            stationPrivacy ? 'expectedProposal: proposal.metadata, isCurrent: { owns() && privacy == LiveStationPrivacy.shared.revision },'
+                : 'expectedProposal: proposal.metadata, isCurrent: owns,',
             'finalAdmission: sourceAdmission), owns() else { return }',
+            ...(stationPrivacy ? ['guard privacy == LiveStationPrivacy.shared.revision else { return }'] : []),
             ...(reuse ? ['ownedStreamReuse = sample.reuse'] : []),
             'if let details',
             'startNZBIndexerSearchIfNeeded',
@@ -538,10 +544,15 @@ function frameSourceContracts(core, facade, exact, receipts = [], historical = f
             'commitOwnedMetadataOverlay(merged, expectedProposal: proposal.metadata',
             'isCurrent: owns, finalAdmission: sourceAdmission',
             'return // no sources/status/epoch/phase settlement from a library marker',
-            'let details = sample.details',
+            ...(stationPrivacy ? [
+                'let privacy = LiveStationPrivacy.shared.revision',
+                'let details = sample.details.map { Self.protectedMetadata($0, membership: LiveStationPrivacy.membership) }'
+            ] : ['let details = sample.details']),
             'guard commitOwnedMetadataFrame(details: details, status: sample.status,',
-            'expectedProposal: proposal.metadata, isCurrent: owns,',
+            stationPrivacy ? 'expectedProposal: proposal.metadata, isCurrent: { owns() && privacy == LiveStationPrivacy.shared.revision },'
+                : 'expectedProposal: proposal.metadata, isCurrent: owns,',
             'finalAdmission: sourceAdmission), owns() else { return }',
+            ...(stationPrivacy ? ['guard privacy == LiveStationPrivacy.shared.revision else { return }'] : []),
             ...(reuse ? ['ownedStreamReuse = sample.reuse'] : []),
             'if let details',
             'startNZBIndexerSearchIfNeeded',

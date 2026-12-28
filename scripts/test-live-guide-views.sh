@@ -43,7 +43,7 @@ trap 'rm -rf "$dir"' EXIT
   # shapes are enough here (scripts/test-for-you-views.sh compiles the real ones).
   printf '%s\n' 'struct ForYouInterests {}' 'struct SmartCollection {}' 'struct CurationNativeEdit {}' 'struct VortxNativeHostFieldEdit {}'
   # NetworkShareViewStubs shares the player launch type. The guide has no share store.
-  printf '%s\n' 'struct NetworkShareCaptions {}'
+  printf '%s\n' 'struct NetworkShareCaptions {}' 'struct NetworkShare {}' 'struct NetworkShareListing {}'
   cat <<'SWIFT'
 @MainActor final class RecommendationFeedback: ObservableObject {
     static let shared = RecommendationFeedback()

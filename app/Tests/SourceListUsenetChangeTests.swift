@@ -18,6 +18,11 @@ import Foundation
     func register(_ participant: SourceListModel) {}
 }
 
+@MainActor final class LiveStationPrivacy {
+    static let shared = LiveStationPrivacy()
+    @Published var revision: UInt64 = 0
+}
+
 @MainActor final class CoreBridge {
     @Published var addons: [String] = []
     private let streamsEpoch = CurrentValueSubject<Int, Never>(0)
