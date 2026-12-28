@@ -13,6 +13,7 @@ struct Peer {
     switch_row_after: Option<Value>,
     skip_seek: bool,
     revoke_on: Option<Value>,
+    watches: Vec<(String, UnixStream)>,
 }
 
 impl Peer {
@@ -107,7 +108,13 @@ impl Fixture {
                         "seek" if cmd[2] == "absolute+exact" && !p.skip_seek => {
                             p.properties["time-pos"] = cmd[1].clone()
                         }
-                        "seek" | "frame-step" => (),
+                        "observe_property" => {
+                            p.watches.push((
+                                cmd[2].as_str().unwrap().into(),
+                                stream.try_clone().unwrap(),
+                            ));
+                        }
+                        "seek" | "frame-step" | "show-text" => (),
                         _ => panic!("unexpected command"),
                     }
                 }
@@ -585,4 +592,251 @@ fn a_replacement_after_sampling_cannot_receive_a_frame_step() {
     f.peer().switch_row_after = Some(json!(["get_property", "pause"]));
     assert!(step_frame(SESSION).is_err());
     assert!(f.peer().writes().is_empty());
+}
+
+#[test]
+fn scene_ranges_require_this_session_exact_duration_and_no_overlap() {
+    let fixture = Fixture::new();
+    let rows = |start, end| {
+        serde_json::from_value::<Vec<scene::Range>>(
+            json!([{"startMs":start,"endMs":end,"kind":"mute"}]),
+        )
+        .unwrap()
+    };
+    assert!(scene::set("92", 1, 100500, rows(1000, 5000)).is_err());
+    assert!(scene::set(SESSION, 2, 100490, rows(1000, 5000)).is_err());
+    assert!(scene::set(SESSION, 3, 100500, rows(5000, 5001)).is_err());
+    assert!(scene::set(SESSION, 4, 100500, rows(5000, 100501)).is_err());
+    let mut both = rows(1000, 5000);
+    both.extend(rows(4000, 6000));
+    assert!(scene::set(SESSION, 5, 100500, both).is_err());
+    assert!(scene::set(SESSION, 6, 100500, vec![]).is_ok());
+    assert!(scene::set(SESSION, 5, 100500, rows(2000, 3000)).is_err());
+    assert!(fixture.peer().writes().is_empty());
+}
+
+impl Fixture {
+    fn install_scenes(&self) {
+        self.peer().properties["mute"] = json!(false);
+        self.peer().properties["pause"] = json!(false);
+        self.peer().properties[A] = json!("no");
+        self.peer().properties[B] = json!("no");
+        self.peer().properties["chapter-list"] = json!([]);
+        let ranges = serde_json::from_value(json!([
+            {"startMs":10000,"endMs":20000,"kind":"mute"},
+            {"startMs":20000,"endMs":30000,"kind":"warn"},
+            {"startMs":30000,"endMs":40000,"kind":"skip"}
+        ]))
+        .unwrap();
+        scene::set(SESSION, 1, 100500, ranges).unwrap();
+        self.scene_tick(7.0, false);
+    }
+
+    fn scene_event(&self, key: &str, data: Value) {
+        let mut peer = self.peer();
+        peer.properties[key] = data.clone();
+        let (_, stream) = peer
+            .watches
+            .iter_mut()
+            .rev()
+            .find(|(k, _)| k == key)
+            .unwrap();
+        writeln!(
+            stream,
+            "{}",
+            json!({"event":"property-change","name":key,"data":data})
+        )
+        .unwrap();
+    }
+
+    fn scene_tick(&self, seconds: f64, seek: bool) {
+        if seek {
+            let mut peer = self.peer();
+            let (_, stream) = peer
+                .watches
+                .iter_mut()
+                .rev()
+                .find(|(k, _)| k == "time-pos")
+                .unwrap();
+            writeln!(stream, "{}", json!({"event":"seek"})).unwrap();
+        }
+        self.scene_event("time-pos", json!(seconds));
+        observe(
+            91,
+            &mut PlaybackEvents {
+                phase: FilePhase::Loaded(3),
+                expected: Some(3),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn scene_events_release_only_borrowed_mute_and_do_not_repeat_a_warning() {
+    let f = Fixture::new();
+    f.install_scenes();
+    f.scene_tick(12.0, false);
+    assert_eq!(f.peer().properties["mute"], true);
+    f.scene_tick(20.0, false);
+    assert_eq!(f.peer().properties["mute"], false);
+    f.scene_tick(21.0, false);
+    assert_eq!(
+        f.peer()
+            .writes()
+            .iter()
+            .filter(|c| c[0] == "show-text")
+            .count(),
+        1
+    );
+    f.peer().properties["mute"] = json!(true);
+    f.scene_tick(14.0, true);
+    f.scene_tick(25.0, true);
+    assert_eq!(f.peer().properties["mute"], true);
+    f.peer().properties["mute"] = json!(false);
+    f.scene_tick(10.0, true);
+    f.scene_event("mute", json!(true));
+    f.scene_event("mute", json!(false));
+    f.scene_event("mute", json!(true));
+    f.scene_tick(21.0, false);
+    assert_eq!(f.peer().properties["mute"], true);
+}
+
+#[test]
+fn scene_events_once_per_entry_and_no_jumps_over_repeat_seek_or_protected_chapters() {
+    let f = Fixture::new();
+    f.install_scenes();
+    f.scene_tick(31.0, true);
+    f.scene_tick(32.0, false);
+    assert_eq!(f.peer().properties["time-pos"], 32.0);
+    f.scene_tick(29.0, true);
+    f.scene_tick(30.0, false);
+    assert_eq!(f.peer().properties["time-pos"], 40.0);
+    f.scene_tick(29.0, true);
+    f.peer().properties[A] = json!(25.0);
+    f.scene_tick(31.0, false);
+    assert_eq!(f.peer().properties["time-pos"], 31.0);
+    f.peer().properties[A] = json!("no");
+    f.scene_tick(29.0, true);
+    f.peer().properties["chapter-list"] = json!([{"time": 27, "title": "Post credits scene"}]);
+    f.scene_tick(31.0, false);
+    assert_eq!(f.peer().properties["time-pos"], 31.0);
+}
+
+#[test]
+fn scene_events_do_not_release_a_user_mute_or_write_after_replacement_or_cancel() {
+    let f = Fixture::new();
+    f.install_scenes();
+    f.scene_tick(11.0, false);
+    assert_eq!(f.peer().properties["mute"], true);
+    scene::set(SESSION, 2, 0, vec![]).unwrap();
+    assert_eq!(f.peer().properties["mute"], false);
+    assert!(scene::set(SESSION, 1, 100500, vec![]).is_err());
+    let ranges =
+        serde_json::from_value(json!([{"startMs":10000,"endMs":20000,"kind":"mute"}])).unwrap();
+    scene::set(SESSION, 3, 100500, ranges).unwrap();
+    f.peer().switch_row_after = Some(json!(["get_property", "pause"]));
+    f.scene_tick(14.0, false);
+    assert_eq!(f.peer().properties["mute"], false);
+}
+
+#[test]
+fn scene_failed_mute_never_claims_a_later_viewer_mute() {
+    let f = Fixture::new();
+    f.install_scenes();
+    f.peer().fail = Some(json!(["set_property", "mute", true]));
+    f.scene_tick(12.0, false);
+    f.peer().properties["mute"] = json!(true);
+    f.scene_tick(22.0, false);
+    assert_eq!(f.peer().properties["mute"], true);
+}
+
+#[test]
+fn scene_lost_observer_cannot_claim_a_later_user_mute() {
+    let f = Fixture::new();
+    f.install_scenes();
+    f.scene_tick(12.0, false);
+    f.peer().watches.retain(|(key, _)| key != "mute");
+    f.peer().properties["mute"] = json!(true);
+    f.scene_tick(22.0, false);
+    assert_eq!(f.peer().properties["mute"], true);
+}
+
+#[test]
+fn scene_editing_another_range_preserves_a_manual_unmute() {
+    let f = Fixture::new();
+    f.install_scenes();
+    f.scene_tick(11.0, false);
+    f.scene_event("mute", json!(true));
+    f.scene_event("mute", json!(false));
+    let ranges = serde_json::from_value(json!([
+        {"startMs":10000,"endMs":20000,"kind":"mute"},
+        {"startMs":28000,"endMs":30000,"kind":"warn"}
+    ]))
+    .unwrap();
+    scene::set(SESSION, 2, 100500, ranges).unwrap();
+    f.scene_tick(12.0, false);
+    assert_eq!(f.peer().properties["mute"], false);
+}
+
+#[test]
+fn scene_seek_waits_for_decode_before_claiming_mute_entry() {
+    let f = Fixture::new();
+    f.install_scenes();
+    f.peer().properties["seeking"] = json!(true);
+    f.scene_tick(11.0, true);
+    assert_eq!(f.peer().properties["mute"], false);
+    f.peer().properties["seeking"] = json!(false);
+    f.scene_tick(11.1, false);
+    assert_eq!(f.peer().properties["mute"], true);
+    f.scene_tick(20.1, false);
+    assert_eq!(f.peer().properties["mute"], false);
+}
+
+#[test]
+fn scene_seek_does_not_consume_jump_on_pre_seek_position() {
+    let f = Fixture::new();
+    f.install_scenes();
+    f.scene_event("time-pos", json!(7.5));
+    {
+        let mut peer = f.peer();
+        let (_, stream) = peer
+            .watches
+            .iter_mut()
+            .rev()
+            .find(|(k, _)| k == "time-pos")
+            .unwrap();
+        writeln!(stream, "{}", json!({"event":"seek"})).unwrap();
+    }
+    observe(
+        91,
+        &mut PlaybackEvents {
+            phase: FilePhase::Loaded(3),
+            expected: Some(3),
+            ..Default::default()
+        },
+    );
+    f.scene_tick(31.0, false);
+    assert_eq!(f.peer().properties["time-pos"], 31.0);
+    assert!(!f.peer().writes().iter().any(|c| c[0] == "seek"));
+}
+
+#[test]
+fn scene_unsettled_seek_outside_a_range_does_not_arm_auto_skip() {
+    let f = Fixture::new();
+    f.install_scenes();
+    f.peer().properties["seeking"] = json!(true);
+    f.scene_tick(7.1, true);
+    f.peer().properties["seeking"] = json!(false);
+    f.scene_tick(32.0, false);
+    f.scene_tick(32.1, false);
+    assert!(!f.peer().writes().iter().any(|c| c[0] == "seek"));
+    assert_eq!(
+        f.peer()
+            .writes()
+            .iter()
+            .filter(|c| c[0] == "show-text")
+            .count(),
+        1
+    );
 }

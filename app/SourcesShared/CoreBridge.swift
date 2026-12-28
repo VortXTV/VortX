@@ -1022,6 +1022,7 @@ final class CoreBridge: ObservableObject {
         } else {
             RecommendationFeedback.shared.retire()
         }
+        SceneCareAccess.reconcile(retaining: Set(profiles.map(\.id)), state: state, target: projection)
         SourcePatternStore.shared.refresh()
         if shouldReloadCredentials {
             VortxNativeCredentialSelectionRelay.shared.publish {
@@ -9729,6 +9730,23 @@ extension CoreBridge {
         } catch {
             return current() ? retry : nil
         }
+    }
+}
+
+extension CoreBridge.NativePlaybackReadCapability {
+    /// Parental-only edits do not change the native account generation. Recheck the
+    /// acknowledged member and its primary before releasing a season file to a renderer.
+    func permitsSeasonSubtitles() -> Bool {
+        let id = facadeBinding.profileID, owner = facadeBinding.scope.ownerProfileID
+        guard let snapshot = facade.profileSnapshot(), snapshot.generation == publishedAccount,
+              snapshot.host["scope"] == .string(facadeBinding.scope.account),
+              snapshot.host["ownerProfileId"] == .string(owner), snapshot.state["activeProfileId"] == .string(id),
+              let records = snapshot.state["roster"]?["profiles"], let member = records[id],
+              SceneCareRoster.unrestricted(member, id: id, owner: id == owner) else { return false }
+        if id != owner, member["account"]?["kind"] != .string("own") {
+            guard let primary = records[owner], SceneCareRoster.unrestricted(primary, id: owner, owner: true) else { return false }
+        }
+        return isCurrent()
     }
 }
 

@@ -127,7 +127,7 @@ export function normaliseSkipTimeline(raw: unknown): SkipTimeline {
 }
 
 /** Read already loaded chapter tracks on this video. Never enable a track or fetch a chapter list. */
-export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoElement) {
+export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoElement, inspect?: (spans: readonly Span[]) => void) {
   const { candidates, stories } = { candidates: [...timing.candidates], stories: [...timing.stories] };
   const duration = video?.duration;
   const known = typeof duration === "number" && Number.isFinite(duration) && duration > 0;
@@ -141,6 +141,7 @@ export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoEleme
     } catch { /* a browser can withdraw a track while rebuilding the source */ }
   }
   const protectedSpans = stories.filter(s => !known || s.start < duration).sort((a, b) => a.start - b.start);
+  inspect?.([...protectedSpans, ...candidates]);
   const protectedUntil = protectedSpans.reduce((last, s) =>
     Math.max(last, known && Number.isFinite(s.end) ? Math.min(s.end, duration) : s.end), timing.incompleteStory ? Infinity : 0);
   const order = { intro: 0, recap: 1, credits: 2, preview: 3 };

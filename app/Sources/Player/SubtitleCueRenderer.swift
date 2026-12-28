@@ -628,6 +628,7 @@ final class SubtitleOverlayView: UIView {
     /// Last text pushed into the label, so `setText` can skip the reassign (and its layout invalidation) on the
     /// ~99% of ~4 Hz ticks where the active cue is unchanged.
     private var lastText: String?
+    private var sceneFilter: ((NSAttributedString) -> NSAttributedString)?
     /// Retain the exact active-set object, not just its boundary number (numbers repeat per file).
     private var preparedPresentation: SubtitleReferencePresentation.Presentation?
     /// Distinguishes a prepared clear from ordinary text, so either path can always replace the other.
@@ -691,12 +692,13 @@ final class SubtitleOverlayView: UIView {
         let value = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard wasPrepared || value != lastText else { return }
         lastText = value
+        let visible = sceneFilter?(NSAttributedString(string: value)).string ?? value
         label.attributedText = nil
-        label.font = fittedFont(for: value)
+        label.font = fittedFont(for: visible)
         if wasPrepared { label.textColor = preparedDefaultColor }
-        label.text = value
+        label.text = visible
         applyStrongEdge()
-        label.isHidden = value.isEmpty
+        label.isHidden = visible.isEmpty
     }
 
     /// Render the complete prepared active set. Identical ticks perform no string/font/layout work.
@@ -795,6 +797,7 @@ final class SubtitleOverlayView: NSView {
     /// Last text pushed into the label; lets `setText` skip the reassign (and its layout invalidation) on the
     /// ~99% of ~4 Hz ticks where the active cue is unchanged. See the UIKit twin.
     private var lastText: String?
+    private var sceneFilter: ((NSAttributedString) -> NSAttributedString)?
     /// Retain the exact active-set object, not just its boundary number (numbers repeat per file).
     private var preparedPresentation: SubtitleReferencePresentation.Presentation?
     /// Distinguishes a prepared clear from ordinary text, so either path can always replace the other.
@@ -849,11 +852,12 @@ final class SubtitleOverlayView: NSView {
         let value = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard wasPrepared || value != lastText else { return }
         lastText = value
-        label.stringValue = value
-        label.font = fittedFont(for: value)
+        let visible = sceneFilter?(NSAttributedString(string: value)).string ?? value
+        label.stringValue = visible
+        label.font = fittedFont(for: visible)
         if wasPrepared { label.textColor = preparedDefaultColor }
         applyStrongEdge()
-        label.isHidden = value.isEmpty
+        label.isHidden = visible.isEmpty
     }
 
     /// AppKit uses the same complete active-set projection as UIKit, without a parser round trip.
@@ -934,6 +938,16 @@ final class SubtitleOverlayView: NSView {
 #endif
 
 extension SubtitleOverlayView {
+    /// Use the actual displayed glyphs, including any prepared overlapping lines.
+    var readingCaptionText: String? {
+        guard !label.isHidden else { return nil }
+        #if canImport(UIKit)
+        return label.attributedText?.string ?? label.text
+        #else
+        return label.stringValue
+        #endif
+    }
+
     func setCue(_ cue: SubtitleCue?) {
         setText(cue?.text, followsControls: cue?.followsControls == true)
     }
@@ -951,6 +965,20 @@ extension SubtitleOverlayView {
         guard abs(height - controlsHeight) > 0.5 else { return }
         controlsHeight = height
         refreshAppearance()
+    }
+}
+
+extension SubtitleOverlayView {
+    /// Reproject the active cue immediately, including paused and prepared captions. The
+    /// original remains the renderer’s cache key, so a later change can restore it exactly.
+    func setSceneFilter(_ filter: ((NSAttributedString) -> NSAttributedString)?) {
+        sceneFilter = filter
+        if usesPreparedPresentation {
+            redrawPreparedPresentation()
+        } else if let original = lastText {
+            lastText = nil
+            setText(original, followsControls: followsControls)
+        }
     }
 }
 
@@ -991,8 +1019,9 @@ private extension SubtitleOverlayView {
 
     func fittedPresentation(_ presentation: SubtitleReferencePresentation.Presentation) -> NSAttributedString {
         fitCue { font in
-            SubtitlePreparedOverlayText.make(
+            let cues = SubtitlePreparedOverlayText.make(
                 presentation, defaultFont: font, defaultColor: preparedDefaultColor)
+            return sceneFilter?(cues) ?? cues
         } measure: { value, size in
             value.boundingRect(with: size, options: [.usesLineFragmentOrigin, .usesFontLeading],
                                context: nil).height

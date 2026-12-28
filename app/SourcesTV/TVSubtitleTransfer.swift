@@ -23,6 +23,16 @@ final class TVSubtitleTransfer: ObservableObject {
         let subtitleKey: String
         fileprivate let lifetime: Lifetime
         func retire() { lifetime.retire() }
+
+        /// Reopening a confirmed season copy gets a new renderer lifetime. The stored
+        /// receipt is still revocable on deletion, replacement or a change of viewer.
+        static func saved(_ file: ViewerSubtitleFile.Loaded) -> Self? {
+            let lifetime = Lifetime()
+            guard let source = PlayerLocalSubtitleSource(data: file.source.data, format: file.source.format,
+                identityURL: file.source.identityURL, permitsUse: { lifetime.active && file.source.permitsUse() })
+            else { return nil }
+            return Self(source: source, title: file.title, subtitleKey: file.subtitleKey, lifetime: lifetime)
+        }
     }
 
     @Published private(set) var phase = Phase.idle

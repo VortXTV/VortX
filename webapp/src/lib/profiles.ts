@@ -11,6 +11,7 @@ import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { nativeLandscapeCards, recommendationRestricted } from "./nativeSyncProjection";
 import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
 import { forgetLiveProfile, localAgendaKey, nativeAgendaKey } from "./liveGuide";
+import { forgetSeasonSubtitles, retireSeasonSubtitles } from "./seasonSubtitleStore";
 import { forgetAccountHistory, forgetLocalHistory, movieCountKeys } from "./watchHistoryDevice";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner, type Session } from "./vault";
 
@@ -127,7 +128,7 @@ function retireNativeRecommendations(scope: string, roster: Profile[]) {
   const prefix = recommendationPrefix(scope);
   const keep = new Set(roster.flatMap(row => row.recommendationSlot
     ? [row.recommendationSlot, row.recommendationSlot + ".choices", row.recommendationSlot + ".advisories",
-      row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", nativeAgendaKey(row.recommendationSlot)] : []));
+      row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot)] : []));
   try {
     for (let index = localStorage.length - 1; index >= 0; index--) {
       const key = localStorage.key(index);
@@ -162,6 +163,7 @@ export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look
   if (roster && nativeRoster && scope.startsWith("account.")) {
     if (changed) {
       forgetAccountHistory(scope.slice(8), roster, nativeRoster.map(row => row.recommendationSlot));
+      retireSeasonSubtitles(scope.slice(8), nativeRoster);
       forgetAccountSeriesData(scope.slice(8), roster);
     }
     if (changed || failedRetirements.size) retireNativeRecommendations(scope, nativeRoster);
@@ -382,18 +384,25 @@ function unrestrictedLocal(row: Profile) {
     ["id", "name", "avatar", "look", "kids", "restricted", "badgeAccount", "recommendationSlot"].includes(key));
 }
 
+// An opaque account prefix lets sign-out clear saved words for every local profile.
+const glossaryPrefix = (account?: string) => "vortx.web.caption-reading." +
+  canonicalJSONHashSync(account?.toLowerCase() ?? null, "caption-reading-account-v1") + ".";
+export function localGlossaryKey(account: string | undefined, id: string) {
+  return glossaryPrefix(account) + canonicalJSONHashSync(id, "caption-reading-viewer-v1");
+}
+
 function preferenceKeys(account: string, id: string, owner: boolean): string[] {
   const slot = [account, id, null, owner ? "captions" : "captions." + id];
-  const keys = ["home.hidden", "playback-choices", "advisories", "player-posters"].map(name =>
+  const keys = ["home.hidden", "playback-choices", "advisories", "player-posters", "scene-care"].map(name =>
     "vortx.web." + name + "." + canonicalJSONHashSync(slot, name + "-v1"));
-  return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), ...movieCountKeys(account, id)];
+  return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), localGlossaryKey(account, id), ...movieCountKeys(account, id)];
 }
 
 export function localRecommendationSlot(id: string): string | null {
   if (nativeRoster) {
     const key = nativeRoster.find(row => row.id === id)?.recommendationSlot;
-    return key && !failedRetirements.has(key) && !failedRetirements.has(key + ".choices") &&
-      !failedRetirements.has(key + ".advisories") && !failedRetirements.has(key + ".draws") &&
+    return key && !failedRetirements.has(key) && !failedRetirements.has(key + ".choices") && !failedRetirements.has(key + ".reading") &&
+      !failedRetirements.has(key + ".scenes") && !failedRetirements.has(key + ".advisories") && !failedRetirements.has(key + ".draws") &&
       !failedRetirements.has(key + ".posters") && !failedRetirements.has(nativeAgendaKey(key)) ? key : null;
   }
   try {
@@ -559,6 +568,18 @@ export function seriesMixKey(session: Session | null, id: string, binding?: stri
 export function forgetAccountSeriesData(account: string, roster?: { id: string; binding: string }[]): void {
   const session = roster ? sessionOwner().session : null;
   if (roster && session?.account.id.toLowerCase() !== account.toLowerCase()) return;
+  if (!roster) {
+    const localWords = glossaryPrefix(account);
+    const nativeWords = recommendationPrefix("account." + account.toLowerCase());
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && (key.startsWith(localWords) || (key.startsWith(nativeWords) && key.endsWith(".reading")))) {
+          localStorage.removeItem(key);
+        }
+      }
+    } catch { /* The active binding still controls access when storage refuses deletion. */ }
+  }
   for (const collection of Object.keys(seriesDomains) as SeriesCollection[]) {
     const prefix = seriesPrefix(collection, account) + (roster ? "native." : "");
     const keep = new Set(roster?.map(row => seriesLocalKey(collection, session, row.id, row.binding)));
@@ -592,7 +613,7 @@ function forgetLocalPlayback(id: string): void {
       ? "vortx.web.account-recent." + canonicalJSONHashSync([account, id, "", null, false], "recent-search-viewer-v1")
       : "vortx.web.recent.v1." + id;
     for (const key of ["vortx.web.catalog-layout.v1." + home, "vortx.web.home.v1." + home,
-      "vortx.web.addon-search." + search, recent]) {
+      "vortx.web.addon-search." + search, recent, localGlossaryKey(account, id)]) {
       if (!owns()) return;
       try { localStorage.removeItem(key); } catch { /* Continue with the remaining keys. */ }
     }
@@ -617,6 +638,9 @@ function forgetLocalPlayback(id: string): void {
     if (!owns()) return;
     try { localStorage.removeItem(theme); } catch { /* Keep clearing the other local preferences. */ }
     const alerts = "vortx.web.episode-alerts." + canonicalJSONHashSync(slot, "episode-alerts-v1") + ".";
+    const scenes = "vortx.web.scene-care." + canonicalJSONHashSync(slot, "scene-care-v1");
+    if (!owns()) return;
+    try { localStorage.removeItem(scenes); } catch { /* Continue with other preferences. */ }
     const skipKey = "vortx.web.auto-skip-kinds." + canonicalJSONHashSync(slot, "auto-skip-kinds-v1");
     if (!owns()) return;
     try { localStorage.removeItem(skipKey); } catch { /* Continue with the saved moments. */ }
@@ -650,6 +674,7 @@ export function deleteProfile(id: string): void {
   if (next.length + 1 === profiles().length) {
     forgetLocalPlayback(id);
     forgetLocalHistory(id);
+    forgetSeasonSubtitles(id);
   }
   persist(next);
   // Its saved subtitle timing (device-local, under store.ts's `${base}.${scope}` key) goes with it.
@@ -768,6 +793,7 @@ export function mergeSyncedProfiles(roster: SyncedProfile[], admitted?: Readonly
       const replaced = index === 0 && owner.recommendationSlot !== row.recommendationSlot;
       if (!denied && !replaced && !failedRetirements.size) continue;
       if (denied) next[index] = { ...row, recommendationSlot: "retired" };
+      if ((denied || replaced) && owns()) forgetSeasonSubtitles(row.id);
       for (const key of preferenceKeys(session.account.id, row.id, index === 0)) {
         if (!denied && !replaced && !failedRetirements.has(key)) continue;
         if (!owns()) return false;

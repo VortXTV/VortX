@@ -150,6 +150,8 @@ import com.vortx.android.player.subtitles.SubtitleAlignmentWork
 import com.vortx.android.player.subtitles.SubtitleCandidateFallback
 import com.vortx.android.player.subtitles.SubtitlePoolClient
 import com.vortx.android.player.subtitles.SubtitleKind
+import com.vortx.android.player.subtitles.SubtitleFileImport
+import com.vortx.android.player.subtitles.isSeasonCaptionKey
 import com.vortx.android.player.subtitles.SubtitleEarTool
 import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleTimingContract
@@ -565,6 +567,8 @@ fun PlayerScreen(
         if (playable.privateSession != null) null else
             com.vortx.android.sources.TrackViewer.current(subtitleApplication)?.takeIf { it.epoch === originalPlaybackOwner }
     }
+    val playerAuthority = if (subtitleApplication != null && trackViewer != null)
+        rememberPlayerAuthority(subtitleApplication, trackViewer) else null
     fun withCurrentSubtitleOwnerState(action: () -> Boolean): Boolean {
         val original = originalPlaybackOwner ?: return false
         if (!original.isActive) return false
@@ -1268,6 +1272,10 @@ fun PlayerScreen(
         if (sourceSwitchState.isSwitching) invalidateAutoSkipPending(engine.state.value.positionMs)
     }
 
+    val sceneGuard = remember(engine, playbackSessionKey, playerState.seekLoad) { SceneGuard(playerState.seekRevision) }
+    val liveSceneGuard by rememberUpdatedState(sceneGuard)
+    DisposableEffect(sceneGuard) { onDispose { sceneGuard.close() } }
+
     // DEFAULT VOLUME + MUTE applied to the live engine at load (Apple `applyPersistedVolume`): the mount
     // begins at the engine default (100%), so restore the viewer's chosen level. Keyed on the engine so a
     // source switch / fail-soft demotion (which re-mount the engine) re-applies it. Idempotent per engine.
@@ -1278,6 +1286,7 @@ fun PlayerScreen(
     // Set the live volume from the slider / swipe (0..100), persist it, and un-mute on any raise above 0
     // (moving the control is an intent to hear audio). Mirrors Apple `setPlayerVolume`.
     fun setPlayerVolume(v: Double) {
+        liveSceneGuard.manualSound()
         val clamped = v.coerceIn(0.0, 100.0)
         playerVolume = clamped
         engine.setVolume(clamped)
@@ -1291,7 +1300,8 @@ fun PlayerScreen(
     // Toggle mute on the live engine + persist; unmuting to a 0 level bumps to full so audio is actually
     // heard (Apple `togglePlayerMute`).
     fun togglePlayerMute() {
-        val next = !playerMuted
+        val next = !playerMuted && !liveSceneGuard.muting
+        liveSceneGuard.manualSound()
         playerMuted = next
         engine.setMuted(next)
         PlayerVolumeSettings.setMuted(context, next)
@@ -2044,8 +2054,6 @@ fun PlayerScreen(
     var ownSubtitleFiles by remember(outerPlaybackSessionId, subtitleContentKey ?: playbackSessionKey) {
         mutableStateOf<List<ViewerSubtitleFile.Result.Loaded>>(emptyList())
     }
-    // The row that adds one is offered only when a document picker can answer (Android TV often has none).
-    var ownSubtitlePickerAvailable by remember(context) { mutableStateOf(canPickSubtitleDocument(context)) }
     var addonLookupSettled by remember(playbackSessionKey, engine) { mutableStateOf(false) }
     var trackSelectionPhases by remember(playbackSessionKey, engine) { mutableStateOf(TrackSelectionPhases()) }
     // Shared by phone and TV: pool IO is owned by the exact source/account/profile lifetime.
@@ -2112,6 +2120,7 @@ fun PlayerScreen(
         }
     }
     fun selectPrimarySubtitle(id: Int?, admit: () -> Boolean = { true }) {
+        if (id != null && id >= 0 && isSeasonCaptionKey(engine.mountedSubtitleKey(id))) return
         cancelAutomaticPoolSelection()
         cancelAddonSubtitlePreparation()
         showControls()
@@ -2340,13 +2349,13 @@ fun PlayerScreen(
     }
     // An own file picked from its row (design S6): mounted like any external subtitle. Its language is unknown, so
     // the series language memory is left alone.
-    fun selectOwnSubtitleFile(file: ViewerSubtitleFile.Result.Loaded): Job? {
+    fun selectOwnSubtitleFile(file: ViewerSubtitleFile.Result.Loaded, permitsUse: () -> Boolean = { true }): Job? {
         cancelAutomaticPoolSelection()
         cancelAddonSubtitlePreparation()
         showControls()
         trackSelectionPhases = trackSelectionPhases.holdSubtitle()
         val original = engine.beginSubtitleSelection() ?: return null
-        return mountAddonSubtitle(file.asExternalSubtitle(), original, viewerFile = file)
+        return mountAddonSubtitle(file.asExternalSubtitle(), original, permitsUse, viewerFile = file)
     }
     val subtitleImports = rememberSubtitleFileImport(playbackSessionKey, engine, isTvPlayer, emberAccent)
     // A document the picker returned or the viewer dropped on the player (design S6): read once off the main thread
@@ -2394,20 +2403,8 @@ fun PlayerScreen(
     // The one import a picked and a dropped file share. PlayerScreen's generated method is at the JVM size limit, so
     // the picker and the drop layer both call this single lambda instead of each capturing the import's state.
     val importOwnSubtitleFile: (OwnSubtitleDocument) -> Unit = { document -> addOwnSubtitleFile(document) }
-    val ownSubtitleFilePicker = rememberLauncherForActivityResult(OpenableSubtitleDocument) { uri ->
-        // Picker cancelled: nothing changes.
-        if (uri != null) importOwnSubtitleFile(PickedSubtitleFile(uri))
-        else subtitleImports.takePicker()
-    }
-    fun openOwnSubtitlePicker() {
-        if (!admitCaptionAction { subtitleImports.openPicker(engine.captureSubtitleSelection()) }) return
-        try {
-            ownSubtitleFilePicker.launch(arrayOf("*/*"))
-        } catch (failure: RuntimeException) {
-            if (failure !is ActivityNotFoundException && failure !is SecurityException) throw failure
-            subtitleImports.takePicker()
-            ownSubtitlePickerAvailable = false
-        }
+    val openOwnSubtitle = rememberOwnSubtitlePicker(subtitleImports, importOwnSubtitleFile) {
+        admitCaptionAction { subtitleImports.openPicker(engine.captureSubtitleSelection()) }
     }
     // The community shift is for an external subtitle only. The timing machine holds it for this load until a
     // state allows it (design 5.3, rule 3), so the lookup runs again only when an external subtitle appears.
@@ -2415,6 +2412,7 @@ fun PlayerScreen(
         poolSignedIn, poolConsent, currentPoolEpoch, subtitleTimingUi.communityExternalActive) {
         // An inventory refresh can run this even with a thin pool while a local file is on screen.
         if (subtitleTimingUi.localDownload || subtitleTimingHost.ui.value.localDownload) return@LaunchedEffect
+        if (isSeasonCaptionKey(subtitleTimingHost.ui.value.activeKey)) return@LaunchedEffect
         val query = subtitlePoolQuery ?: return@LaunchedEffect
         val readEpoch = currentPoolEpoch
         val selection = engine.captureSubtitleSelection() ?: return@LaunchedEffect
@@ -2548,6 +2546,7 @@ fun PlayerScreen(
                 val bytes = srt ?: return PlayerSubtitleMountResult.FAILED
                 val file = subtitleTimingFiles[key] ?: return PlayerSubtitleMountResult.FAILED
                 if (!admits()) return PlayerSubtitleMountResult.SUPERSEDED
+                if (isSeasonCaptionKey(key) && !file.permitsUse()) return PlayerSubtitleMountResult.SUPERSEDED
                 if (file.sub.streamAttachment != null) {
                     val selection = file.permitsUse as? StreamSubtitleChoices.Selection
                         ?: return PlayerSubtitleMountResult.SUPERSEDED
@@ -2563,6 +2562,7 @@ fun PlayerScreen(
 
             override fun reselect(key: String, base: SubtitleMountBase): Boolean {
                 val file = subtitleTimingFiles[key]
+                if (isSeasonCaptionKey(key) && file?.permitsUse?.invoke() != true) return false
                 if (!admits() || (file?.sub?.streamAttachment != null && !file.permitsUse())) return false
                 val request = engine.beginSubtitleSelection() ?: return false
                 return engine.reselectMountedSubtitle(key, base, request)
@@ -2612,6 +2612,7 @@ fun PlayerScreen(
             // under the same sign-in and consent gate.
             override fun candidateSources(failedKey: String): SubtitleCandidateFallback.Sources? {
                 val owner = originalPlaybackOwner ?: return null
+                if (isSeasonCaptionKey(failedKey)) return null
                 if (!admits() || subtitleTimingFiles[failedKey]?.restoredForced == true ||
                     subtitleTimingFiles[failedKey]?.sub?.streamAttachment != null) return null
                 val readEpoch = pooledPublicationEpoch?.takeIf { epoch -> admitCurrentPoolEngine(epoch) { true } }
@@ -3000,6 +3001,36 @@ fun PlayerScreen(
         seek = ::seekLocalTo,
     )
 
+    val introPrompts by rememberIntroPrompts(skipStore, captionSettings.viewer, skipTimeline, waitingForMarkers)
+    val sceneCare = rememberSceneCare(
+        sceneGuard, engine, playerState, currentPlayable, skipTitle, trackViewer, controlSheet, authority = playerAuthority,
+        eligible = playable.privateSession == null && !castState.isConnected && !castChooserOpen &&
+            !pip.isInPip && !stillWatchingPrompt && !showSkipEditor && !awaitingQuality &&
+            (currentPlayable.downloadedPlaybackAdmission == null || downloadedFileMounted) &&
+            canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) && evidenceActive(),
+        transport = !controlsLocked && replay?.looping != true && replay?.scrubbing?.value != true &&
+            gestureHud !is PlayerGestureHud.Seek && playbackIntent.snapshot().shouldPlay,
+        audible = !playerMuted && playerVolume > 0.0,
+        canIssue = {
+            evidenceActive() && !pip.isInPip && !castChooserOpen && !castManager.state.value.isConnected &&
+                !stillWatchingPrompt && !showSkipEditor && !awaitingQuality &&
+                currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                sourceSwitchState.playable === currentPlayable && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+                withCurrentSubtitleOwnerState { true }
+        },
+        admitState = ::withCurrentSubtitleOwnerState,
+        maySkip = { range ->
+            val position = engine.state.value.positionMs
+            !controlsLocked && autoSkipDecision == AutoSkipCountdownDecision.Idle &&
+                introPrompts.presentedAt(latestSkipSegments, position, autoSkipDecision) == null &&
+                allowSceneSkip(range, markerDuration, titleMarkers + markerChoice.markers.orEmpty() +
+                    SkipSegments.chapterCandidates(chapters.map { MpvChapter(it.title, it.startMs / 1000.0) },
+                        markerDuration / 1000.0), waitingForMarkers)
+        },
+        seek = ::seekLocalTo,
+    )
+
     // A settings change invalidates only the in-flight countdown.
     val autoSkipPreferences = context.applicationContext
         .getSharedPreferences("vortx_settings", Context.MODE_PRIVATE)
@@ -3032,7 +3063,6 @@ fun PlayerScreen(
         }
     }
 
-    val introPrompts by rememberIntroPrompts(skipStore, captionSettings.viewer, skipTimeline, waitingForMarkers)
     fun skipOwner() = AutoSkipActionOwner(autoSkipIdentity, playbackSessionKey, engine,
         autoSkipCountdown.epoch, skipSeekRevision, playerState)
 
@@ -4333,6 +4363,7 @@ fun PlayerScreen(
             },
             scrubOwner = remember(playbackSessionKey, engine) { Any() },
             replay = replay,
+            sceneMenu = sceneCare.menu,
             beginExternalHandoff = handoff@{
                 val source = sourceSwitchState
                 val seekRevision = skipSeekRevision
@@ -4404,7 +4435,7 @@ fun PlayerScreen(
             backStepMs = backStepMs,
             seekStepSeconds = seekStepSeconds,
             playerVolume = playerVolume,
-            playerMuted = playerMuted,
+            playerMuted = playerMuted || sceneCare.notice == SceneNotice.MUTED && sceneGuard.muting,
             onSetVolume = { setPlayerVolume(it) },
             onToggleMute = { togglePlayerMute() },
             emberAccent = emberAccent,
@@ -4457,6 +4488,12 @@ fun PlayerScreen(
             ),
             subtitleStyle = subtitleStyle,
             captionSettings = captionSettings,
+            captionReading = if (currentPlayable.privateSession == null && localPlayback && evidenceActive() &&
+                !showStartupCover && !stillWatchingPrompt && !partyPanelOpen && !showSkipEditor && !castChooserOpen)
+                rememberCaptionReading(engine, playbackSessionKey, playerState.seekLoad, captionSettings.viewer, trackViewer,
+                    authority = playerAuthority, masking = sceneCare.masking) { action ->
+                    evidenceActive() && !pip.isInPip && withCurrentSubtitleOwnerState(action)
+                } else null,
             adjustment = adjustment,
             pooledSubtitles = pooledSubtitles,
             poolLoadingId = poolLoadingId,
@@ -4660,13 +4697,28 @@ fun PlayerScreen(
                     subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
                 },
             onSelectOwnSubtitleFile = { file -> selectOwnSubtitleFile(file) },
-            onAddSubtitleFile = if (ownSubtitlePickerAvailable) ({ openOwnSubtitlePicker() }) else null,
+            onAddSubtitleFile = openOwnSubtitle,
+            seasonCaptions = rememberSeasonCaptions(
+                playbackSessionKey, currentPlayable, episodeOptions, engine, trackViewer, isTvPlayer, emberAccent,
+                authority = playerAuthority,
+                admit = { !pip.isInPip && evidenceActive() &&
+                    (currentPlayable.downloadedPlaybackAdmission == null || downloadedFileMounted) && admitCaptionAction { true } },
+                host = subtitleTimingHost,
+                mount = { file, permitsUse -> selectOwnSubtitleFile(file, permitsUse) },
+                retire = { key ->
+                    admitCaptionAction {
+                        retireSeasonCaption(key, engine, subtitleTimingHost, subtitleTimingFiles, subtitleTimingKeptLines)
+                        true
+                    }
+                },
+            ),
             // Secondary (dual) subtitles: mpv-only; the ids are re-read from the live engine on each
             // recomposition so the checkmarks reflect the current secondary-sid / sid after a pick.
             secondarySubtitleAvailable = engine.secondarySubtitleAvailable,
             primarySubtitleId = engine.primarySubtitleId,
             secondarySubtitleId = engine.secondarySubtitleId,
-            onSelectSecondarySubtitle = { id ->
+            onSelectSecondarySubtitle = secondary@{ id ->
+                if (id != null && id >= 0 && isSeasonCaptionKey(engine.mountedSubtitleKey(id))) return@secondary
                 cancelAutomaticPoolSelection()
                 cancelAddonSubtitlePreparation()
                 showControls()
@@ -4804,6 +4856,10 @@ fun PlayerScreen(
                     onCancel = { segment -> cancelAutomaticSkip(segment, skipActionOwner) },
                 )
             }
+        }
+
+        if (seekNudgeTargetMs == null && !showStartupCover && controlSheet.value == ControlSheet.NONE) {
+            SceneCareNotice(sceneCare.notice, Modifier.align(Alignment.TopCenter))
         }
 
         // The live gesture HUD (seek target / brightness / volume), centered over everything the
@@ -5335,6 +5391,48 @@ internal class SubtitleTimingFile(
 /** An own file in the player's external subtitle slot: its key and unfetchable identity, no language, no name. */
 private fun ViewerSubtitleFile.Result.Loaded.asExternalSubtitle() =
     AddonSubtitle(id = subtitleKey, url = identityUrl, lang = "", addonName = "")
+
+/** A timing adjustment may have replaced the original request while leaving this copy on screen. */
+private fun retireSeasonCaption(
+    key: String, engine: PlayerEngine, host: PlayerSubtitleTimingHost,
+    files: ConcurrentHashMap<String, SubtitleTimingFile>, lines: AtomicReference<Pair<String, List<TimedCue>>?>,
+) {
+    if (!isSeasonCaptionKey(key)) return
+    files.remove(key)
+    lines.get()?.takeIf { it.first == key }?.let { lines.compareAndSet(it, null) }
+    val second = engine.secondarySubtitleId
+    if (second >= 0 && engine.mountedSubtitleKey(second) == key) engine.setSecondarySubtitleTrack(null)
+    val primary = engine.primarySubtitleId
+    val timed = host.ui.value.isActive(key)
+    if (if (primary >= 0) engine.mountedSubtitleKey(primary) == key else timed) engine.selectSubtitleTrack(null)
+    if (timed) host.subtitleOff()
+}
+
+@Composable
+private fun rememberOwnSubtitlePicker(
+    subtitleImports: SubtitleFileImport, importOwnSubtitleFile: (OwnSubtitleDocument) -> Unit,
+    admitPicker: () -> Boolean,
+): (() -> Unit)? {
+    val context = LocalContext.current
+    var ownSubtitlePickerAvailable by remember(context) { mutableStateOf(canPickSubtitleDocument(context)) }
+    val ownSubtitleFilePicker = rememberLauncherForActivityResult(OpenableSubtitleDocument) { uri ->
+        // Picker cancelled: nothing changes.
+        if (uri != null) importOwnSubtitleFile(PickedSubtitleFile(uri))
+        else subtitleImports.takePicker()
+    }
+    fun openOwnSubtitlePicker() {
+        if (!admitPicker()) return
+        try {
+            ownSubtitleFilePicker.launch(arrayOf("*/*"))
+        } catch (failure: RuntimeException) {
+            if (failure !is ActivityNotFoundException && failure !is SecurityException) throw failure
+            subtitleImports.takePicker()
+            ownSubtitlePickerAvailable = false
+        }
+    }
+    val onAddSubtitleFile = if (ownSubtitlePickerAvailable) ({ openOwnSubtitlePicker() }) else null
+    return onAddSubtitleFile
+}
 
 /** The document picker an own subtitle file is chosen with: openable documents only, and opening it is not the
  *  viewer leaving the player, so it never sends the player to picture-in-picture. */

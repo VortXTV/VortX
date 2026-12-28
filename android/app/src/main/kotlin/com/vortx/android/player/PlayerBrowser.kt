@@ -66,7 +66,6 @@ import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.RecommendationEdits
 import com.vortx.android.ui.components.RecommendationUndo
 import com.vortx.android.ui.components.rememberDetailRecommendations
-import com.vortx.android.ui.components.admits
 import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.catalog.AddonSimilarClient
 import com.vortx.android.catalog.CollectionClient
@@ -80,6 +79,7 @@ import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.playlists.SavedMovieList
 import com.vortx.android.playlists.SavedPlaylistDetail
 import com.vortx.android.playlists.SavedPlaylistHandle
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ratings.EpisodeScores
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
@@ -400,6 +400,7 @@ internal fun PlayerBrowseDrawer(
     recommendations: RecommendationEdits? = null,
     landscape: Boolean = false,
     onBack: () -> Unit = dismiss,
+    episodeAccess: () -> Any? = { ProfileStore.sharedOrNull()?.preparedPlaybackAccess },
 ) {
     val latestOrder by rememberUpdatedState(order)
     val latestDismiss by rememberUpdatedState(dismiss)
@@ -462,16 +463,17 @@ internal fun PlayerBrowseDrawer(
         if (next?.row == BrowseRow.EPISODES) lastEpisode = next.id
         deliberate = next
     }
+    fun visitCurrent() = episodeAccess()?.let { visit.current(it, path, detail.id, season ?: -1) } == true
     fun showFinder() {
         if (afterExit != null || season == null || !active() || pendingTitle != null || index.episodes.size <= 1 ||
-            !visit.admits(path, detail.id, season)) return
+            !visitCurrent()) return
         // A touch drag can leave the previously focused season entirely off screen.
         val visible = episodeScroll.layoutInfo.visibleItemsInfo
         findIn = if (tv || visible.any { it.key == activeId }) season
             else visible.firstOrNull { it.offset >= 0 }?.let { index.episodes.getOrNull(it.index)?.season } ?: season
     }
     fun jumpTo(episode: Episode) {
-        if (afterExit != null || season == null || !active() || pendingTitle != null || !visit.admits(path, detail.id, season)) return
+        if (afterExit != null || season == null || !active() || pendingTitle != null || !visitCurrent()) return
         val i = index.episodes.indexOfFirst { it.id == episode.id }
         if (i < 0 || index.episodes[i] !== episode) return
         lastEpisode = episode.id
@@ -489,7 +491,7 @@ internal fun PlayerBrowseDrawer(
             }
             BrowseRow.FINDER -> showFinder()
             BrowseRow.EPISODES -> {
-                if (!visit.admits(path, detail.id, season ?: -1)) return
+                if (!visitCurrent()) return
                 val episode = index.byId[card.id] ?: return
                 if (index.concealed(card.id, detail.watchedVideoIds, protect, focus)) {
                     focusOn(card)
@@ -498,7 +500,7 @@ internal fun PlayerBrowseDrawer(
                 if (!episode.mayAutoAdvance()) return
                 close {
                     if (card.id != index.current && active() && latestIndex.byId[card.id] === episode &&
-                        visit.admits(path, detail.id, season ?: -1)) latestEpisode(episode)
+                        visitCurrent()) latestEpisode(episode)
                     latestDismiss()
                 }
             }

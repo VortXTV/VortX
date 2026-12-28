@@ -68,6 +68,7 @@ import { projectNativeSync, type NativeSyncProjection } from "./nativeSyncProjec
 import { HOST_MAX_CLOCK, applyHostIntent, createHostIntent, hostSettingField, watchlistField, watchlistValue, type HostIntent, type HostTarget } from "./nativeHostEdits";
 import { applyProfileIntent, createProfileIntent, nativeBadgeBasis, profileIntentAcknowledged, applyAddonEventIntent, addonEventAcknowledged, addonIdentity, type ProfileIntent, type AddonEventIntent } from "./nativeBrowserEvents";
 import { canonicalJSON, canonicalJSONHashSync } from "./nativeProfileEvents";
+import { purgeSeasonSubtitles } from "./seasonSubtitleStore";
 import { purgeAllSubtitleTiming } from "./subtitleTimingStore";
 import { purgeAllLiveMemory } from "./liveGuide";
 import { forgetAccountHistory } from "./watchHistoryDevice";
@@ -90,6 +91,7 @@ function setSession(next: Session | null): void {
   const previousAccount = cached === undefined ? undefined : cached?.account.id.toLowerCase() ?? null;
   if (previousAccount !== undefined && previousAccount !== (next?.account.id.toLowerCase() ?? null)) {
     purgeAllSubtitleTiming();
+    purgeSeasonSubtitles();
     purgeAllLiveMemory();
     if (previousAccount) {
       forgetAccountHistory(previousAccount);

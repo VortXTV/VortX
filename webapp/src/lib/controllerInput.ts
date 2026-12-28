@@ -7,6 +7,7 @@
 import { createGamepadPoller, type ControllerInputEvent, type GamepadPoller, type GlyphFamily } from "./gamepad";
 import { nativeGamepadTarget } from "./nativePlayer";
 import { handlePlayerGamepad, isPlayerOpen, playerGamepadTarget } from "./player";
+import { seasonFilesGamepad } from "./seasonFilesView";
 import { getSettings, onSettingsChange } from "./settings";
 import { controllerNavigate } from "./tvnav";
 
@@ -20,6 +21,8 @@ let pending: ControllerInputEvent | undefined;
 const covered = Symbol("covered");
 // undefined is browsing, null is a blocked player where only Back works.
 function target() {
+  const review = seasonFilesGamepad();
+  if (review) return review;
   if (!isPlayerOpen()) return undefined;
   if (document.activeElement?.closest("dialog[open], .profile-picker")) return covered;
   return playerGamepadTarget() ?? nativeGamepadTarget();
@@ -38,7 +41,7 @@ function deliver(): void {
   const event = pending;
   pending = undefined;
   if (!event || !enabled() || surface === covered || target() !== surface) return;
-  const handled = surface === undefined || event.action === "back"
+  const handled = surface === undefined || (event.action === "back" && surface !== seasonFilesGamepad())
     ? controllerNavigate(event.action)
     : typeof surface === "function" ? surface(event) : surface && handlePlayerGamepad(event);
   if (handled) document.documentElement.classList.add(FOCUS_CLASS);

@@ -39,14 +39,14 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(videoReplay|replayMenu)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(videoReplay|replayMenu|sceneCare|sceneMenu)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   // Pure helper modules the player imports unmocked (e.g. ./subtitleCues, ./subtitleFile, ./subtitleTiming, and the timing
   // contract they import) resolve to their .ts source, as do the real controls the timing surface tests mount, the
   // real settings those controls read (which take the automatic timing default from the contract), and the TV
   // remote layer with its own imports, including the router and the link parser it reads.
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|playerControls|playbackProblem|webPlaybackInfo|playerBrowseView|playerBrowse|episodeNavigation|sourceSearch|streamRanking|archiveSource|desktop|filmOrder|series|vortxLink|playerTiming|scrubFrames|hostedPreview|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|skip|addon|seriesSubtitles|streamSubtitles)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|playerControls|playbackProblem|webPlaybackInfo|playerBrowseView|playerBrowse|episodeNavigation|sourceSearch|streamRanking|archiveSource|desktop|filmOrder|series|vortxLink|playerTiming|scrubFrames|hostedPreview|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|skip|addon|seriesSubtitles|streamSubtitles|seasonSubtitles|seasonSubtitleStore|seasonFilesView|captionReading|readingDictionary)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {

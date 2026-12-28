@@ -3,6 +3,8 @@
 use super::*;
 use std::ops::Range;
 
+pub(crate) mod scene;
+
 const A: &str = "file-local-options/ab-loop-a";
 const B: &str = "file-local-options/ab-loop-b";
 const UNAVAILABLE: &str = "replay unavailable";
@@ -15,6 +17,7 @@ pub(super) struct State {
     // pause state and the following command to be mutually exclusive.
     frame: Mutex<()>,
     range: RwLock<LoopState>,
+    scenes: Mutex<scene::State>,
 }
 
 #[derive(Default)]
@@ -377,6 +380,7 @@ pub(super) fn observe(generation: u64, events: &mut PlaybackEvents) {
     let Ok(mut range) = player.state.range.try_write() else {
         return;
     };
+    scene::observe(&player, matches!(*range, LoopState::Idle));
     match &mut *range {
         LoopState::Active { owner, .. } if *owner != entry => {
             let _ = player.clear(&mut range);

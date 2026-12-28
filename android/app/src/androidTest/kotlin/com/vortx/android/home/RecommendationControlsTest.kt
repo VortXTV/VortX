@@ -164,9 +164,14 @@ class RecommendationControlsTest {
         hide.performSemanticsAction(SemanticsActions.RequestFocus)
         hide.performKeyInput { pressKey(Key.Enter) }
         compose.onNodeWithText("Undo").assertIsFocused().performKeyInput { pressKey(Key.Enter) }
-        hide.performClick()
-        compose.onNodeWithText("Done").performClick()
-        compose.onNodeWithText("Hidden recommendations", substring = true).performClick()
+        hide.performSemanticsAction(SemanticsActions.RequestFocus)
+        hide.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        val done = compose.onNodeWithText("Done")
+        done.performSemanticsAction(SemanticsActions.RequestFocus)
+        done.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        val hidden = compose.onNodeWithText("Hidden recommendations", substring = true)
+        hidden.performSemanticsAction(SemanticsActions.RequestFocus)
+        hidden.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
         compose.onNodeWithText("Moonrise", substring = true).assertIsDisplayed()
         compose.runOnIdle { live.value = false }
         compose.onNodeWithText("Moonrise", substring = true).assertDoesNotExist()

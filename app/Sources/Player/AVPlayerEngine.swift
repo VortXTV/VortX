@@ -925,7 +925,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // offset. `externalSubActive` is true while an external overlay sub is showing; when it is, any AVPlayer-native
     // legible track is deselected to avoid double subtitles.
     private let subtitleRenderer = SubtitleCueRenderer()
-    private weak var subtitleOverlay: SubtitleOverlayView?
+    private(set) weak var subtitleOverlay: SubtitleOverlayView?
     private var nativeSubtitleOverlayBridge: AVNativeSubtitleOverlayBridge?
     private var externalSubActive = false
     /// Supersedes delayed native-legible settlement reads after a newer subtitle intent or item lifecycle.
@@ -4360,6 +4360,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 self.refreshSelectionTracks(for: item)
             }
         }
+    }
+
+    var readingCaptionText: String? {
+        guard alignedSubtitlePublication?.isRevoked != true,
+              externalSubActive ? externalSubtitlePermit?() != false : nativeSubtitleOverlayBridge != nil else { return nil }
+        return subtitleOverlay?.readingCaptionText
     }
 
     /// The overlay host (in `AVPlayerEngineView`) installs its subtitle overlay here so the engine can push the

@@ -649,6 +649,20 @@ async fn mpv_replay_position(session_id: String) -> Result<player::replay::Posit
         .map_err(|_| "replay position unavailable".to_owned())?
 }
 
+#[tauri::command]
+async fn mpv_set_scene_ranges(
+    session_id: String,
+    revision: u64,
+    duration_ms: u64,
+    ranges: Vec<player::replay::scene::Range>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        player::replay::scene::set(&session_id, revision, duration_ms, ranges)
+    })
+    .await
+    .map_err(|_| "scene controls unavailable".to_owned())?
+}
+
 /// Stop playback and close the parked supervisor pipe; its direct mpv target is killed and reaped.
 #[tauri::command]
 fn mpv_stop() {
@@ -756,7 +770,8 @@ pub fn run() {
             mpv_status,
             mpv_set_replay_range,
             mpv_step_frame,
-            mpv_replay_position
+            mpv_replay_position,
+            mpv_set_scene_ranges
         ])
         .build(tauri::generate_context!())
         .expect("error while running the VortX desktop app")

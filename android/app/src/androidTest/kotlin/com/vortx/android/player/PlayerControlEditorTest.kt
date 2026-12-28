@@ -143,9 +143,17 @@ class PlayerControlEditorTest {
         mount()
         icon(R.string.player_controls_audio).performClick()
         compose.onNodeWithText("Audio Settings").performScrollTo().performClick()
-        compose.onNode(hasContentDescription(context.getString(R.string.player_close_back)) and
-            hasAnySibling(hasText("Audio Settings"))).performClick()
-        compose.runOnIdle { assertEquals(ControlSheet.AUDIO, sheet.value) }
+        compose.runOnIdle {
+            assertEquals(ControlSheet.AUDIO_SETTINGS, sheet.value)
+            assertEquals(ControlSheet.AUDIO, sheet.page.parent?.sheet)
+        }
+        val arrow = compose.onNode(hasContentDescription(context.getString(R.string.player_close_back)) and
+            hasAnySibling(hasText("Audio Settings")))
+        arrow.assertIsDisplayed().assertHasClickAction().performTouchInput { click() }
+        compose.runOnIdle {
+            assertEquals(ControlSheet.AUDIO, sheet.value)
+            assertEquals(ControlSheet.AUDIO_SETTINGS, sheet.page.restore)
+        }
         compose.onNodeWithText("Audio Settings").performScrollTo().performClick()
         compose.waitForIdle()
         val remote = InstrumentationRegistry.getInstrumentation()

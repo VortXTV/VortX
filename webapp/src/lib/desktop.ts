@@ -1,4 +1,5 @@
 import { DIMENSION, HEIGHT, isHeight } from "./releaseHeights";
+import type { SceneRange } from "./sceneMenu";
 import type { Stream, Video } from "./types";
 
 // The VortX desktop shell bridge. The desktop app (Tauri) loads this same web client and adds the two
@@ -46,7 +47,7 @@ const LOOPBACK_BASE = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
 const REQUIRED = ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"] as const;
 type Server = {
   base: string; invoke: Invoke; versioned: boolean;
-  replay?: { range: boolean; frame: boolean };
+  replay?: { range: boolean; frame: boolean; scenes: boolean };
 };
 let server: Server | undefined;
 let discovery = 0;
@@ -117,7 +118,8 @@ export async function primeTorrentServer(startup?: AbortSignal): Promise<boolean
       // Replay is optional on contract 1. A legacy or partially upgraded shell keeps its ordinary controls.
       const methods = (reply as { methods?: unknown }).methods;
       const replay = Array.isArray(methods) && methods.includes("mpv_replay_position") ?
-        { range: methods.includes("mpv_set_replay_range"), frame: methods.includes("mpv_step_frame") } : undefined;
+        { range: methods.includes("mpv_set_replay_range"), frame: methods.includes("mpv_step_frame"),
+          scenes: methods.includes("mpv_set_scene_ranges") } : undefined;
       server = { base, invoke, versioned: typeof reply !== "string", replay };
       return true;
     }
@@ -568,7 +570,7 @@ export function captureNativePlayback(): (phase?: "afterStop") => boolean {
  *  or adapt the coarse Continue Watching clock into a frame or repeat operation. */
 export function captureNativeReplay() {
   const owner = activeServer, sessionId = activeSession;
-  if (!owner?.versioned || !sessionId || !owner.replay || !(owner.replay.range || owner.replay.frame) ||
+  if (!owner?.versioned || !sessionId || !owner.replay || !(owner.replay.range || owner.replay.frame || owner.replay.scenes) ||
       !nativePlaybackActive()) return;
   const current = captureNativePlayback();
   const position = async () => {
@@ -602,7 +604,20 @@ export function captureNativeReplay() {
       return current();
     } catch { return false; }
   } : undefined;
-  return { position, range, step };
+  let revision = 0;
+  const scenes = owner.replay.scenes ? async (ranges: SceneRange[], durationMs: number) => {
+    if (!current() || !Number.isSafeInteger(durationMs) || durationMs < 0 || durationMs > 604800000 ||
+        ranges.length > 100 || ranges.some((r, i) => !["warn", "mute", "skip"].includes(r.kind) ||
+          !Number.isSafeInteger(r.startMs) || !Number.isSafeInteger(r.endMs) || r.startMs < (i ? ranges[i - 1].endMs : 0) ||
+          r.endMs - r.startMs < 1000 || r.endMs > durationMs)) return false;
+    const request = ++revision;
+    try {
+      await owner.invoke("mpv_set_scene_ranges", { sessionId, revision: request, durationMs,
+        ranges: ranges.map(({ startMs, endMs, kind }) => ({ startMs, endMs, kind })) });
+      return current() && request === revision;
+    } catch { return false; }
+  } : undefined;
+  return { position, range, step, scenes };
 }
 
 /** Legacy shells can drive the time label but cannot prove which file reported the position. */

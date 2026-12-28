@@ -6,6 +6,8 @@ import { mountActionBar, playerPanelBack } from "./playerActions";
 import { playbackChoices } from "./playbackChoices";
 import { viewerLocal } from "./viewerLocal";
 import { infoKey, openInfo } from "./playbackInfo";
+import { nativeSeasonFiles } from "./nativeSeasonFiles";
+import { nativeScenes } from "./nativeScenes";
 import { nativeReplay } from "./nativeReplay";
 import { decoderCategory, nativeInfo } from "./nativePlaybackInfo";
 import { mountPlaybackProblem } from "./playbackProblem";
@@ -95,6 +97,8 @@ let browser: ReturnType<typeof mountPlayerBrowser> | undefined;
 let info: ReturnType<typeof openInfo> | undefined;
 let controlsMenu: ReturnType<typeof nativeControlsMenu> | undefined;
 let replay: ReturnType<typeof nativeReplay> | undefined;
+let seasonFiles: ReturnType<typeof nativeSeasonFiles> | undefined;
+let scenes: ReturnType<typeof nativeScenes>;
 let problem: ReturnType<typeof mountPlaybackProblem>;
 let dismissAdvisory: (() => boolean) | undefined;
 
@@ -107,6 +111,8 @@ export function retireNativeProblem() {
 const panelOpen = () => problem?.panel() || controlsMenu?.active() || info || browser?.panel();
 
 export function dismissNativeBrowser() {
+  const dialog = seasonFiles?.dialog();
+  if (dialog) { dialog.back(); return true; }
   if (problem?.back()) return true;
   if (info) { info.back(); return true; }
   return controlsMenu?.dismiss() || browser?.back() || !!dismissAdvisory?.();
@@ -182,6 +188,7 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
     if (!current()) return;
     menu.hidden = false;
     replay?.refresh();
+    scenes?.refresh();
     actions.more.setAttribute("aria-expanded", "true");
     revealChrome(host);
     const buttons = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled])")).filter(button => !button.closest("[hidden]"));
@@ -206,7 +213,7 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
   }
   const navigate = (direction: number, repeat: boolean, wrap = false) => {
     const root = menu.hidden ? actions.panel : menu;
-    const items = Array.from(root.querySelectorAll<HTMLButtonElement>("button:not([disabled])")).filter(item => !item.closest("[hidden]"));
+    const items = Array.from(root.querySelectorAll<HTMLElement>("button:not([disabled]), input[data-scene]")).filter(item => !item.closest("[hidden]"));
     const i = items.findIndex(button => button === document.activeElement);
     if (i < 0) items[0]?.focus();
     else if (direction) items[wrap ? (i + direction + items.length) % items.length : i + direction]?.focus();
@@ -328,6 +335,10 @@ function teardown(keepProblem = false): void {
   if (!keepProblem) retireNativeProblem();
   replay?.dispose();
   replay = undefined;
+  seasonFiles?.dispose();
+  seasonFiles = undefined;
+  scenes?.dispose();
+  scenes = undefined;
   controlsMenu?.close(false);
   controlsMenu = undefined;
   info?.dismiss(false);
@@ -386,6 +397,7 @@ async function togglePause(host: HTMLElement, current: () => boolean): Promise<v
   await setNativePaused(paused);
   if (!current()) return;
   replay?.refresh();
+  seasonFiles?.refresh();
   const button = host.querySelector<HTMLButtonElement>('[data-native-action="pause"]');
   if (button) {
     button.textContent = paused ? "Play" : "Pause";
@@ -484,7 +496,10 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     globalThis.removeEventListener?.("pagehide", cancel);
   };
   keyHandler = (event: KeyboardEvent) => {
-    if (!mounted() || event.defaultPrevented || editingKey(event)) return;
+    if (!mounted() || event.defaultPrevented) return;
+    const field = event.target instanceof HTMLElement && event.target.matches("input[data-scene]") &&
+      !event.isComposing && ["ArrowUp", "ArrowDown", "Tab", "Escape", "GoBack"].includes(event.key);
+    if (editingKey(event) && !field) return;
     if (event.repeat && (event.key === "Escape" || event.code === "Escape")) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -587,7 +602,9 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const advanceTo = (start: (current: () => boolean) => void) => {
     if (!canAdvance()) return;
     requestedNext = true;
+    seasonFiles?.dispose();
     replay?.dispose();
+    scenes?.dispose();
     controlsMenu?.close(false);
     info?.dismiss(false);
     start(current);
@@ -619,8 +636,12 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     transferTime = undefined;
     previousSample = undefined;
     seeksPending++;
+    seasonFiles?.setSeeking(true);
     problem?.sample();
-    try { return await action(); } finally { seeksPending--; }
+    try { return await action(); } finally {
+      seeksPending--;
+      if (!seeksPending && canControl()) seasonFiles?.setSeeking(false);
+    }
   };
   const seekBy = (seconds: number) => {
     if (!canControl()) return;
@@ -715,7 +736,19 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   if (tools && item) replay = nativeReplay(host.querySelector<HTMLElement>(".pa-native")!, tools,
     () => canControl() && !!replayViewer?.current() && !options.live && item === options.item && item.id === replayId &&
       item.type === replayType && item.resumeId === replayEpisode, !!options.onNextEpisode, move);
+  if (tools?.scenes && item && (replayType === "movie" || (replayType === "series" && replayEpisode && replayEpisode !== replayId))) {
+    scenes = nativeScenes(host.querySelector<HTMLElement>(".pa-native")!, tools,
+      [replayType, item.id, replayEpisode ?? item.id, file.infoHash, file.fileIdx],
+      () => canControl() && !!replayViewer?.current() && !options.live && item === options.item &&
+        item.id === replayId && item.type === replayType && item.resumeId === replayEpisode);
+  }
   const browse = options.browse;
+  const scope = browse?.seasonFiles, n = browse?.episode?.episode;
+  if (tools && scope && item && n !== undefined && browse?.episode?.season === scope.season &&
+      browse.episode.id === item.resumeId && scope.matches(item, n)) {
+    seasonFiles = nativeSeasonFiles(host, scope, n, tools, () => canControl() && !options.live &&
+      item === options.item && item.id === replayId && item.resumeId === replayEpisode && scope.matches(item, n));
+  }
   if (browse) browser = mountPlayerBrowser(host, {
     ...browse,
     play: video => advanceTo(alive => browse.play(video, alive)),
@@ -729,7 +762,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
 
   if (options.canControl) gamepadHandler = ({ action, repeat, multiplier }) => {
     if (!canControl() || document.hidden || (isTypingTarget(document.activeElement) &&
-        !browser?.panel()?.contains(document.activeElement))) return false;
+        !document.activeElement?.matches("input[data-scene]") && !browser?.panel()?.contains(document.activeElement))) return false;
+    if (seasonFiles?.dialog()?.gamepad({ action, repeat })) return true;
     if (problem?.gamepad(action, repeat)) return true;
     if (info) return info.gamepad(action, repeat);
     if (browser?.panel()) return browser.gamepad({ action, repeat });
@@ -774,7 +808,9 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (current() && (requestedNext || options.canControl?.() !== false)) return true;
     retired = true;
     dismissAdvisory?.();
+    seasonFiles?.dispose();
     replay?.dispose();
+    scenes?.dispose();
     retireNativeProblem();
     controlsMenu?.close(false);
     info?.dismiss(false);
@@ -798,6 +834,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       advisory = undefined;
     }
     replay?.progress(progress);
+    scenes?.progress(progress.durationMs);
     transferTime = position.seconds;
     coverage?.sample(position.seconds, position.duration);
     problem?.sample(true);

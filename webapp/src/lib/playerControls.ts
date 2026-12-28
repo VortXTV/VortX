@@ -24,10 +24,13 @@ import { onSessionAuthority } from "./vault";
 import { onProfilesChange } from "./profiles";
 import { savedMoments, type MomentSource } from "./savedMoments";
 import { playbackChoices } from "./playbackChoices";
+import { openSeasonFiles } from "./seasonFilesView";
 import { viewerLocal, viewerStorageChanged } from "./viewerLocal";
 import { autoSkipKindSetting } from "./autoSkipKinds";
 import { captionEditor, captionRows, sample } from "./captionStyle";
+import { maskSceneText, mountSceneCare, sceneMuted } from "./sceneCare";
 import { mountCaptions } from "./captionRenderer";
+import { mountReading } from "./captionReading";
 import { captureLegacyTarget, hasRtl, repairLegacyCaptions } from "./legacyCaptions";
 import {
   advanceAutoSkip,
@@ -128,6 +131,7 @@ interface OfferedSubtitle {
 export interface PlayerControlsCtx {
   dismissAdvisory?: () => boolean;
   replay?: ReplaySource;
+  scene?: { identity: readonly (string | number | null)[]; maySkip(start: number, end: number): boolean };
   privatePlayback?: boolean;
   browse?: PlayerBrowse;
   address?: string;
@@ -179,6 +183,8 @@ export interface PlayerControlsCtx {
   onTimingAction?: (action: TimingAction) => boolean;
   /** A subtitle file the viewer picked or dropped on the player, unread. Absent: no "Add subtitle file". */
   onSubtitleFile?: (file: File) => void;
+  onSeasonFilesChanged?: (episodes: readonly number[]) => void;
+  onSeasonPreferencesChanged?: () => void;
 }
 
 export interface PlayerController {
@@ -574,16 +580,19 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       // Persist the user's real intent, NOT an autoplay auto-mute: while auto-muted, save muted:false so the
       // next session starts sound-on (the tap-to-unmute path still restores audio this session). A genuine
       // user mute (mute button / volume 0) has autoMuted === false and is remembered as before.
-      localStorage.setItem(VOL_KEY, JSON.stringify({ volume: video.volume, muted: autoMuted ? false : video.muted }));
+      localStorage.setItem(VOL_KEY, JSON.stringify({ volume: video.volume, muted: autoMuted || sceneMuted(video) ? false : video.muted }));
     } catch {
       /* best-effort */
     }
   };
   $("pl-mute")!.addEventListener("click", () => {
-    if (ownsVideo()) video.muted = !video.muted;
+    if (!ownsVideo()) return;
+    scenes?.manualMute();
+    video.muted = !video.muted;
   });
   volSlider.addEventListener("input", () => {
     if (!ownsVideo()) return;
+    scenes?.manualMute();
     video.volume = Number(volSlider.value);
     video.muted = video.volume === 0;
   });
@@ -657,6 +666,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const renderer = mountCaptions(video, stage, captions, () => {
     if (openMenu === "subs") buildSubsMenu();
   });
+  const reading = mountReading(video, stage, subsMenu, {
+    mask: text => maskSceneText(video, text),
+    privatePlayback: ctx.privatePlayback, current: ownsVideo, look: captions.look,
+    redraw: () => { if (!disposed && openMenu === "subs") buildSubsMenu(); },
+  });
   const captionPolicy = (s: ReturnType<typeof getSettings>) =>
     JSON.stringify([s.subtitlesMode, s.subtitleLang, s.subtitleFallbackLang, s.subOnlyPreferred]);
   let previousPolicy = ctx.replay && captionPolicy(getSettings());
@@ -664,11 +678,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (ctx.replay && previousPolicy !== captionPolicy(settings)) {
       previousPolicy = captionPolicy(settings);
       ctx.replay.captions.cancel();
+      ctx.onSeasonPreferencesChanged?.();
       replay?.refresh();
     }
     if (!settings.verticalSwipes && !touchVolume.hidden) endHold();
     touchVolume.hidden = !settings.verticalSwipes;
     renderer.refresh();
+    reading?.style();
     renderTime();
     renderClock();
     scheduleClockTick();
@@ -980,11 +996,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const linked = () => ctx.live && ownsVideo() ? ctx.liveAlternatives?.() ?? [] : [];
   // Only the currently open surface owns a route back. A dismissal, selection or replacement drops it.
   let menuBack: (() => void) | undefined;
+  let seasonDialog: ReturnType<typeof openSeasonFiles>;
   const canReturn = () => ownsVideo() && !document.hidden && !sourceRetired && !stillWatching.isPrompting() &&
     (!actionViewer || actionViewer.current());
   const closeMenus = (restoreFocus = true) => {
     const restore = restoreFocus && openMenu === "subs" && subtitleInvoker() === actions.more;
     menuBack = undefined;
+    seasonDialog?.dispose();
     info?.dismiss(false);
     settingsMenu.hidden = true;
     actions.panel.hidden = true;
@@ -998,6 +1016,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const wasOpen = openMenu !== null;
     openMenu = null;
     timing.menuClosed();
+    reading?.close();
     if (restore) actions.more.focus();
     if (wasOpen) show();
   };
@@ -1200,6 +1219,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const buildSubsMenu = () => {
     const focused = focusedItem(subsMenu);
+    const panel = reading?.panel();
+    if (panel) {
+      subsMenu.innerHTML = panel;
+      refocus(subsMenu, focused);
+      return;
+    }
     if (timing.view() !== "main") {
       // A Timing view (the frame rate list or the line picker) is drawn in place of the menu's main list.
       subsMenu.innerHTML = timing.viewMarkup();
@@ -1266,12 +1291,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       { label: "Off", value: "outline", active: !background },
     ];
     // "Add subtitle file" ends the subtitle list, whether or not this source has subtitles.
+    const seasonFiles = ctx.onSeasonFilesChanged && ctx.browse?.seasonFiles?.current() ?
+      '<button type="button" role="menuitem" class="pl-menu-item" aria-haspopup="dialog" data-action="player-season-files">' +
+      "Season " + ctx.browse.seasonFiles.season + " subtitles</button>" : "";
     const addFile = ctx.onSubtitleFile
       ? `<button class="pl-menu-item" role="menuitem" data-action="player-subtitle-file">${escapeHtml(TIMING_COPY.R_ADD_FILE)}</button>`
       : "";
     subsMenu.innerHTML =
-      `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${series}${rows}${offered}${tracks.length || offeredFiles.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
-      legacy + timing.groupMarkup(anyShowing) +
+      `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${series}${rows}${offered}${tracks.length || offeredFiles.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${seasonFiles}${addFile}` +
+      (reading?.launcher() ?? "") + legacy + timing.groupMarkup(anyShowing) +
       (ctx.privatePlayback ? explanation("Private playback uses your saved subtitle style. Timing changes stay in this player.") :
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
@@ -1305,6 +1333,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     restoreFocus: () => subtitleInvoker().focus(),
   });
   const trackChanged = () => {
+    reading?.admission();
     if (disposed || (!repair && openMenu !== "subs")) return;
     timing.sync();
     if (openMenu === "subs") buildSubsMenu();
@@ -1332,6 +1361,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       const quick = shortcut && stage.querySelector<HTMLElement>(`[data-quick="${shortcut}"]`);
       (quick && !quick.closest("[hidden], [disabled]") ? quick : actions.more).focus();
     });
+    scenes?.refresh();
     replay?.refresh();
     actions.more.setAttribute("aria-expanded", "true");
     show();
@@ -1390,7 +1420,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!menu || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return false;
     if (e.target instanceof HTMLElement && typeof e.target.matches === "function" && e.target.matches("input[type=range]")) return false;
     const direction = e.key === "ArrowDown" ? 1 : -1;
-    const items = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled])")).filter(item => !item.closest("[hidden]"));
+    const items = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled]), input[data-scene]")).filter(item => !item.closest("[hidden]"));
     if (items.length === 0) return false;
     const at = items.findIndex((item) => item === document.activeElement);
     const next = at < 0 ? (direction > 0 ? 0 : items.length - 1) : at + direction;
@@ -1429,6 +1459,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       restore: () => { actions.more.focus({ preventScroll: true }); show(); },
     });
   const dismissSurface = (): boolean => {
+    if (seasonDialog) { seasonDialog.back(); return true; }
     if (problem?.back()) return true;
     if (info) { info.back(); return true; }
     if (browser?.back()) return true;
@@ -1444,6 +1475,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       closeMenus(false);
       return true;
     }
+    if (openMenu === "subs" && reading?.back()) return true;
     if (timing.escape()) return true;
     if (!openMenu) return dismissUpcoming("back") || cancelCountdown() || !!ctx.dismissAdvisory?.();
     if (actions.dismissEditor()) return true;
@@ -1458,7 +1490,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // listener; stopPropagation() alone does not prevent another listener on the same target from closing the
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
-    if (e.defaultPrevented || editingKey(e)) return;
+    if (e.defaultPrevented) return;
+    const field = e.target instanceof HTMLElement && e.target.matches("input[data-scene]") &&
+      !e.isComposing && ["ArrowUp", "ArrowDown", "Escape"].includes(e.key) && settingsMenu.contains(e.target);
+    if (editingKey(e) && !field) return;
     if (panelOpen() && playerPanelBack(e)) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -1538,10 +1573,16 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     // Any key the remote layer has not already handled shows the bar and restarts the wait before it hides.
     show();
+    if (openMenu === "subs" && e.repeat && (e.key === "Enter" || e.key === " ") &&
+        e.target instanceof HTMLElement && subsMenu.contains(e.target) && e.target.dataset.action === "player-reading") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
     // Removal restores focus to Save. A held remote button must not activate that new target.
     if (openMenu === "settings" && e.repeat && (e.key === "Enter" || e.key === " ") &&
         e.target instanceof HTMLElement && settingsMenu.contains(e.target) &&
-        (e.target.dataset.action?.startsWith("player-moment-") || e.target.dataset.action === "player-live-alternative" || e.target.hasAttribute("data-replay"))) {
+        (e.target.dataset.action?.startsWith("player-moment-") || e.target.dataset.action === "player-live-alternative" || e.target.hasAttribute("data-replay") || e.target.hasAttribute("data-scene"))) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
@@ -1630,6 +1671,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       buildSettingsMenu();
     } else if (action === "player-speed") {
       if (openMenu === "settings" && settingsMenu.contains(btn) && !btn.hasAttribute("disabled")) chooseSpeed(value);
+    } else if (action === "player-reading") {
+      if (openMenu === "subs" && subsMenu.contains(btn) && !btn.hasAttribute("disabled")) reading?.click(value);
     } else if (action === "player-legacy-rtl") {
       if (disposed || openMenu !== "subs" || !subsMenu.contains(btn)) return;
       const active = timingSnapshot()?.active;
@@ -1673,6 +1716,20 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       } else ctx.onSelectSubtitle(track);
       checkZoomOutput();
       closeMenus();
+    } else if (action === "player-season-files") {
+      const scope = ctx.browse?.seasonFiles;
+      if (!scope || !ctx.onSeasonFilesChanged || !subsMenu.contains(btn) || seasonDialog) return;
+      seasonDialog = openSeasonFiles(stage, scope, {
+        current: () => !disposed && openMenu === "subs" && ownsVideo(),
+        changed: ctx.onSeasonFilesChanged,
+        closed(restore) {
+          seasonDialog = undefined;
+          if (restore && !disposed && openMenu === "subs") {
+            buildSubsMenu();
+            subsMenu.querySelector<HTMLElement>('[data-action="player-season-files"]')?.focus();
+          }
+        },
+      });
     } else if (action === "player-subtitle-file") {
       closeMenus();
       subtitleFileInput?.click();
@@ -1698,6 +1755,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       else if (action === "player-subbg") captions.individual({ subtitleEdge: value === "box" ? "box" : "outline" });
       else captions.edit(value);
       renderer.refresh();
+      reading?.style();
       buildSubsMenu();
     }
   });
@@ -1721,8 +1779,24 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const onFileDrop = (e: DragEvent) => {
     if (!carriesFiles(e)) return;
     e.preventDefault();
-    const file = e.dataTransfer?.files?.[0];
-    if (file) ctx.onSubtitleFile?.(file);
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 1 && ctx.onSeasonFilesChanged) {
+      if (!ownsVideo() || document.hidden || stillWatching.isPrompting() || browser?.panel() || problem?.panel()) return;
+      if (openMenu !== "subs") $("pl-subs-btn")?.click();
+      if (!seasonDialog && openMenu === "subs" && ctx.browse?.seasonFiles?.current()) {
+        // Reading and timing replace the list. Restore its launcher so Back
+        // from the import review returns to the actual subtitle selection.
+        if (reading?.panel() || timing.view() !== "main") {
+          reading?.close();
+          timing.menuClosed();
+          buildSubsMenu();
+        }
+        subsMenu.querySelector<HTMLElement>('[data-action="player-season-files"]')?.click();
+      }
+      void seasonDialog?.picked(files);
+      return;
+    }
+    if (files?.[0] && !seasonDialog) ctx.onSubtitleFile?.(files[0]);
   };
   if (ctx.onSubtitleFile) {
     subtitleFileInput?.addEventListener("change", onSubtitleFilePicked);
@@ -1993,6 +2067,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       "loadeddata", "ended", "emptied", "loadstart", "error"]) onMedia(event, refreshReplay);
     for (const event of replayTrackEvents) video.textTracks?.addEventListener?.(event, refreshReplay);
   }
+  const scenes = ctx.scene && ctx.replay && !ctx.privatePlayback && !ctx.live ?
+    mountSceneCare(video, settingsMenu, ctx.scene.identity, {
+      current: () => !replayRetired && mounted() && onDemand() && !!ctx.replay?.current(),
+      automatic: () => previewTime === null && scrubPointer === null && !pinch && !holdFrom && !openMenu &&
+        !browser?.panel() && !info && !problem?.panel() && !stillWatching.isPrompting() && !timing.earOpen(),
+      maySkip: (start, end) => !replay?.busy() && !activeSeg && !promptSeg && ctx.autoAdvance?.status() !== "stay" &&
+        !(ctx.hasNextEpisode && video.duration > NEAR_CREDITS_REMAINING_SECONDS && nearCredits(end, video.duration)) &&
+        !!ctx.scene?.maySkip(start, end),
+    }) : undefined;
   const checkZoomOutput = () => {
     if ((pinch || zoom !== 1) && (!zoomOutput.local() || !captionPlaneClear())) resetZoom();
   };
@@ -2351,6 +2434,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     refreshSpeed();
   };
   const refreshViewer = (event: StorageEvent) => {
+    reading?.storage(event);
     if (skipViewer && event.key === skipViewer.key && ownsVideo()) {
       // A roster rename retires old controls. Only the original account, profile and binding may refresh this play.
       const updated = readSkip();
@@ -2430,9 +2514,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const gamepadTarget = () => {
     if (disposed || !stage.isConnected || video.isConnected === false || document.hidden ||
         previewTime !== null || scrubPointer !== null || holdFrom || pinch || heldRate !== null) return null;
+    if (seasonDialog) return seasonDialog.panel;
     if (stillDialog && !stillDialog.hidden) return stillDialog;
     if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]') &&
-        !browser?.panel()?.contains(document.activeElement)) return null;
+        !document.activeElement?.matches("input[data-scene]") && !browser?.panel()?.contains(document.activeElement)) return null;
     if (problem?.panel()) return problem.panel()!;
     if (info) return info.panel;
     if (!actions.panel.hidden) return actions.panel;
@@ -2440,7 +2525,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (browser?.panel()) return browser.panel();
     return openMenu === "subs" ? subsMenu : openMenu === "settings" ? settingsMenu : stage;
   };
-  const gamepadButtons = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement>("button")).filter(btn =>
+  const gamepadButtons = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input[data-scene]")).filter(btn =>
     !btn.disabled && !btn.hasAttribute("disabled") && !btn.closest("[hidden]") &&
     !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,[data-action="player-subtitle-file"]') &&
     (onDemand() || !btn.matches("#pl-ff,#pl-rew,#pl-next")) && btn.getBoundingClientRect().width > 0);
@@ -2448,6 +2533,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const gamepad = ({ action, multiplier, repeat }: ControllerInputEvent): boolean => {
     const root = gamepadTarget();
     if (!root || !(ctx.canSeek?.() ?? true)) return false;
+    if (seasonDialog) return seasonDialog.gamepad({ action, repeat });
     if (problem?.gamepad(action, repeat)) return true;
     if (info) return info.gamepad(action, repeat);
     if (browser?.panel()) return browser.gamepad({ action, repeat });
@@ -2553,6 +2639,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       replay?.refresh();
       timing.sync();
       renderer.refresh();
+      reading?.refresh();
       if (openMenu === "subs") buildSubsMenu();
     },
     setAutoMuted(on: boolean) {
@@ -2574,6 +2661,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     dismissSurface,
     setTimingStatus(text: string) {
       timing.setStatus(text);
+      reading?.refresh();
     },
     notice(message: string) {
       showNotice(message);
@@ -2616,6 +2704,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       document.removeEventListener("keydown", noteStillHere);
       endHold();
       resetZoom();
+      scenes?.dispose();
       replay?.dispose();
       for (const event of replayTrackEvents) video.textTracks?.removeEventListener?.(event, refreshReplay);
       zoomOutput.dispose();
@@ -2636,12 +2725,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       frames?.dispose();
       frameSave?.dispose();
       renderer.dispose();
+      reading?.dispose();
       window.removeEventListener?.("vortx:addons-changed", checkSource);
       window.removeEventListener?.("vortx:profile-changed", checkSource);
       if (hideActiveControls === hideNow) hideActiveControls = null;
       stage.removeEventListener("wheel", onWheel);
       hideTimingNotice();
       document.removeEventListener("keydown", onDocKeydown, true);
+      seasonDialog?.dispose();
       subtitleFileInput?.removeEventListener("change", onSubtitleFilePicked);
       host.removeEventListener("dragover", onFileDragOver);
       host.removeEventListener("drop", onFileDrop);

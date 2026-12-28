@@ -126,7 +126,7 @@ internal fun media3TrackDisposition(type: Int, roles: Int, selection: Int) = Tra
 /// negotiates Atmos/E-AC3-JOC/TrueHD passthrough against the device's AudioCapabilities. That is exactly
 /// why the router sends DV/Atmos here.
 @UnstableApi
-class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer {
+class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput {
 
     private val appContext = context.applicationContext
 
@@ -199,6 +199,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         val capture: Media3EmbeddedReferenceCapture?,
         val sourceLoad: Any,
         val rawPresentation: SubtitleCuePresentation,
+        val language: String,
         /** The cues as delivered, with their text. */
         val cues: List<TimedCue>,
         val permitsUse: () -> Boolean,
@@ -226,6 +227,20 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     override val subtitleTimingEvents: SharedFlow<PlayerSubtitleTimingEvent> = timingEvents.asSharedFlow()
     private val ownedSubtitleClock = SubtitleReferencePresentation.Clock()
     private var ownedSubtitleView: SubtitleView? = null
+    private var drawnCues: List<Cue> = emptyList()
+
+    override suspend fun readingText(selection: PlayerSubtitleSelection): String? {
+        if (!isSubtitleSelectionCurrent(selection) || player.isPlayingAd) return null
+        val owned = ownedSubtitle
+        return when {
+            owned != null -> if (acceptsReadingLanguage(owned.language) && ownsSubtitle(owned))
+                drawnCues.readingText() else null
+            state.value.subtitleTracks.any { it.selected && !acceptsReadingLanguage(it.lang) } -> null
+            !player.currentTracks.isTypeSelected(C.TRACK_TYPE_TEXT) -> null
+            else -> player.currentCues.cues.readingText()
+        }
+    }
+
     private val ownedSubtitleTicker = object : Runnable {
         override fun run() {
             val owned = ownedSubtitle ?: return
@@ -242,7 +257,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             val update = ownedSubtitleClock.sample(owned.presentation, player.currentPosition.coerceAtLeast(0L), overlayDelayMs)
             if (update.changed) {
                 updateCaptionClearance(update.cues, owned = true)
-                ownedSubtitleView?.setCues(update.cues)
+                drawnCues = update.cues
+                ownedSubtitleView?.setCues(maskSceneCues(update.cues, sceneMask))
             }
             mainHandler.postDelayed(this, 50L)
         }
@@ -312,7 +328,10 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) = publish()
-        override fun onCues(cueGroup: CueGroup) = updateCaptionClearance(cueGroup.cues, owned = false)
+        override fun onCues(cueGroup: CueGroup) {
+            updateCaptionClearance(cueGroup.cues, owned = false)
+            if (sceneMask != null && ownedSubtitle == null) showSceneCues(cueGroup.cues)
+        }
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = publish()
         override fun onTracksChanged(tracks: Tracks) {
             selectPendingSidecar()
@@ -869,6 +888,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                      conversion: JellyfinVideoRoute? = null) {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
         if (conversion != null && (playable.playbackLease as? MediaServerPlayback)?.ownsConversion(conversion) != true) return
+        sceneSound.release()
+        sceneMask = null
         replayCaption.end()
         clearServerVideoOverride()
         compatibleVideo?.close()
@@ -1455,7 +1476,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         replayCaption.end()
         retireOwnedSubtitle()
         pendingSidecar = null
-        val owned = OwnedSubtitle(request, capture, sourceLoad, presentation, cues,
+        val owned = OwnedSubtitle(request, capture, sourceLoad, presentation, language, cues,
             streamDisplay ?: permitsUse)
         owned.delayWritten = overlayDelayMs != 0L
         ownedSubtitle = owned
@@ -1566,9 +1587,11 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         ownedSubtitle = null
         ownedSubtitleClock.reset()
         mainHandler.removeCallbacks(ownedSubtitleTicker)
+        drawnCues = emptyList()
         ownedSubtitleView?.setCues(emptyList())
         ownedSubtitleView?.visibility = View.GONE
         playerView?.subtitleView?.visibility = View.VISIBLE
+        if (sceneMask != null && !subtitleReleased) showSceneCues(player.currentCues.cues)
     }
 
     private class EmbeddedTrack(
@@ -1757,13 +1780,55 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     /// works wherever Media3 actually delivers chapters.
     override fun chapters(): List<PlayerChapter> = chapterStore.sortedBy { it.startMs }
 
+    private val sceneSound = SceneSound()
+    private var sceneMask: SceneWords? = null
+
+    override fun sceneMute(load: Long): (() -> Unit)? {
+        if (!canReplay(load) || muteState.muted) return null
+        val previous = player.volume.takeIf { it > 0f } ?: return null
+        return sceneSound.take(
+            start = {
+                player.volume = 0f
+                player.volume == 0f
+            },
+            restore = { if (!subtitleReleased && !muteState.muted && player.volume == 0f) player.volume = previous },
+        )
+    }
+
+    override fun sceneWords(load: Long, words: Set<String>): (() -> Unit)? {
+        if (words.isEmpty() || !canReplay(load)) return null
+        val requested = SceneWords(words)
+        sceneMask = requested
+        if (ownedSubtitle != null) redrawOwnedSubtitle() else showSceneCues(player.currentCues.cues)
+        return {
+            if (!subtitleReleased && sceneMask === requested) {
+                sceneMask = null
+                if (ownedSubtitle != null) redrawOwnedSubtitle() else showSceneCues(emptyList())
+            }
+        }
+    }
+
+    // PlayerView also receives the original cues. Hide its subtitle plane while the local plane
+    // presents filtered text, so listener order cannot repaint the original over the replacement.
+    private fun showSceneCues(cues: List<Cue>) {
+        val display = ownedSubtitleView ?: return
+        val filtered = sceneMask != null
+        playerView?.subtitleView?.visibility = if (filtered) View.INVISIBLE else View.VISIBLE
+        display.visibility = if (filtered) View.VISIBLE else View.GONE
+        display.setApplyEmbeddedStyles(false)
+        updateCaptionClearance(cues, owned = true)
+        display.setCues(maskSceneCues(cues, sceneMask))
+    }
+
     override fun setVolume(volume0to100: Double) {
+        sceneSound.release()
         val transition = muteState.withRequestedVolume((volume0to100 / 100.0).toFloat())
         muteState = transition.state
         player.volume = transition.outputVolume
     }
 
     override fun setMuted(muted: Boolean) {
+        sceneSound.release()
         val transition = muteState.transitionTo(muted, player.volume)
         muteState = transition.state
         player.volume = transition.outputVolume
@@ -1815,7 +1880,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         captionStyle = style
         val caption = style.asMedia3Style()
         for (view in views) {
-            view.setApplyEmbeddedStyles(view === ownedSubtitleView)
+            view.setApplyEmbeddedStyles(view === ownedSubtitleView && ownedSubtitle != null)
             view.setStyle(caption)
         }
         placeCaptions()
@@ -1927,6 +1992,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     override fun onEnterForeground() { /* resume is the chrome's choice; keep paused-on-return conservative */ }
 
     override fun release() {
+        sceneSound.release()
+        sceneMask = null
         compatibleVideo?.close()
         compatibleVideo = null
         gain.detach()
@@ -1989,7 +2056,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                     ownedSubtitleClock.reset()
                     mainHandler.removeCallbacks(ownedSubtitleTicker)
                     ownedSubtitleTicker.run()
-                }
+                } else if (sceneMask != null) showSceneCues(player.currentCues.cues)
                 }
             },
             update = { _ ->

@@ -18,6 +18,7 @@ import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.theme.LocalReducedMotion
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.*
@@ -54,6 +55,7 @@ class PlayerBrowserDeviceTest {
         order: PlayerSavedOrder? = null,
         landscape: Boolean = false,
         reducedMotion: Boolean = false,
+        episodeAccess: () -> Any? = { ProfileStore.shared.preparedPlaybackChanges.value },
     ) {
         val detail = if (movie) show.copy(type = MediaType.MOVIE, videos = emptyList()) else show
         var showing by mutableStateOf(true)
@@ -63,6 +65,7 @@ class PlayerBrowserDeviceTest {
                     detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else episodes, extras, emptyMap(),
                     null, true, tv, Color.Yellow, { admitted }, { played = it.id }, { opened = it.id },
                     { closing = true; showing = false }, order, landscape = landscape,
+                    episodeAccess = episodeAccess,
                 )
             }
         }
@@ -279,6 +282,15 @@ class PlayerBrowserDeviceTest {
         compose.onNodeWithText("S2 E1").assertIsDisplayed()
         compose.onNodeWithText("Preview 11 has five words…").assertDoesNotExist()
         compose.runOnIdle { assertNull(played) }
+    }
+
+    @Test fun missingEpisodeAccessBlocksRevealAndFinder() {
+        mount(episodeAccess = { null })
+        compose.onNodeWithText("S2 E1").performClick()
+        compose.onNodeWithText("Preview 11 has five words…").assertDoesNotExist()
+        compose.onNodeWithText("Find episode").performClick()
+        compose.onNode(hasSetTextAction()).assertDoesNotExist()
+        compose.runOnIdle { assertNull(played); assertFalse(closing) }
     }
 
     @Test fun aRevokedOwnerCannotPlayDuringTheExitTransition() {

@@ -2593,6 +2593,111 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
 #pl-menu-subs .caption-choices { padding: 0.25rem; }
 #pl-menu-subs .caption-note { margin-inline: 0.7rem; }
 
+/* A native dialog keeps season-file review above both players and the title page. */
+.season-files {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  margin: auto;
+  width: min(34rem, calc(100vw - 1.75rem));
+  max-height: min(82vh, 44rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: clamp(.75rem, 3vw, 1.35rem);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--elev-focus);
+  text-align: start;
+  text-shadow: none;
+  overflow-wrap: anywhere;
+}
+.season-files::backdrop { background: rgba(0,0,0,.7); }
+.season-files header, .season-files .season-choices {
+  display: flex; align-items: center; justify-content: space-between; gap: .65rem;
+}
+.season-files h2 { font-size: 1.25rem; }
+.season-files h3 { font-size: 1rem; margin: 1rem 0 .4rem; }
+.season-files p { color: var(--muted); line-height: 1.45; margin: .65rem 0; font-size: .9rem; }
+.season-files button {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: .35rem .75rem; width: 100%; min-height: 44px; margin: .3rem 0; padding: .7rem .85rem;
+  color: var(--text); background: var(--surface-2); border: 1px solid var(--hairline);
+  border-radius: var(--radius-chip); text-align: start; font: inherit; cursor: pointer;
+}
+.season-files header button { width: auto; }
+.season-files button span { color: var(--muted); font-size: .88rem; }
+.season-files button:disabled { color: var(--muted); cursor: default; }
+.season-files [data-season-file="save"]:enabled { background: var(--accent-primary); color: var(--on-primary); font-weight: 700; }
+.season-files button:focus-visible, .tv .season-files button:focus, .season-files button:hover:enabled {
+  outline: 3px solid var(--accent-bright); outline-offset: 1px;
+}
+.season-files .season-choices { margin-top: .55rem; }
+.season-files .season-choices button { justify-content: center; flex: 1; }
+.season-native-cue {
+  position: absolute; inset-inline: 6%; bottom: 16%; z-index: 2; pointer-events: none;
+  text-align: center; white-space: pre-line; overflow-wrap: anywhere;
+  font-size: calc(var(--sub-scale, 1) * clamp(1.1rem, 3.7vh, 4rem));
+  font-family: var(--sub-font, system-ui); font-weight: var(--sub-weight, 400); line-height: 1.3;
+  color: var(--sub-color, #fff); text-shadow: var(--sub-shadow, var(--glass-ink));
+}
+.season-native-cue span { background-color: var(--sub-bg, transparent); }
+.season-native-cue[data-position="top"] { top: 12%; bottom: auto; }
+.season-native-cue[data-position="raised"] { bottom: 29%; }
+
+/* The reading layer shares the free row between the two bars. Absolute positioning
+   keeps it out of grid auto-placement even when transport buttons move to that row. */
+.pl-reading {
+  position: absolute;
+  grid-area: 2 / 1 / 3 / 2;
+  top: 0.4rem;
+  left: 5%;
+  right: 5%;
+  width: fit-content;
+  max-width: 90%;
+  margin-inline: auto;
+  z-index: -1;
+  pointer-events: none;
+  color: #fff;
+  background: rgba(8, 11, 17, 0.9);
+  border-radius: 0.4em;
+  padding: 0.15em 0.55em;
+  text-align: center;
+  font-size: calc(clamp(1rem, 2.6vmin, 2.25rem) * var(--reading-scale, 1));
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.pl-reading-low { top: auto; bottom: 0.4rem; }
+.pl-reading > div {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.pl-reading > div:first-child { color: #ffe8a3; font-weight: 600; }
+.pl-reading > div:empty { display: none; }
+.pl-reading-menu { overflow-wrap: anywhere; line-height: 1.4; }
+#pl-menu-subs [data-action="player-reading"] { min-height: 44px; line-height: 1.35; justify-content: center; }
+#pl-menu-subs .pl-reading-menu .pl-menu-h { color: #fff; }
+#pl-menu-subs .pl-reading-menu .pl-menu-status:empty { display: none; }
+#pl-menu-subs .pl-reading-menu .pl-menu-status:not(:empty) {
+  position: sticky;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  padding-block: 0.45rem;
+  border-radius: 0.4rem;
+  color: #fff;
+  background: #171a21;
+}
+#pl-menu-subs .pl-reading-menu .pl-menu-detail { font-size: 0.85rem; }
+@media (max-height: 32rem) {
+  .pl-stage:not(.pl-hidden) .pl-reading { max-height: calc(100% - 0.8rem); overflow: hidden; }
+  .pl-stage.pl-hidden .pl-reading { grid-area: 1 / 1 / -1 / -1; }
+}
+
 video::cue {
   font-weight: var(--sub-weight, 400);
   font-size: calc(var(--sub-scale, 1) * 100%);

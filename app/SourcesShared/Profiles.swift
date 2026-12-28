@@ -668,10 +668,8 @@ final class ProfileStore: ObservableObject {
             DevicePlaybackMemory.purge(profileID: profile.id)
             if case .native(let binding?) = captured {
                 HomeCatalogueStore.shared.purge(account: binding.credential.namespace, profileID: profile.id)
-                #if os(iOS) || os(macOS)
                 DownloadSubtitleFile.removeProfile(profile.id, namespace: binding.credential.namespace,
                                                    in: DownloadSubtitleFile.applicationSupport)
-                #endif
             }
             SourceBadgeChoice.store(nil, profile: badgeKey)
             UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + badgeKey)
@@ -2016,6 +2014,7 @@ final class ProfileStore: ObservableObject {
         SourceBadgeChoice.removeDeleted(deleted, prefix: prefix)
         ContentAdvisoryMemory.removeDeleted(deleted)
         RecommendationFeedback.shared.removeDeleted(deleted)
+        SceneCareAccess.forget(deleted)
         for id in deleted {
             UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + prefix + id)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)

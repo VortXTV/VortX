@@ -36,7 +36,11 @@ struct DownloadSubtitleFile: Equatable, Sendable {
 
     // A sibling of Downloads, which Show in Finder exposes and may point to a shared volume.
     static var applicationSupport: URL {
+        #if os(tvOS)
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        #else
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        #endif
     }
 
     private let root: URL
@@ -50,6 +54,16 @@ struct DownloadSubtitleFile: Equatable, Sendable {
         let folder = Self.folder(namespace, profile, in: root)
         url = folder.appendingPathComponent(download.uuidString + ".caption")
         binding = Self.hash([folder.lastPathComponent, download.uuidString] + media)
+    }
+
+    /// A season copy follows a verified episode across releases. A download-specific
+    /// companion is separate, even when its episode has a season copy as well.
+    init(root: URL, namespace: String, profile: UUID, roster: String, viewer: String,
+         series: String, video: String, season: Int, episode: Int) {
+        self.root = root
+        let folder = Self.folder(namespace, profile, in: root)
+        binding = Self.hash([folder.lastPathComponent, "series", roster, viewer, series, video, String(season), String(episode)])
+        url = folder.appendingPathComponent(Self.hash([roster]) + "." + Self.hash([viewer]) + "." + binding + ".episode-caption")
     }
 
     private static func hash(_ parts: [String]) -> String {
@@ -170,7 +184,11 @@ struct DownloadSubtitleFile: Equatable, Sendable {
     /// directory, never in a profile that may have since been removed.
     func stage(_ input: URL, language: String) throws -> Draft {
         guard Self.valid(language) else { throw ViewerSubtitleFile.Failure.unreadable }
-        let bytes = try ViewerSubtitleFile.read(contentsOf: input).get()
+        return try stage(bytes: ViewerSubtitleFile.read(contentsOf: input).get(), language: language)
+    }
+
+    func stage(bytes: Data, language: String) throws -> Draft {
+        guard Self.valid(language) else { throw ViewerSubtitleFile.Failure.unreadable }
         let clean = try ViewerSubtitleFile.load(bytes, fileName: "Offline subtitles").get()
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
@@ -218,6 +236,20 @@ struct DownloadSubtitleFile: Equatable, Sendable {
         guard previous != nil, revision == previous else { throw ViewerSubtitleFile.Failure.unreadable }
         try FileManager.default.removeItem(at: url)
         NotificationCenter.default.post(name: Self.changed, object: nil)
+    }
+
+    /// An inactive profile can be restricted or rebound before its next visit. Keep only
+    /// this roster's season files, and check the selected credential too for the active viewer.
+    @MainActor static func reconcileSeason(_ profile: UUID, namespace: String, roster: String?, viewer: String?, in root: URL) {
+        let parent = folder(namespace, profile, in: root)
+        guard isDirectory(root), isDirectory(directory(in: root)), isDirectory(parent),
+              let files = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+        else { return }
+        let prefix = roster.map { hash([$0]) + "." + (viewer.map { hash([$0]) + "." } ?? "") }
+        for file in files where file.pathExtension == "episode-caption" && !isDirectory(file) {
+            if let prefix, file.lastPathComponent.hasPrefix(prefix) { continue }
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     @MainActor static func removeProfile(_ profile: UUID, namespace: String, in root: URL) {

@@ -60,20 +60,36 @@ struct DownloadSubtitleOwner: Identifiable {
 /// load-scoped and only the renderer still holding expired bytes is cleared.
 @MainActor
 final class DownloadSubtitleSession {
-    let lifetime = DownloadSubtitleLifetime()
+    let lifetime: DownloadSubtitleLifetime
+    let seasonCopy: Bool
     let load: PlayerLoadToken
     private weak var player: (any PlayerEngine)?
     var file: ViewerSubtitleFile.Loaded?
+    var onRetire: (@MainActor (DownloadSubtitleSession) -> Void)?
     private var subscriptions: Set<AnyCancellable> = []
 
-    init(owner: DownloadSubtitleOwner, revision: UInt64, player: any PlayerEngine, load: PlayerLoadToken) {
+    convenience init(owner: DownloadSubtitleOwner, revision: UInt64, player: any PlayerEngine, load: PlayerLoadToken) {
+        self.init(capability: owner.capability, slot: owner.slot, revision: revision, player: player, load: load,
+                  lifetime: DownloadSubtitleLifetime(), seasonCopy: false, current: { owner.isCurrent() })
+    }
+
+    convenience init(season: SeasonSubtitleAccess, revision: UInt64, player: any PlayerEngine) {
+        self.init(capability: season.capability, slot: season.slot, revision: revision, player: player,
+                  load: season.lifetime.token, lifetime: season.retirement, seasonCopy: true, current: { season.viewerCurrent })
+    }
+
+    private init(capability: CoreBridge.NativePlaybackReadCapability, slot: DownloadSubtitleFile, revision: UInt64,
+                 player: any PlayerEngine, load: PlayerLoadToken, lifetime: DownloadSubtitleLifetime,
+                 seasonCopy: Bool, current: @escaping @MainActor () -> Bool) {
+        self.lifetime = lifetime
+        self.seasonCopy = seasonCopy
         self.player = player
         self.load = load
-        let profiles = ProfileStore.shared, viewer = owner.capability.binding.profileID
+        let profiles = ProfileStore.shared, viewer = capability.binding.profileID
         profiles.$activeID.receive(on: DispatchQueue.main)
             .sink { [weak self] id in if id != viewer { self?.retire() } }.store(in: &subscriptions)
         profiles.$profiles.receive(on: DispatchQueue.main).sink { [weak self] rows in
-            if rows.first(where: { $0.id == viewer })?.isKids != false || !owner.capability.isCurrent() {
+            if rows.first(where: { $0.id == viewer })?.isKids != false || !capability.isCurrent() {
                 self?.retire()
             }
         }.store(in: &subscriptions)
@@ -82,12 +98,12 @@ final class DownloadSubtitleSession {
         // A native facade reinstall can retire the read without changing the account or viewer ID.
         CoreBridge.shared.$nativePlaylistChangeRevision.dropFirst().receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                if !owner.capability.isCurrent() { self?.retire() }
+                if !capability.isCurrent() { self?.retire() }
             }.store(in: &subscriptions)
         for note in [DownloadSubtitleFile.changed, VortXSyncManager.credentialScopeDidChangeNote] {
             NotificationCenter.default.publisher(for: note).receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
-                    if !owner.isCurrent() || owner.slot.revision != revision { self?.retire() }
+                    if !current() || slot.revision != revision { self?.retire() }
                 }.store(in: &subscriptions)
         }
     }
@@ -106,12 +122,17 @@ final class DownloadSubtitleSession {
     }
 
     func retire() {
-        guard lifetime.isCurrent else { return }
+        guard lifetime.isCurrent || (seasonCopy && file != nil) else { return }
         lifetime.retire()
+        let identity = file?.source.identityURL
+        file = nil
+        subscriptions.removeAll()
+        let notify = onRetire
+        onRetire = nil
+        notify?(self)
         guard let player, player.activeLoadToken == load else { return }
         (player as? MPVMetalViewController)?.withdrawExpiredDownloadSubtitle(load: load)
-        guard let identity = file?.source.identityURL else { return }
-        file = nil
+        guard let identity else { return }
         (player as? AVPlayerEngineController)?.withdrawExpiredDownloadSubtitle(load: load, file: identity)
         #if VORTX_AETHER_ENGINE
         (player as? AetherEngineController)?.withdrawExpiredDownloadSubtitle(load: load, file: identity)

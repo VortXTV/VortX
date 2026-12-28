@@ -6,6 +6,7 @@ import Foundation
 @MainActor final class RecommendationFeedback: ObservableObject {
     static let shared = RecommendationFeedback()
     static let limit = 100
+    private static let readingPrefix = "vortx.local.readingGlossary.v1."
     private static let prefix = "vortx.local.hiddenRecommendations.v1."
     private static let drawPrefix = "vortx.local.discoverDraws.v1."
 
@@ -87,6 +88,7 @@ import Foundation
         let agenda = "vortx.live.layout."
         let prefix: String
         if key.hasPrefix(drawPrefix) { prefix = drawPrefix }
+        else if key.hasPrefix(readingPrefix) { prefix = readingPrefix }
         else if key.hasPrefix(agenda), key.hasSuffix(".agenda") { prefix = agenda }
         else { return nil }
         let fields = key.dropFirst(prefix.count).split(separator: ".", maxSplits: 1)
@@ -148,7 +150,10 @@ import Foundation
         MovieWatchCounts.shared.install(profileID: active.profileID, stamp: stamp)
         installation = (target, stamp, key)
         let slot = Self.drawPrefix + active.profileID.uuidString + "."
-        let replaced = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(slot) && $0 != slot + stamp }
+        let glossary = Self.readingPrefix + active.profileID.uuidString + "."
+        let replaced = defaults.dictionaryRepresentation().keys.filter {
+            ($0.hasPrefix(slot) && $0 != slot + stamp) || ($0.hasPrefix(glossary) && $0 != glossary + stamp)
+        }
         if !replaced.isEmpty {
             VortXSyncManager.suppressHousekeeping { [defaults] in
                 for key in replaced { defaults.removeObject(forKey: key) }
@@ -159,6 +164,16 @@ import Foundation
             VortXSyncManager.suppressHousekeeping { [defaults] in defaults.removeObject(forKey: key) }
         }
         invalidate()
+    }
+
+    /// A stable, opaque slot for roster reconciliation. Live access still requires viewer.
+    func admittedStamp(for target: PlaybackMutationTarget) -> String? {
+        installation?.target == target ? installation?.stamp : nil
+    }
+
+    func readingKey(for target: PlaybackMutationTarget) -> String? {
+        guard let viewer, viewer.target == target, case .native(let binding?) = target else { return nil }
+        return Self.readingPrefix + binding.profileID.uuidString + "." + viewer.stamp
     }
 
     var viewer: Viewer? {

@@ -359,6 +359,7 @@ struct SkipTimeline: Equatable {
     let segments: [SkipSegment]
     let protectedUntil: Double
     var protectedSceneEnds: [Double] = []
+    var protectedScenes: [Range<Double>] = []
     var hasIncompleteCache = false
 
     /// The first upcoming cue owns its lead-in. Never offer a jump over another cue or protected scene.
@@ -454,7 +455,8 @@ enum SegmentResolver {
                                       manualOnly: span.manualOnly || (incomplete && tail)))
         }
         return SkipTimeline(segments: result.sorted { $0.start < $1.start }, protectedUntil: last,
-                            protectedSceneEnds: stories.map(\.end), hasIncompleteCache: incomplete)
+                            protectedSceneEnds: stories.map(\.end),
+                            protectedScenes: stories.map { $0.start..<$0.end }, hasIncompleteCache: incomplete)
     }
 }
 

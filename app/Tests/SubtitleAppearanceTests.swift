@@ -160,6 +160,12 @@ enum SubtitleAppearanceTests {
             overlay.setVideoBottomInset(bar)
             overlay.setText("Almost there.\nLook up!")
             let label = overlay.subviews.compactMap { $0 as? NSTextField }.first!
+            overlay.setSceneFilter { _ in NSAttributedString(string: "•••") }
+            check(label.stringValue == "•••", "caption mask updates current text without a tick")
+            overlay.applyStyle()
+            check(label.stringValue == "•••", "restyling retains the caption mask")
+            overlay.setSceneFilter(nil)
+            check(label.stringValue == "Almost there.\nLook up!", "removing a filter restores the original cue")
             for position in [SubtitleStyle.Position.top, .raised, .bottom, .top] {
                 var active = extras
                 active.position = position
@@ -313,6 +319,10 @@ enum SubtitleAppearanceTests {
                     check(value.length > 1 && value.attribute(.underlineStyle, at: 0, effectiveRange: nil) != nil &&
                           value.attribute(.underlineStyle, at: 1, effectiveRange: nil) == nil,
                           "aligned \(position) keeps the authored underline")
+                    overlay.setSceneFilter { _ in NSAttributedString(string: "•••") }
+                    check(label.stringValue == "•••", "prepared active set uses the display filter")
+                    overlay.setSceneFilter(nil)
+                    check(label.stringValue == longCue, "removing mask redraws prepared presentation")
                     overlay.setText("Short")
                     let shortFont = label.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
                     let alignedFont = value.attribute(.font, at: 0, effectiveRange: nil) as? NSFont

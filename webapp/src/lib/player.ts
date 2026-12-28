@@ -13,6 +13,7 @@ import { activeProfile } from "./profiles";
 import { editingKey, playerShortcuts } from "./playerSeek";
 import { getSettings, type SubtitlesMode } from "./settings";
 import { subtitleInstallation, type SubtitleTrack } from "./addon";
+import { seasonTrackAllowed } from "./seasonSubtitles";
 import { seriesSubtitles } from "./seriesSubtitles";
 import type { SourceRowFacts } from "./streamRanking";
 import { mountedSkipTimeline, type SkipTimeline } from "./skip";
@@ -554,7 +555,7 @@ async function mountAndLoad(
   if (installedChoiceCurrent && subtitleTiming?.choice?.kind === "app" && !subtitleTiming.choice.manual) {
     subtitleTiming = { ...subtitleTiming, choice: null };
   }
-  const restoreChoice = subtitleTiming?.choice ?? null;
+  let restoreChoice = subtitleTiming?.choice ?? null;
   const seriesCurrent = opts.seriesSubtitleCurrent;
   const series = opts.live || !seriesCurrent ? undefined :
     seriesSubtitles(opts.item, opts.subtitleEpisode, () => ownsPlay() && seriesCurrent());
@@ -738,6 +739,15 @@ async function mountAndLoad(
   const nextEpisode = opts.onNextEpisode ? () => advanceTo(() => opts.onNextEpisode?.()) : undefined;
   const browse = !protectedPlay && !opts.live ? opts.browse : undefined;
   const item = opts.item;
+  const n = opts.subtitleEpisode?.episode;
+  const season = !opts.privatePlayback && item && browse?.seasonFiles && n !== undefined &&
+    browse.episode?.id === item.resumeId && browse.episode?.episode === n &&
+    browse.episode.season === opts.subtitleEpisode?.season && browse.seasonFiles.season === browse.episode.season &&
+    browse.seasonFiles.matches(item, n) ? browse.seasonFiles : undefined;
+  const seasonCurrent = () => !!season && !!item && n !== undefined && ownsPlay() &&
+    episodeAdvance !== "requested" && season.matches(item, n);
+  let seasonTrack: TextTrack | undefined;
+  let seasonFile: OwnSubtitleFile | undefined;
   // Only a clear, browser-loaded MediaSource rendition can opt in. Leave every direct URL,
   // native playlist, trailer, protected player and live channel on its normal presentation path.
   const animationRoute = !protectedPlay && item && (item.type === "movie" || item.type === "series") &&
@@ -756,6 +766,7 @@ async function mountAndLoad(
   const initialSource = sourceGen === initialSkipSource;
   let timingPending = initialSource && opts.skipTimingPending === true;
   let protectedUntil = timingPending ? Infinity : 0;
+  let maySkipScene: ((start: number, end: number) => boolean) | undefined;
   let refreshTiming: ((force: boolean) => SkipSegment[] | undefined) | undefined;
   const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && opts.usenetRecovery && subAbort
     ? wireUsenetRecovery(host, vid, ownsPlay, opts.item, guard, opts.usenetRecovery, subAbort.signal, () => positioned ? undefined : start) : undefined;
@@ -765,6 +776,12 @@ async function mountAndLoad(
   controller = mountControls(host, vid, {
     title,
     dismissAdvisory: () => !!dismissAdvisory?.(),
+    scene: !protectedPlay && !opts.privatePlayback && !channel && replayId &&
+      (replayType === "movie" || (replayType === "series" && replayEpisode && replayEpisode !== replayId)) ? {
+      identity: [replayType, replayId, replayEpisode ?? replayId, opts.subtitleEpisode?.season ?? null,
+        opts.subtitleEpisode?.episode ?? null, file?.identity ?? null, url],
+      maySkip: (start, end) => maySkipScene?.(start, end) === true,
+    } : undefined,
     replay: item && replayId && !channel && (replayType === "movie" || replayType === "series") ? {
       captions: temporary,
       current: () => ownsPlay() && positioned && credited() && episodeAdvance !== "requested" && !dismissLower &&
@@ -832,6 +849,12 @@ async function mountAndLoad(
       ? () => !dismissLower && episodeAdvance !== "requested" && ownsPlay() ? opts.liveAlternatives?.() ?? [] : []
       : undefined,
     onSelectSubtitle: selectSubtitle,
+    onSeasonPreferencesChanged: season ? () => {
+      if (!seasonTrack || !seasonCurrent()) return;
+      if (manualSubtitle === seasonTrack && getSettings().subtitlesMode === "off") selectSubtitle(null);
+      else refreshEmbedded();
+    } : undefined,
+    onSeasonFilesChanged: season ? episodes => { if (n !== undefined && episodes.includes(n)) updateSeasonFile(); } : undefined,
     onRemoveSubtitle: track => {
       if (!ownsPlay() || !selectableSubtitleTracks(vid).includes(track)) return false;
       const session = liveSubtitleTiming();
@@ -839,8 +862,11 @@ async function mountAndLoad(
       const element = elements.find(e => e.track === track);
       const sub = sourceAppSubtitles.find(s => s.track === track);
       if (!session || !element || !sub || !session.ownFiles.some(file => file.key === sub.key)) return false;
+      const skip = track === seasonTrack;
+      if (skip) seasonTrack = seasonFile = undefined;
       for (const removed of session.pendingReads) removed.add(sub.key);
-      subtitleTiming = { ...session, ownFiles: session.ownFiles.filter(file => file.key !== sub.key) };
+      subtitleTiming = { ...session, ownFiles: session.ownFiles.filter(file => file.key !== sub.key),
+        ...(skip ? { skippedSeasonFile: sub.key, seasonFileKey: undefined } : {}) };
       if (manualSubtitle === track || track.mode === "showing" ||
           (session.choice?.kind === "app" && session.choice.key === sub.key)) {
         selectSubtitle(selectableSubtitleTracks(vid).find(t => t !== track && t.mode === "showing") ?? null);
@@ -899,6 +925,14 @@ async function mountAndLoad(
 
   if (item && !opts.live && (item.type === "movie" || item.type === "series")) {
     let provider: SkipTimeline = { candidates: initialSource ? opts.skipSegments ?? [] : [], stories: [] };
+    maySkipScene = (start, end) => {
+      if (timingPending || provider.incompleteStory || !ownsPlay()) return false;
+      let conflict = true;
+      mountedSkipTimeline(provider, vid, spans => {
+        conflict = spans.some(span => span.start < end && start < span.end);
+      });
+      return !conflict;
+    };
     let chapterCount = 0;
     refreshTiming = force => {
       // Browsers may append cues to an existing track without emitting an addtrack event.
@@ -1044,7 +1078,11 @@ async function mountAndLoad(
   // The viewer's own files belong to the play session: they attach to every source from memory, after the
   // add-on files, and the one the session showed is shown again at once. A file read while this source is
   // current attaches here (once; the same file again shows its track) and is shown.
-  const ownFiles = liveSubtitleTiming()?.ownFiles ?? [];
+  // A new source must recheck a season copy even within the same play. The viewer can
+  // still remove it for just this play without deleting their approved offline copy.
+  const session = liveSubtitleTiming();
+  const ownFiles = session?.ownFiles.filter(file => file.key !== session.seasonFileKey) ?? [];
+  if (session?.seasonFileKey) subtitleTiming = { ...session, ownFiles, seasonFileKey: undefined };
   for (const own of ownFiles) attachOwnFile(own);
   if (ownFiles.length) refreshSubtitles();
   sourceOwnFileSink = (own, show) => {
@@ -1053,6 +1091,52 @@ async function mountAndLoad(
     if (show) selectSubtitle(sub.track);
     else controller?.refreshSubtitles();
   };
+  function detachSeasonFile() {
+    if (!seasonTrack || !isCurrentSource()) return;
+    const elements = ownTrackElements.get(vid) ?? [];
+    const element = elements.find(e => e.track === seasonTrack);
+    const session = liveSubtitleTiming();
+    if (session && session.seasonFileKey) {
+      subtitleTiming = { ...session, seasonFileKey: undefined,
+        ownFiles: session.ownFiles.filter(file => file.key !== session.seasonFileKey) };
+      if (session.choice?.kind === "app" && session.choice.key === session.seasonFileKey) {
+        subtitleTiming = { ...subtitleTiming, choice: null };
+        if (session.machine.subtitle) dispatchTiming({ type: "subtitleOff" });
+      }
+    }
+    if (restoreChoice?.kind === "app" && restoreChoice.key === seasonFile?.key) restoreChoice = null;
+    if (manualSubtitle === seasonTrack) manualSubtitle = undefined;
+    if (explainedTrack === seasonTrack) explainedTrack = null;
+    seasonTrack.mode = "disabled";
+    sourceAppSubtitles = sourceAppSubtitles.filter(s => s.track !== seasonTrack);
+    if (element) {
+      ownTrackElements.set(vid, elements.filter(e => e !== element));
+      const url = element.src;
+      element.remove();
+      subtitleBlobs = subtitleBlobs.filter(blob => blob !== url);
+      URL.revokeObjectURL(url);
+    }
+    seasonTrack = seasonFile = undefined;
+  }
+  function updateSeasonFile(initial = false) {
+    if (!seasonCurrent() || n === undefined) return;
+    const file = season?.read(n);
+    if (!seasonCurrent() || (file && file.key === seasonFile?.key && file.lang === seasonFile.lang)) return;
+    detachSeasonFile();
+    const session = liveSubtitleTiming();
+    if (!session || !seasonCurrent()) return;
+    if (file && (!initial || session.skippedSeasonFile !== file.key) &&
+        !session.ownFiles.some(row => row.key === file.key)) {
+      if (session.ownFiles.length >= OWN_FILES_PER_TITLE_MAX) {
+        controller?.timingNotice(TIMING_COPY.N_SUB_LIMIT);
+        return;
+      }
+      subtitleTiming = { ...session, ownFiles: [...session.ownFiles, file], seasonFileKey: file.key, skippedSeasonFile: undefined };
+      seasonFile = file;
+      seasonTrack = attachOwnFile(file).track;
+    }
+    if (seasonTrack || !initial) refreshEmbedded();
+  }
   const applyPolicy = (settled: boolean) => {
     if (!ownsPlay()) return;
     temporary.beforePolicy();
@@ -1064,9 +1148,10 @@ async function mountAndLoad(
       return;
     }
     if (restoreChoice?.kind === "embedded") {
+      const embedded = restoreChoice;
       const matches = tracks.filter(track => !sourceAppSubtitles.some(sub => sub.track === track) &&
-        track.kind === restoreChoice.trackKind && track.label === restoreChoice.label &&
-        subtitleLanguage(track.language) === restoreChoice.language);
+        track.kind === embedded.trackKind && track.label === embedded.label &&
+        subtitleLanguage(track.language) === embedded.language);
       explainedTrack = matches.length === 1 ? matches[0] : null;
       subtitleReason = explainedTrack ? "Your choice" : "Your subtitle is unavailable";
       showOnly(explainedTrack);
@@ -1084,6 +1169,7 @@ async function mountAndLoad(
     for (const track of tracks) if (needsMemberChoice.has(track)) track.mode = "disabled";
     let candidates = tracks.filter(track => !needsMemberChoice.has(track) && !sourceAppSubtitles.some(sub =>
       sub.track === track && sub.key.startsWith(SUBTITLE_KEY_PREFIXES.file)));
+    if (seasonTrack) seasonTrack.mode = "disabled";
     const remembered = settled && !restoreChoice && settings.subtitlesMode !== "off" ? series?.choice : undefined;
     const match = remembered ? singleMatch(remembered) : undefined;
     if (match && candidates.includes(match) && allowedForSeries(match)) {
@@ -1123,6 +1209,14 @@ async function mountAndLoad(
         return false;
       });
     }
+    if (seasonTrack && seasonFile && seasonCurrent() && seasonTrackAllowed(seasonFile, settings) &&
+        !languagePick(candidates, settings.subtitleLang, settings.subtitleFallbackLang, strictVariants) &&
+        !candidates.some(track => track.mode === "showing" && track !== policyTrack)) {
+      showOnly(seasonTrack);
+      explainedTrack = seasonTrack;
+      subtitleReason = "Saved season file";
+      return;
+    }
     if (settings.subtitlesMode === "always" && !languagePick(candidates, settings.subtitleLang, settings.subtitleFallbackLang, strictVariants)) {
       // The old first-file fallback applies only to add-ons. Leave a browser default in place,
       // including a forced caption, and never infer a default from the first embedded track.
@@ -1147,6 +1241,14 @@ async function mountAndLoad(
     applyPolicy(filesSettled);
     refreshSubtitles();
   };
+  if (season && subAbort) {
+    const release = season.watch(() => {
+      detachSeasonFile();
+      if (ownsPlay()) controller?.refreshSubtitles();
+    });
+    subAbort.signal.addEventListener("abort", release, { once: true });
+    updateSeasonFile(true);
+  }
   vid.addEventListener("loadedmetadata", refreshEmbedded);
   vid.textTracks?.addEventListener?.("addtrack", refreshEmbedded);
   if (opts.subtitles) {
@@ -2466,6 +2568,7 @@ function attachOwnSubtitleTrack(
   const element = document.createElement("track");
   element.kind = "subtitles";
   element.label = own.label;
+  if (own.lang) element.srclang = own.lang;
   element.src = url;
   video.appendChild(element);
   element.track.mode = "disabled";
@@ -2521,6 +2624,8 @@ interface SubtitleTimingSession {
   readonly mount: { readonly key: string; readonly ratioId: FrameRatioId | null } | null;
   /** The viewer's own files for this title, in the order added; attached to every source. */
   readonly ownFiles: readonly OwnSubtitleFile[];
+  readonly seasonFileKey?: string;
+  readonly skippedSeasonFile?: string;
   /** Each in-flight file read remembers only keys removed during that read, until it knows its own key. */
   readonly pendingReads: Set<Set<string>>;
 }

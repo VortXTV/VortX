@@ -5222,6 +5222,15 @@ final class MPVMetalViewController: PlatformViewController {
     /// tracks once dual subtitles are on, so it can't tell them apart.
     private(set) var secondarySubtitleID: Int = -1
 
+    /// Only the reading aid asks for visible text, never diagnostics or the property event stream.
+    var readingCaptionText: String? {
+        guard let handle = mpv, let load = callbackLoadToken(requiresLoadedFile: true),
+              activeLoadToken == load, getFlag(MPVProperty.subVisibility, handle: handle) else { return nil }
+        let id = getInt(MPVProperty.sid, handle: handle)
+        guard id > 0, permitsSubtitleTrack(id, load: load, handle: handle) else { return nil }
+        return getString("sub-text", handle: handle)
+    }
+
     /// The current PRIMARY subtitle id (mpv `sid`), or -1 when subtitles are off. Read back so the chrome can
     /// distinguish the primary track from the secondary one when building the dual-subtitle pickers. mpv
     /// subtitle track ids are 1-based, so a 0/absent read means "off".

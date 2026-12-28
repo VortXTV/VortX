@@ -153,5 +153,5 @@ export function mountVideoReplay(video: HTMLVideoElement, menu: HTMLElement, sou
       busy: !!pending || !!stepping || seeking,
     } : null);
   }
-  return { refresh, dispose() { disposed = true; reset(); panel.dispose(); } };
+  return { refresh, busy: () => a !== undefined || !!pending || !!stepping, dispose() { disposed = true; reset(); panel.dispose(); } };
 }

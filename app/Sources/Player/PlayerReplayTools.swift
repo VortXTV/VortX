@@ -72,6 +72,7 @@ import Foundation
     private var muted = false
 
     var isActive: Bool { start != nil || temporary != nil || captionsOnMute }
+    var controlsTimeline: Bool { start != nil || landing != nil || subtitleReturn != nil }
 
     private func reconcile(_ input: Input?) {
         if let owner, !owner.matches(input) { cancel() }

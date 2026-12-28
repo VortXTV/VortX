@@ -75,6 +75,8 @@ import { episodeFailure, episodeNames, episodeOptions, episodeToggle, labelButto
 import { detailAdvisories } from "./contentAdvisories";
 import { bindEpisodeCovers } from "./episodeCovers";
 import { castPage, castRail, forgetCastVisit } from "./castRail";
+import { openSeasonFiles } from "../lib/seasonFilesView";
+import { seasonSubtitles } from "../lib/seasonSubtitles";
 import { ambiguousEpisodeIds, chartable, SeasonChart, seasonLabel } from "./seasonChart";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
 import { usenetRecovery } from "../lib/usenetRecovery";
@@ -244,6 +246,7 @@ let hostEl: HTMLElement | null = null;
 let streamReqToken = 0;
 // A viewer can act on the page while native playback is stopping, even reopening the very same episode.
 let detailActionToken = 0;
+let seasonDialog: ReturnType<typeof openSeasonFiles>;
 let dismissBadges: (() => void) | null = null;
 let badgeSizes: ResizeObserver | undefined;
 let badgeFrame: number | undefined;
@@ -269,6 +272,7 @@ export async function openDetail(
   mix?: MixVisit,
   resume?: ResumeVisit,
 ): Promise<void> {
+  seasonDialog?.dispose();
   dismissBadges?.();
   dismissBadges = null;
   retireBadges();
@@ -1162,6 +1166,7 @@ export function closeDetail(): void {
   cancelLookups(state);
   state?.advisories?.retire();
   state?.metadata.abort();
+  seasonDialog?.dispose();
   dismissBadges?.();
   dismissBadges = null;
   retireBadges();
@@ -1194,6 +1199,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   if (owner.sourcesCurrent?.()) return true;
   cancelTorrentCheck(owner);
   cancelLookups(owner);
+  seasonDialog?.dispose();
   dismissBadges?.();
   dismissBadges = null;
   retireBadges();
@@ -2898,10 +2904,41 @@ function seriesPrimaryEpisode(videos: Video[]): { video: Video; label: string } 
   return { video: first, label: `Play S${first.season ?? 0}E${first.episode ?? 0}` };
 }
 
+function seasonFilesFor(owner: DetailState, season: number | undefined, selection: () => boolean) {
+  const meta = owner.meta, videos = meta?.videos;
+  if (!meta || !videos || season === undefined || meta.id !== owner.id || meta.type !== owner.type ||
+      owner.liveChannel || owner.privatePlayback) return;
+  return seasonSubtitles(meta, season, videos.filter(v => !owner.liveEpisodes.has(v) && !owner.ambiguousEpisodes?.has(v.id)),
+    () => state === owner && owner.meta === meta && meta.videos === videos && selection() &&
+      !!owner.sourcesCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current()));
+}
+
 function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], season: number, before: HTMLElement | null) {
   const root = host.querySelector<HTMLElement>(".episode-nav");
   const list = host.querySelector<HTMLElement>(".episodes");
   if (!root || !list) return;
+  const captions = seasonFilesFor(owner, season, () => !owner.openEpisode && owner.selectedSeason === season && !isPlayerOpen());
+  const selector = host.querySelector<HTMLElement>(".season-selector");
+  if (selector && captions) {
+    const launch = document.createElement("button");
+    launch.type = "button";
+    launch.className = "chip";
+    launch.setAttribute("data-season-import", "");
+    launch.setAttribute("aria-haspopup", "dialog");
+    launch.textContent = "Season " + season + " subtitles";
+    launch.addEventListener("click", event => {
+      event.stopPropagation();
+      if (!host.contains(launch) || seasonDialog || !captions.current()) return;
+      seasonDialog = openSeasonFiles(document.body, captions, {
+        current: () => captions.current(),
+        closed(restore) {
+          seasonDialog = undefined;
+          if (restore && captions.current()) host.querySelector<HTMLElement>("[data-season-import]")?.focus();
+        },
+      });
+    });
+    selector.appendChild(launch);
+  }
   const nav = owner.episodeNavigation ??= { query: "", page: 0, order: "episode" };
   const episodes = sortedVideos(videos);
   const ids = episodes.map(v => v.id).filter(id => !owner.ambiguousEpisodes?.has(id));
@@ -3347,6 +3384,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       return displayedGroups(snapshot, owner.sourceSearch, undefined, compatibleOnly).filter(g => owner.sourceFilter === null || owner.sourceFilter === g.base);
     };
     return {
+      seasonFiles: !privatePlayback && episode ? seasonFilesFor(owner, episode.season, () =>
+        ownsSelection() && ownsProfile() && owner.groups === groupsAtPlay && !owner.streamsLoading &&
+        !!owner.listingCurrent?.() && !owner.liveEpisodes.has(episode)) : undefined,
       item, episode, current, episodes, spoilerSafe: getSettings().spoilerSafe !== false,
       releaseOrder: owner.releaseOrder, watchedMovies: completedMovieIds,
       watched: videos => completedEpisodeIds(item.id, videos.map(v => v.id).filter(id => !owner.ambiguousEpisodes?.has(id)),

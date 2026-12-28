@@ -675,3 +675,210 @@ test("returning to the same temporary viewer retires repeat and borrowed caption
   assert.equal(video.currentTime, 35.1);
   assert.equal(ui.visible("tools"), false);
 });
+
+function sceneEditor(ui) {
+  ui.open();
+  const get = action => ui.find('[data-scene="' + action + '"]');
+  assert.ok(get("tools") && !get("tools").closest("[hidden]"), "scene controls available");
+  const click = action => { const button = get(action); assert.ok(button && !button.closest("[hidden]"), action); button.focus(); button.click(); };
+  if (get("tools").getAttribute("aria-expanded") !== "true") click("tools");
+  const save = (start, end, kind) => {
+    get("start").value = String(start); get("end").value = String(end); click(kind);
+  };
+  return { get, click, save };
+}
+
+test("personal scenes validate, edit, undo and only persist the opaque file's opt-in", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  const { save, get, click } = sceneEditor(ui);
+  const keys = () => [...localStorage.values.keys()].filter(key => key.startsWith("vortx.web.scene-care."));
+  for (const [start, end] of [[-1, 5], [25, 25], [40, 25], ["1:65", "2:40"], [1, 2000], ["", 10], [30, "NaN"]]) {
+    save(start, end, "warn"); assert.equal(keys().length, 0);
+  }
+  save("0:30", "0:40.5", "mute");
+  assert.equal(keys().length, 1);
+  assert.doesNotMatch(keys()[0] + localStorage.getItem(keys()[0]), /episode|https|\.invalid|Title|series/);
+  save(33, 41, "skip");
+  assert.match(get("status").textContent, /overlap/i);
+  click("edit-0");
+  save(31, 38, "mute");
+  click("remove-0");
+  assert.equal(keys().length, 0);
+  click("undo");
+  ui.player.dismissPlayerSurface();
+  ui.at(30); assert.equal(video.muted, false);
+  ui.at(31); assert.equal(video.muted, true);
+  ui.event("volumechange");
+  assert.equal(JSON.parse(localStorage.getItem("vortx.web.player.volume.v2")).muted, false);
+  ui.at(38); assert.equal(video.muted, false);
+  const other = await ui.play({ item: { ...ui.item, resumeId: "episode-b" } });
+  ui.at(32); assert.equal(other.muted, false);
+  const mirror = await ui.play({}, [], "https://movie.invalid/other.mp4");
+  ui.at(32); assert.equal(mirror.muted, false);
+  const same = await ui.play();
+  ui.at(32); assert.equal(same.muted, true);
+  sceneEditor(ui).click("toggle");
+  assert.equal(same.muted, false);
+  ui.at(33); assert.equal(same.muted, false);
+});
+
+test("personal scenes release their own mute on seek, output and profile changes and never contest the viewer", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  sceneEditor(ui).save(30, 40, "mute");
+  ui.player.dismissPlayerSurface();
+  video.muted = true; ui.at(31); ui.at(41); assert.equal(video.muted, true);
+  video.muted = false; ui.at(30); assert.equal(video.muted, true);
+  ui.find("#pl-mute").click(); ui.event("volumechange");
+  ui.at(33); assert.equal(video.muted, false);
+  ui.at(42); ui.at(31); assert.equal(video.muted, true);
+  ui.at(65, "seeking"); assert.equal(video.muted, false);
+  ui.at(31, "seeked"); assert.equal(video.muted, true);
+  document.pictureInPictureElement = video; ui.event("enterpictureinpicture"); assert.equal(video.muted, false);
+  document.pictureInPictureElement = null; ui.event("leavepictureinpicture"); ui.at(33); assert.equal(video.muted, true);
+  ui.profiles.setActiveProfile("second"); assert.equal(video.muted, false);
+  ui.profiles.setActiveProfile("first"); ui.at(34); assert.equal(video.muted, false);
+  assert.ok(!ui.find('[data-scene="tools"]') || ui.find('[data-scene="tools"]').closest("[hidden]"));
+});
+
+test("personal skip yields to seeks, repeat, protected chapters, provider segments and credits", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play({ skipSegments: [{ kind: "intro", start: 80, end: 95 }] },
+    [{ kind: "chapters", mode: "hidden", cues: [{ text: "Post credits scene", startTime: 55, endTime: 60 }] }]);
+  const scene = sceneEditor(ui);
+  for (const start of [30, 50, 76, 1740]) scene.save(start, start + 12, "skip");
+  ui.player.dismissPlayerSurface();
+  ui.at(31, "seeking"); ui.event("seeked"); ui.at(32); assert.equal(video.currentTime, 32);
+  ui.at(29); ui.at(30); assert.equal(video.currentTime, 42);
+  ui.at(51); assert.equal(video.currentTime, 51);
+  ui.at(77); assert.equal(video.currentTime, 77);
+  ui.at(1741); assert.equal(video.currentTime, 1741);
+  ui.at(27); ui.press("a"); ui.at(46); ui.press("b"); ui.event("seeked");
+  ui.player.dismissPlayerSurface(); ui.at(31); assert.equal(video.currentTime, 31);
+});
+
+test("personal caption masks keep markup, cue timing and unrelated edits, including on retirement", async t => {
+  const ui = await fixture(t);
+  window.CustomEvent = FakeEvent;
+  const a = { startTime: 10, endTime: 48, text: "<v Red><i>RED!</i> redder &amp; café, 猫" };
+  const b = { startTime: 48, endTime: 61, text: "Red" };
+  const original = a.text;
+  const captions = { ...track(), cues: [a, b], activeCues: [a] };
+  const video = await ui.play({}, [captions]);
+  captions.mode = "showing";
+  let changes = 0;
+  video.addEventListener("vortx:scene-mask", () => { changes++; });
+  const { get, click } = sceneEditor(ui);
+  get("words").value = "red, café, 猫"; click("apply");
+  assert.equal(a.text, "<v Red><i>•••!</i> redder &amp; •••, •••");
+  assert.deepEqual([a.startTime, a.endTime, captions.mode], [10, 48, "showing"]);
+  b.text = "A later viewer edit";
+  click("clear");
+  assert.equal(a.text, original); assert.equal(b.text, "A later viewer edit");
+  get("words").value = "RED"; click("apply");
+  assert.notEqual(a.text, original);
+  ui.player.close(); assert.equal(a.text, original); assert.equal(video.muted, false);
+  assert.equal(changes, 4);
+});
+
+test("personal scene controls are absent for Kids, private playback, live and unidentified episodes", async t => {
+  for (const kids of [false, true]) {
+    const ui = await fixture(t, kids);
+    for (const options of kids ? [{}] : [{ live: true }, { item: { ...ui.item, resumeId: ui.item.id } }, { privatePlayback: true }]) {
+      await ui.play(options);
+      ui.open();
+      assert.ok(!ui.find('[data-scene="tools"]') || ui.find('[data-scene="tools"]').closest("[hidden]"));
+    }
+  }
+});
+
+test("personal scene list changes never opt a disabled plan back in", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  const scene = sceneEditor(ui);
+  scene.save("30", "40", "mute");
+  scene.click("toggle");
+  scene.click("clear");
+  scene.save("41", "50", "warn");
+  ui.player.dismissPlayerSurface();
+  ui.at(31);
+  assert.equal(video.muted, false);
+});
+
+test("personal scenes yield to a deliberate zero volume even if the picture is already muted", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  sceneEditor(ui).save(30, 40, "mute");
+  ui.player.dismissPlayerSurface();
+  ui.at(32); assert.equal(video.muted, true);
+  const slider = ui.find("#pl-vol");
+  slider.value = "0"; slider.dispatchEvent(new FakeEvent("input"));
+  ui.event("volumechange"); ui.at(42);
+  assert.equal(video.muted, true);
+  assert.equal(JSON.parse(localStorage.getItem("vortx.web.player.volume.v2")).muted, true);
+});
+
+test("personal scene D-pad traversal reaches time and word inputs, then returns to a button", async t => {
+  const ui = await fixture(t);
+  document.documentElement.classList.add("tv");
+  await ui.play();
+  const {get} = sceneEditor(ui);
+  for (const [from, to] of [["tools","start"], ["start","start-now"], ["start-now","end"], ["skip","words"], ["words","apply"]]) {
+    get(from).focus();
+    get(from).dispatchEvent(keydown("ArrowDown"));
+    assert.equal(document.activeElement?.getAttribute("data-scene"), to);
+  }
+});
+
+test("personal warnings appear only in their range and clear on exit without changing playback", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  const scene = sceneEditor(ui);
+  scene.save(29, 37, "warn");
+  ui.player.dismissPlayerSurface();
+  assert.equal(ui.find(".pl-flash"), null);
+  ui.at(29);
+  assert.match(ui.find(".pl-flash").textContent, /personal warning/i);
+  assert.equal(ui.find(".pl-flash").getAttribute("role"), "status");
+  assert.equal(video.muted, false);
+  assert.equal(video.currentTime, 29);
+  ui.at(37); assert.equal(ui.find(".pl-flash"), null);
+});
+
+test("personal mute never restores over a fast manual unmute and remute before queued volume events", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  sceneEditor(ui).save(20, 28, "mute");
+  ui.player.dismissPlayerSurface();
+  ui.at(23); assert.equal(video.muted, true);
+  ui.find("#pl-mute").click(); ui.find("#pl-mute").click();
+  ui.event("volumechange");
+  ui.at(29); assert.equal(video.muted, true);
+});
+
+test("personal scene edits outside an active mute respect a viewer's unmute for that visit", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  sceneEditor(ui).save(30, 40, "mute"); ui.player.dismissPlayerSurface();
+  ui.at(33);
+  ui.find("#pl-mute").click(); ui.event("volumechange");
+  assert.equal(video.muted, false);
+  const scene = sceneEditor(ui);
+  scene.save(48, 54, "warn");
+  assert.equal(video.muted, false);
+  scene.get("words").value = "blue"; scene.click("apply");
+  assert.equal(video.muted, false);
+  ui.at(42); ui.at(33); assert.equal(video.muted, true);
+});
+
+test("personal scenes retain manual audio decisions through a transient buffer underrun", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  sceneEditor(ui).save(30, 40, "mute"); ui.player.dismissPlayerSurface();
+  ui.at(32); assert.equal(video.muted, true);
+  ui.find("#pl-mute").click();
+  video.readyState = 1; ui.at(32.1);
+  video.readyState = 4; ui.event("playing");
+  assert.equal(video.muted, false);
+});

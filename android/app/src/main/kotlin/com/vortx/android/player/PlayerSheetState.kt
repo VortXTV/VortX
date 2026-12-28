@@ -17,6 +17,8 @@ internal enum class ControlSheet {
     VOLUME,
     SUBTITLE,
     SECOND_SUBTITLE,
+    READING,
+    SCENE_CARE,
     SUBTITLE_SETTINGS,
     /** The Timing page's frame rate list (design S2). */
     SUBTITLE_RATIO,

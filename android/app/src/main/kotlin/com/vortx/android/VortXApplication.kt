@@ -582,7 +582,17 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 val current = runCatching { manager.sessionOwnerSnapshot() }.getOrNull()
                 MediaServerRepository.activateAccount(current)
                 watchPartyHosts.follow(current)
-                if (current is SessionOwnerSnapshot.SignedOutLocal) retireWatchNextAfterSignOut(manager, current)
+                if (current is SessionOwnerSnapshot.SignedOutLocal) {
+                    retireWatchNextAfterSignOut(manager, current)
+                    manager.captureLocalLibraryMutationAdmission()?.invoke {
+                        if (syncManager === manager && manager.sessionOwnerSnapshot() == current) {
+                            val file = com.vortx.android.player.captionFile(this@VortXApplication)
+                            com.vortx.android.player.clearReadingGlossaries(file)
+                            com.vortx.android.player.subtitles.SeasonCaptionStore.clearAll(noBackupFilesDir)
+                            com.vortx.android.player.clearSceneCare(file)
+                        } else false
+                    }
+                }
                 val watchNextAccount = current as? SessionOwnerSnapshot.Account
                 tvLists?.accountChanged(manager, current)
                 if (watchNextAccount == null) {

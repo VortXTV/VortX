@@ -2550,3 +2550,40 @@ test("desktop whole episode Next honours the exact label without opening a torre
   assert.deepEqual(f.starts, [75]);
   assert.ok(f.detail.querySelector('[data-action="play-stream"]'));
 });
+
+test("personal scenes send only bounded ranges to the negotiated native file and clear on profile change", async () => {
+  const ui = await nativeReplayFixture(["mpv_set_scene_ranges", "mpv_step_frame"]);
+  await ui.open();
+  const get = key => ui.f.player.querySelector('[data-scene="' + key + '"]');
+  assert.ok(get("tools") && !get("tools").closest("[hidden]"));
+  get("tools").click();
+  get("start").value = "25"; get("end").value = "31.25"; get("mute").click();
+  await flush();
+  assert.equal(ui.actions.length, 1);
+  const [name, args] = ui.actions[0];
+  assert.equal(name, "mpv_set_scene_ranges"); assert.equal(args.sessionId, "1");
+  assert.deepEqual(args.ranges, [{ startMs: 25000, endMs: 31250, kind: "mute" }]);
+  assert.equal(args.durationMs, 1800000);
+  assert.ok(!get("words"));
+  leaveAndReturn();
+  await flush();
+  assert.deepEqual(ui.actions.at(-1)[1].ranges, []);
+  assert.ok(ui.actions.at(-1)[1].revision > args.revision);
+});
+
+test("personal scene native D-pad can edit a field and a late position cannot overwrite typed input", async () => {
+  const ui = await nativeReplayFixture(["mpv_set_scene_ranges", "mpv_step_frame"]);
+  await ui.open();
+  const get = key => ui.f.player.querySelector('[data-scene="' + key + '"]');
+  get("tools").click();
+  get("start").focus(); get("start").dispatchEvent(keydown("ArrowDown"));
+  assert.equal(document.activeElement, get("start-now"));
+  const waiting = later();
+  ui.state.sample = waiting.promise;
+  get("start-now").click();
+  get("start").value = "5";
+  get("start").dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  waiting.release({ positionMs: 20111, durationMs: 1800000, paused: false });
+  await flush();
+  assert.equal(get("start").value, "5");
+});

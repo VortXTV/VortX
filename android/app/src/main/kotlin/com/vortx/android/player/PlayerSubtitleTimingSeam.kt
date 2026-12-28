@@ -11,6 +11,7 @@ import com.vortx.android.player.subtitles.SubtitleTimingMath
 import com.vortx.android.player.subtitles.SubtitleTimingSource
 import com.vortx.android.player.subtitles.SubtitleTimingState
 import com.vortx.android.player.subtitles.TimedCue
+import com.vortx.android.player.subtitles.isSeasonCaptionKey
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -260,6 +261,9 @@ fun SubtitleMountLedger.presenting(tracks: List<PlayerTrack>): List<PlayerTrack>
     }
     return tracks.mapNotNull { track ->
         val key = keys[track.id]?.subtitleKey ?: return@mapNotNull track
+        // The guarded season row owns these variants. Never offer a retained native id to a
+        // secondary track, shortcut, cast or remote chooser after the local copy is removed.
+        if (isSeasonCaptionKey(key)) return@mapNotNull null
         val row = chosen.getValue(key)
         // The chosen row takes the place of the subtitle's first listed track.
         row.takeIf { byKey.getValue(key).first().id == track.id }

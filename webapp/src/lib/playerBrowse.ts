@@ -1,3 +1,4 @@
+import type { SeasonSubtitles } from "./seasonSubtitles";
 import type { hiddenRecommendations } from "./hiddenRecommendations";
 import { filmKey, filmOrder } from "./filmOrder";
 import { readProviderText } from "./responseBytes";
@@ -21,6 +22,7 @@ export interface PlayerBrowse {
   releaseOrder?: boolean;
   watchedMovies?: () => ReadonlySet<string> | null;
   episode?: Video;
+  seasonFiles?: SeasonSubtitles;
   current: () => boolean;
   compatibleOnly?: boolean;
   sources: (address?: string, compatibleOnly?: boolean) => BrowseSource[];

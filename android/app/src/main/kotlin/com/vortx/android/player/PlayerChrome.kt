@@ -16,6 +16,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -92,6 +93,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -115,6 +117,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -228,6 +231,7 @@ internal fun PlayerChrome(
     onSetVolume: (Double) -> Unit = {},
     onToggleMute: () -> Unit = {},
     replay: PlayerReplay? = null,
+    sceneMenu: SceneMenu? = null,
     emberAccent: Color,
     speed: Float,
     scaleMode: VideoScaleMode,
@@ -244,6 +248,7 @@ internal fun PlayerChrome(
     subtitleTimingTools: SubtitleTimingToolActions = SubtitleTimingToolActions(),
     subtitleStyle: SubtitleStyle,
     captionSettings: CaptionSettings,
+    captionReading: CaptionReadingSession? = null,
     adjustment: PlayerAdjustment? = null,
     onChangeSubtitleStyle: (SubtitleStyle) -> Unit,
     audioDelayAvailable: Boolean,
@@ -313,6 +318,7 @@ internal fun PlayerChrome(
     onSelectOwnSubtitleFile: (ViewerSubtitleFile.Result.Loaded) -> Unit = {},
     onAddSubtitleFile: (() -> Unit)? = null,
     downloadCaptions: DownloadCaptionActions? = null,
+    seasonCaptions: SeasonCaptionActions? = null,
     /// Pool IO/timing belongs to the player host's source/account/profile lifetime, not a sheet.
     pooledSubtitles: List<SubtitlePoolClient.PooledSubtitle> = emptyList(),
     poolLoadingId: Int? = null,
@@ -599,6 +605,10 @@ internal fun PlayerChrome(
     }
 
     Box(modifier = modifier.playerSheetBackKeys(page.takeIf { openSheet != ControlSheet.NONE })) {
+        if (captionReading != null && openSheet == ControlSheet.NONE && secondarySubtitleId < 0 &&
+            !state.seekPending && subtitleTiming.ear == null) {
+            CaptionReadingOverlay(captionReading, subtitleStyle, isTvPlayer, controlsVisible)
+        }
         // Title and time use local shadows. Reserve the extra gradient for increased contrast.
         // Gated (with the transport bar below) on [controlsVisible]: this pair is what auto-hides.
         val showTransport = controlsVisible && openSheet != ControlSheet.BROWSE
@@ -1181,6 +1191,14 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
+                    seasonCaptions?.let { actions ->
+                        actions.open?.let { open ->
+                            add(SheetOption(context.getString(R.string.season_caption_use, actions.episode),
+                                subtitleTiming.isActive(actions.key), isChoice = true, onPick = open))
+                        }
+                        add(SheetOption(context.getString(R.string.season_caption_title, actions.season), false,
+                            detail = actions.summary, showChevron = true, onPick = actions.manage))
+                    }
                     if (downloadCaptions != null) {
                         addDownloadCaptions(context, downloadCaptions, subtitleTiming, controlSheet)
                     }
@@ -1189,6 +1207,11 @@ internal fun PlayerChrome(
                             detail = context.getString(R.string.subtitle_file_formats), onPick = onAddSubtitleFile))
                     } else if (isTvPlayer) {
                         add(SheetOption(subtitleTimingStrings.ownFilesTv, false, enabled = false, isStatus = true))
+                    }
+                    if (captionReading != null) {
+                        add(SheetOption(context.getString(R.string.reading_title), false, showChevron = true,
+                            detail = context.getString(R.string.reading_summary), dismissOnPick = false,
+                            opens = ControlSheet.READING))
                     }
                     // Second subtitle (dual tracks for language study): mpv-only, and only when there are at
                     // least two tracks to pick a second from. Hidden on the Dolby Vision engine, where
@@ -1229,6 +1252,17 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.READING -> if (captionReading == null) {
+                LaunchedEffect(Unit) { if (openSheet == ControlSheet.READING) openSheet = ControlSheet.NONE }
+            } else key(captionReading, controlSheet.page) {
+                val menu = readingMenu(captionReading, controlSheet, secondarySubtitleId >= 0, ownSubtitleFiles)
+                key(menu.visit) {
+                    BackHandler(onBack = menu.close)
+                    CompositionLocalProvider(LocalSheetBack provides menu.close) {
+                        ControlSelectionSheet(menu.title, menu.rows, emberAccent, onDismiss = menu.close)
+                    }
+                }
+            }
             ControlSheet.SECOND_SUBTITLE -> ControlSelectionSheet(
                 title = "Second Subtitle",
                 options = buildList {
@@ -1477,6 +1511,12 @@ internal fun PlayerChrome(
                             detail = playerCount(R.plurals.player_queue_count, queueCount),
                             dismissOnPick = false, onPick = { if (openSheet == ControlSheet.MORE) show() }))
                     }
+                    if (sceneMenu != null) {
+                        add(SheetOption(stringResource(R.string.scene_care_title), false,
+                            detail = stringResource(if (sceneMenu.plan.enabled || sceneMenu.plan.mask.isNotEmpty())
+                                R.string.scene_care_on else R.string.scene_care_off),
+                            showChevron = true, dismissOnPick = false, opens = ControlSheet.SCENE_CARE))
+                    }
                     replay?.menu?.let { menu ->
                         add(SheetOption(stringResource(R.string.player_replay_tools), false,
                             detail = menu.range(context), showChevron = true, dismissOnPick = false, opens = ControlSheet.REPLAY,
@@ -1515,7 +1555,7 @@ internal fun PlayerChrome(
                         dismissOnPick = false, opens = ControlSheet.EDIT_CONTROLS, onPick = { openMoreSubsheet(ControlSheet.EDIT_CONTROLS) }))
                 }
                 // Never turn a held Queue/Volume press into a progress read as the first frame arrives.
-                androidx.compose.runtime.key(progressOffer, textOffer, overflow, replay?.menu?.owner) {
+                androidx.compose.runtime.key(progressOffer, textOffer, overflow, replay?.menu?.owner, sceneMenu?.owner) {
                     ControlSelectionSheet(
                         title = stringResource(R.string.player_controls_more),
                         options = moreOptions,
@@ -1523,6 +1563,15 @@ internal fun PlayerChrome(
                         accessory = castButton,
                         onDismiss = { openSheet = ControlSheet.NONE },
                     )
+                }
+            }
+            ControlSheet.SCENE_CARE -> {
+                val original = remember { sceneMenu?.owner }
+                if (sceneMenu == null || sceneMenu.owner !== original) {
+                    LaunchedEffect(Unit) { if (openSheet == ControlSheet.SCENE_CARE) openSheet = ControlSheet.NONE }
+                } else SceneCareEditor(sceneMenu, isTvPlayer) {
+                    onInteraction()
+                    stepBack()
                 }
             }
             ControlSheet.REPLAY -> {
@@ -2087,7 +2136,7 @@ private class EpisodeMenu(
     val option: @Composable (PlayerEpisodeChoice) -> SheetOption,
 )
 
-private data class SheetOption(
+internal data class SheetOption(
     val label: String,
     val selected: Boolean,
     val detail: String = "",
@@ -2870,6 +2919,21 @@ private fun SubtitleFileTrackPicker(imports: SubtitleFileImport, isTvPlayer: Boo
     }
 }
 
+@Composable
+internal fun SeasonCaptionSheet(
+    title: String, options: List<SheetOption>, tv: Boolean, accent: Color, dismiss: () -> Unit, owner: Any = title,
+) {
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        CompositionLocalProvider(LocalPlayerChromeIsTv provides tv) {
+            key(owner) {
+                Box(Modifier.playerSheetBackKeys(owner, dismiss)) {
+                    ControlSelectionSheet(title, options, accent, onDismiss = dismiss)
+                }
+            }
+        }
+    }
+}
+
 /// A bottom selection panel (scrim + card of rows). Deliberately a lightweight custom overlay rather than
 /// a ModalBottomSheet: it renders over full-screen video, needs no experimental sheet-state plumbing, and
 /// the scrim tap dismisses. The picked row invokes its action and closes the sheet.
@@ -2922,12 +2986,15 @@ private fun ControlSelectionSheet(
             if (!sourceFilter || !filterFocused.value) runCatching { firstOptionFocus.requestFocus() }
         }
     }
+    // A clickable parent merges the sheet heading into the scrim. Keep the outside touch
+    // target separate so the header arrow belongs to the visible sheet and Back pops one level.
+    val outsideTap by rememberUpdatedState(if (page?.parent != null && back != null) back else onDismiss)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (rememberGlassOpaque()) Color.Black.copy(alpha = 0.4f) else Color.Transparent)
-            .clickable(onClick = onDismiss),
+            .background(if (rememberGlassOpaque()) Color.Black.copy(alpha = 0.4f) else Color.Transparent),
     ) {
+        Spacer(Modifier.matchParentSize().pointerInput(page) { detectTapGestures { outsideTap() } })
         Column(
             modifier = Modifier
                 .fillMaxWidth()

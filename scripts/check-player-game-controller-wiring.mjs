@@ -123,6 +123,17 @@ for (const call of ['openPanel(.subtitles)', 'openPanel(.audio)', 'openPanel(.so
 }
 check(/private var acceptsPlayerKeyboardTransport: Bool \{\s*acceptsPlayerCommand\(\)\s*\}/.test(phone),
   'iOS and Mac: the keyboard and the controller share one check');
+const phonePresentation = declaration(phone, 'private var keyboardPresentationAvailable: Bool {');
+const tvEditor = declaration(tv, 'private var playerEditorPresented: Bool {');
+for (const editor of ['seasonSubtitles.review', 'readingPanel', 'sceneCareEditor']) {
+  check(phonePresentation.includes(editor + ' == nil') && tvEditor.includes(editor + ' != nil'),
+    'Editors own input while ' + editor + ' is presented');
+}
+for (const handler of [tvAction, tvKeyboard, tvAccepts, declaration(tv, 'private func handlePress(_ type: UIPress.PressType) {'),
+  declaration(tv, 'private var remoteAccessibilityItems: [RemoteCatcher.AccessibilityItem] {')]) {
+  check(handler.includes('!playerEditorPresented'), 'TV ignores pending inputs behind a subtitle or scene editor');
+}
+check(/onSwipe: \{ if [^{}]*!playerEditorPresented/.test(tv), 'TV ignores a queued swipe when an editor opens');
 const phoneAccepts = declaration(phone, 'private func acceptsPlayerCommand(withPanel: Bool = false) -> Bool {');
 for (const part of ['keyboardPresentationAvailable', 'hasStartedPlaying', '!isLocked', '!loadFailed', '(withPanel || panel == nil)',
   '!touchOptionsVisible', '!skipEditActive', '!stillWatchingPrompt', '!scrubbing', '!editingVolume', '!switchingEpisode',

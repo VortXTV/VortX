@@ -593,3 +593,51 @@ test("episode search keeps the input visible while results update and only scrol
   assert.deepEqual(moves, [], "a query cannot scroll the focused field off a short screen");
   drawer.dispose();
 });
+
+test("personal scene slots retire with native bindings and legacy main replacements", async () => {
+  const f = await fixture(session());
+  const { viewerLocal } = await import("./viewerLocal.ts" + f.query);
+  const scenes = () => viewerLocal("scene-care");
+  const bind = id => f.profiles.mergeSyncedProfiles([{ id, name: "Viewer", main: true }], new Set(["one"]));
+  bind("main-a");
+  const legacy = scenes();
+  assert.ok(legacy);
+  f.local.setItem(legacy.key, "{}");
+  bind("main-b");
+  assert.equal(legacy.current(), false);
+  assert.equal(f.local.getItem(legacy.key), null);
+  const child = { ...secondary, binding: binding("shared", owner.id) };
+  admit(f, [owner, child]);
+  const original = scenes();
+  f.local.setItem(original.key, "{}");
+  admit(f, [{ ...owner, binding: binding("own", "new") }, child]);
+  assert.equal(f.local.getItem(original.key), null);
+  admit(f, [owner, child]);
+  f.local.setItem(scenes().key, "{}");
+  admit(f, [owner]);
+  assert.equal(f.local.getItem(original.key), null);
+  admit(f, [{ ...owner, kids: true }, child]);
+  assert.equal(scenes(), null);
+});
+
+for (const change of ["rebind", "restricted parent", "removed parent", "rename"]) {
+  test("Shared season files after a parent change and restoration · " + change, async () => {
+    const f = await fixture(session());
+    const { seasonSubtitles } = await import("./seasonSubtitles.ts" + f.query);
+    const child = { ...secondary, binding: binding("shared", owner.id) };
+    const open = () => seasonSubtitles({ type: "series", id: "tt1234567" }, 1,
+      [{ id: "tt1234567:1:1", season: 1, episode: 1 }], () => true);
+    admit(f, [owner, child]);
+    const season = open();
+    const file = new File(["1\n00:00:01,000 --> 00:00:02,000\nTest"], "S1E1.en.srt");
+    assert.ok((await season.review([file])).save([1]));
+    assert.ok(season.read(1));
+    const next = change === "rebind" ? { ...owner, binding: binding("own", "next") } :
+      change === "restricted parent" ? { ...owner, kids: true } : { ...owner, name: "Renamed" };
+    admit(f, change === "removed parent" ? [child] : [next, child]);
+    assert.equal(season.current(), false);
+    if (change !== "rename") assert.equal(!!open()?.read(1), false);
+    admit(f, [owner, child]);
+    assert.equal(!!open()?.read(1), change === "rename");
+  });
+}

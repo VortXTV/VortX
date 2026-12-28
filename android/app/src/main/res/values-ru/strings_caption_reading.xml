@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reading_title">Чтение китайских субтитров</string>
+    <string name="reading_summary">Пиньинь, словарь и второй файл</string>
+    <string name="reading_pinyin">Показывать пиньинь</string>
+    <string name="reading_on">Включено для этого видео</string>
+    <string name="reading_off">Выключено</string>
+    <string name="reading_review">Повторить слова</string>
+    <string name="reading_recent">Недавние китайские слова и иероглифы</string>
+    <string name="reading_glossary">Мой словарь</string>
+    <string name="reading_count">На устройстве сохранено %1$d из 100</string>
+    <string name="reading_limits">Выберите текстовые субтитры на китайском. Чтение зависит от контекста. В скобках указаны иероглифы с неоднозначным или неизвестным чтением. Субтитры в виде изображений не поддерживаются.</string>
+    <string name="reading_basic">На этом устройстве используется небольшой встроенный словарь. Можно добавить свой файл с произношением.</string>
+    <string name="reading_dual">Чтобы увидеть подсказки, отключите вторые субтитры. Выбранные дорожки не изменятся.</string>
+    <string name="reading_pick_file">Выбрать второй файл субтитров</string>
+    <string name="reading_file_types">Локальный SRT, VTT, ASS, SSA или SAMI · 8 МБ</string>
+    <string name="reading_existing">Выбрать файл, уже открытый для этого видео</string>
+    <string name="reading_earlier">Показывать второй файл на 250 мс раньше</string>
+    <string name="reading_later">Показывать второй файл на 250 мс позже</string>
+    <string name="reading_reset">Сбросить сдвиг второго файла</string>
+    <string name="reading_time">Сдвиг %1$d мс</string>
+    <string name="reading_remove_file">Убрать второй файл</string>
+    <string name="reading_dictionary">Загрузить произношение для этого видео</string>
+    <string name="reading_format">Текст UTF-8 до 64 КБ. В каждой строке укажите китайское слово, знак табуляции и пиньинь с пробелами между слогами. Например, 你好 → nǐ hǎo.</string>
+    <string name="reading_no_picker">Выбор файлов на этом устройстве недоступен. Пиньинь и словарь работают без него.</string>
+    <string name="reading_remove_dictionary">Убрать загруженные варианты чтения</string>
+    <string name="reading_no_words">Включите пиньинь и воспроизведите текстовые субтитры на китайском. Затем снова откройте список.</string>
+    <string name="reading_empty">Сохраняйте слова в разделе «Повторить слова», чтобы вернуться к ним здесь.</string>
+    <string name="reading_full">Словарь заполнен. Удалите слово, чтобы сохранить новое.</string>
+    <string name="reading_unknown">Чтение не определено</string>
+    <string name="reading_remove">Убрать из словаря</string>
+    <string name="reading_save">Сохранить в словарь</string>
+    <string name="reading_back">Назад</string>
+    <string name="reading_added">Второй файл включён для этого видео. Используется время из файла.</string>
+    <string name="reading_dictionary_loaded">Произношение загружено для этого видео.</string>
+    <string name="reading_loading">Чтение локального файла…</string>
+    <string name="reading_bad_file">Не удалось прочитать субтитры. Выберите корректный локальный текстовый файл до 8 МБ.</string>
+    <string name="reading_bad_dictionary">Не удалось загрузить список. Проверьте размер файла, знаки табуляции и пиньинь для каждого слова.</string>
+    <string name="reading_save_failed">Изменить словарь не удалось. Снова откройте подсказки для чтения и повторите попытку.</string>
+    <string name="reading_session_count">Для этого видео сохранено %1$d из 100</string>
+</resources>

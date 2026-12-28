@@ -914,6 +914,10 @@ struct PlaybackEvents {
     expected: Option<u64>,
     closed: bool,
     restarted: bool,
+    scene_position: Option<f64>,
+    scene_seek: bool,
+    scene_muted: bool,
+    scene_unmuted: bool,
 }
 
 impl PlaybackEvents {
@@ -921,6 +925,23 @@ impl PlaybackEvents {
         use FilePhase::*;
         let id = message.get("playlist_entry_id").and_then(Value::as_u64);
         self.phase = match (message.get("event").and_then(Value::as_str), &self.phase) {
+            (Some("seek"), _) => {
+                // A position queued earlier in this same poll belongs to the old visit.
+                self.scene_position = None;
+                self.scene_seek = true;
+                return;
+            }
+            (Some("property-change"), _) => {
+                match message["name"].as_str() {
+                    Some("time-pos") => self.scene_position = message["data"].as_f64(),
+                    Some("mute") if message["data"] == true => self.scene_muted = true,
+                    Some("mute") if self.scene_muted && message["data"] == false => {
+                        self.scene_unmuted = true;
+                    }
+                    _ => (),
+                }
+                return;
+            }
             (Some("playback-restart"), _) => {
                 self.restarted = true;
                 return;

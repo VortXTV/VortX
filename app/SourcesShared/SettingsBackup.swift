@@ -175,6 +175,8 @@ enum SettingsBackup {
         "vortx.local.addonSearch.v1.",
         "vortx.local.searchRecents.v1.",
         "vortx.local.hiddenRecommendations.v1.",
+        "vortx.local.readingGlossary.v1.",
+        "vortx.local.sceneCare.v1.",
         "stremiox.searchHistory.",
         // Never move an install identity, legacy unclaimed collection or private
         // account partition through generic settings. Only verified account

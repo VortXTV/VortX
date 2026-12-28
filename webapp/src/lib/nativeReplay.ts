@@ -5,7 +5,7 @@ import { onSessionAuthority } from "./vault";
 import { viewerStorageChanged } from "./viewerLocal";
 
 /** A lost invoke must not keep the ordinary status monitor in its seeking state. */
-async function bounded<T>(request: Promise<T>): Promise<T | null> {
+export async function bounded<T>(request: Promise<T>): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([request, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000); })]);
