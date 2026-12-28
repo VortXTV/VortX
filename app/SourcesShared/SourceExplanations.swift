@@ -41,6 +41,13 @@ extension SourceQuickFilterPolicy.Device {
         self.viewer = viewer
     }
 
+    /// The optional shortlist may only use the same visit and policy as these admitted rows.
+    func shortlistInputs(for owner: SourcePlaybackNotes.Viewer)
+        -> (preferences: StreamRanking.WorkerPreferences, group: String?, manualOnly: Set<String>)? {
+        guard viewer == owner, owner == .current, !preferences.isKids else { return nil }
+        return (preferences, bestGroup, manualOnly)
+    }
+
     private static func report(_ stream: CoreStream) -> Policy.Device.Video {
         let codecs = Set(StreamRanking.flavorTags(stream).compactMap(Policy.Codec.init(rawValue:)))
         return .report(stream, codecs: codecs)

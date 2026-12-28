@@ -17,11 +17,20 @@ struct PlayerTitleRequest: Identifiable {
     }
 }
 
+private enum OfferPostPlayKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (PostPlayRequest) -> Bool)? = nil
+}
+
 private enum ChoosePlayerTitleKey: EnvironmentKey {
     static let defaultValue: (@MainActor (PlayerTitleRequest) -> Bool)? = nil
 }
 
 extension EnvironmentValues {
+    var offerPostPlay: (@MainActor (PostPlayRequest) -> Bool)? {
+        get { self[OfferPostPlayKey.self] }
+        set { self[OfferPostPlayKey.self] = newValue }
+    }
+
     var choosePlayerTitle: (@MainActor (PlayerTitleRequest) -> Bool)? {
         get { self[ChoosePlayerTitleKey.self] }
         set { self[ChoosePlayerTitleKey.self] = newValue }
@@ -29,11 +38,13 @@ extension EnvironmentValues {
 }
 
 enum PlayerDestination: Identifiable {
+    case postPlay(PostPlayRequest)
     case sources(FailedEpisodeSources)
     case title(PlayerTitleRequest)
 
     var id: UUID {
         switch self {
+        case .postPlay(let request): return request.id
         case .sources(let request): return request.id
         case .title(let request): return request.id
         }
@@ -41,6 +52,7 @@ enum PlayerDestination: Identifiable {
 
     @MainActor var canPresent: Bool {
         switch self {
+        case .postPlay(let request): return request.canPresent
         case .sources(let request): return request.canPresent
         case .title(let request): return request.canPresent
         }
@@ -48,6 +60,8 @@ enum PlayerDestination: Identifiable {
 
     @ViewBuilder @MainActor var page: some View {
         switch self {
+        case .postPlay(let request):
+            PostPlayView(request: request)
         case .sources(let request):
             FailedEpisodeSourcePage(request: request)
         case .title(let request):

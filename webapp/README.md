@@ -46,6 +46,33 @@ and player commands, and only to the `https://web.vortx.tv` origin.
 Cinemeta supplies default catalogs/metadata. To get playable streams, open **Add-ons** and install
 a compatible stream add-on by its `manifest.json` URL. Browser storage also retains local state.
 
+## Read Trakt comments
+
+On web, desktop, LG webOS and Samsung Tizen, open an eligible movie, series or episode
+and choose **Trakt comments**. The action requires an exact IMDb title and, for an episode,
+matching season and episode numbers. It is unavailable during private playback and for
+kids, restricted or unverified profiles.
+
+On first use, enter the public **Client ID** from [your Trakt app](https://developer.trakt.tv/docs/create-an-app)
+and choose **Load comments**. Never enter a client secret, password or access token.
+The app’s [allowed JavaScript origins](https://developer.trakt.tv/docs/cors) must include
+the origin you use. Some packaged TV browsers may prevent this request. There is no proxy
+or account sign-in fallback.
+
+Opening the reader with a client ID sends Trakt your IP address, the public ID, the
+IMDb title ID and any selected episode numbers. The ID stays in this tab’s memory until
+you choose **Clear client ID**, switch profiles or accounts, reload or close the app.
+No comments, client ID or reading history are written to browser storage or synced.
+Opening the ordinary title page makes no Trakt comments request.
+
+Choose **Most liked**, **Newest** or **Oldest**. Use the page buttons for more results.
+All comments and reviews start hidden. Choose a row’s **Show** button to reveal its
+text, including any inline spoilers. Links and images remain plain text.
+On a TV, use Up or Down to scroll long comments and Back to close the reader.
+The reader cannot post, like or reply to comments.
+
+VortX uses Trakt but is not endorsed or certified by Trakt.
+
 ## Account and sync
 
 Use the client locally, or sign into a VortX account with its encrypted account vault. Sign-in and

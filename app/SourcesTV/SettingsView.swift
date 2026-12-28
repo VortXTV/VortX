@@ -829,6 +829,7 @@ struct SettingsView: View {
             Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             WholeEpisodeSettingsLink(core: core)
+            PostPlaySettings()
             choiceRow(String(localized: "Still watching prompt"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { stillWatchingPromptEnabled ? "1" : "0" }, set: { stillWatchingPromptEnabled = ($0 == "1") }))
             Text("Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.")

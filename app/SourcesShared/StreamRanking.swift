@@ -1388,8 +1388,12 @@ enum StreamRanking {
         // SxxEyy token (or "season"/"episode") is the only content-type signal in the stream text.
         let isEpisode = firstMatch(text, #"s\d{1,2}[ ._-]?e\d{1,2}"#) != nil
             || hasTag(text, "season") || hasTag(text, "episode")
-        let height = knownResolution(text)
-        if height == 4000 {
+        return implausibleForResolution(height: knownResolution(text), megabytes: mb, isEpisode: isEpisode)
+    }
+
+    /// Share this floor with exact-file checks. The ranker represents 2160p with a 4000 score.
+    static func implausibleForResolution(height: Int?, megabytes mb: Double, isEpisode: Bool) -> Bool {
+        if height == 4000 || height == 2160 {
             // A real 4K movie is multi-GB; a 4K episode is hundreds of MB. A 720p file merely TAGGED 4K
             // (the "200 MB 4K" case) sits far below these floors and is distrusted.
             return mb < (isEpisode ? 700 : 1800)

@@ -91,9 +91,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
 import com.vortx.android.ui.components.FallbackArtwork
+import com.vortx.android.ui.components.TraktCommentActions
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
 import com.vortx.android.ui.components.rememberTorrentLabels
+import com.vortx.android.sources.ShortlistPick
+import com.vortx.android.ui.components.PlayedTracks
+import com.vortx.android.ui.components.SourceShortlistButton
+import com.vortx.android.ui.components.rememberShortlistProfile
+import com.vortx.android.ui.components.withShortlistCost
 import com.vortx.android.ui.components.rememberPlayedTracks
 import com.vortx.android.VortXApplication
 import com.vortx.android.catalog.AddonSimilarClient
@@ -599,7 +605,8 @@ fun DetailScreen(
     // DET financials / collection / release dates: MOVIES ONLY, off the keyless edge. Financials is gated on
     // the Home & Discover "Show budget & box office" setting. Fail-soft: null leaves each row / rail omitted.
     var financials by remember { mutableStateOf<FinancialsClient.Financials?>(null) }
-    var movieCollection by remember { mutableStateOf<CollectionClient.MovieCollection?>(null) }
+    var movieCollection by remember(viewModel, castImdbId) { mutableStateOf<CollectionClient.MovieCollection?>(null) }
+    com.vortx.android.player.BindPostPlayCatalog(viewModel, loadedMeta?.data, recommendations, movieCollection, visibleSimilar)
     var releaseDates by remember { mutableStateOf<ReleaseDatesClient.ReleaseDates?>(null) }
     val discoverPrefs = remember(context) { HomeDiscoverPreferences(context) }
     val showFinancials = discoverPrefs.showFinancials
@@ -898,6 +905,11 @@ fun DetailScreen(
                     ActionsCluster(
                         m = m.data,
                         primaryEpisode = viewModel.primaryEpisode(),
+                        comments = {
+                            if (!autoWatch && !resolving && playback !is Playback.Ready && downloadLaunch?.isActive != true) {
+                                TraktCommentActions(viewModel, m.data, selectedEpisodeId, tv = false)
+                            }
+                        },
                         watchEnabled = !manualMovieRowsOnly && viewModel.bestSource() != null && !resolving,
                         resolving = resolving,
                         stopWaiting = usenetWait?.takeIf { resolving }?.let { wait ->
@@ -1049,6 +1061,8 @@ fun DetailScreen(
                                     torrentLabel = torrentLabel,
                                     libraryModel = viewModel,
                                     onLibraryCheck = onAutoWatchCancelled,
+                                    playedTracks = playedTracks,
+                                    onShortlistPlay = { pick -> beginManualPlayback { viewModel.playShortlisted(pick) } },
                                     releases = releaseMemory,
                                     quickFilterScope = viewModel to selectedEpisodeId,
                                     animeAccess = viewModel.animeReleaseAccess(streamsState, selectedEpisodeId),
@@ -1713,6 +1727,7 @@ private fun RatingsTokenStrip(ratings: MdbListRatings, modifier: Modifier = Modi
 private fun ActionsCluster(
     m: MetaDetail,
     primaryEpisode: Pair<Episode, Boolean>?,
+    comments: @Composable () -> Unit,
     watchEnabled: Boolean,
     resolving: Boolean,
     stopWaiting: (() -> Unit)?,
@@ -1838,6 +1853,7 @@ private fun ActionsCluster(
                 tv = false,
             )
             TraktRatingAction(detail = m, resolving = resolving, tv = false)
+            comments()
             // Movie-level watched toggle (a series marks watched per-episode/season via the
             // SeasonSelector's chips instead, since there's no single "the" episode here).
             if (m.videos.isEmpty() && !m.hasEpisodeChoices) {
@@ -2626,6 +2642,8 @@ private fun SourcesSection(
     torrentLabel: (StreamSource) -> String?,
     libraryModel: DetailViewModel,
     onLibraryCheck: () -> Boolean,
+    playedTracks: PlayedTracks?,
+    onShortlistPlay: (ShortlistPick) -> Unit,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     animeAccess: AnimeReleaseAccess?,
@@ -2668,7 +2686,9 @@ private fun SourcesSection(
     // returning from the Sources settings screen recomposes this and reflects the new density immediately;
     // NOT remembered, deliberately, exactly like the Settings summary rows do (OtherScreens.kt).
     val displayPrefs = SourcePreferencesStore(LocalContext.current.applicationContext)
-    val compactRows = displayPrefs.compactStreamLabels
+    val shortlist = rememberShortlistProfile(libraryModel, playedTracks)
+    val format = shortlist?.settings
+    val compactRows = displayPrefs.compactStreamLabels || format?.compact == true
     Column(
         modifier = Modifier.padding(VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -2806,6 +2826,11 @@ private fun SourcesSection(
                                     renderLimit = SOURCE_WINDOW_INITIAL
                                 }
                             })
+                        if (shortlist != null && playedTracks != null) SourceShortlistButton(
+                            model = libraryModel, profile = shortlist, tracks = playedTracks, guide = guide,
+                            groups = facetGroups, best = watchChoice, revision = currentCacheRevision,
+                            tv = false, resolving = resolving, onManual = onLibraryCheck, onPlay = onShortlistPlay,
+                        )
                         sourceSortOptions.forEach { (key, label) ->
                             Chip(
                                 label = label,
@@ -3024,8 +3049,8 @@ private fun SourcesSection(
                             StreamRowWithPinMenu(
                                 source = source,
                                 route = torrentLabel(source),
-                                explanation = guide.explain(source, watch = source === watchChoice),
-                                facts = facts,
+                                explanation = withShortlistCost(source, guide.explain(source, watch = source === watchChoice)),
+                                facts = remember(facts, format) { format?.present(facts) ?: facts },
                                 release = StreamRanking.releaseLabel(source, releases) ?: anime?.matches?.label(source),
                                 pinned = pinned,
                                 canPin = group.pinOrigin != null,

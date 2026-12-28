@@ -351,9 +351,9 @@ struct DevicePlaybackMemoryTests {
         let classPrefixes = [
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
-            "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix,
+            "vortx.streams.shortlist.v1.", "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix,
             "vortx.local.movieWatchCounts.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
-        ] + Fixture.skipPrefixes + ["vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1."] + Fixture.livePrefixes
+        ] + Fixture.skipPrefixes + ["vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1."] + Fixture.livePrefixes
         Fixture.removeEverything()
 
         let counts = "vortx.local.movieWatchCounts.v1." + owner.uuidString
@@ -365,6 +365,11 @@ struct DevicePlaybackMemoryTests {
                "profile deletion removes its own movie counts and consent")
         DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
         expect(defaults.data(forKey: secondCounts) == nil, "sign-out forgets local movie counts and consent")
+
+        let shortlistKey = "vortx.streams.shortlist.v1." + owner.uuidString + ".viewer."
+        let otherShortlistKey = "vortx.streams.shortlist.v1." + second.uuidString + ".viewer."
+        defaults.set(Data([1]), forKey: shortlistKey)
+        defaults.set(Data([2]), forKey: otherShortlistKey)
 
         let patternKey = "vortx.streams.sourceLimits.patternSync." + owner.uuidString + ".viewer"
         let otherPatternKey = "vortx.streams.sourceLimits.patternSync." + second.uuidString + ".viewer"
@@ -382,6 +387,10 @@ struct DevicePlaybackMemoryTests {
         let otherSceneKey = "vortx.local.sceneCare.v1." + second.uuidString
         defaults.set("one", forKey: sceneKey)
         defaults.set("two", forKey: otherSceneKey)
+        let postPlayKey = "vortx.local.postPlay.v1." + owner.uuidString
+        let otherPostPlayKey = "vortx.local.postPlay.v1." + second.uuidString
+        defaults.set(true, forKey: postPlayKey)
+        defaults.set(true, forKey: otherPostPlayKey)
         defaults.set("one", forKey: hiddenKey)
         defaults.set("two", forKey: otherHiddenKey)
         defaults.set(true, forKey: patternKey)
@@ -394,6 +403,10 @@ struct DevicePlaybackMemoryTests {
                "deleting a profile purges its own Discover draws")
         expect(defaults.object(forKey: sceneKey) == nil && defaults.string(forKey: otherSceneKey) == "two",
                "only the deleted viewer loses their personal scene rules")
+        expect(defaults.object(forKey: postPlayKey) == nil && defaults.bool(forKey: otherPostPlayKey),
+               "post-play opt-in is removed for the deleted profile alone")
+        expect(defaults.object(forKey: shortlistKey) == nil && defaults.data(forKey: otherShortlistKey) == Data([2]),
+               "deleting a profile forgets only its own shortlist")
         expect(defaults.object(forKey: hiddenKey) == nil && defaults.string(forKey: otherHiddenKey) == "two",
                "deleting a profile purges its hidden recommendation labels alone")
         expect(defaults.object(forKey: patternKey) == nil && defaults.object(forKey: patternKey + ".except") == nil
@@ -404,6 +417,8 @@ struct DevicePlaybackMemoryTests {
         expect(defaults.object(forKey: otherGuideKey) == nil, "sign-out purges local content advisories")
         expect(defaults.object(forKey: otherDrawKey) == nil, "sign-out purges local Discover draws")
         expect(defaults.object(forKey: otherSceneKey) == nil, "account sign-out forgets scene and word choices")
+        expect(defaults.object(forKey: otherPostPlayKey) == nil, "sign-out forgets post-play opt-ins")
+        expect(defaults.object(forKey: otherShortlistKey) == nil, "sign-out forgets every profile’s shortlist")
         expect(defaults.object(forKey: otherHiddenKey) == nil, "sign-out purges hidden recommendation labels")
         expect(defaults.object(forKey: playbackUndo) == nil, "sign-out forgets local playback check undo")
         defaults.removeObject(forKey: playbackUndo)
@@ -412,7 +427,7 @@ struct DevicePlaybackMemoryTests {
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, source pattern choices, add-on caption preference, skip choices, hidden recommendations, content advisories and the Live TV favourites, recent channels and reminders")
+               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, shortlist, source pattern choices, add-on caption preference, skip choices, hidden recommendations, content advisories and the Live TV favourites, recent channels and reminders")
         expect(DevicePlaybackMemory.deviceKeys
                 == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey, playbackUndo],
                "the device-wide family is the pending external player handoffs, the remembered usenet releases, the verified track facts and playback check undo")

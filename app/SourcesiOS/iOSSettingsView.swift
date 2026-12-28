@@ -1072,6 +1072,7 @@ struct iOSSettingsView: View {
             Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
                 .font(.caption).foregroundStyle(.secondary)
             WholeEpisodeSettingsLink(core: core)
+            PostPlaySettings()
             Toggle("Still watching prompt", isOn: $stillWatchingPromptEnabled)
                 .tint(Theme.Palette.accent)
             Text("Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.")

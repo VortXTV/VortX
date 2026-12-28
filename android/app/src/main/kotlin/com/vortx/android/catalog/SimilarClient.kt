@@ -2,6 +2,19 @@ package com.vortx.android.catalog
 
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import org.json.JSONObject
+
+/** Do not discard an explicit provider veto or coerce an unrelated result into the requested type. */
+internal fun JSONObject.permitsRecommendation(type: MediaType): Boolean {
+    val media = when (type) {
+        MediaType.MOVIE -> "movie"
+        MediaType.SERIES -> "tv"
+        else -> return false
+    }
+    return (isNull("adult") || opt("adult") == false) && (isNull("isLive") || opt("isLive") == false) &&
+        (isNull("live") || opt("live") == false) && (isNull("media_type") || opt("media_type") == media) &&
+        (isNull("type") || opt("type") == type.id)
+}
 
 /// DET-3 "More Like This": TMDB recommendations for a title, mapped onto the same [MetaItem] cards the
 /// hub rails use so each tile opens the normal engine-backed detail + stream path. The Android analogue
@@ -36,6 +49,7 @@ object SimilarClient {
         val ranked = ArrayList<Ranked>(results.length())
         for (index in 0 until results.length()) {
             val entry = results.optJSONObject(index) ?: continue
+            if (!entry.permitsRecommendation(type)) continue
             val tid = entry.optInt("id", 0).takeIf { it > 0 } ?: continue
             if (tid == seedId) continue // exclude self
             val name = (entry.optStringOrNull("title") ?: entry.optStringOrNull("name")) ?: continue
@@ -53,6 +67,7 @@ object SimilarClient {
                     poster = "${CatalogTmdbEdge.IMAGE_BASE}/w342$posterPath",
                     background = entry.tmdbCardBackdrop(),
                     year = date.take(4).takeIf { it.length == 4 },
+                    previewRelease = date.takeIf { it.isNotBlank() },
                 ),
                 sameLanguage = entry.optStringOrNull("original_language") == seedLanguage,
                 index = index,

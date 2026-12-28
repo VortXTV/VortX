@@ -12,7 +12,11 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 const mocks = {
   "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.detailFixture.meta(id);
     export const fetchStreams=(a,t,id,listing)=>globalThis.detailFixture.fetchStreams(id,listing,a);
-    export const fetchSimilar=async()=>[]; export const fetchSubtitles=async(...args)=>globalThis.detailFixture.subtitles?.(...args)??[];`,
+    export const fetchSimilar=async(_item,_providers,request)=>{
+      const f=globalThis.detailFixture;
+      if (f.similar) request.admitted?.({ current:()=>globalThis.detailFixture===f && !f.similarExpired, aliases:id=>[id] });
+      return f.similar??[];
+    }; export const fetchSubtitles=async(...args)=>globalThis.detailFixture.subtitles?.(...args)??[];`,
   "../lib/player": `export const play=async(url,title,options)=>{const f=globalThis.detailFixture;f.token++;f.open=true;f.played.push({url,title,options});f.onPlay?.();};
     export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{globalThis.detailFixture.skipDeliveries++;};
     export const close=()=>{const f=globalThis.detailFixture;f.token++;f.closed+=1;f.open=false;}; export const isPlayerOpen=()=>!!globalThis.detailFixture?.open;`,
@@ -20,7 +24,7 @@ const mocks = {
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
   "../lib/store": `export const installedUrls=()=>globalThis.detailFixture?.installed ?? [];
     export const captureProgressAdmission=()=>{const scope=globalThis.detailFixture.account;return ()=>scope===globalThis.detailFixture.account};
-    export const cwPosition=()=>0; export const completedMovieIds=()=>null; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
+    export const cwPosition=()=>0; export const completedMovieIds=()=>null; export const completedEpisodeIds=()=>new Set(globalThis.detailFixture?.finished); export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -1857,4 +1861,103 @@ test("whole episode Next cannot prepare from a source marked as a scheduled prog
   assert.equal(options.onNextEpisode, undefined);
   assert.equal(options.onPrepareNextEpisode, undefined);
   assert.equal(options.onPreloadNextEpisode, undefined);
+});
+
+test("after credits uses only already admitted Detail picks and opens a title under the original viewer", async t => {
+  const { activeProfile } = await import("./profiles.ts");
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const owner = activeProfile();
+  const key = viewerLocal("post-play").key;
+  const oldLocation = globalThis.location;
+  globalThis.location = { hash: "#/detail/movie/tt9" };
+  const host = newHost();
+  t.after(() => {
+    closeDetail();
+    host.remove();
+    globalThis.location = oldLocation;
+    localStorage.removeItem(key);
+    delete owner.kids;
+  });
+  const start = async () => {
+    const f = fixture(() => [addon("a", row("film", "1080p BluRay"))]);
+    f.meta = async id => ({ id, type: "movie", name: "Harbour" });
+    f.similar = [{ type: "movie", id: "tt9000999", name: "Fresh" }];
+    await openDetail(host, [], "movie", "tt9"); await flush();
+    await action("play-best");
+    return [f, f.played[0]?.options.browse];
+  };
+  const [, off] = await start();
+  assert.equal(off.postPlay, undefined);
+  assert.ok((await import("./postPlay.ts")).postPlaySetting(owner.id).toggle());
+  const [f, browse] = await start();
+  assert.deepEqual(browse.postPlay().map(row => row.item.id), ["tt9000999"]);
+  assert.equal(f.calls("tt9"), 1);
+  assert.equal(f.calls("tt9000999"), 0, "no source requests for post-play cards");
+  assert.equal(f.played.length, 1);
+  f.similarExpired = true;
+  assert.deepEqual(browse.postPlay(), [], "retired provider pages never supply picks");
+  f.similarExpired = false;
+  f.account++;
+  assert.deepEqual(browse.postPlay(), []);
+  const [fresh, picks] = await start();
+  picks.open(picks.postPlay()[0].item);
+  assert.equal(globalThis.location.hash, "#/detail/movie/tt9000999");
+  assert.equal(fresh.closed, 1);
+  assert.equal(fresh.played.length, 1);
+  owner.kids = true;
+  assert.equal((await start())[1], undefined);
+});
+
+test("after credits validates the original complete episode inventory, exact prior plays and finale metadata", async t => {
+  const { activeProfile } = await import("./profiles.ts");
+  const { postPlaySetting } = await import("./postPlay.ts");
+  const { id } = activeProfile();
+  const host = newHost();
+  assert.ok(postPlaySetting(id).toggle());
+  t.after(() => { closeDetail(); host.remove(); postPlaySetting(id)?.toggle(); });
+  const locks = Object.getOwnPropertyDescriptor(navigator, "locks");
+  Object.defineProperty(navigator, "locks", { value: { request: async (_, __, fn) => fn() }, configurable: true });
+  const history = (await import("./store.ts")).openWatchHistory(id);
+  t.after(async () => {
+    const win = Object.getOwnPropertyDescriptor(globalThis, "window");
+    if (!win) globalThis.window = new EventTarget();
+    try {
+      await history.clear();
+    } finally {
+      if (!win) delete globalThis.window;
+      if (locks) Object.defineProperty(navigator, "locks", locks);
+      else delete navigator.locks;
+    }
+  });
+  for (const mode of ["jump", "legacy", "completed", "foreign", "partial", "missing", "returning", "later", "special"]) {
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+    const videos = series.videos.map(v => ({ ...v, released: "2020-01-01" }));
+    if (mode === "foreign") videos[0].seriesId = "other";
+    if (mode === "partial") videos.push({ id: "damaged" });
+    if (mode === "later") videos.push({ id: "tt7:2:1", season: 2, episode: 1, released: "2999-01-01" });
+    if (mode === "special") videos[2].season = 0;
+    f.meta = async () => ({ ...series, videos, status: mode === "returning" ? "Returning Series" : "Ended",
+      number_of_episodes: mode === "missing" ? undefined : 3 });
+    f.finished = mode === "jump" ? [] : [videos[0].id, videos[1].id];
+    // The shared browser's legacy Continue Watching tombstones survive an account reset.
+    // Even after opting back in, only confirmed plays from this viewer establish a finale.
+    if (mode === "completed") {
+      await history.record(true);
+      for (const videoId of f.finished) await history.complete({ type: "series", metaId: series.id, videoId,
+        title: series.name, watchedAt: new Date(Date.now() - 60_000).toISOString(), watched: true,
+        offsetMs: 0, durationMs: 100000, timesWatched: 1 }, () => true);
+    }
+    f.similar = [{ type: "series", id: "tt9000999", name: "Fresh" }];
+    if (mode === "special") {
+      videos[2].id = "tt7:0:3";
+      await openDetail(host, [], "series", series.id);
+      await action("open-episode", { videoId: videos[2].id }); await flush();
+      await action("play-best");
+    } else await watchEpisode(host, 3);
+    const opts = f.played[0].options;
+    const picks = opts.browse.postPlay?.() ?? [];
+    assert.deepEqual(picks.map(row => row.item.id), mode === "completed" ? ["tt9000999"] : [], mode);
+    closePlayer();
+    closeDetail();
+  }
 });

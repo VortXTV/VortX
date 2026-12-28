@@ -2,6 +2,7 @@ import "./styles/app.css";
 import "./styles/catalogDashboard.css";
 import "./styles/playerBrowse.css";
 import "./styles/contentAdvisories.css";
+import "./styles/traktReader.css";
 import "./styles/tv.css"; // 10-foot presentation; scoped under html.tv, inert unless the TV layer turns on
 import "./styles/controller.css"; // game controller focus ring; scoped under html.controller-focus
 

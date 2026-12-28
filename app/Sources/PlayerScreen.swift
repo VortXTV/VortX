@@ -2474,6 +2474,7 @@ struct PlayerScreen: View {
     /// Navigation-only receipt for the media this exact player load actually admitted. Persistence remains
     /// owned by the captured playback target; a presenter must not infer the closing episode from lagging CW.
     var onPlaybackIdentityCommitted: (PlaybackMeta) -> Void = { _ in }
+    var fromSeriesMix = false
     var onSeriesMixStarted: (@MainActor (PlaybackMeta) -> Void)? = nil
     var liveNavigation: LiveChannelNavigation? = nil
     var ownsLivePresentation: () -> Bool = { false }
@@ -3025,6 +3026,8 @@ struct PlayerScreen: View {
     @State private var failedEpisodeResolutionID: String?
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
     @Environment(\.choosePlayerTitle) private var choosePlayerTitle
+    @Environment(\.offerPostPlay) private var offerPostPlay
+    @State private var postPlayAccess: PostPlayAccess?
     @State private var playerBrowser: PlayerBrowseMenu?
     @State private var failedEpisodeSources: FailedEpisodeSources?
     /// A manual Next/Previous press can arrive while a Continue Watching player still has only a partial
@@ -3502,6 +3505,10 @@ struct PlayerScreen: View {
         // views unmount their looping libmpv clip on it, instead of decoding a 1080p trailer beneath the
         // whole movie (micro stutter + audio crackle on every stream).
         .onAppear {
+            if privatePlayback == nil, !isTrailer, playbackQueueToken == nil, downloadedPlayback == nil,
+               offerPostPlay != nil, postPlayAccess == nil {
+                postPlayAccess = PostPlayAccess.optedIn()
+            }
             FullscreenPlaybackGate.shared.playerDidAppear(playbackGateToken)
             if privatePlayback == nil, !isTrailer { RecentPlayback.shared.record(.begin, screen: playbackGateToken) }
             #if os(iOS)
@@ -6114,6 +6121,7 @@ struct PlayerScreen: View {
                 } else if let m = curMeta, terminalRewindGate.issueTerminalRewind() {
                     core.finishedWatching(libraryId: m.libraryId, target: playbackMutationTarget)
                 }
+                stagePostPlayIfEligible()
                 if let h = currentTorrentHash { closeTorrent(hash: h) }   // terminal exit: free the torrent engine (no-op for direct/debrid)
                 DiskCacheSetting.clearCache()   // terminal: drop the finished title's on-disk buffer
                 exitPlayerFullScreenIfNeeded()  // item 6: land back in windowed browse, not stranded fullscreen
@@ -10884,8 +10892,10 @@ struct PlayerScreen: View {
             case .refresh, .keepState:
                 guard !Task.isCancelled,
                       terminalRefreshTargetIsCurrent(target, loadToken: loadToken) else { return }
-                if canExitAtKnownEpisodeBoundary { leavePlayback() }
-                else { presentUnavailableEpisodeInventory() }
+                if canExitAtKnownEpisodeBoundary {
+                    stagePostPlayIfEligible()
+                    leavePlayback()
+                } else { presentUnavailableEpisodeInventory() }
             }
         }
     }
@@ -10907,6 +10917,37 @@ struct PlayerScreen: View {
         invalidatePreparedEpisode(reason: "automatic episode target changed")
         if let owner = committedLoadToken {
             (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: owner, reason: "episode target changed")
+        }
+    }
+
+    private var creditSceneHints: Set<SegmentCandidate.Scene> {
+        guard !skipTimeline.sceneHints.isEmpty, !skipTimingPending, privatePlayback == nil,
+              !isTrailer, !effectivelyLive, hasStartedPlaying, !loadFailed,
+              PlayerAutomaticCaptionChoice.currentViewer(playbackMutationTarget, core: core) else { return [] }
+        return skipTimeline.sceneHints
+    }
+
+    /// Called only by the accepted terminal EOF branches, after every explicit handoff.
+    /// There is no countdown and the normal exit still releases the engine immediately.
+    private func stagePostPlayIfEligible() {
+        guard let postPlayAccess, let offerPostPlay, let meta = curMeta, markedWatched,
+              allowsWholeEpisodeChoices, acceptsPlayerCommand(), watchPartyScenePhase == .active,
+              !fromSeriesMix, !canNextEpisode, !hasNext, !showPlaybackProblem, liveNavigation == nil,
+              sleepMinutes == nil, !sleepAtEpisodeEnd, !upNextSuppressed,
+              let load = coordinator.player?.activeLoadToken, callbackBelongsToCommittedMedia(load),
+              completionEvidence.settledProgress(owner: load) != nil else { return }
+        if let direct = coordinator.player as? AVPlayerEngineController,
+           direct.isPictureInPictureActive || direct.isPictureInPictureTransitioning || direct.player.isExternalPlaybackActive { return }
+        #if os(iOS) && VORTX_AETHER_ENGINE
+        if let pip = (coordinator.player as? AetherEngineController)?.pictureInPicture,
+           pip.isPictureInPictureActive || pip.isPictureInPictureTransitioning { return }
+        #endif
+        #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+        guard !googleCast.state.connecting, !googleCast.state.suspended else { return }
+        #endif
+        let inventory = meta.type == "series" ? seriesInventory(from: terminalEpisodeSource, authority: terminalInventoryAuthority) : nil
+        if let request = PostPlayRequest(meta: meta, target: playbackMutationTarget, access: postPlayAccess, inventory: inventory) {
+            _ = offerPostPlay(request)
         }
     }
 
@@ -12421,6 +12462,7 @@ struct PlayerScreen: View {
 
             VStack(spacing: 0) {
                 PlayerLayer { topBar }
+                CreditSceneBadge(hints: creditSceneHints)
                 if showPlayerClock {
                     PlayerClockReadout()
                         .frame(maxWidth: .infinity, alignment: .trailing)

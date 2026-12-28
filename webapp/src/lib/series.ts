@@ -96,6 +96,8 @@ export function seriesEpisodes(seriesId: string, videos: unknown, source: "origi
     for (const key of ["title", "name", "released", "overview", "description"] as const) {
       if (typeof row[key] === "string") video[key] = row[key];
     }
+    if (source === "original" && (row.isSeriesFinale === true || row.seriesFinale === true ||
+        row.episode_type === "series_finale")) video.seriesFinale = true;
     if (source === "original" && typeof row.thumbnail === "string") video.thumbnail = row.thumbnail;
     const score = row.rating ?? row.imdbRating ?? row.vote_average;
     if (source === "original" && (typeof score === "number" || (typeof score === "string" && /^\d{1,2}(\.\d+)?$/.test(score))) &&

@@ -9,6 +9,7 @@ import Foundation
     private static let readingPrefix = "vortx.local.readingGlossary.v1."
     private static let prefix = "vortx.local.hiddenRecommendations.v1."
     private static let drawPrefix = "vortx.local.discoverDraws.v1."
+    private static let postPlayPrefix = "vortx.local.postPlay.v1."
 
     struct Viewer: Equatable {
         let target: PlaybackMutationTarget
@@ -87,6 +88,7 @@ import Foundation
     private static func auxiliaryProfile(_ key: String) -> UUID? {
         let agenda = "vortx.live.layout."
         let prefix: String
+        if key.hasPrefix(postPlayPrefix) { return UUID(uuidString: String(key.dropFirst(postPlayPrefix.count))) }
         if key.hasPrefix(drawPrefix) { prefix = drawPrefix }
         else if key.hasPrefix(readingPrefix) { prefix = readingPrefix }
         else if key.hasPrefix(agenda), key.hasSuffix(".agenda") { prefix = agenda }
@@ -116,10 +118,10 @@ import Foundation
         MovieWatchCounts.shared.reconcile(retaining: profiles)
         roster = profiles
         if case .native(let active?)? = installation?.target, !profiles.contains(active.profileID) { retire() }
-        let live = Set(profiles.map { Self.prefix + $0.uuidString })
+        let live = Set(profiles.flatMap { [Self.prefix + $0.uuidString, Self.postPlayPrefix + $0.uuidString] })
         let stale = defaults.dictionaryRepresentation().keys.filter { key in
             if let id = Self.auxiliaryProfile(key) { return !profiles.contains(id) }
-            return key.hasPrefix(Self.prefix) && !live.contains(key)
+            return (key.hasPrefix(Self.prefix) || key.hasPrefix(Self.postPlayPrefix)) && !live.contains(key)
         }
         guard !stale.isEmpty else { return }
         VortXSyncManager.suppressHousekeeping { [defaults] in
@@ -158,6 +160,10 @@ import Foundation
             VortXSyncManager.suppressHousekeeping { [defaults] in
                 for key in replaced { defaults.removeObject(forKey: key) }
             }
+        }
+        let consent = Self.postPlayPrefix + active.profileID.uuidString
+        if let saved = defaults.string(forKey: consent), saved != stamp {
+            VortXSyncManager.suppressHousekeeping { [defaults] in defaults.removeObject(forKey: consent) }
         }
         if let data = defaults.data(forKey: key), read(data, stamp: stamp) == nil {
             // A later return to the same slot cannot resurrect a replaced viewer's labels.
@@ -232,6 +238,21 @@ import Foundation
     func entries(for owner: Viewer) -> [Entry] {
         guard viewer == owner, let data = defaults.data(forKey: owner.key) else { return [] }
         return read(data, stamp: owner.stamp)?.entries ?? []
+    }
+
+    func postPlayEnabled(for owner: Viewer) -> Bool {
+        guard viewer == owner, case .native(let active?) = owner.target else { return false }
+        return defaults.string(forKey: Self.postPlayPrefix + active.profileID.uuidString) == owner.stamp
+    }
+
+    func setPostPlay(_ enabled: Bool, for owner: Viewer) {
+        guard viewer == owner, case .native(let active?) = owner.target else { return }
+        let key = Self.postPlayPrefix + active.profileID.uuidString
+        VortXSyncManager.suppressHousekeeping { [defaults] in
+            if enabled { defaults.set(owner.stamp, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        revision &+= 1
     }
 
     var mask: Mask? {

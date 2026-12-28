@@ -401,3 +401,61 @@ html.tv .pb-titles .pb-card:focus { outline: none; }
   .pb-titles .pb-panel { background: var(--bg); }
   .pb-titles .pb-card:focus, html.tv .pb-titles .pb-card:focus { outline: 3px solid var(--text); }
 }
+
+/* Text-only end choices work offline and use the same surfaces as the in-player drawer. */
+.post-play {
+  position: absolute;
+  inset: 0;
+  z-index: 26;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: clamp(.65rem, 3vw, 2.75rem);
+  padding-bottom: max(clamp(.65rem, 3vw, 2.75rem), env(safe-area-inset-bottom));
+  background: linear-gradient(transparent, rgb(0 0 0 / .6));
+  color: var(--text);
+  cursor: auto;
+}
+.post-play-panel {
+  width: min(100%, 62rem);
+  max-height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--bg);
+  border: 1px solid var(--hairline);
+  border-radius: 1.2rem;
+  padding: .85rem clamp(.8rem, 2vw, 1.6rem) 1.25rem;
+  box-shadow: 0 1rem 3rem rgb(0 0 0 / .4);
+}
+.post-play-panel header, .post-play-list { display: flex; gap: .75rem; align-items: center; }
+.post-play-panel header { justify-content: space-between; margin-bottom: .8rem; }
+.post-play-panel h2 { font: 700 clamp(1.05rem, 2vw, 1.45rem)/1.25 var(--font); margin: 0; text-align: start; }
+.post-play-panel button {
+  min-height: 44px;
+  padding: .65rem 1rem;
+  border: 1px solid var(--hairline);
+  border-radius: .85rem;
+  background: var(--glass-player);
+  color: var(--text);
+  text-align: start;
+}
+.post-play-panel button:focus { outline: 3px solid currentColor; outline-offset: 2px; }
+.post-play-list { align-items: stretch; }
+.post-play-list button { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.post-play-choice span { display: block; margin-bottom: .3rem; font-size: .86em; }
+.post-play-choice strong { display: block; font-size: 1.1em; }
+.pl-credit-scene {
+  background: #16342f;
+  color: #c4f6e9;
+  border-radius: .65rem;
+  font-size: .87em;
+  font-weight: 650;
+  padding: .4em .65em;
+  max-width: 14em;
+}
+@media (max-width: 42rem) {
+  .post-play-list { flex-direction: column; }
+  .post-play-panel header { gap: .35rem; }
+  .pl-top:has(.pl-credit-scene:not([hidden])) { flex-wrap: wrap; }
+  .pl-credit-scene { order: 1; margin-inline-start: auto; }
+}

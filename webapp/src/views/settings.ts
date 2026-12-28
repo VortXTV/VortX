@@ -62,6 +62,7 @@ import {
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
 import { AUTO_SKIP_CHOICES, parseAutoSkipDelay, type AutoSkipKinds } from "../lib/autoSkip";
+import { postPlaySetting } from "../lib/postPlay";
 import { autoSkipKindSetting, INTRO_PROMPT_LIMIT } from "../lib/autoSkipKinds";
 import { episodeChoices, type EpisodeChoices } from "../lib/episodeChoices";
 import { episodeButtons, episodeFailure, episodeHint, episodeKinds, episodeNames, episodeToggle } from "./episodeOptions";
@@ -161,6 +162,7 @@ let logoutNotice = "";
 let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
 let previews: ReturnType<typeof previewEditor>;
+let endEditor: ReturnType<typeof postPlaySetting> = null;
 let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
 let advisoryEditor: ReturnType<typeof advisoryPreferences>;
 let closeAdvisorySettings: (() => void) | undefined;
@@ -256,6 +258,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
   previews = unavailable || active.kids ? undefined : previewEditor(active.id, active.nativeBinding);
+  endEditor = unavailable || active.kids ? null : postPlaySetting(active.id, active.nativeBinding);
   retryEditor = unavailable || active.kids ? null : badSourceAutoRetrySetting(active.id, active.nativeBinding);
   advisoryEditor = unavailable || active.kids ? undefined : advisoryPreferences();
   if (advisoryEditor?.id !== active.id || advisoryEditor.binding !== active.nativeBinding) advisoryEditor = undefined;
@@ -293,7 +296,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       ${group("integrations", "Integrations", row("Trakt", "",
         "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen. Playback here does not scrobble to Trakt."))}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
-      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds)}
+      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds, endEditor?.enabled)}
       ${advisorySection()}
       ${episodeEditor ? episodeSection(episodeEditor) : ""}
       ${unavailable || active.kids ? "" : notificationsSection()}
@@ -542,6 +545,7 @@ function playbackSection(
   badSourceAutoRetry?: boolean,
   skipKinds?: AutoSkipKinds,
   introPromptSeconds?: number,
+  postPlay?: boolean,
 ): string {
   const quality = segmented(
     [
@@ -567,6 +571,9 @@ function playbackSection(
       badSourceAutoRetry === undefined, "Automatically retry failed sources"),
       badSourceAutoRetry === undefined ? "Unavailable for this profile or browser." :
         "If playback fails or stalls, retry or switch to a matching source. You can always choose a source yourself.") +
+    row("Suggestions after credits", toggle("toggle-post-play", postPlay === true, postPlay === undefined, "Suggestions after credits"),
+      postPlay === undefined ? "Unavailable for this profile or browser." :
+        "After a movie or series finale, show collection and similar titles. Uses available watch history and never starts playback.") +
     row("Spoiler-safe mode", toggle("toggle-spoiler-safe", protect || player.spoilerSafe, protect, "Spoiler-safe mode"),
       "Hide unwatched episode images, titles and summaries. Hover, move focus or tap once to reveal an episode.") +
     previewRow() +
@@ -1176,12 +1183,14 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ preferredQuality: Number(d.q) || 0 });
     case "set-skip":
       return commit({ skipStep: Number(d.skip) || 10 });
-    case "toggle-bad-source-auto-retry":
-      if (retryEditor && host?.contains(hit.node)) {
-        const saved = retryEditor.toggle();
+    case "toggle-post-play":
+    case "toggle-bad-source-auto-retry": {
+      const editor = hit.action === "toggle-post-play" ? endEditor : retryEditor;
+      if (editor && host?.contains(hit.node)) {
+        const saved = editor.toggle();
         rerender();
         if (!saved) {
-          const hint = host.querySelector('[data-action="toggle-bad-source-auto-retry"]')
+          const hint = host.querySelector('[data-action="' + hit.action + '"]')
             ?.closest(".settings-row")?.querySelector(".settings-row-sub");
           if (hint) {
             hint.setAttribute("role", "status");
@@ -1190,6 +1199,7 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
         }
       }
       return true;
+    }
     case "toggle-still-watching":
       return commit({ stillWatchingPrompt: !getSettings().stillWatchingPrompt });
     case "set-still-watching-after":

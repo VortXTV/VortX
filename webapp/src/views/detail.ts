@@ -13,6 +13,7 @@ import { episodeAddress, historyId } from "../lib/watchHistoryFile";
 import { recommendationVisible } from "../lib/homeLayout";
 import { hiddenRecommendations, pickFailure, pickLabel } from "../lib/hiddenRecommendations";
 import { filmOrder } from "../lib/filmOrder";
+import { postPlayHistory, postPlayPicks, postPlaySetting } from "../lib/postPlay";
 import { rating, relatedTitles, type PlayerBrowse } from "../lib/playerBrowse";
 import { streamSubtitleChoices } from "../lib/streamSubtitles";
 import { fetchMeta, fetchSimilar, type RecommendationPage, type RecommendationRead, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
@@ -66,6 +67,7 @@ import { defaultSeason, episodeHasAired, episodesForSeason, isSchedule, isSeries
 import { actionOf, escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { previewTarget } from "../lib/hostedPreview";
+import { traktReader } from "./traktReader";
 import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "../lib/episodeNavigation";
 import { seriesAlerts } from "../lib/episodeAlerts";
 import { flagEpisodeConflicts, prefixInventory } from "../lib/episodePrefix";
@@ -89,6 +91,8 @@ import { getSettings, updateSettings } from "../lib/settings";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { assessment, sourceExplanation, startKey, viewerStarts, type StartResult } from "../lib/sourceGuidance";
 import { captureSourceChecks, sourcePreferences } from "../lib/sourcePreferences";
+import { movieSeconds, shortlistIndex, sourceMeasurements, type ShortlistRow } from "../lib/sourceShortlist";
+import { sourceShortlist } from "./sourceShortlist";
 import { activeProfile } from "../lib/profiles";
 import { SEEN, STYLE, chooseBadgeStyle, shouldChooseBadges } from "../lib/sourceBadgeSettings";
 import { badgePackEditor, badgePainter, packSettings, sourceBadgeRow } from "../lib/sourceBadges";
@@ -113,6 +117,7 @@ import type { HopFacts } from "../lib/sourceStall";
 const TRAILER_HOST = "https://www.youtube-nocookie.com";
 
 interface SourceListSnapshot {
+  shortlist?: ReturnType<NonNullable<ReturnType<typeof sourceShortlist>>["project"]>;
   routePages: ((page: number) => string)[];
   releaseRows: Map<string, (button: HTMLElement) => void>;
   openRoute?: { toggle: HTMLElement; panel: HTMLElement; overflow: HTMLElement };
@@ -141,6 +146,7 @@ interface DetailState {
   // Armed for this movie or episode until a source takes ownership of the choice.
   privatePlayback?: { position?: number };
   privatePlayToken?: number;
+  comments?: ReturnType<typeof traktReader>;
   liveChannel?: LiveChannelLookup;
   metadata: AbortController;
   type: string;
@@ -166,6 +172,8 @@ interface DetailState {
   limitPerAddon: boolean;
   sourceSearch: SourceSearchQuery;
   renderedSources?: SourceListSnapshot;
+  shortlist?: ReturnType<typeof sourceShortlist>;
+  measured?: ReturnType<typeof sourceMeasurements>;
   marks?: ReturnType<typeof sourceMarks>;
   mix?: MixVisit;
   resuming?: boolean;
@@ -177,6 +185,7 @@ interface DetailState {
   sourcesCurrent?: () => boolean;
   releaseOrder?: boolean;
   similarCurrent?: () => boolean;
+  similarAliases?: RecommendationPage["aliases"];
   similarReady?: Promise<void>;
   recommendations?: ReturnType<typeof hiddenRecommendations>;
   paintSimilar?: () => void;
@@ -272,6 +281,7 @@ export async function openDetail(
   mix?: MixVisit,
   resume?: ResumeVisit,
 ): Promise<void> {
+  state?.comments?.close();
   seasonDialog?.dispose();
   dismissBadges?.();
   dismissBadges = null;
@@ -439,6 +449,13 @@ export async function openDetail(
   state.sourcesCurrent = current;
   if (!kids && !station && !liveChannel && meta.id === id && meta.type === type) {
     state.advisories = detailAdvisories(meta, metadataCurrent);
+    state.comments = traktReader(state, host, () => {
+      // A new hash can already be visible while its replacement Detail is still loading.
+      const here = parseRoute();
+      return route.name === "detail" && here.name === "detail" && here.id === id && here.type === type &&
+        here.season === route.season && here.episode === route.episode && metadataCurrent() && !concealStarts(openedState) &&
+        !isPlayerOpen() && !desktop.nativePlaybackOwned() && !seasonDialog && !dismissBadges && !host.querySelector(".trailer-overlay");
+    });
   }
   if (series) {
     if (!kids && !liveChannel && meta.type === type && meta.id === id && !isSchedule(meta)) {
@@ -462,7 +479,10 @@ export async function openDetail(
   // Keep the ordinary title and episode actions as the fallback. Only the in-memory
   // Home press can take the player path, and only after the complete ranking is available.
   // The player snapshots this handle as it starts, before the related catalogue loads.
-  if (!kids && grant) state.recommendations = hiddenRecommendations();
+  if (!kids && grant) {
+    state.recommendations = hiddenRecommendations();
+    state.similarCurrent = metadataCurrent;
+  }
   const target = offered && page.resuming && ready() ? resumeTarget(state, offered) : null;
   if (!target) page.resuming = false;
   // A movie loads its streams immediately; a series waits until an episode is opened (a link may have opened one).
@@ -496,7 +516,6 @@ export async function openDetail(
   }
   void loadRatings(meta); // IMDb/RT/TMDB, only when an MDBList key is set; repaints when it lands
   if (!kids && grant) {
-    state.similarCurrent = metadataCurrent;
     const off = state.recommendations?.observe(() => {
       if (state === openedState) openedState.paintSimilar?.();
     });
@@ -542,6 +561,7 @@ function resumeTarget(owner: DetailState, visit: ResumeVisit) {
 
 /** Losing rows can make two seasons look adjacent. Let the viewer choose what comes next. */
 function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" | "alternate"): Video[] {
+  owner.comments?.inventory(Array.isArray(meta.videos) ? meta.videos : []);
   const videos = seriesEpisodes(owner.id, meta.videos, source, owner.liveEpisodes);
   owner.ambiguousEpisodes = ambiguousEpisodeIds(owner.id, videos);
   if (Array.isArray(meta.videos)) flagEpisodeConflicts(owner.id, meta.videos, videos, owner.ambiguousEpisodes);
@@ -591,6 +611,7 @@ async function findEpisodes(button: HTMLElement): Promise<boolean> {
 function landLink(s: DetailState, meta: MetaItem, link: DetailLink, series: boolean): void {
   const landing = linkLanding(link, series, meta.videos ?? []);
   if (landing.episode) {
+    s.comments?.close();
     s.selectedSeason = landing.episode.season ?? null;
     s.openEpisode = landing.episode;
   }
@@ -700,6 +721,7 @@ async function loadSimilar(meta: MetaItem, providers: Addon[], request: Recommen
       () => document.hidden || isPlayerOpen() || !!dismissBadges || !!hostEl?.querySelector(".trailer-overlay"));
   }
   if (!similar.length && !state.castRail) return;
+  state.similarAliases = source.aliases;
   state.similar = similar;
   if (!state.openEpisode) render();
 }
@@ -804,6 +826,9 @@ function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH,
 
 /** A new title or episode starts its source list unfiltered: the list filters and Show them last one visit. */
 function resetListSession(s: DetailState): void {
+  s.comments?.close();
+  s.shortlist?.retire();
+  s.shortlist = s.measured = undefined;
   s.privatePlayback = undefined;
   cancelTorrentCheck(s);
   cancelFollowUps(s);
@@ -853,6 +878,7 @@ function cancelFollowUps(owner: DetailState): void {
 
 function cancelLookups(owner: DetailState | null): void {
   if (!owner) return;
+  owner.shortlist?.retire();
   cancelFollowUps(owner);
   owner.loading?.cancel();
   owner.loading = undefined;
@@ -1008,6 +1034,8 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   const owner = state;
   const token = ++streamReqToken;
   if (owner.loading !== early) owner.loading?.cancel();
+  owner.shortlist?.retire();
+  owner.shortlist = owner.measured = undefined;
   state.streamsLoading = true;
   state.sourcePage = new SourcePage();
   state.groups = [];
@@ -1160,6 +1188,7 @@ async function refreshStreams(): Promise<boolean> {
 
 /** Tear down the Detail surface (called by the router when leaving the route). */
 export function closeDetail(): void {
+  state?.comments?.close();
   forgetCastVisit();
   state?.movieBadges?.dispose();
   if (state) cancelTorrentCheck(state);
@@ -1184,6 +1213,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   if (state !== owner) return false;
   if (owner.similarCurrent && !owner.similarCurrent()) {
     owner.similarCurrent = undefined;
+    owner.similarAliases = undefined;
     owner.similar = [];
     owner.metadata.abort();
     hostEl?.querySelector("#rail-more")?.closest(".rail-section")?.remove();
@@ -1197,6 +1227,8 @@ function sourcesCurrent(owner: DetailState): boolean {
     hostEl?.querySelector('[data-action="season-chart"]')?.remove();
   }
   if (owner.sourcesCurrent?.()) return true;
+  owner.comments?.close();
+  if (owner.comments) hostEl?.querySelector('[data-action="trakt-comments"]')?.remove();
   cancelTorrentCheck(owner);
   cancelLookups(owner);
   seasonDialog?.dispose();
@@ -1263,14 +1295,19 @@ if (typeof window !== "undefined") {
   });
 }
 
+function removeSourceDescription(node: Element): void {
+  const row = node.closest(".stream");
+  const remaining = row?.getAttribute("aria-describedby")?.split(" ").filter(id => id !== node.id).join(" ");
+  if (remaining) row?.setAttribute("aria-describedby", remaining);
+  else row?.removeAttribute("aria-describedby");
+  node.remove();
+}
+
 // Remove just the personal decoration. A refresh must not replace the focused Play button.
 function retireChangedMarks(): void {
   const owner = state;
   if (!owner?.marks || owner.marks.choices() || owner !== state) return;
-  hostEl?.querySelectorAll("[data-row-marks]").forEach(node => {
-    node.closest(".stream")?.removeAttribute("aria-describedby");
-    node.remove();
-  });
+  hostEl?.querySelectorAll("[data-row-marks]").forEach(removeSourceDescription);
 }
 onMarkChange(retireChangedMarks);
 
@@ -1345,11 +1382,17 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   // Menu actions bubble through the same body listener, even if the menu
   // has already redrawn and detached the button.
   if (!hit || hit.action.startsWith("player-")) return false;
+  if (state.comments?.isOpen() && hit.action !== "private-playback") return true;
   // Neither a focus escape nor a repeated press behind the overlay may start a recorded play.
   if (state.privatePlayToken !== undefined && state.privatePlayToken === currentPlayToken() && isPlayerOpen()) return true;
   if (hit.action === "private-playback" && (!hostEl?.contains(hit.node) || isPlayerOpen() || !privateAvailable(state))) return true;
   // A queued Watch from the previous title must never use its replacement's viewing mode.
   if (hit.action === "play-best" && !hostEl?.contains(hit.node)) return true;
+  if (hit.action === "trakt-comments") {
+    disarmLinkFocus();
+    state.comments?.open(hit.node);
+    return true;
+  }
   if (hit.action === "chart-status") return true;
   if (hit.action === "source-compatible" && !hostEl?.contains(hit.node)) return true;
   if (handleEpisodeOptions(state, hit.action, hit.node)) return true;
@@ -1377,6 +1420,17 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   if (hit.action === "play-best") return playBest();
   if (hit.action === "play-variant") return playVariant(hit.node);
   if (hit.action === "play-stream") return playStreamRow(hit.node);
+  if (hit.action === "source-shortlist") {
+    const panel = state.renderedSources?.shortlist;
+    if (!panel || !hostEl?.contains(hit.node) || document.hidden || isPlayerOpen() || desktop.nativePlaybackOwned() ||
+        dismissBadges || hostEl.querySelector(".trailer-overlay") || state.privatePlayback) return true;
+    const result = panel.current() ? panel.press(hit.node) : "redraw";
+    if (result === "redraw") {
+      const { task = "open", value = "" } = hit.node.dataset;
+      renderFocusing({ action: "source-shortlist", task, value }, { action: "source-shortlist", task: "open" });
+    } else if (result) return playStreamRow(hit.node, result);
+    return true;
+  }
   if (hit.action === "source-alternatives" || hit.action === "source-route-page") {
     return toggleSourceRoutes(hit.node, hit.action === "source-route-page");
   }
@@ -1599,7 +1653,7 @@ function render(focus?: DetailState["renderedFocus"]): void {
   // Every draw replaces the overlay's buttons, so on the TV the remote's place is carried across it.
   const editing = state.renderedSources ? hostEl.querySelector<HTMLInputElement>(".source-query") : null;
   const caret = editing && editing === document.activeElement ? [editing.selectionStart, editing.selectionEnd] : null;
-  const keepFocus = !focus && (tvFocusOn() || document.activeElement?.closest?.(".content-advisories") || document.activeElement?.closest?.("[data-similar]") || focusWishes[0]?.action === "season-chart" ||
+  const keepFocus = !focus && (tvFocusOn() || focusWishes[0]?.action === "source-shortlist" || document.activeElement?.closest?.(".content-advisories") || document.activeElement?.closest?.("[data-similar]") || focusWishes[0]?.action === "season-chart" ||
     (state.labels && (focusWishes.some(wish => wish.action === "episode-options") ||
       document.activeElement?.closest?.(".episode-options, .episode-label-row"))) ||
     (state.episodeChart && document.activeElement?.closest(".episode-chart")) ||
@@ -1616,6 +1670,7 @@ function render(focus?: DetailState["renderedFocus"]): void {
   const wishes = focusWishes;
   focusWishes = [];
   retireBadges();
+  state.shortlist?.retire();
   state.renderedSources = undefined;
   state.renderedVariants = undefined;
   state.renderedFocus = focus;
@@ -1884,7 +1939,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
     "",
     `${titleBlock(meta, logo)}
      ${videos.length ? "" : `<p class="desc t-body" role="status">${choice?.pending ? "Looking for episodes…" : "No episodes listed for this series."}</p>`}
-     <div class="hero-actions">${find || seriesPrimaryButton(videos)}${extra}</div>
+     <div class="hero-actions">${find || seriesPrimaryButton(videos)}${extra}${state.comments?.button() ?? ""}</div>
      ${state.advisories ? '<div data-advisories></div>' : ""}
      ${reminderNote ? `<p class="muted small" role="status">${reminderNote}</p>` : ""}
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
@@ -2101,8 +2156,16 @@ function setPrivatePlayback(owner: DetailState, enabled: boolean, blocked = fals
   const slot = owner.prefix && hostEl.querySelector<HTMLElement>("[data-episode-watch]");
   const held = owner.privatePlayback?.position;
   owner.privatePlayback = enabled ? owner.privatePlayback ?? {} : undefined;
+  if (enabled) owner.comments?.close();
+  const comments = hostEl.querySelector<HTMLElement>('[data-action="trakt-comments"]');
+  if (comments) comments.hidden = enabled;
   if (slot && owner.openEpisode) slot.innerHTML = enabled ? "" : openWatchButton(owner, owner.openEpisode);
-  if (enabled) paintObservedStarts(owner, undefined, true);
+  if (enabled) {
+    owner.shortlist?.retire();
+    hostEl.querySelector<HTMLElement>("[data-shortlist]")?.remove();
+    hostEl.querySelectorAll?.("[data-shortlist-extra]").forEach(removeSourceDescription);
+    paintObservedStarts(owner, undefined, true);
+  }
   owner.movieBadges?.paint();
   if (enabled) paintAdvisories(owner);
   if (held !== undefined && !enabled) refreshPrimaryWords();
@@ -2125,6 +2188,7 @@ function setPrivatePlayback(owner: DetailState, enabled: boolean, blocked = fals
  *  the extra chips (Save / Share / Trailer), all one wrapping, equal-height row. */
 function heroActions(groups: RankedGroup[], extraActions: string): string {
   if (!state) return "";
+  extraActions += state.comments?.button() ?? "";
   if (privateAvailable(state)) {
     const armed = !!state.privatePlayback;
     extraActions += `<button type="button" class="chip${armed ? " selected" : ""}" data-action="private-playback"
@@ -2571,16 +2635,33 @@ function sourceResults(snapshot: SourceListSnapshot, focused?: Stream): { count:
   const language = rowViewerLanguage(settings.audioLang ?? "");
   const log = observedStarts(owner);
   const guard = sourcePreferences().guardAutoQuality;
+  const meta = owner.meta, episode = owner.openEpisode, groups = owner.groups;
+  snapshot.shortlist = undefined;
+  if (meta && privateAvailable(owner) && !concealStarts(owner) && !owner.bingeHeld && owner.sourceListMode === "viewer" &&
+      (!episode || (episodeHasAired(episode) && !owner.ambiguousEpisodes?.has(episode.id))) && owner.listingCurrent?.()) {
+    if (!owner.shortlist?.current()) owner.shortlist = sourceShortlist(activeProfile(), owner.measured ??= sourceMeasurements());
+    const key = videoKey(owner);
+    snapshot.shortlist = owner.shortlist?.project({
+      groups: visible, watch: owner.watchSource, settings, episode, pack: paint?.pack, seconds: movieSeconds(meta),
+      loading: owner.streamsLoading, host: () => hostEl,
+      presentation: row => presentation(owner, row, language).row,
+      allowed: row => (!kept || kept.has(row)) && privateSource(row) && shownReleases().verdict(row) !== "dead",
+      current: () => state === owner && owner.renderedSources === snapshot && snapshot.visible === visible &&
+        owner.groups === groups && owner.meta === meta && owner.openEpisode === episode && videoKey(owner) === key &&
+        !concealStarts(owner) && privateAvailable(owner) && !!owner.sourcesCurrent?.() && alternativesCurrent(owner, snapshot) &&
+        settings.preferredQuality === getSettings().preferredQuality,
+    });
+  }
   snapshot.preview = undefined;
   const draw = ({ group, stream, index: at }: SourceRow, choices: string[] | null, starts: typeof log, alternative = 0) => {
     const filtered = kept !== null && !kept.has(stream);
     const facts = presentation(owner, stream, language);
     if (!filtered) snapshot.preview ??= facts.row;
-    return streamRow(owner, snapshot, group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint,
+    return streamRow(owner, snapshot, group, stream, facts.row, at, visible.indexOf(group), filtered,
+      snapshot.shortlist?.compact ?? settings.compactLabels, paint,
       choices ? personalBadges(choices, facts.row) : "", alternative,
       explainChoice(owner, stream, settings, guard), observedLabel(starts, owner, group.base, stream));
   };
-  const episode = owner.openEpisode;
   const oneVideo = owner.meta && !isSchedule(owner.meta) && (torrentMovie(owner) ||
     (owner.type === "series" && episode && !owner.liveEpisodes.has(episode)));
   let currentListing: boolean | undefined;
@@ -2667,7 +2748,7 @@ function sourceResults(snapshot: SourceListSnapshot, focused?: Stream): { count:
   const total = streamCount(snapshot.listed);
   return {
     count: `${page.total + revealed} of ${total} ${total === 1 ? "source" : "sources"}`,
-    html: `${filterBar}${tools}<p class="source-guidance">Add-ons with matches · ${chips.filter(g => g.streams.length).length} of ${listed.length}${settings.showSourceExplanations
+    html: `${filterBar}${tools}${snapshot.shortlist?.html ?? ""}<p class="source-guidance">Add-ons with matches · ${chips.filter(g => g.streams.length).length} of ${listed.length}${settings.showSourceExplanations
       ? ". Format estimates use reported details. Watch and Quality are unchanged." : ""}</p>${hidden}${back}<div class="streams">${rows}</div>${empty}${pageNav}`,
   };
 }
@@ -2791,7 +2872,8 @@ function streamRow(owner: DetailState, snapshot: SourceListSnapshot, group: Rank
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
   const link = facts.linkLabel ? `<span class="qtag">${escapeHtml(facts.linkLabel)}</span>` : "";
   // What this browser remembers about a usenet link: "Unavailable" (listed last) or "Played fine".
-  const prior = declaresProtection(stream) ? null : releaseLabel(stream, shownReleases());
+  const protectedRow = declaresProtection(stream);
+  const prior = protectedRow ? null : releaseLabel(stream, shownReleases());
   let releaseText = concealStarts(owner) ? null : prior;
   const releaseTag = () => releaseText
     ? `<span class="qtag qtag-${releaseText === "Unavailable" ? "dead" : "played"}">${escapeHtml(releaseText)}</span>`
@@ -2814,10 +2896,14 @@ function streamRow(owner: DetailState, snapshot: SourceListSnapshot, group: Rank
     (reason ? ", " + reason : "") + (status ? ", " + status : "");
   const key = `${slot}-${index}`;
   const markId = "source-marks-" + key;
+  const estimate = !hiddenByFilter && !protectedRow && snapshot.shortlist?.extra(stream);
+  const estimateId = "source-estimate-" + key;
+  const described = [personal && markId, estimate && estimateId].filter(Boolean).join(" ");
   const marks = personal ? `<span class="sb-style" id="${markId}" data-row-marks>${personal}</span>` : "";
   const details = (art: ReturnType<typeof sourceBadgeRow> | undefined, decorations: string) => `
         <span class="stream-meta">${prefix ? `<span class="qtag">${prefix}</span>` : ""}${art?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}${decorations}</span>
         ${art?.factsLine ?? factsLine}${name}${desc}
+        ${estimate && !concealStarts(owner) ? `<span class="source-guidance" id="${estimateId}" data-shortlist-extra>${escapeHtml(estimate)}</span>` : ""}
         ${reason ? `<span class="source-guidance">${escapeHtml(reason)}</span>` : ""}`;
   let currentPalette = paint?.now;
   const repaint = (button: HTMLElement) => {
@@ -2846,7 +2932,7 @@ function streamRow(owner: DetailState, snapshot: SourceListSnapshot, group: Rank
     repaint(button);
   });
   return `
-    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${escapeHtml(spoken(drawn))}"${alternative ? ' data-alternative="true" disabled' : ""}${personal ? ` aria-describedby="${markId}"` : ""}>
+    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${escapeHtml(spoken(drawn))}"${alternative ? ' data-alternative="true" disabled' : ""}${described ? ` aria-describedby="${described}"` : ""}>
       <span class="stream-icon">${icon("play")}</span>
       <span class="stream-text${drawn ? " sb-row" : ""}">${details(drawn, marks)}
         <span class="source-start" data-source-start>${escapeHtml(result)}</span>
@@ -2928,7 +3014,7 @@ function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], s
     launch.textContent = "Season " + season + " subtitles";
     launch.addEventListener("click", event => {
       event.stopPropagation();
-      if (!host.contains(launch) || seasonDialog || !captions.current()) return;
+      if (!host.contains(launch) || seasonDialog || owner.comments?.isOpen() || !captions.current()) return;
       seasonDialog = openSeasonFiles(document.body, captions, {
         current: () => captions.current(),
         closed(restore) {
@@ -3332,6 +3418,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     }
     return;
   }
+  owner?.renderedSources?.shortlist?.disarm();
   if (how === "viewer") ++detailActionToken;
   else useLinkOffer(owner?.openEpisode?.id); // Rolling on discards a link's time only after admission.
   if (owner && how === "viewer") {
@@ -3383,11 +3470,24 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     const listed = (snapshot: ReleaseSnapshot, compatibleOnly: boolean) => {
       return displayedGroups(snapshot, owner.sourceSearch, undefined, compatibleOnly).filter(g => owner.sourceFilter === null || owner.sourceFilter === g.base);
     };
+    const end = !privatePlayback && !scheduledSource && !owner.liveChannel && !owner.mix && !owner.episodeChoice &&
+      !owner.incompleteEpisodes && !owner.ambiguousEpisodes?.size && owner.recommendations && owner.similarCurrent?.()
+      ? postPlaySetting(profileID, nativeBinding) : null;
     return {
       seasonFiles: !privatePlayback && episode ? seasonFilesFor(owner, episode.season, () =>
         ownsSelection() && ownsProfile() && owner.groups === groupsAtPlay && !owner.streamsLoading &&
         !!owner.listingCurrent?.() && !owner.liveEpisodes.has(episode)) : undefined,
       item, episode, current, episodes, spoilerSafe: getSettings().spoilerSafe !== false,
+      postPlay: end?.enabled ? () => {
+        if (!current() || owner.mix || !end.permitted() || !owner.similarCurrent?.() ||
+            (episode && (nextEpisode(episode) !== null || item.videos?.some(video => owner.liveEpisodes.has(video))))) return [];
+        const hidden = owner.recommendations?.read();
+        if (!hidden) return [];
+        const prefix = episode && owner.prefix?.through(episode);
+        if (episode && (!prefix || prefix.gaps)) return [];
+        return postPlayPicks(item, episode, owner.similar, postPlayHistory(profileID, nativeBinding), hidden,
+          owner.releaseOrder, owner.similarAliases);
+      } : undefined,
       releaseOrder: owner.releaseOrder, watchedMovies: completedMovieIds,
       watched: videos => completedEpisodeIds(item.id, videos.map(v => v.id).filter(id => !owner.ambiguousEpisodes?.has(id)),
         privatePlayback ? undefined : owner.prefix?.accepts),
@@ -3855,6 +3955,13 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
           nextStream(groups, watched, next) === row;
       } };
     } : undefined,
+    onSourceMedia: owner && meta && !privatePlayback && !kids && !liveProgramme ? (url, media) => {
+      const row = byUrl.get(url);
+      if (!row || row.url !== url || !current() || token !== currentPlayToken() || owner.meta !== meta ||
+          owner.groups !== groupsAtPlay || !privateAvailable(owner) || !privateSource(row) || !owner.sourcesCurrent?.() ||
+          !owner.listingCurrent?.() || owner.groups.filter(group => group.streams.includes(row)).length !== 1) return;
+      (owner.measured ??= sourceMeasurements()).record(row, media);
+    } : undefined,
     onSourceOutcome: privatePlayback ? undefined : (url, outcome) => {
       if (!current() || token !== currentPlayToken()) return;
       const played = byUrl.get(url);
@@ -4259,7 +4366,7 @@ async function playVariant(node: HTMLElement): Promise<boolean> {
   return true;
 }
 
-async function playStreamRow(node: HTMLElement): Promise<boolean> {
+async function playStreamRow(node: HTMLElement, reviewed?: ShortlistRow): Promise<boolean> {
   const snapshot = state?.renderedSources;
   if (!state || !snapshot || !hostEl?.contains(node) || (node as HTMLButtonElement).disabled) return true;
   // An open list can outlive an order or settings change. Require a fresh press after the redraw.
@@ -4269,14 +4376,29 @@ async function playStreamRow(node: HTMLElement): Promise<boolean> {
   }
   // A transport base can occur more than once. Resolve the exact displayed group and row,
   // then confirm the same stream still occupies that position under today's saved filters.
-  const slot = Number(node.dataset.group), index = Number(node.dataset.index);
+  const slot = reviewed ? snapshot.visible.indexOf(reviewed.group) : Number(node.dataset.group);
+  const index = reviewed ? reviewed.index : Number(node.dataset.index);
   const selected = snapshot.visible[slot];
   const stream = selected?.streams[index];
-  if (!stream || selected.base !== node.dataset.base) return true;
+  if (!stream || (reviewed ? stream !== reviewed.stream : selected.base !== node.dataset.base)) return true;
   const [current] = displayedGroups(shownReleases(), state.sourceSearch, slot);
   if (current?.base !== selected.base || current.streams[index] !== stream) {
     render();
     return true;
+  }
+  if (reviewed) {
+    // Recheck the exact row from scratch on the final gesture. A newly filtered file,
+    // ambiguous installation or changed release must never inherit an old acceptance.
+    const memory = releases(), groups = filteredGroups();
+    const providers = state.groups.filter(group => group.transportUrl === selected.base);
+    const admitted = providers.length === 1 && providers[0].streams.includes(stream) &&
+      groups.some(group => group.transportUrl === selected.base && group.streams.includes(stream)) &&
+      shortlistIndex(state.measured).collect({
+        groups: [{ ...selected, streams: [stream] }], settings: getSettings(),
+        episode: state.openEpisode, watch: watchPick(playableGroups(groups, memory), memory),
+        allowed: row => privateSource(row) && memory.verdict(row) !== "dead",
+      }).rows.length === 1;
+    if (!admitted || !snapshot.shortlist?.current()) { render(); return true; }
   }
   await playStream(stream);
   return true;

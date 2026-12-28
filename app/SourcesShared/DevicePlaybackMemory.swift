@@ -43,10 +43,12 @@ enum DevicePlaybackMemory {
     static let profileKeyPrefixes = [
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
         SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
+        "vortx.streams.shortlist.v1.",
         "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.",
         "vortx.local.movieWatchCounts.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.",
+        "vortx.local.postPlay.v1.",
     ] + LiveTVPreferences.profileKeyPrefixes
     /// Device-wide values of the same class: the pending external player handoffs, the usenet releases this
     /// device remembers as missing everywhere or played, its verified track facts and local playback undo.

@@ -68,9 +68,9 @@ enum TMDBClient {
             let seed: [String: Any] = ["id": 80, "media_type": "movie", "original_language": "ko"]
             return ["movie_results": [seed]]
         case "/movie/80/recommendations?api_key=fixture":
-            let rows: [[String: Any]] = [1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map { id in
+            let rows: [[String: Any]] = [14, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map { id in
                 ["id": id, "original_language": id == 2 || id == 3 ? "ko" : "en",
-                 "media_type": id == 4 ? "tv" : "movie"]
+                 "media_type": id == 4 ? "tv" : "movie", "adult": id == 14]
             }
             return ["results": rows]
         case "/find/tt9000003?external_source=imdb_id&api_key=fixture":
@@ -116,6 +116,10 @@ struct AddonClient {
             precondition(type == "series")
             await MainActor.run { Self.currentViewer = false }
         }
+        if id == "tt1000012" {
+            return try JSONDecoder().decode(MetaPreview.self, from: Data(
+                #"{"id":"tt1000012","type":"movie","name":"Film","adult":true,"poster":"/tt1000012.jpg"}"#.utf8))
+        }
         return MetaPreview(id: id == "tt1000007" ? "tt3000007" : id,
                            type: id == "tt1000008" ? "series" : type,
                            name: id == "tt1000009" ? "  " : id, poster: "/\(id).jpg",
@@ -134,7 +138,7 @@ enum RecommendationPreviewTests {
         let cards = await AddonClient.tmdbSimilar(type: "movie", imdbID: "tt9000001")
         watchdog.cancel()
         await Requests.shared.verify()
-        precondition(cards.map(\.id) == ["tt1000002", "tt1000003", "tt1000001", "tt1000012"])
+        precondition(cards.map(\.id) == ["tt1000002", "tt1000003", "tt1000001"])
         precondition(cards.allSatisfy { $0.type == "movie" && $0.poster == "/\($0.id).jpg" })
 
         let interrupted = Task { await AddonClient.tmdbSimilar(type: "movie", imdbID: "tt9000003") }

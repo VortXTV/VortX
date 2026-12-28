@@ -16,7 +16,7 @@ import { subtitleInstallation, type SubtitleTrack } from "./addon";
 import { seasonTrackAllowed } from "./seasonSubtitles";
 import { seriesSubtitles } from "./seriesSubtitles";
 import type { SourceRowFacts } from "./streamRanking";
-import { mountedSkipTimeline, type SkipTimeline } from "./skip";
+import { mountedSkipTimeline, type CreditScenes, type SkipTimeline } from "./skip";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import type { ControllerInputEvent } from "./gamepad";
 import { isLiveType, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
@@ -56,6 +56,7 @@ import { nearCredits, preparationDue } from "./nextEpisodeTiming";
 import { PreparedEpisodeVideo, type EpisodeVideoOffer } from "./preparedEpisodeVideo";
 import { browserOnline } from "./usenetReleaseMemory";
 import type { UsenetRecovery } from "./usenetRecovery";
+import type { SourceMedia } from "./sourceShortlist";
 
 /** The slim title context the player needs to record Continue Watching progress. */
 interface CWItem {
@@ -116,6 +117,8 @@ export interface PlayOptions {
   onNextEpisode?: () => void;
   /** Told how each source in the chain turned out (see SourceOutcome), e.g. to remember a dead link. */
   onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
+  /** Only the currently playing file can report its duration and in-band language codes. */
+  onSourceMedia?: (url: string, media: SourceMedia) => void;
   /** Where to start, in seconds, in place of the saved place. A source switch can explicitly request zero. Needs `item`. Used once, by the
    *  first source of this play that loads; a source that fails before loading passes it on to the next one. */
   startSeconds?: number;
@@ -215,6 +218,7 @@ function isHls(url: string): boolean {
 function teardownMedia(host: HTMLElement | null): void {
   dismissAdvisory?.();
   dismissAdvisory = undefined;
+  nativePlayer.retireNativePostPlay?.();
   nativePlayer.retireNativeProblem?.();
   episodeVideo?.cancel();
   episodeVideo = undefined;
@@ -343,7 +347,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
     // later fallback cannot re-enable a writer or hand off to a different episode.
     opts = {
       ...opts, privatePlayback: true, fallbacks: opts.fallbacks?.filter(address => privateDirect(address, opts)),
-      advisory: undefined, browse: undefined, preloadedRow: undefined, onSourceOutcome: undefined,
+      advisory: undefined, browse: undefined, preloadedRow: undefined, onSourceOutcome: undefined, onSourceMedia: undefined,
       onNextEpisode: undefined, onPrepareNextEpisode: undefined, onPreloadNextEpisode: undefined,
       receiverEligible: undefined, momentSource: undefined, seriesSubtitleCurrent: undefined,
     };
@@ -764,6 +768,7 @@ async function mountAndLoad(
   const clearPicture = () => ownsPlay() && credited() && playedHeight !== null &&
     !!opts.receiverEligible?.(url) && (!file || file.current());
   const initialSource = sourceGen === initialSkipSource;
+  let scenes: CreditScenes | undefined;
   let timingPending = initialSource && opts.skipTimingPending === true;
   let protectedUntil = timingPending ? Infinity : 0;
   let maySkipScene: ((start: number, end: number) => boolean) | undefined;
@@ -821,6 +826,7 @@ async function mountAndLoad(
     skipStep: getSettings().skipStep,
     skipSegments: initialSource && !timingPending ? opts.skipSegments ?? [] : [],
     refreshSkipTiming: force => refreshTiming?.(force),
+    creditScenes: browse && !opts.privatePlayback ? () => scenes : undefined,
     hasNextEpisode: !!opts.onNextEpisode,
     onNextEpisode: nextEpisode,
     autoAdvance: opts.item && nextEpisode ? {
@@ -947,6 +953,7 @@ async function mountAndLoad(
       if ((!force && count === chapterCount) || !ownsPlay()) return;
       chapterCount = count;
       const timing = mountedSkipTimeline(provider, vid);
+      scenes = timing.scenes;
       protectedUntil = timingPending ? Infinity : timing.protectedUntil;
       return timingPending ? timing.segments.map(segment => {
         if (segment.kind === "intro") return { ...segment, introLeadFloor: segment.start };
@@ -1008,6 +1015,19 @@ async function mountAndLoad(
       if (outcome.kind === "played" && opts.advisory && item && !channel && !protectedPlay && !opts.privatePlayback &&
           ownsPlay() && !vid.paused && !vid.ended && !vid.error && vid.readyState >= 2 && vid.videoHeight > 0 && vid.videoWidth > 0) {
         dismissAdvisory = opts.advisory(host, ownsPlay, item);
+      }
+      if (outcome.kind === "played" && outcome.width && outcome.height && opts.onSourceMedia && !opts.live &&
+          !opts.privatePlayback && !protectedPlay && ownsPlay() && vid.currentSrc === new URL(url).href) {
+        // Exclude every mounted file, including a track still attaching. A stream's subtitle
+        // list, local file and caption labels can never prove an embedded language.
+        const attached = new Set(Array.from(vid.querySelectorAll("track"), node => node.track));
+        for (const sub of sourceAppSubtitles) attached.add(sub.track);
+        opts.onSourceMedia(url, {
+          seconds: vid.duration, width: outcome.width, height: outcome.height,
+          audio: Array.from(nativeAudio(vid) ?? [], track => subtitleLanguage(track.language ?? "")),
+          captions: selectableSubtitleTracks(vid).filter(track => !attached.has(track))
+            .map(track => subtitleLanguage(track.language)),
+        });
       }
     } catch {
       // An observer must never break playback.
@@ -1938,7 +1958,8 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
 function advanceAfterEnded(admitted: () => boolean): void {
   const next = sessionOptions.onNextEpisode;
   const current = () => admitted() && episodeAdvance === "ready";
-  if (!next || !current()) return;
+  if (!current()) return;
+  if (!next) return controller?.atFeatureEnd?.();
   const rollOn = (): void => {
     // Continue may arrive after a viewer change, a fallback or an explicit Next.
     if (!current()) return;
@@ -2920,7 +2941,7 @@ export function dismissPlayerSurface(): boolean {
     dismissLower();
     return true;
   }
-  return controller?.dismissSurface() ?? (nativePlaybackOwned() && nativePlayer.dismissNativeBrowser());
+  return controller?.dismissSurface() ?? nativePlayer.dismissNativeBrowser?.() ?? false;
 }
 
 /** The token identifying the session play() most recently started. The Detail surface reads this right after

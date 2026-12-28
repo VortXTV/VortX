@@ -1202,6 +1202,77 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
 .quick-options {
   margin-top: 0.15rem;
 }
+.source-shortlist {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  margin-bottom: .75rem;
+}
+.shortlist-heading, .source-shortlist [data-shortlist-offer] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .6rem;
+  min-width: 0;
+}
+.source-shortlist [data-shortlist-offer]:not(:empty) {
+  flex: 1 1 21rem;
+  padding: .7rem;
+  background: var(--surface);
+  border-radius: var(--radius-card);
+  font-variant-numeric: tabular-nums;
+}
+.shortlist-description { flex: 1 1 14rem; min-width: 0; }
+.shortlist-description .stream-meta { margin-block: .35rem; }
+.shortlist-settings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: var(--space-md);
+  padding: var(--space-md);
+  margin-block: .65rem;
+  background: var(--surface);
+  border-radius: var(--radius-card);
+}
+.shortlist-rules, .shortlist-format, .shortlist-preview {
+  display: grid;
+  align-content: start;
+  gap: .65rem;
+  min-width: 0;
+}
+.shortlist-preview {
+  padding: .8rem;
+  border-radius: var(--radius-card);
+  background: var(--surface-2);
+  font-size: .88rem;
+  font-variant-numeric: tabular-nums;
+}
+.shortlist-rules ol { padding-inline-start: 1.5rem; }
+.shortlist-rules li { margin-bottom: .55rem; }
+.shortlist-rules li span { display: block; font-weight: 600; }
+.shortlist-rules li .chip { margin-top: .35rem; }
+.source-shortlist .source-quick { align-items: center; }
+.source-shortlist .chip {
+  min-width: 44px;
+  min-height: 44px;
+  padding: .5rem .75rem;
+  font-size: .9rem;
+  scroll-margin-block: calc(var(--brandbar-h) + 1rem);
+}
+.source-shortlist .chip:focus-visible {
+  outline: 3px solid var(--text);
+  outline-offset: 3px;
+}
+.source-shortlist .chip[data-task="play"] {
+  background: var(--glass-primary);
+  color: var(--glass-primary-ink);
+  text-shadow: none;
+  font-weight: 650;
+}
+@media (prefers-reduced-motion: reduce) {
+  .source-shortlist .chip { transition: none; }
+  .source-shortlist .chip:active { transform: none; }
+}
+
 /* What the list filters mean, the count of sources the Streams settings hide, and the empty result: one quiet
    line each, so the rows stay the focus. */
 .source-help {

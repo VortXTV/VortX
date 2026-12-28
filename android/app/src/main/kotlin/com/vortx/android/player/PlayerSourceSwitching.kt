@@ -55,10 +55,23 @@ internal class PlayerSourceSwitchCoordinator {
     // An intervening choice retires the offer, even if it has already finished or failed.
     private var offeredEnd: LiveAuthority? = null
 
+    private fun availableEnd(outerSessionId: Long) = liveAuthority.get()?.takeIf {
+        it.outerSessionId == outerSessionId && it.request == null && offeredEnd !== it
+    }
+
+    // Post-play never sends an episode request to the shell. Observe this exact source and seek
+    // without consuming the shell's one-shot handoff, so a replay can reach a fresh end.
+    fun capturePostPlayEnd(outerSessionId: Long, end: PlayerState): ((PlayerState) -> Boolean)? = synchronized(lock) {
+        val source = availableEnd(outerSessionId) ?: return@synchronized null
+        { live: PlayerState ->
+            live.hasEnded && !live.hasError && !live.seekPending &&
+                live.seekLoad == end.seekLoad && live.seekRevision == end.seekRevision &&
+                synchronized(lock) { availableEnd(outerSessionId) === source }
+        }
+    }
+
     fun offerEpisodeHandoff(outerSessionId: Long): Boolean = synchronized(lock) {
-        val live = liveAuthority.get() ?: return@synchronized false
-        if (live.outerSessionId != outerSessionId || live.request != null || offeredEnd === live) return@synchronized false
-        offeredEnd = live
+        offeredEnd = availableEnd(outerSessionId) ?: return@synchronized false
         true
     }
 

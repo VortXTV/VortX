@@ -399,6 +399,46 @@ test("manual intros and recaps are independent local profile choices and respect
   intro().click();
 });
 
+test("after credits suggestions are an explicit profile choice and a stale switch cannot opt a viewer in", async () => {
+  const button = () => action("toggle-post-play");
+  const owner = profiles.activeProfileId();
+  const before = JSON.stringify(getSettings());
+  assert.equal(button()?.getAttribute("aria-checked"), "false");
+  assert.equal(scope('[data-action="toggle-post-play"]'), "This profile on this browser");
+  apply("after credits");
+  assert.deepEqual(visible(), ["Playback"]);
+  button().focus();
+  button().click();
+  assert.equal(button().getAttribute("aria-checked"), "true");
+  assert.equal(document.activeElement, button());
+  assert.equal(JSON.stringify(getSettings()), before);
+  const { postPlaySetting } = await import("./postPlay.ts");
+  const consent = postPlaySetting(owner);
+  assert.equal(consent.permitted(), true);
+  const stale = button();
+  const second = profiles.addProfile("Other credits viewer", "moon").id;
+  try {
+    renderSettings(host);
+    assert.equal(button().getAttribute("aria-checked"), "false");
+    handleSettingsClick(stale);
+    assert.equal(button().getAttribute("aria-checked"), "false");
+    button().click();
+    assert.equal(button().getAttribute("aria-checked"), "true");
+    const otherKey = (await import("./viewerLocal.ts")).viewerLocal("post-play").key;
+    profiles.setActiveProfile(owner);
+    profiles.deleteProfile(second);
+    assert.equal(localStorage.getItem(otherKey), null);
+    renderSettings(host);
+    assert.equal(button().getAttribute("aria-checked"), "true");
+    assert.equal(consent.permitted(), false, "a round trip retires an earlier play");
+    button().click();
+    assert.equal(button().getAttribute("aria-checked"), "false");
+  } finally {
+    profiles.setActiveProfile(owner);
+    apply("");
+  }
+});
+
 test("failed-source retry starts on, stays local to this profile and retires old settings controls", async () => {
   const button = () => action("toggle-bad-source-auto-retry");
   assert.ok(button());

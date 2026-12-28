@@ -89,6 +89,12 @@ import com.vortx.android.sources.sortedSources
 import com.vortx.android.sources.AnimeReleaseAccess
 import com.vortx.android.sources.AnimeReleaseMatches
 import com.vortx.android.sources.SourcePressKey
+import com.vortx.android.sources.ShortlistPick
+import com.vortx.android.ui.components.PlayedTracks
+import com.vortx.android.ui.components.SourceShortlistButton
+import com.vortx.android.ui.components.rememberShortlistProfile
+import com.vortx.android.ui.components.withShortlistCost
+import com.vortx.android.sources.ShortlistSettings
 import com.vortx.android.ui.components.AnimeReleasePicker
 import com.vortx.android.ui.components.rememberAnimeOrder
 import com.vortx.android.ui.components.rememberAnimeReleasePicker
@@ -143,7 +149,7 @@ import com.vortx.android.usenet.UsenetReleaseMemory
 /// single focus section the D-pad walks top-to-bottom; the "Show more" window (Apple's `windowedPlan`) caps
 /// how many rows are built at once so a title returning thousands of sources never instantiates them all.
 @Composable
-fun TvSourceList(
+internal fun TvSourceList(
     streamsState: UiState<List<StreamGroup>>,
     onFilterServerCopies: () -> Boolean,
     releases: UsenetReleaseMemory.Snapshot,
@@ -169,6 +175,8 @@ fun TvSourceList(
     torBoxWaits: TorBoxWaitRows = TorBoxWaitRows.NONE,
     libraryModel: DetailViewModel? = null,
     onLibraryCheck: () -> Boolean = { false },
+    playedTracks: PlayedTracks? = null,
+    onShortlistPlay: ((ShortlistPick) -> Unit)? = null,
     torrentLabel: (StreamSource) -> String? = { null },
     animeAccess: AnimeReleaseAccess? = null,
 ) = CompositionLocalProvider(LocalTorBoxWaitRows provides torBoxWaits, LocalTorrentLabel provides torrentLabel) {
@@ -187,6 +195,8 @@ fun TvSourceList(
                 onFilterServerCopies = onFilterServerCopies,
                 libraryModel = libraryModel,
                 onLibraryCheck = onLibraryCheck,
+                playedTracks = playedTracks,
+                onShortlistPlay = onShortlistPlay,
                 anime = rememberAnimeReleasePicker(animeAccess, s.data),
                 releases = releases,
                 quickFilterScope = quickFilterScope,
@@ -218,6 +228,8 @@ private fun TvSourceListContent(
     onFilterServerCopies: () -> Boolean,
     libraryModel: DetailViewModel?,
     onLibraryCheck: () -> Boolean,
+    playedTracks: PlayedTracks?,
+    onShortlistPlay: ((ShortlistPick) -> Unit)?,
     anime: AnimeReleasePicker?,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
@@ -298,7 +310,9 @@ private fun TvSourceListContent(
     // Compact source rows (Sources settings, Display), read live like the phone list so returning from
     // Settings shows the new density at once.
     val displayPrefs = SourcePreferencesStore(LocalContext.current.applicationContext)
-    val compactRows = displayPrefs.compactStreamLabels
+    val shortlist = rememberShortlistProfile(libraryModel, playedTracks)
+    val format = shortlist?.settings
+    val compactRows = displayPrefs.compactStreamLabels || format?.compact == true
     val groupKeys = tvSourceGroupKeys(facetGroups)
     val groupFocus = remember(groupKeys) { groupKeys.associateWith { FocusRequester() } }
     fun acceptFocus() { focusRevision++ }
@@ -415,6 +429,15 @@ private fun TvSourceListContent(
             TvSourceControlsRow(
                 groups = groups,
                 guide = guide,
+                shortlist = {
+                    if (libraryModel != null && shortlist != null && playedTracks != null && onShortlistPlay != null) {
+                        SourceShortlistButton(
+                            model = libraryModel, profile = shortlist, tracks = playedTracks, guide = guide,
+                            groups = facetGroups, best = best, revision = currentCacheRevision,
+                            tv = true, resolving = resolving, onManual = onLibraryCheck, onPlay = onShortlistPlay,
+                        )
+                    }
+                },
                 onVideoFilter = {
                     if (onFilterServerCopies()) {
                         guide.toggle()
@@ -501,6 +524,7 @@ private fun TvSourceListContent(
             pinMenuFor = pinMenuFor,
             groupFocus = groupFocus,
             compactRows = compactRows,
+            format = format,
             onToggle = { entry ->
                 collapsed = if (entry.collapsed) collapsed - entry.key else collapsed + entry.key
             },
@@ -574,6 +598,7 @@ private fun TvSourceResultsList(
     pinMenuFor: SourceMenuTarget<String>?,
     groupFocus: Map<String, FocusRequester>,
     compactRows: Boolean,
+    format: ShortlistSettings?,
     onToggle: (TvSourceItem.Header) -> Unit,
     onPinMenuChange: (SourceMenuTarget<String>?) -> Unit,
     onShowMore: (TvSourceItem.More) -> Unit,
@@ -692,7 +717,7 @@ private fun TvSourceResultsList(
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                         TvSourceDepthRow(
                             source = entry.source,
-                            explanation = guide.explain(entry.source, watch = entry.source === best),
+                            explanation = withShortlistCost(entry.source, guide.explain(entry.source, watch = entry.source === best)),
                             countRevision = countRevision,
                             previewFacts = preview?.takeIf { it.first == entry }?.second,
                             release = StreamRanking.releaseLabel(entry.source, releases) ?: animeMatches?.label(entry.source),
@@ -702,6 +727,7 @@ private fun TvSourceResultsList(
                             pin = pin,
                             entryNoun = entryNoun,
                             compact = compactRows,
+                            format = format,
                             menuOpen = pinMenuFor?.matches(menuKey, entry.source) == true,
                             onOpenMenu = { onPinMenuChange(SourceMenuTarget(menuKey, entry.source)) },
                             onDismissMenu = { onPinMenuChange(null) },
@@ -930,6 +956,7 @@ private fun TvBestSourceRow(source: StreamSource, explanation: String, enabled: 
 private fun TvSourceControlsRow(
     groups: List<StreamGroup>,
     guide: SourceGuidePresentation,
+    shortlist: @Composable () -> Unit,
     onVideoFilter: () -> Unit,
     comparisonGroups: List<StreamGroup>,
     anime: AnimeReleasePicker?,
@@ -962,6 +989,7 @@ private fun TvSourceControlsRow(
             TvFilterChip(label = guide.button, selected = guide.compatibleOnly, onClick = onVideoFilter,
                 idleAlpha = VortXGlass.sourceFillAlpha)
         }
+        item(key = "source-shortlist") { shortlist() }
         items(TV_SOURCE_SORT_OPTIONS, key = { it.first }) { (key, label) ->
             TvFilterChip(label = label, selected = key == sort, onClick = { onSortChange(key) },
                 idleAlpha = VortXGlass.sourceFillAlpha)
@@ -1134,6 +1162,7 @@ private fun TvSourceDepthRow(
     pin: DetailViewModel.PinUi,
     entryNoun: String,
     compact: Boolean,
+    format: ShortlistSettings?,
     menuOpen: Boolean,
     onOpenMenu: () -> Unit,
     onDismissMenu: () -> Unit,
@@ -1160,7 +1189,8 @@ private fun TvSourceDepthRow(
         val art = LocalBadgeArt.current
         // One reading per row, recomputed only when the source or the installed preference reading changes.
         val reading = StreamRanking.reading()
-        val facts = previewFacts ?: remember(source, reading, countRevision) { StreamRanking.badgeFacts(source, reading) }
+        val rawFacts = previewFacts ?: remember(source, reading, countRevision) { StreamRanking.badgeFacts(source, reading) }
+        val facts = remember(rawFacts, format) { format?.present(rawFacts) ?: rawFacts }
         val arranged = art?.arranged(facts.quality, facts.pills, facts.facts)
         val cached = facts.showsCached
         val seeders = facts.seeders

@@ -758,6 +758,7 @@ struct DetailView: View {
         collectionKey = imdb
         let requestedType = effectiveType
         let request = LibraryFranchises.shared.begin(id: id, type: requestedType, imdb: imdb)
+        let postPlay = PostPlayCatalog.capture(id: metaRequestID, type: requestedType)
         Task {
             let result = await TMDBClient.movieCollectionChronology(imdbID: imdb, type: requestedType)
             await MainActor.run {
@@ -765,6 +766,9 @@ struct DetailView: View {
                     if !Task.isCancelled, collectionKey == imdb, request.id == id,
                        effectiveType == requestedType, ratingsImdbID == imdb {
                         LibraryFranchises.shared.finish(request, fact: result?.libraryFranchise)
+                        if let result, result.libraryFranchise?.identifies(request.id) == true {
+                            postPlay?.setOrder(result.releasedParts, imdb: imdb, tmdb: result.currentTMDBID)
+                        }
                     } else {
                         LibraryFranchises.shared.discard(request)
                     }
@@ -1133,6 +1137,7 @@ struct DetailView: View {
         // No genres to seed the add-on similarity walk with: fall back to the meta-independent TMDB
         // recommendations path so the rail still fills (#29).
         guard !meta.genres.isEmpty else { loadSimilarFallback(); return }
+        let postPlay = PostPlayCatalog.capture(id: meta.id, type: meta.type)
         Task {
             let items = await AddonClient.similar(type: type, excludingId: id, genres: meta.genres, title: meta.name)
             guard !Task.isCancelled, feedback.viewer == viewer else { return }
@@ -1148,6 +1153,7 @@ struct DetailView: View {
             guard !Task.isCancelled, feedback.viewer == viewer, !merged.isEmpty else { return }
             similarViewer = viewer
             similarItems = merged
+            postPlay?.setRelated(merged)
         }
     }
 
@@ -1160,6 +1166,7 @@ struct DetailView: View {
         guard let viewer = feedback.viewer else { return }
         guard !LiveTypes.contains(type), (similarItems.isEmpty || similarViewer != viewer),
               let imdb = ratingsImdbID, ApiKeys.tmdbKey() != nil else { return }
+        let postPlay = PostPlayCatalog.capture(id: metaRequestID, type: effectiveType)
         Task {
             let recs = await AddonClient.tmdbSimilar(type: effectiveType, imdbID: imdb)
                 .filter { $0.id != id && $0.id != imdb }
@@ -1167,6 +1174,7 @@ struct DetailView: View {
             guard !Task.isCancelled, feedback.viewer == viewer, similarItems.isEmpty || similarViewer != viewer else { return }
             similarViewer = viewer
             similarItems = recs
+            postPlay?.setRelated(recs)
         }
     }
 
@@ -1917,9 +1925,17 @@ struct DetailView: View {
                             if let titleShareURL { TVTitleShareChip(url: titleShareURL).id(titleShareURL) }
                             WatchlistChip()
                             ContentAdvisoryButton(subject: .init(type: m.type, id: m.id)) {
+                                downloadLaunchID = nil
                                 randomPlayIntent?.revoke()
                             }
                             ratingChip
+                            if presenter.request == nil, liveChannelPage == nil {
+                                TraktCommentsButton(expectedID: metaRequestID, expectedType: effectiveType) {
+                                    downloadLaunchID = nil
+                                    randomPlayIntent?.revoke()
+                                    WatchPartyLobby.shared.sources.manualPick(videoID: primaryEpisode?.id)
+                                }
+                            }
                             // "I'm watching this" on Trakt, for a cinema or someone else's TV. A series checks
                             // into an EPISODE, so it passes the same episode the Play button above would start;
                             // a movie has none and passes nil. Hidden unless Trakt is connected and the action
@@ -2749,7 +2765,9 @@ struct CoreSeasonedEpisodes: View {
         .task(id: meta.id) {
             seasonPosters = [:]
             let id = meta.id
-            let posters = await TMDBClient.seasonPosters(metaID: id)
+            let postPlay = PostPlayCatalog.capture(id: id, type: "series")
+            postPlay?.setFinale(nil)
+            let posters = await TMDBClient.seasonPosters(metaID: id, postPlay: postPlay)
             guard !Task.isCancelled, meta.id == id else { return }
             seasonPosters = posters
         }
@@ -4372,8 +4390,7 @@ struct CoreStreamList: View {
                     WatchlistChip()
                     if let meta, !isLive {
                         ContentAdvisoryButton(subject: .init(playback: meta)) {
-                            randomPlayIntent?.revoke()
-                            didAutoPick = true
+                            cancelForReview(videoID: meta.videoId)
                         }
                     }
                     if let meta, let candidate = PlaybackTitleQueuePolicy.Candidate(
@@ -4381,6 +4398,12 @@ struct CoreStreamList: View {
                         videoIDHint: meta.type == "series" ? meta.videoId : nil,
                         episodeLabel: meta.season.flatMap { season in meta.episode.map { "S\(season)E\($0)" } }
                     ) { PlaybackTitleQueueButton(candidate: candidate, onInteraction: { randomPlayIntent?.revoke() }) }
+                    if let meta, !isLive, liveChannelPage == nil, presenter.request == nil, privateOffer == nil {
+                        TraktCommentsButton(expectedID: meta.libraryId, expectedType: meta.type, videoID: episodeStreamId,
+                                            season: meta.season, episode: meta.episode) {
+                            cancelForReview(videoID: meta.videoId)
+                        }
+                    }
                     ratingChip
                 }
             }
@@ -5196,6 +5219,17 @@ struct CoreStreamList: View {
         return choice?.isCurrent(for: meta) ?? true
     }
 
+    /// A review or manual choice owns focus even if an automatic resolver is already in flight.
+    private func cancelForReview(videoID: String?) {
+        didAutoPick = true
+        sourceHandoff.retire()
+        downloadLaunchID = nil
+        randomPlayIntent?.revoke()
+        trackerPlaybackTask?.cancel()
+        watchPreparation.cancel()
+        WatchPartyLobby.shared.sources.manualPick(videoID: videoID)
+    }
+
     /// Watch resolves the exact ranked source once. The ordinary path remains available
     /// only when the provider has not been asked to resolve the row.
     /// `resumeSuggestion` is "Play from start" generalized past 0:00: begin at an explicit second, still WITHOUT
@@ -5259,7 +5293,9 @@ struct CoreStreamList: View {
                 earlyOrigin: earlyOrigin
             )
         }
-        trackerPlaybackTask = explicitSourceChoice ? task : nil
+        // An automatic pick can still be awaiting its first playable source when the viewer
+        // opens the shortlist or reviews. Those interactions must be able to cancel it too.
+        trackerPlaybackTask = task
     }
 
     private func proposedInitialStart(
@@ -5717,6 +5753,16 @@ struct CoreStreamList: View {
                     }
                 }
                 if let meta {
+                    if !isLive {
+                        SourceShortlistControl(model: sourceList, meta: meta, filter: sourceFilter, onManual: {
+                            cancelForReview(videoID: meta.videoId)
+                        }, current: {
+                            presenter.request == nil && !watchPreparation.isActive &&
+                                targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration)
+                        }, play: { stream, _, origin in
+                            play(stream, sourceOrigin: origin)
+                        })
+                    }
                     CloudSourceOrderControl(session: cloudSession, sourceList: sourceList,
                         meta: meta, isEpisode: isEpisodePlayback, filter: sourceFilter,
                         onManual: { randomPlayIntent?.revoke() })

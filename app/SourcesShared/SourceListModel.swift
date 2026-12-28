@@ -1260,3 +1260,101 @@ extension SourceListModel {
         }
     }
 }
+
+extension SourceListModel {
+    /// Read a published manual list without driving ranking, settlement or cache lookups.
+    func shortlistBasis(meta: PlaybackMeta, owner: SourcePlaybackNotes.Viewer, filter: String?) -> SourceShortlist.Basis? {
+        let episode = meta.type == "series"
+        guard let core, let best, let profile = ProfileStore.shared.activeID, profile == quickFilterProfileID,
+              !context.isKids, !meta.libraryId.isEmpty, !meta.videoId.isEmpty, context.metaId == meta.libraryId,
+              context.streamId == (episode ? meta.videoId : nil),
+              let selected = core.metaDetails?.selected, selected.liveProvider == nil,
+              selected.metaPath.id == meta.libraryId, selected.metaPath.type == meta.type,
+              let capture = quickFilterCacheCapture, CredentialScopeRegistry.shared.isCurrent(capture),
+              let cache = debridCache?.confirmedCacheSnapshot, cache.capture == capture,
+              let inputs = sourceReasons?.shortlistInputs(for: owner), !preparingQuickFilters else { return nil }
+        let details = core.metaDetails
+        let movie = details?.meta.flatMap { $0.id == meta.libraryId && $0.type == "movie" ? $0 : nil }
+        if let request = selected.streamPath {
+            guard request.type == meta.type, !request.id.isEmpty,
+                  request.id == meta.videoId || (!episode && request.id == movie?.behaviorHints?.defaultVideoId) else { return nil }
+        } else {
+            guard !episode, movie != nil else { return nil }
+        }
+        let library = details?.libraryItem
+        let exact = library?.id == meta.libraryId && library?.type == meta.type &&
+            (library?.state.videoId == meta.videoId || (!episode && library?.state.videoId == nil))
+        let seconds = SourceShortlist.duration(milliseconds: library?.state.duration, movieRuntime: movie?.runtime,
+                                                episode: episode, exactVideo: exact)
+        var basis = SourceShortlist.Basis(best: best, bestGroup: inputs.group, duration: seconds,
+                                          audio: inputs.preferences.audioLanguages)
+        if episode {
+            guard let season = meta.season, season >= 0, let number = meta.episode, number > 0 else { return nil }
+            basis.episode = (season, number)
+        } else {
+            guard meta.type == "movie", meta.videoId == meta.libraryId, meta.season == nil, meta.episode == nil else { return nil }
+        }
+        if let previous = context.continuity, let height = StreamRanking.knownResolution(previous) {
+            basis.minimumHeight = height == 4000 ? 2160 : height
+        }
+        basis.explicitAudio = sessionAudioLanguages?.isEmpty == false
+        basis.manualOnly = inputs.manualOnly
+        basis.filter = filter
+        basis.target = context.titleMatch
+        basis.titleThreshold = context.titleMatchThreshold
+        basis.releases = inputs.preferences.releases
+        if DebridKeys.shared.isConfigured(.torBox) { basis.cachedUsenet = cache.usenetURLs }
+        let slots = InstalledDebridAccess.shared.unrestrictedWatchSlots
+        let refused = inputs.preferences.indexerRefused
+        basis.blocked = { row in
+            refused(row) || row.installedServiceID.map { slots[$0] == nil } == true
+        }
+        for group in quickFilterGroups {
+            if ProviderHealth.penaltyActive(addonName: group.group.addon) { basis.manualOnly.insert(group.id) }
+            guard group.id.hasPrefix("mediaserver:"), !basis.manualOnly.contains(group.id) else { continue }
+            for row in group.rows {
+                guard let id = row.stream.mediaServerSelectionID,
+                      let hit = mediaServers?.originalHit(row.stream, for: context.mediaServerTarget),
+                      hit.multipart == nil, hit.type == (episode ? "episode" : "movie"),
+                      let height = hit.resolution else { continue }
+                basis.servers[id] = .init(height: height, bytes: hit.sizeBytes,
+                                          seconds: hit.durationMS.map { Double($0) / 1000 }, tracks: hit.embeddedTracks)
+            }
+        }
+        return basis
+    }
+
+    /// The shortcut is an explicit source tap, never a deferred Watch. Reject a stale
+    /// occurrence even when another installation reports identical display text.
+    func acceptShortlist(_ offer: SourceShortlist.Offer, publication: ObjectIdentifier,
+                         meta: PlaybackMeta, owner: SourcePlaybackNotes.Viewer, filter: String?) -> (CoreStream, URL, SourceOrigin)? {
+        let pin = SourcePinStore.shared.effectivePin(.init(metaId: meta.libraryId, isSeries: meta.type == "series"))
+        guard !Task.isCancelled, let sourceReasons, ObjectIdentifier(sourceReasons) == publication,
+              pendingSignature == nil, let signature = publishedSignature,
+              signature == currentPlaybackSignature(context: livePlaybackContext(pin: pin)),
+              let basis = shortlistBasis(meta: meta, owner: owner, filter: filter),
+              let row = SourceShortlist.current(offer, in: quickFilterGroups),
+              !basis.manualOnly.contains(row.groupID), filter == nil || row.groupID == filter,
+              !basis.blocked(row.stream), row.stream.infoHash == nil, !row.stream.isTorrent,
+              let url = row.stream.playableURL(isEpisode: meta.type == "series"),
+              let origin = SourceOrigin.current(for: row.stream, clicked: .init(id: row.groupID, addon: row.addon), groups: groups),
+              SourcePlaybackNotes.shared.status(viewer: owner, meta: meta, group: row.groupID, stream: row.stream)?.failure == nil,
+              basis.audio == TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages, operation: {
+                  TrackPreferences.current.audioLanguages
+              }) else { return nil }
+        if let base = origin.engineBase, ProfileStore.shared.isAddonDisabledForActive(base: base) { return nil }
+        if let id = row.stream.installedServiceID {
+            guard let live = InstalledDebridAccess.shared.selection(id), let base = origin.engineBase,
+                  let profile = quickFilterProfileID, let capture = quickFilterCacheCapture,
+                  live.slot == InstalledDebridAccess.slot(namespace: capture.scope.storageNamespace, profile: profile,
+                                                         transport: base) else { return nil }
+        }
+        if let id = row.stream.mediaServerSelectionID, basis.servers[id] == nil { return nil }
+        if row.stream.isUsenet {
+            guard row.stream.usenetURLs.contains(where: basis.cachedUsenet.contains),
+                  InstalledDebridAccess.shared.permits(row.stream.installedServiceID, .torBox),
+                  StreamRanking.releaseVerdict(row.stream) != .dead else { return nil }
+        }
+        return (row.stream, url, origin)
+    }
+}

@@ -1,5 +1,6 @@
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountVideoReplay, type ReplaySource } from "./videoReplay";
+import { showPostPlay } from "./postPlayView";
 import { mountPlayerBrowser } from "./playerBrowseView";
 import { mountActionBar, playerPanelBack, type Shortcut } from "./playerActions";
 import { infoKey, openInfo } from "./playbackInfo";
@@ -45,7 +46,7 @@ import {
   type AutoSkipDecision,
   type AutoSkipState,
 } from "./autoSkip";
-import { skipLabel, skipPromptAt } from "./skip";
+import { creditSceneLabel, skipLabel, skipPromptAt, type CreditScenes } from "./skip";
 import { NEAR_CREDITS_REMAINING_SECONDS, nearCredits } from "./nextEpisodeTiming";
 import { STILL_WATCHING_COPY, STILL_WATCHING_POLL_MS, createStillWatchingGuard } from "./stillWatching";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
@@ -154,6 +155,7 @@ export interface PlayerControlsCtx {
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
   refreshSkipTiming?: (force: boolean) => SkipSegment[] | undefined;
+  creditScenes?: () => CreditScenes | undefined;
   /** Show a Next Episode affordance (series with a following episode). */
   hasNextEpisode?: boolean;
   /** Play the next episode. */
@@ -224,6 +226,7 @@ export interface PlayerController {
   setSkipSegments(segments: SkipSegment[]): void;
   /** The episode ended and `next` would start the following one: roll on, or ask "Still watching?" first. */
   atEpisodeEnd(next: () => void): void;
+  atFeatureEnd(): void;
   /** Remove listeners + timers. */
   dispose(): void;
 }
@@ -297,6 +300,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-top">
         <button class="pl-icon pl-back" data-action="close-player" aria-label="${ctx.privatePlayback ? "Back, end private playback" : "Back"}" aria-keyshortcuts="Escape" title="Back (Escape)">${icon("chevron-left") || "‹"}<span>Back</span></button>
         <div class="pl-title" id="pl-title"></div>
+        ${ctx.creditScenes ? '<span class="pl-credit-scene" id="pl-credit-scene" hidden></span>' : ""}
         ${ctx.browse && !ctx.live ? '<button type="button" id="pl-sources" class="pb-sources-btn" aria-haspopup="dialog">Sources</button>' : ""}
         ${ctx.privatePlayback && ctx.onShowSources ? '<button type="button" id="pl-sources" class="pb-sources-btn">Sources</button>' : ""}
         ${ctx.liveAlternatives ? '<button type="button" id="pl-live-alternatives" class="pb-sources-btn" aria-haspopup="menu" aria-controls="pl-menu-settings" aria-expanded="false" hidden>Backups</button>' : ""}
@@ -608,6 +612,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // shows on it, which an inline `all: unset` would remove. The hint says what pressing it does.
   timeLabelEl.setAttribute("title", TIME_LABEL_COPY.LABEL_HINT);
   const creditsEl = $("pl-credits")!;
+  const sceneBadge = $("pl-credit-scene");
   const clockEl = $("pl-clock")!;
   const renderTime = () => {
     $("pl-cur")!.textContent = fmt(video.currentTime);
@@ -748,7 +753,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stayBtn?.addEventListener("pointerdown", (e) => {
     if (e.isPrimary && e.button === 0 && dismissUpcoming("stay")) e.preventDefault();
   });
-  const panelOpen = () => openMenu || timing.earOpen() || browser?.panel() || problem?.panel();
+  const panelOpen = () => openMenu || timing.earOpen() || browser?.panel() || problem?.panel() || !!seasonDialog || !!postPlay;
   const pressBack = () => panelOpen() ? dismissSurface() : dismissUpcoming("back");
   const stayKey = (e: KeyboardEvent) => {
     if (e.defaultPrevented || e.isComposing || e.repeat || (e.key !== " " && e.key !== "Enter")) return;
@@ -801,6 +806,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!skipBtn || !mounted()) return;
     skipSegments = ctx.refreshSkipTiming?.(false) ?? skipSegments;
     renderStay();
+    if (sceneBadge) {
+      const text = creditSceneLabel(ctx.creditScenes?.(), video.currentTime);
+      const hint = text && !video.ended && !video.error && ownsVideo() && ctx.browse?.current() ? text : "";
+      if (sceneBadge.hidden !== !hint) sceneBadge.hidden = !hint;
+      setText(sceneBadge, hint);
+    }
     const t = video.currentTime;
     const atPlayhead = () => skipSegments.find(s => t >= s.start && t < s.end - 0.5) ?? null;
     activeSeg = atPlayhead();
@@ -1458,8 +1469,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       },
       restore: () => { actions.more.focus({ preventScroll: true }); show(); },
     });
+  let postPlay: ReturnType<typeof showPostPlay>;
   const dismissSurface = (): boolean => {
     if (seasonDialog) { seasonDialog.back(); return true; }
+    if (postPlay?.dismiss()) return true;
     if (problem?.back()) return true;
     if (info) { info.back(); return true; }
     if (browser?.back()) return true;
@@ -1500,7 +1513,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (!e.repeat) dismissSurface();
       return;
     }
-    if (problem?.key(e) || (!stillWatching.isPrompting() && actions.key(e)) || info?.key(e) || (!info && browser?.key(e))) {
+    if (postPlay?.key(e) || problem?.key(e) || (!stillWatching.isPrompting() && actions.key(e)) || info?.key(e) || (!info && browser?.key(e))) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
@@ -2051,7 +2064,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     finishZoom(false);
     if (zoom !== 1) { zoom = 1; applyZoom(zoom); }
   };
-  const zoomOutput = observeOutput(video, () => { resetZoom(); replay?.refresh(); });
+  const zoomOutput = observeOutput(video, () => { postPlay?.dismiss(); resetZoom(); replay?.refresh(); });
   let replayRetired = false;
   const replay = ctx.replay && !ctx.live ? mountVideoReplay(video, settingsMenu, ctx.replay,
     () => !replayRetired && mounted() && speedCurrent() && onDemand() && zoomOutput.local() && !stillWatching.isPrompting(),
@@ -2279,7 +2292,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return Math.abs(next) >= WHEEL_STEP_PX ? { total: 0, step: next < 0 ? 1 : -1 } : { total: next, step: 0 };
   };
   const onWheel = (e: WheelEvent) => {
-    if (problem?.panel() || info || browser?.panel() || e.ctrlKey || e.metaKey) return;
+    if (postPlay || problem?.panel() || info || browser?.panel() || e.ctrlKey || e.metaKey) return;
     const target = e.target as Node | null;
     if (target && (settingsMenu.contains(target) || actions.panel.contains(target) || subsMenu.contains(target) || earBar.contains(target))) return;
     const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
@@ -2427,6 +2440,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // A temporary viewer can still change speed. Repeat and borrowed captions belong
     // to the original play, even if a second notification switches straight back.
     replayRetired = true;
+    if (sceneBadge) { sceneBadge.hidden = true; setText(sceneBadge, ""); }
     if (introPromptSeconds && !readSkip()) {
       introPromptSeconds = 0;
       paintSkip();
@@ -2488,6 +2502,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     renderProgress();
     renderTime();
   });
+  for (const event of ["play", "seeking", "error", "emptied", "loadstart", "enterpictureinpicture"])
+    onMedia(event, () => postPlay?.dismiss());
   onMedia("play", () => {
     renderPlay();
     show();
@@ -2515,6 +2531,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (disposed || !stage.isConnected || video.isConnected === false || document.hidden ||
         previewTime !== null || scrubPointer !== null || holdFrom || pinch || heldRate !== null) return null;
     if (seasonDialog) return seasonDialog.panel;
+    if (postPlay) return postPlay.root;
     if (stillDialog && !stillDialog.hidden) return stillDialog;
     if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]') &&
         !document.activeElement?.matches("input[data-scene]") && !browser?.panel()?.contains(document.activeElement)) return null;
@@ -2534,6 +2551,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const root = gamepadTarget();
     if (!root || !(ctx.canSeek?.() ?? true)) return false;
     if (seasonDialog) return seasonDialog.gamepad({ action, repeat });
+    if (postPlay) return postPlay.gamepad({ action, repeat });
     if (problem?.gamepad(action, repeat)) return true;
     if (info) return info.gamepad(action, repeat);
     if (browser?.panel()) return browser.gamepad({ action, repeat });
@@ -2666,6 +2684,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     notice(message: string) {
       showNotice(message);
     },
+    atFeatureEnd() {
+      if (!ctx.browse?.postPlay || ctx.privatePlayback || ctx.hasNextEpisode || postPlay || seasonDialog || openMenu ||
+          browser?.panel() || problem?.panel() || info || stillWatching.isPrompting() || timing.earOpen() ||
+          !actions.panel.hidden || pinch || previewTime !== null || holdFrom) return;
+      const current = () => ownsVideo() && video.ended && !video.error && !video.seeking && onDemand() &&
+        zoomOutput.local() && !document.pictureInPictureElement && !video.srcObject;
+      postPlay = showPostPlay(stage, ctx.browse, current, restore => {
+        postPlay = undefined;
+        if (restore && ownsVideo()) { stage.focus({ preventScroll: true }); show(); }
+      });
+    },
     atEpisodeEnd(next: () => void) {
       renderStay();
       stillWatching.atEpisodeEnd(next);
@@ -2678,6 +2707,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     dispose() {
       disposed = true;
       menuBack = undefined;
+      postPlay?.dismiss(false);
       problem?.dispose();
       info?.dismiss(false);
       hlsInfo?.dispose();

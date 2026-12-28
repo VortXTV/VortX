@@ -1006,6 +1006,7 @@ class ProfileStore private constructor(context: Context) {
         }
         com.vortx.android.player.forgetSavedSoundPreset(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
         com.vortx.android.player.forgetPlayerControls(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        com.vortx.android.sources.forgetSourceShortlist(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
         com.vortx.android.player.forgetPlaybackAdvice(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
         com.vortx.android.ui.settings.forgetSettingsOrder(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
         // The removed profile's saved source, per-series subtitle choices and remembered source list chips must not
@@ -1560,6 +1561,7 @@ class ProfileStore private constructor(context: Context) {
                     com.vortx.android.ui.episodes.forgetEpisodeBook(appContext.noBackupFilesDir, beforeAccount.id, deleted.id)
                     val local = com.vortx.android.player.captionFile(appContext)
                     com.vortx.android.ui.settings.forgetSettingsOrder(local, deleted.id, beforeAccount.id)
+                    com.vortx.android.sources.forgetSourceShortlist(local, deleted.id, beforeAccount.id)
                     com.vortx.android.player.forgetPlaybackAdvice(local, deleted.id, beforeAccount.id)
                     com.vortx.android.player.forgetPlayerControls(local, deleted.id, beforeAccount.id)
                 }

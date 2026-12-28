@@ -26,6 +26,7 @@ import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceRoute
 import com.vortx.android.sources.SourceWeight
+import com.vortx.android.sources.permitsShortlist
 import com.vortx.android.sources.sourceProviderCount
 import java.util.IdentityHashMap
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +44,7 @@ internal class SourceGuidePresentation(
 ) {
     val button: String get() = resources.getString(if (compatibleOnly) R.string.source_guide_show_all else R.string.source_guide_filter)
     val checking: Boolean get() = index == null
+    fun permitsShortlist(row: StreamSource) = index?.permitsShortlist(row) == true
     fun accepts(row: StreamSource) = !compatibleOnly || index?.get(row)?.fit == SourceFit.MATCH
 
     @Composable

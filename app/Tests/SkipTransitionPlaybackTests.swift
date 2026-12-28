@@ -316,6 +316,7 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
         for raw in [file, Array(file.reversed())] {
             let plan = SegmentResolver.timeline(SkipSegments.chapterCandidates(chapters: Array(raw), duration: 100),
                                                 duration: 100)
+            check(plan.sceneHints == [.mid, .post], "distinct chapter markers without plot details")
             check(plan.permitsHistory(at: 75, duration: 100, pending: false) &&
                   !plan.permitsHistory(at: 90, duration: 100, pending: false) &&
                   plan.permitsHistory(at: 96, duration: 100, pending: false) &&
@@ -326,6 +327,12 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
         }
         let openScene = SegmentCandidate.story(start: 94, end: nil, source: .crowdAPI)
         let open = SegmentResolver.timeline([openScene, credits], duration: 100)
+        check(open.sceneHints == [.post], "positive provider marker")
+        check(SegmentResolver.timeline([.incompleteCache, credits], duration: 100).sceneHints.isEmpty,
+              "credits alone and incomplete caches never imply a scene")
+        check(SegmentResolver.timeline([.story(start: 101, end: nil, source: .crowdAPI)], duration: 100).sceneHints.isEmpty,
+              "discard out-of-range provider markers")
+        check(open.retiringDuration(pending: true).sceneHints.isEmpty, "retire badges with their load")
         check(open.holdsAdvance(at: 100), "an unknown scene end waits for real EOF")
         let longScene = SegmentCandidate.story(start: 94, end: 101, source: .crowdAPI)
         check(SegmentResolver.timeline([longScene], duration: 100).protectedUntil == 100,
@@ -341,6 +348,10 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
                         "Post credits scene of the year", "Ending 2", "Preview 3", "Intro 1", "Main 99"]
         for label in stories + ordinary {
             let cues = SkipSegments.chapterCandidates(chapters: [MPVChapter(title: label, start: 85)], duration: 100)
+            if label == "Stinger 99" || label == "彩蛋 9" {
+                let scene = SegmentResolver.timeline(cues, duration: 100)
+                check(scene.sceneHints.isEmpty && scene.holdsAdvance(at: 90), "generic scene protects without a timing claim")
+            }
             check(stories.contains(label) ? (cues.count == 1 && cues[0].kind == nil) : cues.isEmpty,
                   "recognise only exact numbered story stems \(label)")
         }

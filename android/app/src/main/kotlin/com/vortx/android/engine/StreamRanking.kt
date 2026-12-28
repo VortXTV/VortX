@@ -1778,7 +1778,7 @@ object StreamRanking {
     }
 
     /// Theatrical-rip / fake-release class, null for anything legitimate. Mirrors Apple `junkClass`.
-    private fun junkClass(text: String): String? {
+    internal fun junkClass(text: String): String? {
         if (("cam" in text || "print" in text) &&
             boundedMatch(text, """h[dq][ .\-_]?cam(rip)?|cam[ .\-_]?rip|s[ .\-]+print""")) return "CAM"
         if (("telesyn" in text || "ts" in text) &&

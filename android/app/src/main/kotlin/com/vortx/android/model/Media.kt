@@ -355,6 +355,8 @@ data class MetaDetail(
     @Transient internal val movieVideoId: String? = null,
     @Transient internal val contentAdvisories: com.vortx.android.advisories.ContentAdvisories? = null,
     @Transient internal val filmGuide: com.vortx.android.catalog.FilmWatchOrders.Match? = null,
+    /** Positive evidence from this exact catalogue response. Absence of a successor proves nothing. */
+    @Transient internal val seriesFinaleId: String? = null,
 ) {
     // Keep a role-bearing cast intact when a separate TMDB lookup finishes later.
     internal fun displayCast(enriched: List<CastMember>): List<CastMember> = when {

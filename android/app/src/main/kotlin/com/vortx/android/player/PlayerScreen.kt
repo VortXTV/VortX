@@ -3344,6 +3344,20 @@ fun PlayerScreen(
     @Composable
     @androidx.compose.runtime.NonRestartableComposable
     fun BindProgressEffects() {
+        val offerPostPlay = rememberPostPlay(playbackSessionKey, currentPlayable, browseHost, isTvPlayer, eligible = {
+            val final = engine.state.value
+            final.hasEnded && !final.hasError && final.durationMs > 0 && !final.seekPending &&
+                !isJunkEof(final.positionMs, final.durationMs, currentPlayable) &&
+                sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && !sourceSwitchState.isSwitching &&
+                sourceSwitchState.sessionKey == playbackSessionKey && engineHolder.get() === engine &&
+                originalPlaybackOwner?.isActive == true && !playerExitRequested && !effectiveError &&
+                currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                !controlsLocked && !pip.isInPip && !stillWatchingPrompt && !showSkipEditor &&
+                controlSheet.value == ControlSheet.NONE && subtitleTimingUi.ear == null &&
+                !castManager.state.value.isConnected && !castChooserOpen &&
+                canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+                lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }, exit = ::retirePlayer, engine = engine, coordinator = sourceSwitchCoordinator)
         LaunchedEffect(
             playbackSessionKey, playerState.hasEnded, sourceSwitchState.isSwitching, playerExitRequested,
             downloadedEndRevision, engine.takeIf { isLocalSession }, awaitingQuality, playerState.seekRevision, playerState.seekPending,
@@ -3424,8 +3438,12 @@ fun PlayerScreen(
                     return@LaunchedEffect
                 }
             }
-            if (sourceSwitchState.sessionKey != playbackSessionKey ||
-                !sourceSwitchCoordinator.offerEpisodeHandoff(outerPlaybackSessionId)) return@LaunchedEffect
+            if (sourceSwitchState.sessionKey != playbackSessionKey || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
+            if (offerPostPlay(s)) {
+                engine.disarmNextEpisodePrefetch("postPlay")
+                return@LaunchedEffect
+            }
+            if (!sourceSwitchCoordinator.offerEpisodeHandoff(outerPlaybackSessionId)) return@LaunchedEffect
             BingeHandoffTrace.recorder.armAtEof()
             currentOnEnded()
         }
@@ -4442,6 +4460,8 @@ fun PlayerScreen(
             speed = speed,
             scaleMode = scaleMode,
             chapters = chapters,
+            creditScenes = skipTimeline.creditScenes.takeIf { currentPlayable.privateSession == null &&
+                !currentPlayable.isTrailer && !currentPlayable.isLive && !castOwned && !sourceSwitchState.isSwitching },
             skipBands = skipSegments.map { seg ->
                 com.vortx.android.player.extras.SkipBand(seg.start, seg.end, skipBandColor(seg.kind), seg.kind.raw)
             },

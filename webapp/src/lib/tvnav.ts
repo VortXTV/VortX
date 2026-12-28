@@ -74,6 +74,8 @@ function isTextInput(node: EventTarget | null): boolean {
  *  shell: brand, main content, and the tabbar. */
 function scopeRoots(): HTMLElement[] {
   if (isPlayerOpen()) return [];
+  const comments = el("trakt-reader");
+  if (comments) return [comments];
   const menu = el("card-menu");
   if (menu) return [menu];
   const chooser = el("source-badge-chooser");
@@ -217,6 +219,15 @@ function move(dir: Dir): void {
       : dir === "up" && current.hasAttribute("data-value") ? fields[fields.length - 1] : null;
     if (target) { focusEl(target); return; }
   }
+  // A long comment needs several remote presses before the next control.
+  if ((dir === "up" || dir === "down") && current.hasAttribute("data-trakt-body")) {
+    const distance = Math.max(1, Math.floor(current.clientHeight * 0.8));
+    const end = current.scrollHeight - current.clientHeight;
+    if (dir === "up" ? current.scrollTop > 0 : current.scrollTop < end - 1) {
+      current.scrollTop += dir === "up" ? -distance : distance;
+      return;
+    }
+  }
   const from = current.getBoundingClientRect();
   const candidates = focusablesIn(roots);
   let best: HTMLElement | null = null;
@@ -242,6 +253,8 @@ function back(canExit = true): boolean {
     if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
     return true;
   }
+  const comments = el("trakt-reader")?.querySelector<HTMLElement>("[data-trakt-close]");
+  if (comments) { comments.click(); return true; }
   const menu = el("card-menu") ?? el("card-trailer-status");
   if (menu) { menu.click(); return true; }
   const keep = el("source-badge-chooser")?.querySelector<HTMLElement>('[data-choice="keep"]');

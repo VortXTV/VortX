@@ -153,6 +153,10 @@ class BingePrefetchScreenWiringTest {
         assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"sleep\")"))
         assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"queue\")"))
         assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"junk\")"))
+        assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"postPlay\")"))
+        val handoff = ended.indexOf("sourceSwitchCoordinator.offerEpisodeHandoff(")
+        assertTrue(ended.indexOf("if (offerPostPlay(s))") in 0 until handoff)
+        assertTrue(handoff in 0 until ended.indexOf("currentOnEnded()"))
     }
 
     @Test fun `every natural end, the kept-open one included, meets the end-of-file guard before it can advance`() {

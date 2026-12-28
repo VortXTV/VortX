@@ -69,7 +69,7 @@ internal class RecommendationOwner private constructor(
     }
 }
 
-private val movieDatabaseId = Regex("tmdb:(?:(movie|tv|series):)?([1-9][0-9]{0,11})")
+private val movieDatabaseId = Regex("tmdb:(?:(movie|tv|series|show):)?([1-9][0-9]{0,11})")
 
 /** Only equivalent public spellings participate in exclusions. Never rewrite the provider's actual route. */
 internal fun MetaItem.recommendationIds(): List<String> {
@@ -79,7 +79,7 @@ internal fun MetaItem.recommendationIds(): List<String> {
     val match = movieDatabaseId.matchEntire(id) ?: return listOf(id)
     val value = match.groupValues[2]
     val keys = if (type == MediaType.MOVIE) listOf("tmdb:$value", "tmdb:movie:$value")
-        else listOf("tmdb:$value", "tmdb:tv:$value", "tmdb:series:$value")
+        else listOf("tmdb:$value", "tmdb:tv:$value", "tmdb:series:$value", "tmdb:show:$value")
     return if (id in keys) keys else listOf(id)
 }
 
@@ -151,7 +151,10 @@ internal class RecommendationMemory(
     private val read: (String) -> String?,
     private val write: (String, String?) -> Unit,
 ) {
-    companion object { const val LIMIT = 200 }
+    companion object {
+        const val LIMIT = 200
+        private const val POST_PLAY = ".postPlay"
+    }
 
     private val changes = MutableStateFlow(0L)
     val revision = changes.asStateFlow()
@@ -164,9 +167,17 @@ internal class RecommendationMemory(
         return RecommendationSnapshot(owner, changes.value, entries).takeIf { owner.current() }
     }
 
+    // Independent opt-in, stored alongside hidden titles in the same backup-excluded profile file.
+    @Synchronized fun postPlayEnabled(owner: RecommendationOwner): Boolean =
+        owner.current() && read(owner.slot + POST_PLAY) == owner.binding
+
+    @Synchronized fun setPostPlay(owner: RecommendationOwner, enabled: Boolean) {
+        if (owner.current()) write(owner.slot + POST_PLAY, owner.binding.takeIf { enabled })
+    }
+
     /** Only our values in the device-local file. A deleted slot must be retired before it can be reused. */
     @Synchronized fun retain(keys: Collection<String>, active: Set<String>) {
-        val removed = keys.filter { it.startsWith(RecommendationOwner.PREFIX) && it !in active }
+        val removed = keys.filter { it.startsWith(RecommendationOwner.PREFIX) && it.removeSuffix(POST_PLAY) !in active }
         if (removed.isEmpty()) return
         removed.forEach { write(it, null) }
         changes.value++

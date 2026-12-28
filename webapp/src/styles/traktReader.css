@@ -1,0 +1,92 @@
+/* The full-screen scrim also covers TV browsers without a native modal dialog. */
+#trakt-reader[open] {
+  display: flex;
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 80;
+  margin: 0;
+  padding: 4vh 4vw;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  color: var(--text);
+  background: rgba(0, 0, 0, .64);
+  overscroll-behavior: contain;
+}
+
+#trakt-reader::backdrop { background: transparent; }
+#trakt-reader .trakt-panel {
+  margin: auto;
+  width: min(100%, 44rem);
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: clamp(.9rem, 3vw, 1.6rem);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--elev-focus);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#trakt-reader .trakt-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+#trakt-reader .trakt-row > div { flex: 1 1 12rem; min-width: 0; }
+#trakt-reader h2 { font: 700 1.55rem/1.2 var(--serif); }
+#trakt-reader h3, #trakt-reader label { font-size: 1rem; font-weight: 650; }
+#trakt-reader p { color: var(--muted); font-size: .95rem; }
+#trakt-reader [role="status"]:not(:empty) { margin-top: .8rem; }
+#trakt-reader [data-trakt-main] { display: grid; gap: .9rem; margin-top: 1rem; }
+#trakt-reader [data-trakt-main] > * { min-width: 0; }
+#trakt-reader article { padding-top: .9rem; border-top: 1px solid var(--hairline); }
+#trakt-reader button {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-shadow: none;
+  scroll-margin: .75rem;
+}
+#trakt-reader .chip { background: var(--surface-2); color: var(--text); }
+#trakt-reader [aria-pressed="true"] {
+  color: var(--glass-selected-ink);
+  background: var(--glass-selected);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: .18em;
+}
+#trakt-reader input {
+  width: 100%;
+  min-height: 44px;
+  padding: .65rem;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--muted-2);
+  border-radius: var(--radius-control);
+  font: inherit;
+}
+#trakt-reader [data-trakt-body] {
+  max-height: 43vh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  margin-top: .8rem;
+  padding: .8rem;
+  color: var(--text);
+  background: var(--bg);
+  border-radius: var(--radius-chip);
+  font-size: 1rem;
+  line-height: 1.6;
+}
+#trakt-reader [data-trakt-body]:focus { outline: 2px solid var(--accent-bright); outline-offset: 2px; }
+.tv #trakt-reader[open] { padding: 6vh 6vw; }
+.tv #trakt-reader button, .tv #trakt-reader input { min-height: 2.5rem; scroll-margin: 1rem; }
+@media (prefers-reduced-motion: reduce) {
+  #trakt-reader button, .hero-actions [data-action="trakt-comments"] { transition: none; transform: none; }
+}

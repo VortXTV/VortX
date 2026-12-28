@@ -177,6 +177,7 @@ enum SettingsBackup {
         "vortx.local.hiddenRecommendations.v1.",
         "vortx.local.readingGlossary.v1.",
         "vortx.local.sceneCare.v1.",
+        "vortx.local.postPlay.v1.",
         "stremiox.searchHistory.",
         // Never move an install identity, legacy unclaimed collection or private
         // account partition through generic settings. Only verified account
@@ -214,6 +215,7 @@ enum SettingsBackup {
         "vortx.subtitleTiming.v3.",
         // Per-profile source list chips Remember filters keeps (SourceQuickFilterMemory), `<prefix><profile id>`. They
         // name this device's profiles, and the account boundary forgets them with this device's playback memory.
+        "vortx.streams.shortlist.v1.",
         "vortx.streams.savedQuickFilters.",
         // Pattern consent and exceptions belong to this device and viewer, even on file restore.
         "vortx.streams.sourceLimits.",

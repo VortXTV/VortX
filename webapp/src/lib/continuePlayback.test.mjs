@@ -142,6 +142,19 @@ test("the resumed player keeps the viewer's recommendation controls and resolves
   assert.equal(returnFocus(), null);
 });
 
+test("resuming a movie keeps its optional end screen without waiting for recommendations", async t => {
+  const guides = JSON.parse(readFileSync(new URL("./filmOrders.json", import.meta.url)));
+  const first = guides[0].films.find(row => row.story === 1);
+  const f = await setup(t, { ...movie, id: first.imdb, name: first.title });
+  const { postPlaySetting } = await import("./postPlay.ts" + f.query);
+  assert.equal(postPlaySetting("owner").toggle(), true);
+  await f.click();
+  assert.equal(f.plays.length, 1);
+  const { browse } = f.plays[0].options;
+  assert.equal(browse.current(), true);
+  assert.ok(browse.postPlay().some(row => row.collection));
+});
+
 test("TV OK on a split series rail resolves the saved episode, never a season default", async t => {
   const f = await setup(t, series, undefined, true);
   assert.equal(f.card.closest("section").getAttribute("aria-labelledby"), "rail-cw-series");

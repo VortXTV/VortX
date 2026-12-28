@@ -119,6 +119,7 @@ object AddonSimilarClient {
                 val out = ArrayList<RankedItem>(metas.length())
                 for (i in 0 until metas.length()) {
                     val meta = metas.optJSONObject(i) ?: continue
+                    if (!meta.permitsRecommendation(type)) continue
                     val id = meta.optStringOrNull("id")?.takeIf { it.startsWith("tt") } ?: continue
                     val name = meta.optStringOrNull("name") ?: continue
                     val resolvedType = MediaType.fromId(meta.optString("type", type.id))

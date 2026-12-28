@@ -137,6 +137,7 @@ import com.vortx.android.player.PrivatePlayer
 import com.vortx.android.player.PlayerSourceMenu
 import com.vortx.android.ui.components.rememberSourceGuide
 import com.vortx.android.player.PlayerBrowseHost
+import com.vortx.android.player.allowsPostPlay
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.player.queue.PlaybackQueueState
 import com.vortx.android.player.queue.PlaybackQueueToken
@@ -1409,6 +1410,9 @@ fun VortXApp(
                             ownsReplacement() && !retryingSource && !manualSourcePick &&
                                 pendingQueueToken == null &&
                                 historyOwnerToken != null && queueOwnerIsSelected(historyOwnerToken)
+                        }, postPlayAllowed = {
+                            queueMount == null && !showPlaybackQueue && upNext == null && episodeHandoffRequest == null &&
+                                playbackQueue?.state?.value?.allowsPostPlay(historyOwnerToken) == true
                         }, open = { target ->
                             // PlayerScreen performs normal teardown first, including the final progress write.
                             if (playing == null && historyOwnerToken != null && queueOwnerIsSelected(historyOwnerToken)) {

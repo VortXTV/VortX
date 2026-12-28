@@ -110,10 +110,13 @@ internal class IntroPromptTiming(private val starts: Map<SkipSegment, Double>) {
     }
 }
 
+enum class CreditScenes { MID, POST, BOTH, UNSPECIFIED }
+
 data class SkipTimeline(
     val segments: List<SkipSegment>,
     val protectedUntil: Double,
     private val storyEnds: List<Double>? = listOf(protectedUntil),
+    val creditScenes: CreditScenes? = null,
 ) {
     internal fun introPrompts(
         seconds: Int,
@@ -190,7 +193,8 @@ object SegmentResolver {
             if (it.end.isFinite()) minOf(it.end, duration) else it.end
         } ?: 0.0
         // EOF needs the final story end. A leading prompt also needs earlier story boundaries.
-        return SkipTimeline(result.sortedBy { it.start }, boundary, if (incomplete) null else stories.map { it.end })
+        return SkipTimeline(result.sortedBy { it.start }, boundary, if (incomplete) null else stories.map { it.end },
+            SkipSegments.creditScenes(stories, chapters, duration))
     }
 
     private fun clamp(c: SegmentCandidate, duration: Double, stories: List<SegmentCandidate>): SegmentCandidate? {
@@ -236,6 +240,33 @@ object SkipSegments {
         "mid credit", "mid credits", "mid credit scene", "mid credits scene", "after credits", "after credits scene",
         "stinger", "scène post générique", "escena post créditos", "エンドカード後", "彩蛋",
     )
+
+    private fun storyTitle(title: String) = title.lowercase().replace(punctuation, " ").trim().replace(storyIndex, "")
+
+    /** Only a positive post_credit span or a complete chapter label gives the viewer a hint. */
+    internal fun creditScenes(stories: List<SegmentCandidate>, chapters: List<MpvChapter>, duration: Double): CreditScenes? {
+        if (stories.isEmpty()) return null
+        var mid = false
+        var post = stories.any { it.source == SegmentCandidate.Source.CROWD_API }
+        var unspecified = false
+        for (chapter in chapters) {
+            if (!chapter.start.isFinite() || chapter.start < 0 || chapter.start >= duration) continue
+            val label = storyTitle(chapter.title)
+            if (label !in storyTitles) continue
+            when {
+                label.startsWith("mid ") -> mid = true
+                label == "stinger" || label == "彩蛋" -> unspecified = true
+                else -> post = true
+            }
+        }
+        return when {
+            mid && post -> CreditScenes.BOTH
+            mid -> CreditScenes.MID
+            post -> CreditScenes.POST
+            unspecified -> CreditScenes.UNSPECIFIED
+            else -> null
+        }
+    }
 
     /** Match the whole chapter name so an ordinary title like "Ending a friendship" is not a cue. */
     fun chapterCandidates(chapters: List<MpvChapter>, duration: Double): List<SegmentCandidate> {

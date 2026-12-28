@@ -101,7 +101,9 @@ struct SettingsBackupSecretsTests {
     static let deviceOnlyKeys = [
         "vortx.effects.backdrop", "vortx.effects.glass", "vortx.effects.motion", "vortx.effects.artwork",
         "vortx.infuse.handoffs", "vortx.networkShares.list",
+        "vortx.streams.shortlist.v1.00000000-0000-0000-0000-000000000001.viewer.",
         "vortx.local.hiddenRecommendations.v1.00000000-0000-0000-0000-000000000001",
+        "vortx.local.postPlay.v1.00000000-0000-0000-0000-000000000001",
     ]
     static var derivedCacheKeys: [String] {
         derivedCacheExactKeys + deviceOnlyKeys + derivedRegionCachePrefixes.flatMap { prefix in

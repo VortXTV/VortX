@@ -407,6 +407,13 @@ struct RootView: View {
                         episodeSources = .sources(request)
                         return true
                     })
+                    .environment(\.offerPostPlay, { request in
+                        guard presenter.request?.id == req.id, req.seriesMixLaunch == nil,
+                              episodeSources == nil, router.detailTarget == nil, ambientResume == nil,
+                              request.canPresent else { return false }
+                        episodeSources = .postPlay(request)
+                        return true
+                    })
                     .environment(\.choosePlayerTitle, { request in
                         guard presenter.request?.id == req.id, episodeSources == nil, request.canPresent else { return false }
                         episodeSources = .title(request)

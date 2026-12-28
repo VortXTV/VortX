@@ -32,8 +32,9 @@ enum TMDBClient {
             return am != bm ? am < bm : a.offset < b.offset
         }.map { $0.element }
         var seen = Set<Int>()
-        let ids = ranked.filter { $0["media_type"] == nil || $0["media_type"] as? String == media }
-            .compactMap { HomeProjection.providerID($0["id"]) }.prefix(12)
+        let ids = ranked.filter {
+            $0["adult"] as? Bool != true && ($0["media_type"] == nil || $0["media_type"] as? String == media)
+        }.compactMap { HomeProjection.providerID($0["id"]) }.prefix(12)
             .filter { seen.insert($0).inserted }
         // Each verified ID can start its preview immediately. A later result may be an
         // earlier-ranked alias of the same IMDb title, so retain its best slot.
@@ -82,6 +83,10 @@ enum TMDBClient {
     /// ("movie" or "series"). Requires the effective TMDB key; nil on no result / any transient error. Used by
     /// the community JS provider runtime, which keys on a numeric TMDB id (VortX keys everything else on IMDb).
     static func tmdbNumericID(imdbID: String, type: String) async -> Int? {
+        await numericCatalogMatch(imdbID: imdbID, type: type)?.id
+    }
+
+    private static func numericCatalogMatch(imdbID: String, type: String) async -> (id: Int, verified: Bool)? {
         guard imdbID.hasPrefix("tt") else { return nil }
         let key = ApiKeys.effectiveTMDBKey()
         let media = (type == "series") ? "tv" : "movie"
@@ -89,7 +94,12 @@ enum TMDBClient {
         // Prefer the requested media bucket; fall back to the other so a mis-typed page still resolves.
         let buckets = media == "tv" ? ["tv_results", "movie_results"] : ["movie_results", "tv_results"]
         for bucket in buckets {
-            if let first = (found[bucket] as? [[String: Any]])?.first, let id = first["id"] as? Int { return id }
+            if let matches = found[bucket] as? [[String: Any]], let first = matches.first, let id = first["id"] as? Int {
+                // An ambiguous match or cross-media fallback is suitable only for the existing artwork path.
+                let verified = bucket == buckets[0] && matches.count == 1 && HomeProjection.providerID(first["id"]) == id
+                    && (first["media_type"] == nil || first["media_type"] as? String == media)
+                return (id, verified)
+            }
         }
         return nil
     }
@@ -1292,6 +1302,7 @@ enum TMDBClient {
         let collection: CollectionResult
         let currentTMDBID: Int
         let datedParts: [MetaPreview]
+        let releasedParts: [MetaPreview]
         let libraryFranchise: LibraryFranchise?
     }
 
@@ -1316,6 +1327,7 @@ enum TMDBClient {
               let currentTMDBID = found.currentTMDBID else { return nil }
         return CollectionChronology(collection: found.collection, currentTMDBID: currentTMDBID,
                                     datedParts: found.collection.parts.filter { found.datedIDs.contains($0.id) },
+                                    releasedParts: found.collection.parts.filter { found.releasedIDs.contains($0.id) },
                                     libraryFranchise: found.libraryFranchise)
     }
 
@@ -1324,7 +1336,7 @@ enum TMDBClient {
     private static func collectionWithPosition(
         imdbID: String, type: String
     ) async -> (collection: CollectionResult, currentTMDBID: Int?, datedIDs: Set<String>,
-                libraryFranchise: LibraryFranchise?)? {
+                releasedIDs: Set<String>, libraryFranchise: LibraryFranchise?)? {
         guard type != "series", imdbID.hasPrefix("tt") else { return nil }
         let key = ApiKeys.effectiveTMDBKey()
         guard let found = await get("/find/\(imdbID)?external_source=imdb_id&api_key=\(key)"),
@@ -1361,7 +1373,17 @@ enum TMDBClient {
             return "tmdb:\(tid)"
         })
         let franchise = LibraryFranchise.verified(imdb: imdbID, find: found, movie: movie, payload: payload)
-        return (CollectionResult(id: collectionID, name: name, parts: previews), tmdbID, datedIDs, franchise)
+        // A scheduled or undated part can appear on Detail, but cannot be offered as the next film.
+        let day = ISO8601DateFormatter()
+        day.formatOptions = [.withFullDate]
+        let today = day.string(from: Date())
+        let released = Set(parts.compactMap { part -> String? in
+            guard let id = HomeProjection.providerID(part["id"]), franchise?.contains(movie: id) == true,
+                  part["adult"] as? Bool != true, let date = part["release_date"] as? String,
+                  date <= today, let parsed = day.date(from: date), day.string(from: parsed) == date else { return nil }
+            return "tmdb:\(id)"
+        })
+        return (CollectionResult(id: collectionID, name: name, parts: previews), tmdbID, datedIDs, released, franchise)
     }
 
     /// The framed "Part of the <X> Collection" header from a TMDB collection name. TMDB names already end in
@@ -1526,17 +1548,27 @@ enum TMDBClient {
     /// Season poster art for a series, keyed by season number (0 = Specials), from /3/tv/{id}. Accepts the
     /// catalog id forms the detail page carries (`tt…` resolved through /find, or `tmdb:<id>`); any other id,
     /// a miss or an error returns [:] and the season selector falls back to the series poster.
-    static func seasonPosters(metaID: String) async -> [Int: String] {
+    static func seasonPosters(metaID: String, postPlay: PostPlayCatalog? = nil) async -> [Int: String] {
         let tvID: Int?
+        let verified: Bool
         if metaID.hasPrefix("tmdb:") {
             tvID = Int(metaID.dropFirst("tmdb:".count))
+            verified = true
         } else {
-            tvID = await tmdbNumericID(imdbID: metaID, type: "series")
+            let match = await numericCatalogMatch(imdbID: metaID, type: "series")
+            tvID = match?.id
+            verified = match?.verified == true
         }
         guard let tvID, tvID > 0 else { return [:] }
         let key = ApiKeys.effectiveTMDBKey()
         guard let show = await get("/tv/\(tvID)?api_key=\(key)"),
               let seasons = show["seasons"] as? [[String: Any]] else { return [:] }
+        if let postPlay, verified, !Task.isCancelled, let data = try? JSONSerialization.data(withJSONObject: show) {
+            let day = ISO8601DateFormatter()
+            day.formatOptions = [.withFullDate]
+            let evidence = PostPlayPolicy.Finale(data: data, requestedID: tvID, today: day.string(from: Date()))
+            await postPlay.setFinale(evidence)
+        }
         var posters: [Int: String] = [:]
         for season in seasons {
             guard let number = season["season_number"] as? Int,

@@ -30,6 +30,8 @@ export interface PlayerBrowse {
   spoilerSafe?: boolean;
   watched: (episodes: Video[]) => ReadonlySet<string>;
   related: () => Promise<MetaItem[]>;
+  /** Synchronous snapshot of permitted local guides and already loaded Detail results. */
+  postPlay?: () => Array<{ item: MetaItem; collection: boolean }>;
   recommendations?: ReturnType<typeof hiddenRecommendations>;
   play: (video: Video, stillPlaying?: () => boolean) => void;
   open: (item: MetaItem) => void;

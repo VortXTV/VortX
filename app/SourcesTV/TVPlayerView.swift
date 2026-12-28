@@ -1144,6 +1144,8 @@ struct TVPlayerView: View {
     @State private var failedEpisodeResolutionTarget: CoreVideo?
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
     @Environment(\.choosePlayerTitle) private var choosePlayerTitle
+    @Environment(\.offerPostPlay) private var offerPostPlay
+    @State private var postPlayAccess: PostPlayAccess?
     @State private var playerBrowser: PlayerBrowseMenu?
     @State private var failedEpisodeSources: FailedEpisodeSources?
     private static let episodeResolutionDeadlineSeconds = EpisodeResolutionBudget.maximumDuration
@@ -1530,6 +1532,10 @@ struct TVPlayerView: View {
         // Every control in the player carries the chosen accent, however it was presented.
         .tint(Theme.Palette.accent)
         .onAppear {
+            if privatePlayback == nil, !isTrailer, playbackQueueToken == nil, downloadedPlayback == nil,
+               offerPostPlay != nil, postPlayAccess == nil {
+                postPlayAccess = PostPlayAccess.optedIn()
+            }
             refreshAutoSkipSettings()
             firstFrameCover.beginPresentation()
             if downloadedPlayback != nil { downloadProfileID = ProfileStore.shared.activeID }
@@ -4472,6 +4478,7 @@ struct TVPlayerView: View {
                         Text(displayTitle).font(Theme.Typography.sectionTitle)
                             .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
                     }
+                    CreditSceneBadge(hints: creditSceneHints)
                     if !metadataPills.isEmpty {
                         PlaybackMetadataPills(pills: metadataPills).font(Theme.Typography.label)
                             .foregroundStyle(Theme.Palette.textSecondary)
@@ -14062,6 +14069,34 @@ struct TVPlayerView: View {
         }
     }
 
+    private var creditSceneHints: Set<SegmentCandidate.Scene> {
+        guard !skipTimeline.sceneHints.isEmpty, !skipTimingPending, privatePlayback == nil,
+              !isTrailer, !isCurrentLiveStream, hasStartedPlaying, !loadFailed,
+              PlayerAutomaticCaptionChoice.currentViewer(playbackMutationTarget, core: core) else { return [] }
+        return skipTimeline.sceneHints
+    }
+
+    /// Called only by the accepted terminal EOF branches, after every explicit handoff.
+    /// There is no countdown and the normal exit still releases the engine immediately.
+    private func stagePostPlayIfEligible() {
+        guard let postPlayAccess, let offerPostPlay, let meta = curMeta, markedWatched,
+              allowsWholeEpisodeChoices, acceptsPlayerCommand(), watchPartyScenePhase == .active,
+              !leftPlayback, !hasNextEpisode, !showPlaybackProblem, liveNavigation == nil,
+              sleepMinutes == nil, !sleepAtEpisodeEnd, !upNextSuppressed,
+              let load = coordinator.player?.activeLoadToken, callbackBelongsToCommittedMedia(load),
+              completionEvidence.settledProgress(owner: load) != nil else { return }
+        if let direct = coordinator.player as? AVPlayerEngineController,
+           direct.isPictureInPictureActive || direct.isPictureInPictureTransitioning || direct.player.isExternalPlaybackActive { return }
+        #if VORTX_AETHER_ENGINE
+        if let pip = (coordinator.player as? AetherEngineController)?.pictureInPicture,
+           pip.isPictureInPictureActive || pip.isPictureInPictureTransitioning { return }
+        #endif
+        let inventory = meta.type == "series" ? EpisodePlaybackIdentity.appleCWSeriesInventory(from: terminalEpisodeSource, authority: terminalInventoryAuthority) : nil
+        if let request = PostPlayRequest(meta: meta, target: playbackMutationTarget, access: postPlayAccess, inventory: inventory) {
+            _ = offerPostPlay(request)
+        }
+    }
+
     private var allowsWholeEpisodeChoices: Bool {
         privatePlayback == nil && downloadedPlayback == nil && playbackQueueToken == nil
             && !isTrailer && !isCurrentLiveStream
@@ -14354,6 +14389,7 @@ struct TVPlayerView: View {
         // A movie/explicit owner rewind owns the final state. Do not write a stale end-position
         // TimeChanged/progress flush after it; series no-successor state remains engine/account-owned.
         if terminalRewindGate.permitsExitProgressFlush { saveProgress(at: currentTime) }
+        stagePostPlayIfEligible()
         leavePlayback()   // terminal: free the engine, then dismiss
         return false
     }
@@ -17770,7 +17806,11 @@ struct TVPlayerView: View {
                     isAdjustable: control == .scrub
                 )
             }
-            return playbackInfoAccessibilityItems + clock + buttons + browse + problemAccessibilityItems + advisoryItems
+            let scenes: [RemoteCatcher.AccessibilityItem] = creditSceneHints.isEmpty ? [] : [
+                .init(id: "status.creditScene", label: CreditSceneBadge.text(creditSceneHints),
+                      traits: .staticText, isEnabled: false)
+            ]
+            return playbackInfoAccessibilityItems + clock + scenes + buttons + browse + problemAccessibilityItems + advisoryItems
         }
 
         return playbackInfoAccessibilityItems + problemAccessibilityItems + advisoryItems + [

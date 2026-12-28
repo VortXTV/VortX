@@ -348,8 +348,11 @@ struct SegmentCandidate: Equatable {
     // Pre-scene caches supply no trustworthy tail boundary and no interval to subtract.
     static let incompleteCache = Self(kind: nil, start: 0, end: 0, source: .incompleteCache, confidence: 0)
 
-    static func story(start: Double, end: Double?, source: Source) -> Self {
-        Self(kind: nil, start: start, end: end ?? .infinity, source: source, confidence: 1)
+    enum Scene: Hashable { case mid, post }
+    var scene: Scene?
+
+    static func story(start: Double, end: Double?, source: Source, scene: Scene? = .post) -> Self {
+        Self(kind: nil, start: start, end: end ?? .infinity, source: source, confidence: 1, scene: scene)
     }
 
     var manualOnly: Bool { source == .crowdAPI && (!releaseMatched || confidence <= 0) }
@@ -361,6 +364,7 @@ struct SkipTimeline: Equatable {
     var protectedSceneEnds: [Double] = []
     var protectedScenes: [Range<Double>] = []
     var hasIncompleteCache = false
+    var sceneHints = Set<SegmentCandidate.Scene>()
 
     /// The first upcoming cue owns its lead-in. Never offer a jump over another cue or protected scene.
     func manualPrompt(at position: Double, offset: Int, pending: Bool) -> SkipSegment? {
@@ -456,7 +460,8 @@ enum SegmentResolver {
         }
         return SkipTimeline(segments: result.sorted { $0.start < $1.start }, protectedUntil: last,
                             protectedSceneEnds: stories.map(\.end),
-                            protectedScenes: stories.map { $0.start..<$0.end }, hasIncompleteCache: incomplete)
+                            protectedScenes: stories.map { $0.start..<$0.end }, hasIncompleteCache: incomplete,
+                            sceneHints: Set(stories.compactMap(\.scene)))
     }
 }
 
@@ -486,7 +491,9 @@ enum SkipSegments {
             if i + 1 < sorted.count, sorted[i + 1].start > chapter.start { end = sorted[i + 1].start }
             let title = chapter.title.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
             if isStory(title) {
-                candidates.append(.story(start: chapter.start, end: end, source: .chapter))
+                let generic = title.hasPrefix("stinger") || title.hasPrefix("彩蛋")
+                candidates.append(.story(start: chapter.start, end: end, source: .chapter,
+                                         scene: generic ? nil : (title.hasPrefix("mid ") ? .mid : .post)))
                 continue
             }
             let kind: SkipSegment.Kind

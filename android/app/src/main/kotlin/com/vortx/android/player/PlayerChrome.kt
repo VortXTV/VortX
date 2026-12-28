@@ -240,6 +240,7 @@ internal fun PlayerChrome(
     /// scrubber (the host maps its [com.vortx.android.skip.SkipSegment] list to a colour per kind). Empty
     /// leaves the scrubber unbanded. See [StyledScrubber].
     skipBands: List<SkipBand> = emptyList(),
+    creditScenes: com.vortx.android.skip.CreditScenes? = null,
     /// The subtitle timing surface (design S1): the Timing page status and rows, the active subtitle, the
     /// "Fits this video" marks and the one notice, all published by the host's timing machine.
     subtitleTiming: SubtitleTimingUi = SubtitleTimingUi(),
@@ -717,6 +718,18 @@ internal fun PlayerChrome(
                         }
                     } else Modifier)
                 }
+            }
+            creditScenes?.let { scenes ->
+                val label = when (scenes) {
+                    com.vortx.android.skip.CreditScenes.MID -> R.string.scene_mid_credits
+                    com.vortx.android.skip.CreditScenes.POST -> R.string.scene_post_credits
+                    com.vortx.android.skip.CreditScenes.BOTH -> R.string.scene_both_credits
+                    com.vortx.android.skip.CreditScenes.UNSPECIFIED -> R.string.scene_credits
+                }
+                Text(stringResource(label), color = Color.White, fontSize = if (isTvPlayer) 15.sp else 13.sp,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 8.dp, top = 4.dp)
+                        .background(Color.Black.copy(alpha = 0.80f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp))
             }
         }
 

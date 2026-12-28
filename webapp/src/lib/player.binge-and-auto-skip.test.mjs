@@ -2088,3 +2088,148 @@ test("retiring a prepared source unloads the paused element before any further p
     player.close();
   }
 });
+
+function afterCreditsModel() {
+  const item = { id: "feature", name: "Feature", type: "movie" };
+  const picks = ["One", "Two"].map((name, i) => ({ item: { id: "choice" + i, type: "movie", name }, collection: !i }));
+  const opened = [];
+  let active = true, reads = 0;
+  const browse = { item, current: () => active, open: row => opened.push(row),
+    postPlay: () => { reads++; return picks; }, related: () => { throw Error("No new lookup"); } };
+  return { browse, item, picks, opened, revoke: () => { active = false; }, reads: () => reads };
+}
+
+test("after credits strip waits for real EOF and opens the selected Detail once without playing", async () => {
+  const model = afterCreditsModel();
+  await player.play("https://media.invalid/movie", "Feature", model);
+  const v = video();
+  const panel = () => host.querySelector(".post-play");
+  atCredits(v, 1450);
+  v.ended = true;
+  v.dispatchEvent(new FakeEvent("ended"));
+  assert.equal(panel(), null);
+  assert.equal(model.reads(), 0);
+  end(v);
+  assert.ok(panel());
+  assert.equal(panel().getAttribute("role"), "dialog");
+  assert.match(panel().textContent, /Next in collection/);
+  assert.match(panel().textContent, /More like this/);
+  assert.equal(panel().querySelector("img"), null, "a suggestion never starts loading artwork");
+  assert.equal(document.activeElement, panel().querySelector(".post-play-dismiss"));
+  assert.equal(player.playerGamepadTarget(), panel());
+  const scroll = new FakeEvent("wheel", { bubbles: true, deltaY: 150 });
+  panel().querySelector(".post-play-list").dispatchEvent(scroll);
+  assert.equal(scroll.defaultPrevented, false, "let the panel scroll");
+  assert.equal(v.currentTime, v.duration, "do not seek beneath the panel");
+  press("ArrowRight");
+  assert.match(document.activeElement.textContent, /One/);
+  player.handlePlayerGamepad({ action: "moveRight" });
+  assert.match(document.activeElement.textContent, /Two/);
+  const old = document.activeElement;
+  old.dispatchEvent(keydown("Enter", { repeat: true }));
+  assert.deepEqual(model.opened, []);
+  press("Enter");
+  old.click();
+  assert.deepEqual(model.opened, [model.picks[1].item]);
+  assert.equal(v.plays, 1);
+  assert.equal(panel(), null);
+});
+
+test("after credits dismiss, TV Back, replay and changed owners cannot act through a retired card", async () => {
+  for (const mode of ["button", "Back", "Escape", "play", "profile", "revoke", "changed"]) {
+    const model = afterCreditsModel();
+    await player.play("https://media.invalid/movie", "Feature", model);
+    const v = video();
+    end(v);
+    const old = host.querySelector(".post-play-choice");
+    assert.ok(old, mode);
+    if (mode === "Back") assert.equal(player.dismissPlayerSurface(), true);
+    if (mode === "button") host.querySelector(".post-play-dismiss").click();
+    if (mode === "Escape") press("Escape");
+    if (mode === "play") { v.ended = false; v.dispatchEvent(new FakeEvent("play")); }
+    if (mode === "profile") window.dispatchEvent(new Event("vortx:profile-changed"));
+    if (mode === "revoke") model.revoke();
+    if (mode === "changed") model.picks.shift();
+    old.click();
+    assert.equal(host.querySelector(".post-play"), null, mode);
+    assert.deepEqual(model.opened, [], mode);
+    assert.equal(player.isPlayerOpen(), true, mode);
+    end(v);
+    assert.equal(host.querySelector(".post-play"), null, "duplicate EOF is not another offer");
+  }
+});
+
+test("an episode handoff, a missing list or an open player menu takes precedence over suggestions", async () => {
+  for (const mode of ["next", "empty", "menu", "live", "no consent"]) {
+    const model = afterCreditsModel();
+    let advances = 0;
+    if (mode === "next") model.onNextEpisode = () => advances++;
+    if (mode === "empty") model.picks.length = 0;
+    if (mode === "live") model.live = true;
+    if (mode === "no consent") delete model.browse.postPlay;
+    await player.play("https://media.invalid/movie", "Feature", model);
+    if (mode === "menu") $("pl-settings-btn").click();
+    end();
+    assert.equal(host.querySelector(".post-play"), null, mode);
+    assert.equal(advances, mode === "next" ? 1 : 0);
+    assert.equal(model.reads(), mode === "empty" ? 1 : 0);
+  }
+});
+
+test("credits badges use only upcoming positive markers from this edition and never reveal descriptions", async () => {
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  const model = afterCreditsModel();
+  await player.play("https://media.invalid/movie", "Feature", model);
+  const v = video();
+  const badge = () => host.querySelector(".pl-credit-scene:not([hidden])")?.textContent;
+  assert.equal(badge(), undefined);
+  const feed = raw => player.setSkipSegments(player.currentPlayToken(), normaliseSkipTimeline(raw));
+  for (const marker of [{ start_ms: -1, end_ms: 200 }, { start_ms: 1510000, end_ms: null },
+    { start_ms: 1460000, end_ms: null, match: "out-of-range" }]) {
+    feed({ post_credit: marker });
+    assert.equal(badge(), undefined);
+  }
+  feed({ post_credit: { start_ms: 1460000, end_ms: null, title: "Spoiler" } });
+  assert.equal(badge(), "Post-credits scene");
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Mid-credits scene 1", startTime: 1390, endTime: 1410 },
+    { text: "Post credits scene in which something happens", startTime: 1480, endTime: 1490 },
+  ] }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  assert.equal(badge(), "Mid- and post-credits scenes");
+  atCredits(v, 1420);
+  assert.equal(badge(), "Post-credits scene");
+  atCredits(v, 1461);
+  assert.equal(badge(), undefined);
+  atCredits(v, 1330);
+  feed({});
+  assert.equal(badge(), "Mid-credits scene");
+  v.textTracks = [];
+  v.dispatchEvent(new FakeEvent("durationchange"));
+  assert.equal(badge(), undefined);
+});
+
+test("the shortlist sees only in-band track codes from a successfully playing direct file",async()=>{
+  const url="https://media.test/episode.mp4";
+  const received=[];
+  await player.play(url,"Title",{onSourceMedia:(...args)=>received.push(args)});
+  const v=video();
+  Object.assign(v,{currentSrc:url,videoWidth:1920,videoHeight:1080,audioTracks:[{enabled:true,language:"en",label:"hidden"}]});
+  const sidecar=document.createElement("track");
+  sidecar.track={kind:"subtitles",language:"ja",label:"untrusted"};
+  v.appendChild(sidecar);
+  v.textTracks=[sidecar.track,{kind:"subtitles",language:"fr",label:"private"},{kind:"metadata",language:"hi"}];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  assert.deepEqual(received,[]);
+  v.dispatchEvent(new FakeEvent("playing"));
+  assert.deepEqual(received,[[url,{seconds:1500,width:1920,height:1080,audio:["en"],captions:["fr"]}]]);
+  for (const options of [{live:true},{privatePlayback:true},{}]) {
+    await player.play(url,"Title",{...options,onSourceMedia:(...args)=>received.push(args)});
+    const latest=video();
+    if (!latest || latest===v) continue;
+    Object.assign(latest,{currentSrc:options.live || options.privatePlayback ? url : url+"?other",videoWidth:1280,videoHeight:720});
+    latest.dispatchEvent(new FakeEvent("playing"));
+  }
+  player.close();
+  assert.equal(received.length,1);
+});

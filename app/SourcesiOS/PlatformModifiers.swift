@@ -392,6 +392,7 @@ private struct EpisodePlayerCover<Item: Identifiable, Player: View>: ViewModifie
                 player(launch)
                     .environment(\.chooseEpisodeSources, { stage(.sources($0), for: launch) })
                     .environment(\.choosePlayerTitle, { stage(.title($0), for: launch) })
+                    .environment(\.offerPostPlay, { stage(.postPlay($0), for: launch) })
             }
             .onValueChange(of: item?.id) { id in
                 if id != nil {

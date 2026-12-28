@@ -115,6 +115,10 @@ import com.vortx.android.sources.SourceObservationOwner
 import com.vortx.android.sources.SourceObservations
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.sources.ShortlistPick
+import com.vortx.android.sources.SourceObservation
+import com.vortx.android.sources.SourceSettingsRevision
+import com.vortx.android.sources.TrackViewer
 import com.vortx.android.sources.AnimeReleaseAccess
 import com.vortx.android.sources.animeReleaseTarget
 import com.vortx.android.sources.animeViewerKey
@@ -970,6 +974,9 @@ class DetailViewModel(
     // The detail and the in-player drawer share the order only for this admitted title.
     private val _releaseOrder = MutableStateFlow(false)
     internal val releaseOrder = _releaseOrder.asStateFlow()
+    internal val postPlay = (repo as? NativeCatalogRepository)?.takeIf {
+        seriesMix == null && liveStation == null && !choosingDownloadSource
+    }?.let { com.vortx.android.player.PostPlayCatalog(it) }
     internal fun currentFilmGuide(guide: FilmWatchOrders.Match, viewer: Any?): Boolean {
         val profiles = ProfileStore.sharedOrNull() ?: return false
         val shown = (_meta.value as? UiState.Success)?.data ?: return false
@@ -987,6 +994,7 @@ class DetailViewModel(
     private var previewRequest: SourceRequestFence.Token? = null
     private val sourceSettlement = MutableStateFlow(EpisodeSourceSettlement())
     private val partySettlement = MutableStateFlow<SourceRequestFence.Token?>(null)
+    internal val shortlistComplete = partySettlement.asStateFlow()
     internal val partySettled = partySettlement.asStateFlow()
     private var episodeBudgetJob: Job? = null
     private var lastAcceptedEpisodeId: String? = null
@@ -3073,6 +3081,84 @@ class DetailViewModel(
         play(source, manualPick = true, startPositionOverrideMs = linkStartOverrideMs())
     }
 
+    /** Opening this sheet is a manual interruption, just like picking a specific row.
+     * No lookup, cache check, provider preparation or playback runs here. */
+    internal fun openShortlist(viewer: TrackViewer, generation: Long?): Boolean {
+        if (choosingDownloadSource || liveStation != null || type != MediaType.MOVIE && type != MediaType.SERIES ||
+            _playback.value is Playback.Resolving || _playback.value is Playback.Ready ||
+            !admitsPlayedTracks(viewer, generation, _streams.value)) return false
+        retireAutomaticSourcePick()
+        return true
+    }
+
+    internal class ShortlistAdmission(
+        val episode: DebridResolver.Episode?,
+        val confirmed: (StreamSource) -> Boolean,
+        val blocked: (StreamSource) -> Boolean,
+        val current: () -> Boolean,
+    )
+
+    /** Capture the existing title and verified routes for one publication. No credential read per row. */
+    internal fun shortlistAdmission(viewer: TrackViewer, revision: Long, ownerCurrent: () -> Boolean): ShortlistAdmission? {
+        val request = sourceRequestFence.currentToken() ?: return null
+        val detail = (_meta.value as? UiState.Success)?.data ?: return null
+        val shown = _streams.value as? UiState.Success ?: return null
+        if (detail.type != type || detail.id != metaId || detail.hasEpisodeChoices || choosingDownloadSource ||
+            liveStation != null || _manualMovieRowsOnly.value) return null
+        val episode = when (type) {
+            MediaType.MOVIE -> if (request.targetId == null || request.targetId == detail.id) null else return null
+            MediaType.SERIES -> detail.videos.singleOrNull { it.id == request.targetId && it.hasExplicitSeason &&
+                it.hasExplicitEpisode }?.debridEpisodeForResolve() ?: return null
+            else -> return null
+        }
+        val evidence = debridCacheEvidence
+        val plan = if (evidence != null && evidence.torrentServices.isNotEmpty() &&
+            evidence.forOwner(debridKeys.readDownloadOwner(), debridKeys.currentCredentialRevision()) === evidence)
+            torrentRoutePlan() else null
+        val settings = SourceSettingsRevision.revision.value
+        val selection = sourceSelectionRevision
+        val boundary = MediaServerRepository.configurationBoundary.value
+        val observations = sourceObservations.changes.value
+        val history = sourceObservations.view()
+        val target = request.targetId ?: id
+        fun current() = ownerCurrent() && admitsPlayedTracks(viewer, request.generation, shown) &&
+            _meta.value.let { it is UiState.Success && it.data === detail } &&
+            !_manualMovieRowsOnly.value && sourceSelectionRevision === selection &&
+            sourceRequestFence.currentToken() === request && sourceObservations.changes.value == observations &&
+            SourceSettingsRevision.revision.value == settings && DebridKeys.credentialRevision.value == revision &&
+            MediaServerRepository.configurationBoundary.value == boundary
+        fun confirmed(row: StreamSource): Boolean {
+            if (evidence == null || plan == null || !plan.isCurrent()) return false
+            val hash = row.torrentRouteHash() ?: return false
+            val service = plan.service(hash, row) ?: return false
+            return evidence.request === request && evidence.eventRevision == revision &&
+                evidence.playbackOwner === viewer.epoch && debridCacheEvidence === evidence &&
+                row.accountConfirmedCacheRevision == revision && row.permitsDebrid(service) &&
+                (service == evidence.torrentServices[hash] || service in evidence.competing[hash].orEmpty())
+        }
+        fun blocked(row: StreamSource): Boolean = failedRows.contains(target, row, System.nanoTime() / 1_000_000L) ||
+            when (history[row]) {
+                SourceObservation.FAILED, SourceObservation.OPEN_FAILED, SourceObservation.WRONG_LENGTH,
+                SourceObservation.STALLED -> true
+                else -> false
+            }
+        return ShortlistAdmission(episode, ::confirmed, ::blocked, ::current).takeIf { current() }
+    }
+
+    internal fun playShortlisted(pick: ShortlistPick) {
+        if (_playback.value is Playback.Resolving || _playback.value is Playback.Ready) return
+        val source = pick.claim(visiblePlayerGroups(), bestSource()) ?: return
+        if (source.isTorrent) {
+            val evidence = debridCacheEvidence ?: return
+            val hash = source.torrentRouteHash() ?: return
+            val service = torrentRoutePlan()?.service(hash, source) ?: return
+            if (service != evidence.torrentServices[hash] && service !in evidence.competing[hash].orEmpty()) return
+        }
+        if (!pick.current()) return
+        clearRandomEpisodePick()
+        play(source, manualPick = true, startPositionOverrideMs = linkStartOverrideMs(), preparedAdmission = pick.current)
+    }
+
     /** Only foreground rows, with their original binding. Never arm an automatic pick or a provider job. */
     internal fun privatePlaybackSources(): List<StreamSource> = visiblePlayerGroups().flatMap { group ->
         group.streams.filter { !it.nativePlaybackToken.isNullOrBlank() && it.isPrivateDirectSource() }
@@ -3233,7 +3319,9 @@ class DetailViewModel(
                 retireRejectedPlaybackResolve(resolveLease)
                 return@launch
             }
-            val instantOnly = continueWatching != null || (!manualPick && !freshPlayback && keepsInstantSource())
+            // An assisted manual selection can never fall through to a peer on a missed cache claim.
+            val instantOnly = continueWatching != null || (!manualPick && !freshPlayback && keepsInstantSource()) ||
+                manualPick && preparedAdmission != null
             val candidates = if (instantOnly && selection == null) BingeCandidates.ordered(source, fallbacks) else listOf(source)
             val (chosen, result) = resolveOrRetireOnChildCancel({ retireRejectedPlaybackResolve(resolveLease) }) {
                 withBingeTransport(instantOnly) {
@@ -5022,6 +5110,15 @@ class DetailViewModel(
             seriesViewer != null && seriesAccess() === seriesViewer && isRouteAdmissionCurrent() &&
             (_meta.value as? UiState.Success)?.data === shown &&
             playback.value !is Playback.Resolving && playback.value !is Playback.Ready
+
+    internal fun canReadTraktComments(shown: MetaDetail, selected: String?): Boolean {
+        val current = (_meta.value as? UiState.Success)?.data ?: return false
+        return !choosingDownloadSource && liveStation == null && shown.type == type && shown.id == metaId &&
+            current.type == type && current.id == metaId && current.videos === shown.videos &&
+            current.hasEpisodeChoices == shown.hasEpisodeChoices && selected == selectedEpisodeId.value &&
+            seriesViewer != null && seriesAccess() === seriesViewer && isRouteAdmissionCurrent() &&
+            playback.value !is Playback.Resolving && playback.value !is Playback.Ready
+    }
 
     // Use the effective series ID carried by PlaybackContext, including a recovered metadata ID.
     internal fun canReviewSeriesSubtitles(shown: MetaDetail): Boolean =

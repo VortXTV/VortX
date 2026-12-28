@@ -17,6 +17,14 @@ export function movieAliases(id: string) {
   return film ? [film.imdb, "tmdb:" + film.tmdb, "tmdb:movie:" + film.tmdb] : [];
 }
 
+/** Check the same title across a guide's IMDb and both TMDB routes. */
+export function filmAliases(item: MetaItem): string[] {
+  const match = item.type === "movie" && byID.get(item.id.replace(/^imdb:(?=tt)/, ""));
+  if (!match) return [item.id];
+  const { imdb, tmdb } = match.film;
+  return [imdb, "imdb:" + imdb, "tmdb:" + tmdb, "tmdb:movie:" + tmdb];
+}
+
 type MovieMarks = ReadonlySet<string> | null;
 export function filmOrder(item: MetaItem, release = false, marks?: MovieMarks | (() => MovieMarks)) {
   const match = item.type === "movie" && !isSchedule(item) && byID.get(item.id);

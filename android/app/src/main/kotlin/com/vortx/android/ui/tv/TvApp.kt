@@ -75,6 +75,7 @@ import com.vortx.android.player.PlayerScreen
 import com.vortx.android.player.PrivatePlayer
 import com.vortx.android.player.PlayerSourceMenu
 import com.vortx.android.player.PlayerBrowseHost
+import com.vortx.android.player.allowsPostPlay
 import com.vortx.android.player.PlayerEpisodeHandoffRequest
 import com.vortx.android.player.advancePlayerEpisodeHistory
 import com.vortx.android.profile.ProfileStore
@@ -895,6 +896,9 @@ fun TvApp(
                         ownsReplacement() && !retryingSource && !manualSourcePick &&
                             !advancingEpisode && pendingQueuePlay == null &&
                             queueOwnerIsSelected(historyOwnerToken)
+                    }, postPlayAllowed = {
+                        queueMount == null && showingPlaybackQueueFor == null && episodeHandoffRequest == null &&
+                            playbackQueue?.state?.value?.allowsPostPlay(historyOwnerToken) == true
                     }, open = { target ->
                         // PlayerScreen performs normal teardown first, including the final progress write.
                         if (playing == null && queueOwnerIsSelected(historyOwnerToken)) {

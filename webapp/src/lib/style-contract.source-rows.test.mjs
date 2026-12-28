@@ -78,3 +78,13 @@ test('at phone width a normal row drops its facts line and a Compact row keeps i
   assert.ok(rule, 'A phone-width rule scoped to rows that are not Compact');
   assert.match(rule[1], /display:\s*none;/);
 });
+
+test("shortlist settings wrap at phone width and keep touch, remote and reduced motion affordances", () => {
+  assert.match(cssRule(".source-shortlist"), /overflow-wrap:\s*anywhere;/);
+  assert.match(cssRule(".shortlist-settings"), /grid-template-columns:\s*repeat\(auto-fit,\s*minmax\(min\(100%,/);
+  const chip = cssRule(".source-shortlist .chip");
+  assert.match(chip,/min-width:\s*44px;/);
+  assert.match(chip,/min-height:\s*44px;/);
+  assert.match(cssRule(".source-shortlist .chip:focus-visible"),/outline:\s*3px solid var\(--text\)/);
+  assert.match(css,/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.source-shortlist \.chip\s*\{[^}]*transition:\s*none/);
+});

@@ -90,6 +90,7 @@ import com.vortx.android.ui.screens.resolvedDetailPlayback
 import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_TV_LIMIT
 import com.vortx.android.ui.components.SeriesSubtitleDetailControl
 import com.vortx.android.ui.components.TitleLanguageChipRow
+import com.vortx.android.ui.components.TraktCommentActions
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
 import com.vortx.android.ui.components.rememberTorrentLabels
@@ -566,7 +567,8 @@ private fun TvDetailContent(
     val discoverPrefs = remember(context) { HomeDiscoverPreferences(context) }
     val showFinancials = discoverPrefs.showFinancials
     var financials by remember(detail.id) { mutableStateOf<FinancialsClient.Financials?>(null) }
-    var movieCollection by remember(detail.id) { mutableStateOf<CollectionClient.MovieCollection?>(null) }
+    var movieCollection by remember(viewModel, detail.id) { mutableStateOf<CollectionClient.MovieCollection?>(null) }
+    com.vortx.android.player.BindPostPlayCatalog(viewModel, detail, recommendations, movieCollection, visibleSimilar)
     LaunchedEffect(detail.id, detail.type, showFinancials) {
         financials = null
         movieCollection = null
@@ -786,6 +788,11 @@ private fun TvDetailContent(
                     item {
                         TraktRatingAction(detail = detail, resolving = playback is Playback.Resolving, tv = true)
                     }
+                    if (!playbackPending && !openingDownload && !resolving) item(key = "trakt-comments") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                            TraktCommentActions(viewModel, detail, selectedEpisodeId, tv = true)
+                        }
+                    }
                     item {
                         TvFilterChip(
                             label = if (detail.libraryItem?.savedToLibrary == true) "Saved" else "Save",
@@ -905,6 +912,8 @@ private fun TvDetailContent(
                     torrentLabel = torrentLabel,
                     libraryModel = viewModel,
                     onLibraryCheck = onManualAction,
+                    playedTracks = playedTracks,
+                    onShortlistPlay = { pick -> beginPlayback { viewModel.playShortlisted(pick) } },
                     releases = releaseMemory,
                     quickFilterScope = viewModel to selectedEpisodeId,
                     animeAccess = viewModel.animeReleaseAccess(streamsState, selectedEpisodeId),

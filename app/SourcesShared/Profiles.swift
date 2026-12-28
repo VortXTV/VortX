@@ -2016,6 +2016,9 @@ final class ProfileStore: ObservableObject {
         RecommendationFeedback.shared.removeDeleted(deleted)
         SceneCareAccess.forget(deleted)
         for id in deleted {
+            if let profile = UUID(uuidString: id) {
+                UserDefaults.standard.removeObject(forKey: "vortx.streams.shortlist.v1." + profile.uuidString + "." + prefix)
+            }
             UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + prefix + id)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)
             LocalThemeFile.remove(viewerKey: prefix + id)

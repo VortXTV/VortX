@@ -5945,3 +5945,244 @@ test("Live alternatives keep Detail, failed playback and metadata recovery on th
   assert.equal(location.hash, routes[0]);
   assert.equal(episodePlays.length, 1);
 });
+
+const shortlistButton = (task, value) => find('[data-action="source-shortlist"][data-task="'+task+'"]' +
+  (value === undefined ? "" : '[data-value="'+value+'"]'));
+async function shortlistPress(task,value) {
+  const node = shortlistButton(task,value);
+  assert.ok(node && !node.disabled, "shortlist control " + task + " " + (value ?? ""));
+  node.focus();
+  await handleDetailClick(node);
+}
+async function shortlistFilm(t) {
+  globalThis.episodePlays = [];
+  document.documentElement.classList.add("tv");
+  t.after(() => {
+    document.documentElement.classList.remove("tv");
+    for (const key of saved.keys()) if (key.startsWith("vortx.web.source-shortlist.")) saved.delete(key);
+  });
+  customMeta = { id:"tt123", type:"movie", name:"Film", runtime:"120 min" };
+  streamReply = id => Response.json({ streams: [
+    { ...direct(id), behaviorHints:{filename:"Film.1080p.mp4", videoSize:(id==="bravo"?2:6)*1e9} },
+    { ...direct("bad"), name:"Film 4K English H264 AAC", behaviorHints:{filename:"Film.4K.mp4"}, drm:true },
+  ] });
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+}
+
+test("shortlist controls keep manual rows and only Play dispatches the exact reviewed file", async t => {
+  await shortlistFilm(t);
+  const before = requests.length, manual = host.querySelectorAll(".stream").map(b=>b.dataset.base);
+  assert.equal(shortlistButton("review"),null);
+  await shortlistPress("open");
+  assert.ok(shortlistButton("quality","1080p"));
+  assert.equal(shortlistButton("quality","4K"),null);
+  await shortlistPress("quality","1080p");
+  await shortlistPress("add");
+  assert.equal(shortlistButton("add")?.disabled,true);
+  await shortlistPress("cost");
+  assert.match(find(".stream").textContent,/3 GB\/h/);
+  await shortlistPress("layout","compact");
+  assert.match(find("[data-shortlist-preview]").textContent,/Compact/);
+  assert.ok(find(".stream").classList.contains("stream-compact"));
+  await shortlistPress("cheaper");
+  assert.match(find("[data-shortlist-offer]").textContent,/Bravo/);
+  assert.doesNotMatch(find("[data-shortlist-offer]").textContent,/secret-|media\.invalid/);
+  assert.deepEqual(host.querySelectorAll(".stream").map(b=>b.dataset.base),manual);
+  assert.equal(requests.length,before);
+  await shortlistPress("review");
+  assert.equal(document.activeElement.dataset.task,"cancel");
+  const stale = shortlistButton("play");
+  await shortlistPress("cancel");
+  await handleDetailClick(stale);
+  assert.equal(episodePlays.length,0);
+  await shortlistPress("review");
+  await shortlistPress("play");
+  assert.equal(episodePlays.length,1);
+  assert.equal(episodePlays[0].fallbacks[0],direct("bravo").url);
+  assert.equal(episodePlays[0].viewerSelectedSource,true);
+  assert.ok(![...saved.entries()].filter(([k])=>k.startsWith("vortx.web.source-shortlist."))
+    .some(([,v])=>/Alpha|Bravo|tt123|secret-|\.invalid/.test(v)));
+});
+
+test("shortlist falls back only by choice after five seconds and never retargets a pending Play", async t => {
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:100000});
+  const {shortlistEditor,sourceTier}=await import("./sourceShortlist.ts");
+  const editor=shortlistEditor({id:"one"});
+  assert.ok(editor.save({...editor.value,enabled:true,tiers:[sourceTier("4K"),sourceTier("1080p")]}));
+  wait("bravo","charlie");
+  try {
+    await shortlistFilm(t);
+    assert.ok(find(".stream"),"first result is usable immediately");
+    assert.match(host.textContent,/Still finding/);
+    const row = find(".stream");
+    row.focus();
+    t.mock.timers.tick(4999);
+    assert.equal(shortlistButton("fallback"),null);
+    t.mock.timers.tick(1);
+    assert.equal(document.activeElement,row);
+    assert.equal(find(".stream"),row,"deadline leaves manual rows mounted");
+    assert.equal(shortlistButton("play"),null);
+    await shortlistPress("fallback");
+    assert.match(find("[data-shortlist-offer]").textContent,/Tier 2/i);
+    const old=shortlistButton("play");
+    assert.ok(old);
+    await finish("bravo");
+    await handleDetailClick(old);
+    assert.equal(episodePlays.length,0);
+    assert.equal(find(".stream").dataset.base,A.transportUrl);
+    await finish("charlie");
+    assert.equal(episodePlays.length,0);
+  } finally { await finish("bravo","charlie"); }
+});
+
+for (const reason of ["profile","private","saved filter","installation","another tab","new search","new page"]) {
+  test("shortlist acceptance retires after "+reason,async t=>{
+    await shortlistFilm(t);
+    await shortlistPress("open");
+    await shortlistPress("quality","1080p");
+    await shortlistPress("add");
+    await shortlistPress("review");
+    const old=shortlistButton("play");
+    if (reason==="profile") saved.set(selected,"two");
+    if (reason==="private") await handleDetailClick(find('[data-action="private-playback"]'));
+    if (reason==="installation") allow([B,C]);
+    if (reason==="another tab") {
+      const key=[...saved.keys()].find(k=>k.startsWith("vortx.web.source-shortlist."));
+      saved.set(key,"{}");
+    }
+    if (reason==="saved filter") {
+      const {getSettings,updateSettings}=await import("./settings.ts");
+      const prior=getSettings().hideWords;
+      updateSettings({hideWords:"1080p"});
+      t.after(()=>updateSettings({hideWords:prior}));
+    }
+    if (reason==="new search") {
+      const field=find(".source-query");
+      field.value="no such release"; field.dispatchEvent(new FakeEvent("input"));
+    }
+    if (reason==="new page") await film();
+    await handleDetailClick(old);
+    assert.equal(episodePlays.length,0);
+  });
+}
+
+test("shortlist editing moves distinct rules, handles storage failure, and survives a new title visit",async t=>{
+  await shortlistFilm(t);
+  await shortlistPress("open");
+  quota=true;
+  await shortlistPress("add");
+  assert.match(find("[data-shortlist]").textContent,/Could not save/);
+  assert.equal(shortlistButton("review"),null);
+  quota=false;
+  await shortlistPress("add");
+  await shortlistPress("codec","H.264");
+  await shortlistPress("add");
+  await shortlistPress("up","1");
+  const key=[...saved.keys()].find(k=>k.startsWith("vortx.web.source-shortlist."));
+  assert.deepEqual(JSON.parse(saved.get(key)).preferences.tiers.map(t=>t.codec),["H.264",""]);
+  await shortlistPress("remove","1");
+  await shortlistPress("enabled");
+  assert.equal(shortlistButton("review"),null);
+  await shortlistPress("enabled");
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.ok(shortlistButton("review"));
+  assert.equal(shortlistButton("play"),null);
+  assert.equal(episodePlays.length,0);
+});
+
+test("shortlist shows only measured embedded languages for this file and handles a new review after playback",async t=>{
+  await shortlistFilm(t);
+  await shortlistPress("open");
+  await shortlistPress("tracks");
+  await shortlistPress("add");
+  await shortlistPress("review");
+  const old=shortlistButton("play");
+  await handleDetailClick(old);
+  assert.equal(episodePlays.length,1);
+  const play=episodePlays[0],url=play.fallbacks[0];
+  play.onSourceMedia(url,{seconds:7100,audio:["en"],captions:["fr","ja"],width:1920,height:1080});
+  await handleDetailClick(old);
+  assert.equal(episodePlays.length,1,"the acceptance is single use");
+  await handleDetailClick(find('[data-action="source-sort"][data-sort="size"]'));
+  assert.ok(shortlistButton("language","FR"));
+  assert.equal(host.querySelectorAll(".stream").filter(n=>/Embedded subtitles FR, JA/.test(n.textContent)).length,1);
+  await shortlistPress("language","FR");
+  assert.equal(shortlistButton("add").disabled,false);
+  await shortlistPress("add");
+  await shortlistPress("up","1");
+  assert.match(find("[data-shortlist-offer]").textContent,/Embedded subtitles FR, JA/);
+  await handleDetailClick(find('[data-action="private-playback"]'));
+  assert.equal(find("[data-shortlist]"),null);
+  assert.doesNotMatch(host.textContent,/Embedded subtitles FR, JA/);
+});
+
+test("shortlist changes only its preview when a release lacks safe assistance metadata",async t=>{
+  await shortlistFilm(t);
+  streamReply=id=>Response.json({streams:[{...direct(id),name:"1080p H.264 AAC",title:"opaque provider string"}]});
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  await shortlistPress("open");
+  assert.equal(shortlistButton("quality","1080p"),null);
+  assert.match(find("[data-shortlist-preview]").textContent,/1080p/);
+  assert.doesNotMatch(find("[data-shortlist-preview]").textContent,/opaque provider string/);
+  await shortlistPress("layout","full");
+  assert.ok(find(".stream-name"));
+  assert.equal(episodePlays.length,0);
+});
+
+test("shortlist has no stale controls when a provider is still loading and the viewer leaves",async t=>{
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:100000});
+  const {shortlistEditor,sourceTier}=await import("./sourceShortlist.ts");
+  const editor=shortlistEditor({id:"one"});
+  assert.ok(editor.save({...editor.value,enabled:true,tiers:[sourceTier("4K")]}));
+  wait("bravo","charlie");
+  try {
+    await shortlistFilm(t);
+    assert.match(host.textContent,/up to 5 seconds/);
+    closeDetail();
+    t.mock.timers.tick(5001);
+    assert.equal(shortlistButton("fallback"),null);
+    assert.equal(episodePlays.length,0);
+  } finally {await finish("bravo","charlie");}
+});
+
+test("shortlist only accepts the reviewed URL, addon, index and file evidence",async t=>{
+  await shortlistFilm(t);
+  const {sourceShortlist}=await import("../views/sourceShortlist.ts");
+  const {sourceMeasurements}=await import("./sourceShortlist.ts");
+  const {getSettings}=await import("./settings.ts");
+  for (const key of ["url","base","name","index","filename","bytes"]) {
+    const stream={...direct("alpha"),behaviorHints:{filename:"Film.mp4",videoSize:2e9}};
+    const group={base:"alpha",addon:"Test",streams:[stream]};
+    const editor=sourceShortlist({id:"one"},sourceMeasurements());
+    try {
+      const view=editor.project({groups:[group],watch:stream,episode:null,loading:false,settings:getSettings(),
+        allowed:()=>true,current:()=>true,host:()=>host});
+      host.innerHTML=view.html;
+      const press = task=>view.press(shortlistButton(task));
+      press("open");
+      if(!shortlistButton("review")) press("add");
+      press("review");
+      if(key==="url")stream.url=direct("bravo").url;
+      if(key==="base")group.base="new";
+      if(key==="name")stream.name+=" New";
+      if(key==="index")group.streams.unshift(direct("bravo"));
+      if(key==="filename")stream.behaviorHints.filename="another.mp4";
+      if(key==="bytes")stream.behaviorHints.videoSize=3e9;
+      assert.equal(press("play")==="redraw",true,key);
+    } finally {editor.retire();}
+  }
+});
+
+test("shortlist removes a row's estimate description when entering private playback",async t=>{
+  await shortlistFilm(t);
+  await shortlistPress("open");
+  await shortlistPress("cost");
+  const row=find(".stream");
+  assert.match(row.getAttribute("aria-describedby"),/source-estimate/);
+  await handleDetailClick(find('[data-action="private-playback"]'));
+  assert.equal(row.querySelector("[data-shortlist-extra]"),null);
+  assert.doesNotMatch(row.getAttribute("aria-describedby")??"",/source-estimate/);
+});

@@ -1782,6 +1782,7 @@ struct iOSDetailView: View {
             if let meta, meta.behaviorHints?.hasScheduledVideos != true, presentation == nil {
                 ContentAdvisoryButton(subject: .init(type: meta.type, id: meta.id)) {
                     cancelPendingQuickWatch()
+                    trackerPlaybackTask?.cancel()
                 }
             }
             creditsRows
@@ -2540,6 +2541,13 @@ struct iOSDetailView: View {
                 iOSWatchlistChip()
                 if let meta { SeriesReminderButton(meta: meta).id(meta.id) }
                 ratingChip
+                if presentation == nil, liveChannelPage == nil {
+                    TraktCommentsButton(expectedID: metaRequestID, expectedType: effectiveType) {
+                        cancelPendingQuickWatch()
+                        trackerPlaybackTask?.cancel()
+                        WatchPartyLobby.shared.sources.manualPick(videoID: primary?.video.id)
+                    }
+                }
                 // "I'm watching this" on Trakt, for a cinema or someone else's TV. A series checks into an
                 // EPISODE, so it passes the same episode the Play button above would start; the chip hides
                 // itself when none has resolved, since a whole show cannot be checked into.
@@ -2976,6 +2984,13 @@ struct iOSDetailView: View {
                 iOSLibraryChip(expectedID: metaRequestID, expectedType: effectiveType)
                 iOSWatchlistChip()
                 ratingChip
+                if presentation == nil, liveChannelPage == nil {
+                    TraktCommentsButton(expectedID: metaRequestID, expectedType: effectiveType) {
+                        cancelPendingQuickWatch()
+                        trackerPlaybackTask?.cancel()
+                        WatchPartyLobby.shared.sources.manualPick(videoID: moviePlaybackMeta.videoId)
+                    }
+                }
                 // "I'm watching this" on Trakt, for a cinema or someone else's TV. A movie checks in whole,
                 // so there is no episode to pass.
                 TraktCheckinChip(expectedID: metaRequestID, expectedType: effectiveType)
@@ -3158,7 +3173,12 @@ struct iOSDetailView: View {
             quickFilters: sourceList.quickFilters,
             preparingQuickFilters: sourceList.preparingQuickFilters,
             onQuickFiltersChange: { sourceList.setQuickFilters($0) },
-            onManualBest: { sourceList.setManualBest($0) }
+            onManualBest: { sourceList.setManualBest($0) },
+            onShortlist: {
+                cancelPendingQuickWatch()
+                trackerPlaybackTask?.cancel()
+                WatchPartyLobby.shared.sources.manualPick(videoID: moviePlaybackMeta.videoId)
+            }
         )
         // Equatable gate: unrelated detail re-renders (progress ticks, hero state) skip re-diffing the
         // 1000+ row list; the groups compare is a buffer-identity fast path until the model republishes.
@@ -3523,6 +3543,7 @@ struct iOSDetailView: View {
         collectionKey = imdb
         let requestedType = effectiveType
         let request = LibraryFranchises.shared.begin(id: id, type: requestedType, imdb: imdb)
+        let postPlay = PostPlayCatalog.capture(id: metaRequestID, type: requestedType)
         Task {
             let result = await TMDBClient.movieCollectionChronology(imdbID: imdb, type: requestedType)
             await MainActor.run {
@@ -3530,6 +3551,9 @@ struct iOSDetailView: View {
                     if !Task.isCancelled, collectionKey == imdb, request.id == id,
                        effectiveType == requestedType, ratingsImdbID == imdb {
                         LibraryFranchises.shared.finish(request, fact: result?.libraryFranchise)
+                        if let result, result.libraryFranchise?.identifies(request.id) == true {
+                            postPlay?.setOrder(result.releasedParts, imdb: imdb, tmdb: result.currentTMDBID)
+                        }
                     } else {
                         LibraryFranchises.shared.discard(request)
                     }
@@ -3794,6 +3818,7 @@ struct iOSDetailView: View {
     private func cancelPendingQuickWatch(revokingRandomPlay: Bool = true) {
         guard presentation == nil else { return }
         if revokingRandomPlay { randomPickPlayIntent?.revoke() }
+        downloadLaunchID = nil
         randomPickSourceReceipt = nil
         quickWatchRouteGeneration &+= 1
         let hadTask = quickWatchTask != nil || preparation.canStopWaiting
@@ -5163,7 +5188,9 @@ struct iOSDetailView: View {
             .task(id: meta?.id) {
                 seasonPosters = [:]
                 guard let id = meta?.id else { return }
-                let posters = await TMDBClient.seasonPosters(metaID: id)
+                let postPlay = PostPlayCatalog.capture(id: id, type: "series")
+                postPlay?.setFinale(nil)
+                let posters = await TMDBClient.seasonPosters(metaID: id, postPlay: postPlay)
                 guard !Task.isCancelled, meta?.id == id else { return }
                 seasonPosters = posters
             }
@@ -6099,6 +6126,7 @@ struct iOSDetailView: View {
     private func loadSimilar(_ meta: CoreMetaItem) {
         guard let viewer = feedback.viewer else { return }
         guard !LiveTypes.contains(type), !meta.genres.isEmpty else { return }
+        let postPlay = PostPlayCatalog.capture(id: meta.id, type: meta.type)
         Task {
             let items = await AddonClient.similar(type: type, excludingId: id, genres: meta.genres, title: meta.name)
             guard !Task.isCancelled, feedback.viewer == viewer else { return }
@@ -6114,6 +6142,7 @@ struct iOSDetailView: View {
             guard !Task.isCancelled, feedback.viewer == viewer else { return }
             similarViewer = viewer
             similarItems = merged
+            postPlay?.setRelated(merged)
         }
     }
 
@@ -6124,12 +6153,14 @@ struct iOSDetailView: View {
         guard let viewer = feedback.viewer else { return }
         guard (similarItems.isEmpty || similarViewer != viewer), meta == nil,
               let imdb = ratingsImdbID, !LiveTypes.contains(type) else { return }
+        let postPlay = PostPlayCatalog.capture(id: metaRequestID, type: effectiveType)
         Task {
             let recs = await AddonClient.tmdbSimilar(type: type, imdbID: imdb)
                 .filter { $0.id != id && $0.id != imdb }
             guard !Task.isCancelled, feedback.viewer == viewer, similarItems.isEmpty || similarViewer != viewer else { return }
             similarViewer = viewer
             similarItems = recs
+            postPlay?.setRelated(recs)
         }
     }
 
@@ -6694,6 +6725,7 @@ struct iOSEpisodeStreams: View {
                         guard playbackReturnTarget?.isCurrent(core: core, account: account) == true else { return }
                         _ = playbackReturnReceipt.record(committed, requestID: launch.id)
                     },
+                    fromSeriesMix: launch.seriesMixLaunch != nil,
                     onSeriesMixStarted: { started in
                         guard presentation?.id == item.id else { return }
                         launch.seriesMixLaunch?.accept(started)
@@ -6841,6 +6873,7 @@ struct iOSEpisodeStreams: View {
     /// owns that launch and the episode page's disappearance must not tear it down.
     private func cancelPendingAutoPick() {
         guard presentation == nil else { return }
+        downloadLaunchID = nil
         randomPickPlayIntent?.revoke()
         randomPickSourceReceipt = nil
         quickWatchRouteGeneration &+= 1
@@ -7050,6 +7083,13 @@ struct iOSEpisodeStreams: View {
             ContentAdvisoryButton(subject: .init(playback: target)) {
                 didAutoPick = true
                 cancelPendingAutoPick()
+                WatchPartyLobby.shared.sources.manualPick(videoID: shownVideo.id)
+            }
+            TraktCommentsButton(expectedID: meta.id, expectedType: meta.type, videoID: shownVideo.id,
+                                season: shownVideo.season, episode: shownVideo.episode) {
+                didAutoPick = true
+                cancelPendingAutoPick()
+                WatchPartyLobby.shared.sources.manualPick(videoID: shownVideo.id)
             }
             WatchPartyEntry(meta: target, overview: shownVideo.overview ?? meta.description, artwork: meta.poster,
                             onInteraction: { cancelPendingAutoPick() })
@@ -7064,8 +7104,8 @@ struct iOSEpisodeStreams: View {
             Button {
                 let launchID = UUID()
                 let generation = episodeTargetGeneration
-                downloadLaunchID = launchID
                 cancelPendingAutoPick()
+                downloadLaunchID = launchID
                 Task { @MainActor in
                     let prepared = await copy.prepareForPlayback(core: core)
                     guard presentation == nil, downloadLaunchID == launchID,
@@ -7152,7 +7192,12 @@ struct iOSEpisodeStreams: View {
             quickFilters: sourceList.quickFilters,
             preparingQuickFilters: sourceList.preparingQuickFilters,
             onQuickFiltersChange: { sourceList.setQuickFilters($0) },
-            onManualBest: { sourceList.setManualBest($0) }
+            onManualBest: { sourceList.setManualBest($0) },
+            onShortlist: {
+                cancelPendingAutoPick()
+                didAutoPick = true
+                WatchPartyLobby.shared.sources.manualPick(videoID: shownVideo.id)
+            }
         )
         // Equatable gate: unrelated episode re-renders skip re-diffing the ranked list (the
         // groups compare is a buffer-identity fast path until the model republishes).
@@ -8687,6 +8732,7 @@ struct iOSSourceList: View {
     var preparingQuickFilters = false
     var onQuickFiltersChange: (@MainActor (SourceQuickFilterPolicy.Selection) -> Void)? = nil
     var onManualBest: (@MainActor (Bool) -> Void)? = nil
+    var onShortlist: (@MainActor () -> Void)? = nil
 
     #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
     private struct RepairChoice: Identifiable {
@@ -9030,6 +9076,17 @@ struct iOSSourceList: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: Theme.Space.sm) {
                                 if let libraryModel, let playbackMeta {
+                                    if let onShortlist {
+                                        SourceShortlistControl(model: libraryModel, meta: playbackMeta, filter: sourceFilter,
+                                            onManual: {
+                                                sourceHandoff.retire()
+                                                onShortlist()
+                                            }, current: {
+                                                !isSuspended && handoffRouteIsCurrent(handoffRoute)
+                                            }, play: { stream, url, origin in
+                                                playSourceRow(stream, url, origin: origin)
+                                            })
+                                    }
                                     CloudSourceOrderControl(session: cloudSession, sourceList: libraryModel,
                                         meta: playbackMeta, isEpisode: isEpisode, filter: sourceFilter)
                                 }

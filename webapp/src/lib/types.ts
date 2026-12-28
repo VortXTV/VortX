@@ -51,6 +51,7 @@ export interface Video {
   rating?: number;
   season?: number;
   episode?: number;
+  seriesFinale?: boolean;
 }
 
 // StreamSource is flattened on the wire: url / ytId / infoHash / externalUrl sit at the top level.

@@ -768,6 +768,11 @@ function releaseClass(t: string): { tag: string; points: number } {
   if (DVD_RIP_RE.test(t)) return { tag: "", points: -200 };
   return { tag: "", points: 0 };
 }
+/** The shortlist must keep the same quality floor even when different releases share a badge. */
+export function releaseClassScore(stream: Stream): number {
+  return releaseClass(qualityText(stream)).points;
+}
+
 /** No letter on either side: "AAC2.0" and "HE-AAC" read AAC, a name such as Isaac does not. */
 const AAC_RE = /(?<![a-z])aac(?![a-z])/;
 /** A whole token, as the Hide AV1 filter reads it: "SVT-AV1" is AV1, the dav1d decoder's name is not. */

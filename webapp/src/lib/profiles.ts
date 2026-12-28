@@ -127,7 +127,7 @@ const failedRetirements = new Set<string>();
 function retireNativeRecommendations(scope: string, roster: Profile[]) {
   const prefix = recommendationPrefix(scope);
   const keep = new Set(roster.flatMap(row => row.recommendationSlot
-    ? [row.recommendationSlot, row.recommendationSlot + ".choices", row.recommendationSlot + ".advisories",
+    ? [row.recommendationSlot, row.recommendationSlot + ".choices", row.recommendationSlot + ".advisories", row.recommendationSlot + ".post-play", row.recommendationSlot + ".shortlist",
       row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot)] : []));
   try {
     for (let index = localStorage.length - 1; index >= 0; index--) {
@@ -393,7 +393,7 @@ export function localGlossaryKey(account: string | undefined, id: string) {
 
 function preferenceKeys(account: string, id: string, owner: boolean): string[] {
   const slot = [account, id, null, owner ? "captions" : "captions." + id];
-  const keys = ["home.hidden", "playback-choices", "advisories", "player-posters", "scene-care"].map(name =>
+  const keys = ["home.hidden", "playback-choices", "advisories", "player-posters", "scene-care", "post-play", "source-shortlist"].map(name =>
     "vortx.web." + name + "." + canonicalJSONHashSync(slot, name + "-v1"));
   return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), localGlossaryKey(account, id), ...movieCountKeys(account, id)];
 }
@@ -403,7 +403,8 @@ export function localRecommendationSlot(id: string): string | null {
     const key = nativeRoster.find(row => row.id === id)?.recommendationSlot;
     return key && !failedRetirements.has(key) && !failedRetirements.has(key + ".choices") && !failedRetirements.has(key + ".reading") &&
       !failedRetirements.has(key + ".scenes") && !failedRetirements.has(key + ".advisories") && !failedRetirements.has(key + ".draws") &&
-      !failedRetirements.has(key + ".posters") && !failedRetirements.has(nativeAgendaKey(key)) ? key : null;
+      !failedRetirements.has(key + ".posters") && !failedRetirements.has(key + ".post-play") &&
+      !failedRetirements.has(key + ".shortlist") && !failedRetirements.has(nativeAgendaKey(key)) ? key : null;
   }
   try {
     const live: Profile[] = JSON.parse(localStorage.getItem(KEY) ?? "null");
@@ -629,6 +630,9 @@ function forgetLocalPlayback(id: string): void {
     const advisories = "vortx.web.advisories." + canonicalJSONHashSync(slot, "advisories-v1");
     if (!owns()) return;
     try { localStorage.removeItem(advisories); } catch { /* Continue with the other device preferences. */ }
+    if (!owns()) return;
+    try { localStorage.removeItem("vortx.web.post-play." + canonicalJSONHashSync(slot, "post-play-v1")); }
+    catch { /* Continue with the remaining preferences. */ }
     const hidden = "vortx.web.home.hidden." + canonicalJSONHashSync(slot, "home.hidden-v1");
     if (!owns()) return;
     try { localStorage.removeItem(hidden); } catch { /* Continue with the other device preferences. */ }
@@ -649,6 +653,9 @@ function forgetLocalPlayback(id: string): void {
     const layout = "vortx.web.settings-order." + canonicalJSONHashSync(slot, "settings-order-v1");
     if (!owns()) return;
     try { localStorage.removeItem(layout); } catch { /* Continue with the remaining preferences. */ }
+    const shortlist = "vortx.web.source-shortlist." + canonicalJSONHashSync(slot, "source-shortlist-v1");
+    if (!owns()) return;
+    try { localStorage.removeItem(shortlist); } catch { /* Continue with the remaining preferences. */ }
     const badges = "vortx.web.source-badges." + canonicalJSONHashSync(slot, "source-badges-v1");
     if (!owns()) return;
     try { localStorage.removeItem(badges); } catch { /* Continue with the saved moments. */ }

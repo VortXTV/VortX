@@ -112,6 +112,7 @@ class PlayerBrowseHost internal constructor(
     internal val owner: ContinueWatchingOwner?,
     internal val current: () -> Boolean,
     internal val open: (MetaItem) -> Unit,
+    internal val postPlayAllowed: () -> Boolean = { false },
 )
 
 internal data class PlayerBrowseTitles(

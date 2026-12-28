@@ -117,6 +117,9 @@ enum DevicePlaybackMemory {
         precondition(store.viewer == nil)
         install(a, account)
         let viewer = store.viewer!
+        precondition(!store.postPlayEnabled(for: viewer))
+        store.setPostPlay(true, for: viewer)
+        precondition(store.postPlayEnabled(for: viewer))
         let first = store.hide(movie, for: viewer)!
         precondition(store.visible(source) == [series, different] && source.count == 3)
         precondition(store.entries(for: viewer).map(\.name) == ["First Story"])
@@ -140,6 +143,7 @@ enum DevicePlaybackMemory {
         let reopened = RecommendationFeedback(defaults: defaults)
         reopened.install(target: core.current, binding: "original")
         precondition(reopened.visible(source) == [series, different])
+        precondition(reopened.postPlayEnabled(for: reopened.viewer!))
         profiles.pickedThisLaunch = false
         precondition(store.viewer == nil && store.entries(for: viewer).isEmpty)
         profiles.pickedThisLaunch = true
@@ -170,6 +174,10 @@ enum DevicePlaybackMemory {
         precondition(store.viewer != beforeUpload && store.hide(series, for: beforeUpload) == nil)
         let old = store.viewer!
         install(b, account)
+        precondition(!store.postPlayEnabled(for: store.viewer!))
+        store.setPostPlay(true, for: store.viewer!)
+        store.setPostPlay(false, for: old)
+        precondition(store.postPlayEnabled(for: store.viewer!))
         precondition(store.entries(for: old).isEmpty && store.visible(source) == source)
         precondition(store.hide(series, for: old) == nil)
         _ = store.hide(series, for: store.viewer!)
@@ -181,15 +189,19 @@ enum DevicePlaybackMemory {
         store.reconcile(retaining: [a, b])
         store.reconcile(retaining: [a])
         store.reconcile(retaining: [a, b])
+        precondition(defaults.string(forKey: "vortx.local.postPlay.v1." + b.uuidString) == nil)
+        precondition(store.postPlayEnabled(for: store.viewer!))
         precondition(defaults.data(forKey: secondary) == nil && store.visible(source) == [series, different])
         precondition(defaults.string(forKey: "unrelated") == "keep")
         let previous = store.viewer!
         core.current = .native(nil)
         precondition(store.viewer == nil && store.entries(for: previous).isEmpty)
         install(a, account, "replacement")
+        precondition(!store.postPlayEnabled(for: store.viewer!))
         precondition(store.visible(source) == source && store.entries(for: store.viewer!).isEmpty)
         install(a, account)
         precondition(store.entries(for: store.viewer!).isEmpty)
+        precondition(!store.postPlayEnabled(for: store.viewer!))
         _ = store.hide(movie, for: store.viewer!)
         install(a, UUID())
         precondition(store.visible(source) == source)

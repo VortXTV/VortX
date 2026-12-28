@@ -7,6 +7,8 @@ import { onSessionAuthority } from "./vault";
 const SKIP_HOST = "https://skip.vortx.tv";
 const SKIP_TIMEOUT_MS = 3500;
 interface Span { start: number; end: number }
+type Scene = "mid" | "post" | "extra";
+export type CreditScenes = Partial<Record<Scene, number>>;
 export interface SkipTimeline {
   candidates: SkipSegment[];
   stories: Span[];
@@ -131,12 +133,25 @@ export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoEleme
   const { candidates, stories } = { candidates: [...timing.candidates], stories: [...timing.stories] };
   const duration = video?.duration;
   const known = typeof duration === "number" && Number.isFinite(duration) && duration > 0;
+  // An open-ended or malformed protection hold need not establish a scene. Keep only
+  // the last verified start per kind, never chapter text or its possible spoilers.
+  const scenes: CreditScenes = {};
+  const note = (kind: Scene, span: Span) => {
+    if (known && span.start >= duration * 0.5 && span.start < duration && span.end > span.start)
+      scenes[kind] = Math.max(scenes[kind] ?? 0, span.start);
+  };
+  for (const story of timing.stories) note("post", story);
   if (known) for (const track of Array.from(video?.textTracks ?? [])) {
     if (track.kind !== "chapters" || track.mode === "disabled") continue;
     try {
       for (const cue of Array.from(track.cues ?? []) as VTTCue[]) {
-        if (typeof cue.text === "string" && cue.text.length <= 100)
-          add({ candidates, stories }, kindFor(cue.text, true), cue.startTime, cue.endTime, false);
+        if (typeof cue.text !== "string" || cue.text.length > 100) continue;
+        const kind = kindFor(cue.text, true);
+        if (add({ candidates, stories }, kind, cue.startTime, cue.endTime, false) && kind === "story") {
+          const title = cue.text.trim().toLowerCase();
+          note(title.startsWith("mid") ? "mid" : /^(post|after|scène post|escena post)/.test(title) ? "post" : "extra",
+            stories[stories.length - 1]);
+        }
       }
     } catch { /* a browser can withdraw a track while rebuilding the source */ }
   }
@@ -170,7 +185,15 @@ export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoEleme
     }
     segments.push(segment);
   }
-  return { segments: segments.sort((a, b) => a.start - b.start), protectedUntil };
+  return { segments: segments.sort((a, b) => a.start - b.start), protectedUntil,
+    ...(Object.keys(scenes).length ? { scenes } : {}) };
+}
+
+export function creditSceneLabel(scenes: CreditScenes | undefined, seconds: number): string {
+  if (!scenes || !Number.isFinite(seconds) || seconds < 0) return "";
+  const mid = (scenes.mid ?? 0) > seconds, post = (scenes.post ?? 0) > seconds;
+  return mid && post ? "Mid- and post-credits scenes" : mid ? "Mid-credits scene" :
+    post ? "Post-credits scene" : (scenes.extra ?? 0) > seconds ? "Credits scene" : "";
 }
 
 /** The manual button has its own window. Never change a cue used by the automatic clock or seek. */

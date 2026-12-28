@@ -1,6 +1,7 @@
 import { desktopMovieCoverage } from "./movieCoverage";
 import type { StartAdvisory } from "./contentAdvisories";
 import type { PlayerBrowse } from "./playerBrowse";
+import { showPostPlay } from "./postPlayView";
 import { mountPlayerBrowser } from "./playerBrowseView";
 import { mountActionBar, playerPanelBack } from "./playerActions";
 import { playbackChoices } from "./playbackChoices";
@@ -94,6 +95,10 @@ let offKeySeek: (() => void) | null = null;
 let wiredHost: HTMLElement | null = null;
 let gamepadHandler: ((event: ControllerInputEvent) => boolean) | null = null;
 let browser: ReturnType<typeof mountPlayerBrowser> | undefined;
+let postPlay: ReturnType<typeof showPostPlay>;
+
+// The bridge has already stopped. Retire the remaining controls on a route or player replacement.
+export function retireNativePostPlay() { postPlay?.dismiss(false); }
 let info: ReturnType<typeof openInfo> | undefined;
 let controlsMenu: ReturnType<typeof nativeControlsMenu> | undefined;
 let replay: ReturnType<typeof nativeReplay> | undefined;
@@ -113,6 +118,7 @@ const panelOpen = () => problem?.panel() || controlsMenu?.active() || info || br
 export function dismissNativeBrowser() {
   const dialog = seasonFiles?.dialog();
   if (dialog) { dialog.back(); return true; }
+  if (postPlay?.dismiss()) return true;
   if (problem?.back()) return true;
   if (info) { info.back(); return true; }
   return controlsMenu?.dismiss() || browser?.back() || !!dismissAdvisory?.();
@@ -332,6 +338,7 @@ function stopMonitoring(): void {
 function teardown(keepProblem = false): void {
   dismissAdvisory?.();
   dismissAdvisory = undefined;
+  retireNativePostPlay();
   if (!keepProblem) retireNativeProblem();
   replay?.dispose();
   replay = undefined;
@@ -575,6 +582,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const mine = ++session;
   const host = el("player");
   if (!host) return;
+  const launcher = document.activeElement;
   render(host, title, !!options.onNextEpisode, !!options.browse);
   host.classList.remove("hidden");
   host.setAttribute("aria-hidden", "false");
@@ -911,10 +919,39 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       if (coverage?.sufficient()) admitted.movieEnd?.();
       recordProgress(item, nearEnd.duration, nearEnd.duration, admitted);
     }
+    const offer = finished && !requestedNext && !options.live && !options.onNextEpisode && browse?.postPlay &&
+      !document.hidden && !browser?.panel() && !controlsMenu?.active() && !info && !problem?.panel();
     const stopped = closeNative();
     // A manual Next may still be fetching. Only this session's natural end carries it over.
     if (status.reason === "eof") nextGeneration = session;
-    if (finished && !requestedNext) void stopped.then(advance);
+    if (finished && !requestedNext && options.onNextEpisode) void stopped.then(advance);
+    if (offer && browse) void stopped.then(() => {
+      // Wait for transport teardown without holding the host. A replacement play, bridge or viewer wins.
+      if (!current() || options.canControl?.() === false || !browse.current()) return;
+      const ownsEnd = () => session === nextGeneration && el("player") === host && host.isConnected &&
+        admitted() && playbackCurrent?.("afterStop") === true && options.canControl?.() !== false;
+      const hide = (restore: boolean) => {
+        postPlay = undefined;
+        gamepadHandler = null;
+        removeKeyHandler();
+        if (host.childNodes.length) return;
+        host.classList.add("hidden");
+        host.setAttribute("aria-hidden", "true");
+        if (restore && ownsEnd() && browse.current() && launcher instanceof HTMLElement && launcher.isConnected)
+          launcher.focus({ preventScroll: true });
+      };
+      host.classList.remove("hidden");
+      host.setAttribute("aria-hidden", "false");
+      postPlay = showPostPlay(host, browse, ownsEnd, hide);
+      if (!postPlay) return hide(false);
+      gamepadHandler = postPlay.gamepad;
+      keyHandler = event => {
+        if (event.defaultPrevented || !postPlay?.key(event)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      };
+      document.addEventListener("keydown", keyHandler, true);
+    });
   };
   // The existing single-flight monitor owns all native samples, even when the panel is open.
   refresh = () => {

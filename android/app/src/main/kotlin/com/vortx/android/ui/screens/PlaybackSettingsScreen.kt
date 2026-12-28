@@ -429,6 +429,8 @@ fun PlaybackSettingsScreen(
                 }
             }
 
+            com.vortx.android.player.PostPlaySetting()
+
             SettingsSection(
                 title = "Still watching",
                 footer = "Pauses and asks if you are still watching after a long idle stretch or many " +

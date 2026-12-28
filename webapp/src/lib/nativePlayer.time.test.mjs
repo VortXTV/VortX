@@ -597,3 +597,46 @@ test("desktop transport uses this viewer’s longer timeout and solid backdrop o
     });
   } finally { store.delete(key); }
 });
+
+test("desktop after credits choices need a fresh bound EOF and retire with the original player", async t => {
+  const old = globalThis.window;
+  globalThis.window = new EventTarget();
+  t.after(() => { globalThis.window = old; delete bridge.terminal; });
+  const { nativeGamepadTarget, dismissNativeBrowser } = await import("./nativePlayer.ts");
+  await withTimers(async ({ fire }) => {
+    for (const mode of ["early", "unbound", "next", "dismiss", "revoked", "open"]) {
+      const host = bridge.host = dom.document.body.appendChild(dom.document.createElement("div"));
+      const item = { id: "localFilm", type: "movie", name: "Feature" };
+      const pick = { id: "otherFilm", type: "movie", name: "After" };
+      let active = true;
+      const opened = [];
+      const browse = { item, current: () => active, open: choice => opened.push(choice),
+        postPlay: () => [{ item: pick, collection: false }] };
+      await playNative({ infoHash: "b".repeat(40), fileIdx: 1 }, "Feature",
+        { item, browse, canControl: () => active, onNextEpisode: mode === "next" ? () => {} : undefined });
+      bridge.progress({ positionMs: mode === "early" ? 94000 : 99000, durationMs: 100000 }, mode !== "unbound");
+      assert.equal(host.querySelector(".post-play"), null);
+      bridge.terminal = { state: "idle", reason: "eof", sessionId: "2" };
+      fire(2000);
+      await flush();
+      const pickButton = host.querySelector(".post-play-choice");
+      if (["early", "unbound", "next"].includes(mode)) assert.equal(pickButton, null);
+      else {
+        assert.ok(pickButton, mode);
+        assert.equal(bridge.progress, null, "the finished file is no longer monitored");
+        assert.equal(host.querySelector(".native-transport"), null);
+        if (mode === "dismiss") assert.equal(dismissNativeBrowser(), true);
+        if (mode === "revoked") active = false;
+        if (mode === "open") {
+          nativeGamepadTarget()({ action: "moveRight" });
+          nativeGamepadTarget()({ action: "select" });
+        }
+        pickButton.click();
+        assert.equal(host.querySelector(".post-play"), null);
+        assert.deepEqual(opened, mode === "open" ? [pick] : []);
+      }
+      await closeNative();
+      host.remove();
+    }
+  });
+});

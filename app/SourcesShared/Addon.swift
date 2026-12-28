@@ -10,6 +10,19 @@ struct MetaPreview: Identifiable, Decodable, Hashable, Sendable {
     let poster: String?
     let posterShape: String?
     let popularity: Double?
+    var adult: AdultFlag?
+
+    // Some catalogues use numbers or strings. An unexpected flag must not break the rest of the page.
+    struct AdultFlag: Decodable, Hashable, Sendable {
+        let isAdult: Bool
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if let flag = try? value.decode(Bool.self) { isAdult = flag }
+            else if let number = try? value.decode(Int.self) { isAdult = number != 0 }
+            else { isAdult = !["false", "0", "no"].contains((try? value.decode(String.self))?.lowercased() ?? "") }
+        }
+    }
 }
 
 /// Full meta (detail page). `videos` is present for series (episodes).
@@ -25,6 +38,7 @@ struct MetaItem: Identifiable, Decodable, Hashable {
     let imdbRating: String?
     let genres: [String]?
     let videos: [Video]?
+    var adult: MetaPreview.AdultFlag?
 }
 
 /// An episode (series), id is `imdbId:season:episode`.
@@ -204,7 +218,7 @@ struct AddonClient {
         return await TMDBClient.recommendations(imdbID: imdbID, type: type, current: current) { id in
             guard !Task.isCancelled, await current(),
                   let m = try? await client.meta(base: Self.cinemeta, type: type, id: id, current: current),
-                  m.id == id, m.type == type, !m.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  m.id == id, m.type == type, m.adult?.isAdult != true, !m.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return nil }
             return MetaPreview(id: id, type: type, name: m.name, poster: m.poster,
                                posterShape: nil, popularity: nil)

@@ -592,6 +592,7 @@ internal object EngineState {
             relations = parseRelations(metaObj),
             movieVideoId = VortxResourceProjection.movieVideoId(metaObj),
             contentAdvisories = com.vortx.android.advisories.ContentAdvisories.selected(metaObj),
+            seriesFinaleId = if (type == MediaType.SERIES) metaObj.seriesFinaleId() else null,
         )
     }
 

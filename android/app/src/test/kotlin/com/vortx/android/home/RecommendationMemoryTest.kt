@@ -90,6 +90,27 @@ class RecommendationMemoryTest {
         assertFalse(memory.restore(stale, record))
     }
 
+    @Test fun endSuggestionsRequireConsentForThisBindingAndRetireWithTheProfile() {
+        val one = owner()!!
+        assertFalse(memory.postPlayEnabled(one))
+        memory.setPostPlay(one, true)
+        assertTrue(store().postPlayEnabled(one))
+        assertFalse(memory.postPlayEnabled(owner("second")!!))
+        assertFalse(memory.postPlayEnabled(owner(binding = "replaced")!!))
+        assertFalse(memory.postPlayEnabled(owner(epoch = 2)!!))
+        assertTrue(memory.snapshot(one)!!.entries.isEmpty())
+        memory.retain(values.keys.toList(), setOf(one.slot))
+        assertTrue(memory.postPlayEnabled(one))
+        active = false
+        assertFalse(memory.postPlayEnabled(one))
+        active = true
+        memory.retain(values.keys.toList(), emptySet())
+        assertFalse(memory.postPlayEnabled(one))
+        memory.setPostPlay(one, true)
+        memory.setPostPlay(one, false)
+        assertFalse(memory.postPlayEnabled(one))
+    }
+
     @Test fun staleUndoCannotUndoLaterEditsAndIndividualRestoreDoesNotResetOthers() {
         val who = owner()!!
         val old = memory.snapshot(who)!!
