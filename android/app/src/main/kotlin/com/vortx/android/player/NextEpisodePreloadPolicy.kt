@@ -348,7 +348,10 @@ internal class NextEpisodePreloadTaskOwner(
         val id: Long,
         val target: NextEpisodePreloadPolicy.Target,
         val attempt: NextEpisodePreloadPolicy.Attempt?,
-    )
+    ) {
+        var waiters = 0
+        var pauseRequested = false
+    }
 
     private var nextId = 0L
     private var active: Lease? = null
@@ -415,27 +418,67 @@ internal class NextEpisodePreloadTaskOwner(
         if (observed != null && observed.target.generation != target.generation) return false
         if (lease != null && (lease.target.generation != target.generation ||
                 observed != null && observed !== attempt)) return false
-        if (publication != null && !publication.isCompleted && job != null && job.isActive &&
-            lease != null && lease.target == target && attempt != null && attempt === observed &&
-            attempt.target == target && attempt.kind != NextEpisodePreloadPolicy.AttemptKind.REWARM &&
-            !policy.isReady(target)) {
-            val waitMs = minOf(350L, remainingMs, attempt.deadlineMs - nowMs())
-            if (waitMs > 0) withTimeoutOrNull(waitMs) {
-                select<Unit> {
-                    publication.onAwait { }
-                    job.onJoin { }
+        var joined: Lease? = null
+        try {
+            if (publication != null && !publication.isCompleted && job != null && job.isActive &&
+                lease != null && lease.target == target && attempt != null && attempt === observed &&
+                attempt.target == target && attempt.kind != NextEpisodePreloadPolicy.AttemptKind.REWARM &&
+                !policy.isReady(target)) {
+                val waitMs = minOf(350L, remainingMs, attempt.deadlineMs - nowMs())
+                if (waitMs > 0) {
+                    synchronized(lock) {
+                        lease.waiters++
+                        joined = lease
+                    }
+                    withTimeoutOrNull(waitMs) {
+                        select<Unit> {
+                            publication.onAwait { }
+                            job.onJoin { }
+                        }
+                    }
                 }
             }
+            currentCoroutineContext().ensureActive()
+            if (!current()) return false
+            val retired = synchronized(lock) {
+                if (nextId != revision || policy.activeAttempt != null && policy.activeAttempt !== observed) return false
+                policy.invalidate()
+                retire()
+            }
+            retired?.cancel()
+            return true
+        } finally {
+            // A withdrawn Play Next makes only its own lookup speculative again. A
+            // successful handoff or a replacement has already retired this lease.
+            joined?.let { held ->
+                val retired = synchronized(lock) {
+                    held.waiters--
+                    if (held.pauseRequested && held.waiters == 0 && active === held) {
+                        retireSpeculation(held, policy)
+                    } else null
+                }
+                retired?.cancel()
+            }
         }
-        currentCoroutineContext().ensureActive()
-        if (!current()) return false
+    }
+
+    /** Called on the player dispatcher. A pending Next has first claim on its lookup.
+     * Keep the attempt budget so network flapping cannot manufacture new requests. */
+    fun pauseSpeculation(policy: NextEpisodePreloadPolicy) {
         val retired = synchronized(lock) {
-            if (nextId != revision || policy.activeAttempt != null && policy.activeAttempt !== observed) return false
-            policy.invalidate()
-            retire()
+            val lease = active ?: return
+            if (lease.waiters > 0) {
+                lease.pauseRequested = true
+                return
+            }
+            retireSpeculation(lease, policy)
         }
         retired?.cancel()
-        return true
+    }
+
+    private fun retireSpeculation(lease: Lease, policy: NextEpisodePreloadPolicy): Job? {
+        lease.attempt?.let { policy.complete(it, false, nowMs()) }
+        return retire()
     }
 
     fun cancel() {

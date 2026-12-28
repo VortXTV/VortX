@@ -1,4 +1,5 @@
 import { viewLayoutEditor, viewOptions, type ViewEditor, type ViewField } from "../lib/viewLayout";
+import { setupButton, setupPanel, wireSetup } from "./portableSetup";
 import { blockHeldActivation } from "./sourceBadgeControls";
 
 export const simpleControls = `
@@ -37,7 +38,7 @@ export function viewRows(row: (name: string, control: string, hint: string) => s
     const buttons = viewOptions[field].map(option =>
       `<button class="seg" type="button" data-action="view-${field}" data-option="${option}">${option[0].toUpperCase() + option.slice(1)}</button>`).join("");
     return row(name, `<div class="segmented" role="group" data-view-field="${field}" aria-label="${name}">${buttons}</div>`, hint);
-  }).join("");
+  }).join("") + row("Portable setup", setupButton, "Export, import or reset selected layout choices for this profile.") + setupPanel;
 }
 
 const essentials = new Set(["profiles", "account", "appearance", "audio", "backup"]);
@@ -55,6 +56,12 @@ export function wireViewLayout(page: HTMLElement, initial: ViewEditor, previous:
   const prior = previous && expanded.get(previous);
   if (prior && prior.owner === editor.owner && prior.current()) expanded.set(input, editor);
   const fields = page.querySelectorAll<HTMLElement>("[data-view-field]");
+
+  const setup = wireSetup(page, () => editor, simpleChanged => {
+    if (simpleChanged) expanded.delete(input);
+    show();
+    refresh();
+  });
 
   function show() {
     preview.hidden = editor.value.simple;
@@ -78,6 +85,7 @@ export function wireViewLayout(page: HTMLElement, initial: ViewEditor, previous:
     const next = viewLayoutEditor();
     const focused = document.activeElement;
     close();
+    setup.close();
     expanded.delete(input);
     if (next?.owner === editor.owner) {
       editor = next;
@@ -85,6 +93,7 @@ export function wireViewLayout(page: HTMLElement, initial: ViewEditor, previous:
       status.textContent = "The view changed elsewhere. Review your current choices.";
     } else {
       tools.hidden = true;
+      setup.retire();
       fields.forEach(group => { group.closest<HTMLElement>(".settings-row")!.hidden = true; });
       status.textContent = "Reopen Settings to change the view for the current profile.";
     }
@@ -93,6 +102,7 @@ export function wireViewLayout(page: HTMLElement, initial: ViewEditor, previous:
   }
   function save(next: typeof editor.value) {
     if (editor.save(next)) {
+      setup.close();
       status.textContent = "View saved for this profile on this device.";
       return true;
     }
@@ -154,6 +164,7 @@ export function wireViewLayout(page: HTMLElement, initial: ViewEditor, previous:
   window.addEventListener("vortx:view-refreshed", update);
   return {
     dispose() {
+      setup.dispose();
       close();
       page.removeEventListener("click", onClick);
       page.removeEventListener("keydown", onKey);

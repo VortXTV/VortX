@@ -117,6 +117,7 @@ fun TvCustomizeHomeScreen(
                 }
             }
         }
+        item(key = "tv-favourite-apps") { TvFavouriteAppsEditor() }
         item {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(VortXTheme.spacing.md),
@@ -302,7 +303,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.catalogLayoutItems(ed
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun TvHomeEditorAction(
+internal fun TvHomeEditorAction(
     label: String,
     enabled: Boolean,
     selected: Boolean = false,

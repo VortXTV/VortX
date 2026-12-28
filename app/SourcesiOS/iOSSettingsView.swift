@@ -1073,6 +1073,7 @@ struct iOSSettingsView: View {
                 .tint(Theme.Palette.accent)
             Text("Contribute captured thumbnails and title timing to the community when sharing is enabled. This player only shows your own frames or verified previews from your server.")
                 .font(.caption).foregroundStyle(.secondary)
+            NetworkUseSettings()
             Toggle("Autoplay trailers", isOn: $autoplayTrailers)
                 .tint(Theme.Palette.accent)
             if autoplayTrailers {
@@ -2671,7 +2672,7 @@ private enum SettingsSearchSection: String, SettingsSectionItem {
                                 "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
                                 "skip intro button timing", "intro timing", "intro prompt", "intro offset", "intro delay",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",
-                                "trickplay", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
+                                "trickplay", "save data", "network usage", "metered", "mobile", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
                                 "trailer language", "trailer delay", "preview framing", "focal point", "default volume",
                                 "auto-add watched", "automatically retry failed sources", "landscape", "background playback", "keep playing", "play in",
                                 "external player", "still watching", "idle", "time label", "time left", "ends at",

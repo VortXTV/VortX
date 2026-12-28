@@ -43,6 +43,7 @@ tv_methods = (section(tv, '    private struct ActionGroups', '    /// Left/right
 fixture = (fixture.replace('// BACKUP_POLICY', backup)
            .replace('// TOUCH_VIEWS', views.replace('private ', ''))
            .replace('// TOUCH_METHODS', methods.replace('private ', ''))
+           .replace('// TOUCH_TRANSPORT', section(touch, 'private struct PlayerTouchTransport:', '/// One provider refresh'))
            .replace('// TV_TYPES', tv_types).replace('// TV_METHODS', tv_methods))
 (out / 'Chrome.swift').write_text(fixture)
 PY

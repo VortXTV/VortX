@@ -48,6 +48,7 @@ struct TrailerAutoplayView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.ambientShowing) private var ambientShowing
     @Environment(\.engineObservationActive) private var routeVisible
+    @ObservedObject private var network = ConnectivityMonitor.shared
     @ObservedObject private var playbackGate = FullscreenPlaybackGate.shared
     @State private var appeared = false
     @State private var onScreen = false
@@ -67,7 +68,7 @@ struct TrailerAutoplayView: View {
     }
 
     private var request: Request? {
-        guard appeared, onScreen, isEnabled, !covered,
+        guard appeared, onScreen, isEnabled, !covered, !network.networkUse.saving,
               scenePhase == .active, routeVisible, !ambientShowing,
               !playbackGate.playerActive, !LiveTypes.contains(type),
               let owner, owner.stillOwnsCurrentContext(core: .shared), stillFocused(),
@@ -161,7 +162,7 @@ struct TrailerAutoplayView: View {
         }
 
         private func isCurrent() -> Bool {
-            stillFocused() && request.owner.stillOwnsCurrentContext(core: .shared)
+            !ConnectivityMonitor.shared.networkUse.saving && stillFocused() && request.owner.stillOwnsCurrentContext(core: .shared)
                 && PosterTrailerSession.permitted(.shared)
         }
 

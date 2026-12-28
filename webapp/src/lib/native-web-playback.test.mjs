@@ -23,7 +23,7 @@ const mocks = {
     export const cwPosition=()=>f.resume; export const completedMovieIds=()=>null; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0);export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
     export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
-  "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});
+  "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,onlineSkipSuggestions:f.skipAllowed===true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});
     export const updateSettings=()=>{};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null;export const userTrailerLang=()=>"en";`,
   "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
@@ -3117,4 +3117,461 @@ test("desktop rewind captions cancel a queued step after a newer forward command
   await flush();
   assert.equal(ui.state.positionMs, 75000);
   assert.deepEqual(ui.state.picks, []);
+});
+
+const intro = { type: "intro", start_ms: 30000, end_ms: 60000 };
+async function nativeIntroFixture(t, {
+  offset = 0, positionMs = 30000, segments = [intro], duration = 1800000, pending, supported = true, permission = true, kids = false, movie = false,
+} = {}) {
+  const f = await setup();
+  closeDetail();
+  const source = { ...torrent };
+  f.rows = async () => rows(source);
+  f.profile.kids = kids;
+  f.skipAllowed = permission;
+  t.after(() => { delete f.skipAllowed; });
+  if (movie) f.manifest = async data => Response.json({ ...data, files: data.files.map((file, i) =>
+    ({ ...file, name: "Film.mkv", path: i + "/Film.mkv" })) });
+  location.hash = movie ? "#/watch/movie/tt0001234" : "#/watch/series/tt0001234?s=1&e=1";
+  await openDetail(f.detail, f.providers, movie ? "movie" : "series", "tt0001234");
+  await flush();
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const { updateSettings } = await import("./settings.ts");
+  const key = viewerLocal("auto-skip-kinds").key;
+  const setOffset = seconds => localStorage.setItem(key, JSON.stringify({ introPromptSeconds: seconds }));
+  setOffset(offset);
+  const style = document.documentElement.style;
+  document.documentElement.style = { setProperty() {}, removeProperty() {} };
+  updateSettings({ onlineSkipSuggestions: permission, autoSkipDelaySeconds: 5 });
+  t.after(() => {
+    updateSettings({ onlineSkipSuggestions: false });
+    document.documentElement.style = style;
+    localStorage.removeItem(key);
+    localStorage.removeItem(viewerLocal("title-skips").key);
+  });
+  const invoke = globalThis.__TAURI__.core.invoke, local = globalThis.fetch;
+  const state = { positionMs, durationMs: 1800000, paused: false };
+  const requests = [], seeks = [], measurements = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith("http://127.0.0.1:")) return local(url, init);
+    requests.push({ url, init });
+    if (pending) await pending.promise;
+    return Response.json({ duration_ms: duration, segments });
+  };
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    const reply = await invoke(name, args);
+    if (name === "server_base_url" && supported) reply.methods.push("mpv_replay_position", "mpv_step_frame");
+    if (name === "mpv_replay_position") {
+      measurements.push(args.sessionId);
+      return state.read ? state.read.promise : { ...state };
+    }
+    if (name === "mpv_seek_relative") {
+      seeks.push(args.seconds);
+      if (state.reject) throw Error("seek failed");
+      state.positionMs += args.seconds * 1000;
+    }
+    return reply;
+  };
+  assert.ok(await desktop.primeTorrentServer());
+  await press();
+  await flush();
+  assert.deepEqual(f.starts, [75]);
+  const find = action => f.player.querySelector('[data-native-action="' + action + '"]');
+  const button = () => find("skip-intro");
+  const shown = () => !!button() && !button().hidden;
+  const progress = async ms => {
+    state.positionMs = ms;
+    f.progress({ payload: { sessionId: "1", positionMs: ms, durationMs: state.durationMs } });
+    await flush();
+  };
+  return { f, state, requests, seeks, measurements, button, shown, progress, find, setOffset, source, updateSettings };
+}
+
+test("desktop Intro lead respects prior cues and stories, then remeasures exactly once on S", async t => {
+  const ui = await nativeIntroFixture(t, { offset: -10, positionMs: 21000,
+    segments: [intro, { type: "recap", start_ms: 0, end_ms: 23500 }, { type: "post_credit", start_ms: 24000, end_ms: 26000 }] });
+  assert.equal(ui.requests.length, 1);
+  assert.equal(ui.requests[0].url, "https://skip.vortx.tv/skip?key=imdb%3Att0001234%3A1%3A1");
+  assert.equal(ui.requests[0].init.credentials, "omit");
+  assert.equal(ui.shown(), false);
+  await ui.progress(23300);
+  await ui.progress(25999);
+  assert.equal(ui.shown(), false);
+  await ui.progress(26000);
+  assert.equal(ui.shown(), true);
+  assert.equal(ui.button().getAttribute("aria-keyshortcuts"), "S");
+  assert.equal(ui.button().textContent, "Skip Intro");
+  const pressS = options => document.body.dispatchEvent(keydown("s", options));
+  pressS({ ctrlKey: true });
+  pressS({ repeat: true });
+  pressS({ isComposing: true });
+  ui.find("pause").dispatchEvent(keydown("s"));
+  assert.deepEqual(ui.seeks, []);
+  const before = ui.measurements.length;
+  ui.state.positionMs = 27825;
+  assert.equal(pressS(), false);
+  pressS({ repeat: true });
+  pressS();
+  await flush();
+  assert.deepEqual(ui.seeks, [32.175]);
+  assert.equal(ui.shown(), false);
+  assert.ok(ui.measurements.length >= before + 1);
+  assert.ok(ui.measurements.every(id => id === "1"));
+});
+
+test("desktop Intro clamps delay, keeps the half-second end guard and restores controller focus", async t => {
+  const ui = await nativeIntroFixture(t, { offset: 10, segments: [{ ...intro, end_ms: 36000 }] });
+  assert.equal(ui.shown(), false);
+  await ui.progress(34499);
+  assert.equal(ui.shown(), false);
+  await ui.progress(34500);
+  assert.equal(ui.shown(), true);
+  const pad = native.nativeGamepadTarget();
+  ui.find("pause").focus();
+  assert.ok(pad({ action: "moveUp" }));
+  assert.equal(document.activeElement, ui.button());
+  await ui.progress(35500);
+  assert.equal(ui.shown(), false);
+  assert.equal(document.activeElement, ui.find("pause"));
+  await ui.progress(35000);
+  pad({ action: "moveUp" });
+  pad({ action: "select" });
+  await flush();
+  assert.deepEqual(ui.seeks, [1]);
+});
+
+test("desktop Intro never jumps from a stale position, manual seek, or changed prompt offset", async t => {
+  const ui = await nativeIntroFixture(t);
+  assert.equal(ui.shown(), true);
+  ui.state.positionMs = 59999;
+  ui.button().click();
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+  assert.equal(ui.shown(), false);
+  await ui.progress(30000);
+  ui.setOffset(10);
+  ui.button().click();
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+  await ui.progress(41000);
+  assert.equal(ui.shown(), true);
+  const wait = ui.state.read = later();
+  ui.button().click();
+  await flush();
+  delete ui.state.read;
+  ui.f.player.onclick({ target: ui.find("fwd10") });
+  assert.equal(ui.shown(), false);
+  wait.release({ ...ui.state, positionMs: 41000 });
+  await flush();
+  assert.deepEqual(ui.seeks, [10]);
+});
+
+test("desktop Intro is always manual, honours Never, and retires the cue on consent withdrawal", async t => {
+  const ui = await nativeIntroFixture(t);
+  const choice = name => ui.f.player.querySelector('[data-title-skip="' + name + '"]');
+  assert.equal(ui.shown(), true);
+  ui.f.player.querySelector("[data-player-more]").click();
+  choice("open").click();
+  assert.match(choice("intro-note").textContent, /manual only/i);
+  choice("intro").click();
+  choice("intro-never").click();
+  await ui.progress(45000);
+  assert.equal(ui.shown(), false);
+  choice("reset").click();
+  native.dismissNativeBrowser();
+  native.dismissNativeBrowser();
+  await ui.progress(49000);
+  assert.equal(ui.shown(), true);
+  ui.updateSettings({ onlineSkipSuggestions: false });
+  ui.updateSettings({ onlineSkipSuggestions: true });
+  assert.equal(ui.shown(), false);
+  assert.deepEqual(ui.seeks, []);
+  assert.equal(ui.requests.length, 1);
+});
+
+for (const reason of ["profile", "file", "account", "replacement", "hidden", "repeat", "duration"]) {
+  test("desktop Intro drops a pending press after a change of " + reason, async t => {
+    const ui = await nativeIntroFixture(t);
+    assert.equal(ui.shown(), true);
+    const read = ui.state.read = later();
+    ui.button().click();
+    await flush();
+    if (reason === "profile") leaveAndReturn();
+    if (reason === "file") ui.source.fileIdx = 0;
+    if (reason === "account") ui.f.account++;
+    if (reason === "replacement") await native.playNative(torrent, "New file");
+    if (reason === "hidden") {
+      document.hidden = true;
+      document.dispatchEvent(new FakeEvent("visibilitychange"));
+      document.hidden = false;
+    }
+    const range = reason === "repeat" ? { startMs: 30000, endMs: 40000 } : {};
+    read.release({ positionMs: 30500, durationMs: reason === "duration" ? 1801000 : 1800000, paused: false, ...range });
+    await flush();
+    assert.deepEqual(ui.seeks, []);
+  });
+}
+
+test("desktop Intro cancels an unfinished request on close and ignores the late timeline", async t => {
+  const pending = later();
+  const ui = await nativeIntroFixture(t, { pending });
+  await ui.progress(34000);
+  assert.equal(ui.shown(), false);
+  assert.equal(ui.requests.length, 1);
+  await native.closeNative();
+  assert.equal(ui.requests[0].init.signal.aborted, true);
+  pending.release();
+  await flush();
+  assert.equal(ui.shown(), false);
+  assert.deepEqual(ui.seeks, []);
+});
+
+for (const [reason, options, calls] of [
+  ["legacy position", { supported: false }, 0], ["consent", { permission: false }, 0], ["children", { kids: true }, 0],
+  ["other edition", { duration: 1803000 }, 1], ["overlap", { segments: [intro, { type: "recap", start_ms: 0, end_ms: 35000 }] }, 1],
+  ["protected story", { segments: [intro, { type: "post_credit", start_ms: 29000, end_ms: 40000 }] }, 1],
+]) test("desktop Intro withholds the action for " + reason, async t => {
+  const ui = await nativeIntroFixture(t, options);
+  await ui.progress(42000);
+  assert.equal(ui.requests.length, calls);
+  assert.equal(ui.shown(), false);
+  document.body.dispatchEvent(keydown("s"));
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+});
+
+test("desktop Intro moves on verified boundaries between progress reports without taking focus back at the real start", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = await nativeIntroFixture(t, { positionMs: 20500, offset: -9 });
+  assert.equal(ui.shown(), false);
+  ui.state.positionMs = 21000;
+  t.mock.timers.tick(500);
+  await flush();
+  assert.equal(ui.shown(), true);
+  ui.find("pause").focus();
+  ui.find("pause").dispatchEvent(keydown("ArrowUp"));
+  assert.equal(document.activeElement, ui.button());
+  ui.state.positionMs = 30000;
+  t.mock.timers.tick(9000);
+  await flush();
+  assert.equal(document.activeElement, ui.button());
+  ui.state.positionMs = 59500;
+  t.mock.timers.tick(29500);
+  await flush();
+  assert.equal(ui.shown(), false);
+  assert.equal(document.activeElement, ui.find("pause"));
+  assert.deepEqual(ui.seeks, []);
+});
+
+test("desktop Intro does not poll a stalled boundary or unrelated storage changes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = await nativeIntroFixture(t, { positionMs: 29900 });
+  const count = ui.measurements.length;
+  for (let i = 0; i < 10; i++) {
+    t.mock.timers.tick(100);
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: "irrelevant" }));
+    await flush();
+  }
+  assert.equal(ui.measurements.length, count + 1);
+  assert.equal(ui.shown(), false);
+  await ui.progress(30200);
+  assert.equal(ui.shown(), true);
+});
+
+test("desktop Intro discards an older press when newer file progress passes its end", async t => {
+  const ui = await nativeIntroFixture(t);
+  const read = ui.state.read = later();
+  ui.button().click();
+  await flush();
+  await ui.progress(62000);
+  read.release({ positionMs: 32000, durationMs: 1800000, paused: false });
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+  assert.equal(ui.shown(), false);
+});
+
+test("desktop Intro fails closed on a lost position and reports a rejected seek without inventing progress", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = await nativeIntroFixture(t);
+  const read = ui.state.read = later();
+  ui.button().click();
+  await flush();
+  t.mock.timers.tick(501);
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+  assert.equal(ui.shown(), false);
+  const status = () => ui.f.player.querySelector(".native-intro [role=status]").textContent;
+  assert.match(status(), /unavailable/i);
+  delete ui.state.read;
+  read.release({ ...ui.state });
+  await ui.progress(31400);
+  assert.equal(status(), "");
+  ui.state.reject = true;
+  ui.button().click();
+  await flush();
+  assert.match(status(), /could not skip/i);
+  assert.equal(ui.state.positionMs, 31400);
+  assert.deepEqual(ui.f.recorded, ["tt0001234:1:1"]);
+  assert.equal(ui.shown(), true);
+});
+
+test("desktop Intro cancels the menu action when its menu is closed while checking", async t => {
+  const ui = await nativeIntroFixture(t);
+  ui.f.player.querySelector("[data-player-more]").click();
+  await flush();
+  const choice = id => ui.f.player.querySelector('[data-title-skip="' + id + '"]');
+  choice("open").click();
+  const read = ui.state.read = later();
+  choice("now").click();
+  await flush();
+  native.dismissNativeBrowser();
+  read.release({ positionMs: 32000, durationMs: 1800000, paused: false });
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+});
+
+test("desktop Intro keeps focus on transport when consent is withdrawn", async t => {
+  const ui = await nativeIntroFixture(t);
+  ui.button().focus();
+  ui.updateSettings({ onlineSkipSuggestions: false });
+  assert.equal(document.activeElement, ui.find("pause"));
+});
+
+test("desktop Intro withholds a relative seek that would land at a protected scene", async t => {
+  const ui = await nativeIntroFixture(t, { segments: [intro, { type: "post_credit", start_ms: 45150, end_ms: 57000 }] });
+  assert.equal(ui.shown(), false);
+  document.body.dispatchEvent(keydown("s"));
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+});
+
+test("desktop Intro never transfers a pointer press between different admitted cues", async t => {
+  const ui = await nativeIntroFixture(t, { segments: [intro, { ...intro, start_ms: 180000, end_ms: 210000 }] });
+  const button = ui.button();
+  button.dispatchEvent(new FakeEvent("pointerdown", { isPrimary: true, button: 0 }));
+  await ui.progress(185000);
+  button.dispatchEvent(new FakeEvent("click", { detail: 1 }));
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+  button.dispatchEvent(new FakeEvent("pointerdown", { isPrimary: true, button: 0 }));
+  button.dispatchEvent(new FakeEvent("click", { detail: 1 }));
+  await flush();
+  assert.deepEqual(ui.seeks, [25]);
+});
+
+test("desktop Intro accepts an exact checked film and uses the title menu without an automatic seek", async t => {
+  const ui = await nativeIntroFixture(t, { movie: true, offset: 5 });
+  assert.equal(ui.requests[0].url, "https://skip.vortx.tv/skip?key=imdb%3Att0001234");
+  assert.equal(ui.shown(), false);
+  await ui.progress(35000);
+  assert.equal(ui.shown(), true);
+  ui.f.player.querySelector("[data-player-more]").click();
+  await flush();
+  const choice = id => ui.f.player.querySelector('[data-title-skip="' + id + '"]');
+  choice("open").click();
+  assert.deepEqual(ui.seeks, []);
+  choice("now").click();
+  await flush();
+  assert.deepEqual(ui.seeks, [25]);
+});
+
+test("desktop Intro drops a pending boundary sample when a later report is beyond the last cue", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = await nativeIntroFixture(t, { positionMs: 29500 });
+  const read = ui.state.read = later();
+  t.mock.timers.tick(500);
+  await flush();
+  await ui.progress(61500);
+  read.release({ positionMs: 30000, durationMs: 1800000, paused: false });
+  await flush();
+  assert.equal(ui.shown(), false);
+});
+
+async function nativeIntroMenu(ui) {
+  ui.f.player.querySelector("[data-player-more]").click();
+  await flush();
+  const open = ui.f.player.querySelector('[data-title-skip="open"]');
+  open.click();
+  const now = ui.f.player.querySelector('[data-title-skip="now"]');
+  assert.equal(now.hidden, false);
+  assert.equal(now.textContent, "Skip Intro now");
+  return { now, open };
+}
+
+test("desktop Intro menu keeps a pointer on its original cue and opening", async t => {
+  const ui = await nativeIntroFixture(t, { segments: [intro, { ...intro, start_ms: 180000, end_ms: 210000 }] });
+  const { now, open } = await nativeIntroMenu(ui);
+  const down = () => now.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+  const release = async () => {
+    now.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
+    await flush();
+  };
+  down();
+  await ui.progress(185000);
+  await release();
+  assert.deepEqual(ui.seeks, []);
+  down();
+  await ui.progress(31000);
+  await ui.progress(186000);
+  await release();
+  assert.deepEqual(ui.seeks, []);
+  down();
+  native.dismissNativeBrowser();
+  open.click();
+  await release();
+  assert.deepEqual(ui.seeks, []);
+  down();
+  now.dispatchEvent(new FakeEvent("pointercancel", { bubbles: true }));
+  await release();
+  assert.deepEqual(ui.seeks, []);
+  down();
+  await ui.progress(187000);
+  await release();
+  assert.deepEqual(ui.seeks, [23]);
+});
+
+for (const activation of ["keyboard", "assistive"]) {
+  test("desktop Intro menu Back retires a pending " + activation + " action across reopening", async t => {
+    const ui = await nativeIntroFixture(t);
+    const { now, open } = await nativeIntroMenu(ui);
+    const activate = () => {
+      now.focus();
+      if (activation === "keyboard") now.dispatchEvent(keydown("Enter"));
+      else now.click();
+    };
+    const prior = ui.measurements.length;
+    const stale = ui.state.read = later();
+    activate();
+    await flush();
+    assert.equal(ui.measurements.length, prior + 1);
+    assert.ok(native.dismissNativeBrowser());
+    assert.equal(document.activeElement, open);
+    open.click();
+    stale.release({ positionMs: 32400, durationMs: 1800000, paused: false });
+    await flush();
+    assert.deepEqual(ui.seeks, []);
+    delete ui.state.read;
+    ui.state.positionMs = 35000;
+    activate();
+    await flush();
+    assert.deepEqual(ui.seeks, [25]);
+  });
+}
+
+test("desktop Intro menu lets a new opening act before the old position check resolves", async t => {
+  const ui = await nativeIntroFixture(t);
+  const { now, open } = await nativeIntroMenu(ui);
+  const stale = ui.state.read = later();
+  now.click();
+  await flush();
+  open.click();
+  open.click();
+  delete ui.state.read;
+  ui.state.positionMs = 37000;
+  now.click();
+  await flush();
+  assert.deepEqual(ui.seeks, [23]);
+  stale.release({ positionMs: 31000, durationMs: 1800000, paused: false });
+  await flush();
+  assert.deepEqual(ui.seeks, [23]);
 });

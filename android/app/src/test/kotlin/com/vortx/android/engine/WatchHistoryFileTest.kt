@@ -79,6 +79,49 @@ class WatchHistoryFileTest {
         }
     }
 
+    @Test fun offlineTraktHistoryValidatesEveryRowAndCountsDistinctPlays() {
+        val directory = listOf(".", "..", "../..").map { File(it, "tests/fixtures/portable-history") }
+            .first { it.isDirectory }
+        fun fixture(name: String) = File(directory, name).readText()
+        fun parse(body: String) = WatchHistoryFile.readTrakt(body.byteInputStream(), past)
+        val file = fixture("trakt-v1.json")
+        val expected = JSONObject(fixture("trakt-v1-expected.json"))
+        val selection = parse(file)
+        assertEquals(expected.getInt("duplicates"), selection.duplicates)
+        assertEquals(expected.getInt("unavailable"), selection.skipped)
+        val rows = expected.getJSONArray("entries")
+        assertEquals((0 until rows.length()).map { index ->
+            val row = rows.getJSONObject(index)
+            Entry(row.getString("type"), row.getString("metaId"), row.getString("videoId"), row.getString("title"),
+                Instant.parse(row.getString("watchedAt")).epochSecond, true, 0, 0, row.getInt("timesWatched"))
+        }, selection.entries)
+        rejects { read(file) }
+        rejects { parse(json) }
+        val bad = JSONArray(fixture("trakt-v1-invalid.json"))
+        repeat(bad.length()) { index ->
+            assertTrue("Accepted unsafe row $index", runCatching { parse(bad.getString(index)) }.isFailure)
+        }
+        val one = """{"type":"movie","watched_at":"2024-02-29T12:00:00Z","movie":{"ids":{"imdb":"tt0000101"},"title":"Tea"}}"""
+        assertThrows(WatchHistoryFile.Limit::class.java) { parse("[" + "$one,".repeat(50_000) + "$one]") }
+    }
+
+    @Test fun trackerRejectsDistinctRawUnitsThatCollapseToOneProfileAlias() {
+        val first = movie.copy(metaId = "tt0000101", videoId = "tt0000101")
+        val second = movie.copy(metaId = "tt0000102", videoId = "tt0000102")
+        val linked = JSONObject("""{"resumeVault":{"aliases":{"tt0000101":"tt0000102"}}}""")
+        val index = NativeResumeIndex(linked)
+        val rows = listOf(first, second)
+        assertEquals(1, WatchHistoryFile.linkedRows(rows, index).size)
+        rejects { WatchHistoryFile.linkedRows(rows, index, linked) }
+        for (target in listOf("id:22", "tt0000101")) {
+            val library = JSONObject("""{"resumeVault":{"aliases":{"tt0000101":"tmdb:11","tmdb:11":"$target"}},
+                "watchLog":{"id:22":{"removed_at":1800000000}}}""")
+            val before = library.toString()
+            rejects { WatchHistoryFile.linkedRows(listOf(first), NativeResumeIndex(library), library) }
+            assertEquals(before, library.toString())
+        }
+    }
+
     @Test fun csvSpreadsheetTextEscapesAreReversible() {
         for (title in listOf("=1+2", "   +a", " -7", "@voice", "\tFormula", "\nShift", "'Title", "'=case", "  'quoted")) {
             val text = encoded(listOf(episode.copy(title = title)), Format.CSV).toString(Charsets.UTF_8)

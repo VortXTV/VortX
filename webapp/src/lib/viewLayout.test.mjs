@@ -247,6 +247,134 @@ test("invalid data, denied writes and a newer tab never disable access to the co
   assert.ok(!section("playback").hidden);
 });
 
+const portableFixture = name => readFileSync(new URL("../../../test-fixtures/portable-setup/" + name + ".txt", import.meta.url), "utf8");
+const setup = op => get('[data-setup="' + op + '"]');
+const setupGroup = id => get('[data-setup-group="' + id + '"]');
+const setCode = value => {
+  const field = get("[data-setup-input]");
+  field.value = value;
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+};
+test("portable setup shares selected groups only and accepts all three versioned test files", async () => {
+  const { parseSetup, setupCode, setupGroups, mergeSetup } = await import("./portableSetup.ts");
+  const all = new Set(setupGroups);
+  const source = { gradient: "ocean", font: "serif", size: "comfortable", margin: "extra", nav: "bottom", simple: false,
+    endpoint: "never-export", profile: "never-export", recents: ["never-export"] };
+  assert.equal(setupCode(source, all, true), portableFixture("web").trim());
+  assert.equal(setupCode(source, new Set(["font", "margin"]), false), "VX1-F1");
+  assert.equal(setupCode(source, new Set(), true), null);
+  const apple = parseSetup(portableFixture("apple"), false);
+  assert.deepEqual(apple.skipped, []);
+  assert.deepEqual(mergeSetup(source, apple, new Set(["font", "simple"])), { ...source, font: "rounded", simple: true });
+  const android = parseSetup(portableFixture("android"), false);
+  assert.deepEqual(android.skipped, ["font", "nav", "margin"]);
+  assert.deepEqual(mergeSetup(source, android, all), { ...source, gradient: "dusk", simple: true });
+  assert.deepEqual(parseSetup("vx1-n2\r\n", true).skipped, ["nav"]);
+  for (const bad of [...portableFixture("invalid").split("\n"), "VX1-C1\nVX1-F2", "VX1-S1\0", " ".repeat(33) + "VX1-G1"]) {
+    assert.equal(parseSetup(bad, true), null, bad);
+  }
+});
+
+test("portable setup previews skipped groups, confirms selected changes only and can undo or reset", () => {
+  choice("font", "rounded").click();
+  const original = localStorage.getItem(key());
+  localStorage.writes.length = 0;
+  setup("open").click();
+  setup("export").click();
+  assert.ok(setup("create").disabled);
+  setupGroup("font").click();
+  setup("create").click();
+  assert.equal(get("[data-setup-output]").textContent, "VX1-F2");
+  setup("cancel").click();
+  setup("open").click();
+  setCode("VX2-S1");
+  setup("preview").click();
+  assert.match(get("[data-setup-status]").textContent, /invalid|unsupported/i);
+  setCode(portableFixture("android").trim());
+  setup("preview").click();
+  assert.ok(setup("apply").disabled);
+  assert.match(get("[data-setup-review]").textContent, /unsupported|unavailable/i);
+  assert.match(setupGroup("gradient").textContent, /off.*dusk/i);
+  setupGroup("gradient").click();
+  assert.deepEqual(localStorage.writes, []);
+  setup("apply").click();
+  assert.equal(root.getAttribute("data-view-gradient"), "dusk");
+  assert.equal(root.getAttribute("data-view-font"), "rounded");
+  assert.ok(!section("playback").hidden);
+  assert.deepEqual(localStorage.writes, [["set", key()]]);
+  setup("undo").click();
+  assert.equal(localStorage.getItem(key()), original);
+  setup("cancel").click();
+  setup("open").click();
+  setup("reset").click();
+  setupGroup("font").click();
+  setup("apply").click();
+  assert.equal(localStorage.getItem(key()), null);
+  setup("undo").click();
+  assert.equal(localStorage.getItem(key()), original);
+  setup("cancel").dispatchEvent(keydown("Escape"));
+  assert.equal(document.activeElement, setup("open"));
+});
+
+test("portable setup never writes on failure, after a profile switch or over a newer edit", t => {
+  const other = profiles.addProfile("Other", "moon");
+  t.after(() => { profiles.setActiveProfile(owner); profiles.deleteProfile(other.id); });
+  profiles.setActiveProfile(owner);
+  renderSettings(host);
+  const id = key();
+  function review() {
+    setup("open").click();
+    setCode("VX1-S1");
+    setup("preview").click();
+    setupGroup("simple").click();
+  }
+  review();
+  localStorage.fault = (op, name) => { if (name === id && op === "before-set") throw Error("quota"); };
+  setup("apply").click();
+  assert.match(get("[data-setup-status]").textContent, /could not save/i);
+  localStorage.fault = undefined;
+  assert.equal(localStorage.getItem(id), null);
+  const stale = setup("apply");
+  profiles.setActiveProfile(other.id);
+  profiles.setActiveProfile(owner);
+  stale.click();
+  assert.equal(localStorage.getItem(id), null);
+  renderSettings(host);
+  review();
+  setup("apply").click();
+  assert.ok(section("playback").hidden);
+  const undo = setup("undo");
+  choice("gradient", "ocean").click();
+  const newer = localStorage.getItem(id);
+  undo.click();
+  assert.equal(localStorage.getItem(id), newer);
+  assert.equal(root.getAttribute("data-view-gradient"), "ocean");
+});
+
+test("portable setup respects file limits and discards late previews and previous selections on close", async () => {
+  setup("open").click();
+  const file = get("[data-setup-file]");
+  const choose = item => { file.files = [item]; file.dispatchEvent(new FakeEvent("change")); };
+  choose({ size: 33, arrayBuffer: () => assert.fail("oversized file opened") });
+  assert.match(get("[data-setup-status]").textContent, /32 bytes/);
+  let complete;
+  choose({ size: 6, arrayBuffer: () => new Promise(resolve => { complete = resolve; }) });
+  setup("cancel").click();
+  setup("open").click();
+  complete(new TextEncoder().encode("VX1-G2").buffer);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(get("[data-setup-review]").hidden);
+  choose(new File([portableFixture("apple")], "local.txt"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!get("[data-setup-review]").hidden);
+  assert.match(setupGroup("font").textContent, /rounded/i);
+  setupGroup("font").click();
+  setup("cancel").click();
+  assert.equal(setupGroup("font").textContent, "");
+  assert.equal(setupGroup("font").getAttribute("aria-pressed"), "false");
+  assert.deepEqual(localStorage.writes, []);
+});
+
 test("desktop, webOS and Tizen use the same buttons and Back cancels without applying", async () => {
   globalThis.__TAURI__ = { core: { invoke: () => assert.fail("unexpected bridge") } };
   renderSettings(host);
@@ -268,6 +396,16 @@ test("desktop, webOS and Tizen use the same buttons and Back cancels without app
     assert.equal(get("#simple-view-preview").hidden, true);
     assert.equal(document.activeElement, button("preview"));
     assert.equal(location.hash, "#/settings");
+    assert.equal(localStorage.getItem(key()), null);
+    setup("open").focus();
+    document.activeElement.dispatchEvent(keydown("Enter"));
+    document.activeElement.dispatchEvent(keydown("Enter"));
+    assert.equal(document.activeElement, setupGroup("gradient"));
+    document.activeElement.dispatchEvent(keydown("Enter", { repeat: true }));
+    assert.equal(setupGroup("gradient").getAttribute("aria-pressed"), "false");
+    document.activeElement.dispatchEvent(keydown("Unidentified", { keyCode }));
+    assert.ok(get("#portable-setup").hidden);
+    assert.equal(document.activeElement, setup("open"));
     assert.equal(localStorage.getItem(key()), null);
     choice("margin", "extra").focus();
     document.activeElement.dispatchEvent(keydown("Enter"));
@@ -422,6 +560,8 @@ test("restricted or reused account identities cannot inherit a previous view, ev
       if (name === id && ["before-remove", "before-set"].includes(op)) throw Error("denied");
     };
     install(true);
+    renderSettings(host);
+    assert.equal(setup("open"), null);
     assert.equal(viewLayoutEditor(), undefined);
     assert.equal(root.getAttribute("data-view-gradient"), null);
     install(false);

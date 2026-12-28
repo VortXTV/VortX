@@ -1,5 +1,35 @@
 import Foundation
 
+/// Whole milliseconds on the original recording timeline. The end is playable.
+struct LiveRecordingBreak: Codable, Hashable, Sendable {
+    let start: Int
+    let end: Int
+
+    static func position(_ seconds: Double, limit: Double) -> Int? {
+        guard seconds.isFinite, limit.isFinite, seconds >= 0, seconds < limit else { return nil }
+        return Int(exactly: (seconds * 1000).rounded(.down))
+    }
+
+    static func valid(_ ranges: [Self], duration: Int) -> Bool {
+        guard duration > 0, ranges.count <= 64 else { return false }
+        var previous = 0
+        for range in ranges {
+            guard previous <= range.start, range.start < range.end, range.end < duration else { return false }
+            previous = range.end
+        }
+        return true
+    }
+
+    static func active(_ ranges: [Self], at position: Int, duration: Int) -> Self? {
+        guard valid(ranges, duration: duration) else { return nil }
+        return ranges.first { $0.start <= position && position < $0.end }
+    }
+
+    static func stamp(_ ms: Int) -> String {
+        String(format: "%d:%02d.%03d", ms / 60_000, ms / 1000 % 60, ms % 1000)
+    }
+}
+
 /// One serial writer owns this profile directory while the recording screen holds its
 /// viewer lease. A mount is never reused, even when the same station is selected again.
 actor LiveRecordingVault {
@@ -67,6 +97,8 @@ actor LiveRecordingVault {
     private var station = ""
     private var target = 0
     private var playing: Clip?
+    private var playingRevision: String?
+    private var breakCapture: String?
     private var writing: Clip?
     private var ring: [Part] = []
     private var first = 0
@@ -133,11 +165,12 @@ actor LiveRecordingVault {
             }
             guard result.used <= limits.saved else { throw LiveRecordingFailure.full }
         }
-        let keep = Set(result.clips.map { file($0).lastPathComponent })
+        let keep = Set(result.clips.map { $0.id.uuidString })
         for item in try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            where item.pathExtension == "ts" && UUID(uuidString: item.deletingPathExtension().lastPathComponent) != nil &&
-                !keep.contains(item.lastPathComponent) {
-            try manager.removeItem(at: item)
+            where ["ts", "breaks"].contains(item.pathExtension) && UUID(uuidString: item.deletingPathExtension().lastPathComponent) != nil &&
+                !keep.contains(item.deletingPathExtension().lastPathComponent) {
+            if item.pathExtension == "breaks" { try? manager.removeItem(at: item) }
+            else { try manager.removeItem(at: item) }
         }
         try persist(result)
         opened = true
@@ -225,6 +258,8 @@ actor LiveRecordingVault {
         defer {
             mount = nil
             playing = nil
+            playingRevision = nil
+            breakCapture = nil
             station = ""
             ring.removeAll()
             first = 0
@@ -246,6 +281,7 @@ actor LiveRecordingVault {
         guard opened, playing == nil, library.clips.contains(clip) else { throw LiveRecordingFailure.changed }
         let url = file(clip)
         if manager.fileExists(atPath: url.path) { try manager.removeItem(at: url) }
+        try? manager.removeItem(at: breakFile(clip))
         try persist(.init(clips: library.clips.filter { $0.id != clip.id }, rules: library.rules))
         return library
     }
@@ -257,6 +293,51 @@ actor LiveRecordingVault {
         station = clip.station
         target = clip.target
         playing = clip
+        playingRevision = revision(clip)
+    }
+
+    // Keep optional notes separate from the media and catalogue. A bad sidecar cannot block playback.
+    private struct BreakSheet: Codable {
+        let capture: String
+        let ranges: [LiveRecordingBreak]
+    }
+
+    private func breakFile(_ clip: Clip) -> URL { folder.appendingPathComponent(clip.id.uuidString + ".breaks") }
+
+    private func revision(_ clip: Clip) -> String? {
+        let url = file(clip)
+        guard length(url) == clip.bytes, let info = try? manager.attributesOfItem(atPath: url.path),
+              let modified = info[.modificationDate] as? Date, let number = info[.systemFileNumber] as? NSNumber
+        else { return nil }
+        return "\(number):\(modified.timeIntervalSinceReferenceDate.bitPattern)"
+    }
+
+    func breaks(mount id: UUID, now: Date, replacing: [LiveRecordingBreak]? = nil) throws -> [LiveRecordingBreak] {
+        guard mount == id, let clip = playing, clip.retained(now), let playingRevision,
+              revision(clip) == playingRevision, !Task.isCancelled else { throw LiveRecordingFailure.changed }
+        let url = breakFile(clip), duration = Int(clip.duration * 1000)
+        if replacing == nil, length(url) == nil { return [] }
+        let encoder = JSONEncoder()
+        if breakCapture == nil {
+            encoder.outputFormatting = [.sortedKeys]
+            let identity = try encoder.encode(clip)
+            breakCapture = LiveGuideChannel.digest(owner + playingRevision + String(decoding: identity, as: UTF8.self))
+        }
+        guard let capture = breakCapture else { throw LiveRecordingFailure.changed }
+        if let replacing {
+            guard LiveRecordingBreak.valid(replacing, duration: duration) else { throw LiveRecordingFailure.changed }
+            if replacing.isEmpty {
+                if manager.fileExists(atPath: url.path) { try manager.removeItem(at: url) }
+            } else {
+                let data = try encoder.encode(BreakSheet(capture: capture, ranges: replacing))
+                try data.write(to: url, options: .atomic)
+            }
+            return replacing
+        }
+        guard let size = length(url), size <= 8192,
+              let sheet = try? JSONDecoder().decode(BreakSheet.self, from: Data(contentsOf: url)),
+              sheet.capture == capture, LiveRecordingBreak.valid(sheet.ranges, duration: duration) else { return [] }
+        return sheet.ranges
     }
 
     /// Only the local playlist and an exact numbered entry in its current window are routable.

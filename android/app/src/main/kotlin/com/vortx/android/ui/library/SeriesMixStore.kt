@@ -6,6 +6,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -15,6 +16,12 @@ import kotlinx.coroutines.withContext
 
 private val publication = Any()
 private var deletionEpoch = 0L
+
+// Native playback carries a scoped principal. The roster and profile cleanup use the bare ID.
+internal fun seriesMixAccount(principal: String, rosterId: String): String? {
+    val canonical = runCatching { UUID.fromString(rosterId).toString() }.getOrNull() ?: return null
+    return rosterId.takeIf { it.equals(canonical, ignoreCase = true) && principal == "account.$canonical" }
+}
 
 internal fun seriesMixFile(root: File, account: String, profile: String): File {
     require(account.isNotBlank() && profile.isNotBlank())

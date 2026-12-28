@@ -24,7 +24,7 @@ const node = () => {
   };
   return { innerHTML: "", hidden: false, classList, addEventListener() {}, closest: () => ({ classList: { add() {} } }) };
 };
-globalThis.document = { hidden: false, getElementById: (id) => nodes.get(id) ?? null, documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } } };
+globalThis.document = Object.assign(new EventTarget(), { hidden: false, getElementById: (id) => nodes.get(id) ?? null, documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } } });
 globalThis.window = new EventTarget();
 Object.assign(window, { matchMedia: () => ({ matches: false }), setInterval: (fn) => { const id = ++timer; intervals.set(id, fn); return id; }, clearInterval: (id) => intervals.delete(id), setTimeout: (fn) => { const id = ++timer; timeouts.set(id, fn); return id; }, clearTimeout: (id) => timeouts.delete(id) });
 const look = { accentID: "vortx", background: "warm", textScale: 1, audioLang: "", subtitleLang: "", subtitlesMode: "always" };

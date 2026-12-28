@@ -67,6 +67,7 @@ enum DevicePlaybackMemory {
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         "vortx.local.episodeEnd.v1.",
         "vortx.local.episodeLinks.v1.",
+        "vortx.local.videoShelf.v1.",
         "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.",
         "vortx.local.postPlay.v1.", "vortx.local.seekPreviews.v1.",
         "vortx.local.rewindCaptions.v1.",

@@ -68,8 +68,13 @@ test("guide grants only its selected installation and shows recording rules and 
   location.hash="#/live";
   const digest="a".repeat(32), file={id:digest,start:now,target:4,station:key,durations:[4],bytes:188};
   const shelf={rules:[],files:[file,{...file,id:"b".repeat(32),station:"station."+"c".repeat(64)}]};
-  let closed=0, reads=0;
+  let closed=0, reads=0, marks=[];
   t.mock.method(RecordingStore,"open",async()=>({
+    async breaks(row, live, next) {
+      assert.ok(live() && row.id===digest);
+      if (next) marks=structuredClone(next);
+      return structuredClone(marks);
+    },
     async claim(row){assert.equal(row.id,digest);return true;},
     release(row){assert.equal(row.id,digest);},
     async list(){return shelf;},async add(rule){shelf.rules.push(rule);return shelf;},
@@ -110,6 +115,82 @@ test("guide grants only its selected installation and shows recording rules and 
   click('[data-record="play"]'); await flush(); await flush();
   const video=find("#live-recordings video");
   assert.equal(video.startVolume,.75,"saved playback observes the ceiling before play");
+  const spot = at => {
+    Object.assign(video,{duration:4,readyState:4,currentTime:at,seekable:{length:1,start:()=>0,end:()=>4}});
+    video.dispatchEvent(new FakeEvent("timeupdate"));
+  };
+  const mark = async name => { click('[data-record="' + name + '"]'); await flush(); };
+  Object.assign(video,{duration:Infinity,readyState:4,currentTime:0.5,seekable:{length:0}});
+  video.dispatchEvent(new FakeEvent("loadedmetadata"));
+  await mark("breaks");
+  await mark("break-mark");
+  assert.deepEqual(marks,[],"an unknown timeline cannot create a marker");
+  assert.match(find("#live-recordings").textContent,/seekable position/);
+  await mark("breaks");
+  spot(0.1);
+  await mark("breaks");
+  await mark("break-mark");
+  spot(1);
+  await mark("break-mark");
+  await mark("break-mark");
+  spot(3.5);
+  await mark("break-mark");
+  assert.deepEqual(marks,[[100,1000],[1000,3500]]);
+  spot(0.95);
+  const firstBreak=find('[data-record="break-skip"]');
+  firstBreak.dispatchEvent(new FakeEvent("pointerdown",{bubbles:true,isPrimary:true,button:0}));
+  video.currentTime=1.05;
+  firstBreak.dispatchEvent(new FakeEvent("click",{bubbles:true,detail:1})); await flush();
+  assert.equal(video.currentTime,1.05,"a stale Skip cannot advance through an adjacent break");
+  await mark("break-skip");
+  assert.equal(video.currentTime,3.5,"a new gesture can skip the newly displayed break");
+  await mark("break-clear");
+  await mark("breaks");
+  spot(0.5);
+  await mark("breaks");
+  await mark("break-mark");
+  window.dispatchEvent(Object.assign(new Event("keydown", {cancelable:true}), {key:"GoBack"}));
+  await flush();
+  assert.ok(video.isConnected, "TV Back closes the marker editor before leaving playback");
+  assert.equal(find('[data-record="break-mark"]'),null);
+  await mark("breaks");
+  await mark("break-mark");
+  spot(0.25);
+  await mark("break-mark");
+  assert.deepEqual(marks,[],"backwards endpoints cannot commit");
+  spot(2.5);
+  await mark("break-mark");
+  assert.deepEqual(marks,[[500,2500]]);
+  spot(1.25);
+  assert.equal(video.currentTime,1.25,"no automatic seek");
+  await mark("break-skip");
+  assert.equal(video.currentTime,2.5);
+  await mark("break-back");
+  assert.equal(video.currentTime,1.25);
+  await mark("break-skip");
+  marks=[];
+  await mark("break-back");
+  assert.equal(video.currentTime,2.5,"a withdrawn marker cannot rewind playback");
+  spot(0.5); await mark("break-mark");
+  spot(2.5); await mark("break-mark");
+  await mark("break-remove");
+  assert.deepEqual(marks,[]);
+  await mark("break-undo");
+  assert.deepEqual(marks,[[500,2500]]);
+  await mark("break-clear");
+  assert.deepEqual(marks,[]);
+  await mark("break-undo");
+  spot(2);
+  const stale=find('[data-record="break-skip"]');
+  video.currentTime=3;
+  stale.click(); await flush();
+  assert.equal(video.currentTime,3,"the click rechecks the live position");
+  spot(1.2);
+  marks=[[500,2500],[1000,3000]];
+  await mark("break-skip");
+  assert.equal(video.currentTime,1.2,"bad metadata does not move or close the video");
+  assert.equal(video.isConnected,true);
+  await mark("breaks");
   click('[data-record="night"]');
   assert.equal(video.volume,.5);
   video.volume=.9; video.dispatchEvent(new FakeEvent("volumechange"));

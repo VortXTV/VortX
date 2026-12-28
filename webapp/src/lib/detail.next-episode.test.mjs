@@ -2254,3 +2254,49 @@ test("Up next honours an autoplay withdrawal during a lookup without disabling a
     }
   }
 });
+
+test("saving data skips the speculative listing without disabling explicit Next", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  try {
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    localStorage.setItem("vortx.network-use.v1", "always");
+    f.played[0].options.onPrepareNextEpisode();
+    await flush();
+    assert.equal(f.calls("tt7:1:2"), 0);
+    f.played[0].options.onNextEpisode();
+    await flush();
+    assert.equal(f.played[1]?.url, row("tt7:1:2", "A 1080p WEB-DL").url);
+    assert.equal(f.calls("tt7:1:2"), 1);
+  } finally { localStorage.removeItem("vortx.network-use.v1"); closeDetail(); }
+});
+
+for (const joined of [false, true]) test("a data limit during a pending episode lookup respects Next ownership " + joined, async () => {
+  const pending = deferred();
+  let nextRequests = 0;
+  const f = fixture(id => id === "tt7:1:2" && ++nextRequests === 1
+    ? pending.promise : [addon("a", row(id, "A 1080p WEB-DL"))]);
+  const previous = globalThis.window;
+  try {
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    if (!previous) globalThis.window = new EventTarget();
+    const player = f.played[0].options;
+    player.onPrepareNextEpisode();
+    if (joined) player.onNextEpisode();
+    localStorage.setItem("vortx.network-use.v1", "always");
+    window.dispatchEvent(new Event("vortx:network-use"));
+    if (!joined) player.onNextEpisode();
+    await flush();
+    assert.equal(nextRequests, joined ? 1 : 2);
+    pending.resolve([addon("a", row("tt7:1:2", "A 1080p WEB-DL"))]);
+    await flush();
+    await flush();
+    assert.equal(f.played.length, 2);
+  } finally {
+    pending.resolve([]);
+    localStorage.removeItem("vortx.network-use.v1");
+    if (!previous) delete globalThis.window;
+    closeDetail();
+  }
+});

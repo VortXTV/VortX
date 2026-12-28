@@ -4999,6 +4999,7 @@ class DetailViewModel(
         }
     }
 
+    internal fun pauseNextVideoRead() = preparedEpisodeSlot.pauseVideoRead()
     internal fun stopNextVideo() = preparedEpisodeSlot.stopVideo()
 
     /** Only a confirmed player tick can open a selected successor. Browsing and ranking remain local. */

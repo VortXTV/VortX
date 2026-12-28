@@ -21,6 +21,7 @@ final class TVSubtitleTransfer: ObservableObject {
         let source: PlayerLocalSubtitleSource
         let title: String
         let subtitleKey: String
+        let isManualTransfer: Bool
         fileprivate let lifetime: Lifetime
         func retire() { lifetime.retire() }
 
@@ -31,7 +32,8 @@ final class TVSubtitleTransfer: ObservableObject {
             guard let source = PlayerLocalSubtitleSource(data: file.source.data, format: file.source.format,
                 identityURL: file.source.identityURL, permitsUse: { lifetime.active && file.source.permitsUse() })
             else { return nil }
-            return Self(source: source, title: file.title, subtitleKey: file.subtitleKey, lifetime: lifetime)
+            return Self(source: source, title: file.title, subtitleKey: file.subtitleKey,
+                        isManualTransfer: false, lifetime: lifetime)
         }
     }
 
@@ -117,7 +119,7 @@ final class TVSubtitleTransfer: ObservableObject {
         }
         // Use the renderer's private companion path, which can revoke a track even after Off.
         return (File(source: file.source, title: file.title, subtitleKey: "file:download:tv:" + file.subtitleKey,
-                     lifetime: lifetime), count)
+                     isManualTransfer: true, lifetime: lifetime), count)
     }
 
     func confirm(_ ticket: UUID) {

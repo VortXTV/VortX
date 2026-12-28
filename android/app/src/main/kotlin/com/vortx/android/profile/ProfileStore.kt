@@ -569,6 +569,7 @@ class ProfileStore private constructor(context: Context) {
         if (retired.isNotEmpty()) retainPlayerPreferences(account, next, retired)
         com.vortx.android.advisories.retiredAdvisoryProfiles(profiles, next).forEach { id ->
             com.vortx.android.advisories.forgetAdvisories(appContext, account.id, id)
+            com.vortx.android.ui.library.forgetSeriesMixes(appContext.noBackupFilesDir, account.id, id)
             com.vortx.android.home.HomeRailPreferences.shared(appContext).discoverDraws.forget(account.id, account.generation, id)
             com.vortx.android.iptv.LiveTVPreferences.retireFixtures(appContext, account.id, id)
         }

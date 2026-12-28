@@ -74,6 +74,8 @@ internal fun platformPinyin(): ((String) -> String?)? {
 
 internal class CaptionReadingSession(
     val glossaryKey: String?,
+    val captionChoice: () -> PlayerSubtitleSelection? = { null },
+    val captionClock: () -> Long? = { null },
     private val policy: (() -> Boolean) -> Boolean,
 ) {
     private var retired = false
@@ -112,7 +114,11 @@ internal fun rememberCaptionReading(
     val reading = remember(engine, session, load, viewer, trackViewer, authority) {
         val key = if (viewer.mount == null || trackViewer == null || authority == null) null
             else readingGlossaryKey(authority.account, trackViewer.scope, viewer.generation, authority.slot)
-        CaptionReadingSession(key) { action ->
+        CaptionReadingSession(key, captionChoice = engine::captureSubtitleSelection, captionClock = {
+            val state = engine.state.value
+            if (state.seekLoad == load && !state.seekPending && !state.hasError && !state.hasEnded)
+                engine.currentPositionMs else null
+        }) { action ->
             scope.isActive && engine.state.value.seekLoad == load && latestAdmission {
                 viewer == CaptionViewer.current(context) && (key == null || authority?.current() == true) &&
                     (trackViewer == null || trackViewer.retainedBy(TrackViewer.current(context as? VortXApplication))) && action()
@@ -188,9 +194,10 @@ internal fun rememberCaptionReading(
 @Composable
 internal fun CaptionReadingOverlay(
     reading: CaptionReadingSession, style: SubtitleStyle, television: Boolean, controlsVisible: Boolean,
+    translation: CaptionTranslation? = null, translationOffsetMs: Long? = null,
 ) {
     val pinyin = reading.live?.pinyin
-    val second = reading.secondary
+    val second = reading.secondary ?: translation?.line(translationOffsetMs)
     if (pinyin == null && second == null) return
     val top = style.adjustments.position != CaptionPosition.TOP
     val size = ((if (television) 23f else 18f) * style.exoTextSizeFraction / 0.0533f).coerceIn(14f, 40f).sp

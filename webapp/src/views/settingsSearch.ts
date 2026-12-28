@@ -26,6 +26,7 @@ const aliases: Record<string, string> = {
   "set-sub-edge": "outline box shadow",
   "set-sub-size": "font text",
   "set-bg": "dark oled",
+  "portable-setup": "transfer layout code export import reset appearance typeface sizing simple view",
   "view-gradient": "background dusk ocean tint",
   "view-font": "interface font typeface rounded serif",
   "view-size": "comfortable controls tap targets text",
@@ -33,6 +34,7 @@ const aliases: Record<string, string> = {
   "view-margin": "safe corners inset overscan edge",
   "toggle-lightweight": "low impact performance smart TV low memory reduce blur posters",
   "set-ambient": "battery power saving dim backdrop motion animation",
+  "set-network-use": "mobile cellular metered limited offline wifi save data network usage previews",
   "set-trailer-delay": "preview autoplay seconds wait",
   "set-trailer-framing": "preview fit fill zoom crop",
   "set-trailer-focus": "preview position alignment centre center top bottom left right",
@@ -86,7 +88,7 @@ const aliases: Record<string, string> = {
 // settings lists, including the three account-only overrides and the mixed quality preset.
 const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "audio-lang", "subtitle-lang", "subtitles-mode"]);
 const localProfile = new Set([
-  "view-gradient", "view-font", "view-size", "view-nav", "view-margin",
+  "portable-setup", "view-gradient", "view-font", "view-size", "view-nav", "view-margin",
   "toggle-cinema-intro", "cinema-ratings", "cinema-facts", "cinema-trailer",
   "audio-fallback", "subtitle-fallback", "anime-audio", "anime-subtitle", "anime-mode", "caption-sdh",
   "toggle-night-sound", "sound-ceiling", "sound-start", "sound-end", "sound-codec",

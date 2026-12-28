@@ -219,6 +219,12 @@ function move(dir: Dir): void {
   if (!roots.length) return;
   const current = ensureSeated(roots);
   if (!current) return;
+  if (current.matches('#library-music [data-music="seek"]') && (dir === "left" || dir === "right")) {
+    const seek = current as HTMLInputElement;
+    seek.value = String(Math.max(0, Math.min(Number(seek.max), Number(seek.value) + (dir === "left" ? -5 : 5))));
+    seek.dispatchEvent(new Event("input"));
+    return;
+  }
   // Left and right move the caret. Traverse every field in reading order, including
   // adjacent columns, with just the two remaining remote or controller directions.
   const index = current.closest<HTMLElement>("#discover-index");
@@ -349,15 +355,18 @@ function back(canExit = true): boolean {
   const badges = main?.querySelector<HTMLElement>('[data-badge-editor]:not([hidden])');
   const editors = [
     [el("playback-shortcuts"), '[data-shortcut-op="back"]'],
+    [el("portable-setup"), '[data-setup="cancel"]'],
     [el("simple-view-preview"), '[data-view="cancel"]'],
     [el("settings-order-editor"), '[data-section-op="done"]'],
     [el("forget-comment-id"), "[data-health-keep]"],
     [el("service-health"), "[data-health-close]"],
     [el("release-calendar"), '[data-cal="close"]'],
+    [el("video-shelf"), "[data-video-back]"],
     [el("history-stats"), "[data-stats-back]"],
     [el("playback-check"), "[data-check-close]"],
     [el("profile-copy"), "[data-copy-cancel]"],
     [el("search-refinements"), '[data-refine="close"]'],
+    [el("library-music"), '[data-music="close"]'],
     [el("playback-queue"), '[data-queue="cancel"]'],
     [el("series-mixes"), '[data-mix="cancel"]'],
     [main?.querySelector<HTMLElement>(".trip-planner"), tripClose],

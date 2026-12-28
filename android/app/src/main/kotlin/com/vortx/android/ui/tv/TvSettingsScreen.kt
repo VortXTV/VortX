@@ -819,6 +819,7 @@ fun TvSettingsScreen(
                     "gamepad", "game controller", "skip forward", "skip back", "chapter",
                     "audio description", "hearing", "sdh", "forced", "track priorities", "subtitle language",
                     stringResource(R.string.track_region_title), "anime", "original language", "region", "script",
+                    stringResource(R.string.network_use), stringResource(R.string.network_save), stringResource(R.string.network_metered),
                     "match frame rate", "afr", "refresh rate", "24p", "community scrub previews",
                     "trickplay", "scrub", "trailers", "time label", "time left", "ends at", "total time", "clock",
                 )) { title ->

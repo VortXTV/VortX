@@ -10,14 +10,18 @@ import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,6 +55,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import com.vortx.android.R
+import com.vortx.android.iptv.LiveRecordBreak
 import com.vortx.android.iptv.LiveRecordRule
 import com.vortx.android.iptv.LiveRecordStore
 import com.vortx.android.iptv.LiveRecording
@@ -65,6 +70,7 @@ import com.vortx.android.ui.tv.TvFilterChip
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -168,8 +174,8 @@ private fun LiveRecordLibrary(
     val selected = playing
     val data = rows
     if (selected != null && data != null) {
-        SavedPlayer(tv, selected.second, current = {
-            valid() && data.store.admits(selected.first.station) &&
+        SavedPlayer(tv, selected.second, selected.first, data.store, current = {
+            playing === selected && valid() && data.store.admits(selected.first.station) &&
                 System.currentTimeMillis() - selected.first.started in 0L until data.store.limits.keepMs
         }) { failed ->
             playing = null
@@ -237,7 +243,9 @@ private fun LiveRecordLibrary(
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 @Composable
-private fun SavedPlayer(tv: Boolean, file: File, current: () -> Boolean, close: (Boolean) -> Unit) {
+private fun SavedPlayer(
+    tv: Boolean, file: File, clip: LiveRecording, store: LiveRecordStore, current: () -> Boolean, close: (Boolean) -> Unit,
+) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val player = remember(file) {
@@ -283,17 +291,153 @@ private fun SavedPlayer(tv: Boolean, file: File, current: () -> Boolean, close: 
             delay(300)
         }
     }
-    Dialog(onDismissRequest = { close(false) }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Box(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
-            AndroidView(factory = { viewContext ->
-                PlayerView(viewContext).apply {
-                    this.player = player
-                    useController = true
-                    if (tv) requestFocus()
+    var expanded by remember(player) { mutableStateOf(false) }
+    Dialog(onDismissRequest = { if (expanded) expanded = false else close(false) },
+        properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+            val panelHeight = maxHeight * 0.45f
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    AndroidView(factory = { viewContext ->
+                        PlayerView(viewContext).apply {
+                            this.player = player
+                            useController = true
+                            if (tv) requestFocus()
+                        }
+                    }, modifier = Modifier.fillMaxSize(), onRelease = { it.player = null })
+                    RecordAction(tv, stringResource(R.string.live_guide_close), modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)) {
+                        close(false)
+                    }
                 }
-            }, modifier = Modifier.fillMaxSize(), onRelease = { it.player = null })
-            RecordAction(tv, stringResource(R.string.live_guide_close), modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)) {
-                close(false)
+                SavedBreaks(tv, player, file, clip, store, current, expanded, { expanded = !expanded },
+                    Modifier.fillMaxWidth().heightIn(max = panelHeight))
+            }
+        }
+    }
+}
+
+private fun breakStamp(ms: Long) = String.format(Locale.ROOT, "%d:%02d.%03d", ms / 60_000, ms / 1000 % 60, ms % 1000)
+
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
+@Composable
+private fun SavedBreaks(
+    tv: Boolean, player: ExoPlayer, file: File, clip: LiveRecording, store: LiveRecordStore, current: () -> Boolean,
+    expanded: Boolean, toggle: () -> Unit, modifier: Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    val modified = remember(player) { file.lastModified() }
+    var ranges by remember(player) { mutableStateOf(emptyList<LiveRecordBreak>()) }
+    var active by remember(player) { mutableStateOf<LiveRecordBreak?>(null) }
+    var draft by remember(player, expanded) { mutableStateOf<Long?>(null) }
+    var undo by remember(player) { mutableStateOf<List<LiveRecordBreak>?>(null) }
+    var back by remember(player) { mutableStateOf<Long?>(null) }
+    var busy by remember(player) { mutableStateOf(true) }
+    var message by remember(player) { mutableStateOf<Int?>(null) }
+    var seekable by remember(player) { mutableStateOf(false) }
+    fun duration() = minOf(clip.durationMs, player.duration)
+    fun position(): Long? {
+        if (!scope.isActive || !current() || player.playbackState != Player.STATE_READY || player.isPlayingAd ||
+            !player.isCurrentMediaItemSeekable || !player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM) ||
+            player.currentMediaItem?.localConfiguration?.uri != Uri.fromFile(file)) return null
+        return player.currentPosition.takeIf { it in 0L until duration() }
+    }
+    suspend fun read(next: List<LiveRecordBreak>? = null) = withContext(Dispatchers.IO) {
+        check(isActive && current())
+        store.breaks(clip, System.currentTimeMillis(), next, modified) { isActive && current() }
+    }
+    LaunchedEffect(player) {
+        try { ranges = read() }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { message = R.string.record_break_error }
+        finally { busy = false }
+        while (isActive && current()) {
+            val now = position()
+            seekable = now != null
+            active = now?.let { LiveRecordBreak.active(ranges, it, duration()) }
+            delay(250)
+        }
+    }
+    fun change(next: List<LiveRecordBreak>? = null, undoing: Boolean = false, skip: LiveRecordBreak? = null) {
+        if (busy || !current()) return
+        busy = true
+        message = null
+        scope.launch {
+            try {
+                val saved = read(next)
+                if (!isActive || !current()) return@launch
+                if (next != null) {
+                    undo = if (undoing) null else ranges
+                    ranges = saved
+                    draft = null
+                    back = null
+                } else if (saved != ranges) {
+                    ranges = saved
+                    undo = null
+                    back = null
+                    message = R.string.record_break_error
+                } else {
+                    val here = position() ?: return@launch
+                    if (skip != null) {
+                        if (LiveRecordBreak.active(saved, here, duration()) != skip) return@launch
+                        player.seekTo(skip.end)
+                        player.play()
+                        back = here
+                    } else {
+                        val to = back?.takeIf { it in 0L until duration() } ?: return@launch
+                        player.seekTo(to)
+                        back = null
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                message = R.string.record_break_error
+            } finally { busy = false }
+        }
+    }
+    fun mark() {
+        if (busy) return
+        val here = position() ?: run { message = R.string.record_break_seek; return }
+        val start = draft
+        if (start == null) {
+            if (ranges.size >= 64 || ranges.any { here in it.start until it.end }) message = R.string.record_break_invalid
+            else { draft = here; message = null }
+        } else {
+            val next = (ranges + LiveRecordBreak(start, here)).sortedBy { it.start }
+            if (LiveRecordBreak.valid(next, duration())) change(next) else message = R.string.record_break_invalid
+        }
+    }
+    Column(modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            RecordAction(tv, stringResource(if (expanded) R.string.record_break_hide else R.string.record_breaks),
+                selected = expanded, click = toggle)
+            active?.let { range ->
+                key(range) {
+                    RecordAction(tv, stringResource(R.string.record_break_skip), enabled = !busy) { change(skip = range) }
+                }
+            }
+            if (back != null) RecordAction(tv, stringResource(R.string.record_break_back), enabled = !busy && seekable) { change() }
+            if (expanded) {
+                RecordAction(tv, stringResource(if (draft == null) R.string.record_break_start else R.string.record_break_end),
+                    enabled = !busy && seekable, click = ::mark)
+                draft?.let { time ->
+                    RecordAction(tv, stringResource(R.string.record_break_cancel, breakStamp(time)), enabled = !busy) {
+                        draft = null
+                        message = null
+                    }
+                }
+                undo?.let { previous ->
+                    RecordAction(tv, stringResource(R.string.record_break_undo), enabled = !busy) { change(previous, undoing = true) }
+                }
+                if (ranges.isNotEmpty()) RecordAction(tv, stringResource(R.string.record_break_clear), enabled = !busy) { change(emptyList()) }
+            }
+        }
+        if (expanded || message != null) Text(stringResource(message ?: if (seekable) R.string.record_break_hint else R.string.record_break_seek),
+            color = Color.White, style = VortXTheme.type.label)
+        if (expanded) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (range in ranges) key(range) {
+                RecordAction(tv, stringResource(R.string.record_break_remove, breakStamp(range.start), breakStamp(range.end)),
+                    enabled = !busy) { change(ranges - range) }
             }
         }
     }

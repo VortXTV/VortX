@@ -587,6 +587,10 @@ struct DownloadTripLink: View {
     static let shared = FullscreenPlaybackGate()
     var playerActive = false
 }
+struct LocalMusicLink: View {
+    let viewer: OfflineViewer
+    var body: some View { EmptyView() }
+}
 struct LocalVideoRepairView: View {
     let viewer: OfflineViewer
     var body: some View { EmptyView() }

@@ -210,6 +210,7 @@ internal fun ViewerLayoutControls(tv: Boolean) {
             LayoutNote(stringResource(R.string.viewer_navigation_hint))
         }
         if (failed) LayoutSaveError()
+        PortableSetupButton(viewer, tv)
     }
 }
 

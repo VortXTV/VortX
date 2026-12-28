@@ -3372,6 +3372,7 @@ struct iOSLibraryView: View {
         case watchlist
         case smartCollections
         case seriesMixes
+        case videos(VideoShelfViewer)
         case networkShares   // Network shares (NAS / WebDAV / web folder), saved on this device
     }
 
@@ -3484,6 +3485,14 @@ struct iOSLibraryView: View {
                         iOSLibraryHubCard(title: "Watchlist", subtitle: "Titles bookmarked to watch later", systemImage: "bookmark.fill")
                     }
                     .buttonStyle(.plain)
+                    if let viewer = VideoShelfViewer.current {
+                        NavigationLink(value: LibraryRoute.videos(viewer)) {
+                            iOSLibraryHubCard(title: String(localized: "Videos"),
+                                              subtitle: String(localized: "YouTube videos, channels and playlists saved on this device"),
+                                              systemImage: "play.square.stack")
+                        }
+                        .buttonStyle(.plain)
+                    }
                     if profiles.active?.isKids != true {
                         NavigationLink(value: LibraryRoute.seriesMixes) {
                             iOSLibraryHubCard(title: String(localized: "Series Mixes"),
@@ -3647,6 +3656,7 @@ struct iOSLibraryView: View {
                 case .watchlist: CinemaWatchlist(onOpen: handleTap, onWatch: watchFromQuickView)
                 case .smartCollections: iOSSmartCollectionsView(onOpen: handleTap)
                 case .seriesMixes: SeriesMixLibraryView()
+                case .videos(let viewer): VideoShelfView(viewer: viewer).id(viewer)
                 case .networkShares: iOSNetworkSharesView(onPlay: { downloadPlayer = $0 })
                 }
             }

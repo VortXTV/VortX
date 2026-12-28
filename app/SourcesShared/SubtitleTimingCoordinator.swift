@@ -561,6 +561,24 @@ final class SubtitleTimingCoordinator: ObservableObject {
         lineWorker(list, done)
     }
 
+    /// Read the same timed lines as the picker, only for a still-admitted local file.
+    /// The caller binds playback to this exact mount and reads cues off the main actor.
+    var voiceSource: (key: String, base: SubtitleMountBase, offsetMs: Int64, read: SubtitleTimingCueSource)? {
+        guard waiting == nil, linePicker == nil, earTool == nil, let pick = mounting,
+              pick.viewerData?() != nil, machine.activeMount?.kind == .file,
+              machine.activeMount?.subtitleKey == pick.subtitleKey, let start = machine.toolStart,
+              let original = pick.cues, let read = lineReader(start.base, for: pick) else { return nil }
+        if start.base == .engineCorrected {
+            let verified: SubtitleTimingCueSource = {
+                guard let local = original(), let corrected = read(),
+                      local.elementsEqual(corrected, by: { $0.text == $1.text }) else { return nil }
+                return corrected
+            }
+            return (pick.subtitleKey, start.base, start.tenths * 100, verified)
+        }
+        return (pick.subtitleKey, start.base, start.tenths * 100, read)
+    }
+
     /// The cues of the pick's file on `base`: its own file, the same retimed by a frame ratio, or the engine's
     /// corrected file.
     private func lineReader(_ base: SubtitleMountBase, for current: Mounting) -> SubtitleTimingCueSource? {

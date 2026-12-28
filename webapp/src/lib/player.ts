@@ -64,6 +64,7 @@ import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
 import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput, type SubtitleFileResult } from "./subtitleFile";
 import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, persistentBuffering, startStallClock, type HopFacts } from "./sourceStall";
 import { nearCredits, preparationDue } from "./nextEpisodeTiming";
+import { networkUse } from "./networkUse";
 import { PreparedEpisodeVideo, type EpisodeVideoOffer } from "./preparedEpisodeVideo";
 import { browserOnline } from "./usenetReleaseMemory";
 import type { UsenetRecovery } from "./usenetRecovery";
@@ -826,6 +827,8 @@ async function mountAndLoad(
           !!attachedPicture && vid.src === attachedPicture && (!vid.currentSrc || vid.currentSrc === attachedPicture)
         : vid.src === new URL(url).href && vid.currentSrc === vid.src && vid.duration === Infinity), timeSink);
   }
+  const localTitle = !protectedPlay && !opts.providerBound && !opts.privatePlayback && !channel && !!replayId &&
+      (replayType === "movie" || (replayType === "series" && !!replayEpisode && replayEpisode !== replayId));
   controller = mountControls(host, vid, {
     title,
     dismissAdvisory: () => !!dismissAdvisory?.(),
@@ -841,8 +844,8 @@ async function mountAndLoad(
       suspendNext: () => episodeVideo?.cancel(),
       close: () => { if (controller?.video === vid) close(); },
     } : undefined,
-    scene: !protectedPlay && !opts.providerBound && !opts.privatePlayback && !channel && replayId &&
-      (replayType === "movie" || (replayType === "series" && replayEpisode && replayEpisode !== replayId)) ? {
+    watchTogether: localTitle,
+    scene: localTitle ? {
       identity: [replayType, replayId, replayEpisode ?? replayId, opts.subtitleEpisode?.season ?? null,
         opts.subtitleEpisode?.episode ?? null, file?.identity ?? null, url],
       maySkip: (start, end) => maySkipScene?.(start, end) === true,
@@ -942,6 +945,13 @@ async function mountAndLoad(
       ? () => !dismissLower && episodeAdvance !== "requested" && ownsPlay() ? opts.liveAlternatives?.() ?? [] : []
       : undefined,
     onSelectSubtitle: selectSubtitle,
+    canReadAloud: !protectedPlay && !opts.privatePlayback && !opts.providerBound && !channel &&
+      (replayType === "movie" || replayType === "series") ? track =>
+      ownsPlay() && positioned && credited() && !dismissLower && episodeAdvance !== "requested" &&
+      !nativePlaybackOwned() && item === opts.item && item?.id === replayId && item?.resumeId === replayEpisode &&
+      !host.classList.contains("pl-mini") && manualSubtitle === track && !temporary.borrowedTrack() &&
+      !!ownTrackElements.get(vid)?.some(element => element.track === track && element.readyState !== 3 &&
+        subtitleBlobs.includes(element.src)) : undefined,
     onSeasonPreferencesChanged: season ? () => {
       if (!seasonTrack || !seasonCurrent()) return;
       if (manualSubtitle === seasonTrack && trackSettings().subtitlesMode === "off") selectSubtitle(null);
@@ -1842,7 +1852,7 @@ function wireNextEpisodePreparation(vid: HTMLVideoElement, opts: PlayOptions, ad
     const duration = vid.duration;
     const credits = nearCredits(position, duration);
     if (!credits && (sessionPrepareAsked || !preparationDue(position, duration))) return;
-    if (!admitted()) return;
+    if (!admitted() || networkUse().saving) return;
     sessionCreditsAsked = credits;
     sessionPrepareAsked = true;
     try {

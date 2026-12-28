@@ -58,4 +58,18 @@
     <string name="record_access_error">This recording or action is unavailable. Reopen Recordings to try again.</string>
     <string name="record_rule_padding">%1$d min early · %2$d min late</string>
     <string name="record_library_row">%1$s · %2$d min %3$02d sec · %4$s</string>
+    <string name="record_breaks">Breaks</string>
+    <string name="record_break_hide">Hide breaks</string>
+    <string name="record_break_skip">Skip break</string>
+    <string name="record_break_back">Undo skip</string>
+    <string name="record_break_start">Mark break start</string>
+    <string name="record_break_end">Mark break end</string>
+    <string name="record_break_cancel">Cancel start · %1$s</string>
+    <string name="record_break_undo">Undo edit</string>
+    <string name="record_break_clear">Clear breaks</string>
+    <string name="record_break_remove">Remove %1$s – %2$s</string>
+    <string name="record_break_hint">Mark the start and end as you watch. Skip a break to resume at its end. Saved on this device.</string>
+    <string name="record_break_seek">Breaks need a seekable playback position.</string>
+    <string name="record_break_invalid">Choose a later end without overlapping another break. Up to 64 breaks per recording.</string>
+    <string name="record_break_error">Couldn’t complete the break action. Check playback and device storage.</string>
 </resources>

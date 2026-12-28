@@ -1,7 +1,7 @@
 import Combine
 import SwiftUI
 
-private extension SimpleViewVisit {
+extension SimpleViewVisit {
     @MainActor static func current(_ profiles: ProfileStore, _ account: StremioAccount) -> Self? {
         guard SettingsLayoutViewer.current(profiles, account) != nil,
               let selection = LegacyWatchOwnership.captureApplicationEpoch(),
@@ -201,6 +201,7 @@ private struct SimpleViewEditor: View {
                         .font(.subheadline).foregroundStyle(Theme.Palette.textSecondary)
                     preview
                     appearance
+                    PortableSetupButton(owner: owner)
                     if failed { Text("Settings changed. Please try again.") }
                 }
                 .fixedSize(horizontal: false, vertical: true)

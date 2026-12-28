@@ -1972,6 +1972,24 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
              loadToken: loadToken)
     }
 
+    private func preparePreviewOutput(for item: AVPlayerItem) -> AVPlayerItemVideoOutput {
+        #if os(tvOS)
+        // Let native Dolby Vision negotiate its display before attaching a wide-colour preview tap.
+        if contentIsDolbyVision && !isRemuxMounted {
+            item.appliesPerFrameHDRDisplayMetadata = true
+            return AVPlayerItemVideoOutput(outputSettings: [
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                AVVideoAllowWideColorKey: true
+            ])
+        }
+        #endif
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+        ])
+        item.add(output)
+        return output
+    }
+
     /// Common attachment tail for direct, prepared, legacy and newly constructed local assets.
     private func finishLoadAsset(_ newAsset: AVURLAsset,
                                  url: URL, headers: [String: String]?, live: Bool,
@@ -1994,26 +2012,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     mount: forwardBufferMount,
                     hasProducedFirstFrame: false)
         }
-        // Attach a pull-model frame tap for previews. A native tvOS Dolby Vision item must
-        // negotiate its display format without an additional 8-bit SDR output at startup.
-        #if os(tvOS)
-        let deferPreview = contentIsDolbyVision && !isRemuxMounted
-        #else
-        let deferPreview = false
-        #endif
-        let output = deferPreview
-            ? AVPlayerItemVideoOutput(outputSettings: [
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-                AVVideoAllowWideColorKey: true
-            ])
-            : AVPlayerItemVideoOutput(pixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-            ])
-        if deferPreview {
-            newItem.appliesPerFrameHDRDisplayMetadata = true
-        } else {
-            newItem.add(output)
-        }
+        let output = preparePreviewOutput(for: newItem)
         #if os(tvOS)
         // TRUE DOLBY VISION: switch the panel into DV mode BEFORE the item is attached (Apple Tech Talk 503:
         // "perform this switch before assigning the AVPlayerItem"; current tvOS can even reject mismatched

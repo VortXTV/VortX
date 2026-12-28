@@ -766,6 +766,8 @@ fun PlaybackSettingsScreen(
                 )
             }
 
+            if (trackStore.canEditPriorities) NetworkUseSettings(tv) { trackStore.canEditPriorities }
+
             SettingsSection(
                 title = "Trailers",
                 footer = "Sound and trailer choices apply to automatic previews for this profile on this device. " +

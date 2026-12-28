@@ -12,7 +12,15 @@ import com.vortx.android.profile.ProfileStore
 internal fun viewerLayoutKey(viewer: String) = "settings.layout.v1.$viewer"
 internal val LocalViewerLayout = compositionLocalOf<ViewerLayoutState?> { null }
 
-internal class ViewerLayoutState(private val session: ViewerLayoutSession) {
+internal class ViewerLayoutState(private val session: ViewerLayoutSession, val permitsSetup: Boolean = false) {
+    fun current(expected: ViewerLayout) = permitsSetup && session.read() == expected
+
+    fun saveSetup(before: ViewerLayout, next: ViewerLayout): Boolean = try {
+        current(before) && save(before, next) && current(next)
+    } catch (_: RuntimeException) {
+        false
+    }
+
     var value by mutableStateOf(session.read() ?: ViewerLayout())
         private set
 
@@ -54,7 +62,7 @@ internal fun rememberViewerLayout(): ViewerLayoutState? {
             },
         )
     }
-    val state = remember(session) { ViewerLayoutState(session) }
+    val state = remember(session) { ViewerLayoutState(session, viewer.personal) }
     DisposableEffect(session) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, changed ->
             if (changed == null || changed == key) state.refresh()

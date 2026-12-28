@@ -15,6 +15,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -1282,6 +1283,14 @@ fun VortXApp(
             val preloadPolicy = remember(historyIdentity, advanceVm) { NextEpisodePreloadPolicy() }
             val preloadScope = rememberCoroutineScope()
             val preloadTaskOwner = remember(historyIdentity, advanceVm) { NextEpisodePreloadTaskOwner(preloadScope) { android.os.SystemClock.elapsedRealtime() } }
+            LaunchedEffect(preloadTaskOwner, app) {
+                app?.networkUse?.state?.collect { use ->
+                    if (use.saving) {
+                        preloadTaskOwner.pauseSpeculation(preloadPolicy)
+                        advanceVm?.pauseNextVideoRead()
+                    }
+                }
+            }
             DisposableEffect(historyIdentity, advanceVm) {
                 onDispose {
                     advanceVm?.stopNextVideo()
@@ -1338,7 +1347,7 @@ fun VortXApp(
                     }
                 }
             }
-            Box {
+            PlayerRouteLayer {
                 val queueMount = remember(playable) { pendingQueueToken?.takeIf { pendingQueueAccepted && it.ownsMount(playable) } }
                 com.vortx.android.ui.episodes.BindEpisodeAdvance(advanceVm, partyRoom,
                     queueMount != null || !visibleQueueState?.entries.isNullOrEmpty(), historyIdentity.playable.watchPartyVideoId)
@@ -2985,6 +2994,13 @@ private fun CinemaCompactNavigation(
             }
         }
     }
+}
+
+// Keep the player and its handoff callbacks in a separate Compose method. Inlining this Box
+// into the entire phone router made D8 reuse the binge counter register for a Playable.
+@Composable
+private fun PlayerRouteLayer(content: @Composable BoxScope.() -> Unit) {
+    Box(content = content)
 }
 
 /// The bad-source ladder's in-flight affordance: a dimmed frame + spinner while the next ranked source

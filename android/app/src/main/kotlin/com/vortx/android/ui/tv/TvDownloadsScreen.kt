@@ -139,7 +139,7 @@ fun TvDownloadsScreen(
             if (library == null) {
                 TvEmpty(com.vortx.android.downloads.DOWNLOADS_PROFILE_NOTICE)
             } else if (offline) {
-                OfflineHome(planner, true, { !showLinkSheet && offline }, openPublic, privatePlay,
+                OfflineHome(planner, true, { !showLinkSheet && offline }, openPublic, privatePlay, partyRoom = partyRoom,
                     manage = { offline = false }, modifier = Modifier.padding(horizontal = TvDimens.edge))
             } else if (records.isEmpty()) {
                 Column(Modifier.padding(horizontal = TvDimens.edge)) {

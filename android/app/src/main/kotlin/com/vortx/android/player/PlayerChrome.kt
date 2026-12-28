@@ -255,6 +255,7 @@ internal fun PlayerChrome(
     subtitleStyle: SubtitleStyle,
     captionSettings: CaptionSettings,
     captionReading: CaptionReadingSession? = null,
+    captionVoiceSource: CaptionVoiceSource? = null,
     adjustment: PlayerAdjustment? = null,
     onChangeSubtitleStyle: (SubtitleStyle) -> Unit,
     audioDelayAvailable: Boolean,
@@ -547,6 +548,14 @@ internal fun PlayerChrome(
     val cueFile = if (captionReading != null && captionSettings.personal && playable.privateSession == null &&
         !playable.isLive && !playable.isTrailer && subtitleTiming.externalActive && !state.hasError && !state.hasEnded)
         ownSubtitleFiles.singleOrNull { it.localInput != null && subtitleTiming.isActive(it.subtitleKey) } else null
+    val originalChoice = if (subtitleTiming.companionOffsetMs != null && cueFile?.localInput?.encoding != null)
+        captionReading?.captionChoice?.invoke() else null
+    val captionTranslation = remember(cueFile, captionReading, subtitleTiming.ratio, state.seekLoad, originalChoice) {
+        if (captionReading != null && cueFile != null && originalChoice != null)
+            CaptionTranslation(cueFile, captionReading, subtitleTiming.ratio, originalChoice) else null
+    }
+    val captionVoice = rememberCaptionVoice(captionVoiceSource, cueFile, captionReading, subtitleTiming, openSheet,
+        playerMuted, playerVolume, speed)
     val subtitleSettingsCopy = SubtitleSettingsCopy(
         timing = stringResource(R.string.subtitle_timing_h_timing),
         style = stringResource(R.string.player_subtitle_style),
@@ -630,7 +639,8 @@ internal fun PlayerChrome(
     Box(modifier = modifier.playerSheetBackKeys(page.takeIf { openSheet != ControlSheet.NONE })) {
         if (captionReading != null && openSheet == ControlSheet.NONE && secondarySubtitleId < 0 &&
             !state.seekPending && subtitleTiming.ear == null) {
-            CaptionReadingOverlay(captionReading, subtitleStyle.forOrientation(captionPortrait(isTvPlayer)), isTvPlayer, controlsVisible)
+            CaptionReadingOverlay(captionReading, subtitleStyle.forOrientation(captionPortrait(isTvPlayer)), isTvPlayer,
+                controlsVisible, captionTranslation, subtitleTiming.companionOffsetMs)
         }
         // Title and time use local shadows. Reserve the extra gradient for increased contrast.
         // Gated (with the transport bar below) on [controlsVisible]: this pair is what auto-hides.
@@ -1205,6 +1215,9 @@ internal fun PlayerChrome(
                             dismissOnPick = false, opens = ControlSheet.AUDIO))
                     }
                     if (cueFile != null) add(context.cuePreviewOption(cueFile))
+                    if (captionTranslation != null) add(SheetOption(context.getString(R.string.caption_translate),
+                        captionTranslation.active != null, showChevron = true, dismissOnPick = false,
+                        opens = ControlSheet.CAPTION_TRANSLATION))
                     if (!subtitleTiming.externalActive) state.subtitleTracks.singleOrNull {
                         it.selected && (!dualActive || it.id == primarySubtitleId)
                     }?.let { track -> add(context.subtitleInspectionOption(track, subtitleTiming)) }
@@ -1285,6 +1298,14 @@ internal fun PlayerChrome(
                     } else if (isTvPlayer) {
                         add(SheetOption(subtitleTimingStrings.ownFilesTv, false, enabled = false, isStatus = true))
                     }
+                    if (captionVoice != null) {
+                        val active = captionVoice.active
+                        if (active == null) add(SheetOption(context.getString(R.string.caption_voice_read), false,
+                            detail = context.getString(R.string.caption_voice_summary), showChevron = true,
+                            dismissOnPick = false, opens = ControlSheet.CAPTION_VOICE))
+                        else add(SheetOption(context.getString(R.string.caption_voice_stop), false,
+                            detail = active.locale.displayName, onPick = captionVoice.stop))
+                    }
                     if (captionReading != null) {
                         add(SheetOption(context.getString(R.string.reading_title), false, showChevron = true,
                             detail = context.getString(R.string.reading_summary), dismissOnPick = false,
@@ -1331,6 +1352,19 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.CAPTION_VOICE -> key(page) {
+                val original = remember { captionVoice }
+                if (original == null || original !== captionVoice) {
+                    LaunchedEffect(page) { controlSheet.back(page) }
+                } else ControlSelectionSheet(
+                    title = stringResource(R.string.caption_voice_read),
+                    options = original.voices.map { voice ->
+                        SheetOption(voice.locale.displayName, original.active == voice, detail = voice.name,
+                            isChoice = true, onPick = { original.choose(voice) })
+                    },
+                    emberAccent = emberAccent, onDismiss = { openSheet = ControlSheet.NONE },
+                )
+            }
             ControlSheet.READING -> if (captionReading == null) {
                 LaunchedEffect(Unit) { if (openSheet == ControlSheet.READING) openSheet = ControlSheet.NONE }
             } else key(captionReading, controlSheet.page) {
@@ -1398,6 +1432,20 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.CAPTION_TRANSLATION -> key(page) {
+                val original = remember { captionTranslation }
+                if (original == null || original !== captionTranslation) {
+                    LaunchedEffect(page) { controlSheet.back(page) }
+                } else ControlSelectionSheet(
+                    context.getString(R.string.caption_translate),
+                    translationRows(original, controlSheet, secondarySubtitleId >= 0, ownSubtitleFiles) {
+                        if (controlSheet.page === page) {
+                            onSelectSubtitle(null)
+                            controlSheet.back(page)
+                        }
+                    }, emberAccent, onDismiss = stepBack,
+                )
+            }
             ControlSheet.CUE_PREVIEW -> key(page) {
                 val original = remember { cueFile }
                 val viewer = remember { captionReading }

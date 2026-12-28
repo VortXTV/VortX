@@ -3,6 +3,7 @@ import { mountUpNext } from "./upNextView";
 import type { UpNext } from "./upNext";
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountVideoReplay, type ReplaySource } from "./videoReplay";
+import { mountWatchTogether } from "./watchTogether";
 import { showPostPlay } from "./postPlayView";
 import { mountPlayerBrowser } from "./playerBrowseView";
 import { mountActionBar, playerPanelBack, type Shortcut } from "./playerActions";
@@ -43,9 +44,11 @@ import { autoSkipKindSetting } from "./autoSkipKinds";
 import { showSkipPrompt, titleSkipDelay, type TitleSkips, type TitleSkipTarget } from "./titleSkip";
 import { mountTitleSkips } from "./titleSkipMenu";
 import { captionEditor, captionRows, sample, wireCaptionPreview } from "./captionStyle";
-import { maskSceneText, mountSceneCare, sceneMuted } from "./sceneCare";
+import { maskSceneText, mountSceneCare, sceneCaptionsMasked, sceneMuted } from "./sceneCare";
 import { mountCaptions } from "./captionRenderer";
 import { mountReading } from "./captionReading";
+import { mountCaptionTranslation } from "./captionTranslationMenu";
+import { mountCaptionVoice } from "./captionVoice";
 import { mountCuePreview } from "./cuePreview";
 import { pickedSubtitle } from "./subtitleFile";
 import { trackLanguage } from "./subtitleLanguageFilter";
@@ -150,6 +153,7 @@ export interface PlayerControlsCtx {
   display?: PlayerDisplay;
   dismissAdvisory?: () => boolean;
   replay?: ReplaySource;
+  watchTogether?: boolean;
   scene?: { identity: readonly (string | number | null)[]; maySkip(start: number, end: number): boolean };
   privatePlayback?: boolean;
   protectedPlayback?: boolean;
@@ -208,6 +212,8 @@ export interface PlayerControlsCtx {
     }>;
   };
   onRemoveSubtitle?: (track: TextTrack) => boolean;
+  /** The exact manually selected local track is still owned by the current player. */
+  canReadAloud?: (track: TextTrack) => boolean;
   /** The subtitle timing for the Timing group: the machine, its status line and the app file it times. */
   timing?: () => TimingSnapshot | null;
   /** Ask for a timing change from the Timing group or a tool; false when nothing changed. */
@@ -1141,6 +1147,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const linked = () => ctx.live && ownsVideo() ? ctx.liveAlternatives?.() ?? [] : [];
   // Only the currently open surface owns a route back. A dismissal, selection or replacement drops it.
   let menuBack: (() => void) | undefined;
+  let together: ReturnType<typeof mountWatchTogether> | undefined;
   let seasonDialog: ReturnType<typeof openSeasonFiles>;
   let cuePreview: ReturnType<typeof mountCuePreview>;
   const dropPreview = () => { cuePreview?.dispose(); cuePreview = undefined; };
@@ -1152,6 +1159,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     seasonDialog?.dispose();
     info?.dismiss(false);
     titleSkips?.close();
+    together?.close();
     settingsMenu.hidden = true;
     actions.panel.hidden = true;
     actions.more.setAttribute("aria-expanded", "false");
@@ -1168,7 +1176,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const wasOpen = openMenu !== null;
     openMenu = null;
     dropPreview();
+    translation?.close();
     timing.menuClosed();
+    captionVoice?.close();
     reading?.close();
     if (restore) actions.more.focus();
     if (wasOpen) show();
@@ -1414,6 +1424,32 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       !protectedCues && !video.mediaKeys && !video.srcObject && !video.error && !video.ended && !repairRetired &&
       !document.hidden && !sourceRetired && ownsVideo() && cueOwner?.current() ? file : undefined;
   }
+  const translation = cueOwner && reading ? mountCaptionTranslation(subsMenu, {
+    pick: () => {
+      if (!reading.localOutput() || sceneCaptionsMasked(video) ||
+          (video as HTMLVideoElement & { webkitCurrentPlaybackTargetIsWireless?: boolean }).webkitCurrentPlaybackTargetIsWireless) return;
+      const snapshot = timingSnapshot(), file = localCues(snapshot), track = snapshot?.active?.track;
+      if (!file || !track || !snapshot || pickedSubtitle(file)?.issue !== "") return;
+      const { phase } = snapshot.state;
+      return { file, track, source: video.src + "\n" + video.currentSrc,
+        hand: phase.kind === "hand" ? phase.handSeconds : 0,
+        ratio: phase.kind === "hand" && phase.ratioId ? frameRatioById(phase.ratioId) : null };
+    },
+    available: reading.translationAvailable, display: reading.displayTranslation,
+    mask: text => maskSceneText(video, text),
+    clearOriginal: track => {
+      if (timingSnapshot()?.active?.track !== track) return false;
+      ctx.onSelectSubtitle(null);
+      return track.mode !== "showing";
+    },
+    refresh: () => { if (!disposed && openMenu === "subs") buildSubsMenu(); },
+  }) : undefined;
+  const captionVoice = cueOwner && ctx.canReadAloud && !protectedCues ? mountCaptionVoice(video, subsMenu, () => {
+    const snapshot = timingSnapshot(), track = snapshot?.active?.track, file = localCues(snapshot);
+    return track && file && ctx.canReadAloud?.(track) ? { track, file } : undefined;
+  }, text => maskSceneText(video, text), () => {
+    if (!disposed && openMenu === "subs") buildSubsMenu();
+  }, text => showTimingNotice(text)) : undefined;
   function closePreview() {
     dropPreview();
     if (openMenu !== "subs" || disposed) return;
@@ -1449,7 +1485,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const lostPreview = !!cuePreview;
     dropPreview();
     const focused = focusedItem(subsMenu);
-    const panel = reading?.panel();
+    const panel = translation?.panel() || reading?.panel();
     if (panel) {
       subsMenu.innerHTML = panel;
       refocus(subsMenu, focused);
@@ -1551,7 +1587,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       (reading?.launcher() || explanation(reading || video.mediaKeys ?
         "Second captions are unavailable for protected video. Use the main subtitle track." :
         "Second captions are unavailable for this profile. Use the main subtitle track.")) +
-      legacy + preview + timing.groupMarkup(anyShowing) +
+      legacy + preview + (own ? translation?.launcher() ?? "" : "") + timing.groupMarkup(anyShowing) + (captionVoice?.markup() ?? "") +
       (ctx.privatePlayback ? explanation("Private playback uses your saved subtitle style. Timing changes stay in this player.") :
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
@@ -1591,6 +1627,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     restoreFocus: () => subtitleInvoker().focus(),
   });
   const trackChanged = () => {
+    translation?.sync();
+    captionVoice?.refresh();
     reading?.admission();
     if (disposed || (!repair && openMenu !== "subs")) return;
     timing.sync();
@@ -1603,16 +1641,25 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     clearRepair();
     trackChanged();
   };
-  onMedia("vortx:scene-mask", () => { if (cuePreview) closePreview(); });
-  const hidePreview = () => { if (cuePreview && document.hidden) closePreview(); };
+  onMedia("vortx:scene-mask", () => { translation?.clear(); if (cuePreview) closePreview(); else trackChanged(); });
+  for (const event of ["enterpictureinpicture", "leavepictureinpicture", "webkitbeginfullscreen",
+    "webkitendfullscreen", "webkitcurrentplaybacktargetiswirelesschanged"]) onMedia(event, trackChanged);
+  const hidePreview = () => {
+    if (document.hidden) {
+      translation?.clear();
+      if (cuePreview) closePreview();
+    } else if (openMenu === "subs") buildSubsMenu();
+  };
   document.addEventListener("visibilitychange", hidePreview);
   for (const event of ["encrypted", "waitingforkey", "webkitneedkey"]) onMedia(event, () => {
     protectedCues = true;
     trackChanged();
   });
   for (const event of ["emptied", "loadstart", "durationchange", "error", "ended"]) onMedia(event, () => {
+    translation?.clear();
     if (event !== "error" && event !== "ended") timing.clearMatches();
     if (cuePreview) closePreview();
+    else if (openMenu === "subs") buildSubsMenu();
   });
   const offRepair = onSessionAuthority(retireRepair);
   window.addEventListener?.("vortx:profile-changed", retireRepair);
@@ -1633,6 +1680,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       (quick && !quick.closest("[hidden], [disabled]") ? quick : actions.more).focus();
     });
     scenes?.refresh();
+    together?.refresh();
     titleSkips?.refresh();
     replay?.refresh();
     actions.more.setAttribute("aria-expanded", "true");
@@ -1718,7 +1766,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!menu || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return false;
     if (e.target instanceof HTMLElement && typeof e.target.matches === "function" && e.target.matches("input[type=range]") && !e.target.hasAttribute("data-picture")) return false;
     const direction = e.key === "ArrowDown" ? 1 : -1;
-    const items = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled]), input[data-scene], input[data-picture]")).filter(item => !item.closest("[hidden]"));
+    const items = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled]), input[data-scene], input[data-together], input[data-picture]")).filter(item => !item.closest("[hidden]"));
     if (items.length === 0) return false;
     const at = items.findIndex((item) => item === document.activeElement);
     const next = at < 0 ? (direction > 0 ? 0 : items.length - 1) : at + direction;
@@ -1776,11 +1824,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       closeMenus(false);
       return true;
     }
+    if (openMenu === "subs" && translation?.back()) return true;
     if (openMenu === "subs" && cuePreview) { closePreview(); return true; }
     if (openMenu === "subs" && reading?.back()) return true;
+    if (openMenu === "subs" && captionVoice?.back()) return true;
     if (timing.escape()) return true;
     if (!openMenu) return dismissUpcoming("back") || cancelCountdown() || !!ctx.dismissAdvisory?.();
-    if (actions.dismissEditor() || titleSkips?.back()) return true;
+    if (actions.dismissEditor() || titleSkips?.back() || together?.back()) return true;
     const back = menuBack;
     closeMenus(false);
     back?.();
@@ -1802,7 +1852,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       }
       return;
     }
-    const field = e.target instanceof HTMLElement && e.target.matches("input[data-scene]") &&
+    const field = e.target instanceof HTMLElement && e.target.matches("input[data-scene], input[data-together]") &&
       !e.isComposing && ["ArrowUp", "ArrowDown", "Escape"].includes(e.key) && settingsMenu.contains(e.target);
     if (editingKey(e) && !field) return;
     if (panelOpen() && playerPanelBack(e)) {
@@ -1920,6 +1970,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         e.target instanceof HTMLElement && settingsMenu.contains(e.target) &&
         (e.target.id === "pl-offline" || e.target.dataset.action?.startsWith("player-moment-") || e.target.dataset.action === "player-live-alternative" ||
           e.target.dataset.action === "player-recording" || e.target.hasAttribute("data-replay") || e.target.hasAttribute("data-scene") ||
+          e.target.hasAttribute("data-together") ||
           e.target.hasAttribute("data-title-skip"))) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -2014,12 +2065,16 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       buildSettingsMenu();
     } else if (action === "player-night") {
       if (openMenu === "settings" && settingsMenu.contains(btn) && canReturn() && volumeControl.available()) sound.choose(value);
+    } else if (action === "player-caption-voice") {
+      if (openMenu === "subs" && !subsMenu.hidden && subsMenu.contains(btn) && canReturn()) captionVoice?.click(value);
     } else if (action === "player-audio") {
       if (disposed || document.hidden || openMenu !== "settings" || !settingsMenu.contains(btn) || !ownsVideo()) return;
       audioChoices[Number(value)]?.();
       buildSettingsMenu();
     } else if (action === "player-speed") {
       if (openMenu === "settings" && settingsMenu.contains(btn) && !btn.hasAttribute("disabled")) chooseSpeed(value);
+    } else if (action === "player-translate") {
+      if (openMenu === "subs" && !subsMenu.hidden && subsMenu.contains(btn) && !cuePreview) translation?.click(value);
     } else if (action === "player-cue-preview") {
       if (openMenu === "subs" && !subsMenu.hidden && subsMenu.contains(btn) && !cuePreview) openPreview();
     } else if (action === "player-reading") {
@@ -2424,7 +2479,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
   }
   const routeSound = () => sound.current() ? sound.refresh() : refreshSound();
-  const zoomOutput = observeOutput(video, () => { postPlay?.dismiss(); resetZoom(); tuning?.reset(); replay?.refresh(); refreshStationOutput(); routeSound(); mini?.refresh(); });
+  const zoomOutput = observeOutput(video, () => { trackChanged(); postPlay?.dismiss(); resetZoom(); tuning?.reset(); replay?.refresh(); together?.refresh(); refreshStationOutput(); routeSound(); mini?.refresh(); });
   onMedia("webkitcurrentplaybacktargetiswirelesschanged", routeSound);
   onMedia("loadedmetadata", sound.refresh);
   onMedia("play", sound.refresh);
@@ -2436,6 +2491,59 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       (video.duration > NEAR_CREDITS_REMAINING_SECONDS && nearCredits(video.currentTime, video.duration)) ||
       skipSegments.some(s => s.kind === "credits" && video.currentTime >= s.start && video.currentTime < s.end)),
     () => { closeMenus(); actions.more.focus(); }, flash) : undefined;
+  if (ctx.watchTogether && ctx.replay && actionViewer && !ctx.live && !ctx.privatePlayback && !ctx.protectedPlayback) {
+    const seekable = (ms: number) => {
+      try {
+        const ranges = video.seekable;
+        if (!ranges.length || ranges.start(0) > 0.25) return false;
+        for (let i = 0; i < ranges.length; i++) {
+          if (ranges.start(i) <= ms / 1000 && ranges.end(i) >= ms / 1000) return true;
+        }
+      } catch { /* A range can disappear during a source change. */ }
+      return false;
+    };
+    let finishMatch: (() => void) | undefined;
+    onMedia("seeked", () => finishMatch?.());
+    together = mountWatchTogether(settingsMenu, {
+      current: () => !replayRetired && !protectedCues && !sourceRetired && ownsVideo() && actionViewer.current() &&
+        openMenu === "settings" && actions.panel.hidden && !stillWatching.isPrompting() && !mini?.active() &&
+        !info && !problem?.panel() && !browser?.panel() && zoomOutput.local() && !document.pictureInPictureElement &&
+        onDemand() && !!ctx.replay?.current() && !video.mediaKeys && !video.srcObject && !video.error && !video.ended &&
+        video.videoWidth > 0 && Number.isFinite(video.currentTime) && video.currentTime >= 0 && video.currentTime < video.duration &&
+        seekable(Math.round(video.currentTime * 1000)),
+      read: () => video.seeking || video.readyState < 2 || video.playbackRate !== 1 || replay?.busy() ||
+        previewTime !== null || scrubPointer !== null || pinch ? null : {
+          positionMs: Math.round(video.currentTime * 1000), durationMs: Math.round(video.duration * 1000), paused: video.paused,
+        },
+      seekable,
+      seek(target) {
+        if (!video.paused || video.seeking || !seekable(target)) return false;
+        video.currentTime = target / 1000;
+        if (!video.seeking) return true;
+        // A browser can accept the write before the final frame is known.
+        return new Promise<boolean>(resolve => {
+          const done = () => {
+            if (finishMatch !== done) return;
+            finishMatch = undefined;
+            window.clearTimeout(deadline);
+            resolve(!video.seeking);
+          };
+          const deadline = window.setTimeout(done, 2500);
+          finishMatch = done;
+        });
+      },
+      cancelSeekCheck() { finishMatch?.(); },
+      async pause(hold) {
+        if (hold) video.pause();
+        else await video.play();
+      },
+      finish() { closeMenus(); actions.more.focus(); },
+    });
+    for (const event of ["play", "seeking", "ratechange", "waiting", "durationchange"]) onMedia(event, together.mediaChanged);
+    for (const event of ["progress", "loadeddata", "seeked", "durationchange", "ended", "error", "encrypted",
+      "enterpictureinpicture", "leavepictureinpicture"]) onMedia(event, together.refresh);
+    for (const event of ["emptied", "loadstart"]) onMedia(event, together.close);
+  }
   const refreshReplay = (event: Event) => replay?.refresh(event.type);
   const replayTrackEvents = ["change", "addtrack", "removetrack"];
   if (replay) {
@@ -2860,6 +2968,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // A temporary viewer can still change speed. Repeat and borrowed captions belong
     // to the original play, even if a second notification switches straight back.
     replayRetired = true;
+    together?.dispose();
     upcoming?.clear();
     if (sceneBadge) { sceneBadge.hidden = true; setText(sceneBadge, ""); }
     if (introPromptSeconds && !readSkip()) {
@@ -2963,7 +3072,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (postPlay) return postPlay.root;
     if (stillDialog && !stillDialog.hidden) return stillDialog;
     if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]') &&
-        !document.activeElement?.matches("input[data-scene]") && !browser?.panel()?.contains(document.activeElement)) return null;
+        !document.activeElement?.matches("input[data-scene], input[data-together]") && !browser?.panel()?.contains(document.activeElement)) return null;
     if (problem?.panel()) return problem.panel()!;
     if (info) return info.panel;
     if (!actions.panel.hidden) return actions.panel;
@@ -2972,7 +3081,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (openMenu === "station" && stationRoot) return stationRoot;
     return openMenu === "subs" ? subsMenu : openMenu === "settings" ? settingsMenu : stage;
   };
-  const gamepadButtons = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input[data-scene], input[data-picture]")).filter(btn =>
+  const gamepadButtons = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input[data-scene], input[data-together], input[data-picture]")).filter(btn =>
     !btn.disabled && !btn.hasAttribute("disabled") && !btn.closest("[hidden]") &&
     !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,[data-action="player-subtitle-file"]') &&
     (onDemand() || !btn.matches("#pl-ff,#pl-rew,#pl-next")) && btn.getBoundingClientRect().width > 0);
@@ -3157,6 +3266,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (openMenu === "settings") buildSettingsMenu();
     },
     refreshSubtitles() {
+      translation?.sync();
+      captionVoice?.refresh();
       replay?.refresh();
       timing.sync();
       renderer.refresh();
@@ -3181,6 +3292,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     dismissSurface,
     setTimingStatus(text: string) {
+      translation?.sync();
       timing.setStatus(text);
       reading?.refresh();
     },
@@ -3255,6 +3367,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       titleSkips?.dispose();
       scenes?.dispose();
       replay?.dispose();
+      together?.dispose();
       document.removeEventListener("visibilitychange", refreshReplay);
       for (const event of replayTrackEvents) video.textTracks?.removeEventListener?.(event, refreshReplay);
       zoomOutput.dispose();
@@ -3276,6 +3389,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       frameSave?.dispose();
       stopOffline?.();
       renderer.dispose();
+      translation?.clear();
+      captionVoice?.dispose();
       reading?.dispose();
       window.removeEventListener?.("vortx:addons-changed", checkSource);
       window.removeEventListener?.("vortx:profile-changed", checkSource);

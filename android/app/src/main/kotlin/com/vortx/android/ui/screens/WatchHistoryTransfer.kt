@@ -50,7 +50,7 @@ internal fun WatchHistoryTransferScreen(repo: CatalogRepository, modifier: Modif
 // old result or silently move somebody else's history across profiles. Never save file data in a Bundle.
 private sealed interface HistoryResult
 private sealed interface HistoryPicker : HistoryResult {
-    class Import : HistoryPicker
+    class Import(val trakt: Boolean = false) : HistoryPicker
     class Export(val format: Format, val file: NativeHistoryTransfer.Export) : HistoryPicker
 }
 private class HistoryReview(val batch: NativeHistoryTransfer.Preview) : HistoryResult
@@ -150,12 +150,16 @@ private fun HistoryControls(repo: CatalogRepository, blocked: Boolean, onBusy: (
     SettingsSection(
         title = "Watch history",
         footer = "Transfer this profile's watched titles and progress without linking a service. " +
-            "Files are readable by anyone you share them with. If profile sync is on, imported history can sync too.",
+            "Files are readable by anyone you share them with. Imported history reaches other devices only if this profile uploads changes.",
     ) {
         LibraryActionRow("Export CSV", "Open in a spreadsheet.", enabled) { startExport(Format.CSV) }
         LibraryActionRow("Export JSON", "Save a VortX history file.", enabled) { startExport(Format.JSON) }
         LibraryActionRow("Import watch history", "Review a VortX CSV or JSON file before merging.", enabled) {
             perform("Could not start import.") { HistoryPicker.Import() }
+        }
+        LibraryActionRow("Import Trakt history", "Choose downloaded JSON with completed movies and episodes. " +
+            "Matches use IMDb IDs. No tracker connection is needed.", enabled) {
+            perform("Could not start import.") { HistoryPicker.Import(trakt = true) }
         }
         if (busy && picker == null && preview == null) Text("Preparing history…", modifier = Modifier.padding(VortXTheme.spacing.sm))
         status?.let { Text(it, style = VortXTheme.type.body, modifier = Modifier.padding(VortXTheme.spacing.sm)) }
@@ -165,7 +169,7 @@ private fun HistoryControls(repo: CatalogRepository, blocked: Boolean, onBusy: (
         key(request) {
             HistoryFilePicker(request, onUnavailable = {
                 if (picker === request) {
-                    settle("No file picker is available. Install a compatible file manager or use another device.")
+                    settle("No file picker is available. Try a compatible file manager or import on another device that uploads changes for this profile.")
                 }
             }) { uri ->
                 if (picker !== request) return@HistoryFilePicker
@@ -181,10 +185,12 @@ private fun HistoryControls(repo: CatalogRepository, blocked: Boolean, onBusy: (
                         }
                         HistoryDone("Exported " + request.file.count + " entries. Skipped " + request.file.skipped + ".")
                     }
-                } else {
-                    perform("Could not read this history. Choose a valid VortX CSV or JSON file.") { target ->
-                        val reviewed = checkNotNull(resolver.openInputStream(uri)).use { target.prepareImport(it) }
-                        if (reviewed.count == 0) HistoryDone("No new history. Skipped " + reviewed.skipped + " entries.")
+                } else if (request is HistoryPicker.Import) {
+                    val failure = if (request.trakt) "Could not read this file. Choose a Trakt history JSON array."
+                        else "Could not read this history. Choose a valid VortX CSV or JSON file."
+                    perform(failure) { target ->
+                        val reviewed = checkNotNull(resolver.openInputStream(uri)).use { target.prepareImport(it, request.trakt) }
+                        if (reviewed.count == 0 && !request.trakt) HistoryDone("No new history. Skipped " + reviewed.skipped + " entries.")
                         else HistoryReview(reviewed)
                     }
                 }
@@ -194,16 +200,25 @@ private fun HistoryControls(repo: CatalogRepository, blocked: Boolean, onBusy: (
 
     preview?.let { batch ->
         AlertDialog(
-            title = { Text("Import watch history?") },
+            title = { Text(if (batch.trakt) "Review Trakt history" else "Import watch history?") },
             text = {
-                Text("Add " + batch.completed + " completed and " + (batch.count - batch.completed) +
-                    " in progress to this profile. Skip " + batch.skipped +
-                    " duplicate or older entries. Your saved library stays unchanged.")
+                if (batch.trakt) {
+                    Text(batch.count.toString() + " eligible movies or episodes" +
+                        "\n" + batch.entries.sumOf { it.timesWatched } + " completed plays" +
+                        "\n" + batch.duplicates + " duplicate plays" +
+                        "\n" + batch.unavailable + " unavailable records" +
+                        "\n" + batch.unchanged + " with the same or newer progress" +
+                        "\n\nYour saved library stays unchanged.", modifier = Modifier.verticalScroll(rememberScrollState()))
+                } else {
+                    Text("Add " + batch.completed + " completed and " + (batch.count - batch.completed) +
+                        " in progress to this profile. Skip " + batch.skipped +
+                        " duplicate or older entries. Your saved library stays unchanged.")
+                }
             },
             onDismissRequest = { settle(null) },
             dismissButton = { TextButton(onClick = { settle(null) }) { Text("Cancel") } },
             confirmButton = {
-                TextButton(onClick = {
+                if (batch.count > 0) TextButton(onClick = {
                     if (preview !== batch) return@TextButton
                     preview = null
                     perform("History could not be saved. Review the file again before retrying.") { target ->
@@ -233,7 +248,8 @@ private fun HistoryFilePicker(request: HistoryPicker, onUnavailable: () -> Unit,
     } else {
         val opener = rememberLauncherForActivityResult(CheckedOpenDocument(), onResult)
         val action: () -> Unit = {
-            opener.launch(watchHistoryImportTypes())
+            opener.launch(if (request is HistoryPicker.Import && request.trakt)
+                arrayOf(Format.JSON.mime, "text/plain", "application/octet-stream") else watchHistoryImportTypes())
         }
         action
     }

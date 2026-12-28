@@ -286,6 +286,7 @@ fun TvShell(
                     if (mergeHomeDiscover && homeBrowseSelected && !hiddenTabs.hideDiscover) {
                         TvDiscoverScreen(viewModel<DiscoverViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), signedIn = signedIn, reselectSignal = reselectSignal)
                     } else HomeWithPinnedFolders(tv = true, onPlay = onPlayDownloaded) {
+                        TvFavouriteAppsRow()
                         TvHomeScreen(viewModel<HomeViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), reselectSignal = reselectSignal,
                             liveRow = com.vortx.android.ui.components.rememberLiveHomeRow(
                                 factory, !hiddenTabs.hideLive, tv = true, open = onLiveItem),

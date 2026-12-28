@@ -91,7 +91,18 @@ final class ConnectivityMonitor: ObservableObject {
     /// current truth rather than the 2-second-old one. Main-thread only.
     private var lastRawOffline = false
 
-    private init() {}
+    private static let networkModeKey = "vortx.networkUse.v1"
+    @Published private(set) var networkUse: NetworkUse
+
+    private init() {
+        networkUse = NetworkUse(mode: .init(stored: UserDefaults.standard.string(forKey: Self.networkModeKey)))
+    }
+
+    func setNetworkMode(_ mode: NetworkUse.Mode) {
+        guard mode != networkUse.mode else { return }
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.networkModeKey)
+        networkUse.mode = mode
+    }
 
     /// Start watching. Called once from each app's `@main` init (main thread); later calls no-op.
     func start() {
@@ -101,7 +112,14 @@ final class ConnectivityMonitor: ObservableObject {
             let offline = path.status != .satisfied
             if offline { sourceRetryPathEpoch.withLock { $0 &+= 1 } }
             VXLocalLANAddress.update(from: path)
-            DispatchQueue.main.async { self?.apply(offline: offline) }
+            // Cost changes matter even when the offline banner never moves.
+            let cost = NetworkUse.Cost(online: !offline, constrained: path.isConstrained,
+                                       expensive: path.isExpensive, cellular: path.usesInterfaceType(.cellular))
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if networkUse.cost != cost { networkUse.cost = cost }
+                apply(offline: offline)
+            }
         }
         monitor.start(queue: queue)
     }

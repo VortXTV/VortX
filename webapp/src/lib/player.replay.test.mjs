@@ -1317,3 +1317,196 @@ test("Subtitles on rewind never extends a forced mute track after the sound retu
   video.muted = false; ui.event("volumechange");
   assert.equal(forced.mode, "disabled");
 });
+
+function localTogether(ui, t) {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const get = id => ui.find('[data-together="' + id + '"]');
+  const press = async key => {
+    const button = get(key);
+    assert.ok(button && !button.closest("[hidden]") && !button.disabled, "available in-person action " + key);
+    button.focus();
+    button.click();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const tick = async (step = 1000) => {
+    now += step;
+    const job = [...ui.timers.entries()].findLast(([, task]) => task.ms === 1000);
+    assert.ok(job, "the next second is scheduled");
+    ui.timers.delete(job[0]);
+    job[1].fn();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const type = value => {
+    get("time").value = value;
+    get("time").dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  };
+  ui.open();
+  return { get, type, press, tick, status: () => get("status").textContent };
+}
+
+test("in-person matching uses a reviewed, bounded offset and a fresh three-second countdown", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  const local = localTogether(ui, t);
+  const writes = localStorage.writes.length;
+  await local.press("tools");
+  assert.equal(video.paused, false, "opening the guide does not pause");
+  assert.match(local.get("tools").textContent, /in person/i);
+  await local.press("capture");
+  assert.equal(video.paused, true);
+  assert.equal(local.get("time").value, "0:20");
+  local.type("1:03.500");
+  for (let i = 0; i < 8; i++) await local.press("ahead");
+  assert.match(local.get("offset").textContent, /2,?000 ms ahead/);
+  assert.equal(video.currentTime, 20);
+  await local.press("reset");
+  await local.press("behind");
+  assert.equal(localStorage.writes.length, writes, "no stored preference or invitation");
+  await local.press("match");
+  assert.equal(video.currentTime, 63.25);
+  assert.equal(video.paused, true);
+  await local.press("start");
+  assert.match(local.status(), /3/);
+  assert.match(local.get("start").textContent, /cancel.*3/i, "countdown stays on the focused control in a short menu");
+  await local.tick(); assert.match(local.status(), /2/);
+  assert.match(local.get("start").textContent, /cancel.*2/i);
+  await local.tick(); assert.match(local.status(), /1/);
+  assert.equal(video.paused, true);
+  await local.tick();
+  assert.equal(video.paused, false);
+  assert.ok(ui.find("#pl-menu-settings").hidden);
+  ui.open(); await local.press("tools");
+  assert.match(local.get("offset").textContent, /250 ms behind/);
+  await ui.play({ item: { ...ui.item, resumeId: "another" } });
+  ui.open(); await local.press("tools");
+  assert.match(local.get("offset").textContent, /0 ms/);
+});
+
+test("in-person matching cancels on Back, a manual change, a delayed timer or a retired viewer", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  const local = localTogether(ui, t);
+  await local.press("tools");
+  await local.press("capture");
+  await local.press("start");
+  const firstTick = [...ui.timers.values()].findLast(job => job.ms === 1000);
+  assert.equal(ui.player.dismissPlayerSurface(), true);
+  assert.equal(document.activeElement, local.get("tools"));
+  firstTick.fn();
+  assert.equal(video.paused, true);
+  await local.press("tools");
+  await local.press("capture");
+  await local.press("start");
+  await local.press("start");
+  assert.match(local.status(), /cancel/i);
+  await local.press("start");
+  await local.tick(8000);
+  assert.equal(video.paused, true, "sleep or timer throttling must not start playback late");
+  await local.press("start");
+  ui.at(35, "seeking");
+  assert.match(local.status(), /cancel/i);
+  const button = local.get("match");
+  ui.profiles.setActiveProfile("second");
+  ui.profiles.setActiveProfile("first");
+  button.click();
+  assert.equal(video.currentTime, 35);
+  assert.ok(!local.get("tools") || local.get("tools").closest("[hidden]"));
+});
+
+test("in-person playback stays paused on visibility loss or a rejected play attempt", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  const local = localTogether(ui, t);
+  await local.press("tools"); await local.press("capture"); await local.press("start");
+  const pending = [...ui.timers.values()].findLast(job => job.ms === 1000);
+  document.hidden = true;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  pending.fn();
+  assert.equal(video.paused, true);
+  document.hidden = false;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  ui.open(); await local.press("tools"); await local.press("capture");
+  t.mock.method(video, "play", async () => { throw new Error("Gesture required"); });
+  await local.press("start");
+  await local.tick(); await local.tick(); await local.tick();
+  assert.equal(video.paused, true);
+  assert.match(local.status(), /press play/i);
+  assert.match(local.get("start").textContent, /play in/i);
+});
+
+test("in-person tools reject invalid times, unseekable ranges and unsupported sessions", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  const local = localTogether(ui, t);
+  await local.press("tools");
+  for (const bad of ["-2", "1:60", "30:00", "1e2", "29:59", "NaN", ""]) {
+    local.type(bad);
+    await local.press("match");
+    assert.equal(video.currentTime, 20);
+    assert.equal(video.paused, false);
+    assert.ok(local.status());
+  }
+  video.seekable = { length: 1, start: () => 0, end: () => 90 };
+  local.type("2:00"); await local.press("match");
+  assert.equal(video.currentTime, 20);
+  assert.equal(video.paused, false);
+  document.documentElement.classList.add("tv");
+  local.get("time").focus();
+  document.activeElement.dispatchEvent(keydown("ArrowDown"));
+  assert.notEqual(document.activeElement, local.get("time"));
+  document.documentElement.classList.remove("tv");
+  for (const options of [{ live: true }, { item: { ...ui.item, resumeId: ui.item.id } },
+      { privatePlayback: true }, { item: undefined }]) {
+    await ui.play(options);
+    ui.open();
+    assert.ok(!local.get("tools") || local.get("tools").closest("[hidden]"));
+  }
+  const child = await fixture(t, true);
+  await child.play(); child.open();
+  assert.ok(!child.find('[data-together="tools"]') || child.find('[data-together="tools"]').closest("[hidden]"));
+});
+
+test("in-person countdown cannot survive a trip to Customize and Back between ticks", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  const local = localTogether(ui, t);
+  await local.press("tools"); await local.press("capture"); await local.press("start");
+  const tick = [...ui.timers.values()].findLast(task => task.ms === 1000);
+  ui.find("[data-player-edit]").click();
+  assert.equal(ui.find("#pl-menu-settings").hidden, true);
+  assert.equal(ui.player.dismissPlayerSurface(), true);
+  assert.equal(ui.find("#pl-menu-settings").hidden, false);
+  assert.match(local.status(), /cancel/i);
+  tick.fn();
+  assert.equal(video.paused, true);
+  await local.press("start");
+  ui.find("[data-player-edit]").dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+  assert.match(local.status(), /cancel/i, "keyboard focus leaving the guide cancels immediately");
+});
+
+test("in-person web matching verifies the actual frame only after seeking settles", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play();
+  const local = localTogether(ui, t);
+  let time = video.currentTime;
+  Object.defineProperty(video, "currentTime", { configurable: true, get: () => time, set() { video.seeking = true; } });
+  await local.press("tools"); await local.press("capture");
+  local.type("1:13.250");
+  await local.press("match");
+  assert.match(local.status(), /checking/i);
+  time = 73.25;
+  video.seeking = false;
+  ui.event("seeked");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(local.status(), /Paused at 1:13\.250/);
+  local.type("1:16");
+  await local.press("match");
+  assert.equal(ui.player.dismissPlayerSurface(), true);
+  video.seeking = false;
+  ui.event("seeked");
+  await new Promise(resolve => setImmediate(resolve));
+  await local.press("tools");
+  assert.equal(local.status(), "");
+  assert.equal(video.paused, true);
+});

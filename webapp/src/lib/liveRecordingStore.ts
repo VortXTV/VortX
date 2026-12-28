@@ -16,6 +16,24 @@ export type Capture = { id: string; station: string; start: number; target: numb
 export type Recording = Capture & { durations: number[]; bytes: number; removed?: true };
 export type Shelf = { rules: RecordingRule[]; files: Recording[] };
 
+// Milliseconds, ordered by start. End is the first playable instant after a break.
+export type RecordingBreak = [number, number];
+export function validBreaks(ranges: unknown, duration: number): ranges is RecordingBreak[] {
+  if (!Number.isSafeInteger(duration) || duration <= 0 || !Array.isArray(ranges) || ranges.length > 64) return false;
+  let previous = 0;
+  for (const row of ranges) {
+    if (!Array.isArray(row) || row.length !== 2 || !Number.isSafeInteger(row[0]) || !Number.isSafeInteger(row[1]) ||
+        row[0] < previous || row[0] >= row[1] || row[1] >= duration) return false;
+    previous = row[1];
+  }
+  return true;
+}
+
+export function breakAt(ranges: RecordingBreak[], position: number, duration: number) {
+  if (Number.isSafeInteger(position) && validBreaks(ranges, duration))
+    return ranges.find(([start, end]) => start <= position && position < end);
+}
+
 function check(ok: unknown): asserts ok {
   if (!ok) throw new Error("Device storage unavailable");
 }
@@ -112,6 +130,7 @@ export function appendRecording(shelf: Shelf, capture: Capture, duration: number
 }
 
 type Owner = NonNullable<ReturnType<typeof recordingOwner>>;
+const breakKey = (id: string) => "breaks." + id;
 // The reserved final key is never a segment. Update it with the shelf, so a
 // stale tab cannot use an old receipt to read a recently removed recording.
 const removedKey = (id: string) => [id, MAX_PARTS];
@@ -201,7 +220,7 @@ export class RecordingStore {
     } catch { /* A closing database expires its lease. */ }
   }
 
-  private edit(change?: (shelf: Shelf, parts: IDBObjectStore) => void, locked = false, idle?: string): Promise<Shelf> {
+  private edit(change?: (shelf: Shelf, parts: IDBObjectStore, store: IDBObjectStore) => void, locked = false, idle?: string): Promise<Shelf> {
     return this.transaction((tx, done) => {
       const store = tx.objectStore("shelf"), request = store.get("index"), parts = tx.objectStore("parts");
       const lease = locked || idle ? store.get("lease") : undefined;
@@ -218,8 +237,9 @@ export class RecordingStore {
           for (const id of removed) {
             parts.delete(partsFor(id));
             store.delete("reader." + id);
+            store.delete(breakKey(id));
           }
-          change?.(shelf, parts);
+          change?.(shelf, parts, store);
           check(this.current() && validShelf(shelf));
           if (change || removed.length || count !== shelf.rules.length) store.put({ stamp, ...shelf }, "index");
           done(shelf);
@@ -240,9 +260,10 @@ export class RecordingStore {
     return this.edit(shelf => { shelf.rules = shelf.rules.filter(row => JSON.stringify(row) !== JSON.stringify(rule)); });
   }
   manage(file: Recording, action: "remove" | "restore" | "purge", approved: () => boolean) {
-    return this.edit((shelf, parts) => {
+    return this.edit((shelf, parts, store) => {
       const entry = shelf.files.find(row => row.id === file.id);
       check(entry && retained(entry) && JSON.stringify(entry) === JSON.stringify(file) && approved());
+      store.delete(breakKey(entry.id));
       if (action === "remove") {
         check(!entry.removed);
         entry.removed = true;
@@ -264,12 +285,38 @@ export class RecordingStore {
     check(this.current() && clearTransport(part.data));
     const capacity = await siteCapacity(MAX_SAVED);
     check(capacity === null || part.data.byteLength <= capacity);
-    return this.edit((shelf, parts) => {
+    return this.edit((shelf, parts, store) => {
       check(!rule || shelf.rules.some(row => JSON.stringify(row) === JSON.stringify(rule)));
       const index = appendRecording(shelf, capture, part.duration, part.data.length);
       check(index === count);
+      if (index > 0) store.delete(breakKey(capture.id));
       parts.add(part.data, [capture.id, index]);
     }, true);
+  }
+  // A separate local key keeps malformed notes out of the shelf, playback leases and exports.
+  breaks(file: Recording, approved: () => boolean, replacing?: RecordingBreak[]): Promise<RecordingBreak[]> {
+    return this.transaction((tx, done) => {
+      const store = tx.objectStore("shelf"), key = breakKey(file.id);
+      const index = store.get("index"), reader = store.get("reader." + file.id), notes = store.get(key);
+      notes.onsuccess = () => {
+        try {
+          const { stamp, ...shelf } = index.result;
+          check(approved() && this.current() && stamp === this.stamp && validShelf(shelf) && !file.removed && retained(file) &&
+            reader.result?.id === this.lease && reader.result.until > Date.now() &&
+            shelf.files.some((row: Recording) => JSON.stringify(row) === JSON.stringify(file)));
+          const duration = Math.floor(file.durations.reduce((a, b) => a + b, 0) * 1000);
+          const capture = canonicalJSONHashSync([stamp, file], "recording-breaks-v1");
+          if (replacing !== undefined) {
+            check(validBreaks(replacing, duration));
+            if (replacing.length) store.put({ capture, ranges: replacing }, key);
+            else store.delete(key);
+            return done(replacing);
+          }
+          const saved = notes.result;
+          done(saved?.capture === capture && validBreaks(saved.ranges, duration) ? saved.ranges : []);
+        } catch { tx.abort(); }
+      };
+    }, replacing !== undefined);
   }
   async inspectPart(file: Recording, seq: number): Promise<Uint8Array | undefined> {
     check(!file.removed && Number.isInteger(seq) && seq >= 0 && seq < file.durations.length && retained(file));

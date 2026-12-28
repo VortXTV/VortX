@@ -65,7 +65,10 @@ struct NetworkShareDirectory: Sendable {
     private let entries: [NetworkShareEntry]
     let allowsMatching: Bool
 
-    init(_ entries: [NetworkShareEntry], direct: Bool = true) {
+    private let location: URL?
+
+    init(_ entries: [NetworkShareEntry], direct: Bool = true, location: URL? = nil) {
+        self.location = location
         self.entries = entries
         allowsMatching = direct && !NetworkSharePolicy.hasMarker(entries)
     }
@@ -113,6 +116,45 @@ struct NetworkShareDirectory: Sendable {
     }
 
     var visible: [NetworkShareEntry] { NetworkSharePolicy.visible(entries, matchingSubtitles: allowsMatching) }
+}
+
+/// Only generated from a listing the viewer opened. A row never carries a login.
+struct NetworkMusicFile: Identifiable, Sendable {
+    let share: NetworkShare
+    let url: URL
+    var id: String { url.absoluteString }
+    var name: String { url.lastPathComponent }
+
+    fileprivate init(share: NetworkShare, url: URL) {
+        self.share = share
+        self.url = url
+    }
+}
+
+extension NetworkShareDirectory {
+    func musicFiles(in folder: URL, share: NetworkShare, maxBytes: Int) -> [NetworkMusicFile] {
+        guard allowsMatching, location == folder, share.kind != .smb, let root = share.rootURL,
+              root.scheme?.lowercased() == "https", root.host?.isEmpty == false,
+              root.hasDirectoryPath, folder.hasDirectoryPath, maxBytes > 0,
+              NetworkSharePolicy.isInside(folder, root: root),
+              let base = NetworkSharePolicy.folderComponents(root),
+              let path = NetworkSharePolicy.folderComponents(folder), path.starts(with: base)
+        else { return [] }
+        let formats: Set<String> = ["aac", "aif", "aiff", "caf", "flac", "m4a", "mp3", "wav"]
+        var seen: Set<Data> = []
+        var result: [NetworkMusicFile] = []
+        for entry in entries where !entry.isFolder {
+            let url = entry.url
+            guard !url.hasDirectoryPath, !entry.name.hasPrefix("."), entry.name.utf8.count <= 255,
+                  formats.contains(url.pathExtension.lowercased()), entry.name == url.lastPathComponent,
+                  entry.size.map({ $0 > 0 && $0 <= Int64(maxBytes) }) ?? true,
+                  NetworkSharePolicy.isInside(url, root: root),
+                  let parts = NetworkSharePolicy.folderComponents(url), let leaf = parts.last,
+                  parts.dropLast().elementsEqual(path), seen.insert(leaf).inserted else { continue }
+            result.append(NetworkMusicFile(share: share, url: url))
+        }
+        return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
 }
 
 struct NetworkShareEpisode: Equatable, Sendable {

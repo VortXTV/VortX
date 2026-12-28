@@ -23,6 +23,71 @@ class NextEpisodePreloadTaskOwnerTest {
     private val target = NextEpisodePreloadPolicy.Target("episode-2", generation = 1L)
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun `saving data cancels only background work and keeps a committed Next`() = kotlinx.coroutines.test.runTest {
+        for (joined in listOf(false, true)) {
+            val owner = NextEpisodePreloadTaskOwner(this) { testScheduler.currentTime }
+            val policy = NextEpisodePreloadPolicy()
+            val attempt = requireNotNull(policy.evaluate(target, 400_000, 1_000_000, testScheduler.currentTime))
+            val publication = CompletableDeferred<Unit>()
+            var cancelled = false
+            owner.launch(target, prepare = {
+                try { delay(100); publication.complete(Unit); true }
+                catch (e: CancellationException) { cancelled = true; throw e }
+            }, onComplete = { policy.complete(attempt, it, testScheduler.currentTime) }, attempt = attempt)
+            runCurrent()
+            val next = if (joined) async { owner.handoff(policy, target, publication, 5_000) { true } } else null
+            runCurrent()
+            owner.pauseSpeculation(policy)
+            runCurrent()
+            assertEquals(!joined, cancelled)
+            if (next != null) {
+                assertTrue(next.await())
+                assertTrue(publication.isCompleted)
+            } else {
+                assertEquals(null, policy.activeAttempt)
+                assertEquals(null, policy.evaluate(target, 500_000, 1_000_000, testScheduler.currentTime))
+                assertTrue(policy.evaluate(target, 500_000, 1_000_000, testScheduler.currentTime + 60_000) != null)
+            }
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun `a withdrawn Next retires only its own deferred network work`() = kotlinx.coroutines.test.runTest {
+        for (action in listOf("cancel", "withdraw", "replace")) {
+            val owner = NextEpisodePreloadTaskOwner(this) { testScheduler.currentTime }
+            val policy = NextEpisodePreloadPolicy()
+            val attempt = requireNotNull(policy.evaluate(target, 400_000, 1_000_000, testScheduler.currentTime))
+            val release = CompletableDeferred<Unit>()
+            var continued = false
+            var admitted = true
+            var replacement = false
+            owner.launch(target, prepare = { release.await(); continued = true; true },
+                onComplete = { policy.complete(attempt, it, testScheduler.currentTime) }, attempt = attempt)
+            runCurrent()
+            val next = async { owner.handoff(policy, target, CompletableDeferred(), 5_000) { admitted } }
+            runCurrent()
+            owner.pauseSpeculation(policy)
+            when (action) {
+                "cancel" -> next.cancel()
+                "withdraw" -> { admitted = false; advanceTimeBy(350) }
+                else -> {
+                    policy.invalidate()
+                    owner.launch(target, prepare = { release.await(); true }, onComplete = { replacement = it })
+                }
+            }
+            runCurrent()
+            assertTrue(action, next.isCompleted)
+            if (!next.isCancelled) assertFalse(action, next.await())
+            release.complete(Unit)
+            runCurrent()
+            assertFalse(action, continued)
+            assertFalse(action, policy.isReady(target))
+            assertEquals(action, action == "replace", replacement)
+            owner.cancel()
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test fun `failed warm and exhausted budgets fall back once without restarting the clock`() = kotlinx.coroutines.test.runTest {
         for ((sourceBudget, attemptBudget, expected) in listOf(
             Triple(5_000L, 5_000L, 75L), Triple(40L, 5_000L, 40L), Triple(5_000L, 30L, 30L),

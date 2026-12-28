@@ -417,3 +417,18 @@ for (const hosted of [false, true]) {
     } finally { f.frames.dispose(); }
   });
 }
+
+test("data saving cancels hosted reads while local scrub frames stay available", async () => {
+  const f = fixture({ reply: () => new Promise(() => {}) });
+  try {
+    f.frames.show(12);
+    await until(() => f.calls.length === 1);
+    localStorage.setItem("vortx.network-use.v1", "always");
+    window.dispatchEvent(new Event("vortx:network-use"));
+    assert.equal(f.calls[0][1].signal.aborted, true);
+    f.sample();
+    f.frames.show(3);
+    assert.equal(f.canvas.hidden, false);
+    assert.equal(f.calls.length, 1);
+  } finally { localStorage.removeItem("vortx.network-use.v1"); f.frames.dispose(); }
+});

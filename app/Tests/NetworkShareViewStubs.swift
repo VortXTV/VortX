@@ -26,6 +26,11 @@ enum Keychain {
 #endif
 
 #if os(tvOS)
+struct TVShareMusic: View {
+    init?(share: NetworkShare, folder: URL?, listing: NetworkShareListing?) { return nil }
+    var body: some View { EmptyView() }
+}
+
 struct PlaybackRequest: Identifiable {
     let id = UUID()
     let url: URL

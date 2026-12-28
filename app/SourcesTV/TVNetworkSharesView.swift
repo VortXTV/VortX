@@ -95,7 +95,9 @@ struct TVNetworkFolderView: View {
                         playTask?.cancel()
                         listingID = UUID()
                     }
-                    if entries.isEmpty {
+                    if let music = TVShareMusic(share: share, folder: folder, listing: folderListing) {
+                        music
+                    } else if entries.isEmpty {
                         Text("No folders or videos here.").font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                     }
                     ForEach(entries) { entry in

@@ -33,13 +33,14 @@ export function skipKey(id: string, season?: number, episode?: number): string |
 
 /** A disabled, withdrawn or stale lookup supplies no provider cues. Mounted chapters remain independent. */
 export async function fetchSkipSegments(
-  id: string, season?: number, episode?: number, current?: () => boolean,
+  id: string, season?: number, episode?: number, current?: () => boolean, signal?: AbortSignal,
 ): Promise<SkipTimeline> {
   const empty = { candidates: [], stories: [] };
   const key = skipKey(id, season, episode);
-  if (!key || !current || getSettings("permissions").onlineSkipSuggestions !== true) return empty;
+  if (signal?.aborted || !key || !current || getSettings("permissions").onlineSkipSuggestions !== true) return empty;
   const controller = new AbortController();
   const abort = () => controller.abort();
+  signal?.addEventListener("abort", abort, { once: true });
   const permitted = () => !controller.signal.aborted && current() && getSettings("permissions").onlineSkipSuggestions === true;
   const offSettings = onBrowserPermissionsChange(next => { if (next.onlineSkipSuggestions !== true) abort(); });
   const offOwner = onSessionAuthority(abort);
@@ -56,6 +57,7 @@ export async function fetchSkipSegments(
     return empty;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
     offSettings();
     offOwner();
   }
@@ -178,7 +180,7 @@ export function normaliseSkipTimeline(raw: unknown, keyForPlay?: string, respons
 }
 
 /** Read already loaded chapter tracks on this video. Never enable a track or fetch a chapter list. */
-export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoElement, inspect?: (spans: readonly Span[]) => void) {
+export function mountedSkipTimeline(timing: SkipTimeline, video?: { duration: number; textTracks?: TextTrackList }, inspect?: (spans: readonly Span[]) => void) {
   const { candidates, stories } = { candidates: [...timing.candidates], stories: [...timing.stories] };
   const duration = video?.duration;
   const known = typeof duration === "number" && Number.isFinite(duration) && duration > 0;

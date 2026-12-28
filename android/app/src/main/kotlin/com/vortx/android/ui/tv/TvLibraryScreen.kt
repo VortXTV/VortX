@@ -131,6 +131,7 @@ fun TvLibraryScreen(
     Column(modifier = modifier.fillMaxSize()) {
         if (state !is UiState.Success) {
             TvLibraryEntries(onDownloads, onWatchlist, onPreviouslyWatched, entryFocusRequesters, onSmartCollections, onNetworkShares)
+            if (pickerActive) com.vortx.android.ui.library.VideoShelfButton(tv = true)
             randomPickHeader()
         }
         when (val s = state) {
@@ -187,6 +188,7 @@ fun TvLibraryScreen(
                 onNetworkShares = onNetworkShares,
                 randomPickHeader = {
                     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                        if (pickerActive) com.vortx.android.ui.library.VideoShelfButton(tv = true)
                         if (pickerActive) com.vortx.android.ui.library.SeriesMixButton(s.data.owner, onMixPlay, tv = true)
                         randomPickHeader()
                     }

@@ -2440,6 +2440,8 @@ private struct PlayerTouchTransport: View {
     let toggle: () -> Void
 
     var body: some View {
+        // Reserve matching room for the two 44pt buttons and the gap when either episode action exists.
+        let pair: CGFloat? = !live && (previous != nil || next != nil) ? 44 * 2 + 12 : nil
         HStack(spacing: 8) {
             HStack(spacing: 12) {
                 if let previous { previous }
@@ -2447,6 +2449,7 @@ private struct PlayerTouchTransport: View {
                     PlayerTouchIconButton(icon: "gobackward.\(seekStep)", label: PlayerTimeChrome.seek(-(Double(seekStep) ?? 10)), action: backward)
                 }
             }
+            .frame(minWidth: pair, alignment: .trailing)
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Button(action: toggle) {
@@ -2464,6 +2467,7 @@ private struct PlayerTouchTransport: View {
                 }
                 if let next { next }
             }
+            .frame(minWidth: pair, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .frame(maxWidth: 820)
@@ -2951,6 +2955,9 @@ struct PlayerScreen: View {
     @State private var readingSession: CaptionReadingSession?
     @State private var readingPanel: CaptionReadingSession?
     @State private var cuePreview: SubtitleCuePreviewRequest?
+    @State private var translatedCaptions: LocalCaptionSelection?
+    @State private var translationPanel: LocalCaptionRequest?
+    @StateObject private var captionVoice = CaptionVoiceSession()
     @State private var subtitleTracks: [MPVTrack] = []
     @State private var automaticInventory = TrackSelector.Inventory<PlayerLoadToken>()
     @State private var appliedAutoTracks = false
@@ -4326,6 +4333,17 @@ struct PlayerScreen: View {
                 .onValueChange(of: subtitlePresentationEpoch) { _ in readingSession.playback.clearLine() }
             }
 
+            if let translatedCaptions {
+                LocalCaptionOverlay(selection: translatedCaptions, scope: captionReadingScope,
+                    occupied: readingSession != nil || scrubbing,
+                    offset: { translationOffset(translatedCaptions.original, key: translatedCaptions.key) }) {
+                        if self.translatedCaptions === translatedCaptions { self.translatedCaptions = nil }
+                    }
+                    .id(translatedCaptions.session.id)
+                    .modifier(MiniPlayerSurface(docked: playerBrowser?.mini != nil, remote: false, fullBleed: false))
+                    .onValueChange(of: subtitleTracks) { _ in translatedCaptions.session.refresh(language: "") }
+            }
+
             firstFrameCoverLayer
 
             #if os(iOS) || os(macOS)
@@ -4695,6 +4713,9 @@ struct PlayerScreen: View {
             .receive(on: DispatchQueue.main)) { _ in
             refreshAutoSkipSettings()
         }
+        .onReceive(ConnectivityMonitor.shared.$networkUse.map(\.saving).removeDuplicates()) { saving in
+            if saving { pauseNetworkPrefetch() }
+        }
         .onReceive(PlaybackTitleQueue.shared.$change) { _ in
             guard let open = panel else { return }
             switch open {
@@ -4782,6 +4803,7 @@ struct PlayerScreen: View {
             revalidateMountOnForeground(suspendedFor: suspended, playHeadAtSuspension: playHead)
         }
         #endif
+        .background { captionVoiceHost }
         .sheet(item: $readingPanel, onDismiss: {
             if let readingSession, !readingSession.playback.enabled && !readingSession.playback.hasCompanion {
                 readingSession.retire()
@@ -4793,6 +4815,9 @@ struct PlayerScreen: View {
                 .vortxDialogSurface()
         }
         .sheet(item: $cuePreview) { SubtitleCuePreviewPanel(request: $0).vortxDialogSurface() }
+        .sheet(item: $translationPanel) { request in
+            LocalCaptionTranslationPanel(request: request, selection: $translatedCaptions).vortxDialogSurface()
+        }
         .sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0).vortxDialogSurface() }
         .sheet(item: $seasonSubtitles.review) { SeasonSubtitleEditor(review: $0).vortxDialogSurface() }
         .confirmationDialog("Play in another app", isPresented: $showExternalChooser,
@@ -5863,7 +5888,9 @@ struct PlayerScreen: View {
                 }
                 if !scrubbing {
                     currentTime = d
+                    translatedCaptions?.sample(d, settled: event.positionSettled)
                     if event.positionSettled { readingSession?.sample(clock: d, language: readingLanguage) }
+                    if captionVoice.active != nil { sampleCaptionVoice(d, settled: event.positionSettled) }
                     if event.positionSettled && pendingMPVPreview.holds(event.loadToken) {
                         pendingMPVPreview.adopted(owner: event.loadToken)
                     }
@@ -6521,7 +6548,7 @@ struct PlayerScreen: View {
 
     private func showAcceptedScrubPreview(at time: Double) {
         scrubThumbnails.showPreview(time: time) {
-            guard HostedPreviewConsent.shared.grant != nil,
+            guard !ConnectivityMonitor.shared.networkUse.saving, HostedPreviewConsent.shared.grant != nil,
                   !playbackExited, !effectivelyLive, !castOwnsPlayback, !skipEditActive,
                   !loadFailed, !reconnecting, !switchingEpisode, hasStartedPlaying, !isTrailer,
                   downloadedPlayback == nil, curDebridRef == nil,
@@ -8027,7 +8054,7 @@ struct PlayerScreen: View {
             let matching = details?.id == meta.libraryId ? details : nil
             return WatchPartyCatalog.card(meta, overview: matching?.description, artwork: matching?.poster,
                                           stream: curSourceStream)
-        }, performControl: { [self] in applyWatchPartyControl($0) },
+        }, performControl: { [self] in applyWatchPartyControl($0, timing: $1) },
            performPhoneControl: { [self] in applyWatchPartyPhoneCommand($0) })
         #if os(iOS) && VORTX_AETHER_ENGINE
         if let aether = coordinator.player as? AetherEngineController {
@@ -8127,9 +8154,9 @@ struct PlayerScreen: View {
     }
 
     /// Called synchronously by V5 after admission. Do not await, enqueue, or publish this action again.
-    private func applyWatchPartyControl(_ control: WatchPartyWire.Control) -> Bool {
+    private func applyWatchPartyControl(_ control: WatchPartyWire.Control, timing: WatchPartyLocalTiming) -> Bool {
         guard WatchPartyLobby.shared.foreground, let context = currentWatchPartyContext, control.mediaId == context.titleToken,
-              let adjustment = WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration)
+              let adjustment = WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration, timing: timing)
         else { return false }
         if case .seek(let target) = adjustment {
             watchedDwell.reset()
@@ -11523,7 +11550,35 @@ struct PlayerScreen: View {
         return nil
     }
 
+    private func pauseNetworkPrefetch() {
+        scrubThumbnails.retireHostedPreview()
+        // A viewer pressing Next may already own this lookup or buffered transport.
+        if let flight = nextSourceJoin, flight.isWaiting {
+            flight.afterWaiting { [weak flight] in
+                guard let flight, nextSourceJoin === flight, ConnectivityMonitor.shared.networkUse.saving else { return }
+                pauseNetworkPrefetch()
+            }
+            return
+        }
+        guard !playbackExited, episodeAdvanceInFlightTarget == nil else { return }
+        nextVideo.pauseSpeculation()
+        if let owner = committedLoadToken {
+            (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: owner, reason: "save data")
+        }
+        if let attempt = nextEpisodeAttemptPolicy.activeAttempt {
+            // A refresh shares the retained file's generation. Cancel only its work so Next
+            // can still claim the original bytes, even before the connection recovers.
+            nextEpisodePreparationTask?.cancel()
+            nextEpisodePreparationTask = nil
+            preparingEpisodeID = nil
+            nextSourceJoin?.cancel()
+            nextSourceJoin = nil
+            _ = nextEpisodeAttemptPolicy.complete(attempt, succeeded: false, now: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
     private func updateNextVideo(position: Double, accepted: Bool) {
+        guard !ConnectivityMonitor.shared.networkUse.saving else { return }
         guard let held = preparedEpisode, let owner = preparedEpisodeSourceOwner,
               let choice = preparedEpisodeChoice, let meta = curMeta else { return }
         let key = NextVideoPreloader.Key(episode: held.meta.videoId,
@@ -11568,6 +11623,7 @@ struct PlayerScreen: View {
     /// auto-advance to the prepared episode, once that episode's URL can no longer change before the advance.
     /// The controller arms once per load and refuses another request identity.
     private func armBingePrefetchIfEligible(position: Double) {
+        guard !ConnectivityMonitor.shared.networkUse.saving else { return }
         guard episodeEndAutoplay else { return }
         guard let mpv = coordinator.player as? MPVMetalViewController, mpv.bingePrefetchCanArm,
               BingePrefetchConfig.isEnabled(platform: .current, feature: { RemoteConfig.snapshot.isFeatureOn($0, default: $1) }),
@@ -11629,6 +11685,7 @@ struct PlayerScreen: View {
     /// minutes old. A refresh keeps the same source: the old value stays retained until a same-source re-warm
     /// succeeds, and a definite HTTP error on that re-warm drops it so the advance resolves cold.
     private func warmNextIfNeeded() {
+        guard !ConnectivityMonitor.shared.networkUse.saving else { return }
         guard !upNextSuppressed, !episodeSourceUnavailable else { return }
         guard privatePlayback == nil else { return }
         guard nextSourceJoin?.isWaiting != true else { return }
@@ -11737,6 +11794,7 @@ struct PlayerScreen: View {
         DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N") refresh=\(attempt.refreshesReadyValue ? "Y" : "N")")
         nextEpisodePreparationTask = Task { @MainActor in
             defer { sourceJoin?.finish() }
+            guard !Task.isCancelled else { return }
             guard automaticEpisodeRoute.target == nextID, sourceOwner.isCurrent,
                   SeriesSourceSticky.admits(choice), episodeHasAired(nextID) else {
                 if generation == nextEpisodePreparationGeneration, preparingEpisodeID == nextID {
@@ -11772,7 +11830,8 @@ struct PlayerScreen: View {
               ), SeriesSourceSticky.admits(choice) else {
                 retirePreparedTorrentEngine(result?.torrentPreparationLease, reason: "stale completion")
                 result?.preparedRemux?.abandon(reason: "stale iOS preparation completion")
-                if generation == nextEpisodePreparationGeneration, preparingEpisodeID == nextID {
+                // A cancelled refresh can return after a replacement started for this same file.
+                if !Task.isCancelled, generation == nextEpisodePreparationGeneration, preparingEpisodeID == nextID {
                     invalidatePreparedEpisode(reason: "continuity changed during preparation")
                 }
                 return
@@ -15112,7 +15171,8 @@ struct PlayerScreen: View {
 
     private var keyboardPresentationAvailable: Bool {
         playerBrowser?.shuffleRequest == nil &&
-        seasonSubtitles.review == nil && readingPanel == nil && cuePreview == nil &&
+        seasonSubtitles.review == nil && readingPanel == nil && cuePreview == nil && translationPanel == nil &&
+        captionVoice.picker == nil &&
         !playbackExited && !showPlaybackProblem && !showExternalChooser && !showShare && !showWatchParty &&
         sceneCareEditor == nil && grabbedFrame == nil && !externalLinkDead && !subtitleLoadFailed
     }
@@ -16268,6 +16328,43 @@ struct PlayerScreen: View {
             }
     }
 
+    private var captionVoiceFile: CaptionVoiceFile? {
+        guard userPickedSubtitle, watchPartyScenePhase == .active, playerBrowser?.mini == nil,
+              curMeta?.type == "movie" || curMeta?.usesSeriesLifecycle == true,
+              engineSurfaceTransfer == nil, viewerSubtitleFileRead == nil,
+              subtitleLoadingURL == nil, subtitleAlignmentPresentation == nil, let player = coordinator.player,
+              let track = subtitleTracks.first(where: { $0.id == player.replayPrimaryID && $0.selected }),
+              (player as? AVPlayerEngineController)?.player.isOutputObscuredDueToInsufficientExternalProtection != true
+        else { return nil }
+        return CaptionVoiceFile(scope: captionReadingScope, player: player, timing: subtitleTiming,
+                                presentation: subtitlePresentationEpoch, language: track.lang, title: track.title)
+    }
+
+    private var captionVoiceSound: CaptionVoiceSession.Sound {
+        .init(playing: playbackProblemState == .playing && pendingPlayerStep == nil && holdSpeedPress == nil,
+              rate: speed, volume: playerMuted || sceneCare.muted ? 0 : playerVolume / 100)
+    }
+
+    private var captionVoiceHost: some View {
+        CaptionVoiceControls(session: captionVoice, current: { captionVoiceFile },
+                             sound: captionVoiceSound, unavailable: captionVoiceUnavailable)
+            .onValueChange(of: captionVoice.active?.id) { _ in
+                if panel == .subtitles { panelRows = rows(for: .subtitles) }
+            }
+            .onValueChange(of: subtitlePresentationEpoch) { _ in captionVoice.stop() }
+            .onValueChange(of: sceneCare.captionMask) { _ in captionVoice.interrupt() }
+    }
+
+    private func sampleCaptionVoice(_ seconds: Double, settled: Bool) {
+        guard settled else { captionVoice.interrupt(); return }
+        if !captionVoice.sample(file: captionVoiceFile, sound: captionVoiceSound, seconds: seconds,
+                                visible: { sceneCare.captionMask.display($0) == $0 }) { captionVoiceUnavailable() }
+    }
+
+    private func captionVoiceUnavailable() {
+        showEngineNotice(String(localized: "This voice is unavailable. Subtitles will continue on screen."))
+    }
+
     private var captionReadingScope: CaptionReadingSession.Scope? {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         guard !googleCast.state.connecting, !googleCast.state.suspended else { return nil }
@@ -16279,6 +16376,30 @@ struct PlayerScreen: View {
               assetSanityAttempt.isAccepted(owner: load) else { return nil }
         return .init(viewer: playbackMutationTarget, session: playbackSessionID, source: sourceSwitchGeneration,
                      episode: episodeSwitchGeneration, video: curMeta?.videoId, engine: ObjectIdentifier(player), load: load)
+    }
+
+    private var translationFile: (key: String, data: Data)? {
+        guard sceneCare.captionMask.isEmpty, subtitleLoadingURL == nil,
+              subtitleAlignmentPresentation == nil else { return nil }
+        return subtitleTiming.viewerCueFile
+    }
+
+    private func translationOffset(_ original: UUID, key: String) -> Int64? {
+        guard subtitlePresentationEpoch == original, translationFile?.key == key else { return nil }
+        return subtitleTiming.viewerCueOffset(key)
+    }
+
+    private func openTranslation(_ scope: CaptionReadingSession.Scope, key: String) {
+        guard panel == .subtitles, scope == captionReadingScope,
+              let player = coordinator.player, let revision = player.subtitleAlignmentRevision,
+              let pick = translationFile, pick.key == key else { return }
+        let original = subtitlePresentationEpoch
+        translationPanel = LocalCaptionRequest.make(scope: scope, player: player, original: original, key: key,
+            data: pick.data, selection: $translatedCaptions, offset: {
+                guard scope == captionReadingScope, player === coordinator.player,
+                      player.subtitleAlignmentRevision == revision else { return nil }
+                return translationOffset(original, key: key)
+            }, occupied: { readingSession != nil }, off: { selectPrimarySubtitleTrack(-1) })
     }
 
     private var readingLanguage: String {
@@ -17544,6 +17665,11 @@ struct PlayerScreen: View {
             rs.append(Row(label: String(localized: "Off"), selected: primaryOff) {
                 selectPrimarySubtitleTrack(-1)
             })
+            if let action = captionVoice.action(for: captionVoiceFile) {
+                rs.append(Row(id: "subtitles.voice", label: action.title, detail: action.detail) {
+                    action.perform()
+                })
+            }
             if let scope = captionReadingScope, CaptionReadingSession.eligible(scope.viewer) {
                 rs.append(Row(id: "subtitles.reading", label: String(localized: "Chinese reading"), detail: "›") {
                     openReading(scope)
@@ -17584,6 +17710,11 @@ struct PlayerScreen: View {
                     guard panel == .subtitles else { return }
                     openSeasonSubtitles(access, season: season)
                 })
+            }
+            if let scope = captionReadingScope, CaptionReadingSession.eligible(scope.viewer),
+               let key = translationFile?.key {
+                rs.append(Row(id: "subtitles.translate", label: String(localized: "Translate local subtitles"), detail: "›",
+                              selected: translatedCaptions != nil) { openTranslation(scope, key: key) })
             }
             // A viewer's own file, always last (design S6). Once mounted it is the player's own track, which
             // the preferred-language filter above never hides.
@@ -18398,7 +18529,8 @@ struct PlayerScreen: View {
 
     private func miniPlayerOwner(checkViewer: Bool) -> MiniPlayerOwner? {
         guard !isLocked, !showPlaybackProblem, !showShare, !showExternalChooser, !viewerSubtitleImporterShown,
-              !skipEditActive, sceneCareEditor == nil, readingPanel == nil, holdSpeedPress == nil else { return nil }
+              !skipEditActive, sceneCareEditor == nil, readingPanel == nil, translationPanel == nil, captionVoice.picker == nil,
+              holdSpeedPress == nil else { return nil }
         guard subtitleTiming.earTool == nil, !reconnecting, !scrubbing, !stillWatchingPrompt,
               watchPartyScenePhase != .background, mayBrowsePlayer else { return nil }
         return floatingAccess(checkViewer: checkViewer).owner(screen: playbackGateToken, viewer: playbackMutationTarget,

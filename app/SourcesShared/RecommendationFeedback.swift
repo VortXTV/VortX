@@ -14,6 +14,7 @@ import Foundation
     private static let postPlayPrefix = "vortx.local.postPlay.v1."
     private static let tripPrefix = "vortx.local.downloadTrips.v1."
     private static let episodeLinksPrefix = "vortx.local.episodeLinks.v1."
+    static let videoShelfPrefix = "vortx.local.videoShelf.v1."
     private static let introPrefix = "vortx.local.cinemaIntro.v1."
 
     struct Viewer: Equatable {
@@ -119,6 +120,7 @@ import Foundation
         else if key.hasPrefix(readingPrefix) { prefix = readingPrefix }
         else if key.hasPrefix(tripPrefix) { prefix = tripPrefix }
         else if key.hasPrefix(episodeLinksPrefix) { prefix = episodeLinksPrefix }
+        else if key.hasPrefix(videoShelfPrefix) { prefix = videoShelfPrefix }
         else if key.hasPrefix(introPrefix) { prefix = introPrefix }
         else if key.hasPrefix(live) { prefix = live }
         else { return nil }
@@ -202,7 +204,7 @@ import Foundation
             CaptionLookStorage.reconcile(binding: (active.profileID, stamp))
         }
         installation = (target, stamp, key)
-        let slots = [Self.drawPrefix, Self.introPrefix, Self.readingPrefix, Self.tripPrefix, Self.detailPrefix, Self.episodeLinksPrefix].map { $0 + active.profileID.uuidString + "." }
+        let slots = [Self.drawPrefix, Self.introPrefix, Self.readingPrefix, Self.tripPrefix, Self.detailPrefix, Self.episodeLinksPrefix, Self.videoShelfPrefix].map { $0 + active.profileID.uuidString + "." }
             + ["vortx.live.layout." + active.profileID.uuidString + ".stationPlayback."]
         let guide = "vortx.live.layout." + active.profileID.uuidString + "."
         let replaced = defaults.dictionaryRepresentation().keys.filter { key in

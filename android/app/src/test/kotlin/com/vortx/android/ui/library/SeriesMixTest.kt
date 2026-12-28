@@ -135,6 +135,31 @@ class SeriesMixTest {
         assertThrows(IllegalArgumentException::class.java) { full.replaceMix(null, mix) }
     }
 
+    @Test fun scopedNativePrincipalOpensOnlyItsRosterAndDeletionFindsTheBook() = runBlocking<Unit> {
+        val id = "6d82a880-eae5-4a56-80b1-07bd9cea2221"
+        val principal = "account.$id"
+        assertEquals(id, seriesMixAccount(principal, id))
+        assertNull(seriesMixAccount(principal, id.dropLast(1) + "0"))
+        assertNull(seriesMixAccount(id, id))
+        assertNull(seriesMixAccount(principal, principal))
+        assertNull(seriesMixAccount("account.", ""))
+        assertNull(seriesMixAccount("account.00000000-0000-0000-0000-000000000001", "0-0-0-0-1"))
+        val rosterId = id.uppercase()
+        val root = Files.createTempDirectory("mix-roster").toFile()
+        try {
+            val account = requireNotNull(seriesMixAccount(principal, rosterId))
+            val file = seriesMixFile(root, account, "home")
+            val store = SeriesMixStore { file }
+            assertTrue(store.replace(emptyList(), listOf(mix)) { true })
+            assertEquals(listOf(mix), store.read())
+            forgetSeriesMixes(root, rosterId, "home")
+            assertFalse(file.exists())
+            assertEquals(emptyList<SeriesMix>(), store.read())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun viewerFilesAreScopedAndProfileRemovalOnlyForgetsThatProfile() = runBlocking<Unit> {
         val root = Files.createTempDirectory("mix-viewers").toFile()
         try {

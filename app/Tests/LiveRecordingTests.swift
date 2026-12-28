@@ -37,6 +37,7 @@ enum LiveRecordingTests {
         try await testMedia()
         try testRules()
         try await testVault()
+        try await testBreaks()
         testPlayback()
         try await testSession()
         try await testScheduledCapture()
@@ -527,6 +528,10 @@ extension LiveRecordingTests {
             try await vault.record(mount, plan: nil, now: now)
             _ = try await vault.append(ts, seconds: 6, mount: mount)
             let clip = try await vault.stop(mount, keep: true).clips[0]
+            let playing = UUID()
+            try await vault.play(clip, mount: playing, now: now)
+            _ = try await vault.breaks(mount: playing, now: now, replacing: [.init(start: 1000, end: 2000)])
+            _ = try await vault.stop(playing, keep: true)
             return try await vault.export(clip, now: now)
         }
         let owner = LiveGuideChannel.digest("first-viewer"), other = LiveGuideChannel.digest("second-viewer")
@@ -555,6 +560,8 @@ extension LiveRecordingTests {
         let replacement = try await save(first, owner)
         LiveRecordingStorage.reconcile(root: root, now: now.addingTimeInterval(8 * 86_400))
         check("unvisited slots also expire", !manager.fileExists(atPath: replacement.path) && !manager.fileExists(atPath: rebound.path))
+        check("launch also expires unvisited recording markers", !manager.fileExists(atPath:
+              replacement.deletingPathExtension().appendingPathExtension("breaks").path))
         let last = try await save(first, owner)
         LiveRecordingStorage.retire(root: root)
         check("sign-out removes files, metadata and scratch synchronously", !manager.fileExists(atPath: last.path) && !manager.fileExists(atPath: root.path))
@@ -601,5 +608,64 @@ extension LiveRecordingTests {
               next.sources.isEmpty && next.failure != nil)
         next.close()
         await next.drained()
+    }
+}
+
+extension LiveRecordingTests {
+    @MainActor static func testBreaks() async throws {
+        typealias Span = LiveRecordingBreak
+        let ranges = [Span(start: 0, end: 1200), Span(start: 1200, end: 3500)]
+        check("breaks have a half-open skip window", Span.active(ranges, at: 1200, duration: 6000) == ranges.last &&
+              Span.active(ranges, at: 3500, duration: 6000) == nil && Span.active(ranges, at: 1, duration: 3000) == nil)
+        for bad in [[Span(start: -1, end: 2)], [Span(start: 0, end: 0)], [Span(start: 1, end: 6000)],
+                    [ranges[0], Span(start: 300, end: 500)], Array(ranges.reversed()), (0...64).map { Span(start: $0, end: $0 + 1) }] {
+            check("out-of-bounds or overlapping ranges cannot seek", !Span.valid(bad, duration: 6000) &&
+                  Span.active(bad, at: 1, duration: 6000) == nil)
+        }
+        for bad in [Double.nan, -.infinity, .infinity, -0.001, 6, .greatestFiniteMagnitude] {
+            check("invalid playback position rejected", Span.position(bad, limit: 6) == nil)
+        }
+        let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let owner = LiveGuideChannel.digest("local-breaks"), folder = directory.appendingPathComponent(owner)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = LiveRecordingVault(root: directory, owner: owner)
+        let live = UUID(), mount = UUID()
+        _ = try await store.open(now: now)
+        try await store.begin(live, station: channel.stationKey, target: 6)
+        try await store.record(live, plan: nil, now: now)
+        _ = try await store.append(ts, seconds: 6, mount: live)
+        check("live buffer never accepts markers", (try? await store.breaks(mount: live, now: now, replacing: ranges)) == nil)
+        let clip = try await store.stop(live, keep: true).clips[0]
+        try await store.play(clip, mount: mount, now: now)
+        check("saved break ranges commit locally", try await store.breaks(mount: mount, now: now, replacing: ranges) == ranges)
+        check("stale mount cannot remove markers", (try? await store.breaks(mount: UUID(), now: now, replacing: [])) == nil)
+        check("bad marker edit rejected", (try? await store.breaks(mount: mount, now: now, replacing: [ranges[0], ranges[0]])) == nil)
+        _ = try await store.stop(mount, keep: true)
+        let exported = try await store.export(clip, now: now)
+        check("breaks leave the local export unchanged", try Data(contentsOf: exported) == ts)
+        let metadata = folder.appendingPathComponent(clip.id.uuidString + ".breaks")
+        let other = LiveRecordingVault(root: directory, owner: LiveGuideChannel.digest("other-owner"))
+        _ = try await other.open(now: now)
+        check("another owner cannot read the markers", (try? await other.breaks(mount: mount, now: now)) == nil)
+        let next = LiveRecordingVault(root: directory, owner: owner)
+        _ = try await next.open(now: now)
+        try await next.play(clip, mount: mount, now: now)
+        check("breaks reopen for the same saved capture", try await next.breaks(mount: mount, now: now) == ranges)
+        _ = try await next.breaks(mount: mount, now: now, replacing: [])
+        check("clear removes the local marker file", !FileManager.default.fileExists(atPath: metadata.path))
+        _ = try await next.breaks(mount: mount, now: now, replacing: ranges)
+        try Data("corrupt".utf8).write(to: metadata)
+        check("malformed marker file ignored", try await next.breaks(mount: mount, now: now).isEmpty)
+        check("media survives malformed marks", try await next.resource("0.ts", mount: mount) == ts)
+        _ = try await next.breaks(mount: mount, now: now, replacing: ranges)
+        try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: exported.path)
+        check("changed capture cannot use prior marks", (try? await next.breaks(mount: mount, now: now))?.isEmpty != false)
+        _ = try await next.stop(mount, keep: true)
+        try await next.play(clip, mount: mount, now: now)
+        check("old ranges stay retired across remounts", try await next.breaks(mount: mount, now: now).isEmpty)
+        _ = try await next.breaks(mount: mount, now: now, replacing: ranges)
+        _ = try await next.stop(mount, keep: true)
+        _ = try await next.delete(clip)
+        check("recording deletion removes marker storage", !FileManager.default.fileExists(atPath: metadata.path))
     }
 }

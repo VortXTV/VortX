@@ -6590,3 +6590,41 @@ test("sign-out retires a pending provider retry and prevents a press on the old 
   assert.equal(streamHosts().length, 4);
   assert.equal(episodePlays.length, 0);
 });
+
+test("data saving retires speculative focus metadata on an unmetered connection", async t => {
+  const f = await focusedMovie(t);
+  try {
+    f.point();
+    await f.pass(800);
+    assert.equal(f.calls.length, 1);
+    localStorage.setItem("vortx.network-use.v1", "always");
+    window.dispatchEvent(new Event("vortx:network-use"));
+    assert.equal(f.calls[0].options.signal.aborted, true);
+    f.point(1);
+    await f.pass(800);
+    assert.equal(f.calls.length, 1);
+  } finally { localStorage.removeItem("vortx.network-use.v1"); f.ready(); }
+});
+
+for (const mode of ["usual", "always"]) test(`focus lookup adopted by Detail survives a cross-tab network change to ${mode}`, async t => {
+  const f = await focusedMovie(t);
+  const key = "vortx.network-use.v1";
+  t.after(() => saved.delete(key));
+  f.focus();
+  await f.pass(810);
+  const opening = f.open();
+  await tick();
+  assert.equal(f.calls.length, 3);
+  const signal = f.calls[0].options.signal;
+  saved.set(key, mode);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key, newValue: mode, storageArea: localStorage }));
+  await tick();
+  const aborted = signal.aborted;
+  f.ready();
+  f.slow.resolve();
+  await opening;
+  await tick();
+  assert.equal(aborted, false);
+  assert.ok(find('[data-action="play-best"]'));
+  assert.equal(f.calls.length, 3);
+});

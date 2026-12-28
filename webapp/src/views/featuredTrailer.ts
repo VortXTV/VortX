@@ -1,3 +1,4 @@
+import { networkUse, watchNetworkUse } from "../lib/networkUse";
 import { expandTrailer } from "./expandedTrailer";
 import { autoplayTrailerUrl } from "../lib/autoplayTrailer";
 import { nativePlaybackOwned } from "../lib/desktop";
@@ -36,6 +37,39 @@ function framePreview(clip: HTMLVideoElement) {
 
 /** Each painted hero owns one inline preview. It never opens the full player or writes watch progress. */
 export function previewFeatured(host: HTMLElement, item: MetaItem, current: () => boolean): () => void {
+  let saving = networkUse().saving;
+  let stop = saving ? undefined : mountPreview(host, item, current);
+  const restore = () => {
+    if (!saving && !stop && host.isConnected && !document.hidden && current()) {
+      stop = mountPreview(host, item, current);
+    }
+  };
+  const off = watchNetworkUse(next => {
+    if (saving === next.saving) return;
+    saving = next.saving;
+    // An explicitly expanded trailer belongs to the viewer until they go back.
+    if (saving && !host.classList.contains("preview-expanded")) {
+      stop?.();
+      stop = undefined;
+    } else restore();
+  });
+  // Keep the owner until disposal even when a constrained host has no mounted preview.
+  const offOwner = onSessionAuthority(dispose);
+  window.addEventListener("vortx:profile-changed", dispose);
+  window.addEventListener("vortx:addons-changed", dispose);
+  document.addEventListener("visibilitychange", restore);
+  function dispose() {
+    offOwner();
+    off();
+    document.removeEventListener("visibilitychange", restore);
+    window.removeEventListener("vortx:profile-changed", dispose);
+    window.removeEventListener("vortx:addons-changed", dispose);
+    stop?.();
+  }
+  return dispose;
+}
+
+function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean): () => void {
   const prefs = getSettings("permissions");
   if (prefs.autoplayTrailers !== true || prefs.trailerAutoplayAllowed !== true ||
       prefs.performance === "reduced" || typeof IntersectionObserver === "undefined" || !current()) return () => {};
@@ -82,7 +116,6 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   if (detail) overlay?.observe(detail, { attributes: true, attributeFilter: ["class"] });
   overlay?.observe(document.body, { childList: true });
   overlay?.observe(host, { attributes: true, attributeFilter: ["hidden", "aria-hidden", "inert"] });
-  const offOwner = onSessionAuthority(stop);
   const offSettings = onSettingsChange(next => {
     if (video) framePreview(video);
     if (next.performance === "reduced" || next.trailerDelay !== prefs.trailerDelay ||
@@ -226,8 +259,6 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   document.addEventListener("visibilitychange", check);
   window.addEventListener("pagehide", stop);
   window.addEventListener("blur", stop);
-  window.addEventListener("vortx:profile-changed", stop);
-  window.addEventListener("vortx:addons-changed", stop);
   window.addEventListener("storage", storageChanged);
   motion.addEventListener?.("change", check);
   observer.observe(host);
@@ -239,14 +270,11 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
     observer.disconnect();
     overlay?.disconnect();
     sound.dispose();
-    offOwner();
     offSettings();
     offPermissions();
     document.removeEventListener("visibilitychange", check);
     window.removeEventListener("pagehide", stop);
     window.removeEventListener("blur", stop);
-    window.removeEventListener("vortx:profile-changed", stop);
-    window.removeEventListener("vortx:addons-changed", stop);
     window.removeEventListener("storage", storageChanged);
     motion.removeEventListener?.("change", check);
     const restore = (expanded && layer?.contains(document.activeElement)) || document.activeElement === expand;
@@ -297,7 +325,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
     button.setAttribute("aria-haspopup", "dialog");
     const back = () => {
       if (!expanded) return;
-      if (!sameSource() || clip.paused) return stop();
+      if (networkUse().saving || !sameSource() || clip.paused) return stop();
       expanded.dispose();
       expanded = undefined;
       host.classList.remove("preview-expanded");
@@ -318,11 +346,11 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   }
 
   async function start() {
-    if (!visible()) return stop();
+    if (networkUse().saving || !visible()) return stop();
     timer = window.setTimeout(stop, 10000);
     try {
       const url = await autoplayTrailerUrl(item, prefs, request.signal, visible);
-      if (!url || !visible()) return stop();
+      if (!url || networkUse().saving || !visible()) return stop();
       const clip = video = document.createElement("video");
       clip.className = "featured-trailer";
       framePreview(clip);

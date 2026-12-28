@@ -38,8 +38,12 @@ internal class NativeHistoryTransfer(
         internal val update: Long,
         internal val entries: List<WatchHistoryFile.Entry>,
         internal val localPosters: Map<String, String>,
-        val skipped: Int,
+        val trakt: Boolean,
+        val duplicates: Int,
+        val unavailable: Int,
+        val unchanged: Int,
     ) {
+        val skipped get() = duplicates + unavailable + unchanged
         val count get() = entries.size
         val completed = entries.count { it.watched }
     }
@@ -61,12 +65,12 @@ internal class NativeHistoryTransfer(
         return Export(bytes, rows.entries.size, rows.skipped)
     }
 
-    fun prepareImport(input: InputStream): Preview {
+    fun prepareImport(input: InputStream, trakt: Boolean = false): Preview {
         check(current())
-        val file = WatchHistoryFile.read(input)
+        val file = if (trakt) WatchHistoryFile.readTrakt(input) else WatchHistoryFile.read(input)
         val (library, playback, update) = snapshot()
         val index = NativeResumeIndex(library)
-        val rows = WatchHistoryFile.linkedRows(file.entries, index)
+        val rows = WatchHistoryFile.linkedRows(file.entries, index, library.takeIf { trakt })
         val existing = WatchHistoryFile.project(playback, library = library).entries.associateBy { index.key(it.videoId) }
         val contexts = library.optJSONObject("watchContexts")
         val latestContext = mutableMapOf<String, Long>()
@@ -119,7 +123,8 @@ internal class NativeHistoryTransfer(
             )
         }
         check(current() && session.updates.value == update)
-        return Preview(this, update, incoming, posters, file.skipped + file.entries.size - incoming.size)
+        return Preview(this, update, incoming, posters, trakt, file.duplicates, file.skipped,
+            file.entries.size - incoming.size)
     }
 
     fun commit(preview: Preview, active: () -> Boolean) {

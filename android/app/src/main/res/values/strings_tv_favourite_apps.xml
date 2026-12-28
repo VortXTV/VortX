@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tv_apps_title">Favourite apps</string>
+    <string name="tv_apps_detail">Pin apps to Home for this profile on this TV. Choose Add app to see available TV apps. Your choices stay on this device.</string>
+    <string name="tv_apps_add">Add app</string>
+    <string name="tv_apps_open">Open %1$s</string>
+    <string name="tv_apps_pin">Pin %1$s to Home</string>
+    <string name="tv_apps_remove">Remove</string>
+    <string name="tv_apps_unpin">Remove %1$s from Home</string>
+    <string name="tv_apps_missing">Unavailable app in position %1$d</string>
+    <string name="tv_apps_failure">Couldn’t update favourites. Try again.</string>
+    <string name="tv_apps_cannot_open">This app can’t open right now.</string>
+    <string name="tv_apps_updated">Favourite apps updated</string>
+    <string name="tv_apps_loading">Looking for TV apps…</string>
+    <string name="tv_apps_empty">No more TV apps are available to pin.</string>
+    <string name="tv_apps_full">Remove a favourite to add another app.</string>
+</resources>

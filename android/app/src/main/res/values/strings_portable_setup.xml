@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="setup_transfer">Transfer setup</string>
+    <string name="setup_title">Portable setup</string>
+    <string name="setup_summary">Choose which layout settings to take with you. Codes contain only the choices you select. Other settings stay as they are.</string>
+    <string name="setup_export">Export choices</string>
+    <string name="setup_reset">Review defaults</string>
+    <string name="setup_code">Setup code</string>
+    <string name="setup_preview">Preview code</string>
+    <string name="setup_open">Open text file</string>
+    <string name="setup_save">Save text file</string>
+    <string name="setup_close">Close</string>
+    <string name="setup_include">Include in the code</string>
+    <string name="setup_review">Current and incoming choices</string>
+    <string name="setup_defaults">Reset selected choices to defaults</string>
+    <string name="setup_create">Create code</string>
+    <string name="setup_apply">Apply selected changes</string>
+    <string name="setup_undo">Undo changes</string>
+    <string name="setup_on">On</string>
+    <string name="setup_off">Off</string>
+    <string name="setup_change">%1$s to %2$s</string>
+    <string name="setup_same">%1$s · %2$s · Unchanged</string>
+    <string name="setup_skip">%1$s · Unavailable on this device</string>
+    <string name="setup_invalid">Invalid or unsupported setup code. Nothing changed.</string>
+    <string name="setup_ready">Enter this setup code on your other device.</string>
+    <string name="setup_saved">Selected choices saved for this profile on this device.</string>
+    <string name="setup_restored">Previous choices restored.</string>
+    <string name="setup_failed">Could not save these choices. Reopen Transfer setup.</string>
+    <string name="setup_file_failed">Use a local text file up to 32 bytes. If files are unavailable, enter the code instead.</string>
+    <string name="setup_file_saved">Setup file saved.</string>
+</resources>

@@ -1224,10 +1224,15 @@ enum LiveRecordingStorage {
             for slot in children(profile) where slot.lastPathComponent.range(of: #"^[0-9a-f]{64}\z"#, options: .regularExpression) != nil {
                 for item in children(slot) {
                     if item.lastPathComponent == "buffer" { try? FileManager.default.removeItem(at: item) }
-                    guard item.pathExtension == "ts", UUID(uuidString: item.deletingPathExtension().lastPathComponent) != nil,
-                          let date = try? item.resourceValues(forKeys: [.creationDateKey]).creationDate,
+                    let capture = item.deletingPathExtension()
+                    guard UUID(uuidString: capture.lastPathComponent) != nil else { continue }
+                    if item.pathExtension == "breaks", !FileManager.default.fileExists(atPath: capture.appendingPathExtension("ts").path) {
+                        try? FileManager.default.removeItem(at: item)
+                    }
+                    guard item.pathExtension == "ts", let date = try? item.resourceValues(forKeys: [.creationDateKey]).creationDate,
                           now.timeIntervalSince(date) >= retention else { continue }
                     try? FileManager.default.removeItem(at: item)
+                    try? FileManager.default.removeItem(at: capture.appendingPathExtension("breaks"))
                 }
             }
         }

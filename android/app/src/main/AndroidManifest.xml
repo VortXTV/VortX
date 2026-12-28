@@ -34,6 +34,9 @@
     <!-- Permit accurate SAF capability discovery under Android 11+ package visibility. -->
     <queries>
         <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
             <action android:name="android.intent.action.OPEN_DOCUMENT_TREE" />
         </intent>
         <!-- The player's own-subtitle-file picker: the row shows only when a picker can answer (Android TV). -->
@@ -44,6 +47,11 @@
         <intent>
             <action android:name="android.intent.action.CREATE_DOCUMENT" />
             <data android:mimeType="*/*" />
+        </intent>
+        <!-- User-selected TV favourites need launch checks and local artwork on Android 11+. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
         </intent>
     </queries>
 

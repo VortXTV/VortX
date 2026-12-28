@@ -213,6 +213,10 @@ internal class PreparedEpisodeSlot<C : Any>(
         active === ticket && isAuthorityCurrent(ticket.capture) &&
             (readyAt?.let { nowMs() - it < freshnessMs } != false)
 
+    @Synchronized fun pauseVideoRead() {
+        ready?.nextVideo?.pauseLoading()
+    }
+
     @Synchronized fun stopVideo() {
         ready?.nextVideo?.close()
     }

@@ -207,3 +207,16 @@
   #app .search-form, #app .rail-head { flex-wrap: wrap; }
   #app .search-input { min-width: 0; flex-basis: min(100%, 12rem); }
 }
+
+#portable-setup {
+  padding: var(--space-md);
+  margin-block: var(--space-sm);
+  background: var(--surface);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#portable-setup p { color: var(--muted); margin-block: .75rem; }
+#portable-setup .settings-search-tools { flex-wrap: wrap; margin-block: var(--space-sm); }
+#portable-setup .field { display: block; width: min(100%, 26rem); min-height: 44px; }
+#portable-setup code { display: block; user-select: all; margin-bottom: 1rem; font-size: 1.15em; }
+#portable-setup button, [data-setup="open"] { min-height: 44px; max-width: 100%; white-space: normal; }

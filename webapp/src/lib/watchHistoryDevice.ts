@@ -5,7 +5,7 @@ import { canonicalPlaybackIdentity } from "./continue-watching-dedupe";
 import { canonicalJSONHashSync, newProfileEditEventID } from "./nativeProfileEvents";
 import type { HistoryPlayback, ViewerHistory } from "./nativeSyncProjection";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
-import { episodeAddress, historyEntry, historyFile, historyIdentityGuard, newerHistory, readHistoryFile, type HistoryEntry } from "./watchHistoryFile";
+import { episodeAddress, historyEntry, historyFile, historyIdentityGuard, newerHistory, readHistoryFile, readTraktHistory, type HistoryEntry } from "./watchHistoryFile";
 
 // Neither a browser backup nor an account document carries this optional local collection.
 const prefix = (account?: string) =>
@@ -135,14 +135,14 @@ export function historyArchive(
       if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:history-changed"));
     }
   }
-  function plan(incoming: HistoryEntry[] = [], completion?: HistoryEntry, through?: string) {
+  function plan(incoming: HistoryEntry[] = [], completion?: HistoryEntry, through?: string, tracker = false) {
     const previous = raw();
     const saved = previous === null ? [] : readHistoryFile(new TextEncoder().encode(previous)).entries;
     const source = snapshot() ?? unavailable();
     const all = new Map<string, HistoryEntry>();
     const accepted = new Map<string, HistoryEntry>();
     const canonical = source.canonical ?? ((id: string) => id);
-    const unitOf = (row: HistoryEntry) => canonical(row.videoId, row.metaId);
+    const unitOf = (row: Pick<HistoryEntry, "metaId" | "videoId">) => canonical(row.videoId, row.metaId);
     const completing = completion && unitOf(completion), check = historyIdentityGuard();
     let skipped = source.skipped ?? 0, plays = 0;
     // Calendar reads alone compare episode coordinates. Portable import and
@@ -173,11 +173,39 @@ export function historyArchive(
       all.set(unit, row);
       return unit;
     }
+    // A tracker event has no runtime and its count covers only this file.
+    // Protect profile evidence by unit before trying to export its display title.
+    const tracked = tracker ? new Map<string, {
+      latest: number; runtimeAt: number; durationMs: number; timesWatched: number;
+    }>() : undefined;
+    if (tracked) for (const row of incoming) {
+      const unit = unitOf(row);
+      if (tracked.has(unit)) unavailable();
+      check(row, canonical(row.metaId), unit);
+      tracked.set(unit, { latest: 0, runtimeAt: 0, durationMs: 0, timesWatched: 0 });
+    }
+    function protect(row: HistoryEntry | HistoryPlayback, at: number) {
+      if (!tracked || !Number.isFinite(at)) return;
+      const unit = unitOf(row), evidence = tracked.get(unit);
+      if (!evidence || at <= Math.max(source.retired.get(unit) ?? 0, source.retired.get(canonical(row.metaId)) ?? 0)) return;
+      evidence.latest = Math.max(evidence.latest, at);
+      if (at > evidence.runtimeAt && Number.isSafeInteger(row.durationMs) && row.durationMs > 0 && row.durationMs <= 31_536_000_000) {
+        evidence.runtimeAt = at;
+        evidence.durationMs = row.durationMs;
+      }
+      if (row.watched && Number.isSafeInteger(row.timesWatched) && row.timesWatched <= 1_000_000) {
+        evidence.timesWatched = Math.max(evidence.timesWatched, row.timesWatched);
+      }
+    }
     // A newer browser resume can win the display without becoming durable. Preserve
     // imported rows independently until explicitly retired or replaced by an accepted edit.
     const local = saved.filter(row => !retired(row));
-    for (const row of local) take(row);
+    for (const row of local) {
+      if (tracked) protect(row, Date.parse(row.watchedAt) / 1000);
+      take(row);
+    }
     for (const row of source.entries) {
+      if (tracked) protect(row, row.at);
       let entry: HistoryEntry;
       try {
         const watchedAt = new Date(row.at * 1000).toISOString();
@@ -192,13 +220,21 @@ export function historyArchive(
         incoming = [{ ...completion, timesWatched: Math.min(1_000_000, plays + 1) }];
       }
     }
+    let incomingPlays = 0;
     for (const row of incoming) {
       if (retired(row)) continue;
-      const unit = take(row);
-      if (unit) accepted.set(unit, row);
+      const prior = tracked?.get(unitOf(row));
+      if (prior && prior.latest * 1000 >= Date.parse(row.watchedAt)) continue;
+      const merged = prior ? { ...row, durationMs: row.durationMs || prior.durationMs,
+        timesWatched: Math.max(row.timesWatched, prior.timesWatched) } : row;
+      const unit = take(merged);
+      if (unit) {
+        accepted.set(unit, merged);
+        if (prior) incomingPlays += row.timesWatched;
+      }
     }
     guard();
-    return { previous, all, local, skipped, accepted, unitOf, source };
+    return { previous, all, local, skipped, accepted, unitOf, source, incomingPlays };
   }
   function manualMarks() {
     guard();
@@ -346,19 +382,29 @@ export function historyArchive(
       const entries = [...all.values()].sort((a, b) => b.watchedAt.localeCompare(a.watchedAt) || a.videoId.localeCompare(b.videoId));
       return { entries, skipped, recording: enabled() };
     },
-    preview(bytes: Uint8Array) {
+    preview(bytes: Uint8Array, source: "vortx" | "trakt" = "vortx") {
       guard();
-      const { entries, duplicates } = readHistoryFile(bytes);
-      const { previous, accepted } = plan(entries);
+      const tracker = source === "trakt";
+      const { entries, duplicates, unavailable: skipped } = tracker
+        ? readTraktHistory(bytes) : { ...readHistoryFile(bytes), unavailable: 0 };
+      const prepare = () => plan(entries, undefined, undefined, tracker);
+      const { previous, accepted, incomingPlays: plays } = prepare();
       let pending = true;
-      return { accepted: accepted.size, ignored: duplicates + entries.length - accepted.size,
+      return { accepted: accepted.size, plays, duplicates, skipped, unchanged: entries.length - accepted.size,
+        ignored: skipped + duplicates + entries.length - accepted.size,
         async confirm() {
           if (!pending || !accepted.size) unavailable();
           pending = false;
           await write(() => {
-            const next = plan(entries);
-            if (next.previous !== previous || next.accepted.size !== accepted.size) unavailable();
-            for (const [unit, row] of accepted) if (next.accepted.get(unit) !== row) unavailable();
+            const next = prepare();
+            if (next.previous !== previous || next.accepted.size !== accepted.size || next.incomingPlays !== plays) unavailable();
+            for (const [unit, row] of accepted) {
+              const reviewed = next.accepted.get(unit);
+              if (reviewed === row) continue;
+              // Tracker merges copy the same immutable file row, changing only these two fields.
+              if (!tracker || !reviewed || reviewed.videoId !== row.videoId ||
+                  reviewed.durationMs !== row.durationMs || reviewed.timesWatched !== row.timesWatched) unavailable();
+            }
             save(next);
           });
         } };

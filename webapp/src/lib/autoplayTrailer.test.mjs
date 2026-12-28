@@ -989,3 +989,86 @@ test("an audible preview observes this viewer’s ceiling and never raises its o
     assert.equal(clip.volume, .15);
   }
 });
+
+test("data saving retires a mounted preview and restores it only on the current hero", async t => {
+  const link = Object.assign(new EventTarget(), { type: "wifi" });
+  Object.defineProperty(navigator, "connection", { configurable: true, value: link });
+  t.after(() => delete navigator.connection);
+  const f = await hero(t, prefs);
+  localStorage.setItem("vortx.network-use.v1", "metered");
+  await f.open();
+  const clip = f.video();
+  assert.ok(clip);
+  link.type = "cellular";
+  link.dispatchEvent(new Event("change"));
+  assert.equal(clip.paused, true);
+  assert.equal(f.video(), null);
+  const count = f.observers.length;
+  document.hidden = true;
+  link.type = "wifi";
+  link.dispatchEvent(new Event("change"));
+  assert.equal(f.observers.length, count);
+  document.hidden = false;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  assert.equal(f.observers.length, count + 1);
+  f.observers.at(-1)(true);
+  f.tickFor(500);
+  await flush();
+  assert.equal(f.starts.length, 2);
+  assert.notEqual(f.video(), clip);
+  f.board.disposeFeatured();
+  for (const type of ["cellular", "wifi"]) {
+    link.type = type;
+    link.dispatchEvent(new Event("change"));
+  }
+  f.observers.at(-1)(true);
+  f.tickFor(500);
+  await flush();
+  assert.equal(f.starts.length, 2);
+});
+
+test("a change to a limited connection aborts an outstanding trailer request", async t => {
+  const link = Object.assign(new EventTarget(), { type: "wifi", saveData: false });
+  Object.defineProperty(navigator, "connection", { configurable: true, value: link });
+  t.after(() => delete navigator.connection);
+  const f = await hero(t, { ...prefs, trailerAutoplayOrder: "latest", tmdbKey: "fixture" });
+  localStorage.setItem("vortx.network-use.v1", "metered");
+  const pending = deferred();
+  let signal;
+  globalThis.fetch = async (_, options) => { signal = options.signal; return pending.promise; };
+  await f.open();
+  link.saveData = true;
+  link.dispatchEvent(new Event("change"));
+  assert.equal(signal?.aborted, true);
+  pending.resolve(Response.json({ movie_results: [{ id: 7 }] }));
+  await flush();
+  assert.deepEqual(f.starts, []);
+});
+
+for (const edge of ["vortx:profile-changed", "vortx:addons-changed", "authority"]) {
+  for (const started of [false, true]) {
+    test(`a constrained hero cannot outlive ${edge} (started=${started})`, async t => {
+      const link = Object.assign(new EventTarget(), { type: started ? "wifi" : "cellular" });
+      Object.defineProperty(navigator, "connection", { configurable: true, value: link });
+      t.after(() => delete navigator.connection);
+      const f = await hero(t, prefs);
+      const vault = await import("./vault.ts?auth-fixture=preview" + realm);
+      vault.startSessionAuthority();
+      localStorage.setItem("vortx.network-use.v1", "metered");
+      await f.open();
+      assert.equal(f.starts.length, Number(started));
+      link.type = "cellular";
+      link.dispatchEvent(new Event("change"));
+      assert.equal(f.video(), null);
+      if (edge === "authority") window.dispatchEvent(Object.assign(new Event("storage"), { key: null }));
+      else window.dispatchEvent(new Event(edge));
+      link.type = "wifi";
+      link.dispatchEvent(new Event("change"));
+      f.observers.at(-1)?.(true);
+      f.tickFor(500);
+      await flush();
+      assert.equal(f.starts.length, Number(started));
+      assert.equal(f.video(), null);
+    });
+  }
+}

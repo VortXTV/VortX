@@ -36,6 +36,7 @@ class NextVideoSlotTest {
         assertNull(slot.start(this, pos = 181_000))
         assertNull(slot.start(this, pos = 200_000))
         assertEquals(2, origin.requests.size)
+        slot.pauseLoading() // A completed buffer is already local.
         val adopted = slot.adopt(incoming, true)
         val relay = adopted.playbackLease as NextVideoPlayback
         try {
@@ -119,7 +120,10 @@ class NextVideoSlotTest {
         assertEquals(2, origin.requests.size)
     }
 
-    @Test fun childCancellationAbortsThePendingResolverAndNeverFollowsItsRedirect() = runBlocking {
+    @Test fun childCancellationAbortsThePendingResolverAndNeverFollowsItsRedirect() = cancelRead(false)
+    @Test fun savingDataStopsAnUnclaimedRead() = cancelRead(true)
+
+    private fun cancelRead(saving: Boolean) = runBlocking {
         val entered = CountDownLatch(1)
         val cancelled = CountDownLatch(1)
         var count = 0
@@ -145,7 +149,7 @@ class NextVideoSlotTest {
         val job = requireNotNull(slot.start(this))
         try {
             assertTrue(entered.await(3, TimeUnit.SECONDS))
-            job.cancel()
+            if (saving) slot.pauseLoading() else job.cancel()
             assertTrue("the blocked call must be cancelled before completing", cancelled.await(1, TimeUnit.SECONDS))
             job.join()
             assertEquals(1, count)

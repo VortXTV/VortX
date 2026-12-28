@@ -1,3 +1,4 @@
+import { networkUse, watchNetworkUse } from "./networkUse";
 import { posterCurrent } from "./posterOwner";
 import { CINEMETA_URL, fetchMeta, supportsResource } from "./addon";
 import { addonOrder, captureMetadataScope } from "./addonOrder";
@@ -29,7 +30,7 @@ export interface FocusedMovie {
 function available() {
   const device = navigator as Device;
   const link = device.connection;
-  if (device.onLine === false || link?.saveData || link?.metered || link?.type === "cellular" || link?.type === "none" ||
+  if (networkUse().saving || device.onLine === false || link?.saveData || link?.metered || link?.type === "cellular" || link?.type === "none" ||
       ["slow-2g", "2g", "3g"].includes(link?.effectiveType ?? "") ||
       window.matchMedia?.("(prefers-reduced-data: reduce)").matches || getSettings().performance === "reduced") return false;
   // Tablet browsers can report a desktop identity and mobile=false, even in TV layout.
@@ -170,7 +171,8 @@ export function bindFocusLookup(installed: () => Addon[]) {
     let timer = schedule();
   }
 
-  const release = [onSessionAuthority(retireSurface), onSettingsChange(invalidate)];
+  const release = [onSessionAuthority(retireSurface), onSettingsChange(invalidate),
+    watchNetworkUse(use => { if (use.saving) retire(); })];
   function listen(node: EventTarget | undefined, name: string, run: (event: Event) => void) {
     node?.addEventListener?.(name, run, { capture: true, passive: true });
     release.push(() => node?.removeEventListener?.(name, run, { capture: true }));

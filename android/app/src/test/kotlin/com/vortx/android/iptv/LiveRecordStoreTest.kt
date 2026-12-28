@@ -166,4 +166,53 @@ class LiveRecordStoreTest {
         assertNull(library.file(next, now))
         assertTrue(library.saved(now).isEmpty())
     }
+
+    @Test fun breaksAreLocalBoundedAndNeverAlterASavedTransport() {
+        val library = store()
+        val marks = listOf(LiveRecordBreak(0, 1200), LiveRecordBreak(1200, 3200))
+        assertEquals(marks.last(), LiveRecordBreak.active(marks, 1200, 5000))
+        assertNull(LiveRecordBreak.active(marks, 3200, 5000))
+        assertNull(LiveRecordBreak.active(marks, 0, 3000))
+        val invalid = listOf(listOf(LiveRecordBreak(-1, 1)), listOf(LiveRecordBreak(1, 1)),
+            listOf(LiveRecordBreak(10, 5)), listOf(LiveRecordBreak(2, 5000)),
+            marks.reversed(), listOf(marks.first(), LiveRecordBreak(1199, 2000)),
+            (0L..64L).map { LiveRecordBreak(it, it + 1) })
+        library.buffer(recordStation, 5).use { buffer ->
+            buffer.start(recordEvent, recordEvent, now)
+            buffer.append(entry(0), media)
+            buffer.finish()
+        }
+        val clip = library.saved(now).single()
+        val file = library.file(clip, now)!!
+        for (bad in invalid) {
+            assertFalse(LiveRecordBreak.valid(bad, clip.durationMs))
+            assertNull(LiveRecordBreak.active(bad, 0, clip.durationMs))
+            assertThrows(Exception::class.java) { library.breaks(clip, now, bad) }
+        }
+        assertEquals(marks, library.breaks(clip, now, marks))
+        assertEquals(marks, store().breaks(clip, now))
+        assertArrayEquals(media, file.readBytes())
+        assertThrows(Exception::class.java) { store(recordOwner.copy(profileId = "other")).breaks(clip, now) }
+        assertThrows(Exception::class.java) { store(visible = emptySet()).breaks(clip, now) }
+        active = false
+        assertThrows(Exception::class.java) { library.breaks(clip, now, emptyList()) }
+        active = true
+        fun sidecar() = library.directory.listFiles()!!.single { it.extension == "breaks" }
+        val sidecar = sidecar()
+        library.breaks(clip, now, emptyList())
+        assertFalse(sidecar.exists())
+        library.breaks(clip, now, marks)
+        sidecar.appendText("\n0,42")
+        assertTrue(library.breaks(clip, now).isEmpty())
+        assertArrayEquals(media, library.file(clip, now)!!.readBytes())
+        library.breaks(clip, now, marks)
+        val previous = file.lastModified()
+        assertTrue(file.setLastModified(previous - 10000))
+        assertTrue(library.breaks(clip, now).isEmpty())
+        assertThrows(Exception::class.java) { library.breaks(clip, now, marks, previous) }
+        library.breaks(clip, now, marks)
+        assertTrue(library.delete(clip, now))
+        assertFalse(sidecar.exists())
+        assertThrows(Exception::class.java) { library.breaks(clip, now) }
+    }
 }

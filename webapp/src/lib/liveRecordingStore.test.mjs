@@ -99,3 +99,66 @@ test("the same account and shared binding can reopen recordings only with the sa
   assert.notEqual(rebound.owner.database(), replaced);
   assert.notEqual(rebound.owner.stamp, again.owner.stamp);
 });
+
+test("breaks require the same retained capture and reader, never touch media, and disappear on removal", async t => {
+  const { RecordingStore, validBreaks, breakAt } = await store();
+  const file = { id, station, start: time, target: 4, durations: [4, 4], bytes: 376 };
+  const ranges = [[0, 1200], [1200, 2500], [3000, 5600]];
+  assert.ok(validBreaks(ranges, 8000));
+  assert.deepEqual(breakAt(ranges, 1200, 8000), ranges[1]);
+  assert.equal(breakAt(ranges, 2500, 8000), undefined);
+  assert.equal(breakAt(ranges, 4499, 5000), undefined);
+  for (const bad of [false, [[0, 0]], [[-1, 1]], [[1, 8000]], [[4, 3]], [[1, Infinity]], [[1.5, 2]],
+    [[4, 6], [5, 10]], [[6, 7], [1, 2]], [[1, 2, 3]], [null], new Array(4), Array.from({ length: 65 }, (_, i) => [i, i + 1])]) {
+    assert.equal(validBreaks(bad, 8000), false);
+    assert.equal(breakAt(bad, 1, 8000), undefined);
+  }
+  t.mock.method(Date, "now", () => time + 6000);
+  let current = true;
+  const owner = { current: () => current, stamp: "x".repeat(64) };
+  const index = { stamp: owner.stamp, files: [structuredClone(file)], rules: [] };
+  const shelf = new Map([["index", index]]), parts = new Map();
+  // Run the real store callbacks with a minimal queued IndexedDB transaction.
+  const db = { transaction() {
+    let aborted = false;
+    const queue = [];
+    const tx = { abort() { aborted = true; }, objectStore(name) {
+      const table = name === "shelf" ? shelf : parts;
+      return {
+        get(key) { const req = {}; queue.push(() => { req.result = structuredClone(table.get(key)); req.onsuccess?.(); }); return req; },
+        put(value, key) { table.set(key, structuredClone(value)); },
+        delete(key) { table.delete(key); },
+      };
+    } };
+    queueMicrotask(() => { while (!aborted && queue.length) queue.shift()(); if (aborted) tx.onabort(); else tx.oncomplete?.(); });
+    return tx;
+  } };
+  const reader = new RecordingStore(db, owner, () => true);
+  const live = () => true;
+  await assert.rejects(reader.breaks(file, live, ranges));
+  assert.ok(await reader.claim(file));
+  assert.deepEqual(await reader.breaks(file, live, ranges), ranges);
+  assert.deepEqual(await reader.breaks(file, live), ranges);
+  assert.deepEqual(index.files[0], file);
+  assert.equal(parts.size, 0);
+  await assert.rejects(reader.breaks(file, () => false, []));
+  await assert.rejects(reader.breaks(file, live, [[0, 9000]]));
+  const key = "breaks." + id, saved = structuredClone(shelf.get(key));
+  assert.ok(saved);
+  index.files[0].durations = [3.5, 4];
+  await assert.rejects(reader.breaks(file, live));
+  assert.deepEqual(await reader.breaks(index.files[0], live), []);
+  index.files[0].durations = [4, 4];
+  shelf.set(key, { ...saved, ranges: [[1, 3], [2, 4]] });
+  assert.deepEqual(await reader.breaks(file, live), []);
+  shelf.set(key, saved);
+  assert.deepEqual(await reader.breaks(file, live, []), []);
+  assert.equal(shelf.has(key), false);
+  await reader.breaks(file, live, ranges);
+  current = false;
+  await assert.rejects(reader.breaks(file, live));
+  current = true;
+  reader.release(file);
+  await reader.manage(file, "remove", live);
+  assert.equal(shelf.has(key), false);
+});

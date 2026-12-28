@@ -14,6 +14,7 @@ type Timing = {
   active(): SkipSegment | null;
   skip(pressed: SkipSegment): void;
   changed(): void;
+  closed?(): void;
 };
 
 function preview(segment: SkipSegment | undefined, strict: boolean) {
@@ -25,8 +26,7 @@ function preview(segment: SkipSegment | undefined, strict: boolean) {
   return range + (strict ? "Needs a second matching source. Manual only." : "File chapter.");
 }
 
-/** The native desktop transport currently supplies no chapter timing. It can edit the same
- *  title policy but cannot authorise a seek. The browser and packaged TVs supply a live clock. */
+/** A player without verified timing can edit the same title policy but cannot authorise a seek. */
 export function mountTitleSkips(menu: HTMLElement, target: TitleSkipTarget, current: () => boolean, timing?: Timing) {
   let disposed = false;
   const store = titleSkipStore(target, () => !disposed && menu.isConnected && current());
@@ -67,7 +67,12 @@ export function mountTitleSkips(menu: HTMLElement, target: TitleSkipTarget, curr
   const body = root.querySelector<HTMLElement>("#skip-open")!;
   const note = (message: string) => setText(get("status"), message);
   let choice: TitleSkips | null = null, previous = "", expanded = "";
-  let pressed: SkipSegment | null = null;
+  let pressed: SkipSegment | null = null, held: SkipSegment | null = null;
+  const now = get("now");
+  now.addEventListener("pointerdown", event => {
+    held = event.isPrimary && event.button === 0 && !now.closest("[hidden], [inert]") ? pressed : null;
+  });
+  now.addEventListener("pointercancel", () => { held = null; });
   function expand(id: string, open: boolean) {
     root.querySelector<HTMLElement>("#skip-" + id)!.hidden = !open;
     get(id).setAttribute("aria-expanded", String(open));
@@ -80,6 +85,8 @@ export function mountTitleSkips(menu: HTMLElement, target: TitleSkipTarget, curr
     }
   }
   function close() {
+    if (!body.hidden) timing?.closed?.();
+    held = pressed = null;
     collapse();
     expand("open", false);
     note("");
@@ -100,13 +107,13 @@ export function mountTitleSkips(menu: HTMLElement, target: TitleSkipTarget, curr
     if (body.hidden || menu.hidden) return choice;
     const active = timing?.active();
     pressed = active && active.kind !== "preview" ? active : null;
+    if (pressed !== held) held = null;
     const spans = timing?.segments();
     const notes = skipKinds.map(kind => spans ? preview(pressed?.kind === kind ? pressed :
       spans.find(segment => segment.kind === kind), !!choice?.agreement) : "Timing unavailable in this player.");
     const shown = JSON.stringify([snapshot, notes, pressed?.kind]);
     if (shown === previous) return choice;
     previous = shown;
-    const now = get("now");
     if (!pressed && document.activeElement === now) get("open").focus();
     now.hidden = !pressed;
     setText(now, pressed ? skipLabel(pressed.kind) + " now" : "");
@@ -150,7 +157,10 @@ export function mountTitleSkips(menu: HTMLElement, target: TitleSkipTarget, curr
       return;
     }
     if (action === "now") {
-      if (pressed) timing?.skip(pressed);
+      // Keyboard, controller and assistive clicks have no pointer press.
+      const allowed = !(event as MouseEvent).detail || held === pressed;
+      held = null;
+      if (allowed && pressed) timing?.skip(pressed);
       return;
     }
     if (action === "cancel") { collapse(true); return; }

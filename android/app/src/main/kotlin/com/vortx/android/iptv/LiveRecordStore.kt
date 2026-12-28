@@ -23,6 +23,24 @@ internal data class LiveRecording(
     val episode: String, val bytes: Long,
 )
 
+/** Milliseconds on the unmodified local recording. The end is the first playable instant. */
+internal data class LiveRecordBreak(val start: Long, val end: Long) {
+    companion object {
+        fun valid(ranges: List<LiveRecordBreak>, duration: Long): Boolean {
+            if (duration <= 0 || ranges.size > 64) return false
+            var previous = 0L
+            for (range in ranges) {
+                if (range.start < previous || range.start >= range.end || range.end >= duration) return false
+                previous = range.end
+            }
+            return true
+        }
+
+        fun active(ranges: List<LiveRecordBreak>, position: Long, duration: Long): LiveRecordBreak? =
+            if (valid(ranges, duration)) ranges.firstOrNull { position in it.start until it.end } else null
+    }
+}
+
 /** Private no-backup storage. A new slot after deletion cannot revive an old open handle. */
 internal class LiveRecordStore(
     base: File, owner: ContinueWatchingOwner, private val visible: Set<String>,
@@ -53,7 +71,7 @@ internal class LiveRecordStore(
     private fun inventory(now: Long): List<LiveRecording> {
         check(valid())
         val files = directory.listFiles() ?: throw IOException()
-        return files.mapNotNull { file ->
+        val clips = files.mapNotNull { file ->
             if (!file.isFile || file.extension != "ts") return@mapNotNull null
             val fields = file.nameWithoutExtension.split('_')
             if (fields.size != 6 || !id.matches(fields[0]) || fields.drop(3).any { !digest.matches(it) }) return@mapNotNull null
@@ -66,6 +84,12 @@ internal class LiveRecordStore(
             }
             LiveRecording(file.name, started, duration, fields[3], fields[4], fields[5], size)
         }
+        val notes = files.filter { it.extension == "breaks" && digest.matches(it.nameWithoutExtension) }
+        if (notes.isNotEmpty()) {
+            val keep = clips.mapTo(hashSetOf(), ::breakFile)
+            for (note in notes) if (note !in keep && valid()) note.delete()
+        }
+        return clips
     }
 
     fun saved(now: Long): List<LiveRecording> {
@@ -76,7 +100,52 @@ internal class LiveRecordStore(
     fun file(clip: LiveRecording, now: Long): File? =
         if (admits(clip.station) && clip in saved(now) && valid()) File(directory, clip.key) else null
 
-    fun delete(clip: LiveRecording, now: Long): Boolean = file(clip, now)?.delete() == true
+    fun delete(clip: LiveRecording, now: Long): Boolean = synchronized(lock) {
+        if (file(clip, now)?.delete() != true) return@synchronized false
+        breakFile(clip).delete()
+        true
+    }
+
+    private fun breakFile(clip: LiveRecording) = File(directory, guideDigest(clip.key) + ".breaks")
+
+    /** Separate notes cannot corrupt a saved stream, appear in a playlist or enter an export. */
+    fun breaks(clip: LiveRecording, now: Long, replacing: List<LiveRecordBreak>? = null,
+               expectedModified: Long? = null, approved: () -> Boolean = { true }): List<LiveRecordBreak> = synchronized(lock) {
+        check(approved())
+        val source = checkNotNull(file(clip, now))
+        val modified = source.lastModified()
+        check(modified > 0 && (expectedModified == null || expectedModified == modified))
+        val capture = guideDigest(directory.name + clip.key + ":" + clip.bytes + ":" + modified)
+        val note = breakFile(clip)
+        check(note.canonicalFile == File(directory.canonicalFile, note.name))
+        if (replacing != null) {
+            require(LiveRecordBreak.valid(replacing, clip.durationMs))
+            if (replacing.isEmpty()) {
+                check(approved() && valid() && (!note.exists() || note.delete()))
+            } else {
+                val temp = File.createTempFile("break-", ".part", directory)
+                try {
+                    temp.bufferedWriter().use { out ->
+                        out.write(capture)
+                        for (range in replacing) out.write("\n" + range.start + "," + range.end)
+                    }
+                    check(approved() && admits(clip.station) && source.length() == clip.bytes && source.lastModified() == modified)
+                    check(temp.renameTo(note))
+                } finally { temp.delete() }
+            }
+            return@synchronized replacing
+        }
+        if (!note.isFile || note.length() !in 1..4096L) return@synchronized emptyList()
+        val rows = note.readLines()
+        if (rows.size !in 2..65 || rows.first() != capture) return@synchronized emptyList()
+        val ranges = rows.drop(1).map {
+            val values = it.split(',')
+            if (values.size != 2) return@synchronized emptyList()
+            LiveRecordBreak(values[0].toLongOrNull() ?: return@synchronized emptyList(),
+                values[1].toLongOrNull() ?: return@synchronized emptyList())
+        }
+        ranges.takeIf { valid() && LiveRecordBreak.valid(it, clip.durationMs) }.orEmpty()
+    }
 
     fun buffer(station: String, targetSeconds: Int): Buffer {
         require(admits(station) && targetSeconds in 1..30)

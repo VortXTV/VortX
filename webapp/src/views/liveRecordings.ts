@@ -1,4 +1,5 @@
 import type Hls from "hls.js";
+import { mountRecordingBreaks } from "./liveRecordingBreaks";
 import { mountLocalTrip, tripChoices } from "./tripPlanner";
 import { escapeHtml } from "../lib/dom";
 import { onLiveMemoryPurged, type LiveGuideProgramme } from "../lib/liveGuide";
@@ -67,6 +68,7 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
   const canExport = !tv && "download" in document.createElement("a") && typeof URL.createObjectURL === "function";
   let viewing: Recording | undefined, watch = 0, renewal = 0;
   let review: Map<Recording, MediaReview> | undefined, available: number | null = null;
+  let breaks: ReturnType<typeof mountRecordingBreaks> | undefined;
   let releaseSound: (() => void) | undefined;
   let moving = false;
   const listed = (file: Recording) => retained(file) ?
@@ -97,6 +99,8 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
   }
   function reset() {
     generation++;
+    breaks?.dispose();
+    breaks = undefined;
     releaseSound?.();
     releaseSound = undefined;
     media?.destroy();
@@ -124,6 +128,7 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
     dialog.remove();
   }
   function leave() {
+    if (breaks?.collapse()) return;
     if (current() && (media || busy || exported || pending || review) && shelf) {
       if (!pending && !viewing) review = undefined;
       reset();
@@ -358,7 +363,7 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
     body.innerHTML = `<video controls playsinline controlslist="nodownload noremoteplayback" disablepictureinpicture
       disableremoteplayback aria-label="Saved recording"></video>
       <div class="live-guide-bar">${button("toggle", "Play or pause")}${button("rewind", "Back 15 seconds")}
-      ${button("advance", "Forward 15 seconds")}${button("night", "Night sound")}</div>`;
+      ${button("advance", "Forward 15 seconds")}${button("night", "Night sound")}</div><div data-break-controls></div>`;
     const video = body.querySelector("video")!;
     releaseSound = localVideoSound(video, body.querySelector<HTMLElement>('[data-record="night"]')!, live);
     const address = "https://recording.invalid/index.m3u8";
@@ -370,6 +375,8 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
     });
     media.loadSource(address);
     media.attachMedia(video);
+    if (!live()) return;
+    breaks = mountRecordingBreaks(body.querySelector<HTMLElement>("[data-break-controls]")!, video, storage, file, live, button);
     note.textContent = "Playing on this device";
     body.querySelector<HTMLElement>('[data-record="toggle"]')?.focus();
     void video.play().catch(() => { if (live()) note.textContent = "Choose Play to start the recording."; });
@@ -382,6 +389,7 @@ export function showRecordings(trigger: HTMLElement, allowed: () => boolean, vis
     if (busy || !store || !shelf || !dialog.contains(node)) return;
     const video = body.querySelector("video");
     if (video) {
+      if (action?.startsWith("break")) return await breaks?.act(action, index);
       if (action === "toggle") {
         if (!video.paused) video.pause();
         else void video.play().catch(() => { if (current()) note.textContent = "Playback unavailable."; });

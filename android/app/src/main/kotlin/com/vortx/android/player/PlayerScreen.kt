@@ -1767,10 +1767,12 @@ fun PlayerScreen(
                 if (current.hasEnded || current.hasError || control.mediaId != partyTitleToken) false else {
                     // A later point in a longer cut is a valid room message. Consume it
                     // without ending this episode, changing play intent or losing the room.
-                    val adjustment = control.adjustment(current.positionMs, current.durationMs)
+                    val timing = partySession?.localTiming?.value
+                    val adjustment = control.adjustment(current.positionMs, current.durationMs, timing)
                         ?: return@withCurrentSubtitleOwner true
                     // Still Watching blocks play separately. Leave progress alone until the next attended heartbeat.
                     if (!stillWatchingPrompt) adjustment.seekToMs?.let(::seekLocalTo)
+                    if (!stillWatchingPrompt) partySession?.timingApplied(permit.owner, timing)
                     when (control.action) {
                         "play" -> playbackIntent.userPlay()
                         "pause" -> playbackIntent.userPause()
@@ -3546,6 +3548,14 @@ fun PlayerScreen(
         // never race the verdict state and slip a poisoned ratio through. A genuine mid-play error is NOT
         // gated (a real 30-minute watch that then dies still deserves its resume point).
         LaunchedEffect(engine) {
+            val network = (context.applicationContext as? VortXApplication)?.networkUse?.state
+            if (network != null) launch {
+                network.map { it.saving }.distinctUntilChanged().collect { saving ->
+                    if (saving && !sourceSwitchState.isSwitching && !playerExitRequested && engineHolder.get() === engine) {
+                        engine.disarmNextEpisodePrefetch("save data")
+                    }
+                }
+            }
             while (true) {
                 delay(PROGRESS_REPORT_MS)
                 val s = engine.state.value
@@ -3559,7 +3569,7 @@ fun PlayerScreen(
                     // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
                     // which for a download play can belong to an earlier streamed title (AND-DL-01).
                     val castOwned = castManager.state.value.let { it.isConnected && it.owner == castOwner }
-                    if (!isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
+                    if (network?.value?.saving != true && !isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
                         episodeEnd?.watchingCredits != true && !currentPlayable.serverAccessEnded()) {
                         val playingVideo = currentPlayable.takeIf {
                             !s.isBuffering && !s.hasError && !sleepAtEpisodeEnd && !partyFollower() &&
@@ -4199,6 +4209,198 @@ fun PlayerScreen(
     LaunchedEffect(pictureZoom, castOwned, pip.isInPip, scaleMode) {
         pictureZoom.reset()
     }
+    // Keep overlays in a separate Compose lambda. Combining them with the full
+    // control surface can produce invalid DEX registers on Android 16.
+    val playerOverlays: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {
+        if (!awaitingQuality && playable.privateSession == null && currentPlayable.privateSession == null) {
+            advisories.Banner(currentPlayable, playerState, originalPlaybackOwner,
+                allowed = evidenceActive() && !pip.isInPip && !overlayOpen && !controlsLocked && !showStartupCover &&
+                    canObserveLocalBuffering(partyUi?.phase, partyPanelOpen),
+                tv = isTvPlayer, chrome = controlsVisible, skipOwnsBack = isTvPlayer && !controlsVisible && visibleSkip != null,
+                cancelShortcuts = playbackKeys::cancel,
+                modifier = Modifier.align(Alignment.TopStart))
+        }
+
+        // The Skip Intro / Skip Recap / Skip Credits affordance, drawn OVER the chrome (declared last) at
+        // the bottom-right, clear of the transport bar. A tap seeks to the resolved segment end.
+        // Only the intro prompt's appearance can move. Engine-agnostic (drives the same local seek
+        // fence the scrubber does), so it works identically on libmpv and ExoPlayer.
+        // While locked, the skip affordance is withheld too: it is a tappable seek, exactly the class
+        // of accidental input the lock exists to prevent. Withheld in PiP for the same reason the
+        // chrome is: nothing in the small window is tappable by the app.
+        if (visibleSkip != null && episodeEnd?.presentingCredits != true) {
+            val skipActionOwner = skipOwner()
+            key(playbackSessionKey, engine, skipSeekRevision, visibleSkip.kind) {
+                SkipButton(
+                    segments = skipSegments,
+                    positionMs = playerState.positionMs,
+                    introPrompts = introPrompts,
+                    emberAccent = emberAccent,
+                    decision = autoSkipDecision,
+                    countdownState = autoSkipCountdown,
+                    cancelFocused = skipPillFocusedCancel,
+                    onSkip = { segment -> manualSkip(segment, skipActionOwner) },
+                    onCancel = { segment -> cancelAutomaticSkip(segment, skipActionOwner) },
+                )
+            }
+        }
+
+        if (seekNudgeTargetMs == null && !showStartupCover && controlSheet.value == ControlSheet.NONE) {
+            SceneCareNotice(sceneCare.notice, Modifier.align(Alignment.TopCenter))
+        }
+
+        // The live gesture HUD (seek target / brightness / volume), centered over everything the
+        // drag concerns. Rendered only while a drag is in flight; [gestureHud] is cleared on
+        // release/cancel and on entering PiP.
+        PlayerGestureHudOverlay(hud = gestureHud, emberAccent = emberAccent)
+
+        // A subtitle file dragged from another app onto the player on a phone or tablet goes through the same import as
+        // a picked one (design S6). Android TV has no drag and drop; a trailer has no subtitles; a locked player, the
+        // Still Watching question and picture in picture take no input.
+        SubtitleFileDropLayer(
+            enabled = !isTvPlayer && !currentPlayable.isTrailer && !pip.isInPip && !controlsLocked &&
+                !stillWatchingPrompt,
+            activity = hostActivity, onDropped = importOwnSubtitleFile, emberAccent = emberAccent)
+
+        // The hidden-chrome D-pad seek pill: a small floating time chip at top-centre showing the jump
+        // target, without raising the whole transport bar. Withheld in PiP (video-only).
+        SeekNudgePill(targetMs = seekNudgeTargetMs?.takeIf { !pip.isInPip }, durationMs = playerState.durationMs,
+            emberAccent = emberAccent)
+
+        // STILL WATCHING modal: pauses playback and asks after a long idle stretch or a binge boundary.
+        // Drawn near-last so it sits above the chrome; the tap/drag layers stand down while it is up.
+        // Withheld in PiP (the tiny window is video-only).
+        if (stillWatchingPrompt && !pip.isInPip) {
+            StillWatchingOverlay(
+                emberAccent = emberAccent,
+                onContinue = {
+                    stillWatchingPrompt = false
+                    idleDeadline[0] = SystemClock.elapsedRealtime() + StillWatchingSettings.IDLE_TIMEOUT_MS
+                    playbackIntent.setBlocked(PlaybackBlocker.STILL_WATCHING, false)
+                    showControls()
+                },
+                onStop = {
+                    stillWatchingPrompt = false
+                    exitPlayer()
+                },
+            )
+        }
+
+        // The lock's single interactive surface: a small glass pill, revealed by any tap/key while
+        // locked and auto-hidden again. Drawn LAST so it sits above the tap layer and is the one
+        // thing a finger can actually hit.
+        if (controlsLocked && unlockHintVisible && !pip.isInPip) {
+            UnlockHintPill(emberAccent) {
+                controlsLocked = false
+                unlockHintVisible = false
+                showControls()
+            }
+        }
+
+        // GOOGLE CAST overlay + device chooser (the CAST lane), drawn LAST so they sit above the chrome.
+        // The chooser is a dialog the cast button opens. The overlay takes over the surface while a receiver
+        // is connected (the local video is paused underneath), naming the device and hosting the cast
+        // transport (play/pause, +/-10s, seek, stop). Withheld in PiP, where the tiny window is video-only.
+        if (partyPlayback && !partyPanelOpen && !controlsLocked && !pip.isInPip && !stillWatchingPrompt &&
+            !sourceSwitchState.isSwitching && controlSheet.value == ControlSheet.NONE && currentPartyOwner() != null) {
+            WatchPartyWaiting(partySession, partyTitleToken) {
+                currentPartyOwner()?.let { showControls(); partyPanelOwner = it }
+            }
+        }
+        if (partyPanelOpen && partyPanelOwner == partyEntryOwner && partySession != null && !pip.isInPip) {
+            val localVideo = currentPlayable.playbackContext?.let { partyPlaybackLabel(it.title, it.season, it.episode) }
+                ?: currentPlayable.mediaRef.let { partyPlaybackLabel(it?.title, it?.season, it?.episode) }
+            WatchPartyPanel(partySession, localVideo, room = watchPartyRoom, chooseLocalSource = {
+                if (partyTitleToken == partySession.presence.value.mediaId && currentOnSwitchSource != null &&
+                    sourceOptions.isNotEmpty()) {
+                    watchPartyRoom?.markManual(partyVideoId)
+                    controlSheet.value = ControlSheet.SOURCES
+                    true
+                } else false
+            }, exitForTitle = ::exitPlayer) {
+                partyPanelOwner = null
+                showControls()
+                restorePartyFocus = isTvPlayer
+            }
+        }
+        if (currentPlayable.privateSession == null && castManager.isEnabled) {
+            if (castChooserOpen) {
+                CastRouteChooserSheet(
+                    manager = castManager, owner = castOwner, playable = currentPlayable, engine = engine,
+                    tracks = playerState.subtitleTracks,
+                    mounted = { engineHolder.get() === engine && currentCastOwner == castOwner &&
+                        withCurrentSubtitleOwnerState { true } },
+                    permitsCaption = {
+                        trackViewer?.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) == true
+                    },
+                    onDismiss = { castChooserOpen = false },
+                )
+            }
+            if (castOwned && !pip.isInPip) {
+                CastOverlay(
+                    state = castState,
+                    playable = currentPlayable,
+                    emberAccent = emberAccent,
+                    onTrack = { choice ->
+                        if (currentCastOwner == castOwner && engineHolder.get() === engine &&
+                            !sourceSwitchState.isSwitching && withCurrentSubtitleOwnerState { true }) {
+                            castManager.changeReceiverTrack(castOwner, choice)
+                        }
+                    },
+                    onBack = ::exitPlayer,
+                    onTogglePlay = { castManager.togglePause() },
+                    onSeekBy = { castManager.seekBy(it) },
+                    onSeekTo = { castManager.seekTo(it) },
+                    onChooseSource = if (currentOnSwitchSource != null && sourceOptions.isNotEmpty()) {
+                        {
+                            if (currentCastOwner == castOwner && castManager.state.value.owner == castOwner &&
+                                castManager.state.value.isConnected && engineHolder.get() === engine &&
+                                !playerExitRequested && !sourceSwitchState.isSwitching && withCurrentSubtitleOwnerState { true }) {
+                                castManager.stopCasting()
+                                showControls()
+                                controlSheet.value = ControlSheet.SOURCES
+                            }
+                        }
+                    } else null,
+                    onStop = { castManager.stopCasting() },
+                )
+            }
+        }
+
+        // Skip-time editor overlay, drawn above the chrome. Opened from the Player Settings sheet for a
+        // submittable title; seeded from the live playhead. Withheld in PiP (the tiny window is video-only).
+        val skipMedia = currentPlayable.mediaRef
+        val skipImdb = skipMedia?.imdb
+        if (showSkipEditor && skipMedia != null && skipImdb != null && !pip.isInPip) {
+            val skipPage = controlSheet.page
+            key(playbackSessionKey, engine, skipPage) {
+                com.vortx.android.player.extras.SkipSubmitEditor(
+                    isSeries = skipMedia.isSeries,
+                    imdbId = skipImdb,
+                    videoId = com.vortx.android.player.extras.skipSubmissionVideoId(currentPlayable),
+                    season = com.vortx.android.player.extras.skipSubmissionSeason(currentPlayable),
+                    episode = skipMedia.episode,
+                    currentPositionMs = latestState.positionMs,
+                    durationMs = latestState.durationMs,
+                    lookupComplete = skipLookupComplete,
+                    mountedDurationMs = { engine.state.value.durationMs },
+                    emberAccent = emberAccent,
+                    current = {
+                        controlSheet.page === skipPage && !playerExitRequested && !pip.isInPip &&
+                            sourceSwitchState.playable == currentPlayable && !currentPlayable.isLive && !currentPlayable.isTrailer &&
+                            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                            sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
+                            builtEngine === engine && engineHolder.get() === engine &&
+                            !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
+                            !stallError && !engine.state.value.hasError &&
+                            withCurrentSubtitleOwnerState { true } && originalPlaybackOwner?.isActive == true
+                    },
+                    onCancel = { controlSheet.back(skipPage) },
+                    onDismiss = { if (controlSheet.page === skipPage) controlSheet.value = ControlSheet.NONE },
+                )
+            }
+        }
+    }
     PlayerSurfaceBox(
         modifier = modifier,
         chat = sidebar, toggleFocus = sidebarToggleFocus,
@@ -4666,6 +4868,12 @@ fun PlayerScreen(
             ),
             subtitleStyle = subtitleStyle,
             captionSettings = captionSettings,
+            captionVoiceSource = if (dock == null && (currentPlayable.mediaRef != null ||
+                currentPlayable.playbackContext?.type in setOf("movie", "series")))
+                CaptionVoiceSource(engine, subtitleTimingHost) {
+                    !playerMuted && !liveSceneGuard.muting && playbackIntent.isBound(engine) &&
+                        playbackIntent.snapshot().shouldPlay
+                } else null,
             captionReading = if (currentPlayable.privateSession == null && localPlayback && evidenceActive() &&
                 !showStartupCover && !stillWatchingPrompt && !partyPanelOpen && !showSkipEditor && !castChooserOpen)
                 rememberCaptionReading(engine, playbackSessionKey, playerState.seekLoad, captionSettings.viewer, trackViewer,
@@ -5037,195 +5245,7 @@ fun PlayerScreen(
             },
             modifier = Modifier.fillMaxSize(),
         )
-
-        if (!awaitingQuality && playable.privateSession == null && currentPlayable.privateSession == null) {
-            advisories.Banner(currentPlayable, playerState, originalPlaybackOwner,
-                allowed = evidenceActive() && !pip.isInPip && !overlayOpen && !controlsLocked && !showStartupCover &&
-                    canObserveLocalBuffering(partyUi?.phase, partyPanelOpen),
-                tv = isTvPlayer, chrome = controlsVisible, skipOwnsBack = isTvPlayer && !controlsVisible && visibleSkip != null,
-                cancelShortcuts = playbackKeys::cancel,
-                modifier = Modifier.align(Alignment.TopStart))
-        }
-
-        // The Skip Intro / Skip Recap / Skip Credits affordance, drawn OVER the chrome (declared last) at
-        // the bottom-right, clear of the transport bar. A tap seeks to the resolved segment end.
-        // Only the intro prompt's appearance can move. Engine-agnostic (drives the same local seek
-        // fence the scrubber does), so it works identically on libmpv and ExoPlayer.
-        // While locked, the skip affordance is withheld too: it is a tappable seek, exactly the class
-        // of accidental input the lock exists to prevent. Withheld in PiP for the same reason the
-        // chrome is: nothing in the small window is tappable by the app.
-        if (visibleSkip != null && episodeEnd?.presentingCredits != true) {
-            val skipActionOwner = skipOwner()
-            key(playbackSessionKey, engine, skipSeekRevision, visibleSkip.kind) {
-                SkipButton(
-                    segments = skipSegments,
-                    positionMs = playerState.positionMs,
-                    introPrompts = introPrompts,
-                    emberAccent = emberAccent,
-                    decision = autoSkipDecision,
-                    countdownState = autoSkipCountdown,
-                    cancelFocused = skipPillFocusedCancel,
-                    onSkip = { segment -> manualSkip(segment, skipActionOwner) },
-                    onCancel = { segment -> cancelAutomaticSkip(segment, skipActionOwner) },
-                )
-            }
-        }
-
-        if (seekNudgeTargetMs == null && !showStartupCover && controlSheet.value == ControlSheet.NONE) {
-            SceneCareNotice(sceneCare.notice, Modifier.align(Alignment.TopCenter))
-        }
-
-        // The live gesture HUD (seek target / brightness / volume), centered over everything the
-        // drag concerns. Rendered only while a drag is in flight; [gestureHud] is cleared on
-        // release/cancel and on entering PiP.
-        PlayerGestureHudOverlay(hud = gestureHud, emberAccent = emberAccent)
-
-        // A subtitle file dragged from another app onto the player on a phone or tablet goes through the same import as
-        // a picked one (design S6). Android TV has no drag and drop; a trailer has no subtitles; a locked player, the
-        // Still Watching question and picture in picture take no input.
-        SubtitleFileDropLayer(
-            enabled = !isTvPlayer && !currentPlayable.isTrailer && !pip.isInPip && !controlsLocked &&
-                !stillWatchingPrompt,
-            activity = hostActivity, onDropped = importOwnSubtitleFile, emberAccent = emberAccent)
-
-        // The hidden-chrome D-pad seek pill: a small floating time chip at top-centre showing the jump
-        // target, without raising the whole transport bar. Withheld in PiP (video-only).
-        SeekNudgePill(targetMs = seekNudgeTargetMs?.takeIf { !pip.isInPip }, durationMs = playerState.durationMs,
-            emberAccent = emberAccent)
-
-        // STILL WATCHING modal: pauses playback and asks after a long idle stretch or a binge boundary.
-        // Drawn near-last so it sits above the chrome; the tap/drag layers stand down while it is up.
-        // Withheld in PiP (the tiny window is video-only).
-        if (stillWatchingPrompt && !pip.isInPip) {
-            StillWatchingOverlay(
-                emberAccent = emberAccent,
-                onContinue = {
-                    stillWatchingPrompt = false
-                    idleDeadline[0] = SystemClock.elapsedRealtime() + StillWatchingSettings.IDLE_TIMEOUT_MS
-                    playbackIntent.setBlocked(PlaybackBlocker.STILL_WATCHING, false)
-                    showControls()
-                },
-                onStop = {
-                    stillWatchingPrompt = false
-                    exitPlayer()
-                },
-            )
-        }
-
-        // The lock's single interactive surface: a small glass pill, revealed by any tap/key while
-        // locked and auto-hidden again. Drawn LAST so it sits above the tap layer and is the one
-        // thing a finger can actually hit.
-        if (controlsLocked && unlockHintVisible && !pip.isInPip) {
-            UnlockHintPill(emberAccent) {
-                controlsLocked = false
-                unlockHintVisible = false
-                showControls()
-            }
-        }
-
-        // GOOGLE CAST overlay + device chooser (the CAST lane), drawn LAST so they sit above the chrome.
-        // The chooser is a dialog the cast button opens. The overlay takes over the surface while a receiver
-        // is connected (the local video is paused underneath), naming the device and hosting the cast
-        // transport (play/pause, +/-10s, seek, stop). Withheld in PiP, where the tiny window is video-only.
-        if (partyPlayback && !partyPanelOpen && !controlsLocked && !pip.isInPip && !stillWatchingPrompt &&
-            !sourceSwitchState.isSwitching && controlSheet.value == ControlSheet.NONE && currentPartyOwner() != null) {
-            WatchPartyWaiting(partySession, partyTitleToken) {
-                currentPartyOwner()?.let { showControls(); partyPanelOwner = it }
-            }
-        }
-        if (partyPanelOpen && partyPanelOwner == partyEntryOwner && partySession != null && !pip.isInPip) {
-            val localVideo = currentPlayable.playbackContext?.let { partyPlaybackLabel(it.title, it.season, it.episode) }
-                ?: currentPlayable.mediaRef.let { partyPlaybackLabel(it?.title, it?.season, it?.episode) }
-            WatchPartyPanel(partySession, localVideo, room = watchPartyRoom, chooseLocalSource = {
-                if (partyTitleToken == partySession.presence.value.mediaId && currentOnSwitchSource != null &&
-                    sourceOptions.isNotEmpty()) {
-                    watchPartyRoom?.markManual(partyVideoId)
-                    controlSheet.value = ControlSheet.SOURCES
-                    true
-                } else false
-            }, exitForTitle = ::exitPlayer) {
-                partyPanelOwner = null
-                showControls()
-                restorePartyFocus = isTvPlayer
-            }
-        }
-        if (currentPlayable.privateSession == null && castManager.isEnabled) {
-            if (castChooserOpen) {
-                CastRouteChooserSheet(
-                    manager = castManager, owner = castOwner, playable = currentPlayable, engine = engine,
-                    tracks = playerState.subtitleTracks,
-                    mounted = { engineHolder.get() === engine && currentCastOwner == castOwner &&
-                        withCurrentSubtitleOwnerState { true } },
-                    permitsCaption = {
-                        trackViewer?.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) == true
-                    },
-                    onDismiss = { castChooserOpen = false },
-                )
-            }
-            if (castOwned && !pip.isInPip) {
-                CastOverlay(
-                    state = castState,
-                    playable = currentPlayable,
-                    emberAccent = emberAccent,
-                    onTrack = { choice ->
-                        if (currentCastOwner == castOwner && engineHolder.get() === engine &&
-                            !sourceSwitchState.isSwitching && withCurrentSubtitleOwnerState { true }) {
-                            castManager.changeReceiverTrack(castOwner, choice)
-                        }
-                    },
-                    onBack = ::exitPlayer,
-                    onTogglePlay = { castManager.togglePause() },
-                    onSeekBy = { castManager.seekBy(it) },
-                    onSeekTo = { castManager.seekTo(it) },
-                    onChooseSource = if (currentOnSwitchSource != null && sourceOptions.isNotEmpty()) {
-                        {
-                            if (currentCastOwner == castOwner && castManager.state.value.owner == castOwner &&
-                                castManager.state.value.isConnected && engineHolder.get() === engine &&
-                                !playerExitRequested && !sourceSwitchState.isSwitching && withCurrentSubtitleOwnerState { true }) {
-                                castManager.stopCasting()
-                                showControls()
-                                controlSheet.value = ControlSheet.SOURCES
-                            }
-                        }
-                    } else null,
-                    onStop = { castManager.stopCasting() },
-                )
-            }
-        }
-
-        // Skip-time editor overlay, drawn above the chrome. Opened from the Player Settings sheet for a
-        // submittable title; seeded from the live playhead. Withheld in PiP (the tiny window is video-only).
-        val skipMedia = currentPlayable.mediaRef
-        val skipImdb = skipMedia?.imdb
-        if (showSkipEditor && skipMedia != null && skipImdb != null && !pip.isInPip) {
-            val skipPage = controlSheet.page
-            key(playbackSessionKey, engine, skipPage) {
-                com.vortx.android.player.extras.SkipSubmitEditor(
-                    isSeries = skipMedia.isSeries,
-                    imdbId = skipImdb,
-                    videoId = com.vortx.android.player.extras.skipSubmissionVideoId(currentPlayable),
-                    season = com.vortx.android.player.extras.skipSubmissionSeason(currentPlayable),
-                    episode = skipMedia.episode,
-                    currentPositionMs = latestState.positionMs,
-                    durationMs = latestState.durationMs,
-                    lookupComplete = skipLookupComplete,
-                    mountedDurationMs = { engine.state.value.durationMs },
-                    emberAccent = emberAccent,
-                    current = {
-                        controlSheet.page === skipPage && !playerExitRequested && !pip.isInPip &&
-                            sourceSwitchState.playable == currentPlayable && !currentPlayable.isLive && !currentPlayable.isTrailer &&
-                            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
-                            sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
-                            builtEngine === engine && engineHolder.get() === engine &&
-                            !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
-                            !stallError && !engine.state.value.hasError &&
-                            withCurrentSubtitleOwnerState { true } && originalPlaybackOwner?.isActive == true
-                    },
-                    onCancel = { controlSheet.back(skipPage) },
-                    onDismiss = { if (controlSheet.page === skipPage) controlSheet.value = ControlSheet.NONE },
-                )
-            }
-        }
+        playerOverlays()
     }
 }
 

@@ -67,6 +67,9 @@ struct OfflineHome: View {
                     Text("Apple TV may remove saved videos when storage is low.")
                         .font(Theme.Typography.label)
                     #endif
+                    #if !os(tvOS)
+                    LocalMusicLink(viewer: viewer)
+                    #endif
                     NavigationLink { LocalVideoRepairView(viewer: viewer) } label: {
                         Label("Match local videos", systemImage: "link")
                     }

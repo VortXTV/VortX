@@ -199,6 +199,10 @@ private struct LiveRecordingsScreen: View {
     }
 
     private func back() {
+        if session.page == .saved && session.breaks.open {
+            Task { await session.editBreak(.toggle) }
+            return
+        }
         if show != nil { show = nil; return }
         if session.page == .library && channels { channels = false; query = ""; return }
         if session.page == .sources || session.page == .live || session.page == .saved {
@@ -417,6 +421,7 @@ private struct LiveRecordingsScreen: View {
                         .disabled(!session.ready)
                 }
             }
+            if session.page == .saved { breakControls }
             strip {
                 if session.page == .live {
                     Button { session.toggleRecording() } label: {
@@ -424,7 +429,56 @@ private struct LiveRecordingsScreen: View {
                         else { Label("Record", systemImage: "record.circle") }
                     }
                 }
-                Button { back() } label: { Label("End playback", systemImage: "xmark.circle") }
+                Button {
+                    if session.page == .saved { session.stop(keep: true) } else { back() }
+                } label: { Label("End playback", systemImage: "xmark.circle") }
+            }
+        }
+    }
+
+    @ViewBuilder private var breakControls: some View {
+        let state = session.breaks
+        strip {
+            Button { Task { await session.editBreak(.toggle) } } label: {
+                if state.open { Label("Hide breaks", systemImage: "chevron.up") }
+                else { Label("Breaks", systemImage: "bookmark") }
+            }
+            if let range = state.active {
+                Button { Task { await session.editBreak(.skip(range)) } } label: {
+                    Label("Skip break", systemImage: "forward.end")
+                }.id(range)
+            }
+            if state.back != nil {
+                Button("Undo skip") { Task { await session.editBreak(.back) } }
+            }
+        }.disabled(state.busy || !session.ready)
+        if state.open {
+            note("Mark the start and end as you watch. Skip a break to resume at its end. Saved on this device.")
+            strip {
+                Button { Task { await session.editBreak(.mark) } } label: {
+                    if state.start == nil { Text("Mark break start") } else { Text("Mark break end") }
+                }
+                if let start = state.start {
+                    Button("Cancel start · \(LiveRecordingBreak.stamp(start))") { Task { await session.editBreak(.cancel) } }
+                }
+                if state.undo != nil {
+                    Button("Undo edit") { Task { await session.editBreak(.undo) } }
+                }
+                if !state.ranges.isEmpty {
+                    Button("Clear breaks") { Task { await session.editBreak(.clear) } }
+                }
+            }.disabled(state.busy)
+            ForEach(state.ranges, id: \.start) { range in
+                Button("Remove \(LiveRecordingBreak.stamp(range.start)) – \(LiveRecordingBreak.stamp(range.end))") {
+                    Task { await session.editBreak(.remove(range)) }
+                }.buttonStyle(ChipButtonStyle(selected: false)).disabled(state.busy)
+            }
+        }
+        if let notice = state.notice {
+            switch notice {
+            case .unavailable: note("Choose a seekable position in the recording.")
+            case .invalid: note("Choose a later end without overlapping another break. Up to 64 breaks per recording.")
+            case .storage: note("Couldn’t complete the break action. Check playback and device storage.")
             }
         }
     }

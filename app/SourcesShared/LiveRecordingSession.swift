@@ -26,6 +26,23 @@ final class LiveRecordingSession: ObservableObject, Identifiable {
     enum Page { case opening, library, sources, live, saved, stopping, closed }
     private enum Capture { case manual, scheduled(LiveRecordingPlan) }
 
+    enum BreakAction {
+        case toggle, mark, cancel, remove(LiveRecordingBreak), clear, undo, skip(LiveRecordingBreak), back
+    }
+    struct Breaks {
+        enum Notice { case unavailable, invalid, storage }
+        var ranges: [LiveRecordingBreak] = []
+        var active: LiveRecordingBreak?
+        var undo: [LiveRecordingBreak]?
+        var back: Int?
+        var start: Int?
+        var notice: Notice?
+        var open = false
+        var busy = false
+    }
+    @Published private(set) var breaks = Breaks()
+    private var savedSeconds = 0.0
+
     @Published private(set) var page: Page = .opening
     @Published private(set) var library = LiveRecordingVault.Library()
     @Published private(set) var selected: LiveGuideChannel?
@@ -282,6 +299,7 @@ final class LiveRecordingSession: ObservableObject, Identifiable {
         let id = UUID()
         mount = id
         savedClip = clip
+        savedSeconds = clip.duration
         selected = channel
         page = .saved
         failure = nil
@@ -290,6 +308,10 @@ final class LiveRecordingSession: ObservableObject, Identifiable {
                 try check(id)
                 try await vault.play(clip, mount: id, now: clock())
                 try check(id)
+                let ranges = try? await vault.breaks(mount: id, now: clock())
+                try check(id)
+                breaks.ranges = ranges ?? []
+                if ranges == nil { breaks.notice = .storage }
                 try await present(id)
             } catch { fail(id, error: error) }
         }
@@ -329,6 +351,97 @@ final class LiveRecordingSession: ObservableObject, Identifiable {
         if action == .live { player.play(); playing = true }
     }
 
+    private func breakPosition(including target: Int? = nil) -> (now: Int, duration: Int)? {
+        guard page == .saved, current, ready, savedClip?.retained(clock()) == true,
+              let item = player.currentItem, item.status == .readyToPlay, !player.isExternalPlaybackActive,
+              item.duration.seconds.isFinite else { return nil }
+        let length = min(savedSeconds, item.duration.seconds)
+        guard let now = LiveRecordingBreak.position(item.currentTime().seconds, limit: length) else { return nil }
+        let duration = Int(length * 1000), to = target ?? now
+        guard now < duration, (0..<duration).contains(to), item.seekableTimeRanges.contains(where: {
+            let range = $0.timeRangeValue
+            return range.start.seconds * 1000 <= Double(min(now, to)) && range.end.seconds * 1000 > Double(max(now, to))
+        }) else { return nil }
+        return (now, duration)
+    }
+
+    private func refreshBreak() {
+        let active = breakPosition().flatMap { position in
+            LiveRecordingBreak.active(breaks.ranges, at: position.now, duration: position.duration)
+        }
+        let reachable = active.flatMap { breakPosition(including: $0.end) != nil ? $0 : nil }
+        if breaks.active != reachable { breaks.active = reachable }
+    }
+
+    func editBreak(_ action: BreakAction) async {
+        guard page == .saved, current, !breaks.busy, let id = mount, savedClip?.retained(clock()) == true else { return }
+        breaks.notice = nil
+        breaks.busy = true
+        defer { if mount == id { breaks.busy = false; refreshBreak() } }
+        let next: [LiveRecordingBreak]
+        var undoing = false
+        switch action {
+        case .toggle:
+            breaks.open.toggle()
+            breaks.start = nil
+            return
+        case .cancel:
+            breaks.start = nil
+            return
+        case .mark:
+            guard let position = breakPosition(including: breaks.start) else { breaks.notice = .unavailable; return }
+            guard let start = breaks.start else {
+                guard breaks.ranges.count < 64, !breaks.ranges.contains(where: {
+                    $0.start <= position.now && position.now < $0.end
+                }) else { breaks.notice = .invalid; return }
+                breaks.start = position.now
+                return
+            }
+            next = (breaks.ranges + [.init(start: start, end: position.now)]).sorted { $0.start < $1.start }
+            guard LiveRecordingBreak.valid(next, duration: position.duration) else { breaks.notice = .invalid; return }
+        case .remove(let range):
+            guard breaks.ranges.contains(range) else { return }
+            next = breaks.ranges.filter { $0 != range }
+        case .clear: next = []
+        case .undo:
+            guard let undo = breaks.undo else { return }
+            undoing = true
+            next = undo
+        case .skip, .back:
+            let latest = try? await vault.breaks(mount: id, now: clock())
+            guard mount == id, current else { return }
+            guard let latest, latest == breaks.ranges else {
+                breaks = Breaks(ranges: latest ?? [], notice: .storage, open: breaks.open)
+                return
+            }
+            let to: Int, previous: Int?
+            if case let .skip(range) = action {
+                guard let position = breakPosition(including: range.end),
+                      LiveRecordingBreak.active(latest, at: position.now, duration: position.duration) == range else { return }
+                previous = position.now
+                to = range.end
+            } else {
+                guard let back = breaks.back, breakPosition(including: back) != nil else { breaks.notice = .unavailable; return }
+                to = back
+                previous = nil
+            }
+            let reached = await player.seek(to: CMTime(value: Int64(to), timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
+            guard mount == id, current, !Task.isCancelled else { return }
+            guard reached else { breaks.notice = .unavailable; return }
+            breaks.back = previous
+            if previous != nil { player.play(); playing = true }
+            return
+        }
+        do {
+            let saved = try await vault.breaks(mount: id, now: clock(), replacing: next)
+            guard mount == id, current else { return }
+            breaks.undo = undoing ? nil : breaks.ranges
+            breaks.ranges = saved
+            breaks.start = nil
+            breaks.back = nil
+        } catch { if mount == id, current { breaks.notice = .storage } }
+    }
+
     func export(_ clip: LiveRecordingVault.Clip) async throws -> URL {
         guard current, page == .library, authority.channel(clip.station) != nil else { throw LiveRecordingFailure.changed }
         let url = try await vault.export(clip, now: clock())
@@ -363,6 +476,7 @@ final class LiveRecordingSession: ObservableObject, Identifiable {
             return
         }
         if ready != (item.status == .readyToPlay) { ready = item.status == .readyToPlay }
+        if page == .saved { refreshBreak() }
         if page == .saved && item.duration.seconds.isFinite && item.currentTime().seconds >= item.duration.seconds - 0.05 {
             stop(keep: true)
         } else if playing && player.timeControlStatus != .playing {
@@ -399,6 +513,8 @@ final class LiveRecordingSession: ObservableObject, Identifiable {
         schedule = nil
         loading = false
         savedClip = nil
+        savedSeconds = 0
+        breaks = Breaks()
         manual = false
         interrupted = []
         playing = false

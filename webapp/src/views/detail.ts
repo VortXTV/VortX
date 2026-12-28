@@ -125,6 +125,7 @@ import { hashFor, navigate, parseRoute, replaceRoute, type Route } from "../lib/
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
 import { admittedGroups, allowAutomaticPlayback, bingePick, reanchor, sourceAnchor, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
+import { networkUse, watchNetworkUse } from "../lib/networkUse";
 import { preparedFresh } from "../lib/nextEpisodeTiming";
 import type { HopFacts } from "../lib/sourceStall";
 
@@ -4219,6 +4220,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     await playNative(file, title, {
       providerBound: !!owner?.onDemand,
       titleTracks: live || owner?.onDemand ? undefined : titleTracks(nativeMeta),
+      introSuggestions: !live && !privatePlayback && !kids && !owner?.onDemand && !!checkedFile &&
+        getSettings().onlineSkipSuggestions === true,
       live,
       privatePlayback,
       advisory: privatePlayback ? undefined : owner?.advisories?.start(episode ?? null),
@@ -4760,6 +4763,7 @@ function sourceFactsOf(chain: readonly string[], byUrl: ReadonlyMap<string, Stre
  *  or anything added to a debrid account. Skipped while a fresh result or a lookup for it is in hand; a lookup that
  *  finds nothing is kept for no one, so the next ask tries again. Nothing on screen changes. */
 function prepareNextEpisode(owner: DetailState, next: Video, current: () => boolean, watched: () => WatchedSource | null): void {
+  if (networkUse().saving) return;
   if (state !== owner || !owner.openEpisode || nextEpisode(owner.openEpisode) !== next) return;
   const ready = owner.prepared;
   if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) && ready.request.current()) return;
@@ -4771,7 +4775,16 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
     (owner.openEpisode === from || owner.openEpisode === next);
   owner.preparing?.request.cancel();
   const request = findStreams(owner, owner.type, next.id, next, active, watched);
+  const offNetwork = watchNetworkUse(use => {
+    // An explicit Next may already have taken over this same lookup.
+    if (use.saving && owner.openEpisode === from && owner.preparing?.request === request) {
+      owner.preparing = null;
+      offNetwork();
+      request.cancel();
+    }
+  });
   const settle = (groups: StreamGroup[] | null): StreamGroup[] | null => {
+    offNetwork();
     if (state !== owner || owner.preparing?.promise !== lookup) return null;
     owner.preparing = null;
     if (!current() || !request.current() || nextEpisode(from) !== next) return null;

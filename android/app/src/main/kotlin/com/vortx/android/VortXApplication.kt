@@ -101,6 +101,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     /// Process-owned recovery work. A failed cleanup cannot cancel another startup child, and IO keeps
     /// encrypted preference reads, engine add-on inspection, and Worker revocation off the main thread.
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val networkUse by lazy { com.vortx.android.ui.prefs.DeviceNetworkUse(this, applicationScope) }
     internal val watchPartyVisibility by lazy {
         val prefs = getSharedPreferences("vortx_watch_party_device", Context.MODE_PRIVATE)
         val key = "vortx.watchParty.enabled"
@@ -597,6 +598,8 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                             com.vortx.android.player.clearReadingGlossaries(file)
                             com.vortx.android.player.clearAccountCaptionLooks(file, noBackupFilesDir)
                             com.vortx.android.player.subtitles.SeasonCaptionStore.clearAll(noBackupFilesDir)
+                            val shelves = file.all.keys.filter { com.vortx.android.ui.library.VideoShelfAccess.isShelfKey(it) }
+                            if (shelves.isNotEmpty()) file.edit().apply { shelves.forEach(::remove) }.apply()
                             com.vortx.android.player.clearSceneCare(file)
                         } else false
                     }

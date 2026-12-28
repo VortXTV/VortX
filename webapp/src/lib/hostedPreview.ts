@@ -1,3 +1,4 @@
+import { networkUse, watchNetworkUse } from "./networkUse";
 import { readCappedBytes } from "./responseBytes";
 import { onSessionAuthority } from "./vault";
 import { viewerLocal, viewerStorageChanged } from "./viewerLocal";
@@ -207,7 +208,7 @@ type Link = EventTarget & { saveData?: boolean; metered?: boolean; type?: string
 const connection = () => (navigator as Navigator & { connection?: Link }).connection;
 function online() {
   const link = connection();
-  return navigator.onLine !== false && !link?.saveData && !link?.metered && link?.type !== "cellular" &&
+  return !networkUse().saving && navigator.onLine !== false && !link?.saveData && !link?.metered && link?.type !== "cellular" &&
     link?.type !== "none" && !["slow-2g", "2g"].includes(link?.effectiveType ?? "");
 }
 
@@ -218,7 +219,7 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
   const allowed = permission();
   if (!allowed || !online() || !target.current() || !Number.isFinite(duration) || duration < 1 ||
       duration > 86400 || !globalThis.crypto?.subtle) return;
-  const controller = new AbortController(), signal = controller.signal, link = connection();
+  const controller = new AbortController(), signal = controller.signal;
   let image: Awaited<ReturnType<typeof decode>> | undefined;
   let index: ReturnType<typeof parseIndex>;
   const valid = () => !signal.aborted && allowed === permission() && online() && current() && target.current();
@@ -229,14 +230,14 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
     allowed?.cancel.signal.removeEventListener("abort", dispose);
     window.removeEventListener("offline", dispose);
     window.removeEventListener("vortx:addons-changed", dispose);
-    link?.removeEventListener?.("change", changed);
+    offNetwork();
     if (image) { image.close(); image = undefined; hide(); }
   }
   function changed() { if (!online()) dispose(); }
   allowed.cancel.signal.addEventListener("abort", dispose);
   window.addEventListener("offline", dispose);
   window.addEventListener("vortx:addons-changed", dispose);
-  link?.addEventListener?.("change", changed);
+  const offNetwork = watchNetworkUse(changed);
   const timer = setTimeout(dispose, 6000);
   const base = allowed.origin + target.path;
   function cueAt(time: number) {

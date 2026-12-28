@@ -648,7 +648,7 @@ export function updateProfileMeta(id: string, patch: { name?: string; avatar?: s
   );
 }
 
-const seriesDomains = { "playback-queue": "playback-queue", "view-layout": "view-layout", "detail-view": "detail-view", "series-mixes": "series-mix", "episode-choices": "episode-choices", "episode-links": "episode-links", "title-skips": "title-skips", offline: "offline" };
+const seriesDomains = { videos: "videos", "playback-queue": "playback-queue", "view-layout": "view-layout", "detail-view": "detail-view", "series-mixes": "series-mix", "episode-choices": "episode-choices", "episode-links": "episode-links", "title-skips": "title-skips", offline: "offline" };
 type SeriesCollection = keyof typeof seriesDomains;
 const seriesPrefix = (collection: SeriesCollection, account?: string) => "vortx.web." + collection + ".v1." +
   canonicalJSONHashSync(account?.toLowerCase() ?? null, seriesDomains[collection] + "-account-v1") + ".";
@@ -687,7 +687,7 @@ export function forgetAccountSeriesData(account: string, roster?: { id: string; 
   }
   for (const collection of Object.keys(seriesDomains) as SeriesCollection[]) {
     const prefix = seriesPrefix(collection, account) + (roster ? "native." : "");
-    const guarded = collection === "title-skips" || collection === "view-layout" || collection === "episode-links" || collection === "playback-queue";
+    const guarded = collection === "title-skips" || collection === "view-layout" || collection === "episode-links" || collection === "playback-queue" || collection === "videos";
     const keep = new Set(roster?.filter(row => !guarded ||
       nativeRoster?.some(viewer => viewer.id === row.id && !!viewer.recommendationSlot))
       .map(row => seriesLocalKey(collection, session, row.id, row.binding)));
@@ -721,6 +721,7 @@ function forgetLocalPlayback(id: string): void {
     if (!owns()) return;
     retireTitleChoices(seriesLocalKey("view-layout", session, id));
     if (owns()) retireTitleChoices(seriesLocalKey("playback-queue", session, id));
+    if (owns()) retireTitleChoices(seriesLocalKey("videos", session, id));
     try { localStorage.removeItem(seriesLocalKey("detail-view", session, id)); } catch { /* Continue with other settings. */ }
     if (!owns()) return;
     retireTitleChoices(seriesLocalKey("episode-links", session, id));
@@ -942,7 +943,7 @@ export function mergeSyncedProfiles(roster: SyncedProfile[], admitted?: Readonly
         retireOffline(seriesLocalKey("offline", session, row.id));
         forgetSeasonSubtitles(row.id);
       }
-      for (const collection of ["title-skips", "view-layout", "episode-links", "playback-queue"] as const) {
+      for (const collection of ["title-skips", "view-layout", "episode-links", "playback-queue", "videos"] as const) {
         const key = seriesLocalKey(collection, session, row.id);
         if ((denied || replaced || failedRetirements.has(key)) && owns()) retireTitleChoices(key);
       }

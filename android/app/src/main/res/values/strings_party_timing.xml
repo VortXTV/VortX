@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="party_timing_room">This device · Room time</string>
+    <string name="party_timing_ahead">This device · %1$d ms ahead</string>
+    <string name="party_timing_behind">This device · %1$d ms behind</string>
+    <string name="party_timing_notice">Adjust playback for this video by up to 2 seconds. Only this device changes.</string>
+    <string name="party_timing_pending">Waiting for the next host update…</string>
+    <string name="party_timing_back">Back 250 ms</string>
+    <string name="party_timing_forward">Ahead 250 ms</string>
+    <string name="party_timing_match">Match room</string>
+    <string name="party_request_notice">Send to party chat. The host decides when to pause or resume.</string>
+    <string name="party_request_ready">Ready!</string>
+    <string name="party_request_pause">Pause please</string>
+    <string name="party_request_resume">Resume please</string>
+    <string name="party_request_phone">Use your phone to tell the host you’re ready or ask to pause or resume.</string>
+</resources>

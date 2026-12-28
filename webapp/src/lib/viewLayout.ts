@@ -13,6 +13,7 @@ export const viewOptions = {
 export type ViewField = keyof typeof viewOptions;
 export type ViewLayout = { simple: boolean } & { [K in ViewField]: typeof viewOptions[K][number] };
 const defaults: ViewLayout = { simple: false, gradient: "off", font: "default", size: "standard", nav: "bottom", margin: "standard" };
+export { defaults as defaultViewLayout };
 const fields = Object.keys(viewOptions) as ViewField[];
 
 function valid(value: ViewLayout) {

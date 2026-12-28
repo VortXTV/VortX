@@ -749,6 +749,14 @@ fun TvApp(
                 preloadTaskOwner.cancel()
                 preloadPolicy.invalidate()
             }
+            LaunchedEffect(preloadTaskOwner, app) {
+                app?.networkUse?.state?.collect { use ->
+                    if (use.saving) {
+                        preloadTaskOwner.pauseSpeculation(preloadPolicy)
+                        launchedPlayerViewModel?.pauseNextVideoRead()
+                    }
+                }
+            }
             DisposableEffect(historyIdentity, playerOwnerKey) {
                 onDispose {
                     cancelPreload()

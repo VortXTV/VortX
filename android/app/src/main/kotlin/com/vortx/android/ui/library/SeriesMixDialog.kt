@@ -77,14 +77,16 @@ internal fun SeriesMixButton(
     val roster = rememberAdmittedPickerRoster(app, profiles, manager, null) ?: return
     val profile = profiles.activeProfile.collectAsStateWithLifecycle().value ?: return
     val access by profiles.preparedPlaybackChanges.collectAsStateWithLifecycle()
-    if (profile.isKids || !continueWatchingOwnerIsKnown(owner, profile.id) || roster.needsSelection ||
-        roster.activeID != profile.id || roster.account.id != owner.principal) return
-    val current = remember(owner, profile, access, manager) {
+    val accountId = seriesMixAccount(owner.principal, roster.account.id) ?: return
+    if (!owner.usesEngineHistory || profile.isKids || !continueWatchingOwnerIsKnown(owner, profile.id) || roster.needsSelection ||
+        roster.activeID != profile.id || !profiles.isUnrestrictedAdult(roster)) return
+    val current = remember(owner, profile, access, manager, roster.account) {
         val original = access
         {
             val live = profiles.pickerRoster.value
-            live != null && !live.needsSelection && live.activeID == owner.profileId && live.account.id == owner.principal &&
+            live != null && !live.needsSelection && live.activeID == owner.profileId && live.account == roster.account &&
                 profiles.active == profile && profiles.preparedPlaybackAccess === original &&
+                profiles.isUnrestrictedAdult(live) &&
                 !manager.pickerFileRecoveryPaused.value && app.isPickerRosterCurrent(manager, live) &&
                 repo.continueWatchingOwner() == owner
         }
@@ -106,7 +108,7 @@ internal fun SeriesMixButton(
     }
     if (open) key(current) {
         if (tv) TvAmbientBlocker()
-        SeriesMixDialog(app, repo, owner, current, tv, onMixPlay) { open = false; returning = true }
+        SeriesMixDialog(app, repo, owner, accountId, current, tv, onMixPlay) { open = false; returning = true }
     }
 }
 
@@ -122,12 +124,13 @@ private fun SeriesMixDialog(
     app: VortXApplication,
     repo: NativeCatalogRepository,
     owner: ContinueWatchingOwner,
+    accountId: String,
     current: () -> Boolean,
     tv: Boolean,
     onMixPlay: (SeriesMixLaunch) -> Boolean,
     close: () -> Unit,
 ) {
-    val store = remember { SeriesMixStore { seriesMixFile(app.noBackupFilesDir, owner.principal, owner.profileId) } }
+    val store = remember { SeriesMixStore { seriesMixFile(app.noBackupFilesDir, accountId, owner.profileId) } }
     val inventory = remember { SeriesMixInventory() }
     val picker = remember {
         SeriesMixPicker(current,

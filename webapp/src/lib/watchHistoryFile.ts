@@ -143,26 +143,127 @@ function* csvEntries(text: string): Generator<unknown> {
   if (header) invalid();
 }
 
-function jsonEntries(text: string): unknown[] {
+function jsonFields(text: string, tracker = false): number {
   // JSON.parse silently folds duplicate keys and accepts rounded/exponent numbers. The
-  // v1 schema has three envelope fields and exactly nine scalar fields per entry. Count
-  // separators outside strings, including any duplicate with an escaped spelling.
-  let fields = 0, depth = 0;
+  // portable envelope has fixed-width rows. The Trakt array has optional members.
+  // In both cases count separators outside strings, even for escaped duplicates.
+  let fields = 0, depth = 0, rows = 1;
+  const members = [0, 0, 0, 0, 0];
   for (let i = 0; i < text.length; i++) {
     const token = text[i];
     if (token === '"') {
       while (++i < text.length && text[i] !== '"') if (text[i] === "\\") i++;
-    } else if (token === ":") fields++;
-    else if (token === "[" || token === "{") { if (++depth > 3) invalid(); }
-    else if (token === "]" || token === "}") depth--;
-    else if (token === "-" || token === "." ||
+    } else if (token === ":") {
+      if (tracker && ++members[depth] > 7) invalid();
+      fields++;
+    } else if (token === "[" || token === "{") {
+      if (tracker && (token === "[") !== (depth === 0)) invalid();
+      if (++depth > (tracker ? 4 : 3)) invalid();
+      members[depth] = 0;
+    } else if (tracker && token === "," && depth === 1) {
+      if (++rows > entryLimit) invalid();
+    } else if (token === "]" || token === "}") {
+      if (--depth < 0) invalid();
+    } else if (token === "-" || token === "." ||
       ((token === "e" || token === "E") && /\d/.test(text[i - 1]))) invalid();
   }
+  return fields;
+}
+
+function jsonEntries(text: string): unknown[] {
+  const fields = jsonFields(text);
   const document = JSON.parse(text);
   if (document?.format !== format || document.version !== 1 || !Array.isArray(document.entries) ||
       fields !== 3 + columns.length * document.entries.length ||
       Object.keys(document).length !== 3 || document.entries.length > entryLimit) invalid();
   return document.entries;
+}
+
+/** Offline Trakt history v1. Accept the history response array only via the explicit
+ * picker. No tracker IDs, credentials or ancillary metadata enter portable storage. */
+export function readTraktHistory(input: Uint8Array) {
+  if (input.byteLength > historyByteLimit) invalid();
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(input);
+  let fields = jsonFields(text, true);
+  const rows: unknown = JSON.parse(text);
+  if (!Array.isArray(rows) || !rows.length || rows.length > entryLimit) invalid();
+  function object(value: unknown, keys: string[]) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
+    for (const key of Object.keys(value)) {
+      if (!keys.includes(key)) invalid();
+      fields--;
+    }
+    return value as Record<string, unknown>;
+  }
+  function integer(value: unknown, min = 1, max = Number.MAX_SAFE_INTEGER) {
+    if (value == null) return;
+    const n = count(value, max);
+    if (n < min) invalid();
+    return n;
+  }
+  function tag(value: unknown) {
+    if (typeof value !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(value)) invalid();
+    return value;
+  }
+  function media(value: unknown, episode = false) {
+    if (value == null) return;
+    const item = object(value, episode ? ["title", "ids", "season", "number"] : ["title", "ids", "year"]);
+    if (!episode) integer(item.year, 0, 9999);
+    const season = integer(item.season, 0, 9999), number = integer(item.number, 1, 99999);
+    const title = item.title;
+    if (title != null && (typeof title !== "string" || encoder.encode(title).length > 1024 ||
+        /[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ud800-\udfff]|[<>\\]|\/\/|www\.|(?:https?|magnet|file|data|javascript|mailto|vortx|stremiox):\S|\b(?:bearer\s+\S|(?:auth(?:orization)?|access|session|cookie|(?:(?:access|refresh|auth|id)[_-]?)?token|password|(?:client[_-]?)?secret|(?:api[_-]?)?key|credentials?)\s*[:=])|[a-z0-9_-]{32,}|\S+@\S+\.\S+/iu.test(title))) invalid();
+    const ids = item.ids == null ? {} : object(item.ids, ["imdb", "trakt", "slug", "tmdb", "tvdb", "tvrage"]);
+    for (const key of ["trakt", "tmdb", "tvdb", "tvrage"]) integer(ids[key]);
+    if (ids.slug != null && (typeof ids.slug !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(ids.slug))) invalid();
+    const imdb = ids.imdb;
+    if (imdb != null && imdb !== "" && (typeof imdb !== "string" || !/^tt[0-9]{6,12}$/.test(imdb))) invalid();
+    return { title, season, number, imdb: imdb && /[1-9]/.test(imdb) ? imdb : undefined };
+  }
+  const units = new Map<string, HistoryEntry>(), check = historyIdentityGuard(), now = Date.now();
+  const claims = new Map<number, string>(), counted = new Set<number>();
+  const seconds = new Set<string>(), identified = new Set<string>();
+  let duplicates = 0, unavailable = 0;
+  for (const raw of rows) {
+    const row = object(raw, ["id", "watched_at", "action", "type", "movie", "show", "episode"]);
+    const id = integer(row.id), watchedAt = timestamp(row.watched_at, now), kind = tag(row.type);
+    const movie = media(row.movie), show = media(row.show), episode = media(row.episode, true);
+    if ((movie && (show || episode)) || (kind === "movie" && (show || episode)) || (kind === "episode" && movie)) invalid();
+    // Unavailable rows still reserve their ID. Only storage rounds to whole seconds.
+    if (id != null) {
+      const fraction = String(row.watched_at).slice(20, -1).replace(/0+$/, "");
+      const claim = [kind, movie?.imdb, show?.imdb, episode?.season, episode?.number, watchedAt, fraction].join("|");
+      if (claims.has(id) && claims.get(id) !== claim) invalid();
+      claims.set(id, claim);
+    }
+    const subject = kind === "movie" ? movie : kind === "episode" ? show : undefined;
+    const title = subject?.title, metaId = subject?.imdb;
+    if ((row.action != null && !["watch", "scrobble", "checkin"].includes(tag(row.action))) ||
+        !metaId || !title?.trim() || title.trim() === metaId ||
+        (kind === "episode" && (episode?.season == null || episode.number == null))) {
+      unavailable++;
+      continue;
+    }
+    const videoId = kind === "movie" ? metaId : metaId + ":" + episode!.season + ":" + episode!.number;
+    const entry = historyEntry({ type: kind === "movie" ? "movie" : "series", metaId, videoId,
+      title, watchedAt, watched: true, offsetMs: 0, durationMs: 0, timesWatched: 1 }, now);
+    check(entry);
+    // Count different identified events even in one second. An ID-less copy cannot
+    // add a play to that second. Reusing an ID for another event is ambiguous.
+    const second = videoId + "|" + watchedAt;
+    if (id != null && counted.has(id)) { duplicates++; continue; }
+    const distinct = !seconds.has(second) || (id != null && identified.has(second));
+    seconds.add(second);
+    if (id != null) { counted.add(id); identified.add(second); }
+    if (!distinct) { duplicates++; continue; }
+    const prior = units.get(videoId);
+    const latest = prior && prior.watchedAt >= watchedAt ? prior : entry;
+    units.set(videoId, { ...latest, timesWatched: (prior?.timesWatched ?? 0) + 1 });
+  }
+  if (fields !== 0) invalid();
+  const entries = [...units.values()].sort((a, b) => a.watchedAt === b.watchedAt
+    ? (a.videoId < b.videoId ? -1 : 1) : (a.watchedAt > b.watchedAt ? -1 : 1));
+  return { entries, duplicates, unavailable };
 }
 
 export function readHistoryFile(input: Uint8Array) {

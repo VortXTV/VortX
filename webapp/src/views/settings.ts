@@ -1,3 +1,4 @@
+import { networkUse, setNetworkMode, watchNetworkUse } from "../lib/networkUse";
 import { actionOf, escapeHtml } from "../lib/dom";
 import { currentOfflineHost, offlineStatus, offlineSupported, refreshOfflineStatus } from "../lib/offlineStorage";
 import { STYLE, TINTS, chooseBadgeStyle, readTints, type BadgeSettings } from "../lib/sourceBadgeSettings";
@@ -197,6 +198,7 @@ let playbackCheck: ReturnType<typeof wirePlaybackCheck>;
 let closeHistory: (() => void) | undefined;
 let closeCaptionNames: (() => void) | undefined;
 let closeProfileCopy: (() => void) | undefined;
+let closeNetworkUse: (() => void) | undefined;
 let closeServiceHealth: (() => void) | undefined;
 let installed: Addon[] = [];
 
@@ -264,6 +266,8 @@ export function disposeSettingsHistory(): void {
   refreshSettingsSearch = undefined;
   closeFilmSettings?.();
   closeFilmSettings = advisoryEditor = cinemaEditor = undefined;
+  closeNetworkUse?.();
+  closeNetworkUse = undefined;
   closeServiceHealth?.();
   closeServiceHealth = undefined;
   closeCaptionNames?.();
@@ -353,7 +357,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
           "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen.") +
         row("Trakt and SIMKL tracking", "", "This app doesn’t scrobble playback, send movie or episode ratings, or drop a series on either service. Manage linked accounts on the device where you connected them."))}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
-      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds, endEditor?.enabled, upNextRows())}
+      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds, endEditor?.enabled, upNextRows(), unavailable || active.kids ? "" : networkRow())}
       ${cinemaSection()}
       ${unavailable || active.kids || !hiddenRecommendations() ? "" : group("live-guide", "Live TV",
         row("TV guide and listings", '<a class="chip" href="#/live?edit=guide">Edit TV guide</a>',
@@ -384,6 +388,10 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       .forEach(button => { button.disabled = true; });
   }
   wireSettings(target, tracks);
+  if (target.querySelector("[data-network-status]")) {
+    closeNetworkUse = watchNetworkUse(() => updateNetworkRow(target));
+    updateNetworkRow(target);
+  }
   sound?.wire(target);
   wireCaptionPreview(target, captions, rerender);
   closeCaptionNames = watchCaptionNames(target, captions, () => refreshSettingsSearch?.());
@@ -657,6 +665,33 @@ function upNextRows(): string {
   }).join("") + '<p role="status" class="settings-footer" data-up-next-error></p>';
 }
 
+function networkRow(): string {
+  const { mode } = networkUse();
+  const choices = segmented([
+    { value: "usual", label: "Off", on: mode === "usual" },
+    { value: "metered", label: "Metered", on: mode === "metered" },
+    { value: "always", label: "Always", on: mode === "always" },
+  ], "set-network-use", "network", "Save data");
+  return row("Save data", choices + '<div class="settings-footer" role="status" data-network-status></div>',
+    "Pause automatic previews and next episode preloading. Metered includes mobile, limited, offline and unknown connections.",
+    "Your playback quality, downloads and manual choices stay the same.");
+}
+
+function updateNetworkRow(target: HTMLElement) {
+  const { mode, cost, saving } = networkUse();
+  const label = {
+    unknown: "Network cost unknown", offline: "Offline", limited: "Limited connection",
+    metered: "Metered or mobile connection", unmetered: "No data limit reported",
+  }[cost];
+  const status = target.querySelector<HTMLElement>("[data-network-status]");
+  if (status) status.textContent = label + (saving ? ". Automatic previews and preloading paused." : ". Usual settings apply.");
+  for (const option of target.querySelectorAll<HTMLElement>('[data-action="set-network-use"]')) {
+    const selected = option.dataset.network === mode;
+    option.classList.toggle("selected", selected);
+    option.setAttribute("aria-pressed", String(selected));
+  }
+}
+
 function playbackSection(
   directLinksOnly: boolean,
   skipStep: number,
@@ -668,6 +703,7 @@ function playbackSection(
   introPromptSeconds?: number,
   postPlay?: boolean,
   nextRows = "",
+  network = "",
 ): string {
   const quality = segmented(
     [
@@ -699,6 +735,7 @@ function playbackSection(
     row("Spoiler-safe mode", toggle("toggle-spoiler-safe", protect || player.spoilerSafe, protect, "Spoiler-safe mode"),
       "Hide unwatched episode images, titles and summaries. Hover, move focus or tap once to reveal an episode.") +
     nextRows +
+    network +
     previewTuning() +
     previewRow() +
     row("Online skip suggestions", toggle("toggle-online-skip", player.onlineSkipSuggestions, false, "Online skip suggestions"),
@@ -1555,6 +1592,16 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ lightweightBrowsing: !getSettings().lightweightBrowsing });
     case "set-ambient":
       return commit({ ambientEffects: d.ambient === "always" || d.ambient === "off" ? d.ambient : "system" });
+    case "set-network-use": {
+      const active = activeProfile();
+      if (!host?.contains(hit.node) || hit.node.closest("[hidden]") || active.restricted || active.kids ||
+          (hasNativeProfiles() && !active.nativeBinding)) return true;
+      if (!setNetworkMode(d.network)) {
+        const status = host.querySelector("[data-network-status]");
+        if (status) status.textContent = "Could not save this choice. Check browser storage.";
+      }
+      return true;
+    }
     case "set-trailer-delay":
       return commit({ trailerDelay: Number(d.delay) as Settings["trailerDelay"] });
     case "set-trailer-framing":

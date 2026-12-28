@@ -33,6 +33,7 @@ private final class PanelModelFixture {
     var localPosition: Int64 = 100
     var isPlaying = false
     private(set) var snapshotPositions: [Int64] = []
+    private(set) var performedTiming: [WatchPartyLocalTiming] = []
     private(set) var performedControls: [WatchPartyWire.Control] = []
     private(set) var ownerRotations = 0
     private(set) var roomKey: Data?
@@ -65,9 +66,10 @@ private final class PanelModelFixture {
                 self.phoneActions.append(command)
                 return true
             },
-            performControl: { [weak self] control in
+            performControl: { [weak self] control, timing in
                 guard let self else { return false }
                 self.performedControls.append(control)
+                self.performedTiming.append(timing)
                 self.localPosition = control.positionMs
                 if control.action == "play" { self.isPlaying = true }
                 if control.action == "pause" { self.isPlaying = false }
@@ -877,6 +879,101 @@ struct WatchPartyPanelModelAsyncTestRunner {
     }
 
     @MainActor
+    static func localTimingAndChatRequestsStayWithTheGuest() async throws {
+        func adjust(_ timing: WatchPartyLocalTiming, position: Int64 = 20_000,
+                    at time: Double = 20, duration: Double = 100, action: String = "play") -> WatchPartyPlaybackAdjustment? {
+            WatchPartyPlaybackAdjustment(.init(action: action, mediaId: SyntheticParty.title, positionMs: position),
+                                         currentTime: time, duration: duration, timing: timing)
+        }
+        var ahead = WatchPartyLocalTiming().edit(.ahead)
+        try asyncRequire(adjust(ahead) == .seek(20.25) && adjust(ahead.applied()) == .aligned &&
+                         adjust(ahead.applied(), at: 16) == .seek(20.25), "small correction once, then ordinary drift")
+        let room = ahead.applied().edit(.room)
+        try asyncRequire(adjust(room, at: 20.25) == .seek(20) && adjust(room) == .aligned, "reset returns to host")
+        try asyncRequire(adjust(room, at: .greatestFiniteMagnitude) == .seek(20) && adjust(room, at: .nan) == nil,
+                         "outlying playhead samples cannot trap a pending adjustment")
+        for sample in [room, ahead, room.edit(.behind)] {
+            let target = Double(10_000 + sample.offsetMs) / 1_000
+            for delta in [-51, -50, -49, 49, 50, 51] {
+                let current = Double(10_000 + sample.offsetMs + delta) / 1_000
+                let expected: WatchPartyPlaybackAdjustment = abs(delta) > 50 ? .seek(target) : .aligned
+                try asyncRequire(adjust(sample, position: 10_000, at: current) == expected &&
+                                 adjust(sample, position: 10_000, at: current, action: "pause") == expected,
+                                 "manual timing honours both 50 ms ties and adjacent milliseconds")
+            }
+        }
+        var behind = WatchPartyLocalTiming()
+        for _ in 0..<50 { ahead = ahead.edit(.ahead); behind = behind.edit(.behind) }
+        try asyncRequire(ahead.offsetMs == 2_000 && behind.offsetMs == -2_000 &&
+                         adjust(behind, position: 100) == .seek(0) && adjust(behind, position: 100_000) == nil &&
+                         adjust(ahead, position: 99_000) == .seek(95) &&
+                         adjust(ahead, position: 99_000, at: 99) == .aligned &&
+                         adjust(behind, position: 96_000, at: 96) == .seek(94) &&
+                         adjust(ahead, position: 29_987, duration: 30) == .seek(29.987),
+                         "two-second limit, shorter cut rejection and end margin")
+
+        let guest = try PanelModelFixture()
+        defer { guest.cleanup() }
+        let review = try guest.review()
+        guest.transport.http.enqueue(.joined(40, role: "member"))
+        guest.transport.http.enqueue(.ticket)
+        let join = guest.job { await guest.model.confirm(review) }
+        try await asyncEventually("guest waits for proof") { guest.transport.sockets.first?.challenges.count == 1 }
+        guard let socket = guest.transport.sockets.first, let nonce = socket.challenges.first?.nonce else {
+            throw AsyncHarnessError.missingHandle
+        }
+        let sender = String(repeating: "g", count: 24)
+        var connected = SyntheticServerFrame.connected("member", sequence: 40)
+        connected.chatId = sender
+        try socket.deliver(connected)
+        try socket.deliver(.proof(nonce, sequence: 40))
+        try await join.value("guest proves socket")
+        guest.model.setChatForeground(true)
+        let key = Data(repeating: 5, count: 32)
+        guard let chat = guest.model.visibleChat, let wire = WatchPartyChatWire(roomKey: key, roomGeneration: SyntheticParty.generation) else {
+            throw AsyncHarnessError.missingHandle
+        }
+        try asyncRequire(guest.model.localTiming == nil && !guest.model.sendRequest(.pause, ticket: chat.ticket),
+                         "joining grants neither timing nor chat consent")
+        guest.model.setChat(ticket: chat.ticket, enabled: true)
+        try await guest.emitChat(#"{"kind":"chat.state","enabled":true}"#, on: socket)
+        guard let ticket = guest.model.visibleChat?.ticket else { throw AsyncHarnessError.missingHandle }
+        try asyncRequire(guest.model.sendRequest(.resume, ticket: ticket) && !guest.model.sendRequest(.ready, ticket: ticket),
+                         "manual request uses the existing chat cooldown")
+        try await asyncEventually("chat carries guest request") { socket.sent.contains { $0.kind == "chat.send" } }
+        guard let sent = socket.sent.last(where: { $0.kind == "chat.send" }), let box = sent.ciphertext, let seq = sent.seq else {
+            throw AsyncHarnessError.missingHandle
+        }
+        try asyncRequire(wire.open(box, sender: sender, sequence: seq) == "Resume please" && guest.performedControls.isEmpty &&
+                         socket.publishes.isEmpty, "messages never control playback")
+        let control = WatchPartyWire.Control(action: "play", mediaId: guest.titleToken, positionMs: 40_000)
+        func deliver(_ sequence: Int64) async throws {
+            var event = SyntheticServerFrame.event("sealed", sequence: sequence)
+            event.ciphertext = WatchPartyWire.seal(control, roomKey: key, roomGeneration: SyntheticParty.generation,
+                                                   leaderTerm: 1, serverSequence: sequence)
+            try await guest.emit(event, on: socket)
+        }
+        try await deliver(41)
+        guard let initial = guest.model.localTiming else { throw AsyncHarnessError.missingHandle }
+        guest.model.adjustTiming(.behind, id: initial.id)
+        try asyncRequire(guest.performedControls == [control] && guest.model.localTiming?.pending == true,
+                         "no stored host control is replayed")
+        try await deliver(42)
+        try await deliver(43)
+        try asyncRequire(guest.performedTiming.map { $0.offsetMs } == [0, -250, -250] &&
+                         guest.performedTiming.map { $0.pending } == [false, true, false] &&
+                         guest.performedControls == [control, control, control] && socket.publishes.isEmpty,
+                         "offset never changes wire controls and only forces one correction")
+        guest.loadToken = PlayerLoadToken(syntheticID: UUID())
+        try await deliver(44)
+        guest.model.adjustTiming(.ahead, id: initial.id)
+        try asyncRequire(guest.model.localTiming?.offsetMs == 0 && guest.performedTiming.last?.offsetMs == 0,
+                         "a replacement load clears correction and rejects stale buttons")
+        guest.model.cancelAndDisconnect()
+        try asyncRequire(guest.model.localTiming == nil && !guest.model.sendRequest(.ready, ticket: ticket), "leave clears both")
+    }
+
+    @MainActor
     static func remotePlaybackStaysInsideLocalTitle() async throws {
         func adjustment(_ action: String, _ ms: Int64, _ current: Double, _ duration: Double = 100)
             -> WatchPartyPlaybackAdjustment? {
@@ -1415,7 +1512,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
             let context = WatchPartyClientSession.ApplyContext(target: host.target, auth: host.auth, titleToken: title,
                 playbackSessionID: "live", loadToken: PlayerLoadToken(syntheticID: UUID()), localOwnerGeneration: id)
             room.attach(id, current: { context }, snapshot: { .init(action: "pause", mediaId: title, positionMs: offset) },
-                title: { nil }, selection: { nil }, performControl: { _ in counter += 1; return true },
+                title: { nil }, selection: { nil }, performControl: { _, _ in counter += 1; return true },
                 performPhoneControl: { _ in counter += 1; return true })
         }
         let b = UUID(), a2 = UUID()
@@ -1574,6 +1671,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
     @MainActor
     static func main() async {
         let groups: [(String, @MainActor () async throws -> Void)] = [
+            ("local timing, reset, fresh admission and chat requests", localTimingAndChatRequestsStayWithTheGuest),
             ("guest countdown, manual picks and asynchronous launch retirement", guestLaunchSurvivesOnlyItsOwnSelection),
             ("late reservation, A-B-A and sent echo stay in one verified room", roomWriterOutlivesPlayer),
             ("lobby wire rejects active content and malformed notices", lobbyWireIsStrict),

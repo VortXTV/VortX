@@ -16,12 +16,12 @@ const mocks = {
     export const torrentFile = stream => stream;
     export const nativePlaybackOwned = () => true;
     export const captureNativePlayback = () => () => true;
-    export const captureNativeTracks = () => undefined, captureNativeReplay = () => undefined;
+    export const captureNativeTracks = () => undefined, captureNativeReplay = () => s.tools;
     export const captureNativeSound = () => s.applySound;
     export const playTorrent = async (...args) => { s.startSeconds = args[1]; if (s.applySound) s.launchSound = args[5]?.(); return true; };
     export const stopTorrent = async () => {};
-    export const seekNative = async value => { s.seeks.push(value); return s.pendingSeek; };
-    export const setNativePaused = async (value) => { s.paused.push(value); };
+    export const seekNative = async value => { s.seeks.push(value); if (s.tools) { s.point.positionMs += Math.round(value * 1000); return true; } return s.pendingSeek; };
+    export const setNativePaused = async (value) => { s.paused.push(value); if (s.tools) s.point.paused = value; };
     export const nativeStatus = async () => { s.onPoll?.(); return s.terminal ?? { state: s.state ?? "playing" }; };
     export const onNativeProgress = async (callback) => { s.progress = callback; return () => { s.progress = null; }; };`,
   "./dom": `export const el = () => globalThis.__nativeTime.host;
@@ -1006,5 +1006,152 @@ test("native More keeps a local sidecar separate and Back restores its launcher 
     assert.equal(dismissNativeBrowser(), true);
     assert.equal(find(".pa-native").hidden, true);
     await ui.close();
+  });
+});
+
+test("in-person desktop controls use the negotiated file clock, never coarse progress or a replaced bridge", async t => {
+  const previousWindow = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { if (previousWindow) globalThis.window = previousWindow; else delete globalThis.window; });
+  await withTimers(async () => {
+    Object.assign(globalThis.window, { setTimeout, clearTimeout });
+    bridge.point = { positionMs: 32_000, durationMs: 3_000_000, paused: false };
+    bridge.tools = { position: async () => ({ ...bridge.point }) };
+    let current = true;
+    const ui = await open(() => current);
+    const find = key => ui.host.querySelector('[data-together="' + key + '"]');
+    try {
+      ui.host.querySelector("[data-player-more]").click();
+      await flush();
+      assert.ok(find("tools") && !find("tools").closest("[hidden]"));
+      find("tools").click(); await flush();
+      find("capture").click(); await flush();
+      assert.equal(find("time").value, "0:32");
+      assert.equal(bridge.point.paused, true);
+      find("time").value = "1:13";
+      find("ahead").click();
+      find("match").click(); await flush();
+      assert.equal(bridge.seeks.at(-1), 41.25);
+      assert.equal(bridge.point.positionMs, 73_250);
+      find("start").click(); await flush();
+      assert.match(find("status").textContent, /3/);
+      ui.pause(); await flush();
+      ui.pause(); await flush();
+      assert.match(find("status").textContent, /cancel/i, "a manual transport action retires a pending countdown");
+      current = false;
+      const count = bridge.seeks.length;
+      find("time").value = "9:00"; find("match").click(); await flush();
+      assert.equal(bridge.seeks.length, count);
+    } finally {
+      bridge.tools = undefined;
+      await closeNative(); ui.host.remove();
+    }
+    const legacy = await open(() => true);
+    legacy.host.querySelector("[data-player-more]").click();
+    assert.equal(legacy.host.querySelector('[data-together="tools"]'), null);
+    legacy.host.remove();
+  });
+});
+
+async function desktopTogether(t, check) {
+  const previousWindow = globalThis.window;
+  t.after(() => { if (previousWindow) globalThis.window = previousWindow; else delete globalThis.window; });
+  await withTimers(async clock => {
+    globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+    bridge.point = { positionMs: 32_000, durationMs: 3_000_000, paused: false };
+    bridge.tools = { position: async () => ({ ...bridge.point }) };
+    const ui = await open(() => true);
+    const find = key => ui.host.querySelector('[data-together="' + key + '"]');
+    const press = async key => { find(key).click(); await flush(); };
+    try {
+      ui.host.querySelector("[data-player-more]").click(); await flush();
+      await press("tools");
+      await check({ ui, find, press, clock });
+    } finally {
+      bridge.tools = undefined;
+      await ui.close();
+    }
+  });
+}
+
+test("in-person desktop capture never leaves a rejected pause on the transport", async t => {
+  await desktopTogether(t, async ({ ui, find, press }) => {
+    Object.defineProperty(bridge.point, "paused", { enumerable: true, get: () => false, set() {} });
+    await press("capture");
+    const button = ui.host.querySelector('[data-native-action="pause"]');
+    assert.equal(button.textContent, "Pause");
+    assert.match(button.getAttribute("aria-label"), /^Pause/);
+    assert.equal(find("time").value, "");
+    assert.match(find("status").textContent, /pause/i);
+    ui.pause(); await flush();
+    assert.equal(bridge.paused.at(-1), true, "next manual gesture still requests pause");
+  });
+});
+
+test("in-person desktop matching reports the measured landing and requires an agreed correction", async t => {
+  await desktopTogether(t, async ({ ui, find, press, clock }) => {
+    await press("capture");
+    let position = bridge.point.positionMs;
+    Object.defineProperty(bridge.point, "positionMs", {
+      enumerable: true, get: () => position, set: ms => { position = Math.floor(ms / 2000) * 2000; },
+    });
+    find("time").value = "1:13";
+    await press("ahead");
+    const seeks = bridge.seeks.length;
+    await press("match");
+    assert.equal(position, 72_000);
+    assert.match(find("status").textContent, /1:12/);
+    assert.match(find("status").textContent, /1:13\.250/);
+    assert.match(find("status").textContent, /reset offset/i);
+    assert.equal(find("time").value, "1:13", "the agreement cannot change silently");
+    await press("start");
+    assert.match(find("status").textContent, /Match the time/);
+    assert.match(find("status").textContent, /1:12/);
+    assert.equal(bridge.point.paused, true);
+    assert.equal(bridge.seeks.length, seeks + 1, "no automatic hunt for the requested point");
+    await press("reset"); await press("capture");
+    assert.equal(find("time").value, "1:12");
+    await press("start");
+    assert.match(find("status").textContent, /Playing in 3/);
+    ui.host.querySelector("[data-player-edit]").click();
+    assert.match(find("status").textContent, /cancel/i);
+    clock.fire(1000);
+    assert.equal(bridge.point.paused, true);
+  });
+});
+
+test("in-person desktop manual transport supersedes pending Match and Start reads", async t => {
+  await desktopTogether(t, async ({ ui, find, press }) => {
+    await press("capture");
+    const delayedRead = async action => {
+      const current = bridge.tools.position;
+      const sample = { ...bridge.point };
+      let respond;
+      bridge.tools.position = () => {
+        bridge.tools.position = current;
+        return new Promise(resolve => { respond = () => resolve(sample); });
+      };
+      await press(action);
+      return async () => { respond(); await flush(); };
+    };
+    find("time").value = "1:00";
+    const seekReply = await delayedRead("match");
+    ui.press(ui.host.querySelector('[data-native-action="fwd10"]')); await flush();
+    assert.equal(bridge.point.positionMs, 42_000);
+    await seekReply();
+    assert.equal(bridge.point.positionMs, 42_000);
+    const resumeReply = await delayedRead("match");
+    ui.pause(); await flush();
+    await resumeReply();
+    assert.equal(bridge.point.positionMs, 42_000);
+    assert.equal(bridge.point.paused, false);
+    await press("capture");
+    const startReply = await delayedRead("start");
+    ui.pause(); await flush();
+    ui.pause(); await flush();
+    await startReply();
+    assert.equal(bridge.point.paused, true);
+    assert.doesNotMatch(find("start").textContent, /cancel/i);
+    assert.doesNotMatch(find("status").textContent, /playing in/i);
   });
 });

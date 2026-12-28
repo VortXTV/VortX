@@ -106,9 +106,9 @@ export async function readPublicVideo(raw: string, current: () => boolean, signa
 }
 
 /** Require a complete, standalone, non-fragmented MP4 with self-contained
- *  references. Inspect the index before allowing even a local video element to
+ *  references. Inspect the index before allowing even a local media element to
  *  load it. Read only box headers and the bounded index, never decode the payload as text. */
-export async function checkMP4(file: Blob, signal: AbortSignal) {
+export async function checkMP4(file: Blob, signal: AbortSignal, kind: "video" | "audio" = "video") {
   let index = false, media = false, count = 0;
   for (let start = 0; start < file.size;) {
     check(signal);
@@ -125,8 +125,9 @@ export async function checkMP4(file: Blob, signal: AbortSignal) {
       const text = new TextDecoder("latin1").decode(await file.slice(start + prefix, start + size).arrayBuffer());
       if (/encv|enca|pssh|sinf|schm|tenc|drms|drmi|senc|saiz|saio|cmov|mvex|urn |alis|rdrf|rmra|https?:\/\/|file:\/\//i.test(text)) failed();
       if (type === "moov") {
-        if (index || !text.includes("vide") || !text.includes("stbl") || !text.includes("stsd") ||
-            !/avc1|avc3|hvc1|hev1|av01|vp09/.test(text) || !text.includes("dref") ||
+        const matches = kind === "audio" ? !text.includes("vide") && text.includes("soun") && /mp4a|alac/.test(text) :
+          text.includes("vide") && /avc1|avc3|hvc1|hev1|av01|vp09/.test(text);
+        if (index || !matches || !text.includes("stbl") || !text.includes("stsd") || !text.includes("dref") ||
             !text.includes("url ") || /url (?!\0\0\0\x01)/.test(text)) failed();
         index = true;
       }

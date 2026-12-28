@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="caption_voice_read">Read subtitles aloud</string>
+    <string name="caption_voice_stop">Stop reading aloud</string>
+    <string name="caption_voice_summary">Choose a voice for the subtitle language. Reading stays on this device and ends with this playback.</string>
+    <string name="caption_voice_failed">This voice is unavailable. Subtitles will continue on screen.</string>
+</resources>

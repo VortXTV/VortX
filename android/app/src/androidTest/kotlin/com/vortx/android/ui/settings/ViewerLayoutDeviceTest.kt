@@ -113,14 +113,13 @@ class ViewerLayoutDeviceTest {
                 CompositionLocalProvider(LocalDensity provides Density(1f, 1.6f)) {
                     Box(Modifier.size(360.dp, 320.dp)) {
                         if (mounted) SimpleViewPreviewContent(4, 16, true, {}, {})
+                        else Button({ mounted = true }) { Text("Open preview") }
                     }
                 }
             }
         }
-        compose.runOnIdle {
-            assertTrue(input.requestInputMode(InputMode.Keyboard))
-            mounted = true
-        }
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        compose.onNodeWithText("Open preview").requestFocus().performKeyInput { pressKey(Key.DirectionCenter) }
         val footer = action(R.string.settings_order_local)
         footer.assertIsNotDisplayed()
         var sawImpact = false
@@ -182,15 +181,21 @@ class ViewerLayoutDeviceTest {
         compose.setContent {
             VortXTheme(useProfileTheme = false) {
                 CompositionLocalProvider(LocalViewerLayout provides viewer) {
+                    input = LocalInputModeManager.current
                     Column(Modifier.verticalScroll(rememberScrollState())) { ViewerLayoutControls(tv = true) }
                 }
             }
         }
-        action(R.string.viewer_typeface_serif).performScrollTo().performClick()
-        action(R.string.viewer_background_ocean).performScrollTo().performClick()
-        action(R.string.viewer_comfortable).performScrollTo().performClick()
-        action(R.string.viewer_navigation_top).performScrollTo().performClick()
-        action(R.string.viewer_safe).performScrollTo().performClick()
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        fun choose(id: Int) {
+            action(id).performScrollTo().requestFocus().assertIsFocused()
+                .performKeyInput { pressKey(Key.DirectionCenter) }
+        }
+        choose(R.string.viewer_typeface_serif)
+        choose(R.string.viewer_background_ocean)
+        choose(R.string.viewer_comfortable)
+        choose(R.string.viewer_navigation_top)
+        choose(R.string.viewer_safe)
         compose.runOnIdle {
             assertEquals(original.copy(typeface = ViewerTypeface.SERIF, background = ViewerBackground.OCEAN,
                 comfortable = true, topOnTv = true, extraTvInsets = true), ViewerLayout.decode(saved))

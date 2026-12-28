@@ -138,6 +138,12 @@ struct LibraryView: View {
                                 Label("Random pick", systemImage: "shuffle")
                             }
                             .buttonStyle(ChipButtonStyle())
+                            if let viewer = VideoShelfViewer.current {
+                                NavigationLink { VideoShelfView(viewer: viewer).id(viewer) } label: {
+                                    Label("Videos", systemImage: "play.square.stack")
+                                }
+                                .buttonStyle(ChipButtonStyle())
+                            }
                             if profiles.active?.isKids == false {
                                 NavigationLink { SeriesMixLibraryView() } label: {
                                     Label("Series Mixes", systemImage: "rectangle.stack.play.fill")

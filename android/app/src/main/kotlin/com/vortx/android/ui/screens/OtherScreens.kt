@@ -363,6 +363,7 @@ fun LibraryScreen(
             if (onDownloads != null || onWatchlist != null || onPreviouslyWatched != null || onSmartCollections != null || onNetworkShares != null) {
                 LibraryEntryCards(onDownloads, onWatchlist, onPreviouslyWatched, onSmartCollections, onNetworkShares)
             }
+            com.vortx.android.ui.library.VideoShelfButton()
             when (val landing = landingState) {
                 is UiState.Loading -> Unit
                 is UiState.Error -> ErrorState(landing.message, onRetry = landingViewModel::retry)

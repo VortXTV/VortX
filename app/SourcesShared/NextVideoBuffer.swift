@@ -108,6 +108,7 @@ final class NextVideoPreloader {
     func open(_ ready: Ready?, episode: String, source: URL) -> URL? { nil }
     func openingInput(matching transport: URL?) -> NextVideoInput? { nil }
     func didLoad(_ url: URL?) {}
+    func pauseSpeculation() {}
     func invalidate() {}
     func discardOpening() {}
     func stop() {}
@@ -679,10 +680,16 @@ final class NextVideoPreloader {
         return candidate
     }
 
-    func invalidate() {
-        handoff = nil
+    /// Stop only unfinished reads. Keep a completed buffer or a claimed handoff and
+    /// never reopen a spent request merely because the network changed back.
+    func pauseSpeculation() {
         task?.cancel()
         task = nil
+    }
+
+    func invalidate() {
+        handoff = nil
+        pauseSpeculation()
         ready = nil
         attempt = nil
     }

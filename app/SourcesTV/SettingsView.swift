@@ -786,6 +786,7 @@ struct SettingsView: View {
                 Label("Skip database key", systemImage: "checkmark.bubble")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            NetworkUseSettings()
             // Autoplay trailers: the master switch for the autoplay trailer in the featured hero /
             // detail hero (the "hero" setting). Default ON. SAME key iOS/Mac binds.
             choiceRow(String(localized: "Autoplay trailers"), [("0", "Off"), ("1", "On")],
@@ -1879,7 +1880,7 @@ struct SettingsView: View {
                 Label("Restore", systemImage: "arrow.down.circle")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
-            Text("For CSV or JSON files, open Settings → Backup & Restore → Watch History on iPhone, iPad or Mac. You can also export your saved library there. Apple TV has no file picker. If you use VortX sync, choose the same profile on both devices.")
+            Text("For CSV, JSON or Trakt history files, open Settings → Backup & Restore → Watch History on iPhone, iPad or Mac. You can also export your saved library there. Apple TV has no file picker. Choose the same profile on both devices. Imports reach this TV only if the other device uploads changes and this TV syncs them.")
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .padding(.top, Theme.Space.xs)

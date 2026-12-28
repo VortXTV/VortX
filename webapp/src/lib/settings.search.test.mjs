@@ -1900,3 +1900,33 @@ test("local release information follows the current web package after an update 
     assert.equal(webReleaseInfo(invalid, "/", false).version, "Unavailable");
   }
 });
+
+test("network controls keep TV focus, show live cost and stay out of account preferences", () => {
+  const link = Object.assign(new EventTarget(), { type: "wifi" });
+  Object.defineProperty(navigator, "connection", { configurable: true, value: link });
+  const key = "vortx.network-use.v1";
+  const before = getSettings();
+  try {
+    document.documentElement.classList.add("tv");
+    renderSettings(host);
+    apply("metered");
+    const option = get('[data-network="metered"]');
+    assert.ok(option && !option.closest("[hidden]"));
+    option.focus();
+    option.click();
+    assert.equal(option.getAttribute("aria-pressed"), "true");
+    assert.equal(localStorage.getItem(key), "metered");
+    link.type = "cellular";
+    link.dispatchEvent(new Event("change"));
+    assert.equal(document.activeElement, option);
+    const status = get("[data-network-status]");
+    assert.match(status.textContent, /metered/i);
+    assert.match(status.textContent, /paused/i);
+    link.type = "wifi";
+    link.dispatchEvent(new Event("change"));
+    assert.doesNotMatch(status.textContent, /paused/i);
+    assert.deepEqual(getSettings(), before);
+    get('[data-network="usual"]').click();
+    assert.equal(localStorage.getItem(key), "usual");
+  } finally { delete navigator.connection; localStorage.removeItem(key); }
+});

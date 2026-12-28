@@ -43,6 +43,10 @@ private enum TVSettingsCategoryPolicyTests {
                 "profile actions stay searchable")
         require(SettingsSearchSection.matchingSections(for: "Show source explanations") == [.streams],
                 "the opt-in source explanations switch is searchable")
+        for term in ["save data", "network usage", "metered"] {
+            require(SettingsSearchSection.matchingSections(for: term) == [.playback],
+                    "network choices are discoverable with \(term)")
+        }
         for term in ["quiet hours", "daily limit", "reminder"] {
             require(SettingsSearchSection.matchingSections(for: term) == [.notifications],
                     "episode alerts are discoverable with \(term)")

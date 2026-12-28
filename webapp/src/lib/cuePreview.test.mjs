@@ -111,7 +111,7 @@ test("timeline has a fixed time axis across orientation, clips edge cues and mov
   assert.equal(cueWindow(cues, 1, 0, 12).markers.find(marker => marker.index === 1).left, 50, "keep the selected cue in range");
 });
 
-async function player(t, { origin = "Your file", live, privatePlayback, protectedPlayback, allowExport = true } = {}) {
+async function player(t, { origin = "Your file", live, privatePlayback, protectedPlayback, allowExport = true, turnOff } = {}) {
   const file = await own(), local = origin === "Your file";
   const track = { kind: "subtitles", label: local ? file.label : "file:///private/hidden.srt", language: "und",
     mode: "showing", cues: [{ text: "sample", startTime: 1, endTime: 2 }] };
@@ -129,7 +129,10 @@ async function player(t, { origin = "Your file", live, privatePlayback, protecte
   const controller = mountControls(host, video, {
     title: "Synthetic", skipStep: 10, live, privatePlayback, protectedPlayback,
     offlineSource: { url: "source", title: "Synthetic", current: () => typeof allowExport === "function" ? allowExport() : allowExport },
-    onSelectSubtitle() { assert.fail("must not select or replace tracks"); },
+    onSelectSubtitle(next) {
+      if (turnOff && next === null) { track.mode = "disabled"; turnOff(); return; }
+      assert.fail("must not select or replace tracks");
+    },
     subtitleMenu: () => ({ tracks: [track], reason: "", matches: new Map([[track,
       { origin, local, forced: true, sdh: true, language: "und" }]]) }),
     timing: () => ({ state, status: statusText(state), active }),
@@ -407,4 +410,155 @@ test("a cue shifted entirely before zero keeps its position on a signed ruler an
   assert.ok(panel.adjust(3));
   assert.match(host.querySelector("[data-cue-scale]").textContent, /^00:00/);
   assert.ok(host.querySelector('[aria-current="true"]'));
+});
+
+test("translated captions are opt-in, stay on the selected file clock and never change another track", async t => {
+  let requests = 0;
+  const native = {
+    availability: async () => "available",
+    create: async () => ({ translate: async text => { requests++; return "ES " + text; }, destroy() {} }),
+  };
+  t.after(() => { delete globalThis.Translator; delete globalThis.isSecureContext; });
+  Object.defineProperty(globalThis.navigator, "userActivation", { value: { isActive: false }, configurable: true });
+  t.after(() => { delete globalThis.navigator.userActivation; });
+  globalThis.Translator = native;
+  globalThis.isSecureContext = true;
+  const ui = await player(t);
+  const action = key => ui.menu.querySelector('[data-action="player-translate"][data-value="' + key + '"]');
+  const layer = () => document.body.querySelector(".pl-reading");
+  assert.ok(action("open"));
+  action("open").click();
+  assert.equal(requests, 0);
+  action("check").click();
+  await tick();
+  assert.equal(requests, 0);
+  action("translate").click();
+  await tick();
+  assert.equal(requests, 2);
+  assert.match(ui.menu.textContent, /ES /);
+  assert.equal(ui.menu.querySelector("img"), null);
+  assert.equal(layer().hidden, true);
+  action("show").click();
+  assert.match(layer().textContent, /ES مرحبا/);
+  const reading = key => ui.menu.querySelector('[data-action="player-reading"][data-value="' + key + '"]');
+  action("back").click();
+  reading("open").click();
+  reading("pinyin").click();
+  assert.doesNotMatch(layer().textContent, /ES /);
+  reading("pinyin").click();
+  assert.match(layer().textContent, /ES مرحبا/);
+  reading("back").click();
+  action("open").click();
+  ui.video.seeking = true;
+  ui.video.dispatchEvent(new FakeEvent("seeking"));
+  assert.equal(layer().hidden, true);
+  ui.video.seeking = false;
+  ui.video.currentTime = 1.5;
+  ui.video.dispatchEvent(new FakeEvent("seeked"));
+  assert.match(layer().textContent, /ES Olá <img>/);
+  assert.equal(layer().querySelector("img"), null);
+  action("hide").click();
+  assert.equal(layer().hidden, true);
+  action("show").click();
+  assert.equal(ui.track.mode, "showing");
+  assert.equal(ui.file.cues[0].text, "Olá <img>");
+  ui.track.mode = "disabled";
+  ui.controller.refreshSubtitles();
+  assert.equal(layer().hidden, true);
+  assert.equal(action("show"), null);
+  assert.doesNotMatch(ui.menu.textContent, /ES Olá/);
+});
+
+test("no translation entry for an embedded, add-on, private, live or protected selection", async t => {
+  for (const options of [{ origin: "Embedded" }, { origin: "Add-on" }, { privatePlayback: true },
+      { live: true }, { protectedPlayback: true }]) {
+    const ui = await player(t, options);
+    assert.equal(ui.menu.querySelector('[data-action="player-translate"]'), null);
+    ui.dispose();
+  }
+});
+
+test("a translated file is previewed separately, and a failed or aborted replacement keeps its predecessor", async t => {
+  const jobs = [];
+  globalThis.Worker = class {
+    postMessage(file) { jobs.push({ file, worker: this }); }
+    terminate() { this.retired = true; }
+  };
+  t.after(() => { delete globalThis.Worker; });
+  const ui = await player(t);
+  const action = key => ui.menu.querySelector('[data-action="player-translate"][data-value="' + key + '"]');
+  const choose = () => {
+    action("file").click();
+    const input = ui.menu.querySelector("input");
+    input.files = [new File([text], "translation.srt")];
+    input.dispatchEvent(new FakeEvent("change"));
+    return jobs.at(-1).worker;
+  };
+  action("open").click();
+  assert.equal(action("check"), null);
+  choose().onmessage({ data: [{ startMs: 4000, endMs: 5600, text: "Translated file line" }] });
+  await tick();
+  const layer = document.body.querySelector(".pl-reading");
+  assert.equal(layer.hidden, true);
+  action("show").click();
+  assert.equal(layer.textContent, "Translated file line");
+  choose().onmessage({ data: null });
+  await tick();
+  assert.equal(layer.textContent, "Translated file line");
+  const late = choose();
+  action("cancel").click();
+  assert.equal(late.retired, true);
+  late.onmessage({ data: [{ startMs: 4000, endMs: 5600, text: "Discarded" }] });
+  await tick();
+  assert.equal(layer.textContent, "Translated file line");
+  action("clear").click();
+  assert.equal(layer.hidden, true);
+  assert.equal(ui.track.mode, "showing");
+  assert.equal(ui.controller.dismissSurface(), true);
+  assert.equal(document.activeElement, action("open"));
+});
+
+test("turning both captions off retains the file and remote output discards the preview", async t => {
+  globalThis.Worker = class {
+    postMessage() { this.onmessage({data: [{ startMs: 4000, endMs: 5600, text: "Synthetic cue" }] }); }
+    terminate() {}
+  };
+  t.after(() => { delete globalThis.Worker; });
+  for (const reason of ["wireless", "off", "duration", "profile", "kids"]) {
+    let off = 0;
+    const key = "vortx.web.profiles.v1", original = store.get(key);
+    if (reason === "kids") store.set(key, JSON.stringify([{ id: "A", name: "Viewer", kids: true, look: {} }]));
+    const ui = await player(t, { turnOff: () => { off++; } });
+    const action = key => ui.menu.querySelector('[data-action="player-translate"][data-value="' + key + '"]');
+    if (reason === "kids") {
+      store.set(key, original);
+      assert.equal(action("open"), null);
+      ui.dispose();
+      continue;
+    }
+    action("open").click();
+    action("file").click();
+    const input = ui.menu.querySelector("input");
+    input.files = [new File([text], "translation.srt")];
+    input.dispatchEvent(new FakeEvent("change"));
+    await tick();
+    action("show").click();
+    assert.match(ui.menu.textContent, /Synthetic cue/);
+    if (reason === "off") {
+      assert.ok(action("remove"));
+      action("remove").click();
+      assert.equal(off, 1);
+      assert.equal(ui.track.mode, "disabled");
+      assert.equal(ui.file.cues.length, 2);
+    } else if (reason === "wireless") {
+      ui.video.webkitCurrentPlaybackTargetIsWireless = true;
+      ui.video.dispatchEvent(new FakeEvent("webkitcurrentplaybacktargetiswirelesschanged"));
+      assert.equal(action("open"), null);
+    } else if (reason === "duration") ui.video.dispatchEvent(new FakeEvent("durationchange"));
+    else window.dispatchEvent(new Event("vortx:profile-changed"));
+    assert.doesNotMatch(ui.menu.textContent, /Synthetic cue/, reason);
+    assert.ok(ui.menu.textContent, reason);
+    assert.doesNotMatch(document.body.querySelector(".pl-reading")?.textContent ?? "", /Synthetic cue/, reason);
+    ui.dispose();
+  }
 });

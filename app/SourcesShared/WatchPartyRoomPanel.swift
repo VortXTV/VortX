@@ -150,7 +150,7 @@ final class WatchPartyPanelModel: ObservableObject {
         let selection: WatchPartyWire.Selection?
     }
     @Published private(set) var roomState: RoomState?
-    @Published private var followingTitle: String?
+    @Published private var following: (player: Playback, timing: WatchPartyLocalTiming)?
     var onRoomState: (@MainActor (RoomState?) -> Void)?
     enum Event: String {
         case panelReady, serviceUnavailable, contextChanged, panelCancelled, connectionLost
@@ -164,7 +164,7 @@ final class WatchPartyPanelModel: ObservableObject {
     private var selectionForPlayer: @MainActor () -> WatchPartyWire.Selection? = { nil }
     private var phoneTV: @MainActor () -> WatchPartyPhone.TV? = { nil }
     private var performPhoneControl: @MainActor (WatchPartyPhone.Command) -> Bool
-    private var performControl: @MainActor (WatchPartyWire.Control) -> Bool
+    private var performControl: @MainActor (WatchPartyWire.Control, WatchPartyLocalTiming) -> Bool
 
     @Published private(set) var status = "Disconnected"
     @Published private(set) var connected = false
@@ -238,7 +238,7 @@ final class WatchPartyPanelModel: ObservableObject {
          reservations: WatchPartyHostReservations = .shared,
          chatWritable: Bool = false,
          performPhoneControl: @escaping @MainActor (WatchPartyPhone.Command) -> Bool = { _ in false },
-         performControl: @escaping @MainActor (WatchPartyWire.Control) -> Bool = { _ in false },
+         performControl: @escaping @MainActor (WatchPartyWire.Control, WatchPartyLocalTiming) -> Bool = { _, _ in false },
          currentAuth: @escaping @MainActor () -> Auth?,
          currentContext: @escaping @MainActor () -> Playback? = { nil },
          inviteAllowed: @escaping @MainActor () -> Bool,
@@ -329,7 +329,7 @@ final class WatchPartyPanelModel: ObservableObject {
                   before.titleToken == control.mediaId else {
                 guard self.client.acknowledge(sequence, owner: context.localOwnerGeneration) else { return false }
                 if !self.isHost {
-                    self.followingTitle = nil
+                    self.following = nil
                     self.display(control)
                 }
                 return true
@@ -338,10 +338,15 @@ final class WatchPartyPanelModel: ObservableObject {
                                                    currentAuth: self.currentAuth) else { return false }
             // Admission and one-use mutation are synchronous. An unavailable player can wait
             // for the next fresh state. Never retain a command for a future load.
-            let applied = self.client.apply(admitted, current: self.playback(), currentAuth: self.currentAuth,
-                                            perform: self.performControl)
-            let following = applied ? control.mediaId : nil
-            if self.followingTitle != following { self.followingTitle = following }
+            let timing = self.following.flatMap { $0.player == before ? $0.timing : nil } ?? WatchPartyLocalTiming()
+            let applied = self.client.apply(admitted, current: self.playback(), currentAuth: self.currentAuth) {
+                self.performControl($0, timing)
+            }
+            if !applied || self.playback() != before {
+                self.following = nil
+            } else if self.following?.player != before || timing.pending {
+                self.following = (before, timing.applied())
+            }
             self.display(control)
             return true
         }
@@ -364,7 +369,7 @@ final class WatchPartyPanelModel: ObservableObject {
                 snapshot: @escaping @MainActor () -> WatchPartyWire.Control?,
                 title: @escaping @MainActor () -> String?,
                 selection: @escaping @MainActor () -> WatchPartyWire.Selection?,
-                performControl: @escaping @MainActor (WatchPartyWire.Control) -> Bool,
+                performControl: @escaping @MainActor (WatchPartyWire.Control, WatchPartyLocalTiming) -> Bool,
                 performPhoneControl: @escaping @MainActor (WatchPartyPhone.Command) -> Bool,
                 phoneTV: @escaping @MainActor () -> WatchPartyPhone.TV? = { nil }) {
         guard let live = current(), live.auth == currentAuth(), live.localOwnerGeneration == id,
@@ -390,7 +395,7 @@ final class WatchPartyPanelModel: ObservableObject {
         currentPlaybackSnapshot = { nil }
         localTitle = { nil }
         selectionForPlayer = { nil }
-        performControl = { _ in false }
+        performControl = { _, _ in false }
         performPhoneControl = { _ in false }
         phoneTV = { nil }
         // A live PiP session may outlast the player view. Keep its privacy observer through
@@ -401,7 +406,7 @@ final class WatchPartyPanelModel: ObservableObject {
 
     func playbackChanged() {
         client.phone?.forgetTV()
-        followingTitle = nil
+        following = nil
         // Only an explicitly approved phone follows accepted player changes. Discard an
         // unconfirmed QR or approval rather than granting it against another load.
         if let phone = chatPhone {
@@ -551,9 +556,32 @@ final class WatchPartyPanelModel: ObservableObject {
 
     var profileIsCurrent: Bool { inviteAllowed() }
     var isFollowing: Bool {
-        guard connected, !isHost, let followingTitle else { return false }
-        return playback()?.titleToken == followingTitle
+        guard connected, !isHost, let following else { return false }
+        return playback() == following.player
     }
+    var localTiming: WatchPartyLocalTiming? { isFollowing && canUseRoom ? following?.timing : nil }
+
+    func adjustTiming(_ edit: WatchPartyLocalTiming.Edit, id: UUID) {
+        guard let timing = localTiming, timing.id == id else { return }
+        following?.timing = timing.edit(edit)
+    }
+
+    enum Request {
+        case ready, pause, resume
+        var message: String {
+            switch self {
+            case .ready: String(localized: "Ready!")
+            case .pause: String(localized: "Pause please")
+            case .resume: String(localized: "Resume please")
+            }
+        }
+    }
+
+    func sendRequest(_ request: Request, ticket: UUID, nickname: String? = nil) -> Bool {
+        guard !isHost, canUseRoom else { return false }
+        return sendChat(ticket: ticket, text: request.message, nickname: nickname)
+    }
+
     var hasPlayer: Bool { playback() != nil }
     var canUseRoom: Bool {
         guard connected, inviteAllowed(), let auth = sessionAuth else { return false }
@@ -1010,7 +1038,7 @@ final class WatchPartyPanelModel: ObservableObject {
         initialReplayTask?.cancel(); initialReplayTask = nil; initialReplayObligation.cancel()
         queuedLocalControl = nil
         selectedNotice = .browse
-        followingTitle = nil
+        following = nil
         roomState = nil
         onRoomState?(nil)
         outboundControlInFlight = false
@@ -1182,21 +1210,59 @@ final class WatchPartyPanelModel: ObservableObject {
 
 }
 
+/// Local output compensation only. No playhead or command survives the admitted frame.
+struct WatchPartyLocalTiming: Equatable {
+    enum Edit { case behind, ahead, room }
+    let id = UUID()
+    private(set) var offsetMs = 0
+    private(set) var pending = false
+
+    func edit(_ edit: Edit) -> Self {
+        var next = self
+        switch edit {
+        case .behind: next.offsetMs = max(-2_000, offsetMs - 250)
+        case .ahead: next.offsetMs = min(2_000, offsetMs + 250)
+        case .room: next.offsetMs = 0
+        }
+        next.pending = true
+        return next
+    }
+
+    func applied() -> Self {
+        var next = self
+        next.pending = false
+        return next
+    }
+}
+
 /// A party can use different cuts or sources. Validate against this player's actual duration.
 enum WatchPartyPlaybackAdjustment: Equatable {
     case aligned
     case seek(Double)
 
-    init?(_ control: WatchPartyWire.Control, currentTime: Double, duration: Double) {
+    init?(_ control: WatchPartyWire.Control, currentTime: Double, duration: Double,
+          timing: WatchPartyLocalTiming? = nil) {
         guard currentTime.isFinite, duration.isFinite, duration > 0,
               (0...86_400_000).contains(control.positionMs),
               ["play", "pause", "seek"].contains(control.action) else { return nil }
-        let requested = Double(control.positionMs) / 1_000
-        guard requested < duration else { return nil }
+        let room = Double(control.positionMs) / 1_000
+        guard room < duration else { return nil }
+        let adjusted = max(0, room + Double(timing?.offsetMs ?? 0) / 1_000)
+        let requested = adjusted < duration ? adjusted : room
         // Keep the local scrub margin without rewinding an aligned player in the final seconds.
         let target = min(requested, duration > 30 ? duration - 5 : duration)
         let drift = control.action == "pause" ? 0.25 : 1.5
-        if control.action == "seek" || (abs(currentTime - requested) > drift && abs(currentTime - target) > drift) {
+        func needsSeek(to point: Double) -> Bool {
+            guard timing?.pending == true else { return abs(currentTime - point) > drift }
+            // Compare whole milliseconds so an exact 50 ms tie stays aligned on both clients.
+            return abs((currentTime * 1_000).rounded() - (point * 1_000).rounded()) > 50
+        }
+        if control.action != "seek", duration > 30, requested > duration - 5,
+           room >= duration - 5, currentTime >= duration - 5, abs(currentTime - room) <= drift {
+            self = .aligned
+            return
+        }
+        if control.action == "seek" || (needsSeek(to: requested) && needsSeek(to: target)) {
             self = .seek(target)
         } else {
             self = .aligned
@@ -1497,7 +1563,7 @@ struct WatchPartyRoomPanel: View {
         }
     }
 
-    private var party: some View {
+    @ViewBuilder private var party: some View {
         #if os(tvOS)
         HStack(alignment: .top, spacing: 36) {
             selection
@@ -1530,13 +1596,44 @@ struct WatchPartyRoomPanel: View {
                 takeABreak
                 Text("Resume on this device within 24 hours of starting. Guests will need a new invitation.")
                     .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
-            } else if model.isFollowing {
-                Text("Your player follows the host. Any changes you make here are temporary.")
             }
             Text("You’ll stay in the party when you close this panel or switch titles.")
                 .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
         }
         #endif
+        if let timing = model.localTiming {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("This device").font(PartyPanelStyle.heading)
+                    if timing.offsetMs > 0 { Text("\(timing.offsetMs) ms ahead") }
+                    else if timing.offsetMs < 0 { Text("\(-timing.offsetMs) ms behind") }
+                    else { Text("Room time") }
+                }
+                .monospacedDigit()
+                .accessibilityElement(children: .combine)
+                Text(timing.pending ? "Waiting for the next host update…" : "Adjust playback for this video by up to 2 seconds. Only this device changes.")
+                    .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+                #if os(tvOS)
+                HStack(spacing: 20) { timingButtons(timing) }.focusSection()
+                #else
+                ViewThatFits(in: .horizontal) {
+                    HStack { timingButtons(timing) }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading) { timingButtons(timing) }
+                }
+                #endif
+            }
+        }
+    }
+
+    @ViewBuilder private func timingButtons(_ timing: WatchPartyLocalTiming) -> some View {
+        Button("−250 ms") { model.adjustTiming(.behind, id: timing.id) }
+            .accessibilityLabel("Move this device back 250 milliseconds")
+            .disabled(timing.offsetMs <= -2_000)
+        Button("+250 ms") { model.adjustTiming(.ahead, id: timing.id) }
+            .accessibilityLabel("Move this device ahead 250 milliseconds")
+            .disabled(timing.offsetMs >= 2_000)
+        Button("Match room") { model.adjustTiming(.room, id: timing.id) }
+            .accessibilityHint("Reset the offset and match the next host update.")
     }
 
     private var selection: some View {
@@ -1893,10 +1990,28 @@ private struct WatchPartyChatSection: View {
         }
     }
 
+    @ViewBuilder private var requests: some View {
+        ForEach([WatchPartyPanelModel.Request.ready, .pause, .resume], id: \.self) { request in
+            Button(request.message) {
+                rejected = !model.sendRequest(request, ticket: chat.ticket, nickname: nickname)
+            }
+        }
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             if chat.canWrite {
-                if hideChat == nil { nicknameEditor }
+                if hideChat == nil {
+                    nicknameEditor
+                    if !model.isHost && !editingName {
+                        Text("Send to party chat. The host decides when to pause or resume.")
+                            .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+                        ViewThatFits(in: .horizontal) {
+                            HStack { requests }.fixedSize(horizontal: true, vertical: false)
+                            VStack(alignment: .leading) { requests }
+                        }
+                    }
+                }
                 HStack {
                     TextField("Message", text: $draft)
                         .textFieldStyle(.plain)
@@ -1947,7 +2062,8 @@ private struct WatchPartyChatSection: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .font(Theme.Typography.label)
                         } else {
-                            Text("Send from your phone. Up to eight messages stay here for one minute.")
+                            Text(model.isHost ? "Send from your phone. Up to eight messages stay here for one minute."
+                                 : "Use your phone to tell the host you’re ready or ask to pause or resume.")
                                 .font(Theme.Typography.label).foregroundStyle(PartyPanelStyle.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }

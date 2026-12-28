@@ -154,9 +154,11 @@ internal fun HeroTrailerLayer(
     val viewerSound = rememberSoundSettings(remember(trackStore, profile) { CaptionViewer.current(app) })
     val autoplay = settings.options
     if (!(if (phone) autoplay.phoneEnabled else settings.tvEnabled)) return
+    val network = (app as? VortXApplication)?.networkUse?.state
+    if (network?.collectAsStateWithLifecycle()?.value?.saving == true) return
     // A new owner, focus or filter gets fresh state immediately, including if a cancelled lookup returns late.
     val admitted: () -> Boolean = {
-        focused() && window.isWindowFocused && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+        network?.value?.saving != true && focused() && window.isWindowFocused && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
             PlaybackOwnerEpoch.isCurrent(epoch) && trackStore.canEditPriorities &&
             profiles.active == profile && !profiles.needsPicker &&
             RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)

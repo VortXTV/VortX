@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="video_shelf_title">Videos</string>
+    <string name="video_shelf_back">Back to Videos</string>
+    <string name="video_shelf_add">Add a link</string>
+    <string name="video_shelf_clear">Clear all</string>
+    <string name="video_shelf_clear_prompt">Remove all videos, channels and playlists from this profile on this device?</string>
+    <string name="video_shelf_remove_prompt">Remove “%1$s” from Videos?</string>
+    <string name="video_shelf_help">Links stay on this device for this profile. Saved channels are local bookmarks. Your YouTube subscriptions and VortX watch history stay unchanged.</string>
+    <string name="video_shelf_empty">Add a YouTube video, channel or playlist to get started.</string>
+    <string name="video_shelf_full">All 100 places are filled. Remove a link to add another.</string>
+    <string name="video_shelf_input">YouTube link or video ID</string>
+    <string name="video_shelf_name">Name (optional)</string>
+    <string name="video_shelf_add_help">Enter an 11-character video ID or a YouTube link to a video, Short, live stream, channel, @handle or playlist.</string>
+    <string name="video_shelf_invalid">Check the YouTube link or video ID. Use a name of up to 80 characters without links.</string>
+    <string name="video_shelf_duplicate">This link is already saved.</string>
+    <string name="video_shelf_save">Save link</string>
+    <string name="video_shelf_search">Search saved links</string>
+    <string name="video_shelf_pin">Pin</string>
+    <string name="video_shelf_unpin">Unpin</string>
+    <string name="video_shelf_no_matches">No links match your search.</string>
+    <string name="video_shelf_next">Up next</string>
+    <string name="video_shelf_saved">Saved videos</string>
+    <string name="video_shelf_channels">Channels</string>
+    <string name="video_shelf_playlists">Playlists</string>
+    <string name="video_shelf_queue">Add to Up next</string>
+    <string name="video_shelf_unqueue">Move to saved</string>
+    <string name="video_shelf_open">Open in YouTube</string>
+    <string name="video_shelf_unavailable">The YouTube app couldn’t open this link. Open it on another device.</string>
+    <string name="video_shelf_qr">Scan to open the YouTube link</string>
+    <string name="video_shelf_corrupt">Saved links couldn’t be read. Clear this list to start again.</string>
+    <string name="video_shelf_changed">This list changed. Reopen Videos and try again.</string>
+</resources>

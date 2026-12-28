@@ -146,7 +146,7 @@ fun DownloadsScreen(
             return@Scaffold
         }
         if (offline) {
-            OfflineHome(planner, false, current, openPublic, privatePlay,
+            OfflineHome(planner, false, current, openPublic, privatePlay, partyRoom = partyRoom,
                 manage = if (readyOnly) null else ({ offline = false }),
                 modifier = Modifier.padding(padding).padding(horizontal = VortXTheme.spacing.edge))
             return@Scaffold

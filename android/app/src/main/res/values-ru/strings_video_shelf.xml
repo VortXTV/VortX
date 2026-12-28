@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="video_shelf_title">Видео</string>
+    <string name="video_shelf_back">К списку видео</string>
+    <string name="video_shelf_add">Добавить ссылку</string>
+    <string name="video_shelf_clear">Очистить всё</string>
+    <string name="video_shelf_clear_prompt">Удалить все видео, каналы и плейлисты из этого профиля на этом устройстве?</string>
+    <string name="video_shelf_remove_prompt">Убрать «%1$s» из раздела «Видео»?</string>
+    <string name="video_shelf_help">Ссылки сохраняются только для этого профиля на этом устройстве. Каналы добавляются в закладки. Подписки на YouTube и история просмотров VortX не меняются.</string>
+    <string name="video_shelf_empty">Добавьте видео, канал или плейлист с YouTube.</string>
+    <string name="video_shelf_full">Сохранено 100 ссылок. Удалите одну, чтобы добавить новую.</string>
+    <string name="video_shelf_input">Ссылка на YouTube или ID видео</string>
+    <string name="video_shelf_name">Название (необязательно)</string>
+    <string name="video_shelf_add_help">Введите ID видео из 11 символов или ссылку на YouTube для видео, Shorts, трансляции, канала, @псевдонима или плейлиста.</string>
+    <string name="video_shelf_invalid">Проверьте ссылку на YouTube или ID видео. В названии допускается до 80 символов без ссылок.</string>
+    <string name="video_shelf_duplicate">Эта ссылка уже сохранена.</string>
+    <string name="video_shelf_save">Сохранить ссылку</string>
+    <string name="video_shelf_search">Поиск по закладкам</string>
+    <string name="video_shelf_pin">Закрепить</string>
+    <string name="video_shelf_unpin">Открепить</string>
+    <string name="video_shelf_no_matches">По вашему запросу ничего не найдено.</string>
+    <string name="video_shelf_next">На очереди</string>
+    <string name="video_shelf_saved">Сохранённые видео</string>
+    <string name="video_shelf_channels">Каналы</string>
+    <string name="video_shelf_playlists">Плейлисты</string>
+    <string name="video_shelf_queue">В очередь</string>
+    <string name="video_shelf_unqueue">В сохранённые</string>
+    <string name="video_shelf_open">Открыть в YouTube</string>
+    <string name="video_shelf_unavailable">Приложение YouTube не смогло открыть ссылку. Откройте её на другом устройстве.</string>
+    <string name="video_shelf_qr">Отсканируйте код, чтобы открыть ссылку на YouTube</string>
+    <string name="video_shelf_corrupt">Не удалось прочитать закладки. Очистите список, чтобы начать заново.</string>
+    <string name="video_shelf_changed">Список изменился. Заново откройте «Видео» и повторите попытку.</string>
+</resources>

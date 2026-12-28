@@ -225,6 +225,26 @@ private enum NextVideoBufferTests {
         tick(753)
         check(viewer.opens == 1, "one opener for the same source")
         check(slot.take(other) == nil, "cannot adopt a different generation")
+        for reconnect in [false, true] {
+            var policy = PreparedEpisodeAttemptPolicy()
+            let initial = policy.evaluate(targetEpisodeID: key.episode, position: 1_600, duration: 3_000,
+                                          now: 0, retainedRefreshesTransport: true)!
+            _ = policy.complete(initial, succeeded: true, now: 10)
+            let refresh = policy.evaluate(targetEpisodeID: key.episode, position: 2_650, duration: 3_000,
+                                          now: 2_640, retainedRefreshesTransport: true)!
+            check(refresh.refreshesReadyValue, "a rewarm is in flight with the selected source still held")
+            slot.invalidate()
+            tick(650)
+            try await settle()
+            let beforePause = viewer.opens
+            slot.pauseSpeculation()
+            _ = policy.complete(refresh, succeeded: false, now: 2_641)
+            check(policy.ready && policy.readyAt == 10, "the constraint keeps the retained source and its age")
+            if reconnect { tick(700) }
+            try await settle()
+            check(viewer.opens == beforePause, "restoring the connection cannot reopen the retained file")
+            check(slot.take(key) != nil, "Next can claim the original bytes during a constraint or after it clears")
+        }
         slot.invalidate()
         tick(780)
         try await settle()
@@ -263,6 +283,7 @@ private enum NextVideoBufferTests {
         }
         check(slot.open(prepared, episode: "episode-3", source: source) == nil, "wrong episode")
         check(slot.open(prepared, episode: key.episode, source: target) == nil, "wrong URL")
+        slot.pauseSpeculation() // A cost change after Play Next cannot revoke a claimed handoff.
         let countBeforeHandoff = viewer.opens
         tick(822)
         try await settle()
@@ -385,6 +406,15 @@ private enum NextVideoBufferTests {
         progress(true, false)
         try await Task.sleep(nanoseconds: 50_000_000)
         check(discontinuity.take(key) == nil, "disabling preload while reading stops publication")
+        progress(true, true)
+        try await Task.sleep(nanoseconds: 3_000_000)
+        let sent = viewer.opens
+        discontinuity.pauseSpeculation()
+        check(!discontinuity.busy, "a metered handover stops an in-flight read")
+        progress(true, true)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        check(viewer.opens == sent && discontinuity.take(key) == nil,
+              "restoring Wi-Fi does not duplicate a request for the same generation")
         let long = Origin()
         let recheck = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in try await load(long) })
         func watch(_ pos: Double) async throws {

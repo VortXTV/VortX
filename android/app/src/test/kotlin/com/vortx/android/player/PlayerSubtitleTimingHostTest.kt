@@ -78,6 +78,63 @@ class PlayerSubtitleTimingHostTest {
     private fun corrected(shiftMs: Long, ratePpm: Int = 0) = SubtitleTimingVerdict.Corrected(
         SubtitleCorrectionSummary(shiftMs, ratePpm, 0, foldable = true, confidence = 900), srt, facts)
 
+    @Test fun localCompanionFollowsTheReferenceShiftWithoutChangingTheManualControl() = runBlocking {
+        val (host, _) = host(FakePort())
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("file:picked", SubtitleKind.FILE, eligible = true, record = null, request = request) {}
+        assertEquals(0L, host.ui.value.companionOffsetMs)
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, corrected(1_500)))
+        val ui = host.ui.value
+        assertEquals(0.0, ui.handSeconds, 0.0)
+        assertEquals(1_500L, ui.companionOffsetMs)
+        val companion = ReadingTrack(lines(1_000, 4_000))
+        val offset = checkNotNull(ui.companionOffsetMs)
+        assertNull(companion.at(2_499, offset))
+        assertEquals("line 0", companion.at(2_500, offset))
+        host.step(0.1)
+        assertEquals(1_600L, host.ui.value.companionOffsetMs)
+    }
+
+    @Test fun localCompanionFollowsTheCommunityShiftAndForgetsItOnUnload() = runBlocking {
+        val (host, _) = host(FakePort(), everything.copy(playerCanCheck = false))
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("file:picked", SubtitleKind.FILE, eligible = true, record = null, request = request) {}
+        host.communityShift(2_000)
+        assertEquals(2_000L, host.ui.value.companionOffsetMs)
+        assertEquals(0.0, host.ui.value.handSeconds, 0.0)
+        host.load()
+        assertNull(host.ui.value.companionOffsetMs)
+    }
+
+    @Test fun localCompanionUsesTheRatioAndSignedHandOffsetExactlyOnce() = runBlocking {
+        val cues = lines(1_000, 6_000)
+        val (host, _) = host(FakePort().apply { original = cues })
+        val record = SubtitleTimingRecord(3, SubtitleTimingBaseKind.RATIO, SubtitleFrameRatio.R24_25.id, 0, folded = false)
+        host.mount("file:picked", SubtitleKind.FILE, eligible = true, record = record, request = null) {}
+        val ui = host.ui.value
+        val companion = ReadingTrack(checkNotNull(SubtitleTimingMath.retimed(cues, checkNotNull(ui.ratio))))
+        val offset = checkNotNull(ui.companionOffsetMs)
+        assertEquals(300L, offset)
+        assertNull(companion.at(1_259, offset))
+        assertEquals("line 0", companion.at(1_260, offset))
+        host.step(-0.5)
+        assertEquals(-200L, host.ui.value.companionOffsetMs)
+    }
+
+    @Test fun localCompanionRefusesAnEngineTimelineEvenWithAHandStep() = runBlocking {
+        for (correction in listOf(corrected(800, ratePpm = 40_000), SubtitleTimingVerdict.Corrected(
+            SubtitleCorrectionSummary(800, 0, 400, foldable = false, confidence = 900), srt, facts))) {
+            val (host, _) = host(FakePort())
+            val request = PlayerSubtitleSelection(Any(), Any(), null)
+            host.mount("file:picked", SubtitleKind.FILE, eligible = true, record = null, request = request) {}
+            host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, correction))
+            assertNull(host.ui.value.companionOffsetMs)
+            host.step(0.1)
+            assertEquals(0.1, host.ui.value.handSeconds, 0.0)
+            assertNull(host.ui.value.companionOffsetMs)
+        }
+    }
+
     @Test fun aMountResetsTheDelayBeforeTheRawFileAndOnlyItsOwnRequestsVerdictCorrectsIt() = runBlocking {
         val port = FakePort()
         val (host, session) = host(port)
@@ -164,6 +221,35 @@ class PlayerSubtitleTimingHostTest {
         assertEquals(SubtitleTimingStatus.ST_ORIGINAL_PLAYER, host.ui.value.statusRows.single().entry)
         host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, corrected(1500)))
         assertFalse(session.timingState is SubtitleTimingState.Corrected)
+    }
+
+    @Test fun voiceUsesOnlyTheMountedDocumentAndItsCurrentTiming() = runBlocking {
+        val port = FakePort()
+        val (host, _) = host(port)
+        val record = SubtitleTimingRecord(12, SubtitleTimingBaseKind.NONE, null, 0, folded = false)
+        val local = lines(1_000, 3_000)
+        host.mount("file:a", SubtitleKind.ADDON, true, record, null) {}
+        assertNull(host.voiceTimeline("file:a", local))
+        host.mount("file:a", SubtitleKind.FILE, true, record, null) {}
+        assertNull(host.voiceTimeline("file:b", local))
+        val timeline = host.voiceTimeline("file:a", local)!!
+        assertEquals(local, timeline.cues)
+        assertEquals(1_200, timeline.offsetMs)
+        assertTrue(timeline.current())
+        assertEquals(0, port.cueReads)
+        host.step(-0.5)
+        assertFalse(timeline.current())
+        val shifted = host.voiceTimeline("file:a", local)!!
+        assertEquals(700, shifted.offsetMs)
+        host.mount("file:a", SubtitleKind.FILE, true, record, null) {}
+        assertFalse(shifted.current())
+        port.original = local
+        host.chooseRatio(SubtitleFrameRatio.R25_23976)
+        val retimed = host.voiceTimeline("file:a", local)!!
+        assertEquals(SubtitleTimingMath.retimed(local, SubtitleFrameRatio.R25_23976), retimed.cues)
+        host.subtitleOff()
+        assertFalse(retimed.current())
+        assertNull(host.voiceTimeline("file:a", local))
     }
 
     @Test fun aSavedHandTimingIsRestoredWithoutAnAttemptAndStepsAreSavedPerSubtitle() = runBlocking {

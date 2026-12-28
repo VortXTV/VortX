@@ -116,6 +116,7 @@ internal fun OfflineDeleteAction(
 internal fun OfflineHome(
     planner: OfflinePlanner, tv: Boolean, current: () -> Boolean, onPlay: (Playable) -> Unit,
     privatePlay: (DownloadRecord) -> Unit, manage: (() -> Unit)?, modifier: Modifier = Modifier,
+    partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
 ) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
@@ -167,6 +168,7 @@ internal fun OfflineHome(
                     horizontalArrangement = Arrangement.spacedBy(spacing.sm)) {
                     if (manage != null) OfflineButton(stringResource(R.string.offline_manage), tv, enabled = !working, onClick = manage)
                     if (manage != null) LocalRepairButton(tv, current, enabled = !working)
+                    if (manage != null && !working) MusicButton(tv, partyRoom) { current() && planner.current() }
                     if (!planner.failed) OfflineButton(stringResource(R.string.offline_refresh), tv, enabled = !working) {
                         notice = null
                         planner.retry()

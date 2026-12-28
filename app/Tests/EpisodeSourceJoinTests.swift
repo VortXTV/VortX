@@ -74,6 +74,30 @@ struct EpisodeSourceJoinTests {
         await settle(slow)
         slow.finish() // original source producer completed after cold admission
         precondition(owner.calls == 2 && !join(slow))
+        // A constraint can arrive while Next owns the lookup. Defer until the press
+        // has either claimed it or become speculative again, including seek withdrawal.
+        for action in ["withdraw", "replace", "retire", "deliver"] {
+            let flight = make()
+            let calls = owner.calls
+            precondition(join(flight))
+            var stops = 0
+            flight.afterWaiting {
+                precondition(!flight.isWaiting)
+                if owner.calls == calls { stops += 1 }
+            }
+            switch action {
+            case "withdraw": precondition(flight.withdraw() == "s1e2")
+            case "replace": flight.cancel()
+            default:
+                owner.active = action != "retire"
+                flight.finish()
+                await settle(flight)
+                owner.active = true
+            }
+            precondition(stops == (action == "withdraw" || action == "retire" ? 1 : 0))
+            precondition(owner.calls == calls + (action == "deliver" ? 1 : 0))
+            flight.cancel()
+        }
         print("PASS bounded episode source join, reentry, cancellation, owner change and timeout")
     }
 }

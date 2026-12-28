@@ -173,7 +173,7 @@ private fun VortXApplication.allowsMovieFocus(): Boolean = runCatching {
     val current = network.activeNetwork ?: return false
     val caps = network.getNetworkCapabilities(current) ?: return false
     val preferences = SourcePreferencesStore(this)
-    val saving = network.restrictBackgroundStatus != ConnectivityManager.RESTRICT_BACKGROUND_STATUS_DISABLED ||
+    val saving = networkUse.state.value.saving || network.restrictBackgroundStatus != ConnectivityManager.RESTRICT_BACKGROUND_STATUS_DISABLED ||
         preferences.instantOnly && preferences.maxResolution in 1..1080 && preferences.maxFileSizeGB in 0.01..4.0
     movieFocusAllowed(enabled = true, foreground = network.activeNetwork == current,
         interactive = power.isInteractive, powerSaver = power.isPowerSaveMode, dataSaver = saving,
@@ -273,6 +273,7 @@ internal fun rememberMovieFocus(item: MetaItem, quickView: MovieFocusInterest? =
             override fun onReceive(context: Context?, intent: Intent?) = revoke()
         }
         val listener = setting.observe { revoke() }
+        val saving = launch { app.networkUse.state.first { it.saving }; revoke() }
         try {
             app.registerComponentCallbacks(memory)
             connection.registerDefaultNetworkCallback(observer)
@@ -302,6 +303,7 @@ internal fun rememberMovieFocus(item: MetaItem, quickView: MovieFocusInterest? =
             revoke()
         } finally {
             tile.leave(registration.get())
+            saving.cancel()
             listener.close()
             app.unregisterComponentCallbacks(memory)
             try { connection.unregisterNetworkCallback(observer) } catch (_: RuntimeException) { }

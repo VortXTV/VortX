@@ -21,6 +21,16 @@ This guide covers the Beta 4 preview. The history file contains the titles, date
 
 On the native apps, profile sync can carry imported progress to other devices. A synced account may need a connection to check available space. On the web, **Remember future completions on this device** is optional. Export your browser history before signing out, which clears the local copy. A browser import leaves account history and Continue Watching unchanged.
 
+## Import a downloaded Trakt history file
+
+Choose **Import Trakt history** and select a UTF-8 JSON file up to 16 MiB or 50,000 events, whichever limit comes first. VortX reads the file on your device without signing in to Trakt. Review the eligible movies and episodes, completed plays, duplicates, unavailable records and existing progress. Cancel to leave history unchanged.
+
+The Trakt history reader supports a JSON array of individual completed plays. Each event needs a UTC `watched_at` date ending in `Z` and a `type` of `movie` or `episode`. A movie needs `movie.title` and `movie.ids.imdb`. An episode needs `show.title`, `show.ids.imdb`, `episode.season` and `episode.number`. Season zero is valid for specials. The reader skips entries without an exact match. It never guesses based on a title.
+
+The reader counts each distinct event `id` once. When an ID is absent, a movie or episode can contribute at most one play per UTC second unless distinct IDs establish additional plays. Each movie or episode keeps its latest date and the count from the file. Importing the same file again leaves existing progress unchanged. Use one complete history file when moving repeat plays. Separate partial exports do not add their counts together.
+
+Use the history array on its own. An account backup, a list of watched shows, extra fields, conflicting IDs, credentials or links can prevent the entire file from being imported. The browser keeps imports on this device. To see a native import on another device, the source profile must upload changes and the destination must sync that same profile.
+
 ## Prepare a file
 
 Use UTF-8 and keep the file within 16 MiB and 50,000 rows. If another service uses different columns, map them to the fields below before importing. A title alone is ambiguous. Use the IDs from the same catalogue as the destination profile.

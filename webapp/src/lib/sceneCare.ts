@@ -2,6 +2,7 @@ import { observeOutput } from "./playerReceiver";
 import { sceneMenu, type SceneIdentity, type ScenePlan, type SceneRange } from "./sceneMenu";
 
 const masks = new WeakMap<HTMLVideoElement, ReadonlySet<string>>();
+export function sceneCaptionsMasked(video: HTMLVideoElement) { return masks.has(video); }
 const temporaryMute = new WeakSet<HTMLVideoElement>();
 export function sceneMuted(video: HTMLVideoElement) { return temporaryMute.has(video) && video.muted && video.volume !== 0; }
 

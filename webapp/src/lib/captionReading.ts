@@ -74,6 +74,7 @@ export function mountReading(video: HTMLVideoElement, stage: HTMLElement, menu: 
   let view: View | undefined, disposed = false, pinyin = false, protectedVideo = !!video.mediaKeys;
   let track: TextTrack | undefined, position = "auto";
   let dictionary: Dictionary | undefined, timeline: ReturnType<typeof secondTimeline> | undefined;
+  let translation: ((ms: number) => { text: string; next?: number }) | undefined;
   let picker: HTMLInputElement | undefined, request = 0, busy = false;
   let timer = 0, delay = 0, message = "";
   let review: Word[] = [], saved: Word[] | null = null;
@@ -120,7 +121,7 @@ export function mountReading(video: HTMLVideoElement, stage: HTMLElement, menu: 
     layer.classList.toggle("pl-reading-low", low);
   }
   function style() {
-    if (disposed || (!view && !pinyin && !timeline)) return;
+    if (disposed || (!view && !pinyin && !timeline && !translation)) return;
     const look = options.look();
     layer.style.setProperty?.("--reading-scale", String(look.subtitleScale));
     position = look.position;
@@ -138,9 +139,10 @@ export function mountReading(video: HTMLVideoElement, stage: HTMLElement, menu: 
   }
   function secondLine() {
     cancelTimer();
-    if (!timeline || !visible() || !Number.isFinite(video.currentTime)) return "";
+    const at = timeline ?? (pinyin ? undefined : translation);
+    if (!at || !visible() || !Number.isFinite(video.currentTime)) return "";
     const now = video.currentTime * 1000 - delay;
-    const { text, next } = timeline(now);
+    const { text, next } = at(now);
     rangeStart = now;
     rangeEnd = next ?? Infinity;
     if (next !== undefined && !video.paused && video.playbackRate > 0 && video.readyState >= 3) {
@@ -153,25 +155,25 @@ export function mountReading(video: HTMLVideoElement, stage: HTMLElement, menu: 
     return mask(text);
   }
   function clock() {
-    if (!timeline || disposed) return;
+    if ((!timeline && !translation) || disposed) return;
     if (!current()) return retire();
     if (!visible()) { cancelTimer(); paint("", ""); return; }
     paint(roman.textContent ?? "", secondLine());
   }
   function timeChanged() {
-    if (!timeline) return;
+    if (!timeline && !translation) return;
     const now = video.currentTime * 1000 - delay;
     if (now < rangeStart || now >= rangeEnd) clock();
   }
   function cueChanged() {
-    if ((!pinyin && !timeline) || disposed) return;
+    if ((!pinyin && !timeline && !translation) || disposed) return;
     if (!current()) return retire();
     if (!visible() || track !== selected()) return refresh();
     place();
     if (pinyin) paint(mask(readWords(primary(), dictionary).line), second.textContent ?? "");
   }
   function refresh() {
-    if (disposed || (!view && !pinyin && !timeline && !track)) return;
+    if (disposed || (!view && !pinyin && !timeline && !translation && !track)) return;
     if (!current()) return retire();
     const next = selected();
     if (track !== next) {
@@ -198,7 +200,7 @@ export function mountReading(video: HTMLVideoElement, stage: HTMLElement, menu: 
     saved = null;
     review = [];
     message = "";
-    if (!pinyin && !timeline) {
+    if (!pinyin && !timeline && !translation) {
       track?.removeEventListener?.("cuechange", cueChanged);
       track = undefined;
     }
@@ -206,7 +208,7 @@ export function mountReading(video: HTMLVideoElement, stage: HTMLElement, menu: 
   function reset() {
     const open = !!view;
     close();
-    dictionary = timeline = undefined;
+    dictionary = timeline = translation = undefined;
     delay = 0;
     pinyin = false;
     track?.removeEventListener?.("cuechange", cueChanged);
@@ -450,6 +452,13 @@ export function mountReading(video: HTMLVideoElement, stage: HTMLElement, menu: 
     return `<div class="pl-reading-menu">${body}</div>`;
   }
   return { refresh, style, storage, admission, back, close, click, panel, dispose: retire,
+    localOutput: () => current() && local && output.local() && !protectedVideo && !video.mediaKeys &&
+      document.pictureInPictureElement !== video && !(video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen,
+    translationAvailable: () => !timeline && !pinyin,
+    displayTranslation(value?: typeof translation) {
+      translation = value;
+      refresh();
+    },
     launcher: () => current() && !protectedVideo && !video.mediaKeys ?
       button("open", "Chinese reading & second captions", [pinyin && "Pinyin on", timeline && "Second captions on"].filter(Boolean).join(" · ")) : "" };
 }

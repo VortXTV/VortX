@@ -8,6 +8,24 @@ import org.junit.Test
 class SeriesMixWiringTest {
     private fun source(path: String) = File("src/main/kotlin/com/vortx/android/$path.kt").readText()
 
+    @Test fun rosterIdMatchesTheScopedNativeAccountAndUsesTheSameKeyAsDeletion() {
+        val ui = source("ui/library/SeriesMixDialog")
+        assertTrue("seriesMixAccount(owner.principal, roster.account.id)" in ui)
+        assertTrue("live.account == roster.account" in ui)
+        assertTrue("!profiles.isUnrestrictedAdult(roster)" in ui)
+        assertTrue("profiles.isUnrestrictedAdult(live)" in ui)
+        assertTrue("seriesMixFile(app.noBackupFilesDir, accountId, owner.profileId)" in ui)
+        assertTrue("forgetSeriesMixes(appContext.noBackupFilesDir, beforeAccount.id, deleted.id)" in source("profile/ProfileStore"))
+    }
+
+    @Test fun replacingARosterAlsoRetiresRemovedAndReboundMixes() {
+        val retire = source("profile/ProfileStore").substringAfter("private fun retireViewerPreferences(")
+            .substringBefore("private fun applyPreparedNativeProjection(")
+        assertTrue("account != acknowledgedNativeAccount" in retire)
+        val loop = retire.substringAfter("retiredAdvisoryProfiles(profiles, next).forEach { id ->", "")
+        assertTrue("forgetSeriesMixes(appContext.noBackupFilesDir, account.id, id)" in loop)
+    }
+
     @Test fun bothLibrarySurfacesKeepThePickerAndOfferMixes() {
         for (path in listOf("ui/screens/OtherScreens", "ui/tv/TvLibraryScreen")) {
             val code = source(path)

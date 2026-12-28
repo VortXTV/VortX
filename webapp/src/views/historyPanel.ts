@@ -13,8 +13,11 @@ export function historyPanel() {
         <button class="chip" data-history-csv>Export CSV</button>
         <button class="chip" data-history-choose>Import history</button>
         <input type="file" accept=".csv,.json,application/json,text/csv,text/comma-separated-values,application/csv" data-history-input hidden />
+        <button type="button" class="chip" data-history-trakt aria-describedby="history-trakt-help">Import Trakt history</button>
+        <input type="file" accept=".json,application/json" data-history-trakt-input hidden />
         <button class="chip" data-history-view aria-expanded="false">View history</button>
       </div>
+      <p id="history-trakt-help" class="settings-footer">Choose a downloaded Trakt history JSON file. Only completed movies and episodes with IMDb IDs can be matched. Imports stay in this browser. No tracker connection is needed.</p>
       <div class="settings-actions">
         <button class="chip" data-history-record aria-pressed="false">Remember future completions on this device</button>
         <button class="chip chip-danger" data-history-clear>Clear local history</button>
@@ -23,9 +26,9 @@ export function historyPanel() {
         <button type="button" class="chip" data-history-rewatches aria-pressed="false" aria-describedby="rewatch-help">Count and show movie rewatches</button>
         <p class="settings-footer" id="rewatch-help">Count movies you watch at least 80% of and finish in one play on this device. See totals from the second play on posters and in Details. Imports stay separate. Turning this off deletes the counts.</p>
       </div>
-      <p class="settings-footer" role="status" data-history-status></p>
+      <p class="settings-footer" role="status" id="history-status" data-history-status></p>
       <div class="settings-actions">
-        <button class="chip selected" data-history-confirm hidden></button>
+        <button class="chip selected" data-history-confirm aria-describedby="history-status" hidden></button>
         <button class="chip" data-history-cancel hidden>Cancel</button>
       </div>
       <div data-history-results hidden>
@@ -45,6 +48,7 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
   const get = <T extends HTMLElement = HTMLButtonElement>(name: string) => root.querySelector<T>("[data-history-" + name + "]")!;
   const input = get<HTMLInputElement>("input"), status = get<HTMLParagraphElement>("status"),
     list = get<HTMLOListElement>("list"), results = get<HTMLDivElement>("results");
+  const trackerInput = get<HTMLInputElement>("trakt-input");
   const confirm = get("confirm"), cancel = get("cancel"), view = get("view"), record = get("record");
   const search = get<HTMLInputElement>("search"), buttons = () => root.querySelectorAll<HTMLButtonElement>("button");
   const lifetime = new AbortController();
@@ -58,7 +62,7 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
     clearStats?.();
     draft = null;
     confirm.hidden = cancel.hidden = true;
-    input.value = search.value = list.textContent = "";
+    input.value = trackerInput.value = search.value = list.textContent = "";
     results.hidden = true;
     view.setAttribute("aria-expanded", "false");
     view.textContent = "View history";
@@ -165,12 +169,6 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
       status.textContent = "Prepared " + entries.length + " records. Keep the file private." + warn(skipped);
     } catch { status.textContent = "Could not export history. Check storage and the 16 MiB file limit."; }
   });
-  get("choose").addEventListener("click", () => {
-    if (!current()) return;
-    reset();
-    status.textContent = "";
-    input.click();
-  });
   const ask = (message: string, label: string, action: () => Promise<void>) => {
     status.textContent = message;
     confirm.textContent = label;
@@ -178,27 +176,49 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
     draft = action;
     confirm.focus();
   };
-  input.addEventListener("change", async () => {
-    const file = input.files?.[0];
-    if (!file || !current()) return;
-    reset();
-    if (file.size > historyByteLimit) { status.textContent = "Choose a history file of 16 MiB or less."; return; }
-    const ticket = revision;
-    status.textContent = "Checking history…";
-    try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (ticket !== revision || !current()) return;
-      const plan = archive.preview(bytes);
-      if (!plan.accepted) { status.textContent = "No new records to import. " + plan.ignored + " left unchanged."; return; }
-      ask("Add or update " + plan.accepted + " records for this profile on this device? " + plan.ignored + " left unchanged.",
-        "Merge history", plan.confirm);
-    } catch {
-      if (ticket === revision && current()) status.textContent = "Could not read that file. Choose VortX history in CSV or JSON format.";
-    }
-  });
+  let returnTo = view;
+  for (const tracker of [false, true]) {
+    const picker = tracker ? trackerInput : input;
+    const button = get(tracker ? "trakt" : "choose");
+    button.addEventListener("click", () => {
+      if (!current()) return;
+      reset();
+      status.textContent = "";
+      picker.click();
+    });
+    picker.addEventListener("change", async () => {
+      const file = picker.files?.[0];
+      if (!file || !current()) return;
+      reset();
+      if (file.size > historyByteLimit) { status.textContent = "Choose a history file of 16 MiB or less."; return; }
+      const ticket = revision;
+      status.textContent = "Checking history…";
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (ticket !== revision || !current()) return;
+        const plan = archive.preview(bytes, tracker ? "trakt" : "vortx");
+        returnTo = button;
+        if (tracker) {
+          const summary = "Trakt history · " + plan.accepted + " eligible movies or episodes, " +
+            plan.plays + " completed plays, " + plan.duplicates + " duplicate plays, " + plan.skipped + " unavailable records, " + plan.unchanged + " unchanged.";
+          if (!plan.accepted) { status.textContent = summary; return; }
+          ask(summary + " Merge into this profile on this device?", "Import Trakt history", plan.confirm);
+        } else {
+          if (!plan.accepted) { status.textContent = "No new records to import. " + plan.ignored + " left unchanged."; return; }
+          ask("Add or update " + plan.accepted + " records for this profile on this device? " + plan.ignored + " left unchanged.",
+            "Merge history", plan.confirm);
+        }
+      } catch {
+        if (ticket === revision && current()) status.textContent = tracker
+          ? "Could not read that file. Choose a Trakt history JSON array with up to 50,000 records."
+          : "Could not read that file. Choose VortX history in CSV or JSON format.";
+      }
+    });
+  }
   get("clear").addEventListener("click", () => {
     if (!current()) return;
     reset();
+    returnTo = get("clear");
     ask("Delete this profile’s local history, including imports, watched marks, movie counts and live time, and turn off both completion and live time tracking? Account history and Continue Watching stay unchanged.",
       "Delete local copy", archive.clear);
   });
@@ -233,6 +253,6 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
     void apply(() => archive.record(!on));
   });
   confirm.addEventListener("click", () => { if (draft && current()) void apply(draft); });
-  cancel.addEventListener("click", () => { reset(); status.textContent = ""; view.focus(); });
+  cancel.addEventListener("click", () => { reset(); status.textContent = ""; returnTo.focus(); });
   return () => { lifetime.abort(); unsubscribe(); reset(); };
 }

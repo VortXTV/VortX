@@ -215,6 +215,8 @@ internal data class SubtitleTimingUi(
     val ear: SubtitleEarBarUi? = null,
     val driftPerHourMs: Long? = null,
     val lineMarked: Boolean = false,
+    /** A local companion can follow an original or ratio clock. Engine-rewritten lines have no shared offset. */
+    val companionOffsetMs: Long? = null,
 ) {
     // Off, a viewer file on a download and a reopened local copy share one pool-effect key.
     val communityExternalActive: Boolean get() = externalActive && !localDownload
@@ -608,12 +610,27 @@ internal class PlayerSubtitleTimingHost(
         line = open.copy(tool = open.tool.step(event))
     }
 
+    class VoiceTimeline(val cues: List<TimedCue>, val offsetMs: Long, val current: () -> Boolean)
+
+    /** Pin the displayed timing to this document. Never enter an add-on or pool reader to prepare speech. */
+    suspend fun voiceTimeline(key: String, document: List<TimedCue>): VoiceTimeline? {
+        val mount = mountToken ?: return null
+        val shown = shownBase(session.timingState)
+        fun current() = mountToken === mount && kind == SubtitleKind.FILE && session.timingSubtitleKey == key &&
+            line == null && ear == null && shownBase(session.timingState) == shown && port.admits()
+        if (!current()) return null
+        val cues = shownLines(key, document)?.shown ?: return null
+        if (shown.base == ShownBase.Engine && (cues.size != document.size ||
+                cues.indices.any { cues[it].text != document[it].text })) return null
+        return if (current()) VoiceTimeline(cues, shown.tenths * MS_PER_TENTH, ::current) else null
+    }
+
     /** The lines as shown now: the original lines, retimed by a frame rate fix, or the engine's corrected file. */
-    private suspend fun shownLines(key: String): ShownLines? {
+    private suspend fun shownLines(key: String, document: List<TimedCue>? = null): ShownLines? {
         val shown = shownBase(session.timingState)
         return when (val base = shown.base) {
-            ShownBase.Original -> originalLines(key)?.let { ShownLines(base, shown.tenths, it, it) }
-            is ShownBase.Ratio -> originalLines(key)?.let { original ->
+            ShownBase.Original -> (document ?: originalLines(key))?.let { ShownLines(base, shown.tenths, it, it) }
+            is ShownBase.Ratio -> (document ?: originalLines(key))?.let { original ->
                 withContext(lineDispatcher) { SubtitleTimingMath.retimed(original, base.ratio) }
                     ?.let { ShownLines(base, shown.tenths, it, original) }
             }
@@ -817,6 +834,7 @@ internal class PlayerSubtitleTimingHost(
         val externalActive = kind?.isExternal == true
         val delayAvailable = capabilities.contextFor(kind).delayAvailable
         val state = session.timingState
+        val shown = shownBase(state)
         published.value = SubtitleTimingUi(
             statusRows = session.timingStatusRows(delayAvailable, externalActive),
             // No subtitle, nothing to time: the page shows the status line only.
@@ -832,8 +850,10 @@ internal class PlayerSubtitleTimingHost(
             ratio = (state as? SubtitleTimingState.Hand)?.ratio,
             line = line?.let(::linePickerUi),
             ear = ear?.second?.let(::earBarUi),
-            driftPerHourMs = measuredDrift.takeIf { shownBase(state).base == ShownBase.Engine },
-            lineMarked = lastAnchor != null && shownBase(state).base == ShownBase.Original,
+            driftPerHourMs = measuredDrift.takeIf { shown.base == ShownBase.Engine },
+            lineMarked = lastAnchor != null && shown.base == ShownBase.Original,
+            companionOffsetMs = if (kind == SubtitleKind.FILE && shown.base != ShownBase.Engine)
+                shown.tenths * MS_PER_TENTH else null,
         )
     }
 

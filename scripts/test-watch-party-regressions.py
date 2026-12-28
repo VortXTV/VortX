@@ -264,7 +264,7 @@ def verify_player_entries(sources):
         unique(owner, b'if partyLobby.connected || ' + model + b'?.connected == true {\n'
                       b'            return ' + model + b'?.isHost == true && ' + model + b'?.canUseRoom == true')
         apply = source[unique(source, b'private func applyWatchPartyControl('):].split(b'\n    }', 1)[0]
-        if not (unique(apply, b'WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration)') <
+        if not (unique(apply, b'WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration, timing: timing)') <
                 unique(apply, b'watchedDwell.reset()') < unique(apply, b'issueSeek(to: target,')):
             raise RuntimeError("both Apple players must validate local duration and reset dwell before a party seek")
         timer = source[unique(source, b'private func armSleep(minutes: Int?, atEpisodeEnd: Bool)'):].split(b'\n    }', 1)[0]

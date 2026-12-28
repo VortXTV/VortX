@@ -1,0 +1,21 @@
+VX1
+VX1-
+VX2-C1
+VX01-C1
+VX1-S1-S0
+VX1-C1-G1
+VX1--F1
+VX1-G3
+VX1-F4
+VX1-C2
+VX1-S2
+VX1-N4
+VX1-M2
+VX1-M0-
+VX1-N01
+VX1-P1
+VX1-G2-acct
+VX1-C１
+VX1-G1 S0
+VX1-N1?key=secret
+{"version":1,"profile":"guest"}

@@ -18,6 +18,7 @@ internal enum class ControlSheet {
     VOLUME,
     SUBTITLE,
     SECOND_SUBTITLE,
+    CAPTION_VOICE,
     READING,
     SCENE_CARE,
     SUBTITLE_SETTINGS,
@@ -26,6 +27,7 @@ internal enum class ControlSheet {
     /** The line picker of "Match a line I heard" (design S3). */
     SUBTITLE_LINE,
     CUE_PREVIEW,
+    CAPTION_TRANSLATION,
     SUBTITLE_EAR,
     AUDIO_SETTINGS,
     SPEED,

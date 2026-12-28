@@ -143,6 +143,50 @@ struct PortableWatchHistoryTests {
                 precondition(roundTrip.entries == expected)
             }
         }
+        let trakt = try fixture("trakt-v1.json")
+        let events = try History.readTrakt(trakt, now: now)
+        let plays = try JSONDecoder().decode(Expected.self, from: fixture("trakt-v1-expected.json"))
+        precondition(events.entries == plays.entries && events.duplicates == 2 && events.skipped == 6)
+        precondition((try? History.read(trakt, as: .json, now: now)) == nil)
+        let own = try fixture("shared-valid.json")
+        precondition((try? History.readTrakt(own, now: now)) == nil)
+        let linked = try History.Snapshot(
+            playback: Data(#"{"history":[],"continueWatching":[{"type":"movie","metaId":"tmdb:11","updatedAt":1800000000,"offsetMs":1}]}"#.utf8),
+            library: Data(#"{"resumeVault":{"aliases":{"tt0000101":"tmdb:11","tmdb:22":"tt0000212"}},"watchLog":{"tmdb:22:0:2":{"removed_at":1800000000}}}"#.utf8))
+        let linkedPlan = try linked.plan(events)
+        precondition(linkedPlan.count == 1 && linkedPlan.unchanged == 2, "Linked progress or a reset would be lost")
+        let emptyPlayback = Data(#"{"history":[],"continueWatching":[]}"#.utf8)
+        for library in [
+            #"{"resumeVault":{"aliases":{"tt0000101":"tmdb:11"}},"items":[{"kind":"standard","id":"tmdb:11","type":"series"}]}"#,
+            #"{"resumeVault":{"aliases":{"tt0000101":"tmdb:11","tt0000212":"tmdb:11"}}}"#,
+            #"{"resumeVault":{"aliases":{"tt0000212:0:2":"tt0000212:1:2"}}}"#,
+            #"{"resumeVault":{"aliases":{"tt0000101":"tmdb:11","tmdb:11":"id:22"}},"watchLog":{"id:22":{"removed_at":1800000000}}}"#,
+            #"{"resumeVault":{"aliases":{"tt0000101":"tmdb:11","tmdb:11":"tt0000101"}}}"#
+        ] {
+            let conflict = try History.Snapshot(playback: emptyPlayback, library: Data(library.utf8))
+            precondition((try? conflict.plan(events)) == nil, "Accepted ambiguous linked tracker identities")
+        }
+        let unsafe = try JSONDecoder().decode([String].self, from: fixture("trakt-v1-invalid.json"))
+        for (index, text) in unsafe.enumerated() {
+            precondition((try? History.readTrakt(Data(text.utf8), now: now)) == nil, "Accepted unsafe row \(index)")
+        }
+        let movie = #"{"type":"movie","watched_at":"2024-02-29T12:00:00Z","movie":{"ids":{"imdb":"tt0000101"},"title":"Tea"}}"#
+        let oversized = Data(("[" + String(repeating: movie + ",", count: 50_000) + movie + "]").utf8)
+        do { _ = try History.readTrakt(oversized, now: now); fatalError("Accepted too many events") }
+        catch History.Failure.tooLarge {}
+        let state = Data(#"{"history":[],"continueWatching":[{"type":"movie","metaId":"tt0000101","updatedAt":1800000000,"offsetMs":1}]}"#.utf8)
+        let snapshot = try History.Snapshot(playback: state,
+            library: Data(#"{"watchLog":{"tt0000212:0:2":{"removed_at":1800000000}}}"#.utf8))
+        let plan = try snapshot.plan(events)
+        precondition(plan.count == 1 && plan.unchanged == 2)
+        let reviewed = plan.reviewed(from: events)
+        precondition(reviewed.entries == [plays.entries[0]] && reviewed.duplicates == 2 && reviewed.skipped == 6)
+        let stored = try plan.document()
+        let doc = try JSONSerialization.jsonObject(with: stored) as! [String: Any]
+        let replay = try History.Snapshot(playback: state, library: JSONSerialization.data(withJSONObject: [
+            "watchLog": doc["log"]!, "watchContexts": doc["contexts"]!
+        ])).plan(reviewed)
+        precondition(replay.count == 0 && replay.unchanged == 1)
         let invalid = try JSONSerialization.jsonObject(with: fixture("shared-invalid.json")) as! [String: Any]
         func reject(_ entries: [Any]) throws {
             let document = try JSONSerialization.data(withJSONObject: [

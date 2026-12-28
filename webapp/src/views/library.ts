@@ -1,5 +1,7 @@
 import { calendarMount, mountLibraryCalendar } from "./releaseCalendar";
+import { mountVideoShelf, videoShelfMount } from "./videoShelf";
 import { mountHistoryStats, statsMount } from "./historyStats";
+import { mountLocalMusic } from "./localMusic";
 import { offlineSupported } from "../lib/offlineStorage";
 import { mountWatchTrip } from "./tripReview";
 import { bindMovieWatchBadges } from "./movieWatchBadges";
@@ -205,10 +207,13 @@ export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: M
   const trip = viewer && hasTitles ? '<section data-library-trip aria-label="Trip planning"></section>' : "";
   const queueSection = queue ? '<section class="rail-section" id="playback-queue" tabindex="-1" aria-labelledby="queue-title" hidden></section>' : "";
   const mixSection = '<section class="rail-section" id="series-mixes" aria-labelledby="mix-title" hidden></section>';
-  const offline = offlineSupported() ? '<div><a class="chip" href="#/offline">Offline</a></div>' : "";
-  host.innerHTML = `<div class="board">${offline}${queueSection}${viewer ? statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${viewer ? calendarMount : ""}${trip}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
+  const offline = offlineSupported() ? '<a class="chip" href="#/offline">Offline</a>' : "";
+  host.innerHTML = `<div class="board"><div class="library-media">${offline}</div>${queueSection}${viewer ? videoShelfMount + statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${viewer ? calendarMount : ""}${trip}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, capturePosterViewer());
+  const media = board?.querySelector<HTMLElement>(".library-media");
+  if (media && viewer) mountLocalMusic(media, lifetime.signal, queue?.busy);
+  if (board && viewer) mountVideoShelf(board, lifetime.signal);
   if (board && viewer) mountLibraryCalendar(board, addons, lifetime.signal);
   const planner = board?.querySelector<HTMLElement>("[data-library-trip]");
   if (planner && viewer) mountWatchTrip(planner, lifetime.signal, () => !!viewer.current());

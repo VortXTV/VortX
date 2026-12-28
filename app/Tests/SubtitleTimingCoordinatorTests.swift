@@ -816,7 +816,9 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
     let key = SubtitleTimingContract.SUBTITLE_KEY_FILE_PREFIX + "0123456789abcdef01234567"
     let url = "https://0123456789abcdef01234567.file.invalid/"
     let ownBytes = Data("only my own subtitle".utf8)
-    coordinator.didMount(subtitleKey: key, kind: .file, url: url, mount: player.action(key), viewerData: { ownBytes })
+    let speechCues = [SubtitleTimedCue(startMs: 1500, endMs: 2150, text: "Sample.")]
+    coordinator.didMount(subtitleKey: key, kind: .file, url: url, mount: player.action(key),
+                         cues: { speechCues }, viewerData: { ownBytes })
     coordinator.didReceive(.mounted(url: url))
     check(coordinator.state == .checking, "an own file is checked like any external file")
     coordinator.didReceive(.verdict(url: url, .noReference))
@@ -824,6 +826,8 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
     coordinator.nudge(0.1)
     check(player.calls.contains("applyDelay(0.1)"), "the hand steps move an own file")
     check(!player.calls.contains { $0.hasPrefix("postCommunity") }, "an own file's hand value is never posted")
+    check(coordinator.voiceSource?.read() == speechCues && coordinator.voiceSource?.offsetMs == 100,
+          "reading a selected local file follows the active subtitle clock")
     check(coordinator.viewerCueFile?.data == ownBytes && coordinator.viewerCueFile?.key == key,
           "only the approved own file is available for inspection")
     check(coordinator.viewerCueOffset(key) == 1 && coordinator.viewerCueOffset("file:old") == nil,
@@ -834,12 +838,29 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
     check(coordinator.applyViewerCueOffset(key, from: 1, to: -2) && player.calls.contains("applyDelay(-0.2)") &&
           !player.calls.contains { $0.hasPrefix("postCommunity") }, "applying the viewer draft uses only the normal local delay")
     coordinator.subtitleEnded()
+    check(coordinator.voiceSource == nil, "turning subtitles off revokes speech")
     check(coordinator.viewerCueFile == nil && coordinator.viewerCueOffset(key) == nil &&
           !coordinator.applyViewerCueOffset(key, from: -2, to: 2),
           "Off revokes the preview")
-    coordinator.didMount(subtitleKey: key, kind: .addon, url: url, mount: nil, viewerData: { ownBytes })
+    coordinator.didMount(subtitleKey: key, kind: .addon, url: url, mount: nil,
+                         cues: { speechCues }, viewerData: { ownBytes })
+    check(coordinator.voiceSource == nil, "an add-on cannot impersonate a local speech source")
     check(coordinator.viewerCueFile == nil && coordinator.viewerCueOffset(key) == nil,
           "matching keys never grant access to an external file")
+    for text in ["Sample.", "corrected"] {
+        let local = [SubtitleTimedCue(startMs: 1000, endMs: 2000, text: text)]
+        let voiceKey = "file:voice"
+        coordinator.didMount(subtitleKey: voiceKey, kind: .file, url: url, mount: player.action(voiceKey),
+                             cues: { local }, viewerData: { ownBytes })
+        coordinator.didReceive(.mounted(url: url))
+        coordinator.didReceive(.verdict(url: url, Fixture.rate(shiftMs: 430)))
+        let source = coordinator.voiceSource
+        check(source?.base == .engineCorrected, "speech follows the corrected clock")
+        let corrected = source.flatMap { readOffMain($0.read) }
+        check(text == "corrected" ? corrected?.first?.startMs == 1430 : corrected == nil,
+              "a correction may move the viewer's words but cannot replace them")
+        coordinator.subtitleEnded()
+    }
     coordinator.didMount(subtitleKey: "file:tv", kind: .file, url: url, eligible: false, mount: nil)
     check(coordinator.viewerCueOffset("file:tv") == 0 && coordinator.applyViewerCueOffset("file:tv", from: 0, to: 2),
           "an approved TV transfer supports direct timing without automatic alignment")

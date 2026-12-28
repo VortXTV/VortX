@@ -353,7 +353,7 @@ struct DevicePlaybackMemoryTests {
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
             "vortx.streams.shortlist.v1.", "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix, "vortx.local.trackOptions.v1.",
             "vortx.local.movieWatchCounts.v1.", "vortx.local.cinemaIntro.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
-        ] + Fixture.skipPrefixes + ["vortx.local.episodeEnd.v1.", "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1.", "vortx.local.seekPreviews.v1.", "vortx.local.rewindCaptions.v1.", "vortx.local.downloadTrips.v1.", "vortx.local.detailPresentation.v1."] + Fixture.livePrefixes
+        ] + Fixture.skipPrefixes + ["vortx.local.episodeEnd.v1.", "vortx.local.episodeLinks.v1.", "vortx.local.videoShelf.v1.", "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1.", "vortx.local.seekPreviews.v1.", "vortx.local.rewindCaptions.v1.", "vortx.local.downloadTrips.v1.", "vortx.local.detailPresentation.v1."] + Fixture.livePrefixes
         Fixture.removeEverything()
 
         let looks = "stremiox.profile.subtitleLooks.v1.synthetic." + owner.uuidString
@@ -365,6 +365,16 @@ struct DevicePlaybackMemoryTests {
                "deletion removes only the selected profile's caption looks")
         DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
         expect(defaults.data(forKey: looks) == nil, "account purge forgets viewer-named caption presets")
+
+        let shelf = "vortx.local.videoShelf.v1." + owner.uuidString + ".binding"
+        let otherShelf = "vortx.local.videoShelf.v1." + second.uuidString + ".binding"
+        defaults.set(Data([1]), forKey: shelf)
+        defaults.set(Data([2]), forKey: otherShelf)
+        DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.data(forKey: shelf) == nil && defaults.data(forKey: otherShelf) == Data([2]),
+               "deletion removes only the selected profile's video shelf")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.data(forKey: otherShelf) == nil, "sign-out forgets every local video shelf")
 
         let trips = "vortx.local.downloadTrips.v1." + owner.uuidString + ".binding"
         let otherTrips = "vortx.local.downloadTrips.v1." + second.uuidString + ".binding"
