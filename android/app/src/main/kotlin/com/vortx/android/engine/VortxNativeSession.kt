@@ -2355,6 +2355,7 @@ internal class VortxNativeSession private constructor(
                               issueInitialReceipt: Boolean = false,
                               background: Boolean = false,
                               focused: FocusedMovieLookup? = null,
+                              advanceStream: VortxResourceAddon? = null,
                               onUpdate: suspend (NativeProviderUpdate, UUID) -> Unit) = providerScope { batch ->
         val slot = begin(name, owner, batch)
         val decision = if (remainingPeerMs != null) Mutex() else null
@@ -2372,7 +2373,7 @@ internal class VortxNativeSession private constructor(
                 }
                 onUpdate(NativeProviderUpdate(emptyList(), 0, legs.size), slot.ticket)
             }
-            collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, load = load@{ leg ->
+            collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, advanceStream = advanceStream, load = load@{ leg ->
                 if (focused != null && leg.request.resource == VortxResourceRequest.Resource.META) {
                     val response = focused.take(this, owner, leg)
                     if (response != null) {

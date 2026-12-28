@@ -95,6 +95,8 @@ import com.vortx.android.ui.components.rememberAnimeReleasePicker
 import com.vortx.android.ui.components.SourceQuickFilterControls
 import com.vortx.android.ui.components.rememberManualBest
 import com.vortx.android.ui.components.rememberSourceFilterSession
+import com.vortx.android.ui.components.SourceGuidePresentation
+import com.vortx.android.ui.components.rememberSourceGuide
 import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.SourceMenuTarget
 import com.vortx.android.ui.components.rememberLibrarySourceFilter
@@ -243,7 +245,9 @@ private fun TvSourceListContent(
     val quickFilterMemory = remember(appContext) { SourceQuickFilterMemory(appContext) }
     var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }
     val facetIndex = rememberSourceFilterSession(quickFilterScope, groups, currentCacheRevision)
-    val result = facetIndex.matchingGroups(quickFilters, currentCacheRevision)
+    val guide = rememberSourceGuide(quickFilterScope, groups, libraryModel?.manualSourcePreferences() ?: StreamRanking.reading(),
+        currentCacheRevision, libraryModel?.sourceObservations)
+    val result = facetIndex.matchingGroups(quickFilters, currentCacheRevision).let { guide.matching(it) }
     val matches = result.orEmpty()
     var serverOnly by remember(quickFilterScope) { mutableStateOf(false) }
     val copies = remember(facetIndex, matches) { serverCopyGroups(matches) }
@@ -338,7 +342,7 @@ private fun TvSourceListContent(
         val ordered = animeOrder?.order(sorted, sort, pin.resolved != null, useAddonOrder) ?: sorted
         library?.filter?.promote(ordered) ?: ordered
     }
-    val items = if (serverOnly) window.filterNot { it is TvSourceItem.Header && it.count == 0 } else window
+    val items = if (serverOnly || guide.compatibleOnly) window.filterNot { it is TvSourceItem.Header && it.count == 0 } else window
     val shownRows = items.count { it is TvSourceItem.Row }
     val firstRow = items.firstOrNull { it is TvSourceItem.Row } as? TvSourceItem.Row
     val countRevision = rememberSourceCountRevision(currentCacheRevision)
@@ -409,6 +413,15 @@ private fun TvSourceListContent(
             }
             TvSourceControlsRow(
                 groups = groups,
+                guide = guide,
+                onVideoFilter = {
+                    if (onFilterServerCopies()) {
+                        guide.toggle()
+                        pinMenuFor = null
+                        renderLimit = TV_SOURCE_WINDOW_INITIAL
+                        requestJump(null)
+                    }
+                },
                 comparisonGroups = facetGroups,
                 anime = anime?.takeUnless { resolving || serverOnly },
                 sort = sort,
@@ -437,7 +450,8 @@ private fun TvSourceListContent(
         else Text(
             text = (if (serverOnly) "Server copies" else "List filters") +
                 " · $facetCount of $total sources · $shownRows of $expandableTotal shown. Range/codec are provider-reported; " +
-                "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
+                "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged. " +
+                stringResource(R.string.source_guide_scope),
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
         SourcePinStore.repinAction(pin.resolved, facetGroups, entryNoun)?.let { action ->
@@ -446,7 +460,8 @@ private fun TvSourceListContent(
         }
         library?.let { it.filter.Control(tv = true, visible = listed != null, onManual = onLibraryCheck) }
         if (result != null && facetCount == 0) Text(
-            text = if (serverOnly) "No matching server copies. Choose Show all matches to return."
+            text = if (guide.compatibleOnly) stringResource(R.string.source_guide_empty)
+            else if (serverOnly) "No matching server copies. Choose Show all matches to return."
             else if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
             else "No sources match these list filters. Choose All or Reset list filters.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
@@ -457,7 +472,7 @@ private fun TvSourceListContent(
         if (result != null && sections > 1) {
             TvSourceSectionTabs(
                 groups = facetGroups,
-                serverOnly = serverOnly,
+                serverOnly = serverOnly || guide.compatibleOnly,
                 total = facetCount,
                 jumpGroupKey = jumpGroupKey,
                 onJump = ::requestJump,
@@ -466,6 +481,8 @@ private fun TvSourceListContent(
         }
         TvSourceResultsList(
             items = items,
+            guide = guide,
+            providers = guide.providers(facetGroups),
             animeMatches = anime?.matches,
             countRevision = countRevision,
             preview = preview,
@@ -537,6 +554,8 @@ private fun TvSourceSectionTabs(
 @Composable
 private fun TvSourceResultsList(
     items: List<TvSourceItem>,
+    guide: SourceGuidePresentation,
+    providers: String,
     animeMatches: AnimeReleaseMatches?,
     countRevision: Any,
     preview: Pair<TvSourceItem.Row, SourceRowFacts>?,
@@ -606,7 +625,7 @@ private fun TvSourceResultsList(
     ) {
         item(key = "sources-count") {
             Text(
-                text = if (total == null) stringResource(R.string.player_sources) else "Sources · $total",
+                text = if (total == null) stringResource(R.string.player_sources) else "Sources · $total · $providers",
                 style = VortXTheme.type.sectionTitle,
                 modifier = Modifier.padding(bottom = VortXTheme.spacing.xs),
             )
@@ -618,7 +637,7 @@ private fun TvSourceResultsList(
         best?.let { top ->
             item(key = TvTorBoxWaitPlacement.BEST_ROW) {
                 Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
-                    TvBestSourceRow(source = top, enabled = !resolving, onFocused = onFocused,
+                    TvBestSourceRow(source = top, explanation = guide.explain(top), enabled = !resolving, onFocused = onFocused,
                         onPlay = { pressed(TvTorBoxWaitPlacement.BEST_ROW, top); onPlay(top) })
                     TvSourceRowWait(top, TvTorBoxWaitPlacement.BEST_ROW, listedAnchor, waitFocus, fallback = { true },
                         onPlay = { onPlay(top) }, onFocused = onFocused)
@@ -670,6 +689,7 @@ private fun TvSourceResultsList(
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                         TvSourceDepthRow(
                             source = entry.source,
+                            explanation = guide.explain(entry.source, watch = entry.source === best),
                             countRevision = countRevision,
                             previewFacts = preview?.takeIf { it.first == entry }?.second,
                             release = StreamRanking.releaseLabel(entry.source, releases) ?: animeMatches?.label(entry.source),
@@ -837,7 +857,7 @@ private fun TvTorBoxWaitStrip(
 /// [Surface]; a cached best also lights the "Instant" tag.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -> Unit, onFocused: () -> Unit) {
+private fun TvBestSourceRow(source: StreamSource, explanation: String, enabled: Boolean, onPlay: () -> Unit, onFocused: () -> Unit) {
     val colors = VortXTheme.colors
     val action = colors.glassAction()
     val ink = if (enabled) action.ink else colors.artworkDetail
@@ -886,6 +906,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (explanation.isNotBlank()) Text(explanation, style = VortXTheme.type.label.copy(color = ink))
             }
             TvSourceBadge(text = "BEST", tint = Color.Transparent, onTint = ink, edge = ink)
             if (cached) {
@@ -905,6 +926,8 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
 @Composable
 private fun TvSourceControlsRow(
     groups: List<StreamGroup>,
+    guide: SourceGuidePresentation,
+    onVideoFilter: () -> Unit,
     comparisonGroups: List<StreamGroup>,
     anime: AnimeReleasePicker?,
     sort: String,
@@ -932,6 +955,10 @@ private fun TvSourceControlsRow(
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
         modifier = Modifier.onFocusChanged { if (it.hasFocus) onFocused() },
     ) {
+        item(key = "source-video-fit") {
+            TvFilterChip(label = guide.button, selected = guide.compatibleOnly, onClick = onVideoFilter,
+                idleAlpha = VortXGlass.sourceFillAlpha)
+        }
         items(TV_SOURCE_SORT_OPTIONS, key = { it.first }) { (key, label) ->
             TvFilterChip(label = label, selected = key == sort, onClick = { onSortChange(key) },
                 idleAlpha = VortXGlass.sourceFillAlpha)
@@ -1092,6 +1119,7 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
 @Composable
 private fun TvSourceDepthRow(
     source: StreamSource,
+    explanation: String,
     countRevision: Any,
     previewFacts: SourceRowFacts?,
     // What this device remembers about a usenet release: "Unavailable" (listed last) or "Played fine", read by
@@ -1147,6 +1175,7 @@ private fun TvSourceDepthRow(
             "Instant".takeIf { cached },
             "Pinned".takeIf { pinned },
             release?.let(::sourceRowSpokenRelease),
+            explanation.takeIf(String::isNotBlank),
         ).joinToString(", ")
         var focused by remember { mutableStateOf(false) }
         val fill = colors.artworkFill(VortXGlass.sourceFillAlpha)
@@ -1233,6 +1262,10 @@ private fun TvSourceDepthRow(
                         }
                     }
                     route?.let { Text(it, style = VortXTheme.type.label, maxLines = 1) }
+                    if (explanation.isNotBlank()) {
+                        Text(explanation, style = VortXTheme.type.label.copy(color = colors.textPrimary),
+                            modifier = Modifier.clearAndSetSemantics {})
+                    }
                     // Ranker-derived badges: the remembered usenet release, the Cached "Instant" mark, a Pinned mark,
                     // the range and audio pills (or a plain junk word), then the quiet facts tail (class, codec, Direct,
                     // language codes). It wraps inside the row, so the couch pane never scrolls a badge strip inside a

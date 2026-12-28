@@ -45,6 +45,10 @@ private enum TVSettingsCategoryPolicyTests {
             require(SettingsSearchSection.matchingSections(for: term) == [.notifications],
                     "episode alerts are discoverable with \(term)")
         }
+        for term in ["Skip Intro button timing", "intro prompt", "intro offset", "intro delay"] {
+            require(SettingsSearchSection.matchingSections(for: term) == [.playback],
+                    "intro prompt settings are discoverable with \(term)")
+        }
         require(SettingsSearchSection.matchingSections(for: "export log") == [.advanced],
                 "diagnostic export stays searchable")
         require(SettingsSearchSection.matchingSections(for: "subtitle") == [.audioSubtitle, .subtitle],

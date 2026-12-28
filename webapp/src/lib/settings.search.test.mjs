@@ -180,6 +180,103 @@ test("saved source filters explain precedence, where they look and the active ma
   }
 });
 
+test("Skip Intro prompt offers a signed one-second stepper, live preview and reset even with auto-skip off", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("auto-skip-kinds").key;
+  const before = localStorage.getItem(key);
+  const button = dir => get('[data-action="set-intro-prompt"][data-dir="' + dir + '"]');
+  const value = () => get("#intro-prompt-value").textContent;
+  const preview = () => get("#intro-prompt-preview");
+  get('[data-action="set-auto-skip"][data-delay="0"]').click();
+  const settings = JSON.stringify(getSettings());
+  assert.ok(button(-1));
+  assert.equal(scope('[data-action="set-intro-prompt"]'), "This profile on this browser");
+  assert.equal(value(), "0s");
+  assert.match(preview().textContent, /0:30/);
+  assert.equal(preview().getAttribute("role"), "status");
+  apply("intro delay");
+  assert.deepEqual(visible(), ["Playback"]);
+  button(-1).focus();
+  button(-1).click();
+  assert.equal(document.activeElement, button(-1));
+  assert.equal(value(), "−1s");
+  assert.match(preview().textContent, /0:29/);
+  for (let i = 0; i < 11; i++) button(-1).click();
+  assert.equal(value(), "−10s");
+  button(0).click();
+  for (let i = 0; i < 11; i++) button(1).click();
+  assert.equal(value(), "+10s");
+  assert.match(preview().textContent, /0:40/);
+  assert.equal(JSON.stringify(getSettings()), settings);
+  renderSettings(host);
+  assert.equal(value(), "+10s");
+  get('[data-action="set-auto-skip"][data-delay="5"]').click();
+  action("toggle-auto-intros").click();
+  assert.equal(value(), "+10s");
+  button(0).click();
+  assert.equal(value(), "0s");
+  assert.equal(action("toggle-auto-intros").getAttribute("aria-checked"), "false");
+  action("toggle-auto-intros").click();
+  assert.equal(localStorage.getItem(key), before);
+});
+
+test("Skip Intro prompt rejects stale controls and storage failures and never follows another profile", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("auto-skip-kinds").key;
+  const first = profiles.activeProfileId();
+  const earlier = () => get('[data-action="set-intro-prompt"][data-dir="-1"]');
+  assert.ok(earlier());
+  earlier().click();
+  const stale = earlier();
+  const second = profiles.addProfile("Intro timing", "moon").id;
+  profiles.setActiveProfile(first);
+  handleSettingsClick(stale);
+  assert.equal(JSON.parse(localStorage.getItem(key)).introPromptSeconds, -1);
+  profiles.setActiveProfile(second);
+  renderSettings(host);
+  assert.equal(get("#intro-prompt-value").textContent, "0s");
+  const secondKey = viewerLocal("auto-skip-kinds").key;
+  const write = localStorage.setItem;
+  try {
+    localStorage.setItem = () => { throw Error("Quota"); };
+    earlier().click();
+    assert.match(row('[data-action="set-intro-prompt"]').textContent, /could not save/i);
+    assert.equal(localStorage.getItem(secondKey), null);
+  } finally { localStorage.setItem = write; }
+  renderSettings(host);
+  values.set(secondKey, JSON.stringify({ introPromptSeconds: 3 }));
+  earlier().click();
+  assert.equal(JSON.parse(localStorage.getItem(secondKey)).introPromptSeconds, 3);
+  profiles.setActiveProfile(first);
+  profiles.deleteProfile(second);
+  assert.equal(localStorage.getItem(secondKey), null);
+  renderSettings(host);
+  assert.equal(get("#intro-prompt-value").textContent, "−1s");
+  get('[data-action="set-intro-prompt"][data-dir="0"]').click();
+});
+
+test("unreadable timing defaults to zero and an explicit reset can repair a damaged local record", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("auto-skip-kinds").key;
+  try {
+    for (const [raw, expected] of [["-2", "0s"], [null, "0s"], [1.5, "0s"], [-999, "−10s"], [999, "+10s"]]) {
+      values.set(key, JSON.stringify({ introPromptSeconds: raw, recap: false }));
+      renderSettings(host);
+      assert.equal(get("#intro-prompt-value").textContent, expected);
+      assert.equal(action("toggle-auto-recaps").getAttribute("aria-checked"), "false");
+    }
+    values.set(key, "{broken");
+    renderSettings(host);
+    assert.equal(get("#intro-prompt-value")?.textContent, "0s");
+    assert.equal(values.get(key), "{broken");
+    get('[data-action="set-intro-prompt"][data-dir="0"]').click();
+    assert.equal(localStorage.getItem(key), null);
+    profiles.setNativeProfiles("fixture", [{ id: "child", name: "Child", look: {}, binding: "child", kids: true }]);
+    renderSettings(host);
+    assert.equal(action("set-intro-prompt"), null);
+  } finally { profiles.setNativeProfiles("", null); values.delete(key); }
+});
+
 test("manual intros and recaps are independent local profile choices and respect Off", async () => {
   const { viewerLocal } = await import("./viewerLocal.ts");
   const intro = () => action("toggle-auto-intros");

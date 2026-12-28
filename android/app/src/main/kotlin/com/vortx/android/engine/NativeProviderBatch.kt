@@ -2,6 +2,7 @@ package com.vortx.android.engine
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
@@ -123,7 +124,7 @@ internal class NativeProviderAdmission {
     }
 }
 
-/** Ten independent host calls at most: eight streams and two metadata, each queue admitted in registry order.
+/** Ten independent host calls at most: eight streams and two metadata, admitted in registry order by default.
  * Eight stream slots keep one or two slow add-ons from holding every later add-on's first answer behind them.
  * Queue time is NOT request time. Settlements are serialized and receipts remain in registry order. Only
  * admitted content is retained.
@@ -132,6 +133,7 @@ internal suspend fun collectNativeProviderBatch(
     legs: List<NativeProviderLeg>,
     load: suspend (NativeProviderLeg) -> VortxResourceSnapshot,
     remainingPeerMs: (() -> Long?)? = null,
+    advanceStream: VortxResourceAddon? = null,
     onUpdate: suspend (NativeProviderUpdate) -> Unit,
 ) = coroutineScope {
     if (legs.isEmpty()) { onUpdate(NativeProviderUpdate(emptyList(), 0, 0)); return@coroutineScope }
@@ -162,7 +164,21 @@ internal suspend fun collectNativeProviderBatch(
         catch (error: LinkageError) { Result.failure(error) }
         settled.send(index to result)
     }
-    val jobs = MutableList(if (remainingPeerMs == null) legs.size else minOf(2, legs.size), ::start)
+    // Next can admit one exact stream first. Keep every receipt at its original registry
+    // index and leave metadata, other streams, and the shared session limits untouched.
+    val advance = advanceStream?.let { addon ->
+        legs.indices.singleOrNull { i ->
+            val leg = legs[i]
+            leg.addon === addon && leg.request.resource == VortxResourceRequest.Resource.STREAM && leg.request.type == "series"
+        }
+    }
+    val firstStream = if (advance == null) -1 else legs.indexOfFirst { it.request.resource == VortxResourceRequest.Resource.STREAM }
+    val initial = if (remainingPeerMs == null) legs.size else minOf(2, legs.size)
+    val jobs = ArrayList<Job>(initial)
+    for (index in 0 until initial) {
+        if (advance != null && index == firstStream) jobs += start(advance)
+        if (index != advance) jobs += start(index)
+    }
     try {
         // Source lookup can queue many replies while the last list is being bound and ranked.
         // Keep the first receipt and first stream immediate. Combine only already waiting peers,

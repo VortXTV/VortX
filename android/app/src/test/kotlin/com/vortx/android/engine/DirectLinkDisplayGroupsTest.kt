@@ -226,7 +226,7 @@ class DirectLinkDisplayGroupsTest {
         val cancelNext = bracedBlock(phone, phone.indexOf("onCancel = cancel@{", phone.indexOf("episode = nextEp,")))
         assertTrue("A stale cancel must leave the active episode alone", cancelNext.content.trimStart()
             .startsWith("if (upNext !== nextEp || !ownsReplacement()) return@cancel"))
-        assertCallbackAbandonsBeforeRoute(phone, "ManualSourcePickOverlay(\n                            sources = advanceVm.manualSourceOptions(),", "onClose = {", "},\n                        )", "advanceVm.abandonPlaybackRoute()")
+        assertCallbackAbandonsBeforeRoute(phone, "ManualSourcePickOverlay(\n                            candidates = advanceVm.manualSourceOptions(),", "onClose = {", "},\n                        )", "advanceVm.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "// System Back closes the detail overlay", "BackHandler {", "DetailScreen(", "detailVm.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "DetailScreen(\n                    viewModel = detailVm,", "onBack = {", "// DetailScreen supplies", "detailVm.abandonPlaybackRoute()")
 

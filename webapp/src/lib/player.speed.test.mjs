@@ -10,7 +10,7 @@ registerHooks({ resolve(name, context, next) {
     return { url: "data:text/javascript,export const nativePlaybackOwned=()=>false,releaseNative=()=>{}", shortCircuit: true };
   }
   if (name === "hls.js" && globalThis.TestAnimationHls) {
-    return { url: "data:text/javascript,export default globalThis.TestAnimationHls#" + realm, shortCircuit: true };
+    return { url: "data:text/javascript,export const ErrorTypes={NETWORK_ERROR:'network',MEDIA_ERROR:'media'};export default globalThis.TestAnimationHls#" + realm, shortCircuit: true };
   }
   return next(name, context);
 } });
@@ -1149,7 +1149,7 @@ for (const native of [true, false]) test("Live alternatives keep " + (native ? "
   assert.equal(ui.player.dismissPlayerSurface(), true);
   assert.equal(document.activeElement === opener, true);
   if (native) ui.video().dispatchEvent(new FakeEvent("error"));
-  else fatal("error", { fatal: true });
+  else fatal("error", { fatal: true, type: "network" });
   assert.equal(failed, 1);
   assert.equal(opens, 0, "recovery never switches to the primary automatically");
 });

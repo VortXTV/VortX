@@ -8,6 +8,8 @@ import type { MetaItem, Stream, Video } from "./types";
 export interface BrowseSource {
   addon: string;
   current: boolean;
+  explain?: () => string;
+  providerSlot?: number;
   release?: string | null;
   facts: () => SourceRowFacts;
   stream: Stream;
@@ -20,7 +22,8 @@ export interface PlayerBrowse {
   watchedMovies?: () => ReadonlySet<string> | null;
   episode?: Video;
   current: () => boolean;
-  sources: (address?: string) => BrowseSource[];
+  compatibleOnly?: boolean;
+  sources: (address?: string, compatibleOnly?: boolean) => BrowseSource[];
   episodes: () => Video[];
   spoilerSafe?: boolean;
   watched: (episodes: Video[]) => ReadonlySet<string>;

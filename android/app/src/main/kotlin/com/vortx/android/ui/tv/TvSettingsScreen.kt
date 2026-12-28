@@ -544,6 +544,7 @@ fun TvSettingsScreen(
     val autoRetryLabel = stringResource(R.string.player_auto_retry)
     val checkTitle = stringResource(R.string.playback_check_title)
     val sourceFocusLabel = stringResource(R.string.source_movie_focus)
+    val introPromptLabel = stringResource(R.string.intro_prompt_title)
     val trimmedQuery = settingsQuery.trim()
     fun show(vararg terms: String): Boolean =
         trimmedQuery.isEmpty() || terms.any { it.contains(trimmedQuery, ignoreCase = true) }
@@ -960,7 +961,8 @@ fun TvSettingsScreen(
                 }
             }
 
-            if (show("skip", "skip segments", "intro", "recap", "credits", "preview")) item {
+            if (show("skip", "skip segments", "intro", "recap", "credits", "preview", introPromptLabel,
+                    "earlier", "later", "delay", "timing")) item {
                 TvSettingsSection("Skip segments") {
                     TvToggleRow(
                         label = "Skip automatically",
@@ -991,6 +993,7 @@ fun TvSettingsScreen(
                             },
                         )
                     }
+                    com.vortx.android.ui.components.IntroPromptSetting(skipStore, autoSkip && autoSkipKinds.intro, tv = true)
                 }
             }
 

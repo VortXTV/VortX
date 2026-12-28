@@ -46,6 +46,50 @@ class SourceArrivalBatchTest {
         assertTrue("selection took $allRows ms", allRows <= 90)
     }
 
+    @Test fun anAdvanceStartsTheWatchedStreamWithoutMovingMetadataOrPickerSlots() = runTest {
+        val meta = VortxResourceRequest.Resource.META
+        val stream = VortxResourceRequest.Resource.STREAM
+        for (background in listOf(false, true)) {
+            val legs = List(9) { leg(it, meta) } + List(9) { leg(it, stream) }
+            val wanted = legs.last().addon
+            val admission = NativeProviderAdmission()
+            val streamOrder = mutableListOf<String>()
+            val metaOrder = mutableListOf<String>()
+            val started = testScheduler.currentTime
+            var first = -1L
+            var peak = 0
+            var active = 0
+            var last: NativeProviderUpdate? = null
+            collectNativeProviderBatch(legs, advanceStream = wanted, load = { leg ->
+                admission.run(leg.request.resource, background) {
+                    if (leg.request.resource == stream) {
+                        streamOrder += leg.addon.id
+                        peak = maxOf(peak, ++active)
+                        try { delay(if (leg.addon === wanted) 120L else 30_000L) } finally { active-- }
+                    } else {
+                        metaOrder += leg.addon.id
+                        delay(1)
+                    }
+                    page(leg)
+                }
+            }) { update ->
+                if (first < 0 && update.pages.any { it.request.resource == stream && it.requestId == wanted.id }) {
+                    first = testScheduler.currentTime - started
+                    assertTrue(update.pending && update.resourceSettled(meta, 9))
+                }
+                last = update
+            }
+            assertEquals(120L, first)
+            assertEquals((0..8).map { "p$it" }, metaOrder)
+            assertEquals(listOf(wanted.id) + metaOrder.dropLast(1), streamOrder)
+            assertEquals(if (background) 7 else 8, peak)
+            assertEquals(0, active)
+            val final = requireNotNull(last)
+            assertEquals(legs.map { it.request to it.addon.id }, final.pages.map { it.request to it.requestId })
+            assertFalse(final.pending)
+        }
+    }
+
     @Test fun aSingleFastReplyDoesNotWaitForBatchPeersOrAnExtraTimer() = runTest {
         val slow = CompletableDeferred<Unit>()
         val legs = List(3) { leg(it, VortxResourceRequest.Resource.STREAM) }

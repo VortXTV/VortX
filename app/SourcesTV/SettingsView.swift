@@ -741,6 +741,9 @@ struct SettingsView: View {
                     .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
                     .toggleStyle(.switch).tint(Theme.Palette.accent)
             }
+            if let timing = IntroPromptControl(core: core) {
+                timing.id(profiles.activeID)
+            }
             choiceRow(String(localized: "Skip timestamps source"), [("theintrodb", "TheIntroDB"), ("skipdb", "SkipDB"), ("both", "Both")],
                       selection: $skipProvider)
             NavigationLink { SkipKeysView() } label: {

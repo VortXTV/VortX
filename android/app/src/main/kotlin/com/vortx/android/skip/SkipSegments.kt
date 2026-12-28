@@ -67,7 +67,74 @@ data class SegmentCandidate(
     }
 }
 
-data class SkipTimeline(val segments: List<SkipSegment>, val protectedUntil: Double) {
+/** Prompt timing is presentation only. Keys, automatic countdowns and seeks keep the original segment. */
+internal class IntroPromptTiming(private val starts: Map<SkipSegment, Double>) {
+    fun at(segments: List<SkipSegment>, positionMs: Long): SkipSegment? {
+        val current = SkipSegments.activeAt(segments, positionMs)
+        if (starts.isEmpty()) return current
+        val seconds = positionMs / 1000.0
+        if (current != null) {
+            val start = starts[current] ?: return current
+            return current.takeIf { seconds >= start }
+        }
+        // Never cross a later marker, or reuse an early window after its source or timing changed.
+        val next = segments.asSequence().filter { it.start > seconds }.minByOrNull { it.start } ?: return null
+        return next.takeIf { seconds >= (starts[it] ?: it.start) }
+    }
+
+    fun adjusts(segment: SkipSegment) = segment in starts
+
+    fun leads(segment: SkipSegment, positionMs: Long): Boolean {
+        val first = starts[segment] ?: return false
+        val now = positionMs / 1000.0
+        return now >= first && now < segment.start
+    }
+
+    fun acceptsCorrection(pressed: SkipSegment, current: SkipSegment, positionMs: Long): Boolean {
+        if (!adjusts(current) || pressed == current) return true
+        // A held tap can follow improved evidence for the same active window, never a new lead.
+        val now = positionMs / 1000.0
+        return now >= current.start && now >= pressed.start && now < pressed.end
+    }
+
+    companion object {
+        val Original = IntroPromptTiming(emptyMap())
+        const val LIMIT = 10
+        fun clamp(seconds: Int) = seconds.coerceIn(-LIMIT, LIMIT)
+
+        fun previewSecond(seconds: Int): Int {
+            val example = SkipSegment(SkipSegment.Kind.INTRO, 20.0, 50.0)
+            val timing = SkipTimeline(listOf(example), 0.0).introPrompts(seconds)
+            return (timing.starts[example] ?: example.start).toInt()
+        }
+    }
+}
+
+data class SkipTimeline(
+    val segments: List<SkipSegment>,
+    val protectedUntil: Double,
+    private val storyEnds: List<Double>? = listOf(protectedUntil),
+) {
+    internal fun introPrompts(
+        seconds: Int,
+        waitingForMarkers: Boolean = false,
+    ): IntroPromptTiming {
+        val offset = IntroPromptTiming.clamp(seconds)
+        if (offset == 0 || offset < 0 && (waitingForMarkers || storyEnds == null)) return IntroPromptTiming.Original
+        val starts = buildMap {
+            for (span in segments) {
+                if (span.kind != SkipSegment.Kind.INTRO) continue
+                val startMs = (span.start * 1000).roundToLong()
+                val lastMs = maxOf(startMs, (span.end * 1000).roundToLong() - 1000L)
+                val requested = (startMs + offset * 1000L).coerceIn(0L, lastMs) / 1000.0
+                val barrier = storyEnds.orEmpty().filter { it <= span.start }.maxOrNull() ?: 0.0
+                val first = maxOf(requested, barrier)
+                if (first != span.start) put(span, first)
+            }
+        }
+        return IntroPromptTiming(starts)
+    }
+
     // Open-ended protection remains until the separate, confirmed natural end.
     fun holdsAdvance(positionMs: Long) = positionMs / 1000.0 < protectedUntil
 
@@ -122,7 +189,8 @@ object SegmentResolver {
         val boundary = if (incomplete) Double.POSITIVE_INFINITY else stories.maxOfOrNull {
             if (it.end.isFinite()) minOf(it.end, duration) else it.end
         } ?: 0.0
-        return SkipTimeline(result.sortedBy { it.start }, boundary)
+        // EOF needs the final story end. A leading prompt also needs earlier story boundaries.
+        return SkipTimeline(result.sortedBy { it.start }, boundary, if (incomplete) null else stories.map { it.end })
     }
 
     private fun clamp(c: SegmentCandidate, duration: Double, stories: List<SegmentCandidate>): SegmentCandidate? {
@@ -154,7 +222,11 @@ object SkipSegments {
     }
 
     fun manualTarget(segments: List<SkipSegment>, positionMs: Long, kind: SkipSegment.Kind): SkipSegment? =
-        activeAt(segments, positionMs)?.takeIf { it.kind == kind }
+        manualTarget(segments, positionMs, kind, IntroPromptTiming.Original)
+
+    internal fun manualTarget(
+        segments: List<SkipSegment>, positionMs: Long, kind: SkipSegment.Kind, timing: IntroPromptTiming,
+    ): SkipSegment? = timing.at(segments, positionMs)?.takeIf { it.kind == kind }
 
     private val punctuation = Regex("[^\\p{L}\\p{N}]+")
 

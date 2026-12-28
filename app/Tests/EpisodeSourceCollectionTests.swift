@@ -366,6 +366,7 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         activeRefind = nextAttempt; lateCancellation.cancel()
         check(await lateCancellation.value == nil && refinding && !failed && activeRefind == nextAttempt
             && successorReceipt.groups == result, "held cancelled refind cannot clear successor overlay or source receipt")
+        await demandedPanel(account: account, check: check)
         await watchedAdvance(owner: EpisodeSourceOwner(account: account), check: check)
         func source(_ path: String) -> String { try! String(contentsOfFile: path, encoding: .utf8) }
         func region(_ text: String, _ start: String, _ end: String) -> String {
@@ -570,6 +571,118 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(explicitLines.count == 10 && explicitLines.allSatisfy { $0.contains("libraryId:") }, "every owned explicit episode binding carries its exact library identity")
     }
 
+    /// Hold every peer across selection and the first panel request. The watched legs can
+    /// finish without letting a single unrelated resource off the network.
+    private actor HeldPanel {
+        var starts: [String] = []
+        var active = 0, peak = 0, cancelled = 0
+        var released = false
+        let holdWatched: Bool
+        init(holdWatched: Bool = false) { self.holdWatched = holdWatched }
+        func release() { released = true }
+        func waitForStarts(_ count: Int) async -> [String] {
+            let end = ProcessInfo.processInfo.systemUptime + 1
+            while starts.count < count && ProcessInfo.processInfo.systemUptime < end {
+                try? await Task.sleep(for: .milliseconds(2))
+            }
+            return starts.sorted()
+        }
+        func reply(_ source: StreamSource, _ kind: String) async -> EpisodeSourceCollection.Reply {
+            let id = source.name + kind
+            starts.append(id)
+            active += 1; peak = max(peak, active)
+            defer { active -= 1 }
+            while !released && (holdWatched || source.name != "W") {
+                do { try await Task.sleep(for: .milliseconds(2)) }
+                catch { cancelled += 1; return .failed }
+            }
+            return .answered(statusCode: 200, group: .init(id: source.base, addon: source.name,
+                                                          streams: [.init(id: id)]))
+        }
+    }
+
+    @MainActor static func demandedPanel(account: StremioAccount, check: (Bool, String) -> Void) async {
+        let owner = EpisodeSourceOwner(account: account)
+        let names = ["A", "W", "B", "C", "D", "E"]
+        let providers = names.map { name in
+            EpisodeSourceProvider(source: .init(base: "https://fixture.invalid/" + name, name: name),
+                videoID: "E8", streamID: "E8", metadataID: "TITLE", matchesWatchedInstallation: name == "W")
+        }
+        @MainActor func lookup(_ purpose: EpisodeSourceCollection.Purpose, _ probe: HeldPanel,
+                               refind: Bool = false) async -> [CoreStreamSourceGroup]? {
+            await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "E8", season: 1, episode: 8,
+                title: nil, providers: providers, wantedAddon: "W", deadline: ProcessInfo.processInfo.systemUptime + 3,
+                isSignedIn: false, purpose: purpose, refind: refind,
+                fetch: { source, _, _ in await probe.reply(source, "s") },
+                fetchMetadata: { source, _, _, _ in await probe.reply(source, "m") }, isCurrent: { true })
+        }
+
+        let receipt = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        let probe = HeldPanel()
+        let clears = FixtureAuxiliary.clearCount
+        let early = await lookup(.advance(receipt), probe)
+        check(await probe.waitForStarts(5) == ["Am", "As", "Bm", "Wm", "Ws"]
+              && early?.flatMap(\.streams).map(\.id) == ["Wm", "Ws"] && FixtureAuxiliary.clearCount == clears,
+              "demanded Next overlaps exactly three peer reads and admits only the complete watched installation")
+        let panel = Task { @MainActor in await lookup(.remaining(receipt), probe) }
+        check(await probe.waitForStarts(7) == ["Am", "As", "Bm", "Bs", "Cm", "Wm", "Ws"],
+              "hydration fills the two released slots without starting another copy of a held peer")
+        await probe.release()
+        let full = await panel.value
+        check(full?.prefix(names.count).flatMap(\.streams).map(\.id) == names.flatMap { [$0 + "m", $0 + "s"] }
+              && full?.last?.addon == "media", "the full picker restores metadata and streams in installation order")
+        let peak = await probe.peak
+        check(await probe.starts.count == 12 && peak == NextEpisodePreparationBudget.addonConcurrencyLimit,
+              "mixed-resource panel always stays five-wide across both phases with one read per resource")
+
+        let isolated = HeldPanel()
+        _ = await lookup(.advance(nil), isolated)
+        check(await isolated.starts.sorted() == ["Wm", "Ws"], "a resolver without a player picker starts no peer reads")
+        let pending = HeldPanel(holdWatched: true)
+        let cancelled = Task { @MainActor in await lookup(.advance(receipt), pending) }
+        _ = await pending.waitForStarts(5)
+        cancelled.cancel()
+        let stopped = await cancelled.value
+        check(await pending.cancelled == 5 && stopped == nil, "cancelling demanded Next drains both watched and picker reads")
+        let first = HeldPanel()
+        _ = await lookup(.advance(receipt), first)
+        _ = await first.waitForStarts(5)
+        let refresh = HeldPanel()
+        _ = await lookup(.advance(receipt), refresh, refind: true)
+        let refreshed = await refresh.starts
+        check(await first.cancelled == 3 && refreshed.sorted() == ["Wm", "Ws"],
+              "re-find drains the old peer wave before one fresh watched lookup")
+        let noVideo = providers.map { provider in
+            EpisodeSourceProvider(source: provider.source, videoID: "", streamID: "", metadataID: "TITLE",
+                                  matchesWatchedInstallation: provider.matchesWatchedInstallation)
+        }
+        let rejected = HeldPanel()
+        await rejected.release()
+        _ = await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "", season: nil, episode: nil,
+            title: nil, providers: noVideo, wantedAddon: "W", deadline: ProcessInfo.processInfo.systemUptime + 1,
+            isSignedIn: false, purpose: .advance(EpisodeSourceReceipt(videoID: "", owner: owner)),
+            fetch: { source, _, _ in await rejected.reply(source, "s") },
+            fetchMetadata: { source, _, _, _ in await rejected.reply(source, "m") }, isCurrent: { true })
+        check(await rejected.starts.isEmpty, "an empty episode cannot start a peer lookup")
+        let retired = HeldPanel()
+        _ = await lookup(.advance(receipt), retired)
+        _ = await retired.waitForStarts(5)
+        CoreBridge.shared.generation = UUID()
+        let stale = await lookup(.remaining(receipt), retired)
+        check(await retired.cancelled == 3 && stale == nil,
+              "a retired registry cannot publish an old picker or start more work under a new owner")
+        let replacement = EpisodeSourceReceipt(videoID: "E8", owner: EpisodeSourceOwner(account: account))
+        let joining = HeldPanel()
+        _ = await lookup(.advance(replacement), joining)
+        let waiting = Task { @MainActor in await lookup(.remaining(replacement), joining) }
+        _ = await joining.waitForStarts(7)
+        CredentialScopeRegistry.shared.advance()
+        await joining.release()
+        let late = await waiting.value
+        check(await joining.starts.count == 7 && late == nil,
+              "credential replacement during a join prevents publication and all unstarted work")
+    }
+
     @MainActor static func watchedAdvance(owner: EpisodeSourceOwner, check: (Bool, String) -> Void) async {
         let providers = ["0", "7", "1"].map { name in
             EpisodeSourceProvider(source: .init(base: "https://fixture.invalid/" + name, name: name),
@@ -591,8 +704,8 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         let duration = ProcessInfo.processInfo.systemUptime - start
         let requested = await probe.starts
         print("Cold advance elapsedMs=\(duration * 1_000) streamRequests=\(requested.count)")
-        check(requested == ["7"] && issued?.map(\.addon) == ["7"],
-              "cold Next does not wait for an unrelated installation or an auxiliary provider")
+        check(requested.contains("7") && issued?.map(\.addon) == ["7"],
+              "only the watched installation reaches ranking during a cold advance")
         check(issued?.first?.streams.map(\.id) == ["embedded", "E8"],
               "the slower metadata leg still participates in exact-installation identity and ranking")
         let panel = await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "E8", season: 1, episode: 8,

@@ -25,7 +25,7 @@ function observe(identity: string | null) {
 
 /** Device-only preferences share one positive profile selection, including the account projection's
  *  binding and storage slot. Keep the original caption digest intact, with a distinct domain for each preference. */
-export function viewerLocal(namespace: "home.hidden" | "episode-alerts" | "caption-style" | "playback-rate" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "player-actions") {
+export function viewerLocal(namespace: "home.hidden" | "episode-alerts" | "caption-style" | "playback-rate" | "source-starts" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "player-actions") {
   const { session, revision, mode } = sessionOwner();
   if (mode === "blocked") { observe(null); return null; }
   const accountId = session?.account.id;

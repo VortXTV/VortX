@@ -148,12 +148,15 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     private(set) var groups: [CoreStreamSourceGroup]?
     private var pending: (seriesID: String, provider: EpisodeSourceProvider, group: CoreStreamSourceGroup,
                           deadline: TimeInterval)?
+    fileprivate var panelReads: EpisodeSourceCollection.PanelReads?
+    func cancelPanelReads() { panelReads = nil }
     var needsPanel: Bool { groups == nil || pending != nil }
 
     init(videoID: String, owner: EpisodeSourceOwner) { self.videoID = videoID; self.owner = owner }
     func accept(_ groups: [CoreStreamSourceGroup], videoID: String) {
         guard self.videoID == videoID, owner.isCurrent else { return }
         self.groups = groups
+        panelReads = nil
         pending = nil
     }
 
@@ -162,12 +165,13 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     func acceptWatched(_ group: CoreStreamSourceGroup, seriesID: String,
                        provider: EpisodeSourceProvider, deadline: TimeInterval) {
         guard videoID == provider.videoID, owner.isCurrent else { return }
+        panelReads = nil
         groups = EpisodeSourceCollection.displayGroups([group])
         pending = (seriesID, provider, group, deadline)
     }
 
     func takeWatched(seriesID: String, videoID: String, providers: [EpisodeSourceProvider]) -> CoreStreamSourceGroup? {
-        defer { pending = nil }
+        defer { pending = nil; panelReads = nil }
         guard let pending, owner.isCurrent, self.videoID == videoID, pending.seriesID == seriesID,
               ProcessInfo.processInfo.systemUptime < pending.deadline, providers.contains(pending.provider),
               providers.filter({ $0.source.base == pending.group.id }).count == 1 else { return nil }
@@ -293,7 +297,10 @@ enum EpisodeSourceCollection {
                         fetch: Fetch? = nil,
                         fetchMetadata: MetadataFetch? = nil,
                         isCurrent: () -> Bool) async -> [CoreStreamSourceGroup]? {
-        guard !Task.isCancelled, isCurrent(), deadline > ProcessInfo.processInfo.systemUptime else { return nil }
+        guard !Task.isCancelled, isCurrent(), deadline > ProcessInfo.processInfo.systemUptime else {
+            if case .remaining(let handoff) = purpose { handoff?.cancelPanelReads() }
+            return nil
+        }
         // A snapshot is usable only for the title whose owner admitted this request.
         let exactProviders = providers.map {
             EpisodeSourceProvider(source: $0.source, videoID: $0.videoID, streamID: $0.streamID,
@@ -305,27 +312,60 @@ enum EpisodeSourceCollection {
         // resource of the watched provider short on the strength of the other.
         if case .advance(let handoff) = purpose {
             if let handoff, handoff.videoID != videoID || !handoff.owner.isCurrent { return nil }
+            if let previous = handoff?.panelReads {
+                handoff?.panelReads = nil
+                await previous.stop()
+                guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent == true else { return nil }
+            }
             let matching = exactProviders.filter { $0.matchesWatchedInstallation == true }
             if matching.count == 1, let watched = matching.first, watched.videoID == videoID,
                exactProviders.allSatisfy({ $0.matchesWatchedInstallation != nil }) {
-                let groups = await rawGroups(providers: matching, episodeID: videoID, wantedAddon: wantedAddon,
+                async let selection = rawGroups(providers: matching, episodeID: videoID, wantedAddon: wantedAddon,
                     deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
                     wantedAddonReserve: 0, fetch: fetch, fetchMetadata: fetchMetadata)
-                guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent != false else { return nil }
+                // Only a demanded advance with an owned picker can use spare native slots.
+                // Keep auxiliary sources and any subsequent wave behind the player's normal
+                // presentation fence. These replies never participate in automatic selection.
+                let reads: PanelReads?
+                if let handoff, !refind, exactProviders.count > 1,
+                   exactProviders.filter({ $0.source.base == watched.source.base }).count == 1 {
+                    reads = PanelReads(providers: exactProviders, watched: watched, owner: handoff.owner,
+                                       deadline: deadline, fetch: fetch, fetchMetadata: fetchMetadata)
+                } else {
+                    reads = nil
+                }
+                let groups = await selection
+                guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent != false else {
+                    await reads?.stop()
+                    return nil
+                }
                 if let group = groups.first {
                     handoff?.acceptWatched(group, seriesID: seriesID, provider: watched, deadline: deadline)
+                    handoff?.panelReads = reads
                 } else {
+                    await reads?.stop()
+                    guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent != false else { return nil }
                     handoff?.accept([], videoID: videoID)
                 }
                 return displayGroups(groups)
             }
         }
         let prior: CoreStreamSourceGroup?
+        let reads: PanelReads?
         if case .remaining(let handoff) = purpose {
+            let started = handoff?.panelReads
             let reply = handoff?.takeWatched(seriesID: seriesID, videoID: videoID, providers: exactProviders)
             prior = refind ? nil : reply
+            if prior != nil, started?.providers == exactProviders {
+                reads = started
+            } else {
+                await started?.stop()
+                guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent != false else { return nil }
+                reads = nil
+            }
         } else {
             prior = nil
+            reads = nil
         }
         let torbox = TorBoxSearchSource(), sourceIndex = SourceIndexServeSource(), mediaServers = MediaServerSource()
         defer { torbox.clearResults(); sourceIndex.clearResults(); mediaServers.clearResults() }
@@ -340,7 +380,7 @@ enum EpisodeSourceCollection {
         let auxiliaryDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait)
         async let raw = rawGroups(providers: exactProviders, episodeID: videoID, wantedAddon: wantedAddon,
                                  deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
-                                 wantedAddonReserve: 0, prior: prior, fetch: fetch, fetchMetadata: fetchMetadata)
+                                 wantedAddonReserve: 0, prior: prior, reads: reads, fetch: fetch, fetchMetadata: fetchMetadata)
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex, isSignedIn: isSignedIn)
         mediaServers.refresh(imdb: titleID, season: season, episode: episode, title: title, publicationTarget: mediaTarget)
         while !Task.isCancelled && isCurrent() {
@@ -365,7 +405,7 @@ enum EpisodeSourceCollection {
         }
         guard !Task.isCancelled, isCurrent() else { return nil }
         var groups = await raw
-        guard !Task.isCancelled, isCurrent() else { return nil }
+        guard !Task.isCancelled, isCurrent(), reads?.owner.isCurrent != false else { return nil }
         groups = TorBoxSearchSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: torbox.publishedTarget, page: target), torbox.streams, into: groups)
         groups = SourceIndexServeSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: sourceIndex.publishedTarget, page: target), sourceIndex.streams, into: groups)
         groups = MediaServerSource.merge(authorizedBy: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget), mediaServers.settledGroups, into: groups)
@@ -399,10 +439,80 @@ enum EpisodeSourceCollection {
                         wantedAddonReserve: wantedAddonReserve, fetch: fetch)
     }
 
-    private struct ResourceWork: Sendable {
+    fileprivate struct ResourceWork: Equatable, Sendable {
         let providerIndex: Int
         let source: StreamSource
         let metadataID: String?
+
+        static func requests(_ provider: EpisodeSourceProvider, index: Int, episodeID: String) -> [Self] {
+            guard provider.videoID == episodeID else { return [] }
+            var requests: [Self] = []
+            if let metadataID = provider.metadataID, !metadataID.isEmpty {
+                requests.append(Self(providerIndex: index, source: provider.source, metadataID: metadataID))
+            }
+            if provider.streamID == episodeID {
+                requests.append(Self(providerIndex: index, source: provider.source, metadataID: nil))
+            }
+            return requests
+        }
+
+        func perform(episodeID: String, timeout: TimeInterval, refind: Bool,
+                     fetch: Fetch?, fetchMetadata: MetadataFetch?) async -> Reply {
+            if let metadataID {
+                if let fetchMetadata { return await fetchMetadata(source, metadataID, episodeID, timeout) }
+                return await fetchMetadataStreams(source, titleID: metadataID, episodeID: episodeID,
+                                                  timeout: timeout, refind: refind)
+            }
+            if let fetch { return await fetch(source, episodeID, timeout) }
+            return await fetchStreams(source, episodeID: episodeID, timeout: timeout, refind: refind)
+        }
+    }
+
+    /// Start only the prefix that the ordinary picker would admit alongside the watched
+    /// resources. At hydration those same requests take their usual slots in the sliding
+    /// window, so even a large registry keeps the full width without a second producer.
+    fileprivate final class PanelReads: Sendable {
+        let providers: [EpisodeSourceProvider]
+        let owner: EpisodeSourceOwner
+        private let work: [(ResourceWork, Task<Reply, Never>)]
+
+        init?(providers: [EpisodeSourceProvider], watched: EpisodeSourceProvider, owner: EpisodeSourceOwner,
+              deadline: TimeInterval, fetch: Fetch?, fetchMetadata: MetadataFetch?) {
+            self.providers = providers
+            self.owner = owner
+            let episodeID = watched.videoID
+            let reserved = ResourceWork.requests(watched, index: 0, episodeID: episodeID).count
+            guard !episodeID.isEmpty, reserved > 0 else { return nil }
+            let available = max(0, NextEpisodePreparationBudget.addonConcurrencyLimit - reserved)
+            let requests = providers.indices.lazy.filter { providers[$0] != watched }.flatMap {
+                ResourceWork.requests(providers[$0], index: $0, episodeID: episodeID)
+            }
+            let timeout = NextEpisodePreparationBudget.addonRequestTimeout
+            let end = min(deadline, ProcessInfo.processInfo.systemUptime + timeout)
+            work = requests.prefix(available).map { request in
+                // Don't inherit the receipt via the player task's task-local storage.
+                let task = Task.detached(priority: .utility) { () -> Reply in
+                    guard !Task.isCancelled, await owner.isCurrent else { return .failed }
+                    return await BoundedPreloadWorkPool.valueBeforeDeadline(end) {
+                        await request.perform(episodeID: episodeID, timeout: timeout, refind: false,
+                                              fetch: fetch, fetchMetadata: fetchMetadata)
+                    } ?? .timedOut
+                }
+                return (request, task)
+            }
+        }
+
+        func cancel() { for (_, task) in work { task.cancel() } }
+        func stop() async {
+            cancel()
+            for (_, task) in work { _ = await task.value }
+        }
+        deinit { cancel() }
+
+        fileprivate func result(for request: ResourceWork) async -> Reply? {
+            guard let task = work.first(where: { $0.0 == request })?.1 else { return nil }
+            return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        }
     }
 
     /// `wantedAddonReserve` lets the remembered add-on answer after the shared batch, up to the deadline less
@@ -420,7 +530,7 @@ enum EpisodeSourceCollection {
 
     private static func rawGroups(providers: [EpisodeSourceProvider], episodeID: String, wantedAddon: String?,
                                   deadline: TimeInterval, attemptSequence: Int, fetchBudget: TimeInterval,
-                                  wantedAddonReserve: TimeInterval?, prior: CoreStreamSourceGroup?,
+                                  wantedAddonReserve: TimeInterval?, prior: CoreStreamSourceGroup?, reads: PanelReads? = nil,
                                   fetch: Fetch?, fetchMetadata: MetadataFetch?) async -> [CoreStreamSourceGroup] {
         let started = ProcessInfo.processInfo.systemUptime
         let untilDeadline = deadline - ProcessInfo.processInfo.systemUptime
@@ -445,16 +555,8 @@ enum EpisodeSourceCollection {
         // Pool resource requests, rather than doubling network concurrency for mixed-capability providers.
         // Metadata precedes stream within each provider, matching the existing detail projection contract.
         let work = order.flatMap { index -> [ResourceWork] in
-            let provider = providers[index]
-            guard provider.videoID == episodeID, index != reused else { return [] }
-            var requests: [ResourceWork] = []
-            if let metadataID = provider.metadataID, !metadataID.isEmpty {
-                requests.append(ResourceWork(providerIndex: index, source: provider.source, metadataID: metadataID))
-            }
-            if provider.streamID == episodeID {
-                requests.append(ResourceWork(providerIndex: index, source: provider.source, metadataID: nil))
-            }
-            return requests
+            guard index != reused else { return [] }
+            return ResourceWork.requests(providers[index], index: index, episodeID: episodeID)
         }
         // The remembered add-on is often an aggregator slower than the shared batch. When the attempt leaves it
         // more time than the batch, its requests run beside the batch until the deadline less the resolution
@@ -470,14 +572,12 @@ enum EpisodeSourceCollection {
             if window != nil && request.providerIndex == wantedIndex { windowWork.append(request) } else { batchWork.append(request) }
         }
         let perform: @Sendable (ResourceWork, TimeInterval) async -> Reply = { (request: ResourceWork, timeout: TimeInterval) async -> Reply in
-            let refind = attemptSequence > 1
-            if let titleID = request.metadataID {
-                if let fetchMetadata { return await fetchMetadata(request.source, titleID, episodeID, timeout) }
-                return await fetchMetadataStreams(request.source, titleID: titleID, episodeID: episodeID,
-                                                  timeout: timeout, refind: refind)
+            if let reads {
+                guard await reads.owner.isCurrent else { return .failed }
+                if let result = await reads.result(for: request) { return result }
             }
-            if let fetch { return await fetch(request.source, episodeID, timeout) }
-            return await fetchStreams(request.source, episodeID: episodeID, timeout: timeout, refind: refind)
+            return await request.perform(episodeID: episodeID, timeout: timeout, refind: attemptSequence > 1,
+                                         fetch: fetch, fetchMetadata: fetchMetadata)
         }
         let ownWindow = window ?? 0
         async let windowReplies: [Reply?] = BoundedPreloadWorkPool.map(windowWork,

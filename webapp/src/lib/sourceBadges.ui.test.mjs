@@ -1102,3 +1102,33 @@ test("the player source model carries remembered release labels from the same sn
     globalThis.groups = previous;
   }
 });
+
+test("source guidance updates only the matching clear release in place and survives a later badge frame", async () => {
+  await withBadgeFrames(async ({frame, drain}) => {
+    const url = "https://media.invalid/same.mp4?key=synthetic";
+    const clear = {name:"Release 1080p H264 AAC",url};
+    const other = {name:"Different release 720p H264 AAC",url};
+    const blocked = {...clear,drm:true};
+    globalThis.groups = [{transportUrl:"synthetic",addonName:"Lamp",streams:[clear,other,blocked]}];
+    updateSettings({[STYLE]:"tinted", [SEEN]:true, useAddonOrder:true});
+    await open(); await toggle(); frame();
+    const [chosen,alternate,protectedRow] = host.querySelectorAll(".stream");
+    chosen.focus();
+    await handleDetailClick(chosen);
+    const check = (selected, ...unrelated) => {
+      assert.match(selected.textContent,/Last to start here/);
+      assert.match(selected.getAttribute("aria-label"),/Last to start here/);
+      for (const item of unrelated) {
+        assert.doesNotMatch(item.textContent,/Last to start here/);
+        assert.doesNotMatch(item.getAttribute("aria-label"),/Last to start here/);
+      }
+    };
+    lastPlay.options.onSourceOutcome(url,{kind:"played",width:1920,height:1080});
+    check(chosen,alternate,protectedRow);
+    drain();
+    check(chosen,alternate,protectedRow);
+    assert.equal(document.activeElement,chosen);
+    await toggle(); await toggle();
+    check(...host.querySelectorAll(".stream"));
+  });
+});

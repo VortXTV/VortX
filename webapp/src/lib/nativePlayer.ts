@@ -61,6 +61,7 @@ export interface NativePlayOptions {
   startSeconds?: number;
   canControl?: () => boolean;
   checkedFile?: CheckedTorrentFile;
+  onSourceStart?: (outcome: "started" | "desktop") => void;
   onNextEpisode?: (isCurrent: () => boolean) => void;
 }
 
@@ -559,6 +560,13 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let nearEnd: { at: number; duration: number } | null = null;
   let seekRevision = 0;
   let seeksPending = 0;
+  let previousSample: number | undefined;
+  let observed = false;
+  function reportStart(outcome: "started" | "desktop") {
+    if (observed || options.live || !options.onSourceStart || !current() || options.canControl?.() === false) return;
+    observed = true;
+    try { options.onSourceStart(outcome); } catch { /* Observations cannot interrupt transport. */ }
+  }
   // Legacy progress is suitable for the clock only. Until this file reports a
   // confirmed time, transfer the same trusted start used to open it.
   let transferTime: number | undefined;
@@ -569,6 +577,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     seekRevision++;
     info?.update(nativeInfo());
     transferTime = undefined;
+    previousSample = undefined;
     seeksPending++;
     problem?.sample();
     try { return await action(); } finally { seeksPending--; }
@@ -634,6 +643,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   }
   if (!mounted()) return;
   if (!started) {
+    reportStart("desktop");
     setStatus(host, "This source could not be played. It may have no peers right now.");
     // The overlay remains so Back still works, but a failed Windows/native start must not leave a
     // document-level shortcut handler claiming keys after the typed mpv command was rejected.
@@ -723,6 +733,9 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
     if (!sessionBound || requestedNext) return;
+    // A launch or saved position alone says nothing about actual progress.
+    if (previousSample !== undefined && position.seconds > previousSample) reportStart("started");
+    previousSample = position.seconds;
     replay?.progress(progress);
     transferTime = position.seconds;
     problem?.sample(true);
@@ -782,6 +795,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       return;
     }
     if (status.state === "failed") {
+      // Legacy shells can stop the player but cannot attribute a failure to this file.
+      if ("sessionId" in status && status.sessionId) reportStart("desktop");
       ++session;
       setStatus(host, "Playback stopped unexpectedly.");
       teardown(true);

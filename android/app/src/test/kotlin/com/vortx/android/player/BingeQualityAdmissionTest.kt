@@ -315,7 +315,7 @@ class BingeQualityAdmissionTest {
         val next = vm.substringAfter("suspend fun resolveEpisodeSwitch(").substringBefore("private fun preparedEpisodeResolution(")
         val discovery = next.substringAfter("val ranked = budget.collectRanked(").substringBefore("if (ranked.isEmpty())")
         assertTrue(discovery.contains("advance = selection != null"))
-        assertTrue(discovery.contains("startSourceLoad(target.id, forceRefresh = true)"))
+        assertTrue(discovery.contains("startSourceLoad(target.id, forceRefresh = true, advance = selection)"))
         assertTrue(discovery.contains("selectionLease = selectionLease.copy(request = token)"))
         assertTrue(discovery.contains("groups = selection?.eligible(groups) ?: groups"))
         assertTrue(discovery.lines().joinToString("\n") { it.trim() }

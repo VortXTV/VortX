@@ -703,6 +703,7 @@ struct TVPlayerView: View {
     // every playhead tick (audit #1): updated only when their inputs change.
     @State private var metadataPills: [PlaybackMetadataPill] = []
     @State private var currentSkip: SkipSegment?
+    @State private var skipActionDelayed = false
     // Same caching contract as metadataPills above, for the three control-bar gates that were the most
     // expensive thing in the player's body: two full walks of every loaded stream (URL parse per stream,
     // 3315 of them in the field log) and a synchronous mpv chapter fetch, all re-run on every pass.
@@ -911,6 +912,8 @@ struct TVPlayerView: View {
     /// The playing item reached its first frame and anchored the series (`rememberWatchedSourceClass`).
     @State private var seriesItemAnchored = false
     @State private var mountedInstallation: String?
+    @State private var sourceNoteViewer = SourcePlaybackNotes.Viewer.current
+    @State private var sourceNoteStarted: PlayerLoadToken?
     @State private var recoveringWatchedRelease = false
     /// True while the INITIAL source is a Continue-Watching resume (see startedFromResume). Cleared once the
     /// player switches to any other source, so only the first stored-link attempt gets resume-hop treatment.
@@ -2343,6 +2346,48 @@ struct TVPlayerView: View {
         )
     }
 
+    private func observeSourceStart() {
+        guard privatePlayback == nil, !Task.isCancelled, let player = coordinator.player,
+              let load = player.activeLoadToken, load != sourceNoteStarted,
+              player.activeLoadToken == assetSanityDeferredStartToken, hasStartedPlaying,
+              assetSanityStartEffectsToken == load, assetSanityAttempt.isAccepted(owner: load),
+              let source = observedSource else { return }
+        let tracks = player.audioAndSubtitleTracks()
+        sourceNoteStarted = load
+        SourcePlaybackNotes.shared.record(.started(audio: tracks.audio.contains(where: \.isSelectable),
+                                                    captions: tracks.subtitles.contains(where: \.isSelectable)),
+            viewer: sourceNoteViewer, meta: source.meta, group: source.group, stream: source.stream)
+    }
+
+    private func observeSourceFailure() {
+        guard privatePlayback == nil, !Task.isCancelled, !loadFailed, failedEpisodeResolutionTarget == nil,
+              let load = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == load,
+              let source = observedSource else { return }
+        let event: SourcePlaybackNotes.Event = assetSanityAttempt.isRejected(owner: load)
+            ? .mismatch : (sourceNoteStarted == load ? .interrupted : .failedToStart)
+        SourcePlaybackNotes.shared.record(event,
+            viewer: sourceNoteViewer, meta: source.meta, group: source.group, stream: source.stream)
+    }
+
+    /// Require one exact occurrence on the current player and viewer. In particular,
+    /// advancing episodes, guessed URL associations and duplicate routes cannot write.
+    private var observedSource: (meta: PlaybackMeta, group: String, stream: CoreStream)? {
+        guard !leftPlayback, !isCurrentLiveStream, !isTrailer, downloadedPlayback == nil,
+              pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
+              let viewer = sourceNoteViewer, viewer == .current,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let meta = curMeta, var stream = curSourceStream else { return nil }
+        stream.mediaServerResumeID = nil
+        let match = SourcePresentationPolicy.playerSelection(
+            groups: mountedSourceEvidence.map { ($0.id, $0.streams) }, stream: stream, url: nil,
+            eligible: { id in
+                guard let mountedInstallation else { return true }
+                return PlaybackInstallation.token(for: id, profile: viewer.visit.viewer.profile) == mountedInstallation
+            }, direct: { _ in nil })
+        guard let match else { return nil }
+        return (meta, match.id, match.row)
+    }
+
     private func publishAcceptedDurationSideEffectsIfNeeded(
         loadToken: PlayerLoadToken?,
         durationSeconds: Double
@@ -2354,6 +2399,7 @@ struct TVPlayerView: View {
             acceptedOwner: acceptedOwner,
             durationSeconds: durationSeconds
         ), automaticHistoryDuration(owner: loadToken) != nil else { return }
+        observeSourceStart()
         if let m = curMeta {
             scrubThumbnails.configureCommunity(
                 imdbId: m.libraryId, season: m.season, episode: m.episode,
@@ -3624,7 +3670,7 @@ struct TVPlayerView: View {
                 requestManualEpisodeNavigation(.next)
             }
         case .skipSegment:
-            guard let segment = skipPillSegment else { return false }
+            guard let segment = skipPillSegment, !skipActionDelayed else { return false }
             skipTo(segment)
         case .playPause, .back, .volumeUp, .volumeDown, .mute, .fullScreen:
             return false
@@ -3863,7 +3909,7 @@ struct TVPlayerView: View {
                     skipPillFocusedCancel = true
                     return
                 case .select:
-                    if skipPillFocusedCancel { cancelAutomaticSkip(seg) } else { skipTo(seg) }
+                    if skipActionDelayed || skipPillFocusedCancel { cancelAutomaticSkip(seg) } else { skipTo(seg) }
                     return
                 default: break
                 }
@@ -5478,7 +5524,8 @@ struct TVPlayerView: View {
             groupCount += 1
             rows.append(OptionRow(
                 accessibilityID: "sources.group.\(groupIdentity)",
-                label: SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)"),
+                label: SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)") + " · " +
+                    String(localized: "\(group.streams.count) shown"),
                 isHeader: true
             ))
             for stream in group.streams {
@@ -5486,8 +5533,10 @@ struct TVPlayerView: View {
                 let info = StreamRanking.sourceRowDetail(stream)
                 let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
                 let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
+                let notes = SourceExplanations.player(stream: stream, group: group.id,
+                    meta: privatePlayback == nil ? (sourceTargetMeta) : nil, audio: sessionAudioLanguages?.first, viewer: sourceNoteViewer)
                 let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts, stream: stream,
-                                                summary: info.size.map { "\(info.tags) · \($0)" } ?? info.tags)
+                                                summary: info.size.map { "\(info.tags) · \($0)" } ?? info.tags, sourceNotes: notes)
                 let row = TVSourcePanelPolicy.Row(target: target, owner: owner, revision: revision,
                     origin: SourceOrigin(id: group.id, addon: group.addon), stream: stream)
                 rows.append(OptionRow(
@@ -6862,7 +6911,8 @@ struct TVPlayerView: View {
     private func hopToNextSource(
         reason: String,
         resumeOverride: Double? = nil,
-        allowBeyondFailureBudget: Bool = false
+        allowBeyondFailureBudget: Bool = false,
+        recordFailure: Bool = true
     ) -> Bool {
         guard privatePlayback == nil else { return false }
         guard downloadedPlayback == nil else { return false }
@@ -6908,7 +6958,8 @@ struct TVPlayerView: View {
         // whether we still have a hop left to spend. A source that just died with the budget exhausted is
         // exactly as guilty as one that died with hops to spare, and the penalty is a decaying demotion (never
         // an exclusion), so booking it on the way to the error overlay is the point, not a leak.
-        if let dying = currentStream, let dyingAddon = addonName(for: dying) {
+        // Waiting for late rows belongs to the same failure and must not extend its penalty.
+        if recordFailure, let dying = currentStream, let dyingAddon = addonName(for: dying) {
             ProviderHealth.noteFailure(addonName: dyingAddon)
         }
         guard allowBeyondFailureBudget || sourceHops < maxSourceHops else {
@@ -8890,6 +8941,8 @@ struct TVPlayerView: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
+        // A retry can reach this point on the very task we retire below.
+        observeSourceFailure()
         failedEpisodeSources = captureEpisodeSourceRecovery()
         if privatePlayback == nil { RecentPlayback.shared.record(.failed, screen: progressUploadHoldToken) }
         pendingAdvance?.debridRef?.nativeUsenetLease?.close()
@@ -10888,7 +10941,8 @@ struct TVPlayerView: View {
             // HomeView.directResume kicks off a background reload of the title's streams, but they may not
             // have arrived yet. Wait briefly for them and retry the hop to a FRESH source, rather than
             // dead-ending on the "sources didn't load" overlay. One wait-cycle per playback, non-torrent only.
-            if curMeta != nil, !isTorrentPlayback, !awaitedFreshSources, BadSourceAutoRetrySetting.isEnabled() {
+            if downloadedPlayback == nil, sourceHops < maxSourceHops,
+               curMeta != nil, !isTorrentPlayback, !awaitedFreshSources, BadSourceAutoRetrySetting.isEnabled() {
                 awaitedFreshSources = true
                 withAnimation { reconnecting = true }
                 autoRetryTask?.cancel()
@@ -10903,7 +10957,9 @@ struct TVPlayerView: View {
                               waitMedia == coordinator.player?.activeLoadToken,
                               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
                         guard BadSourceAutoRetrySetting.isEnabled() else { break }
-                        if hopToNextSource(reason: "fresh sources after wait") { reconnecting = false; return }
+                        guard sourceHops < maxSourceHops else { break }
+                        guard !currentSourceGroups.isEmpty else { continue }
+                        if hopToNextSource(reason: "fresh sources after wait", recordFailure: false) { reconnecting = false; return }
                     }
                     reconnecting = false
                     presentTerminalLoadFailure()
@@ -12745,9 +12801,13 @@ struct TVPlayerView: View {
         let profile = PlayerAutomaticCaptionChoice.preferenceProfile(playbackMutationTarget, core: core)
         let kinds = AutoSkipKinds.read(profile: profile)
         guard stored != autoSkipDelaySeconds || kinds != autoSkipKinds else { return }
+        // A leading button can be visible before any countdown owns the position.
+        let currentSkip = hasStartedPlaying ? skipSegments.first { $0.contains(currentTime) } : nil
+        let timingChanged = kinds.introPromptOffset != autoSkipKinds.introPromptOffset
         let previousDelay = autoSkipKinds.delay(for: currentSkip, configured: autoSkipDelaySeconds)
         autoSkipKinds = kinds
         autoSkipDelaySeconds = stored
+        if timingChanged { updateSkipPrompt(at: currentTime, active: currentSkip) }
         guard kinds.delay(for: currentSkip, configured: stored) != previousDelay else { return }
         skipPillFocusedCancel = false
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
@@ -12781,6 +12841,24 @@ struct TVPlayerView: View {
             AutoSkipCountdownPolicy.cancel(state: &autoSkipCountdown, segment: segment)
         }
         upNextSuppressed = true
+    }
+
+    /// Move only the manual action. During a delay the real countdown still exposes Cancel.
+    private func updateSkipPrompt(at time: Double, active: SkipSegment?) {
+        let offset = autoSkipKinds.introPromptOffset
+        let manual = hasStartedPlaying && offset != 0
+            ? skipTimeline.manualPrompt(at: time, offset: offset, pending: skipTimingPending) : active
+        let delayed = active != nil && manual == nil
+        if skipActionDelayed != delayed {
+            // A Select already aimed at Cancel must not turn into a seek as the second button appears.
+            if skipActionDelayed, let active, skipPillSegment == active { skipPillFocusedCancel = true }
+            skipActionDelayed = delayed
+        }
+        let prompt = active ?? manual
+        if prompt != currentSkip {
+            currentSkip = prompt
+            skipPillFocusedCancel = false
+        }
     }
 
     /// The skip segment the playhead is currently inside, if any. Gated on `hasStartedPlaying` so a stale
@@ -12819,15 +12897,14 @@ struct TVPlayerView: View {
             if currentSkip != nil { currentSkip = nil }
             return
         }
-        if skip != currentSkip {
-            currentSkip = skip
-            skipPillFocusedCancel = false
-        }
+        updateSkipPrompt(at: time, active: skip)
         if let dismissed = skipPillDismissedSegment {
-            let insideDismissedSpan = time.isFinite && time >= dismissed.start && time < dismissed.end
+            let insideDismissedSpan = time.isFinite && time >= IntroPromptTiming.start(
+                for: dismissed, offset: dismissed.kind == .intro ? min(0, autoSkipKinds.introPromptOffset) : 0
+            ) && time < dismissed.end
             let dismissedKey = skipPillSegmentKey(dismissed)
-            let sameResolvedSpan = dismissedKey != nil && skipPillSegmentKey(skip) == dismissedKey
-            let temporaryRequestGap = skip == nil && skipLookupRefreshing
+            let sameResolvedSpan = dismissedKey != nil && skipPillSegmentKey(currentSkip) == dismissedKey
+            let temporaryRequestGap = currentSkip == nil && skipLookupRefreshing
             if !insideDismissedSpan || (!sameResolvedSpan && !temporaryRequestGap) {
                 skipPillDismissedSegment = nil
             }
@@ -12932,7 +13009,9 @@ struct TVPlayerView: View {
 
     /// Jump past a skip segment to its end, updating the playhead so the pill clears immediately.
     private func skipTo(_ segment: SkipSegment) {
-        guard skipPillSegment == segment, segment.contains(currentTime) else { return }
+        guard skipPillSegment == segment, !skipActionDelayed,
+              skipTimeline.manualPrompt(at: currentTime, offset: autoSkipKinds.introPromptOffset,
+                                        pending: skipTimingPending) == segment else { return }
         AutoSkipCountdownPolicy.complete(state: &autoSkipCountdown, segment: segment)
         skipPillFocusedCancel = false
         issueSeek(to: segment.end, reason: "skip")
@@ -12990,6 +13069,7 @@ struct TVPlayerView: View {
         guard hasStartedPlaying, !loadFailed, controlsHidden, let seg = currentSkip,
               upNextRemaining == nil, !isCreditsUpNext,
               let key = skipPillSegmentKey(seg),
+              !skipActionDelayed || autoSkipRemaining(for: seg) != nil,
               key != skipPillSegmentKey(skipPillDismissedSegment),
               !autoSkipCountdown.isSuppressed(for: seg) else { return nil }
         return seg
@@ -13002,44 +13082,52 @@ struct TVPlayerView: View {
         let interactionEpoch = autoSkipCountdown.epoch
         let interactionSource = sourceSwitchGeneration
         let interactionEpisode = episodeSwitchGeneration
-        let cancelFocused = skipPillFocusedCancel && autoSkipRemaining(for: segment) != nil
+        let cancelFocused = (skipActionDelayed || skipPillFocusedCancel) && autoSkipRemaining(for: segment) != nil
         return VStack {
             Spacer()
             HStack {
                 Spacer()
                 HStack(spacing: Theme.Space.xs) {
-                    Button {
-                        // Timing may improve between touch-down and release. Manual Skip follows
-                        // the current marker for this file independently of the automatic timer.
-                        guard autoSkipMediaIdentity == interactionMediaID,
-                              sourceSwitchGeneration == interactionSource,
-                              episodeSwitchGeneration == interactionEpisode,
-                              let latest = skipPillSegment, latest.kind == segment.kind else { return }
-                        skipTo(latest)
-                    } label: {
-                        HStack(spacing: Theme.Space.sm) {
-                            Image(systemName: "forward.fill")
-                            if let remaining = autoSkipRemaining(for: segment) {
-                                Text(segment.countdownLabel(remaining: remaining))
-                                    .fontWeight(.semibold).monospacedDigit()
-                            } else {
-                                Text(segment.label).fontWeight(.semibold)
+                    if skipActionDelayed, let remaining = autoSkipRemaining(for: segment) {
+                        Text(segment.countdownLabel(remaining: remaining))
+                            .fontWeight(.semibold).monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16).padding(.vertical, 12)
+                            .vortxPlayerPanel(in: Capsule())
+                    } else {
+                        Button {
+                            // Timing may improve between touch-down and release. Manual Skip follows
+                            // the current marker for this file independently of the automatic timer.
+                            guard autoSkipMediaIdentity == interactionMediaID,
+                                  sourceSwitchGeneration == interactionSource,
+                                  episodeSwitchGeneration == interactionEpisode,
+                                  let latest = skipPillSegment, latest.kind == segment.kind else { return }
+                            skipTo(latest)
+                        } label: {
+                            HStack(spacing: Theme.Space.sm) {
+                                Image(systemName: "forward.fill")
+                                if let remaining = autoSkipRemaining(for: segment) {
+                                    Text(segment.countdownLabel(remaining: remaining))
+                                        .fontWeight(.semibold).monospacedDigit()
+                                } else {
+                                    Text(segment.label).fontWeight(.semibold)
+                                }
                             }
+                            .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.md)
+                            .foregroundStyle(Theme.Palette.onAccent)
+                            .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                                    .strokeBorder(.white, lineWidth: cancelFocused ? 0 : 3)
+                                    .allowsHitTesting(false)
+                            }
+                            .scaleEffect(cancelFocused || accessibilityReduceMotion ? 1 : 1.04)
+                            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                         }
-                        .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.md)
-                        .foregroundStyle(Theme.Palette.onAccent)
-                        .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-                                .strokeBorder(.white, lineWidth: cancelFocused ? 0 : 3)
-                                .allowsHitTesting(false)
-                        }
-                        .scaleEffect(cancelFocused || accessibilityReduceMotion ? 1 : 1.04)
-                        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                        .vortxSelfFocusButton()
+                        .accessibilityLabel(segment.skipNowLabel)
+                        .accessibilityHint(SkipSegment.skipHint)
                     }
-                    .vortxSelfFocusButton()
-                    .accessibilityLabel(segment.skipNowLabel)
-                    .accessibilityHint(SkipSegment.skipHint)
 
                     if autoSkipRemaining(for: segment) != nil {
                         Button {
@@ -14075,6 +14163,7 @@ struct TVPlayerView: View {
         sourceResolutionTask = nil
         sourceSwitchGeneration &+= 1
         let sourceGeneration = sourceSwitchGeneration
+        directResumeSourceTask?.cancel()
         autoRetryTask?.cancel()
         saveProgress(at: currentTime)
         // Snapshot the engine we're leaving so a DIFFERENT-hash next source can free it - but only
@@ -17040,16 +17129,17 @@ struct TVPlayerView: View {
         }
 
         if controlsHidden, let segment = skipPillSegment {
-            var items: [RemoteCatcher.AccessibilityItem] = [
-                .init(id: "skip.primary", label: segment.skipNowLabel,
-                      hint: SkipSegment.skipHint,
-                      traits: skipPillFocusedCancel ? .button : [.button, .selected])
-            ]
+            var items: [RemoteCatcher.AccessibilityItem] = []
+            if !skipActionDelayed {
+                items.append(.init(id: "skip.primary", label: segment.skipNowLabel,
+                                   hint: SkipSegment.skipHint,
+                                   traits: skipPillFocusedCancel ? .button : [.button, .selected]))
+            }
             if autoSkipRemaining(for: segment) != nil {
                 items.append(.init(
                     id: "skip.cancel", label: segment.cancelLabel,
                     hint: SkipSegment.cancelHint,
-                    traits: skipPillFocusedCancel ? [.button, .selected] : .button
+                    traits: skipActionDelayed || skipPillFocusedCancel ? [.button, .selected] : .button
                 ))
             }
             return items
@@ -17131,7 +17221,7 @@ struct TVPlayerView: View {
             return "option.\(panelRows[optionRow].accessibilityID)"
         }
         if controlsHidden, let segment = skipPillSegment {
-            if skipPillFocusedCancel, autoSkipRemaining(for: segment) != nil { return "skip.cancel" }
+            if skipActionDelayed || skipPillFocusedCancel, autoSkipRemaining(for: segment) != nil { return "skip.cancel" }
             return "skip.primary"
         }
         if controlsHidden, upNextRemaining != nil || isCreditsUpNext {
@@ -17301,7 +17391,7 @@ struct TVPlayerView: View {
             activateOption()
             return
         }
-        if identity == "skip.primary", let segment = skipPillSegment {
+        if identity == "skip.primary", !skipActionDelayed, let segment = skipPillSegment {
             skipTo(segment)
             return
         }

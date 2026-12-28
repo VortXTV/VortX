@@ -4286,8 +4286,8 @@ struct CoreStreamList: View {
 
             if let best = earlyWatch?.stream ?? best {
                 // #16: why the recommended source was auto-picked - the rank decision the per-row tags don't show.
-                if let reason = StreamRanking.pickReason(best) {
-                    Text("Picked for \(reason)")
+                if let reason = sourceList.sourceReasons?.recommendation(best) {
+                    Text(verbatim: reason)
                         .font(Theme.Typography.label).vortxSourceCaption()
                 }
                 if loadingAddons && addons.total > 0 {
@@ -4323,9 +4323,12 @@ struct CoreStreamList: View {
                         // LazyVStack so only on-screen rows are built; the window caps how many rows exist at all,
                         // keeping the focus tree small. Rows carry a stable content id (SourceRow), so the ~4/sec
                         // republish no longer reshuffles the focus handle mid-scroll.
+                        let confirmedCache = debridCache.confirmedCacheSnapshot
                         LazyVStack(spacing: Theme.Space.sm) {
                             ForEach(Array(shownRows.enumerated()), id: \.element.id) { index, row in
-                                let rowView = streamRow(SourceOrigin(id: row.groupID, addon: row.addon), row.stream)
+                                let cached = isDebridCached(row.stream, hashes: confirmedCache.hashes,
+                                                             usenetURLs: confirmedCache.usenetURLs)
+                                let rowView = streamRow(row, cached: cached)
                                 if TVDetailSourceColumnFocusPolicy.sourceRowOwnsUpEscape(at: index, groupsCount: groups.count, hasQuickFilters: true) {
                                     // No filter bar: the FIRST row is the column's top boundary, so Up from it
                                     // alone returns to the action row. Up from any deeper row stays native and
@@ -5639,8 +5642,15 @@ struct CoreStreamList: View {
         }
     }
 
-    @ViewBuilder private func streamRow(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
+    @ViewBuilder private func streamRow(_ row: SourceRow, cached: Bool) -> some View {
+        let stream = row.stream
+        let origin = SourceOrigin(id: row.groupID, addon: row.addon)
         let addon = origin.addon
+        let reason: @MainActor (Bool) -> String? = { available in
+            sourceList.sourceReasons.map { reasons in
+                reasons.caption(row, available: available, confirmed: cached, meta: isLive ? nil : meta)
+            }
+        }
         if let archive = stream.archive {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(verbatim: "\(addon) · \(archive.ordinal + 1) · \(archive.name)")
@@ -5653,8 +5663,9 @@ struct CoreStreamList: View {
             .accessibilityElement(children: .combine)
             .focusable()
         } else if hasSourceMenu(stream) {
+            let played = sourceList.sourceReasons?.lastStarted(row, meta: isLive ? nil : meta) == true
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream), checkedSwarms: torboxSearch.currentSwarmCounts()) }
+                Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: cached, lastPlayed: played, checkedSwarms: torboxSearch.currentSwarmCounts(), reason: reason(true)) }
                     .buttonStyle(RowFocusStyle(source: true))
                     .accessibilityHint("Press to play. Long-press for player options and source actions.")
                     .contextMenu {
@@ -5677,7 +5688,7 @@ struct CoreStreamList: View {
             // the tvOS focus engine can land here and keep scrolling DOWN past it. A bare non-focusable
             // first row blocked the whole "All sources" list from scrolling (issue #77). The enabled:false
             // label still dims and shows the lock icon, so it reads as non-playable.
-            Button {} label: { streamLabel(addon, stream, enabled: false) }
+            Button {} label: { streamLabel(addon, stream, enabled: false, reason: reason(false)) }
                 .buttonStyle(RowFocusStyle(source: true))
                 .contextMenu { sourceBackToTop }
         }
@@ -5774,48 +5785,18 @@ struct CoreStreamList: View {
     /// True when this row is confirmed cached in the user's debrid account (drives the row ⚡). A raw torrent
     /// matches by infoHash; a USENET row matches its nzb link against the usenet-cached set. False for every
     /// stream when both sets are empty (no key / not yet checked), so no chips render.
-    private func isDebridCached(_ stream: CoreStream) -> Bool {
+    private func isDebridCached(_ stream: CoreStream, hashes: Set<String>, usenetURLs: Set<String>) -> Bool {
         if stream.isUsenet {
-            return !debridCache.cachedUsenetURLs.isEmpty
-                && stream.usenetURLs.contains(where: debridCache.cachedUsenetURLs.contains)
+            return !usenetURLs.isEmpty && stream.usenetURLs.contains(where: usenetURLs.contains)
         }
-        guard !debridCache.cachedHashes.isEmpty, let h = stream.infoHash?.lowercased() else { return false }
-        return debridCache.cachedHashes.contains(h)
+        guard !hashes.isEmpty, let h = stream.infoHash?.lowercased() else { return false }
+        return hashes.contains(h)
     }
 
     /// True when this stream matches the effective pin - drives the row's pin badge.
     private func isPinned(_ origin: SourceOrigin, _ stream: CoreStream) -> Bool {
         guard let pin = sourcePin else { return false }
         return SourcePinStore.matches(stream, addon: origin.addon, groupID: origin.id, pin: pin)
-    }
-
-    /// The source this title/episode last PLAYED (per profile), so its row can carry a "Played" mark and the
-    /// viewer can see which file they chose on the previous visit (#134: "I have no idea which file I have
-    /// selected"). Reads the per-profile, device-local `LastStreamStore` - the SAME store Continue-Watching
-    /// direct-resume uses - so it never touches the account library and respects the per-profile-history
-    /// invariant (overlay profiles keep their own store keyed on `ProfileStore.activeID`). Scoped to THIS
-    /// episode for a series (a different episode's pick must not mislabel this one); nil for live channels
-    /// (no meaningful source memory) or when nothing has played yet.
-    private var lastPlayedEntry: LastStreamStore.Entry? {
-        guard let meta, !isLive else { return nil }
-        guard let entry = LastStreamStore.entry(for: meta.libraryId, profileID: ProfileStore.shared.activeID) else { return nil }
-        if meta.usesSeriesLifecycle, entry.videoId != meta.videoId { return nil }
-        return entry
-    }
-
-    /// True when this row is the exact source the title/episode last played - drives the row's "Played" mark
-    /// and keeps the user's chosen source visible on return instead of the list looking reset to source 0.
-    /// Matches by infoHash first (a torrent / native-debrid file is unambiguous), then by the parsed quality
-    /// signature (the SAME full release-text value stored as the entry's `qualityText`) so an add-on-resolved
-    /// direct link still lights up. Pure reads; writes nothing.
-    private func isLastPlayed(_ stream: CoreStream) -> Bool {
-        guard let entry = lastPlayedEntry else { return false }
-        if let h = stream.infoHash?.lowercased(), !h.isEmpty,
-           let eh = entry.infoHash?.lowercased(), !eh.isEmpty {
-            return h == eh
-        }
-        guard let q = entry.qualityText, !q.isEmpty else { return false }
-        return StreamRanking.signature(stream) == q
     }
 
     /// Long-press menu: pin this source for the show/movie or for everything, or unpin. A pin floats its
@@ -5849,7 +5830,7 @@ struct CoreStreamList: View {
 
     private func streamLabel(_ addon: String, _ stream: CoreStream, enabled: Bool, pinned: Bool = false,
                              debridCached: Bool = false, lastPlayed: Bool = false,
-                             checkedSwarms: [String: Int] = [:]) -> some View {
+                             checkedSwarms: [String: Int] = [:], reason: String? = nil) -> some View {
         // One parse per row: the quality, range and audio pills, the facts line and the CACHED pill. Cached
         // when EITHER the native coordinator confirmed this raw torrent's hash OR the add-on's own text
         // advertises it cached (⚡ / [RD+] / "cached" / …), and never for the viewer's own media server.
@@ -5868,6 +5849,12 @@ struct CoreStreamList: View {
             VStack(alignment: .leading, spacing: 8) {
                 TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent, pinned: pinned,
                                      lastPlayed: lastPlayed, release: release, compact: compactLabels)
+                if let reason {
+                    Text(verbatim: reason)
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                }
                 if let swarm = facts.swarmDescription, compactLabels || facts.seeders == nil {
                     Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)
                         .modifier(SourceBadgeStandardDetail(duplicate: facts.seeders != nil))

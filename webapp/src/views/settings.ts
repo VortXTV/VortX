@@ -62,7 +62,7 @@ import {
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
 import { AUTO_SKIP_CHOICES, parseAutoSkipDelay, type AutoSkipKinds } from "../lib/autoSkip";
-import { autoSkipKindSetting } from "../lib/autoSkipKinds";
+import { autoSkipKindSetting, INTRO_PROMPT_LIMIT } from "../lib/autoSkipKinds";
 import { ALERT_CAPS, episodeAlertSettings } from "../lib/episodeAlerts";
 import { viewerLocal } from "../lib/viewerLocal";
 import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
@@ -263,7 +263,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       ${group("Integrations", row("Trakt", "",
         "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen. Playback here does not scrobble to Trakt."))}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
-      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values)}
+      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds)}
       ${unavailable || active.kids ? "" : notificationsSection()}
       ${streamsSection(s)}
       ${usenetReleasesSection()}
@@ -473,6 +473,7 @@ function playbackSection(
   player: PlaybackRowFields & Pick<Settings, "onlineSkipSuggestions" | "spoilerSafe">,
   badSourceAutoRetry?: boolean,
   skipKinds?: AutoSkipKinds,
+  introPromptSeconds?: number,
 ): string {
   const quality = segmented(
     [
@@ -504,6 +505,7 @@ function playbackSection(
     row("Online skip suggestions", toggle("toggle-online-skip", player.onlineSkipSuggestions, false, "Online skip suggestions"),
       "Send the IMDb ID and episode numbers to VortX for optional skip times when playback starts. Built-in chapters work without this.") +
     row("Skip step", skip, "How far the player skip controls jump") +
+    (introPromptSeconds === undefined ? "" : introPromptRow(introPromptSeconds)) +
     autoSkipRow(player.autoSkipDelaySeconds) +
     (skipKinds && player.autoSkipDelaySeconds > 0 ?
       row("Auto-skip intros", toggle("toggle-auto-intros", skipKinds.intro, false, "Auto-skip intros"),
@@ -568,6 +570,30 @@ function playerTimeRows(player: Pick<Settings, "timeLabelMode" | "showClock" | "
     row("Swipe to change volume", toggle("toggle-vertical-swipes", player.verticalSwipes),
       "Swipe up or down on the right half of the picture. Some browsers require the device volume buttons.")
   );
+}
+
+function promptValue(seconds: number): string {
+  return (seconds < 0 ? "−" : seconds > 0 ? "+" : "") + Math.abs(seconds) + "s";
+}
+
+function promptPreview(seconds: number): string {
+  return `With auto-skip off, an intro at 0:30 shows the button at 0:${30 + seconds}.`;
+}
+
+function introPromptRow(seconds: number): string {
+  const name = "Skip Intro prompt";
+  return row(name, `
+    <div class="intro-prompt-controls" role="group" aria-label="${name}">
+      <div class="stepper">
+        <button type="button" class="stepper-btn" data-action="set-intro-prompt" data-dir="-1" aria-label="Show Skip Intro one second earlier"
+          aria-describedby="intro-prompt-preview" aria-disabled="${seconds <= -INTRO_PROMPT_LIMIT}">−</button>
+        <span class="stepper-value" id="intro-prompt-value">${promptValue(seconds)}</span>
+        <button type="button" class="stepper-btn" data-action="set-intro-prompt" data-dir="1" aria-label="Show Skip Intro one second later"
+          aria-describedby="intro-prompt-preview" aria-disabled="${seconds >= INTRO_PROMPT_LIMIT}">+</button>
+      </div>
+      <button type="button" class="chip" data-action="set-intro-prompt" data-dir="0" aria-label="Reset Skip Intro timing">Reset</button>
+      <span id="intro-prompt-preview" role="status" aria-atomic="true">${promptPreview(seconds)}</span>
+    </div>`, "Show the button up to 10 seconds earlier or later. It always jumps to the end of the intro. Auto-skip keeps its own timing.");
 }
 
 /** The apps' automatic skip row: Off, or the seconds of real playback before a known intro, recap, preview or
@@ -1074,6 +1100,25 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       if (hit.action === "toggle-online-skip") return commit({ onlineSkipSuggestions: enabled });
       if (hit.action === "toggle-trailer-sound") return commit({ trailerAutoplaySound: enabled });
       return commit({ autoplayTrailers: enabled, trailerAutoplayAllowed: enabled });
+    }
+    case "set-intro-prompt": {
+      if (!skipEditor || !host?.contains(hit.node) || hit.node.getAttribute("aria-disabled") === "true") return true;
+      const dir = Number(d.dir);
+      if (dir !== -1 && dir !== 1 && dir !== 0) return true;
+      if (!skipEditor.setIntroPrompt(dir === 0 ? 0 : skipEditor.introPromptSeconds + dir)) {
+        rerender();
+        const hint = host.querySelector("#intro-prompt-preview");
+        if (hint) hint.textContent = "Could not save this choice. Check your profile and browser storage.";
+        return true;
+      }
+      // Leave the focused TV control and the live region mounted across repeated presses.
+      const seconds = skipEditor.introPromptSeconds;
+      host.querySelector("#intro-prompt-value")!.textContent = promptValue(seconds);
+      host.querySelector("#intro-prompt-preview")!.textContent = promptPreview(seconds);
+      for (const button of host.querySelectorAll<HTMLElement>('[data-action="set-intro-prompt"][aria-disabled]')) {
+        button.setAttribute("aria-disabled", String(Number(button.dataset.dir) * seconds >= INTRO_PROMPT_LIMIT));
+      }
+      return true;
     }
     case "toggle-auto-intros":
     case "toggle-auto-recaps":

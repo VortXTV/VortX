@@ -654,6 +654,63 @@ test("retry off still lets a viewer review and confirm a lower resolution after 
   assert.deepEqual(run.played, [63]);
 }));
 
+for (const kind of ["network", "media", "alternating", "disabled", "no frame"]) {
+  test("fatal HLS bursts have a single bounded recovery path for " + kind, withClock(async () => {
+    let choices = 0;
+    const outcomes = [], attempts = [], url = "https://media.test/episode.m3u8";
+    await player.play(url, "Episode", {
+      onSourceOutcome: (address, result) => outcomes.push([address, result]),
+      fallbacks: [url, CHAIN[1]], sourceFacts: facts([[url, 1080], [CHAIN[1], 720]]),
+      badSourceAutoRetry: () => kind !== "disabled",
+      continuity: { minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true,
+        language: "en", measured() {}, audioChanged() {}, choose() { choices++; } },
+    });
+    const first = current(), hls = state.hls.at(-1);
+    Object.assign(first, { currentTime: 30, videoWidth: 1920, videoHeight: 1080 });
+    if (kind !== "no frame") first.dispatchEvent(new Event("playing"));
+    hls.startLoad = () => attempts.push("network");
+    hls.recoverMediaError = () => attempts.push("media");
+    const emit = hls.handlers.get("error");
+    for (let i = 0; i < 24; i++) {
+      const type = kind === "media" || (kind === "alternating" && i % 2) ? "media" : "network";
+      emit("error", { fatal: false, type });
+      emit("error", { fatal: true, type });
+      if (kind !== "no frame") first.dispatchEvent(new Event("playing"));
+    }
+    if (kind === "no frame") assert.deepEqual(outcomes, [[url, { kind: "failed", code: 2, hls: true }]]);
+    else assert.deepEqual(outcomes.map(([address, result]) => [address, result.kind]), [[url, "played"]]);
+    assert.deepEqual(attempts, kind === "disabled" || kind === "no frame" ? [] :
+      kind === "alternating" ? ["network", "media"] : [kind, kind]);
+    assert.equal(current(), first, "the lower file stays manual");
+    assert.equal(choices, 1);
+    state.controls.at(-1).ctx.onTryNextSource();
+    assert.equal(choices, 2, "the viewer can still ask for Sources");
+  }));
+}
+
+test("exhausted HLS recovery keeps the measured floor, position and source ownership", withClock(async () => {
+  const url = "https://media.test/episode.m3u8";
+  const chain = [url, CHAIN[1], CHAIN[2]];
+  await player.play(url, "Episode", {
+    fallbacks: chain, sourceFacts: facts([[url, 1080], [CHAIN[1], 720], [CHAIN[2], 1080]]),
+    continuity: { minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true,
+      language: "en", measured() {}, audioChanged() {}, choose() { assert.fail("a valid mirror is available"); } },
+  });
+  const first = current(), hls = state.hls.at(-1);
+  Object.assign(first, { currentTime: 42, videoWidth: 1920, videoHeight: 1080 });
+  first.dispatchEvent(new Event("playing"));
+  const emit = () => hls.handlers.get("error")("error", { fatal: true, type: "network" });
+  let attempts = 0;
+  hls.startLoad = () => { attempts++; };
+  emit(); emit(); emit();
+  assert.equal(current().src, CHAIN[2]);
+  current().dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(current().currentTime, 42);
+  emit();
+  assert.equal(attempts, 2);
+  assert.equal(current().src, CHAIN[2]);
+}));
+
 for (const type of ["network", "media", "other"]) {
   test("fatal HLS " + type + " offers manual choice without restarting when retry is off", withClock(async () => {
     let recoveries = 0, choices = 0;

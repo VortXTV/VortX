@@ -1078,7 +1078,8 @@ fun TvApp(
                     properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
                 ) {
                     ManualSourcePickOverlay(
-                        sources = playerVm.manualSourceOptions(),
+                        candidates = playerVm.manualSourceOptions(),
+                        menu = playerSourceOptions,
                         liveBackups = backups?.takeIf { ownsReplacement() && retryPlayback !is Playback.Resolving },
                         tv = true,
                         backupCurrent = { manualSourcePick && ownsReplacement() &&

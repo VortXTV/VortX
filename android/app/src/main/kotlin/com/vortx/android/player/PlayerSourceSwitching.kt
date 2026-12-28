@@ -14,6 +14,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.SourceSortPolicy
+import com.vortx.android.sources.SourceObservations
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -399,15 +400,26 @@ internal fun playerSourceIsCurrent(source: StreamSource, currentSource: StreamSo
  *  Keep the latter lazy: an unopened sheet needs no scan or source-label parsing. */
 class PlayerSourceMenu internal constructor(
     internal val ranked: List<StreamSource>,
-    groups: List<StreamGroup>,
-    prefs: SourcePrefsSnapshot,
+    private val groups: List<StreamGroup>,
+    internal val prefs: SourcePrefsSnapshot,
     private val limit: Int,
+    internal val observations: SourceObservations? = null,
 ) {
     internal companion object {
         val Empty = PlayerSourceMenu(emptyList(), emptyList(), SourcePrefsSnapshot.DEFAULT, 0)
     }
 
     internal fun isNotEmpty(): Boolean = ranked.isNotEmpty()
+
+    /** Keep installation counts distinct even when two configurations share a label. */
+    internal fun shownGroups(rows: List<StreamSource>): List<StreamGroup> {
+        val shown = java.util.IdentityHashMap<StreamSource, Boolean>(rows.size)
+        rows.forEach { shown[it] = true }
+        return groups.mapNotNull { group ->
+            group.streams.filter { shown.remove(it) == true }.takeIf { it.isNotEmpty() }
+                ?.let { group.copy(streams = it) }
+        }
+    }
 
     private val available by lazy {
         val visible = StreamRanking.applyUserFilters(groups, prefs)

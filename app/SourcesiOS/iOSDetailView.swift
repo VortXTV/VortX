@@ -2972,8 +2972,8 @@ struct iOSDetailView: View {
                 shareChip
             }
             // #16: why the recommended source was auto-picked - the rank decision the per-row tags don't show.
-            if !preparing, movieReady, let s = displayedBest, let reason = StreamRanking.pickReason(s) {
-                Text("Picked for \(reason)")
+            if !preparing, movieReady, let s = displayedBest, let reason = sourceList.sourceReasons?.recommendation(s) {
+                Text(verbatim: reason)
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
             }
@@ -3092,10 +3092,12 @@ struct iOSDetailView: View {
         // behind the video. The list restores unchanged on player close (presentation flips back to nil).
         let suspended = presentation != nil
         if !suspended { MediaServerSourceNotices(source: mediaServers, target: mediaServerTarget) }
+        let confirmedCache = debridCache.confirmedCacheSnapshot
         iOSSourceList(
             groups: suspended ? [] : rankedMovie().groups,
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
             sourceAddonIDs: suspended ? [] : sourceList.sourceAddonIDs,
+            sourceReasons: suspended ? nil : sourceList.sourceReasons,
             progressStreamID: nil,
             libraryModel: sourceList,
             playbackMeta: moviePlaybackMeta,
@@ -3105,9 +3107,9 @@ struct iOSDetailView: View {
             sourcesSettled: sourceList.isSettled,
             continuity: rememberedQuality,
             pinContext: pinContext,
-            cachedHashes: debridCache.cachedHashes,
+            cachedHashes: confirmedCache.hashes,
             checkedSwarms: torboxSearch.currentSwarmCounts(),
-            cachedUsenetURLs: debridCache.cachedUsenetURLs,
+            cachedUsenetURLs: confirmedCache.usenetURLs,
             unresolvedTorrentResolutionAvailable: debridKeys.hasAnyKey,
             // Hero already shows Watch + Quality + the "Sources" scroll button, so suppress this list's
             // duplicate control bar; the grouped per-add-on list shows directly instead.
@@ -4683,10 +4685,12 @@ struct iOSDetailView: View {
         // pass an empty list, so the hidden live detail stops re-rendering behind the video.
         let suspended = presentation != nil
         let requiredBase = liveChannelPage.flatMap { $0.provider == nil ? nil : $0.channel.addonBase }
+        let confirmedCache = debridCache.confirmedCacheSnapshot
         iOSSourceList(
             groups: suspended ? [] : rankedLive(),
             sourceRows: suspended ? [] : sourceList.quickFilterGroups.filter { requiredBase == nil || $0.group.id == requiredBase },
             sourceAddonIDs: suspended ? [] : sourceList.sourceAddonIDs,
+            sourceReasons: suspended ? nil : sourceList.sourceReasons,
             progressStreamID: nil,
             playbackMeta: livePlaybackMeta,
             handoffRoute: .init(generation: quickWatchRouteGeneration),
@@ -4700,9 +4704,9 @@ struct iOSDetailView: View {
             states: !suspended && sourceList.isSettled ? core.streamAddonStates() : [],
             sourcesSettled: sourceList.isSettled,
             pinContext: pinContext,
-            cachedHashes: debridCache.cachedHashes,
+            cachedHashes: confirmedCache.hashes,
             checkedSwarms: torboxSearch.currentSwarmCounts(),
-            cachedUsenetURLs: debridCache.cachedUsenetURLs,
+            cachedUsenetURLs: confirmedCache.usenetURLs,
             play: { stream, url in Task { await playLiveStream(stream, url: url) } },
             playWithAddon: { stream, url, origin, preference in
                 Task { await playLiveStream(stream, url: url, sourceOrigin: origin, enginePreference: preference) }
@@ -7002,10 +7006,12 @@ struct iOSEpisodeStreams: View {
             .buttonStyle(ChipButtonStyle())
         }
         if !suspended { MediaServerSourceNotices(source: mediaServers, target: mediaServerTarget) }
+        let confirmedCache = debridCache.confirmedCacheSnapshot
         iOSSourceList(
             groups: suspended ? [] : rankedEpisode(),
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
             sourceAddonIDs: suspended ? [] : sourceList.sourceAddonIDs,
+            sourceReasons: suspended ? nil : sourceList.sourceReasons,
             progressStreamID: shownVideo.id,
             libraryModel: sourceList,
             playbackMeta: PlaybackMeta(
@@ -7026,9 +7032,9 @@ struct iOSEpisodeStreams: View {
             watchPreparation: preparing ? preparation.step : nil,
             continuity: rememberedQuality,
             pinContext: pinContext,
-            cachedHashes: debridCache.cachedHashes,
+            cachedHashes: confirmedCache.hashes,
             checkedSwarms: torboxSearch.currentSwarmCounts(),
-            cachedUsenetURLs: debridCache.cachedUsenetURLs,
+            cachedUsenetURLs: confirmedCache.usenetURLs,
             isEpisode: true,
             unresolvedEpisodeResolutionAvailable: hasOwnEpisodeResolver,
             unresolvedTorrentResolutionAvailable: debridKeys.hasAnyKey,
@@ -8510,6 +8516,7 @@ struct iOSSourceList: View {
     let groups: [CoreStreamSourceGroup]
     let sourceRows: [SourceQuickFilterPolicy.Group]
     let sourceAddonIDs: [String]
+    var sourceReasons: SourceExplanations? = nil
     let progressStreamID: String?
     var libraryModel: SourceListModel? = nil
     /// The resolved movie, episode, or live identity used for library scope and Infuse filename metadata.
@@ -9067,6 +9074,11 @@ struct iOSSourceList: View {
                     .buttonStyle(PrimaryActionStyle())
                     .disabled(waitingForWatch || watchPreparation != nil)
                     }
+                    if sourcesSettled, let reason = sourceReasons?.recommendation(best) {
+                        Text(verbatim: reason)
+                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
 
                     FlowLayout(spacing: Theme.Space.sm) {
                         qualityMenu
@@ -9356,7 +9368,7 @@ struct iOSSourceList: View {
                 if !collapsed.contains(wg.group.id) {
                     ForEach(wg.rows) { row in
                         SourceRowContent {
-                            streamRow(SourceOrigin(id: row.groupID, addon: row.addon), row.stream)
+                            streamRow(row)
                         }
                     }
                     if wg.rows.count < wg.group.streams.count {
@@ -9448,8 +9460,16 @@ struct iOSSourceList: View {
         .accessibilityAddTraits(.isHeader)
     }
 
-    @ViewBuilder private func streamRow(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
+    @ViewBuilder private func streamRow(_ row: SourceRow) -> some View {
+        let stream = row.stream
+        let origin = SourceOrigin(id: row.groupID, addon: row.addon)
         let addon = origin.addon
+        let cached = isDebridCached(stream)
+        let reason: @MainActor (Bool) -> String? = { available in
+            sourceReasons.map { reasons in
+                reasons.caption(row, available: available, confirmed: cached, meta: libraryModel == nil ? nil : playbackMeta)
+            }
+        }
         if let archive = stream.archive {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(verbatim: "\(addon) · \(archive.ordinal + 1) · \(archive.name)")
@@ -9461,7 +9481,7 @@ struct iOSSourceList: View {
             HStack(spacing: Theme.Space.sm) {
                 Button { playSourceRow(stream, url, origin: origin) } label: {
                     iOSStreamLabel(addon: addon, stream: stream, enabled: true, pinned: isPinned(origin, stream),
-                                   debridCached: isDebridCached(stream), checkedSwarms: checkedSwarms)
+                                   debridCached: cached, checkedSwarms: checkedSwarms, reason: reason(true))
                 }
                 .buttonStyle(iOSSourceRowFocusStyle(
                     reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased))
@@ -9525,7 +9545,7 @@ struct iOSSourceList: View {
         } else if canResolveWithoutURL(stream) {
             Button { playSourceRow(stream, nil, origin: origin) } label: {
                 iOSStreamLabel(addon: addon, stream: stream, enabled: true, pinned: isPinned(origin, stream),
-                               debridCached: isDebridCached(stream), checkedSwarms: checkedSwarms)
+                               debridCached: cached, checkedSwarms: checkedSwarms, reason: reason(true))
             }
             .buttonStyle(iOSSourceRowFocusStyle(
                 reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased))
@@ -9540,7 +9560,7 @@ struct iOSSourceList: View {
             }
         } else {
             iOSStreamLabel(addon: addon, stream: stream, enabled: false, pinned: false,
-                           debridCached: isDebridCached(stream), checkedSwarms: checkedSwarms)
+                           debridCached: cached, checkedSwarms: checkedSwarms, reason: reason(false))
                 .vortxSourceGlass(
                     in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
                     forceOpaque: reduceTransparency || accessibilityContrast == .increased)
@@ -9717,6 +9737,7 @@ extension iOSSourceList: @MainActor Equatable {
             && lhs.launchEnginePreference == rhs.launchEnginePreference
             && lhs.groups == rhs.groups
             && lhs.sourceRows == rhs.sourceRows
+            && lhs.sourceReasons === rhs.sourceReasons
             && lhs.libraryModel === rhs.libraryModel
             && lhs.quickFilters == rhs.quickFilters
             && lhs.preparingQuickFilters == rhs.preparingQuickFilters
@@ -9736,6 +9757,7 @@ struct iOSStreamLabel: View {
     /// native-hash signal; false by default so a coordinator with no key still defers to the text markers.
     var debridCached: Bool = false
     var checkedSwarms: [String: Int] = [:]
+    var reason: String? = nil
     /// Compact rows (#117): keep only the parsed line (quality badge + flavour tags + size + add-on) and
     /// hide the raw release-name line beneath it. Device-local display preference; tvOS reads the SAME key.
     @AppStorage("vortx.streams.compactLabels") private var compactLabels = false
@@ -9758,6 +9780,12 @@ struct iOSStreamLabel: View {
             VStack(alignment: .leading, spacing: 6) {
                 iOSSourceRowBadges(addon: addon, stream: stream, facts: facts, pinned: pinned, enabled: enabled,
                                    release: release, compactLabels: compactLabels)
+                if let reason {
+                    Text(verbatim: reason)
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                }
                 #if os(macOS)
                 let showsFacts = true
                 #else

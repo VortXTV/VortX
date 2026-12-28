@@ -39,6 +39,7 @@ import {
   variantOptions,
   watchLabel,
   type RankedGroup,
+  type WatchShortlist,
   type SourceRowFacts,
 } from "../lib/streamRanking";
 import { fetchSkipSegments } from "../lib/skip";
@@ -66,13 +67,14 @@ import { bindEpisodeCovers } from "./episodeCovers";
 import { ambiguousEpisodeIds, chartable, SeasonChart, seasonLabel } from "./seasonChart";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
 import { usenetRecovery } from "../lib/usenetRecovery";
-import { browserOnline, countsAgainstLink, isUsenetDirect, webReleaseMemory, type ReleaseSnapshot } from "../lib/usenetReleaseMemory";
+import { browserOnline, countsAgainstLink, EMPTY_RELEASES, isUsenetDirect, webReleaseMemory, type ReleaseSnapshot } from "../lib/usenetReleaseMemory";
 import * as desktop from "../lib/desktop";
 import { playNative, releaseNative } from "../lib/nativePlayer";
 import { captureProgressAdmission, installedUrls, cwPosition, cwProgressForEpisodes, completedMovieIds, completedEpisodeIds, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
   canEditAccountWatchlist, inAccountWatchlist, setAccountWatchlist } from "../lib/store";
 import { getSettings, updateSettings } from "../lib/settings";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
+import { assessment, sourceExplanation, startKey, viewerStarts, type StartResult } from "../lib/sourceGuidance";
 import { captureSourceChecks, sourcePreferences } from "../lib/sourcePreferences";
 import { activeProfile } from "../lib/profiles";
 import { SEEN, STYLE, chooseBadgeStyle, shouldChooseBadges } from "../lib/sourceBadgeSettings";
@@ -99,6 +101,7 @@ const TRAILER_HOST = "https://www.youtube-nocookie.com";
 
 interface SourceListSnapshot {
   routePages: ((page: number) => string)[];
+  releaseRows: Map<string, (button: HTMLElement) => void>;
   openRoute?: { toggle: HTMLElement; panel: HTMLElement; overflow: HTMLElement };
   moves: (() => SourceRow)[];
   listed: RankedGroup[];
@@ -163,6 +166,12 @@ interface DetailState {
   // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
   // hide are listed too. All three are for this title or episode only and never saved.
   quickFilters: SourceQuickFilters;
+  compatibleOnly?: boolean;
+  watchSource?: Stream;
+  shortlists: WeakMap<Stream, WatchShortlist>;
+  explanations?: WeakMap<Stream, string>;
+  exclusions?: WeakMap<Stream, string>;
+  starts?: ReturnType<typeof viewerStarts>;
   quickMenu: QuickMenu | null;
   showFiltered: boolean;
   pickerOpen: boolean;
@@ -269,6 +278,7 @@ export async function openDetail(
     groups: [],
     streamsLoading: false,
     presentations: new WeakMap(),
+    shortlists: new WeakMap(),
     sourceListMode: null,
     sourceFilter: null,
     sourcePage: new SourcePage(),
@@ -304,6 +314,7 @@ export async function openDetail(
   const transports = installed.map(addon => addon.transportUrl);
   const admitted = captureProgressAdmission();
   const { id: profileId, nativeBinding, badgeAccount, kids } = activeProfile();
+  if (!kids && !liveChannel && !station) openedState.starts = viewerStarts(profileId, nativeBinding);
   openedState.marks = kids ? null : sourceMarks({ id: profileId, nativeBinding });
   const sameOwner = () => {
     if (state !== openedState || host.isConnected === false || !admitted()) return false;
@@ -568,8 +579,8 @@ function imdbId(meta: MetaItem): string | undefined {
 }
 
 /** state.groups after the user's Streams filters (Hide/Require/Safety/HDR-only/Max-quality/size/...). */
-function filteredGroups(effects?: UnknownEffects): StreamGroup[] {
-  return state ? applyStreamFilters(state.groups, getSettings(), sourcePreferences(), effects) : [];
+function filteredGroups(effects?: UnknownEffects, rejected?: WeakMap<Stream, string>): StreamGroup[] {
+  return state ? applyStreamFilters(state.groups, getSettings(), sourcePreferences(), effects, rejected) : [];
 }
 
 /** Leave manual rows and installation identity intact, even when an entire group fails the check. */
@@ -583,11 +594,11 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot): Stream | u
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
   const eligible = automaticGroups(groups);
   const pick = (choices: RankedGroup[]) => {
-    const top = pickPreferred(choices, preferredQuality, sourceOrder, snapshot, preferKeywords);
+    const top = pickPreferred(choices, preferredQuality, sourceOrder, snapshot, preferKeywords, state?.shortlists);
     if (!top || (!state?.streamsLoading && !state?.previewBase) || !declaresProtection(top)) return top;
     // Preserve the manual disclosure, but a blocked file cannot occupy the early Watch slot.
     const clear = choices.map(g => ({ ...g, streams: g.streams.filter(row => !declaresProtection(row)) }));
-    return pickPreferred(clear, preferredQuality, sourceOrder, snapshot, preferKeywords);
+    return pickPreferred(clear, preferredQuality, sourceOrder, snapshot, preferKeywords, state?.shortlists);
   };
   // Opening Sources or Quality exposes later replies without replacing the advertised Watch choice.
   const base = state?.previewBase;
@@ -633,11 +644,18 @@ function listedGroups(snapshot: ReleaseSnapshot, slot?: number): RankedGroup[] {
   return [];
 }
 
+// Preserve each installation slot, even when the format estimate excludes all its files.
+function byFormat(groups: readonly RankedGroup[], only?: boolean): readonly RankedGroup[] {
+  return only ? groups.map(group => ({ ...group,
+    streams: group.streams.filter(row => assessment(row, declaresProtection(row)).likely) })) : groups;
+}
+
 /** What the source list shows after the query, range and codec filters. A row's add-on and index
  *  point into this projection, so a click resolves against the same one the viewer saw. The order (Best, Size,
  *  Seeders) only rearranges rows and never changes an index. */
-function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH, slot?: number): readonly RankedGroup[] {
-  const listed = searchSourceGroups(listedGroups(snapshot, slot), query);
+function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH, slot?: number,
+  compatibleOnly = state?.compatibleOnly): readonly RankedGroup[] {
+  const listed = byFormat(searchSourceGroups(listedGroups(snapshot, slot), query), compatibleOnly);
   return state ? new SourceQuickFilterIndex(listed).matchingGroups(state.quickFilters) : listed;
 }
 
@@ -654,6 +672,7 @@ function resetListSession(s: DetailState): void {
   s.separate = null;
   s.limitPerAddon = false;
   s.sourceSearch = EMPTY_SOURCE_SEARCH;
+  s.compatibleOnly = false;
   s.quickFilters = NO_QUICK_FILTERS;
   s.quickMenu = null;
   s.showFiltered = false;
@@ -710,13 +729,16 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   // Wake an explicit preload request without completing the listing or cancelling other providers.
   let notify: ((reply: WatchedReply) => void) | undefined;
   let match: StreamGroup | undefined;
+  const nextReplies = new Map<string, StreamGroup>();
   let finish: ((groups: StreamGroup[]) => void) | undefined;
   const advance = () => {
     if (!match || !finish || !watched || owner.openEpisode !== episode || controller.signal.aborted ||
         !current() || !order.current()) return;
     const row = nextStream([match], watched(), episode);
     if (!row?.url || declaresProtection(row) || !current() || !order.current()) return;
-    finish([match]);
+    // Only the watched installation can start playback. Keep other replies already in
+    // hand for manual selection, without waiting for the remaining providers.
+    finish(order.addons.flatMap(addon => nextReplies.get(addon.transportUrl) ?? []));
     controller.abort();
   };
   // The desktop server can finish starting between two replies. Retain the first manual
@@ -790,7 +812,9 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
       return;
     }
     if (watched) {
-      if (request.watchedInstallation?.(group.transportUrl)) {
+      if (!request.watchedInstallation) return;
+      nextReplies.set(group.transportUrl, group);
+      if (request.watchedInstallation(group.transportUrl)) {
         match = group;
         notify?.({ group, at: Date.now() });
         advance();
@@ -867,7 +891,8 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   state.listingCurrent = accepted ? request.current : undefined;
   state.streamsLoading = false;
   if (preview) renderProviderUpdate();
-  else render();
+  // The first Next listing is drawn by playEpisodeById after dispatching the watched row.
+  else if (!accepted || !watched || refind) render();
   return accepted;
 }
 
@@ -1035,6 +1060,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   if (owner.backups || hostEl?.querySelector('[data-action="toggle-sources"]')) {
     owner.backups = undefined;
     hostEl?.querySelector(".hero-actions")?.remove();
+    hostEl?.querySelector("[data-watch-reason]")?.remove();
   }
   owner.renderedSources = undefined;
   hostEl?.querySelector("[data-provider-issues]")?.remove();
@@ -1162,6 +1188,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   // A queued Watch from the previous title must never use its replacement's viewing mode.
   if (hit.action === "play-best" && !hostEl?.contains(hit.node)) return true;
   if (hit.action === "chart-status") return true;
+  if (hit.action === "source-compatible" && !hostEl?.contains(hit.node)) return true;
   if ((hit.action === "open-episode" || hit.action === "select-season") &&
       hit.node.matches?.(".episode, .btn-primary, .chip") && !hostEl?.contains(hit.node)) return true;
   if (hit.action === "confirm-torrent-file" || hit.action === "choose-movie-file") {
@@ -1193,6 +1220,8 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   switch (hit.action) {
     case "private-playback":
       setPrivatePlayback(state, !state.privatePlayback);
+      // Only an explicit cancellation should reveal earlier activity again.
+      if (!state.privatePlayback) paintObservedStarts(state, observedStarts(state), true);
       announceOnPage(state.privatePlayback ? PRIVATE_NOTE : "Private playback off.");
       return true;
     case "retry-provider":
@@ -1331,7 +1360,16 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       render();
       hostEl?.querySelector<HTMLInputElement>(".source-query")?.focus({ preventScroll: true });
       return true;
+    case "source-compatible": {
+      if (!state.renderedSources) return true;
+      state.compatibleOnly = !state.compatibleOnly;
+      state.sourcePage = new SourcePage();
+      renderFocusing({ action: "source-compatible" });
+      if (!tvFocusOn()) hostEl?.querySelector<HTMLElement>('[data-action="source-compatible"]')?.focus({ preventScroll: true });
+      return true;
+    }
     case "quick-reset":
+      state.compatibleOnly = false;
       state.sourceSearch = EMPTY_SOURCE_SEARCH;
       state.quickFilters = NO_QUICK_FILTERS;
       state.quickMenu = null;
@@ -1412,6 +1450,7 @@ function render(focus?: DetailState["renderedFocus"]): void {
   state.renderedVariants = undefined;
   state.renderedFocus = focus;
   renderedReleases = releases();
+  state.explanations = new WeakMap();
   document.title = `${state.meta.name} · VortX`;
   if (isSeries(state.type)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
@@ -1462,7 +1501,9 @@ function offerBadges(host: HTMLElement): void {
 /** Count only playable sources. Neither the query nor "Show anyway" changes Watch. */
 function titleSources() {
   const effects = { before: 0, after: 0, quality: 0, size: 0, audio: 0 };
-  const filtered = filteredGroups(effects);
+  const rejected = state?.showFiltered ? new WeakMap<Stream, string>() : undefined;
+  if (state) state.exclusions = rejected;
+  const filtered = filteredGroups(effects, rejected);
   const groups = state?.pickerOpen || state?.sourceListMode
     ? rankForList(filtered, shownReleases()) : playableGroups(filtered);
   const local = sourcePreferences();
@@ -1758,6 +1799,7 @@ function setPrivatePlayback(owner: DetailState, enabled: boolean, blocked = fals
   if (owner !== state || !hostEl) return;
   const held = owner.privatePlayback?.position;
   owner.privatePlayback = enabled ? owner.privatePlayback ?? {} : undefined;
+  if (enabled) paintObservedStarts(owner, undefined, true);
   if (held !== undefined && !enabled) refreshPrimaryWords();
   if (!enabled) clearPageStatus();
   const button = hostEl.querySelector<HTMLElement>('[data-action="private-playback"]');
@@ -1790,7 +1832,7 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
       ? "Checking backups…" : retry ? "No extra sources · Retry backups" : "Show all · Check backups"}</button>${extraActions}`;
   }
   const shownCount = streamCount(groups);
-  const top = watchPick(groups, shownReleases());
+  const top = state.watchSource = watchPick(groups, shownReleases());
   if (!top && shownCount) {
     return `<div class="hero-actions">
       <button class="btn-primary" data-action="toggle-sources">${icon("sources")}<span>${
@@ -1812,6 +1854,7 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
       ${extraActions}</div>`;
   }
 
+  const why = explainChoice(state, top);
   const words = primaryWords(top);
   const spoken = words.spoken ? ` aria-label="${escapeHtml(words.spoken)}"` : "";
   return `<div class="hero-actions">
@@ -1821,7 +1864,8 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
       state.sourceListMode ? "Hide sources" : `Sources · ${shownCount}`
     }</span></button>
     <button class="chip" data-action="refresh-sources" ${state.streamsLoading ? "disabled" : ""}>Refresh sources</button>
-    ${extraActions}</div>`;
+    ${extraActions}</div>
+    <p class="source-guidance" data-watch-reason>${escapeHtml(why)}</p>`;
 }
 
 /** Play's words for the source `top`: a link's time ("Play from 1:30", with a fuller spoken form), else the saved
@@ -1968,7 +2012,7 @@ function qualityPicker(groups: RankedGroup[]): string {
         (v, i) =>
           `<button class="quality-variant" data-action="play-variant" data-tier="${escapeHtml(
             state!.pickerTier as string,
-          )}" data-index="${i}">${escapeHtml(v.label)}</button>`,
+          )}" data-index="${i}">${escapeHtml(v.label)}<span class="source-guidance">${escapeHtml(explainChoice(state!, v.stream))}</span></button>`,
       )
       .join("");
     return `<div class="quality-panel">${back}<div class="quality-variants">${opts}</div></div>`;
@@ -1997,11 +2041,12 @@ function sourceList(filtered: RankedGroup[]): string {
   const settings = getSettings();
   const snapshot: SourceListSnapshot = {
     routePages: [],
+    releaseRows: new Map(),
     moves: [],
     rules: sourceRules(settings),
     listed,
     visible: [],
-    kept: state.showFiltered ? new Set(filteredGroups().flatMap((g) => g.streams)) : null,
+    kept: state.showFiltered ? new Set(filtered.flatMap((g) => g.streams)) : null,
     hidden: total - savedCount,
   };
   state.renderedSources = snapshot;
@@ -2165,7 +2210,7 @@ function manualSourceRows(owner: DetailState, all: SourceRow[], sort: SourceSort
 function sourceResults(snapshot: SourceListSnapshot, focused?: Stream): { count: string; html: string } {
   if (!state) return { count: "", html: "" };
   const settings = getSettings();
-  const listed = searchSourceGroups(snapshot.listed, state.sourceSearch);
+  const listed = byFormat(searchSourceGroups(snapshot.listed, state.sourceSearch), state.compatibleOnly);
   const index = new SourceQuickFilterIndex(listed);
   const shown = index.matchingGroups(state.quickFilters);
   // An add-on the list filters leave empty drops out of the chips, unless it is the one chosen.
@@ -2207,20 +2252,23 @@ function sourceResults(snapshot: SourceListSnapshot, focused?: Stream): { count:
   const revealed = preview ? expanded.rows.filter(row => !preview.has(row)).length : 0;
   const extra = all.length - top.length - rest.length - revealed;
   const tools = sourceTools({ sort: split?.links ?? sort, otherSort: split?.others, extra, limited,
-    filters: state.quickFilters, menu: state.quickMenu, index: scoped });
+    filters: state.quickFilters, menu: state.quickMenu, index: scoped, compatibleOnly: state.compatibleOnly });
   // While hidden sources are shown, each one says so; the rest of the list is what the filters keep.
   const kept = snapshot.kept;
   const paint = rowBadges(state, snapshot, settings);
   const marks = state.marks?.choices() ?? null;
   const owner = state;
   const language = rowViewerLanguage(settings.audioLang ?? "");
+  const log = observedStarts(owner);
+  const guard = sourcePreferences().guardAutoQuality;
   snapshot.preview = undefined;
-  const draw = ({ group, stream, index: at }: SourceRow, choices: string[] | null, alternative = 0) => {
+  const draw = ({ group, stream, index: at }: SourceRow, choices: string[] | null, starts: typeof log, alternative = 0) => {
     const filtered = kept !== null && !kept.has(stream);
     const facts = presentation(owner, stream, language);
     if (!filtered) snapshot.preview ??= facts.row;
-    return streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint,
-      choices ? personalBadges(choices, facts.row) : "", alternative);
+    return streamRow(owner, snapshot, group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint,
+      choices ? personalBadges(choices, facts.row) : "", alternative,
+      explainChoice(owner, stream, settings, guard), observedLabel(starts, owner, group.base, stream));
   };
   const episode = owner.openEpisode;
   const oneVideo = owner.meta && !isSchedule(owner.meta) && (torrentMovie(owner) ||
@@ -2255,12 +2303,13 @@ function sourceResults(snapshot: SourceListSnapshot, focused?: Stream): { count:
   }
 
   snapshot.routePages = [];
+  snapshot.releaseRows.clear();
   snapshot.openRoute = undefined;
   const rows = bundles.map(({ first, alternatives, otherPages, position: i }) => {
     const position = page.first - 1 + i;
     const heading = split && (i === 0 || i === expanded.boundary)
       ? `<h3 class="quality-eyebrow">${i < expanded.boundary ? "Links matching the Instant filter" : "Torrents and other sources"}</h3>` : "";
-    const primary = heading + draw(first, marks);
+    const primary = heading + draw(first, marks, log);
     const footer = footers.get(i) ?? "";
     const count = alternatives.length + otherPages.length;
     if (!count) return primary + footer;
@@ -2270,23 +2319,26 @@ function sourceResults(snapshot: SourceListSnapshot, focused?: Stream): { count:
       const routes = paginateSourceRows(otherPages, requested);
       // The viewer can revoke personal marks while this disclosure stays mounted.
       const currentMarks = owner.marks?.choices() ?? null;
+      const currentStarts = observedStarts(owner);
       const move = (page: number, label: string) => page < 0 || page >= routes.pageCount ? "" :
         `<button class="chip" data-action="source-route-page" aria-controls="${id}" data-page="${page}">${label}</button>`;
       return `<div class="source-filter">${move(routes.page - 1, "Previous routes")}
         <span class="muted small">From other pages · ${routes.first}–${routes.last} of ${routes.total}</span>
         ${move(routes.page + 1, "Next routes")}</div>` +
-        routes.rows.map((row, n) => draw(row, currentMarks, alternatives.length + routes.first + n)).join("");
+        routes.rows.map((row, n) => draw(row, currentMarks, currentStarts, alternatives.length + routes.first + n)).join("");
     };
     const overflow = otherPages.length
       ? `<div class="streams route-page" data-index="${snapshot.routePages.push(routePage) - 1}"></div>` : "";
     return primary + `<div class="source-filter"><button class="chip" data-action="source-alternatives" data-count="${count}"
       aria-expanded="false" aria-controls="${id}">${alternativesLabel(count, false)}</button></div>
       <div class="streams" id="${id}" role="group" aria-label="Alternatives for this file" hidden>
-        ${alternatives.map((row, n) => draw(row, marks, n + 1)).join("")}${overflow}
+        ${alternatives.map((row, n) => draw(row, marks, log, n + 1)).join("")}${overflow}
       </div>` + footer;
   }).join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
-  const empty = page.rows.length ? "" : state.sourceSearch.terms.length
+  const empty = page.rows.length ? "" : state.compatibleOnly
+    ? '<p class="muted small source-empty">No likely compatible sources match. Show all formats or change your other filters.</p>'
+    : state.sourceSearch.terms.length
     ? `<p class="muted small source-empty">No sources match. Clear search or change the list filters.</p>`
     : narrowed ? `<p class="muted small source-empty">No sources match these list filters. Choose All or Reset list filters.</p>` : "";
   const back = expanded.rows.length > 6 || expanded.controls.size
@@ -2305,7 +2357,7 @@ function sourceResults(snapshot: SourceListSnapshot, focused?: Stream): { count:
   const total = streamCount(snapshot.listed);
   return {
     count: `${page.total + revealed} of ${total} ${total === 1 ? "source" : "sources"}`,
-    html: `${filterBar}${tools}${hidden}${back}<div class="streams">${rows}</div>${empty}${pageNav}`,
+    html: `${filterBar}${tools}<p class="source-guidance">Add-ons with matches · ${chips.filter(g => g.streams.length).length} of ${listed.length}. Format estimates use reported details. Watch and Quality are unchanged.</p>${hidden}${back}<div class="streams">${rows}</div>${empty}${pageNav}`,
   };
 }
 
@@ -2336,6 +2388,76 @@ function torrentMovie(owner: DetailState | null) {
     ? owner.meta : undefined;
 }
 
+function explainChoice(owner: DetailState, stream: Stream, settings = getSettings(),
+  guarded = sourcePreferences().guardAutoQuality, top = owner.watchSource, memory = shownReleases()): string {
+  if (concealStarts(owner)) memory = EMPTY_RELEASES;
+  const drawn = memory === renderedReleases && top === owner.watchSource ? owner.explanations : undefined;
+  const stored = drawn?.get(stream);
+  if (stored) return stored;
+  const early = !!top && !!owner.previewBase &&
+    owner.groups.some(group => group.transportUrl === owner.previewBase && group.streams.includes(top));
+  const reason = sourceExplanation(stream, top, settings, memory, declaresProtection(stream),
+    guarded, owner.exclusions?.get(stream), early, owner.shortlists.get(stream));
+  drawn?.set(stream, reason);
+  return reason;
+}
+
+function videoKey(owner: DetailState): string {
+  return JSON.stringify([owner.type, owner.id, owner.openEpisode?.id]);
+}
+
+function concealStarts(owner: DetailState): boolean {
+  return !!owner.privatePlayback ||
+    (owner.privatePlayToken !== undefined && owner.privatePlayToken === currentPlayToken() && isPlayerOpen());
+}
+
+function observedStarts(owner: DetailState) {
+  if (concealStarts(owner) || !owner.meta || owner.meta.id !== owner.id ||
+      owner.meta.type !== owner.type || isSchedule(owner.meta) ||
+      !(owner.type === "movie" || (owner.type === "series" && owner.openEpisode && !owner.liveEpisodes.has(owner.openEpisode)))) return;
+  return owner.starts?.();
+}
+
+function observedLabel(log: ReturnType<typeof observedStarts>, owner: DetailState, base: string, row: Stream): string {
+  if (!log || hasArchive(row) || declaresProtection(row)) return "";
+  return log.label(startKey(videoKey(owner), base, row));
+}
+
+// Update only the visible evidence. A player event must never reorder a mounted
+// list, redraw its controls or rerun Watch while the viewer is choosing a file.
+function observeStart(owner: DetailState, row: Stream, outcome: StartResult): void {
+  if (!owner.sourcesCurrent?.() || !owner.listingCurrent?.() || owner.streamsLoading || declaresProtection(row)) return;
+  const log = observedStarts(owner);
+  if (!log) return;
+  const providers = owner.groups.filter(group => group.streams.includes(row));
+  if (providers.length !== 1) return;
+  const video = videoKey(owner);
+  log.record(startKey(video, providers[0].transportUrl, row), outcome);
+  paintObservedStarts(owner, log);
+}
+
+function paintObservedStarts(owner: DetailState, log: ReturnType<typeof observedStarts>, privacyChanged = false) {
+  if (privacyChanged) {
+    for (const button of hostEl?.querySelectorAll?.<HTMLElement>('[data-action="play-variant"]') ?? []) {
+      const stream = owner.renderedVariants?.[Number(button.dataset.index)];
+      const reason = button.querySelector(".source-guidance");
+      if (stream && reason) reason.textContent = explainChoice(owner, stream);
+    }
+  }
+  for (const button of hostEl?.querySelectorAll?.<HTMLElement>('.source-results [data-action="play-stream"]') ?? []) {
+    const group = owner.renderedSources?.visible[Number(button.dataset.group)];
+    const stream = group?.streams[Number(button.dataset.index)];
+    const status = button.querySelector<HTMLElement>("[data-source-start]");
+    if (!status) continue;
+    if (privacyChanged) owner.renderedSources?.releaseRows.get(button.dataset.group + "-" + button.dataset.index)?.(button);
+    const old = status.textContent;
+    const label = button.getAttribute("aria-label") ?? "";
+    const base = old && label.endsWith(", " + old) ? label.slice(0, -old.length - 2) : label;
+    const result = status.textContent = log && group && stream ? observedLabel(log, owner, group.base, stream) : "";
+    button.setAttribute("aria-label", base + (result ? ", " + result : ""));
+  }
+}
+
 // Cache only within this Detail. Sorting, previews and the playing source share the same parse.
 function presentation(owner: DetailState, stream: Stream, language: string) {
   const prior = owner.presentations.get(stream);
@@ -2350,17 +2472,19 @@ function presentation(owner: DetailState, stream: Stream, language: string) {
  *  Streams settings would hide it, then range and audio (or a plain junk word), a quiet facts line, and the
  *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
  *  facts line already say something; its spoken label stays complete. */
-function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, index: number, slot: number, hiddenByFilter = false, compact = false,
-  paint: RowBadges | null = null, personal = "", alternative = 0): string {
+function streamRow(owner: DetailState, snapshot: SourceListSnapshot, group: RankedGroup, stream: Stream, facts: SourceRowFacts, index: number, slot: number, hiddenByFilter = false, compact = false,
+  paint: RowBadges | null = null, personal = "", alternative = 0, reason = "", result = ""): string {
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
   const link = facts.linkLabel ? `<span class="qtag">${escapeHtml(facts.linkLabel)}</span>` : "";
   // What this browser remembers about a usenet link: "Unavailable" (listed last) or "Played fine".
-  const releaseText = releaseLabel(stream, shownReleases());
-  const release = releaseText
+  const prior = declaresProtection(stream) ? null : releaseLabel(stream, shownReleases());
+  let releaseText = concealStarts(owner) ? null : prior;
+  const releaseTag = () => releaseText
     ? `<span class="qtag qtag-${releaseText === "Unavailable" ? "dead" : "played"}">${escapeHtml(releaseText)}</span>`
     : "";
+  let release = releaseTag();
   const filtered = hiddenByFilter ? `<span class="qtag qtag-filtered">Filtered</span>` : "";
   const pills = facts.pills.map((pill) => `<span class="qtag">${escapeHtml(pill)}</span>`).join("");
   const factsLine = facts.factsLine ? `<span class="stream-facts">${escapeHtml(facts.factsLine)}</span>` : "";
@@ -2373,29 +2497,47 @@ function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, in
   const name = label && !brief ? `<div class="stream-name">${escapeHtml(label)}</div>` : "";
   const desc = description && !brief ? `<div class="stream-desc">${escapeHtml(description)}</div>` : "";
   const prefix = alternative ? `Alternative ${alternative}` : "";
-  const spoken = (art?: ReturnType<typeof sourceBadgeRow>) => (prefix ? prefix + ", " : "") +
-    spokenStreamRow(group.addon, !!torrentBadge, facts, releaseText, hiddenByFilter, label, description, art);
+  const spoken = (art?: ReturnType<typeof sourceBadgeRow>, status = result) => (prefix ? prefix + ", " : "") +
+    spokenStreamRow(group.addon, !!torrentBadge, facts, releaseText, hiddenByFilter, label, description, art) +
+    ", " + reason + (status ? ", " + status : "");
   const key = `${slot}-${index}`;
   const markId = "source-marks-" + key;
   const marks = personal ? `<span class="sb-style" id="${markId}" data-row-marks>${personal}</span>` : "";
   const details = (art: ReturnType<typeof sourceBadgeRow> | undefined, decorations: string) => `
         <span class="stream-meta">${prefix ? `<span class="qtag">${prefix}</span>` : ""}${art?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}${decorations}</span>
-        ${art?.factsLine ?? factsLine}${name}${desc}`;
-  paint?.later?.(key, (button, palette) => {
+        ${art?.factsLine ?? factsLine}${name}${desc}
+        <span class="source-guidance">${escapeHtml(reason)}</span>`;
+  let currentPalette = paint?.now;
+  const repaint = (button: HTMLElement) => {
     const text = button.querySelector(".stream-text");
     if (!text || button.dataset.base !== group.base) return;
-    const art = draw(palette);
+    const art = currentPalette || paint?.pack ? draw(currentPalette) : undefined;
     // Move only the existing mark node. A removed description must never be recreated.
     const markNode = text.querySelector("[data-row-marks]");
+    const evidence = text.querySelector("[data-source-start]");
     text.innerHTML = details(art, "");
+    if (evidence) text.appendChild(evidence);
     if (markNode) text.querySelector(".stream-meta")?.appendChild(markNode);
-    text.classList.add("sb-row");
-    button.setAttribute("aria-label", spoken(art));
+    text.classList.toggle("sb-row", !!art);
+    button.setAttribute("aria-label", spoken(art, evidence?.textContent ?? ""));
+  };
+  // Keep the exact row, keyboard focus and personal marks mounted. The delayed
+  // artwork pass must reuse the current visibility, even on a private start.
+  if (prior) snapshot.releaseRows.set(key, button => {
+    releaseText = concealStarts(owner) ? null : prior;
+    release = releaseTag();
+    reason = explainChoice(owner, stream);
+    repaint(button);
+  });
+  paint?.later?.(key, (button, palette) => {
+    currentPalette = palette;
+    repaint(button);
   });
   return `
     <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${escapeHtml(spoken(drawn))}"${alternative ? ' data-alternative="true" disabled' : ""}${personal ? ` aria-describedby="${markId}"` : ""}>
       <span class="stream-icon">${icon("play")}</span>
       <span class="stream-text${drawn ? " sb-row" : ""}">${details(drawn, marks)}
+        <span class="source-start" data-source-start>${escapeHtml(result)}</span>
       </span>
     </button>`;
 }
@@ -2852,6 +2994,16 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
       now.nativeBinding === nativeBinding && now.badgeAccount === badgeAccount &&
       !now.restricted && !!now.kids === !!kids;
   };
+  // Settings can change while a previously drawn Watch button still has focus.
+  // Capture the actual press so opening the player menu never explains its old winner.
+  const pressReason = owner && !kids && choice === "best"
+    ? sourceExplanation(stream, stream, getSettings(), shownReleases(), false, false, undefined,
+      !!owner.previewBase && owner.groups.some(group => group.transportUrl === owner.previewBase && group.streams.includes(stream)),
+      owner.shortlists.get(stream))
+    : undefined;
+  const selectionReason = (row: Stream) => row !== stream ? "Matching backup" :
+    choice === "viewer" ? "Your choice" : choice === "binge" ? "Next episode match" :
+      choice === "refound" ? "Refreshed matching release" : "";
   function browser(session: () => number, watchedSource: (() => WatchedSource | null) | null,
     playing: (url: string) => Stream | undefined): PlayerBrowse | undefined {
     const item = owner?.meta;
@@ -2860,8 +3012,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
     const current = () => session() === currentPlayToken() && ownsSelection() && ownsProfile() && owner.meta === item &&
       owner.groups === groupsAtPlay && !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() && !owner.streamsLoading;
     const episodes = () => current() && episode ? (item.videos ?? []).filter(v => !owner.liveEpisodes.has(v)) : [];
-    const listed = (snapshot = releases()) => {
-      return displayedGroups(snapshot, owner.sourceSearch).filter(g => owner.sourceFilter === null || owner.sourceFilter === g.base);
+    const listed = (snapshot: ReleaseSnapshot, compatibleOnly: boolean) => {
+      return displayedGroups(snapshot, owner.sourceSearch, undefined, compatibleOnly).filter(g => owner.sourceFilter === null || owner.sourceFilter === g.base);
     };
     return {
       item, episode, current, episodes, spoilerSafe: getSettings().spoilerSafe !== false,
@@ -2883,23 +3035,35 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
         const admitted = () => (!stillPlaying || stillPlaying()) && ownsProfile();
         void playEpisodeById(video, owner, session(), admitted, watchedSource, true);
       },
-      sources: address => {
+      compatibleOnly: !!owner.compatibleOnly,
+      sources: (address, compatibleOnly = !!owner.compatibleOnly) => {
         if (!current()) return [];
         const selected = address ? playing(address) : stream;
         const allowed = (row: Stream) => isPlayable(row) && !declaresProtection(row) && !hasArchive(row);
         const snapshot = releases();
-        const sort = owner.sourceSort ?? sourceSortOf(getSettings().defaultSourceSort) ?? "addon";
-        const all = sourceRows(listed(snapshot)).filter(({ stream }) => allowed(stream));
+        const settings = getSettings(), guarded = sourcePreferences().guardAutoQuality;
+        const top = watchPick(playableGroups(filteredGroups(), snapshot), snapshot);
+        const sort = owner.sourceSort ?? sourceSortOf(settings.defaultSourceSort) ?? "addon";
+        const groups = listed(snapshot, compatibleOnly);
+        const slots = new Map(groups.map((group, index) => [group, index]));
+        const all = sourceRows(groups).filter(({ stream }) => allowed(stream));
         const [first, second] = manualSourceRows(owner, all, sort, snapshot);
         return first.concat(second).map(({ group, stream: row }) => {
           const route = row.url, hash = row.infoHash, index = row.fileIdx;
           return {
             addon: group.addon, stream: row, current: row === selected, release: releaseLabel(row, snapshot),
+            providerSlot: slots.get(group),
             facts: () => presentation(owner, row, rowViewerLanguage(getSettings().audioLang ?? "")).row,
+            explain: () => current() ? [
+              row === selected && selectionReason(row),
+              row === selected && row === stream && pressReason ? pressReason :
+                explainChoice(owner, row, settings, guarded, top, snapshot),
+              observedLabel(observedStarts(owner), owner, group.base, row),
+            ].filter(Boolean).join(" · ") : "",
             select: (position: number) => {
               if (row === selected || !current() || !Number.isFinite(position) || position < 0 ||
                   row.url !== route || row.infoHash !== hash || row.fileIdx !== index || !allowed(row) ||
-                  !listed().some(g => g.base === group.base && g.streams.includes(row))) return false;
+                  !listed(releases(), compatibleOnly).some(g => g.base === group.base && g.streams.includes(row))) return false;
               // A torrent can require an explicit file choice on the title page. Keep its existing verifier.
               if (isTorrent(row)) {
                 closePlayer();
@@ -2925,6 +3089,10 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
         isSchedule(stream as Parameters<typeof isSchedule>[0]),
       privatePlayback,
       browse: browser(() => token, null, () => stream),
+      onSourceStart: owner && !kids && checkedFile && checkedFile.index === stream.fileIdx ? outcome => {
+        if (ownsSelection() && ownsProfile() && owner.groups === groupsAtPlay && token === currentPlayToken() &&
+            stream.fileIdx === checkedFile.index && stream.infoHash === file.infoHash) observeStart(owner, stream, outcome);
+      } : undefined,
       checkedFile,
       canControl: () => ownsSelection() && ownsProfile() && currentPlayToken() === token,
       startSeconds: how === "viewer" ? selectedPosition ?? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
@@ -2964,6 +3132,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
   // Keep the chosen row first. When several add-ons list the same URL, only the first admitted fallback
   // for that URL supplies its facts and identity, and it is tried only once.
   const byUrl = new Map<string, Stream>([[stream.url, stream]]);
+  const playerFacts = new WeakMap<Stream, SourceRowFacts>();
   // A same-episode mirror requires a file hash and index. Ordinary web links have neither.
   if (anchor && !isUsenetDirect(stream) && stream.infoHash && Number.isSafeInteger(stream.fileIdx)) {
     const memory = releases(), settings = getSettings();
@@ -2999,7 +3168,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
       if (count.get(url) !== 1 || from.url !== url) return null;
       const max = Math.min(picture, resolutionOf(from) ?? 0);
       const size = sizeForSort(from);
-      const visible = displayedGroups(snapshot, owner.sourceSearch)
+      const visible = displayedGroups(snapshot, owner.sourceSearch, undefined, false)
         .find(group => anchor.installedAt(group.base) && (!owner.sourceFilter || owner.sourceFilter === group.base));
       if (!visible) return null;
       const allowed = new Set(filteredGroups().flatMap(group => group.streams));
@@ -3188,11 +3357,15 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
       const available = () => current() && sourcesCurrent(owner) && owner.groups === groupsAtPlay &&
         !owner.streamsLoading && !!owner.listingCurrent?.();
       if (token !== currentPlayToken() || !available()) return false;
-      const visible = displayedGroups(releases(), owner.sourceSearch);
-      if (!visible.some(g => g.streams.length > 0 && (owner.sourceFilter === null || g.base === owner.sourceFilter))) return false;
+      const snapshot = releases();
+      const hasRows = (only: boolean) => displayedGroups(snapshot, owner.sourceSearch, undefined, only)
+        .some(g => g.streams.length > 0 && (owner.sourceFilter === null || g.base === owner.sourceFilter));
+      const compatible = !!owner.compatibleOnly && hasRows(true);
+      if (!compatible && !hasRows(false)) return false;
       closePlayer();
       if (!available()) return false;
       if (privatePlayback) owner.privatePlayback = { position };
+      owner.compatibleOnly = compatible;
       owner.pickerOpen = false;
       owner.sourceListMode = "viewer";
       renderFocusing({ action: "play-stream" });
@@ -3211,7 +3384,13 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
     sourcePresentation: owner && !kids ? url => {
       const selected = byUrl.get(url);
       if (!selected || !sourcesCurrent(owner) || !current() || (getSettings().audioLang ?? "") !== audio) return null;
-      return presentation(owner, selected, rowViewerLanguage(audio)).row;
+      const known = playerFacts.get(selected);
+      if (known) return known;
+      const facts = { ...presentation(owner, selected, rowViewerLanguage(audio)).row,
+        reason: [selectionReason(selected), selected === stream && pressReason ? pressReason : explainChoice(owner, selected)]
+          .filter(Boolean).join(" · ") };
+      playerFacts.set(selected, facts);
+      return facts;
     } : undefined,
     continuity: owner ? {
       current, minimumHeight: minimum?.height ?? null, minimumFloor: minimum?.floor ?? null,
@@ -3293,9 +3472,15 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
       if (!privatePlayback && owner?.mix && how === "viewer" && episode?.id === owner.mix.videoId && played && outcome.kind === "played") {
         owner.mix.played();
       }
-      rememberSourceOutcome(played, outcome);
+      // A playlist or segment error describes this attempt, not the long-term health of a Usenet link.
+      if (outcome.kind === "played" || !outcome.hls) rememberSourceOutcome(played, outcome);
       if (outcome.kind === "failed") { if (!recovery) watched = null; }
       else if (played && outcome.width && outcome.height) watched = reanchor(identity, outcome.width, outcome.height, watched);
+      if (owner && !kids && !liveProgramme && played && played.url === url && owner.groups === groupsAtPlay) {
+        const result = outcome.kind === "played" ? "started" : outcome.code === 2 ? "network" :
+          outcome.code === 3 ? "decode" : outcome.code === 4 ? "load" : null;
+        if (result) observeStart(owner, played, result);
+      }
     },
     startSeconds,
   });
@@ -3391,7 +3576,11 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
     if (state !== owner || owner.preparing?.promise !== lookup) return null;
     owner.preparing = null;
     if (!current() || !request.current()) return null;
-    if (groups?.some((group) => group.streams.length > 0)) owner.prepared = { episodeId: next.id, groups, at: Date.now(), request };
+    // A joined lookup is the incoming episode's ordinary read, even if empty. Only
+    // background preparation discards an empty reply so a later ask can try again.
+    if (groups && (owner.openEpisode === next || groups.some(group => group.streams.length > 0))) {
+      owner.prepared = { episodeId: next.id, groups, at: Date.now(), request };
+    }
     return groups;
   };
   lookup = request.promise.then(settle, () => settle(null));
@@ -3416,7 +3605,6 @@ function usePreparedStreams(owner: DetailState, episodeId: string): boolean {
   owner.backups = ready.request.more;
   owner.streamsLoading = false;
   owner.sourcePage = new SourcePage();
-  render();
   return true;
 }
 
@@ -3446,7 +3634,7 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
     await lookup.promise;
   }
   if (!active()) return false;
-  // settle publishes a non-empty listing only after the original request passes its owner checks.
+  // A retired or failed request cannot stand in for an accepted empty listing.
   const ready = owner.prepared;
   owner.prepared = null;
   if (!ready || ready.episodeId !== episodeId || (lookup && ready.request !== lookup.request)) return refresh();
@@ -3466,14 +3654,14 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   owner.listingCurrent = ready.request.current;
   owner.backups = more;
   owner.streamsLoading = false;
-  render();
   return true;
 }
 
 function nextStream(groups: StreamGroup[], watched: WatchedSource | null, episode: Video | null): Stream | undefined {
   if (!watched || !allowAutomaticPlayback()) return undefined;
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-  return bingePick(continuityGroups(groups), watched, preferredQuality, sourceOrder, releases(), preferKeywords, episode);
+  const installed = groups.filter(group => watched.installedAt(group.transportUrl));
+  return bingePick(continuityGroups(installed), watched, preferredQuality, sourceOrder, releases(), preferKeywords, episode);
 }
 
 /** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one
@@ -3526,6 +3714,7 @@ function holdSources(owner: DetailState, unresolved: boolean | "protected" = fal
   if (streamCount(listedGroups(releases())) === 0 && !owner.liveChannel?.alternatives?.().length) return;
   owner.sourceFilter = null;
   owner.sourceSearch = EMPTY_SOURCE_SEARCH;
+  owner.compatibleOnly = false;
   owner.quickFilters = NO_QUICK_FILTERS;
   owner.quickMenu = null;
   owner.pickerOpen = false;
@@ -3637,8 +3826,17 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
     if (!await loadEpisodeStreams(owner, episode.id, current, watched ?? (() => null))) return;
   }
   // Closing or replacing the player cancels autoplay even when the episode page stayed open.
-  if (owner.openEpisode !== episode || !current()) return;
-  await playNextPick(owner, watched, current);
+  if (owner.openEpisode !== episode || !sourcesCurrent(owner)) return;
+  if (!current() || !owner.listingCurrent?.()) {
+    if (!owner.streamsLoading) render();
+    return;
+  }
+  // Dispatch the watched row before ranking the full manual list, in the same gesture on a warm hit.
+  // A refresh or a held choice has already drawn the appropriate page and focus.
+  const groups = owner.groups;
+  const starting = playNextPick(owner, watched, current);
+  if (state === owner && owner.openEpisode === episode && owner.groups === groups && !owner.bingeHeld) render();
+  await starting;
 }
 
 async function playBest(): Promise<boolean> {

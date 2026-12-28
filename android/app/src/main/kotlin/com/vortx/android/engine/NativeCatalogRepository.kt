@@ -438,6 +438,7 @@ internal class NativeCatalogRepository(
         val partyLookup: Boolean = false,
         val station: LiveStationSelection? = null,
         focus: FocusedMovieLookup? = null,
+        val advanceInstallation: SourceInstallation? = null,
     ) : SourcePreparation {
         val addons: List<VortxResourceAddon>
         val pinOrigins: Map<String, SourcePinOrigin>
@@ -597,19 +598,22 @@ internal class NativeCatalogRepository(
     }
 
     private fun sourceContext(type: MediaType, id: String, episodeId: String?, episode: Episode?, prepared: Boolean,
-                              downloadOnly: Boolean = false, station: LiveStationSelection? = null): SourceContext {
+                              downloadOnly: Boolean = false, station: LiveStationSelection? = null,
+                              advanceInstallation: SourceInstallation? = null): SourceContext {
         val session = session()
         return session.withCurrentRead { read ->
             check(sessionProvider() === session) { "Native account changed" }
             SourceContext(session, read, type, id, episodeId, episode,
-                if (prepared) "prepared-streams-${java.util.UUID.randomUUID()}" else "streams", prepared, downloadOnly, station = station)
+                if (prepared) "prepared-streams-${java.util.UUID.randomUUID()}" else "streams", prepared, downloadOnly, station = station,
+                advanceInstallation = advanceInstallation)
                 .also { check(sessionProvider() === session) { "Native account changed" } }
         }
     }
 
-    override fun openSourcePreparation(type: MediaType, id: String, episode: Episode): SourcePreparation? {
+    override fun openSourcePreparation(type: MediaType, id: String, episode: Episode,
+                                       advanceInstallation: SourceInstallation?): SourcePreparation? {
         if (type != MediaType.SERIES || episode.id.isBlank()) return null
-        return sourceContext(type, id, episode.id, episode, prepared = true)
+        return sourceContext(type, id, episode.id, episode, prepared = true, advanceInstallation = advanceInstallation)
     }
 
     /** A read-only party search gets its own slot, no indexer, server or pool. Never expose the
@@ -2105,11 +2109,12 @@ internal class NativeCatalogRepository(
         }
     }
 
-    override fun streamUpdates(type: MediaType, id: String, episodeId: String?, rememberedQuality: String?, wantedAddon: String?, forceRefresh: Boolean): Flow<StreamLoadUpdate> = flow {
+    override fun streamUpdates(type: MediaType, id: String, episodeId: String?, rememberedQuality: String?,
+                               wantedAddon: String?, forceRefresh: Boolean, advanceInstallation: SourceInstallation?): Flow<StreamLoadUpdate> = flow {
         focusedMovie.getAndSet(null)?.retire()
         // Every native load starts a new provider slot. A manual refresh has no inherited automatic
         // preference. Remembered quality stays in ranking and cannot itself authorise a pool wait.
-        sourceUpdates(sourceContext(type, id, episodeId, null, prepared = false),
+        sourceUpdates(sourceContext(type, id, episodeId, null, prepared = false, advanceInstallation = advanceInstallation),
             wantedAddon = wantedAddon.takeUnless { forceRefresh }).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 
@@ -2182,11 +2187,12 @@ internal class NativeCatalogRepository(
     /** Keep server discovery on the foreground detail path. An opaque row gets exactly the
      * same native title, owner, episode and retirement checks as an add-on source. */
     internal fun mediaServerStreams(detail: MetaDetail, episodeId: String?, wantedAddon: String? = null,
-        linked: MediaServerLookup? = null,
+        linked: MediaServerLookup? = null, advanceInstallation: SourceInstallation? = null,
         lookup: (suspend (String, Int?, Int?, String, Int?) -> List<MediaServerSelection>)? = null,
     ): Flow<StreamLoadUpdate> = flow {
         check(!detail.hasEpisodeChoices)
-        val context = sourceContext(detail.type, detail.id, episodeId, null, prepared = false)
+        val context = sourceContext(detail.type, detail.id, episodeId, null, prepared = false,
+            advanceInstallation = advanceInstallation)
         val episode = detail.serverEpisode(episodeId)
         val eligible = !parental(context.read) && detail.id.isNotBlank() && when (detail.type) {
             MediaType.MOVIE -> episodeId == null || episodeId == detail.id
@@ -2308,6 +2314,18 @@ internal class NativeCatalogRepository(
             val route = AddonUsenetStore.slot(read.owner, addon.id)
             addon.id to SourceInstallation(route, addonRoutes?.capture(route))
         }
+        // Use the same owner and opaque installation check for admission order as for row binding.
+        // A matching name, route slot or stale configuration cannot promote an unrelated provider.
+        fun retainedInstallation(addon: VortxResourceAddon): SourceInstallation? =
+            installations[addon.id]?.takeIf { original ->
+                installationOwner == read.owner && (addonRoutes == null || original.serviceRoutes?.current() == true &&
+                    serviceSlots.getValue(addon.id).serviceRoutes?.current() == true)
+            }
+        val advanceStream = context.advanceInstallation?.takeIf {
+            type == MediaType.SERIES && !episodeId.isNullOrBlank() && !parental(read)
+        }?.let { installation -> synchronized(this@NativeCatalogRepository) {
+            addons.singleOrNull { installations[it.id] === installation }?.takeIf { retainedInstallation(it) === installation }
+        } }
         val tokens = mutableMapOf<List<Any?>, String>()
         var initializedBindings = false
         var checkedSelection = false
@@ -2463,10 +2481,9 @@ internal class NativeCatalogRepository(
                     val matched = if (group.base.isBlank()) null else addons.singleOrNull { it.transportUrl == group.base }
                         ?.let { addon ->
                             val captured = serviceSlots.getValue(addon.id)
-                            val original = installations[addon.id]
-                            if (original != null && (addonRoutes == null || original.serviceRoutes?.current() == true) &&
-                                (addonRoutes == null || captured.serviceRoutes?.current() == true)) original
-                            else captured.also { if (it.serviceRoutes?.current() != false) installations[addon.id] = it }
+                            retainedInstallation(addon) ?: captured.also {
+                                if (it.serviceRoutes?.current() != false) installations[addon.id] = it
+                            }
                         }
                     val origin = if (matched != null) context.pinOrigins[group.base]
                         else group.pinOrigin ?: SourcePinOrigin.local(group.base)
@@ -2653,7 +2670,7 @@ internal class NativeCatalogRepository(
                 check(context.stationCurrent()) { "Station changed" }
                 try {
                     session.loadProviders(slot, read.owner, legs, issueInitialReceipt = linked != null,
-                        background = context.prepared, focused = focused) { update, ticket ->
+                        background = context.prepared, focused = focused, advanceStream = advanceStream) { update, ticket ->
                         synchronized(this@NativeCatalogRepository) {
                             check(!context.closed) { "Native source consumer closed" }
                             context.ticket = ticket

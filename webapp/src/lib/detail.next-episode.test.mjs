@@ -248,6 +248,51 @@ test("moving on to a prepared episode plays it at once, with no second lookup", 
   closeDetail();
 });
 
+for (const mode of ["cold", "pending", "warm"]) {
+  test(mode + " Next dispatches before ranking unrelated manual choices and keeps them available", async () => {
+    const next = "tt7:1:2";
+    let descriptions = 0, atLaunch;
+    const other = row(next, "B 2160p WEB-DL");
+    Object.defineProperty(other, "description", { get() { descriptions++; return "English"; } });
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL")), ...(id === next ? [addon("b", other)] : [])]);
+    const host = newHost();
+    try {
+      await watchEpisode(host, 1);
+      firstFrame(f, 0, 1920, 1080);
+      const play = f.played[0].options;
+      if (mode !== "cold") play.onPrepareNextEpisode();
+      if (mode === "warm") await flush();
+      descriptions = 0;
+      f.onPlay = () => { atLaunch = descriptions; };
+      play.onNextEpisode();
+      if (mode !== "warm") await flush();
+      assert.equal(f.played[1]?.url, row(next, "A 1080p WEB-DL").url);
+      assert.equal(atLaunch, 0, "unrelated descriptions belong to the manual picker");
+      await flush();
+      assert.match(host.innerHTML, /Episode 2/);
+      assert.equal(f.played[1].options.onShowSources(), true);
+      assert.deepEqual(host.querySelectorAll(".stream").map(node => node.dataset.base), ["a", "b"]);
+      assert.equal(f.calls(next), 1);
+    } finally { closeDetail(); }
+  });
+}
+
+test("a detached Detail host cannot dispatch a prepared Next", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  const host = newHost();
+  try {
+    await watchEpisode(host, 1);
+    firstFrame(f, 0, 1920, 1080);
+    const play = f.played[0].options;
+    play.onPrepareNextEpisode(); await flush();
+    host.remove();
+    play.onNextEpisode();
+    await flush();
+    assert.equal(f.played.length, 1);
+    assert.equal(f.calls("tt7:1:2"), 1);
+  } finally { closeDetail(); }
+});
+
 test("moving on while the lookup is still out waits for it rather than asking again", async () => {
   const pending = deferred();
   const f = fixture((id) => (id === "tt7:1:2" ? pending.promise : [addon("a", row(id, "A 1080p WEB-DL"))]));
@@ -276,6 +321,27 @@ for (const prepare of [false, true]) {
     pending.resolve([addon("a", row("tt7:1:2", "A 1080p WEB-DL"))]); await flush();
     assert.equal(f.played.length, 1);
     closeDetail();
+  });
+}
+
+for (const retired of [false, true]) {
+  test("a joined empty Next " + (retired ? "dies with its viewer" : "goes straight to its one fresh search"), async () => {
+    const next = "tt7:1:2", pending = deferred();
+    const f = fixture(id => id === next && f.calls(id) === 1 ? pending.promise : [addon("a", row(id, "A 1080p WEB-DL"))]);
+    try {
+      await watchEpisode(newHost(), 1);
+      firstFrame(f, 0, 1920, 1080);
+      const play = f.played[0].options;
+      play.onPrepareNextEpisode();
+      play.onNextEpisode(); await flush();
+      assert.equal(f.calls(next), 1);
+      if (retired) f.account++;
+      pending.resolve([]); await flush(); await flush();
+      assert.deepEqual(f.refreshes, retired ? [] : [next]);
+      assert.equal(f.calls(next), retired ? 1 : 2);
+      assert.equal(f.played.length, retired ? 1 : 2);
+      if (!retired) assert.equal(f.played[1].url, row(next, "A 1080p WEB-DL").url);
+    } finally { closeDetail(); }
   });
 }
 

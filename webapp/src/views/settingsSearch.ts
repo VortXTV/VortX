@@ -27,6 +27,7 @@ const aliases: Record<string, string> = {
   "badge-layout": "custom source badge editor visibility show hide reorder order presets layout preview import export json filename",
   "source-marks": "custom badges symbols star heart diamond preview rules",
   "set-skip": "seek jump seconds",
+  "set-intro-prompt": "opening earlier later lead delay offset seconds",
   "preview-permission": "scrub thumbnails storyboard trickplay seek webvtt",
   "toggle-spoiler-safe": "hide unwatched episode thumbnails titles spoilers",
   "player-controls": "player buttons toolbar order reorder layout customize customise hide show more audio subtitles speed sleep timer",
@@ -53,7 +54,7 @@ const localProfile = new Set([
   "toggle-alerts", "alert-cap", "alert-quiet", "alert-from", "alert-until",
   "playback-check", "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
   "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
-  "toggle-auto-intros", "toggle-auto-recaps", "toggle-focus-lookup",
+  "toggle-auto-intros", "toggle-auto-recaps", "set-intro-prompt", "toggle-focus-lookup",
 ]);
 const shared = new Set([
   "mdblist", "tmdb", "source-move", "toggle-addon-order", "set-safety", "hide", "require", "toggle-keyword-patterns",

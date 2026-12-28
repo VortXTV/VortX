@@ -9,6 +9,7 @@ import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.skip.AutoSkipKinds
+import com.vortx.android.skip.IntroPromptTiming
 import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.trailer.TrailerAutoplay
 import java.security.MessageDigest
@@ -265,6 +266,19 @@ class TrackPreferencesStore internal constructor(
             skipKindPrefs.edit().putStringSet(key, manual.takeIf { it.isNotEmpty() }).apply()
         }
 
+    // A separate key in the same local-only file keeps countdown opt-outs independent.
+    internal var introPromptSeconds: Int
+        get() {
+            val key = viewer?.takeIf { it == currentViewer() }?.key ?: return 0
+            return IntroPromptTiming.clamp(runCatching { skipKindPrefs.getInt("prompt.$key", 0) }.getOrDefault(0))
+        }
+        set(value) {
+            val key = viewer?.takeIf { it == currentViewer() }?.key ?: return
+            val edit = skipKindPrefs.edit()
+            if (value == 0) edit.remove("prompt.$key") else edit.putInt("prompt.$key", IntroPromptTiming.clamp(value))
+            edit.apply()
+        }
+
     // Keep sound consent and spoiler controls out of the device-wide backup. A retired screen must
     // neither read another viewer's preferences nor save its switches against a new mount.
     internal val trailerPrefs by lazy {
@@ -350,8 +364,9 @@ class TrackPreferencesStore internal constructor(
                 .remove(trackViewerKey(owner, profile)).apply()
             context.getSharedPreferences(TRAILER_AUTOPLAY_FILE, Context.MODE_PRIVATE).edit()
                 .remove(trackViewerKey(owner, profile)).apply()
+            val key = trackViewerKey(owner, profile)
             context.getSharedPreferences(AUTO_SKIP_KINDS_FILE, Context.MODE_PRIVATE).edit()
-                .remove(trackViewerKey(owner, profile)).apply()
+                .remove(key).remove("prompt.$key").apply()
         }
         const val KEY_SUB_ONLY_PREFERRED = "stremiox.tracks.subOnlyPreferred"
         const val KEY_PREFER_ADDON_SUBTITLES = "stremiox.tracks.preferAddonSubtitles"

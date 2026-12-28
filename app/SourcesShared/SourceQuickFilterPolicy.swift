@@ -81,6 +81,57 @@ enum SourceQuickFilterPolicy {
 
     enum Range: String, CaseIterable, Sendable { case dv = "DV", hdr10Plus = "HDR10+", hdr10 = "HDR10", hdr = "HDR", unknown = "Unknown" }
     enum Codec: String, CaseIterable, Sendable { case hevc = "HEVC", av1 = "AV1", h264 = "H.264", unknown = "Unknown" }
+    /// Decoder availability is a local hint for an explicitly labelled direct link.
+    /// No observation of the container, actual tracks or display is implied.
+    struct Device: Equatable, Sendable {
+        let hardware: Set<Codec>
+
+        enum Video: Equatable, Sendable {
+            case reported(Codec), unknown, unresolved
+
+            // The ordinary badge chooses one best tag. For a positive compatibility hint,
+            // reject contradictory reports, even when that badge would hide a second codec.
+            private static let reports = try! NSRegularExpression(pattern: #"""
+                (?ix) (?<![a-z0-9])
+                (?:(no|not|non|without|except|exclude[d]?|excluding|unsupported|avoid|missing|disabled)[\s._:/=-]+)?
+                (?:
+                    (hevc|[xh][\s._-]?265|hvc1|hev1)
+                  | (avc1?|[xh][\s._-]?264)
+                  | (av[\s._-]?0?1)
+                  | (vp[\s._-]?[89]|mpeg[\s._-]?[124]|vvc|[xh][\s._-]?266|divx|xvid|vc[\s._-]?1)
+                ) (?![a-z0-9])
+                (?:[\s._:/=-]+(absent|false|off|missing|unsupported|disabled|not[\s._-]+(?:supported|available)))?
+                """#)
+
+            static func report(_ stream: CoreStream, codecs: Set<Codec>) -> Self {
+                guard stream.archive == nil, stream.vortxProvider == nil, stream.ytId == nil,
+                      stream.externalUrl == nil, stream.nzbUrl == nil, stream.nzbUrls == nil,
+                      let raw = stream.url, raw.utf8.count <= 8192, let url = URL(string: raw),
+                      let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                      url.host?.isEmpty == false, url.user == nil, url.password == nil else { return .unresolved }
+                guard codecs.count == 1, let codec = codecs.first else { return .unknown }
+                var found = false
+                for case let text? in [stream.name, stream.description, stream.behaviorHints?.filename] {
+                    guard text.utf8.count <= 8192 else { return .unknown }
+                    for match in reports.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                        guard match.range(at: 1).location == NSNotFound,
+                              match.range(at: 6).location == NSNotFound else { return .unknown }
+                        let reported: Codec = match.range(at: 2).location != NSNotFound ? .hevc
+                            : match.range(at: 3).location != NSNotFound ? .h264
+                            : match.range(at: 4).location != NSNotFound ? .av1 : .unknown
+                        guard reported == codec && reported != .unknown else { return .unknown }
+                        found = true
+                    }
+                }
+                return found ? .reported(codec) : .unknown
+            }
+        }
+
+        func matches(_ video: Video) -> Bool {
+            guard case .reported(let codec) = video else { return false }
+            return hardware.contains(codec)
+        }
+    }
     /// Only the direct account search can attach a waiting observation. Missing data,
     /// recent cache hits and expired observations all leave a route visible.
     struct Swarm: Equatable, Sendable {
@@ -112,13 +163,14 @@ enum SourceQuickFilterPolicy {
         var confirmedCacheOnly = false
         var range: Range?
         var codec: Codec?
+        var device: Device?
         /// The typed source search. It is part of the list filters, so Reset clears it, and it is never
         /// remembered: a new title always opens with an empty search.
         var search: SourceSearch.Query = .empty
         var comparison: Comparison?
         var swarm = Swarm()
         var isActive: Bool { swarm.active || comparison != nil || confirmedCacheOnly || requiresReportedTags }
-        var requiresReportedTags: Bool { range != nil || codec != nil || search.isActive }
+        var requiresReportedTags: Bool { device != nil || range != nil || codec != nil || search.isActive }
         /// Editing or clearing the field leaves the current chips in place.
         func searching(_ text: String) -> Self {
             var next = self
@@ -136,6 +188,7 @@ enum SourceQuickFilterPolicy {
         fileprivate let addonIndex: Int
         fileprivate let ranges: Set<Range>
         fileprivate let codecs: Set<Codec>
+        let video: Device.Video?
         fileprivate let cacheHash: String?
         fileprivate let cacheURLs: [String]
         /// The reported tags, parsed once: they serve the chips here and the search words when a search is typed.
@@ -323,6 +376,7 @@ enum SourceQuickFilterPolicy {
                     return Row(id: id,
                         addon: group.addon, groupID: group.id, stream: stream,
                         addonIndex: index, ranges: ranges, codecs: codecs,
+                        video: includeReportedTags ? .report(stream, codecs: codecs) : nil,
                         cacheHash: stream.isUsenet ? nil : stream.infoHash?.lowercased(),
                         cacheURLs: stream.isUsenet ? stream.usenetURLs : [], tags: reported)
                 }
@@ -399,6 +453,7 @@ enum SourceQuickFilterPolicy {
                     let confirmed = row.cacheHash.map(cachedHashes.contains) == true
                         || row.cacheURLs.contains(where: cachedUsenetURLs.contains)
                     return (selection.comparison?.ids.contains(row.id) ?? true)
+                        && (selection.device?.matches(row.video ?? .unknown) ?? true)
                         && (!selection.confirmedCacheOnly || confirmed)
                         && selection.swarm.admits(row.stream, confirmed: confirmed, now: now)
                         && (selection.range.map(row.ranges.contains) ?? true)

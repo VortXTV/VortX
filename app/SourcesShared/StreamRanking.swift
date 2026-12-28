@@ -1772,6 +1772,30 @@ enum StreamRanking {
         var indexerRefused: @Sendable (CoreStream) -> Bool = { _ in false }
     }
 
+    /// Display only. Share the score predicates and the exact worker snapshot. Avoid
+    /// exposing filter terms, provider text or numeric scores in presentation strings.
+    struct ChoiceFactors {
+        let preferred, avoided, audioMatch, audioPenalty, preferredType, cacheClaim: Bool
+        let linkBoost, av1Penalty: Bool
+    }
+
+    static func choiceFactors(_ stream: CoreStream, preferences: WorkerPreferences) -> ChoiceFactors {
+        let prefs = preferences.source
+        let audio = canonicalAudioLanguagePreference(preferences.audioLanguages)
+        let text = qualityText(stream)
+        let ranked = !prefs.useAddonOrder
+        let offset = ranked ? chipScoreOffset(text, preferences: ScorePreferences(prefs)) : 0
+        let marker = cacheMarker(stream, text)
+        return ChoiceFactors(
+            preferred: offset > 0, avoided: offset < 0,
+            audioMatch: audio.contains { advertisesAudio(stream, language: $0) },
+            audioPenalty: ranked && languageScore(stream, text: text, preferredAudioLanguages: Set(audio)) < 0,
+            preferredType: ranked && prefs.typeOrder.first == sourceType(stream, text),
+            cacheClaim: stream.vortxProvider == nil && marker == true,
+            linkBoost: ranked && marker == nil && stream.url != nil && stream.infoHash == nil,
+            av1Penalty: ranked && boundedMatch(text, "av1"))
+    }
+
     /// Only for an explicit press on the displayed, already filtered winner. A pending
     /// provider must not turn a preference fallback into a one-press recommendation.
     static func canWatchWhileLoading(_ stream: CoreStream, preferences: WorkerPreferences,

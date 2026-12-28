@@ -2770,6 +2770,54 @@ test("Next gives the watched installation a slot even behind four slow providers
   assert.equal(episodePlays.length, 2);
 });
 
+test("joined empty Next sends each installation one ordinary read and one reload", async t => {
+  const play = await watchFirstEpisode();
+  const starts = [], prior = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (url.includes("/stream/") && url.endsWith(":2.json")) starts.push([new URL(url).hostname, init.cache]);
+    return prior(url, init);
+  };
+  t.after(() => { globalThis.fetch = prior; });
+  streamReply = () => Response.json({ streams: [] });
+  wait("alpha", "bravo", "charlie");
+  play.onPrepareNextEpisode();
+  await tick();
+  play.onNextEpisode();
+  await finish("bravo", "alpha", "charlie");
+  await tick();
+  assert.deepEqual(starts, ["default", "reload"].flatMap(mode =>
+    base.map(addon => [new URL(addon.transportUrl).hostname, mode])));
+  assert.equal(episodePlays.length, 1);
+  assert.match(host.innerHTML, /No playable source for the next episode/);
+  assert.equal(document.activeElement, find('[data-action="refresh-sources"]'));
+});
+
+for (const when of ["cold", "pending", "ready"]) {
+  test(when + " Next keeps earlier manual choices in saved order while another reply is outstanding", async t => {
+    document.documentElement.classList.add("tv");
+    t.after(() => document.documentElement.classList.remove("tv"));
+    const play = await watchFirstEpisode();
+    wait("alpha", "bravo", "charlie");
+    try {
+      if (when !== "cold") play.onPrepareNextEpisode();
+      if (when === "ready") await finish("bravo", "alpha");
+      assert.equal(episodePlays.length, 1);
+      play.onNextEpisode();
+      if (when !== "ready") await finish("bravo", "alpha");
+      await tick();
+      const next = episodePlays[1];
+      assert.deepEqual(next?.fallbacks, [direct("alpha", 2).url]);
+      assert.equal(next.onShowSources(), true);
+      const rows = host.querySelectorAll(".stream");
+      assert.deepEqual(rows.map(row => row.dataset.base), [A.transportUrl, B.transportUrl]);
+      await handleDetailClick(rows[1]);
+      assert.equal(episodePlays[2]?.fallbacks[0], direct("bravo", 2).url);
+    } finally { await finish("charlie"); }
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+    assert.equal(episodePlays.length, 3, "the remaining reply cannot replace a deliberate selection");
+  });
+}
+
 test("when the watched provider finishes last, Next retains the complete list in saved order", async () => {
   globalThis.episodePlays = [];
   streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });

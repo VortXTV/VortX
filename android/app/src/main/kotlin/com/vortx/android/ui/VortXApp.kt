@@ -136,6 +136,7 @@ import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.player.PlayerScreen
 import com.vortx.android.player.PrivatePlayer
 import com.vortx.android.player.PlayerSourceMenu
+import com.vortx.android.ui.components.rememberSourceGuide
 import com.vortx.android.player.PlayerBrowseHost
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.player.queue.PlaybackQueueState
@@ -1740,7 +1741,8 @@ fun VortXApp(
                     }
                     if (manualSourcePick) {
                         ManualSourcePickOverlay(
-                            sources = advanceVm.manualSourceOptions(),
+                            candidates = advanceVm.manualSourceOptions(),
+                            menu = playerSourceOptions,
                             liveBackups = backups?.takeIf { ownsReplacement() && retryPlayback !is Playback.Resolving },
                             tv = false,
                             backupCurrent = { manualSourcePick && ownsReplacement() &&
@@ -3053,7 +3055,8 @@ private fun RetryingSourceOverlay() {
 /// disabled while a pick is resolving so a double-tap cannot race two resolves.
 @Composable
 internal fun ManualSourcePickOverlay(
-    sources: List<StreamSource>,
+    candidates: List<StreamSource>,
+    menu: PlayerSourceMenu,
     liveBackups: LiveBackupMenu? = null,
     tv: Boolean = false,
     backupCurrent: () -> Boolean = { false },
@@ -3062,12 +3065,18 @@ internal fun ManualSourcePickOverlay(
     onRefind: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val groups = remember(menu, candidates) { menu.shownGroups(candidates) }
+    val revision by DebridKeys.credentialRevision.collectAsStateWithLifecycle()
+    val guide = rememberSourceGuide(menu.observations ?: menu, groups, menu.prefs, revision, menu.observations)
+    val sources = remember(guide, candidates) { candidates.filter { guide.accepts(it) } }
+    val filterFocus = remember { mutableStateOf(false) }
     val firstSourceFocus = remember { FocusRequester() }
     val closeFocus = remember { FocusRequester() }
     // Move remote focus away from the covered player. Back remains reachable while resolving,
     // and a failed resolve returns focus to the re-enabled source list on the next frame.
     LaunchedEffect(sources.firstOrNull()?.id, resolving) {
         withFrameNanos { }
+        if (filterFocus.value && !resolving) return@LaunchedEffect
         runCatching {
             if (sources.isNotEmpty() && !resolving) firstSourceFocus.requestFocus()
             else closeFocus.requestFocus()
@@ -3098,9 +3107,23 @@ internal fun ManualSourcePickOverlay(
                 fontSize = 13.sp,
             )
             LiveBackupButton(liveBackups, tv, canSwitch = { !resolving && backupCurrent() }, exit = onClose)
+            if (candidates.isNotEmpty()) {
+                Text(
+                    text = guide.button,
+                    color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.then(manualSourceControlFocus())
+                        .onFocusChanged { filterFocus.value = it.isFocused }
+                        .clickable(enabled = !resolving, onClick = guide.toggle)
+                        .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 12.dp),
+                )
+            }
             if (sources.isEmpty()) {
                 Text(
-                    text = "No sources are loaded for this title. Go back to browse the full list.",
+                    text = when {
+                        !guide.compatibleOnly -> "No sources are loaded for this title. Go back to browse the full list."
+                        guide.checking -> androidx.compose.ui.res.stringResource(com.vortx.android.R.string.source_guide_checking)
+                        else -> androidx.compose.ui.res.stringResource(com.vortx.android.R.string.source_guide_empty)
+                    },
                     color = Color.White.copy(alpha = 0.75f),
                     fontSize = 14.sp,
                     modifier = Modifier.padding(vertical = 8.dp),
@@ -3129,6 +3152,8 @@ internal fun ManualSourcePickOverlay(
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 13.sp,
                             )
+                            val reason = guide.explain(source)
+                            if (reason.isNotBlank()) Text(reason, color = Color.White, fontSize = 13.sp)
                             Text(
                                 text = source.title,
                                 color = Color.White.copy(alpha = 0.8f),

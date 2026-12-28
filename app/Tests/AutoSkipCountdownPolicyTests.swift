@@ -36,6 +36,7 @@ enum AutoSkipCountdownPolicyTests {
         staleButtonOwnershipCannotAffectAnIdenticalSegment()
         settingsMigrationPreservesExplicitOffAndDefaultsNewInstallsOn()
         kindChoicesOnlyLimitTheConfiguredDelay()
+        introTimingIsPrivateAndBounded()
 
         print("")
         if failures == 0 {
@@ -61,6 +62,55 @@ enum AutoSkipCountdownPolicyTests {
                   segment.countdownLabel(remaining: 120) == "Skip \(name) in 120s",
                   "\(name) countdown rounds up and never displays a zero-second prompt")
         }
+    }
+
+    private static func introTimingIsPrivateAndBounded() {
+        let suite = "IntroPrompt.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let viewer = UUID(), other = UUID()
+        let key = AutoSkipKinds.introKey(viewer) + ".promptOffsetSeconds"
+        func choices(_ id: UUID?) -> AutoSkipKinds { .read(profile: id, in: defaults) }
+        let baseline = choices(viewer)
+        check(IntroPromptTiming.example(-10).contains("0:20") &&
+              IntroPromptTiming.example(0).contains("appears at 0:30") &&
+              IntroPromptTiming.example(10).contains("0:40") &&
+              IntroPromptTiming.label(-1).hasPrefix("−1s") && IntroPromptTiming.label(1).hasPrefix("+1s"),
+              "the live example follows signed seconds and reset")
+        let zero = intro(start: 3, end: 20)
+        let clipped = intro(start: 25, end: 25.5)
+        let plan = SkipTimeline(segments: [zero, clipped], protectedUntil: 0)
+        check(plan.manualPrompt(at: -0.01, offset: -10, pending: false) == nil &&
+              plan.manualPrompt(at: 0, offset: -10, pending: false) == zero &&
+              plan.manualPrompt(at: .nan, offset: -10, pending: false) == nil,
+              "a lead never starts before playback or on invalid telemetry")
+        check(plan.manualPrompt(at: 25, offset: 10, pending: false) == clipped &&
+              plan.manualPrompt(at: 25.5, offset: 10, pending: false) == nil,
+              "a subsecond intro clipped by a scene keeps its whole remaining span")
+        for kind in [SkipSegment.Kind.recap, .credits, .preview] {
+            let other = SkipSegment(kind: kind, start: 20, end: 40)
+            let plan = SkipTimeline(segments: [other], protectedUntil: 0)
+            check(plan.manualPrompt(at: 19, offset: -10, pending: false) == nil &&
+                  plan.manualPrompt(at: 20, offset: 10, pending: false) == other &&
+                  plan.manualPrompt(at: 40, offset: -10, pending: false) == nil,
+                  "other cue boundaries stay unchanged for \(kind)")
+        }
+        defaults.set(-10, forKey: key)
+        let early = choices(viewer)
+        check(early != baseline && choices(other) == baseline && choices(nil) == baseline,
+              "the prompt belongs only to the current profile on this device")
+        defaults.set(Int.min, forKey: key)
+        check(choices(viewer) == early, "stored lead saturates at ten seconds")
+        defaults.set(10, forKey: key)
+        let late = choices(viewer)
+        defaults.set(Int.max, forKey: key)
+        check(choices(viewer) == late && late != early && late != baseline,
+              "stored delay saturates at ten seconds")
+        check(early.delay(for: intro(), configured: 17) == 17 &&
+              late.delay(for: intro(), configured: 17) == 17,
+              "the original countdown duration remains independent of prompt preferences")
+        defaults.set(0, forKey: key)
+        check(choices(viewer) == baseline, "reset and an unset preference behave identically")
     }
 
     private static func kindChoicesOnlyLimitTheConfiguredDelay() {

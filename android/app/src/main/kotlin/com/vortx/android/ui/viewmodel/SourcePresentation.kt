@@ -44,6 +44,9 @@ internal class SourcePresentation(
         return true
     }
 
+    /** Failure may precede the first playback receipt. It must still belong to this mount. */
+    fun failedRow(video: Playable): StreamSource? = source.takeIf { accepts(video) }
+
     fun dimensions(video: Playable, width: Int, height: Int): Boolean {
         if (width <= 0 || height <= 0 || !accepts(video)) return false
         if (progressOwner != null) return true

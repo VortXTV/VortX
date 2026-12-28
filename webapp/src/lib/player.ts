@@ -68,7 +68,7 @@ interface CWItem {
  *  (`code` is the MediaError code). Reported once per source, and only while that source is current. A file
  *  source's first frame carries its decoded picture size; an adaptive (HLS) stream's does not, since its first
  *  rung says nothing about the picture it can reach. */
-export type SourceOutcome = { kind: "played"; width?: number; height?: number } | { kind: "failed"; code: number };
+export type SourceOutcome = { kind: "played"; width?: number; height?: number } | { kind: "failed"; code: number; hls?: true };
 
 /** Everything the player needs beyond the media url, so the Detail surface can drive full-app playback:
  *  Continue Watching, subtitles, an ordered source-fallback chain (auto-advance on a decode/silent-audio
@@ -903,9 +903,10 @@ async function mountAndLoad(
       chapterCount = count;
       const timing = mountedSkipTimeline(provider, vid);
       protectedUntil = timingPending ? Infinity : timing.protectedUntil;
-      return timingPending ? timing.segments.map(segment =>
-        segment.kind === "credits" || segment.kind === "preview" ? { ...segment, manualOnly: true } : segment
-      ) : timing.segments;
+      return timingPending ? timing.segments.map(segment => {
+        if (segment.kind === "intro") return { ...segment, introLeadFloor: segment.start };
+        return segment.kind === "credits" || segment.kind === "preview" ? { ...segment, manualOnly: true } : segment;
+      }) : timing.segments;
     };
     const updateTiming = () => {
       const segments = refreshTiming?.(true);
@@ -1221,32 +1222,29 @@ async function mountAndLoad(
       instance.attachMedia(vid);
       if (capture) attachedPicture = vid.src;
       controller.setHls(instance); // wire the Quality + Audio-track menus from this source's levels
+      // Share a fixed budget across fatal network and media errors on this source.
+      // Reattachment can emit playing again without advancing a single frame.
+      let recoveries = 0, failed = false;
       instance.on(HlsCtor.Events.MEDIA_ATTACHED, () => {
-        if (ownsPlay() && hls === instance) startPlayback(vid, ownsPlay);
+        if (!failed && ownsPlay() && hls === instance) startPlayback(vid, ownsPlay);
       });
       instance.on(HlsCtor.Events.ERROR, (_evt: unknown, data: ErrorData) => {
-        if (!data.fatal || hls !== instance || !ownsPlay()) return;
+        if (!data.fatal || failed || hls !== instance || !ownsPlay()) return;
+        const choose = opts.badSourceAutoRetry?.() === false || (guard && (!guard.language || !playedHeight || !guard.automatic()));
+        const network = data.type === mod.ErrorTypes.NETWORK_ERROR;
+        const media = data.type === mod.ErrorTypes.MEDIA_ERROR;
+        if (!choose && recoveries < 2 && (network || media)) {
+          recoveries++;
+          if (network) instance.startLoad();
+          else instance.recoverMediaError();
+          return;
+        }
+        failed = true;
+        reportOutcome({ kind: "failed", code: network ? 2 : media ? 3 : 4, hls: true });
+        if (hls !== instance || !ownsPlay()) return;
         controller?.problemFailed?.();
-        if (opts.badSourceAutoRetry?.() === false) {
-          if (guard) chooseAfterFailure(guard);
-          else showError(host, "This stream could not be played. Try another source.");
-          return;
-        }
-        if (guard && (!guard.language || !playedHeight || !guard.automatic())) {
-          chooseAfterFailure(guard);
-          return;
-        }
-        switch (data.type) {
-          case mod.ErrorTypes.NETWORK_ERROR:
-            instance.startLoad();
-            break;
-          case mod.ErrorTypes.MEDIA_ERROR:
-            instance.recoverMediaError();
-            break;
-          default:
-            if (!advanceSource(host, "decode")) showError(host, "This stream could not be played. Try another source.");
-            break;
-        }
+        if (choose && guard) chooseAfterFailure(guard);
+        else if (choose || !advanceSource(host, "decode")) showError(host, "This stream could not be played. Try another source.");
       });
       return;
     }

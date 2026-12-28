@@ -631,6 +631,257 @@ async function skipViewerFixture(t) {
   return { id, profiles, slot, viewerLocal };
 }
 
+async function introPrompt(t, seconds, options = {}) {
+  const { slot } = await skipViewerFixture(t);
+  store.set(slot.key, JSON.stringify({ introPromptSeconds: seconds }));
+  const v = await playEpisode("Opening", { segments: [INTRO], ...options });
+  v.paused = false;
+  return { v, slot };
+}
+
+test("a lead offers only a manual action, then S seeks to the admitted end and the same cue stays done", async t => {
+  const { v } = await introPrompt(t, -7);
+  atCredits(v, 22.99);
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 23);
+  assert.equal($("pl-skipseg").hidden, false);
+  assert.equal($("pl-skipseg").textContent, "Skip Intro");
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  assert.equal(host.querySelector(".pl-corner").classList.contains("intro-prompt"), true);
+  playFor(6);
+  assert.equal(v.currentTime, 29);
+  press("s");
+  assert.equal(v.currentTime, INTRO.end);
+  atCredits(v, 24);
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 30);
+  playFor(6);
+  assert.equal(v.currentTime, 36);
+});
+
+test("delaying the action preserves the countdown, including its final second and TV Back", async t => {
+  const { v, slot } = await introPrompt(t, 10);
+  atCredits(v, 30);
+  assert.equal($("pl-skipseg").hidden, true);
+  assert.equal($("pl-skipseg-cancel").hidden, false);
+  assert.match($("pl-skipseg-cancel").textContent, /5s/);
+  press("s");
+  assert.equal(v.currentTime, 30);
+  playFor(4);
+  store.set(slot.key, JSON.stringify({ introPromptSeconds: 8 }));
+  storageChange(slot.key);
+  assert.match($("pl-skipseg-cancel").textContent, /1s/);
+  playFor(1);
+  assert.equal(v.currentTime, 90);
+  const next = await playEpisode("Cancel", { segments: [INTRO] });
+  atCredits(next, 30);
+  assert.equal(player.dismissPlayerSurface(), true);
+  playFor(12);
+  assert.equal(next.currentTime, 42);
+  assert.equal($("pl-skipseg").hidden, true);
+});
+
+test("an early action never starts the automatic clock early", async t => {
+  const { v } = await introPrompt(t, -10);
+  atCredits(v, 20);
+  assert.equal($("pl-skipseg").hidden, false);
+  playFor(9);
+  assert.equal(v.currentTime, 29);
+  playFor(1);
+  assert.equal($("pl-skipseg").textContent, "Skip Intro in 4s");
+  playFor(4);
+  assert.equal(v.currentTime, 90);
+});
+
+test("a positive delay leaves one visible second even on a short manual-only opening", async t => {
+  const { v } = await introPrompt(t, 10, { segments: [{ ...INTRO, end: 35, manualOnly: true }] });
+  atCredits(v, 33.49);
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 33.5);
+  assert.equal($("pl-skipseg").hidden, false);
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 35);
+});
+
+test("a lead respects zero, an adjacent recap, a preceding protected scene and a clipped end", async t => {
+  updateSettings({ autoSkipDelaySeconds: 0 });
+  const { v } = await introPrompt(t, -10, { segments: [{ ...INTRO, start: 3 }] });
+  atCredits(v, -1);
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 0);
+  assert.equal($("pl-skipseg").hidden, false);
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  player.setSkipSegments(player.currentPlayToken(), normaliseSkipTimeline([
+    { type: "recap", start: 1, end: 25 }, { type: "intro", start: 30, end: 90 },
+    { type: "post_credit", start: 26, end: 28.25 }, { type: "post_credit", start: 65.5, end: 80 },
+  ]));
+  atCredits(v, 23);
+  assert.equal($("pl-skipseg").textContent, "Skip Recap");
+  for (const position of [24.75, 25, 26, 28.24]) {
+    atCredits(v, position);
+    assert.equal($("pl-skipseg").hidden, true);
+  }
+  atCredits(v, 28.25);
+  assert.equal($("pl-skipseg").hidden, false);
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 65.5);
+});
+
+test("a lead cannot bypass the end guard on the previous segment or an ineligible opening", async t => {
+  const { v } = await introPrompt(t, -10, { segments: [{ kind: "recap", start: 2, end: 27 }, INTRO] });
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  atCredits(v, 26.75);
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 27);
+  assert.equal($("pl-skipseg").hidden, false);
+  player.setSkipSegments(player.currentPlayToken(), [{ ...INTRO, end: 31 }]);
+  atCredits(v, 28);
+  assert.equal($("pl-skipseg").hidden, true);
+});
+
+test("an early action rechecks chapter edits, seeking, stale viewers and removed sources", async t => {
+  const { v } = await introPrompt(t, -5, { segments: [] });
+  const cue = { text: "Opening", startTime: 30, endTime: 90 };
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [cue] }];
+  atCredits(v, 26);
+  const button = $("pl-skipseg");
+  assert.equal(button.hidden, false);
+  cue.endTime = 100;
+  button.click();
+  assert.equal(v.currentTime, 26);
+  atCredits(v, 27);
+  v.seeking = true;
+  button.click();
+  assert.equal(v.currentTime, 27);
+  v.seeking = false;
+  atCredits(v, 28);
+  state.viewer = "B";
+  button.click();
+  assert.equal(v.currentTime, 28);
+  state.viewer = "A";
+  const replacement = await playEpisode("Replacement");
+  button.click();
+  assert.deepEqual([v.currentTime, replacement.currentTime], [28, 600]);
+});
+
+test("the adjusted action waits through a paused seek and returns on settle or preview cancellation", async t => {
+  const { v } = await introPrompt(t, -5);
+  v.paused = true;
+  atCredits(v, 26);
+  const button = $("pl-skipseg");
+  assert.equal(button.hidden, false);
+  v.seeking = true;
+  v.dispatchEvent(new FakeEvent("seeking"));
+  assert.equal(button.hidden, true);
+  atCredits(v, 27);
+  v.seeking = false;
+  v.dispatchEvent(new FakeEvent("seeked"));
+  assert.equal(button.hidden, false);
+  movePointer("pointerdown", 45);
+  assert.equal(button.hidden, true);
+  press("s");
+  press("Escape");
+  assert.equal(button.hidden, false);
+  assert.equal(v.currentTime, 27);
+});
+
+test("the lead waits for pending story data and stays inside the final safe window", async t => {
+  const { v } = await introPrompt(t, -10, { skipTimingPending: true, segments: [] });
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [{ text: "Opening", startTime: 30, endTime: 90 }] }];
+  atCredits(v, 23);
+  assert.equal($("pl-skipseg").hidden, true);
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  player.setSkipSegments(player.currentPlayToken(), normaliseSkipTimeline({
+    post_credit: { start_ms: 25000, end_ms: 28000 },
+  }));
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 28);
+  assert.equal($("pl-skipseg").hidden, false);
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 90);
+});
+
+test("TV Up does not change the original volume shortcut after resetting the offset", async t => {
+  document.documentElement.classList.add("tv");
+  t.after(() => document.documentElement.classList.remove("tv"));
+  const { v, slot } = await introPrompt(t, 3);
+  atCredits(v, 33);
+  store.delete(slot.key);
+  storageChange(slot.key);
+  $("pl-stage").focus();
+  v.volume = 0.5;
+  press("ArrowUp");
+  assert.equal(v.volume, 0.6);
+  assert.equal(document.activeElement?.id, "pl-stage");
+});
+
+test("TV Up reaches the adjusted action, held OK cannot skip and Select returns focus", async t => {
+  document.documentElement.classList.add("tv");
+  t.after(() => document.documentElement.classList.remove("tv"));
+  const { v } = await introPrompt(t, -5);
+  atCredits(v, 26);
+  $("pl-stage").focus();
+  press("ArrowUp");
+  assert.equal(document.activeElement?.id, "pl-skipseg");
+  document.activeElement.dispatchEvent(keydown("Enter", { repeat: true }));
+  assert.equal(v.currentTime, 26);
+  press("Select");
+  assert.equal(v.currentTime, 90);
+  assert.equal(document.activeElement?.id, "pl-stage");
+});
+
+for (const seconds of [-10, 10]) for (const automatic of [false, true]) {
+  test(`TV focus returns when a ${automatic ? "countdown" : "button"} starts seeking immediately at offset ${seconds}`, async t => {
+    document.documentElement.classList.add("tv");
+    t.after(() => document.documentElement.classList.remove("tv"));
+    if (!automatic) updateSettings({ autoSkipDelaySeconds: 0 });
+    const { v } = await introPrompt(t, seconds);
+    atCredits(v, automatic ? INTRO.start : INTRO.start + seconds);
+    $("pl-stage").focus();
+    press("ArrowUp");
+    if (automatic && seconds < 0) press("ArrowRight");
+    const focused = automatic ? $("pl-skipseg-cancel") : $("pl-skipseg");
+    assert.equal(document.activeElement?.id, focused.id);
+    // Browser playhead assignments can mark the element seeking before the seeking event is queued.
+    let position = v.currentTime;
+    Object.defineProperty(v, "currentTime", {
+      get: () => position,
+      set(value) { position = value; v.seeking = true; },
+    });
+    if (automatic) {
+      for (let i = 0; i < 5; i++) {
+        position++;
+        v.dispatchEvent(new FakeEvent("timeupdate"));
+      }
+    } else press("Enter");
+    assert.equal(position, INTRO.end);
+    assert.equal(v.seeking, true);
+    assert.equal(focused.hidden, true);
+    assert.equal(document.activeElement?.id, "pl-stage");
+    v.dispatchEvent(new FakeEvent("seeking"));
+    v.seeking = false;
+    v.dispatchEvent(new FakeEvent("seeked"));
+    v.dispatchEvent(new FakeEvent("timeupdate"));
+    assert.equal(document.activeElement?.id, "pl-stage");
+  });
+}
+
+test("reset during playback restores the original manual prompt without changing auto-skip switches", async t => {
+  const { v, slot } = await introPrompt(t, -5);
+  atCredits(v, 26);
+  assert.equal($("pl-skipseg").hidden, false);
+  $("pl-skipseg").focus();
+  store.set(slot.key, JSON.stringify({ intro: false }));
+  storageChange(slot.key);
+  assert.equal($("pl-skipseg").hidden, true);
+  assert.equal(document.activeElement?.id, "pl-stage");
+  atCredits(v, 30);
+  assert.equal($("pl-skipseg").textContent, "Skip Intro");
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  assert.equal(host.querySelector(".pl-corner").classList.contains("intro-prompt"), false);
+});
+
 for (const kind of ["intro", "recap", "credits", "preview"]) {
   test("unrelated skip switches preserve four seconds of " + kind + " countdown", async t => {
     const { slot } = await skipViewerFixture(t);

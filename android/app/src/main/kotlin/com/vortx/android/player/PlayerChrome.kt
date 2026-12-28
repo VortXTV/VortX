@@ -140,6 +140,8 @@ import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.ui.badges.LocalBadgeArt
 import com.vortx.android.ui.badges.SourceBadgeList
+import com.vortx.android.ui.components.rememberSourceGuide
+import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.ui.badges.SourceFactBadges
 import com.vortx.android.player.extras.AutoLandscapeSetting
 import com.vortx.android.player.extras.HdrToneMapSetting
@@ -740,8 +742,16 @@ internal fun PlayerChrome(
         when (openSheet) {
             ControlSheet.SOURCES -> SourceBadgeList(tv = isTvPlayer) { badges ->
                 val compact = remember(context) { SourcePreferencesStore(context.applicationContext).compactStreamLabels }
+                val candidates = sourceChoices
+                val groups = remember(sourceOptions, candidates) { sourceOptions.shownGroups(candidates.map { it.source }) }
+                val revision by DebridKeys.credentialRevision.collectAsState()
+                val guide = rememberSourceGuide(playable.mountIdentity ?: playable, groups, sourceOptions.prefs,
+                    revision, sourceOptions.observations)
+                val sourceChoices = remember(guide, candidates) { candidates.filter { guide.accepts(it.source) } }
+                val shown = guide.matching(groups)
                 ControlSelectionSheet(
                 title = sourcesTitle,
+                sourceFilter = true,
                 options = buildList {
                     // Apple TV parity: Sources starts with the Quality drill-in, then the session-only
                     // release-metadata audio hint, then the matching/re-ranked source rows.
@@ -770,8 +780,17 @@ internal fun PlayerChrome(
                             onPick = { openSheet = ControlSheet.SOURCE_AUDIO },
                         ),
                     )
-                    add(SheetOption(playerCount(R.plurals.player_source_count, sourceChoices.size),
-                        false, enabled = false, isHeader = true))
+                    add(SheetOption(guide.button, guide.compatibleOnly,
+                        detail = stringResource(R.string.source_guide_scope), dismissOnPick = false, onPick = guide.toggle))
+                    if (shown == null) {
+                        add(SheetOption(stringResource(R.string.source_guide_checking), false, enabled = false, isStatus = true))
+                    } else {
+                        add(SheetOption(playerCount(R.plurals.player_source_count, sourceChoices.size) + " · " + guide.providers(shown),
+                            false, enabled = false, isHeader = true))
+                        if (guide.compatibleOnly && sourceChoices.isEmpty()) {
+                            add(SheetOption(stringResource(R.string.source_guide_empty), false, enabled = false, isStatus = true))
+                        }
+                    }
                     if (sourceSwitching) {
                         add(SheetOption(if (episodeSwitchPending) stringResource(R.string.player_episode_switching) else switchingSource,
                             false, enabled = false, isStatus = true))
@@ -791,14 +810,15 @@ internal fun PlayerChrome(
                     sourceChoices.forEach { choice ->
                         val expanded = !compact
                         val sourceLabel = if (expanded) choice.label else choice.addon ?: "Source"
+                        val summary = if (badges) listOfNotNull(choice.addon?.takeUnless { it == sourceLabel },
+                            StreamRanking.releaseLabel(choice.source)).joinToString(" · ") else choice.detail
                         add(
                             SheetOption(
                                 label = if (choice.source.hasServerDecoders)
                                     sourceLabel + " · " + context.getString(R.string.jf_decoder_hint) else sourceLabel,
                                 selected = choice.selected,
                                 releaseText = if (expanded) choice.description else "",
-                                detail = if (badges) listOfNotNull(choice.addon?.takeUnless { it == sourceLabel },
-                                    StreamRanking.releaseLabel(choice.source)).joinToString(" · ") else choice.detail,
+                                detail = listOf(summary, guide.explain(choice.source)).filter(String::isNotBlank).joinToString(" · "),
                                 sourceFacts = if (badges) ({ choice.facts }) else null,
                                 enabled = playerReplacementChoiceEnabled(choice.selected, episodeSwitchPending),
                                 isChoice = true,
@@ -2851,6 +2871,7 @@ private fun ControlSelectionSheet(
     emberAccent: Color,
     accessory: (@Composable () -> Unit)? = null,
     episodeMenu: EpisodeMenu? = null,
+    sourceFilter: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     val isTvPlayer = LocalPlayerChromeIsTv.current
@@ -2863,7 +2884,8 @@ private fun ControlSelectionSheet(
             episodeMenuFocusIndex(it.choices, it.target?.id, options.size, firstHeader)
         }
     } ?: firstHeader
-    val styledSources = options.any { it.releaseText != null }
+    val styledSources = sourceFilter || options.any { it.releaseText != null }
+    val filterFocused = remember(title) { mutableStateOf(false) }
     val lazyOptions = styledSources || episodeMenu != null
     val episodeScroll = if (episodeMenu != null) rememberLazyListState() else null
     val sheetShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
@@ -2877,7 +2899,7 @@ private fun ControlSelectionSheet(
                 episodeScroll?.scrollToItem(firstEnabledIndex - options.size)
             }
             withFrameNanos { }
-            runCatching { firstOptionFocus.requestFocus() }
+            if (!sourceFilter || !filterFocused.value) runCatching { firstOptionFocus.requestFocus() }
         }
     }
     Box(
@@ -2892,6 +2914,7 @@ private fun ControlSelectionSheet(
                 .align(Alignment.BottomCenter)
                 .heightIn(max = 560.dp)
                 .then(errorBacking)
+                .then(if (sourceFilter) Modifier.onFocusChanged { filterFocused.value = it.hasFocus } else Modifier)
                 .then(if (lazyOptions) Modifier else Modifier.verticalScroll(rememberScrollState()))
                 .vortxPlayerPanel(sheetShape)
                 .windowInsetsPadding(WindowInsets.safeDrawing)

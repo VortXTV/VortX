@@ -528,3 +528,70 @@ test("direct private play never calls write observers, even on fallback, late me
   start(); at(230);
   assert.deepEqual(f.progress, [230]);
 });
+
+test("private playback clears the visible and spoken start record without repainting the source list", async () => {
+  await open(movie, [stream("recent.mp4", { name: "Film 1080p English H264 AAC" })]);
+  await activate(button("play-best"));
+  start();
+  at(210);
+  player.close();
+  await settle();
+  await activate(button("toggle-sources"));
+  const row = button("play-stream");
+  const visible = shown => {
+    assert.equal(button("play-stream"), row);
+    assert.equal(row.textContent.includes("Last to start here"), shown);
+    assert.equal(row.getAttribute("aria-label").includes("Last to start here"), shown);
+  };
+  visible(true);
+  await toggle();
+  visible(false);
+  await toggle();
+  visible(true);
+});
+
+test("private links stay redacted when other pages are expanded on demand", async () => {
+  updateSettings({ useAddonOrder: true });
+  const rows = Array.from({ length: 85 }, (_, n) => ({
+    name: "[RD+] 1080p WEB-DL H264 AAC", url: "https://media.invalid/" + n + ".mp4",
+    infoHash: "cd".repeat(20), fileIdx: 2,
+  }));
+  await open(movie, rows);
+  await activate(button("toggle-sources"));
+  const expand = () => activate(button("source-alternatives"));
+  const item = () => detail.querySelector('.stream[data-index="40"]');
+  await expand();
+  await activate(item());
+  start();
+  at(210);
+  player.close();
+  await settle();
+  await expand();
+  await toggle();
+  await expand();
+  assert.doesNotMatch(item().textContent + item().getAttribute("aria-label"), /Last to start/);
+  await toggle();
+  assert.match(item().textContent, /Last to start/);
+});
+
+for (const before of [true, false]) test("private playback hides prior Usenet badges and reasons, private first = " + before, async () => {
+  const rows = [stream("started.mp4"), stream("failed.mp4")];
+  webReleaseMemory.recordPlayed(rows[0]);
+  webReleaseMemory.recordDead(rows[1]);
+  await open(movie, rows);
+  if (before) await toggle();
+  await activate(button("toggle-sources"));
+  const buttons = () => [...detail.querySelectorAll('[data-action="play-stream"]')];
+  const original = buttons();
+  assert.equal(original.length, 2);
+  if (!before) await toggle();
+  for (const row of original) {
+    assert.doesNotMatch(row.textContent + row.getAttribute("aria-label"), /Played fine|Unavailable|Ranked last after failed/);
+  }
+  await toggle();
+  for (const [index, row] of original.entries()) {
+    assert.equal(buttons()[index], row);
+    assert.match(row.textContent, /Played fine|Unavailable/);
+    assert.match(row.getAttribute("aria-label"), /Played fine|Unavailable/);
+  }
+});

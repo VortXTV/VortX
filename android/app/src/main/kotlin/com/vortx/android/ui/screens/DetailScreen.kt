@@ -118,6 +118,7 @@ import com.vortx.android.ui.components.rememberAnimeReleasePicker
 import com.vortx.android.ui.components.SourceQuickFilterControls
 import com.vortx.android.ui.components.rememberManualBest
 import com.vortx.android.ui.components.rememberSourceFilterSession
+import com.vortx.android.ui.components.rememberSourceGuide
 import com.vortx.android.ui.components.rememberSourcePicker
 import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.ServerLookupNotices
@@ -734,7 +735,10 @@ fun DetailScreen(
     val hasServerCopies = remember(pickerState) {
         (pickerState as? UiState.Success)?.data?.any { group -> group.streams.any { it.isMediaServer } } == true
     }
-    val detailFacts = (if ((streamsState as? UiState.Success)?.let { viewModel.bestSource() }?.let(StreamRanking::pickReason) != null) 1 else 0) +
+    val watchChoice = (pickerState as? UiState.Success)?.let { visible ->
+        viewModel.bestSource()?.takeIf { top -> !top.isMediaServer || visible.data.any { top in it.streams } }
+    }
+    val detailFacts = (if (watchChoice != null) 1 else 0) +
         (if (ratings != null) 1 else 0) +
         (if (financials?.let(FinancialsClient::financialsText) != null) 1 else 0) +
         (if (releaseDates?.let(ReleaseDatesClient::releaseDatesText) != null) 1 else 0)
@@ -958,17 +962,15 @@ fun DetailScreen(
                     }
                     }
                 }
-                // DET-8: the one-line rationale for the auto-picked source (#16), shown once under the hero
-                // actions when the ranker chose the best stream for a decisive reason (instant-from-cache,
-                // preferred source type, or a Smart-Source prefer chip) the per-row tags don't convey.
-                val pickReason = (streamsState as? UiState.Success)
-                    ?.let { viewModel.bestSource() }
-                    ?.let { StreamRanking.pickReason(it) }
-                if (pickReason != null) {
+                // The hero explains the same admitted row as Watch, even with the source list closed.
+                if (watchChoice != null) {
                     item {
+                        val groups = remember(watchChoice) { listOf(StreamGroup(watchChoice.addon, listOf(watchChoice))) }
+                        val guide = rememberSourceGuide(viewModel to selectedEpisodeId, groups, viewModel.manualSourcePreferences(),
+                            maxOf(cacheDisplayRevision, DebridKeys.credentialRevision.value), viewModel.sourceObservations)
                         Text(
-                            text = "Picked for $pickReason",
-                            style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
+                            text = guide.explain(watchChoice, watch = true),
+                            style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                             modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
                         )
                     }
@@ -1017,6 +1019,7 @@ fun DetailScreen(
                                 ServerLookupNotices(viewModel, tv = false, onManualAction = onAutoWatchCancelled)
                                 SourcesSection(
                                     state = pickerState,
+                                    watchChoice = watchChoice,
                                     onFilterServerCopies = onAutoWatchCancelled,
                                     torrentLabel = torrentLabel,
                                     libraryModel = viewModel,
@@ -2558,6 +2561,7 @@ private val sourceSortOptions: List<Pair<String, String>> = listOf(
 @Composable
 private fun SourcesSection(
     state: UiState<List<StreamGroup>>,
+    watchChoice: StreamSource?,
     onFilterServerCopies: () -> Boolean,
     torrentLabel: (StreamSource) -> String?,
     libraryModel: DetailViewModel,
@@ -2611,7 +2615,11 @@ private fun SourcesSection(
     ) {
         when (state) {
             is UiState.Loading -> Text("Finding sources…", style = VortXTheme.type.sectionTitle)
-            is UiState.Error -> Text(state.message, style = VortXTheme.type.body)
+            is UiState.Error -> {
+                Text(state.message, style = VortXTheme.type.body)
+                Chip(label = stringResource(R.string.source_guide_retry), selected = false, enabled = !resolving,
+                    onClick = onRefresh)
+            }
             is UiState.Success -> {
                 val groups = state.data
                 val anime = if (serverOnly) null else rememberAnimeReleasePicker(animeAccess, groups)
@@ -2619,7 +2627,9 @@ private fun SourcesSection(
                 val effectiveSourceFilter = sourceFilter?.takeIf { id -> groups.any { it.sourceInstanceId == id } }
                 val filteredGroups = sourceGroupsMatchingInstance(groups, effectiveSourceFilter)
                 val facetIndex = rememberSourceFilterSession(quickFilterScope, filteredGroups, currentCacheRevision)
-                val result = facetIndex.matchingGroups(quickFilters, currentCacheRevision)
+                val guide = rememberSourceGuide(quickFilterScope, groups, libraryModel.manualSourcePreferences(),
+                    currentCacheRevision, libraryModel.sourceObservations)
+                val result = facetIndex.matchingGroups(quickFilters, currentCacheRevision).let { guide.matching(it) }
                 val matches = result.orEmpty()
                 val copies = remember(facetIndex, matches) { serverCopyGroups(matches).filter { it.streams.isNotEmpty() } }
                 val serverCount = copies.sumOf { it.streams.size }
@@ -2666,7 +2676,8 @@ private fun SourcesSection(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(text = "Sources · $total", style = VortXTheme.type.sectionTitle)
+                    Text(text = "Sources · $total · " + guide.providers(groups), style = VortXTheme.type.sectionTitle,
+                        modifier = Modifier.weight(1f))
                     Chip(
                         label = "Re-find",
                         idleAlpha = VortXGlass.sourceFillAlpha,
@@ -2726,6 +2737,14 @@ private fun SourcesSection(
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Chip(label = guide.button, selected = guide.compatibleOnly, idleAlpha = VortXGlass.sourceFillAlpha,
+                            onClick = {
+                                if (onFilterServerCopies()) {
+                                    guide.toggle()
+                                    pinMenuFor = null
+                                    renderLimit = SOURCE_WINDOW_INITIAL
+                                }
+                            })
                         sourceSortOptions.forEach { (key, label) ->
                             Chip(
                                 label = label,
@@ -2858,7 +2877,7 @@ private fun SourcesSection(
                         (if (serverOnly) "Server copies" else "List filters") +
                             " · $facetCount of ${filteredGroups.sumOf { it.streams.size }} sources. " +
                             "Range/codec are provider-reported; cache Unknown means not confirmed. " +
-                            "Quality, Audio and Watch Now stay unchanged.",
+                            "Quality, Audio and Watch Now stay unchanged. " + stringResource(R.string.source_guide_scope),
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                     )
                 }
@@ -2876,7 +2895,9 @@ private fun SourcesSection(
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textPrimary),
                         modifier = Modifier.sourceNotice(VortXTheme.colors.accent))
                 }
-                if (result != null && serverOnly && facetCount == 0) {
+                if (result != null && guide.compatibleOnly && facetCount == 0) {
+                    Text(stringResource(R.string.source_guide_empty), style = VortXTheme.type.body)
+                } else if (result != null && serverOnly && facetCount == 0) {
                     Text("No matching server copies. Choose Show all matches to return.", style = VortXTheme.type.body)
                 } else if (total == 0) {
                     Text("No sources yet -- your add-ons may still be answering.", style = VortXTheme.type.body)
@@ -2902,6 +2923,7 @@ private fun SourcesSection(
                 var previewFacts: SourceRowFacts? = null
                 val anchoredAddons = HashSet<String>()
                 for (group in filtered) {
+                    if (guide.compatibleOnly && group.streams.isEmpty()) continue
                     val instanceId = group.sourceInstanceId
                     val isCollapsed = instanceId in collapsed
                     // One exact configuration can contribute both embedded and resource groups. Anchor
@@ -2939,6 +2961,7 @@ private fun SourcesSection(
                             StreamRowWithPinMenu(
                                 source = source,
                                 route = torrentLabel(source),
+                                explanation = guide.explain(source, watch = source === watchChoice),
                                 facts = facts,
                                 release = StreamRanking.releaseLabel(source, releases) ?: anime?.matches?.label(source),
                                 pinned = pinned,
@@ -3031,6 +3054,7 @@ private fun SourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onT
 private fun StreamRowWithPinMenu(
     source: StreamSource,
     route: String?,
+    explanation: String,
     facts: SourceRowFacts,
     // What this device remembers about the usenet release, read by the caller from the list state it renders.
     release: String?,
@@ -3063,6 +3087,7 @@ private fun StreamRowWithPinMenu(
             pills = facts.pills,
             facts = facts.facts,
             spokenFacts = spokenFacts,
+            explanation = explanation,
             enabled = !resolving,
             pinned = pinned,
             cached = facts.showsCached,

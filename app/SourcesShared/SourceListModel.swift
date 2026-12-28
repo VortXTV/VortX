@@ -64,6 +64,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     @Published private var publishedGroups: [CoreStreamSourceGroup] = []
     /// The ranked best playable stream (continuity-aware), the Watch-Now pick.
     @Published private var publishedBest: CoreStream?
+    private(set) var sourceReasons: SourceExplanations?
     /// Resolution-tier labels present in the ranked list (["4K","1080p",...]); the Quality picker's first level.
     /// Computed once per off-main rebuild so the detail bodies stop re-ranking on every body eval.
     @Published private var publishedTiers: [String] = []
@@ -721,6 +722,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             pendingSignature = nil
             publishedSignature = nil
             publishedSettlement = .waiting
+            sourceReasons = nil
             retireQuickFilters()
             resetSettlementDeadline(for: pageIdentity(for: next))
         }
@@ -863,6 +865,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             .map { $0.transportUrl }
         let lookupViewer = CredentialScopeRegistry.shared.capture()
         let lookupProfile = ProfileStore.shared.activeID
+        let reasonViewer = SourcePlaybackNotes.Viewer.current
         let refusals = signature.refusals
         // Capture-free and lock-guarded inside, so it is safe to call from the detached rank.
         let providerPenalty: @Sendable (String) -> Bool = {
@@ -1016,6 +1019,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                             cachedHashes: cachedHashes, episode: ctx.streamId != nil)
                     } : nil)
             let sample = comparison
+            // A duplicate across installations must never label both as the winning add-on.
+            let bestOrigin = rankedBest.flatMap { SourceOrigin.current(for: $0, clicked: nil, groups: ranked) }
             // Require a unique native add-on occurrence. Leave complete-set decisions to
             // the normal path for server versions, title fallbacks and remembered releases.
             // Compute a separate, labelled choice for an explicit fresh Watch. Leave the
@@ -1121,6 +1126,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     publicationOwner.earlyWatch = nil
                 }
                 VXProbe.log("sing", "merged rebuild inst=\(publicationOwner.instanceID) meta=\(metaToken) groups=\(ranked.count) streams=\(streamCount) torbox=\(torboxStreams.count) singularity=\(singularityStreams.count) gen=\(gen)")
+                publicationOwner.sourceReasons = SourceExplanations(
+                    preferences: workerPreferences, best: rankedBest, bestGroup: bestOrigin?.id, bestAddon: bestOrigin?.addon,
+                    manualOnly: manualOnlyGroups, pin: ctx.pin, continuity: ctx.continuity,
+                    sticky: sticky, viewer: reasonViewer)
                 publicationOwner.publishedGroups = ranked
                 publicationOwner.installQuickFilterIndex(quickFilterIndex)
                 publicationOwner.publishedBest = rankedBest
@@ -1181,6 +1190,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         publishedSignature = nil
         publishedIdentity = nil
         publishedGroups = []
+        sourceReasons = nil
         retireQuickFilters(preservingOrder: true)
         publishedBest = nil
         publishedTiers = []

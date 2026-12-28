@@ -3,6 +3,8 @@ import { browseCatalog, browseIndex, episodePreview, rating, relatedTitles, sour
 import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "./episodeNavigation";
 import { episodeHasAired } from "./series";
 import { getSettings } from "./settings";
+import { onSessionAuthority } from "./vault";
+import { viewerStorageChanged } from "./viewerLocal";
 import { STYLE } from "./sourceBadgeSettings";
 import { badgePackEditor, badgePainter, packSettings, sourceBadgeSummary } from "./sourceBadges";
 import type { MetaItem } from "./types";
@@ -62,6 +64,8 @@ function sourceButton(row: BrowseSource, summary: ReturnType<typeof sourceLabels
   }
   const [name, ...lines] = sourceLines([stream.name, stream.title, stream.description, stream.behaviorHints?.filename]);
   node.append(element("strong", "", name || "Source"), labels);
+  const reason = row.explain?.();
+  if (reason) node.append(element("span", "source-guidance", reason));
   for (const line of lines) node.append(element("span", "pb-line", line));
   return node;
 }
@@ -167,39 +171,68 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     };
     close.focus({ preventScroll: true });
     if (mode === "sources") {
-      const list = model.sources(controls.address), summary = sourceLabels();
+      const summary = sourceLabels();
+      let only = !!model.compatibleOnly;
+      const toggle = button("pb-more pb-compatible");
       const items: HTMLButtonElement[] = [];
       rows.push(items);
-      const more = button("pb-more", "More sources");
-      let addon = "", index = 0;
-      function append() {
-        const first = items.length;
-        const end = Math.min(index + 32, list.length);
-        for (; index < end; index++) {
-          const entry = list[index];
-          const label = sourceLines([entry.addon])[0] || "Add-on";
-          if (label !== addon) panel.append(element("h3", "", addon = label));
-          const card = sourceButton(entry, summary);
-          card.onclick = () => {
-            if (!current()) return;
-            if (entry.current) { dismiss(); return; }
-            if (entry.select(controls.seconds())) dismiss(false);
-            else message.textContent = "These sources changed. Reopen Sources for the latest list.";
-          };
-          panel.append(card);
-          items.push(card);
-        }
-        if (index < list.length) { panel.append(more); items.push(more); }
-        if (first || remote) focus(items[first]);
-      }
-      more.onclick = () => {
+      if (model.compatibleOnly !== undefined) panel.append(toggle);
+      let results: HTMLElement | undefined;
+      function draw(initial: boolean) {
+        const list = model.sources(controls.address, only);
         if (!current()) return;
-        more.remove();
-        items.pop();
+        results?.remove();
+        const cards = results = element("div", "pb-choices");
+        panel.append(cards);
+        items.length = 0;
+        remembered.delete(items);
+        if (model.compatibleOnly !== undefined) {
+          toggle.textContent = only ? "Show all formats" : "Likely compatible only";
+          toggle.setAttribute("aria-pressed", String(only));
+          items.push(toggle);
+        }
+        const count = new Set(list.map(entry => entry.providerSlot ?? entry.addon)).size;
+        message.textContent = list.length ? list.length + (list.length === 1 ? " source" : " sources") +
+          " · " + count + (count === 1 ? " add-on" : " add-ons") + (only ? " · Estimated from reported formats" : "") :
+          only ? "No likely compatible sources match. Show all formats to see other choices." :
+            "No other sources are available with the current filters.";
+        const more = button("pb-more", "More sources");
+        let addon = "", index = 0;
+        function append() {
+          const first = items.length;
+          const end = Math.min(index + 32, list.length);
+          for (; index < end; index++) {
+            const entry = list[index];
+            const label = sourceLines([entry.addon])[0] || "Add-on";
+            if (label !== addon) cards.append(element("h3", "", addon = label));
+            const card = sourceButton(entry, summary);
+            card.onclick = () => {
+              if (results !== cards || !current()) return;
+              if (entry.current) { dismiss(); return; }
+              if (entry.select(controls.seconds())) dismiss(false);
+              else message.textContent = "These sources changed. Reopen Sources for the latest list.";
+            };
+            cards.append(card);
+            items.push(card);
+          }
+          if (index < list.length) { cards.append(more); items.push(more); }
+          if (initial && remote || index > 32) focus(items[first] ?? items[0]);
+        }
+        more.onclick = () => {
+          if (results !== cards || !current()) return;
+          more.remove();
+          items.pop();
+          append();
+        };
         append();
+        if (!initial) focus(toggle);
+      }
+      toggle.onclick = () => {
+        if (!current()) return;
+        only = !only;
+        draw(false);
       };
-      if (!list.length) message.textContent = "No other sources are available with the current filters.";
-      append();
+      draw(true);
       return true;
     }
 
@@ -605,6 +638,12 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         pane.contains(document.activeElement)) document.activeElement.click();
     return true;
   };
+  const checkOwner = () => { if (pane && !permitted()) retire(); };
+  const offOwner = onSessionAuthority(checkOwner);
+  const storage = (event: StorageEvent) => {
+    if (event.key === "vortx.session.v1" || viewerStorageChanged(event)) checkOwner();
+  };
+  window.addEventListener("storage", storage);
   const onTitles = (e: MouseEvent) => open("titles", e.detail === 0);
   const onSources = (e: MouseEvent) => open("sources", e.detail === 0);
   opener?.addEventListener("click", onTitles);
@@ -615,6 +654,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   return {
     open, key, dismiss, gamepad, panel: () => pane,
     dispose() {
+      offOwner();
+      window.removeEventListener("storage", storage);
       retire();
       sources?.removeEventListener("click", onSources);
       opener?.removeEventListener("click", onTitles);

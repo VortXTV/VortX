@@ -2461,3 +2461,38 @@ test("opening Browse by pointer also seats Next and changing seasons retires the
   old.onclick(); old.onclick();
   assert.deepEqual(f.requests, ["tt9:1:1"]);
 });
+
+test("source guidance waits for advancing session-bound native progress, once per selection", async () => {
+  const f = await setup("#/watch/movie/tt5");
+  const results = [];
+  await native.playNative(torrent, "Film", {onSourceStart: outcome => results.push(outcome)});
+  await flush();
+  assert.deepEqual(results,[]);
+  const sample = (sessionId, positionMs) => f.progress({payload:{sessionId,positionMs,durationMs:100000}});
+  sample(undefined,1000);
+  sample("2",2000);
+  sample("1",3000);
+  sample("1",3000);
+  assert.deepEqual(results,[]);
+  sample("1",5300);
+  sample("1",7600);
+  assert.deepEqual(results,["started"]);
+  await native.closeNative();
+});
+
+for (const response of ["legacy", "missing", "wrong", "matched"]) {
+  test("link failure evidence requires an exact playback session · " + response, async () => {
+    const f = await setup("#/watch/movie/tt5", response === "legacy");
+    const observed = [];
+    await native.playNative(torrent, "Film", { onSourceStart: value => observed.push(value) });
+    await flush();
+    f.readStatus = () => ({
+      state: "failed",
+      ...(response === "matched" ? { sessionId: "1" } : response === "wrong" ? { sessionId: "2" } : {}),
+    });
+    await pollStatus();
+    await flush();
+    assert.deepEqual(observed, response === "matched" ? ["desktop"] : []);
+    await native.closeNative();
+  });
+}

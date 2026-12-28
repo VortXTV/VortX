@@ -91,6 +91,7 @@ fun SourceRow(
     /// What this device remembers about a usenet release ("Unavailable" or "Played fine"), null for none.
     release: String? = null,
     route: String? = null,
+    explanation: String = "",
 ) {
     val colors = VortXTheme.colors
     val art = LocalBadgeArt.current
@@ -107,7 +108,8 @@ fun SourceRow(
                     contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description),
                         arranged.joinToString(", ") { it.spoken })
                 }
-                stateDescription = sourceRowStateDescription(enabled, cached, pinned, release) + route?.let { ", " + it }.orEmpty()
+                stateDescription = sourceRowStateDescription(enabled, cached, pinned, release) +
+                    route?.let { ", " + it }.orEmpty() + explanation.takeIf(String::isNotBlank)?.let { ", " + it }.orEmpty()
             }
             .then(
                 if (onLongClick != null) {
@@ -164,6 +166,10 @@ fun SourceRow(
                         facts.forEach { SourceBadge(art, "fact", it, spokenByRow = spokenFacts != null) }
                     }
                 }
+            }
+            if (explanation.isNotBlank()) {
+                Text(explanation, style = VortXTheme.type.label.copy(color = colors.textPrimary),
+                    modifier = Modifier.clearAndSetSemantics {})
             }
             if (!compact) {
                 Text(

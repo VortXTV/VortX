@@ -80,6 +80,7 @@ import com.vortx.android.trickplay.CommunityTrickplay
 import com.vortx.android.trickplay.PreviewSharing
 import com.vortx.android.ui.tv.TvActivity
 import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.components.IntroPromptSetting
 import com.vortx.android.ui.prefs.AppLanguage
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.NavigationBackIcon
@@ -679,6 +680,7 @@ fun PlaybackSettingsScreen(
                     "The countdown runs only during playback. Turning off automatic skipping keeps the manual Skip button.",
                     style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
                 )
+                IntroPromptSetting(trackStore, autoSkipDelaySeconds > 0 && autoSkipKinds.intro, tv)
             }
 
             SettingsSection(

@@ -2939,8 +2939,8 @@ struct PlayerScreen: View {
     @State private var isolatedEpisodeSources: [String: WatchedRelease.Panel] = [:]
     @State private var isolatedEpisodeSourceOwner: EpisodeSourceOwner?
     @State private var episodeSourceHydrationTask: Task<Void, Never>?
-    /// Alternate-source hydration parked by an issued advance until the incoming file's first frame (or its
-    /// first load failure), so the add-on fan-out does not compete with the cold open.
+    /// Complete the panel after the first frame or first load failure. A cold advance can
+    /// already own a few read-only provider replies in its initial source request.
     @State private var deferredEpisodeSourceHydration: (meta: PlaybackMeta, receipt: EpisodeSourceReceipt)?
     @State private var episodeSourceHydrationGeneration = UUID()
     @State private var nextEpisodePreparationTask: Task<Void, Never>?
@@ -3312,6 +3312,8 @@ struct PlayerScreen: View {
     /// The playing item reached its first frame and anchored the series (`rememberWatchedSourceClass`).
     @State private var seriesItemAnchored = false
     @State private var mountedInstallation: String?
+    @State private var sourceNoteViewer = SourcePlaybackNotes.Viewer.current
+    @State private var sourceNoteStarted: PlayerLoadToken?
     @State private var recoveringWatchedRelease = false
     /// True while the INITIAL source is a Continue-Watching resume (see startedFromResume). Cleared once the
     /// player switches to any other source, so only the first stored-link attempt gets resume-hop treatment.
@@ -3410,6 +3412,8 @@ struct PlayerScreen: View {
     @State private var upNextSuppressed = false           // user tapped Watch Credits: hide the band + don't auto-advance this episode
     @State private var apiSkipCandidates: [SegmentCandidate] = []
     @State private var currentSkip: SkipSegment?
+    @State private var skipActionDelayed = false
+    @ReducedMotion private var skipReduceMotion
     /// The authoritative countdown lives in the tick ledger: `advance` writes its position on every tick.
     /// Body reads the rendered copy, which changes only when something visible does.
     @State private var autoSkipCountdownShown = AutoSkipCountdownState()
@@ -4042,6 +4046,7 @@ struct PlayerScreen: View {
             // lock is that no stray tap can move playback.
             if hasStartedPlaying, let seg = currentSkip,
                !autoSkipCountdownShown.isSuppressed(for: seg),
+               !skipActionDelayed || autoSkipRemaining(for: seg) != nil,
                PlayerSkipChromePolicy.showsPrompt(controlsVisible: controlsVisible,
                                                  sharesChrome: skipSharesChrome),
                !isLocked, panel == nil, !loadFailed, !stillWatchingPrompt,
@@ -4779,6 +4784,48 @@ struct PlayerScreen: View {
         )
     }
 
+    private func observeSourceStart() {
+        guard privatePlayback == nil, !Task.isCancelled, let player = coordinator.player,
+              let load = player.activeLoadToken, load != sourceNoteStarted,
+              player.activeLoadToken == assetSanityDeferredStartToken, hasStartedPlaying,
+              historyStartEffectsToken == load, assetSanityAttempt.isAccepted(owner: load),
+              let source = observedSource else { return }
+        let tracks = player.audioAndSubtitleTracks()
+        sourceNoteStarted = load
+        SourcePlaybackNotes.shared.record(.started(audio: tracks.audio.contains(where: \.isSelectable),
+                                                    captions: tracks.subtitles.contains(where: \.isSelectable)),
+            viewer: sourceNoteViewer, meta: source.meta, group: source.group, stream: source.stream)
+    }
+
+    private func observeSourceFailure() {
+        guard privatePlayback == nil, !Task.isCancelled, !loadFailed, failedEpisodeResolutionID == nil,
+              let load = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == load,
+              let source = observedSource else { return }
+        let event: SourcePlaybackNotes.Event = assetSanityAttempt.isRejected(owner: load)
+            ? .mismatch : (sourceNoteStarted == load ? .interrupted : .failedToStart)
+        SourcePlaybackNotes.shared.record(event,
+            viewer: sourceNoteViewer, meta: source.meta, group: source.group, stream: source.stream)
+    }
+
+    /// Require one exact occurrence on the current player and viewer. In particular,
+    /// advancing episodes, guessed URL associations and duplicate routes cannot write.
+    private var observedSource: (meta: PlaybackMeta, group: String, stream: CoreStream)? {
+        guard !playbackExited, !effectivelyLive, !isTrailer, downloadedPlayback == nil,
+              pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
+              let viewer = sourceNoteViewer, viewer == .current,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let meta = curMeta, var stream = curSourceStream else { return nil }
+        stream.mediaServerResumeID = nil
+        let match = SourcePresentationPolicy.playerSelection(
+            groups: mountedSourceEvidence.map { ($0.id, $0.streams) }, stream: stream, url: nil,
+            eligible: { id in
+                guard let mountedInstallation else { return true }
+                return PlaybackInstallation.token(for: id, profile: viewer.visit.viewer.profile) == mountedInstallation
+            }, direct: { _ in nil })
+        guard let match else { return nil }
+        return (meta, match.id, match.row)
+    }
+
     private func publishAcceptedDurationSideEffectsIfNeeded(
         loadToken: PlayerLoadToken?,
         durationSeconds: Double
@@ -4790,6 +4837,7 @@ struct PlayerScreen: View {
             acceptedOwner: acceptedOwner,
             durationSeconds: durationSeconds
         ), let historyDuration = automaticHistoryDuration(owner: loadToken) else { return }
+        observeSourceStart()
         if let m = curMeta {
             scrubThumbnails.configureCommunity(
                 imdbId: m.libraryId, season: m.season, episode: m.episode,
@@ -7226,7 +7274,8 @@ struct PlayerScreen: View {
             // arrived yet, so the hop above found nothing. Wait briefly for the fresh streams and retry the
             // hop, rather than dead-ending on the "sources didn't load" overlay and forcing a manual re-pick.
             // One wait-cycle per playback; only for a metadata-backed (resumed) non-torrent play.
-            if recordMeta != nil, !curIsTorrent, !awaitedFreshSources, BadSourceAutoRetrySetting.isEnabled() {
+            if downloadedPlayback == nil, sourceHops < maxSourceHops,
+               recordMeta != nil, !curIsTorrent, !awaitedFreshSources, BadSourceAutoRetrySetting.isEnabled() {
                 awaitedFreshSources = true
                 srcProbe("CW-RESUME wait-and-hop: stored link failed + no untried source yet, waiting up to ~4s for fresh streams to load")
                 reconnectMsg = "Finding a fresh source…"; withAnimation { reconnecting = true }
@@ -7243,7 +7292,9 @@ struct PlayerScreen: View {
                               waitMedia == coordinator.player?.activeLoadToken,
                               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
                         guard BadSourceAutoRetrySetting.isEnabled() else { break }
-                        if hopToNextSource(reason: "fresh sources after wait") {
+                        guard sourceHops < maxSourceHops else { break }
+                        guard !currentSourceGroups.isEmpty else { continue }
+                        if hopToNextSource(reason: "fresh sources after wait", recordFailure: false) {
                             srcProbe("CW-RESUME wait-and-hop SUCCEEDED after ~\(String(format: "%.2f", Double(i + 1) * 0.25))s")
                             reconnecting = false; return
                         }
@@ -7369,6 +7420,8 @@ struct PlayerScreen: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
+        // A retry can reach this point on the very task we retire below.
+        observeSourceFailure()
         failedEpisodeSources = captureEpisodeSourceRecovery()
         if privatePlayback == nil { RecentPlayback.shared.record(.failed, screen: playbackGateToken) }
         pendingAdvance?.debridRef?.nativeUsenetLease?.close()
@@ -9914,7 +9967,8 @@ struct PlayerScreen: View {
     private func hopToNextSource(
         reason: String,
         resumeOverride: Double? = nil,
-        allowBeyondFailureBudget: Bool = false
+        allowBeyondFailureBudget: Bool = false,
+        recordFailure: Bool = true
     ) -> Bool {
         guard privatePlayback == nil else { return false }
         guard downloadedPlayback == nil else { return false }
@@ -9929,13 +9983,6 @@ struct PlayerScreen: View {
             presentTerminalLoadFailure()
             return true
         }
-        // [src-probe] Count how many candidate rows are visible to failover at all. On CW resume this is the
-        // key number: if the fresh streams haven't loaded yet this is ~0, so the hop returns false and the
-        // "Tried N sources, none worked" overlay appears even though a working cached source exists in a row
-        // the user CAN pick manually a moment later (once currentSourceGroups has populated).
-        let srcProbeCandidateCount = currentSourceGroups.reduce(0) {
-            $0 + $1.streams.filter { playableURL(for: $0) != nil }.count
-        }
         // The playing source is being abandoned for FAILURE, whatever the caller's reason: this is the one
         // choke point every failure lane funnels through. Remember the PROVIDER, not just the URL:
         // `exhaustedURLs` is keyed by exact URL and is wiped on every source switch and every episode advance,
@@ -9946,12 +9993,23 @@ struct PlayerScreen: View {
         // the SOURCE, not on whether we still have a hop left to spend. A source that just died with the budget
         // exhausted is exactly as guilty as one that died with hops to spare, so booking it on the way to the
         // error overlay is the point, not a leak.
-        if let dying = currentStream, let dyingAddon = addonName(for: dying) {
+        // Waiting for late rows belongs to the same failure and must not extend its penalty.
+        if recordFailure, let dying = currentStream, let dyingAddon = addonName(for: dying) {
             ProviderHealth.noteFailure(addonName: dyingAddon)
         }
+        guard allowBeyondFailureBudget || sourceHops < maxSourceHops else {
+            srcProbe("hopToNextSource: budget exhausted")
+            return false
+        }
+        // [src-probe] Count how many candidate rows are visible to failover at all. On CW resume this is the
+        // key number: if the fresh streams haven't loaded yet this is ~0, so the hop returns false and the
+        // "Tried N sources, none worked" overlay appears even though a working cached source exists in a row
+        // the user CAN pick manually a moment later (once currentSourceGroups has populated).
+        let srcProbeCandidateCount = currentSourceGroups.reduce(0) {
+            $0 + $1.streams.filter { playableURL(for: $0) != nil }.count
+        }
         let srcProbeUntried = nextUntriedStream()
-        guard (allowBeyondFailureBudget || sourceHops < maxSourceHops),
-              let stream = srcProbeUntried,
+        guard let stream = srcProbeUntried,
               let newURL = playableURL(for: stream) else {
             srcProbe("hopToNextSource(\(reason)) FALSE: hops=\(sourceHops)/\(maxSourceHops) untriedFound=\(srcProbeUntried != nil ? "Y" : "N") totalPlayableCandidates=\(srcProbeCandidateCount) exhausted=\(exhaustedURLs.count) -> caller shows error overlay")
             return false
@@ -11396,6 +11454,7 @@ struct PlayerScreen: View {
     }
 
     private func invalidateEpisodeWorkForExit() {
+        deferredEpisodeSourceHydration = nil
         episodeSourceHydrationTask?.cancel()
         episodeSourceHydrationTask = nil
         episodeSourceHydrationGeneration = UUID()
@@ -11603,6 +11662,8 @@ struct PlayerScreen: View {
             videoID: videoId
         )
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
+        episodeSourceHydrationTask?.cancel()
+        deferredEpisodeSourceHydration?.receipt.cancelPanelReads()
         let sourceReceipt = EpisodeSourceReceipt(videoID: videoId, owner: sourceOwner)
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
         episodeResolutionSourceIsCurrent = { sourceOwner.isCurrent && SeriesSourceSticky.admits(choice) }
@@ -11844,8 +11905,8 @@ struct PlayerScreen: View {
                                                    streams: [es.stream] + siblings)
                 let fallback = [winner] + es.preparedAlternatives.filter { $0.id != baseID }
                 retainEpisodeSources(sourceReceipt.groups ?? fallback, titleID: es.meta.libraryId, videoID: es.meta.videoId, owner: sourceOwner)
-                // Keep the small prepared set through first-frame validation. Fetch the full panel only
-                // after commit or load failure so it never competes with the incoming file's cold open.
+                // Keep only the admitted set through first-frame validation. Start the rest
+                // of the panel and join any in-flight replies after commit or load failure.
                 deferredEpisodeSourceHydration = sourceReceipt.needsPanel ? (meta: es.meta, receipt: sourceReceipt) : nil
             }
             if issued, resumeAfterLanguageRetry {
@@ -13716,9 +13777,13 @@ struct PlayerScreen: View {
         let profile = PlayerAutomaticCaptionChoice.preferenceProfile(playbackMutationTarget, core: core)
         let kinds = AutoSkipKinds.read(profile: profile)
         guard stored != autoSkipDelaySeconds || kinds != autoSkipKinds else { return }
+        // A leading button can be visible before any countdown owns the position.
+        let currentSkip = hasStartedPlaying ? skipSegments.first { $0.contains(currentTime) } : nil
+        let timingChanged = kinds.introPromptOffset != autoSkipKinds.introPromptOffset
         let previousDelay = autoSkipKinds.delay(for: currentSkip, configured: autoSkipDelaySeconds)
         autoSkipKinds = kinds
         autoSkipDelaySeconds = stored
+        if timingChanged { updateSkipPrompt(at: currentTime, active: currentSkip) }
         guard kinds.delay(for: currentSkip, configured: stored) != previousDelay else { return }
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         // Re-evaluate the visible segment immediately. Off keeps the manual Skip affordance while removing
@@ -13737,7 +13802,9 @@ struct PlayerScreen: View {
 
     private func skipImmediately(_ segment: SkipSegment) {
         guard hasStartedPlaying, !loadFailed, !isLocked, currentSkip == segment,
-              segment.contains(currentTime), !autoSkipCountdown.isSuppressed(for: segment) else { return }
+              !skipActionDelayed, !autoSkipCountdown.isSuppressed(for: segment),
+              skipTimeline.manualPrompt(at: currentTime, offset: autoSkipKinds.introPromptOffset,
+                                        pending: skipTimingPending) == segment else { return }
         AutoSkipCountdownPolicy.complete(state: &autoSkipCountdown, segment: segment)
         Haptics.success()
         issueSeek(to: segment.end, reason: "skip-\(segment.kind.rawValue)")
@@ -13783,32 +13850,40 @@ struct PlayerScreen: View {
             HStack {
                 Spacer()
                 HStack(spacing: 6) {
-                    Button {
-                        // Timing may improve between touch-down and release. Manual Skip follows
-                        // the current marker for this file independently of the automatic timer.
-                        guard autoSkipMediaIdentity == interactionMediaID,
-                              sourceSwitchGeneration == interactionSource,
-                              episodeSwitchGeneration == interactionEpisode,
-                              let latest = currentSkip, latest.kind == segment.kind else { return }
-                        skipImmediately(latest)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "forward.fill")
-                            if let remaining = autoSkipRemaining(for: segment) {
-                                Text(segment.countdownLabel(remaining: remaining))
-                                    .fontWeight(.semibold).monospacedDigit()
-                            } else {
-                                Text(segment.label).fontWeight(.semibold)
+                    if skipActionDelayed, let remaining = autoSkipRemaining(for: segment) {
+                        Text(segment.countdownLabel(remaining: remaining))
+                            .fontWeight(.semibold).monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16).padding(.vertical, 12)
+                            .vortxPlayerPanel(in: Capsule())
+                    } else {
+                        Button {
+                            // Timing may improve between touch-down and release. Manual Skip follows
+                            // the current marker for this file independently of the automatic timer.
+                            guard autoSkipMediaIdentity == interactionMediaID,
+                                  sourceSwitchGeneration == interactionSource,
+                                  episodeSwitchGeneration == interactionEpisode,
+                                  let latest = currentSkip, latest.kind == segment.kind else { return }
+                            skipImmediately(latest)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "forward.fill")
+                                if let remaining = autoSkipRemaining(for: segment) {
+                                    Text(segment.countdownLabel(remaining: remaining))
+                                        .fontWeight(.semibold).monospacedDigit()
+                                } else {
+                                    Text(segment.label).fontWeight(.semibold)
+                                }
                             }
+                            .padding(.horizontal, 17).padding(.vertical, 12)
+                            .foregroundStyle(Theme.Palette.onAccent)
+                            .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                         }
-                        .padding(.horizontal, 17).padding(.vertical, 12)
-                        .foregroundStyle(Theme.Palette.onAccent)
-                        .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-                        .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(segment.skipNowLabel)
+                        .accessibilityHint(SkipSegment.skipHint)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(segment.skipNowLabel)
-                    .accessibilityHint(SkipSegment.skipHint)
 
                     if autoSkipRemaining(for: segment) != nil {
                         Button {
@@ -13836,8 +13911,21 @@ struct PlayerScreen: View {
                     sharesChrome: skipSharesChrome, chromeHeight: Double(bottomChromeHeight))))
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: bottomChromeHeight)
+        .animation(skipReduceMotion ? nil : .easeInOut(duration: 0.2), value: bottomChromeHeight)
         .transition(.opacity)
+    }
+
+    /// Move only the manual action. During a delay the real countdown still exposes Cancel.
+    private func updateSkipPrompt(at time: Double, active: SkipSegment?) {
+        let offset = autoSkipKinds.introPromptOffset
+        let manual = hasStartedPlaying && offset != 0
+            ? skipTimeline.manualPrompt(at: time, offset: offset, pending: skipTimingPending) : active
+        let delayed = active != nil && manual == nil
+        if skipActionDelayed != delayed { skipActionDelayed = delayed }
+        let prompt = active ?? manual
+        if prompt != currentSkip {
+            withAnimation(skipReduceMotion ? nil : .easeInOut(duration: 0.2)) { currentSkip = prompt }
+        }
     }
 
     private func updateCurrentSkip(at time: Double) {
@@ -13872,9 +13960,7 @@ struct PlayerScreen: View {
             if currentSkip != nil { withAnimation { currentSkip = nil } }
             return
         }
-        if skip != currentSkip {
-            withAnimation(.easeInOut(duration: 0.2)) { currentSkip = skip }
-        }
+        updateSkipPrompt(at: time, active: skip)
     }
     private func refreshSkipSegments() {
         let chapters = coordinator.player?.editionChapters() ?? []
@@ -14275,7 +14361,7 @@ struct PlayerScreen: View {
                 onNext()
             }
         case .skipSegment:
-            guard let segment = currentSkip, !autoSkipCountdown.isSuppressed(for: segment),
+            guard let segment = currentSkip, !skipActionDelayed, !autoSkipCountdown.isSuppressed(for: segment),
                   PlayerSkipChromePolicy.showsPrompt(controlsVisible: controlsVisible, sharesChrome: skipSharesChrome),
                   upNextRemaining == nil else { return false }
             skipImmediately(segment)
@@ -16781,14 +16867,16 @@ struct PlayerScreen: View {
             for group in SourceQuickFilterPolicy.playerWindow(ordered, order: order) {
                 groupCount += 1
                 let heading = SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)")
-                rs.append(Row(label: heading, isHeader: true))
+                rs.append(Row(label: heading + " · " + String(localized: "\(group.streams.count) shown"), isHeader: true))
                 for stream in group.streams {
                     count += 1
                     let info = StreamRanking.sourceRowDetail(stream)
                     let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
                     let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
+                    let notes = SourceExplanations.player(stream: stream, group: group.id,
+                        meta: privatePlayback == nil ? (pendingAdvance?.meta ?? curMeta) : nil, audio: sessionAudioLanguages?.first, viewer: sourceNoteViewer)
                     let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts, stream: stream,
-                                                    summary: info.size.map { "\(info.tags) · \($0)" } ?? info.tags)
+                                                    summary: info.size.map { "\(info.tags) · \($0)" } ?? info.tags, sourceNotes: notes)
                     rs.append(Row(label: "\(info.tags)   \(name)", detail: info.size ?? "",
                                   selected: selected?.id == group.id && selected?.row == stream,
                                   accessibilityHint: "Switches at the current playback position", sourceBadges: badges) {

@@ -968,6 +968,9 @@ struct iOSSettingsView: View {
             if autoSkipDelaySeconds > 0, let choices = AutoSkipKindToggles(core: core) {
                 choices.id(profiles.activeID).tint(Theme.Palette.accent)
             }
+            if let timing = IntroPromptControl(core: core) {
+                timing.id(profiles.activeID)
+            }
             Picker("Skip timestamps source", selection: $skipProvider) {
                 Text("TheIntroDB").tag("theintrodb")
                 Text("SkipDB").tag("skipdb")
@@ -2528,6 +2531,7 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
                                 "device playback check", "recommendations", "format test", "undo", "hardware decoder",
                                 "customize player controls", "customise player controls", "player controls", "toolbar",
                                 "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
+                                "skip intro button timing", "intro timing", "intro prompt", "intro offset", "intro delay",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",
                                 "trickplay", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
                                 "trailer language", "default volume",

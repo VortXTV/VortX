@@ -85,6 +85,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -167,14 +168,16 @@ import com.vortx.android.singularity.SourceIndexLifecycle
 import com.vortx.android.skip.AutoSkipCountdownDecision
 import com.vortx.android.skip.AutoSkipCountdownPolicy
 import com.vortx.android.skip.AutoSkipCountdownState
-import com.vortx.android.skip.AutoSkipSegmentKey
+import com.vortx.android.skip.IntroPromptTiming
 import com.vortx.android.skip.MpvChapter
 import com.vortx.android.skip.SegmentResolver
 import com.vortx.android.skip.SegmentCandidate
 import com.vortx.android.skip.SkipSegment
 import com.vortx.android.skip.SkipSegments
+import com.vortx.android.skip.SkipTimeline
 import com.vortx.android.skip.SkipTimestampService
 import com.vortx.android.skip.mountedSkipIdentity
+import com.vortx.android.skip.presentedAt
 import com.vortx.android.trickplay.TrickplaySession
 import com.vortx.android.ui.theme.vortxGlassProminent
 import com.vortx.android.ui.theme.vortxPlayerGlass
@@ -1916,47 +1919,6 @@ fun PlayerScreen(
         !engine.state.value.hasEnded && !engine.state.value.hasError && !castOwned &&
         withCurrentSubtitleOwnerState { true }
 
-    fun ownsSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment): Boolean {
-        val current = owner.engine.state.value
-        val positionSec = current.positionMs.coerceAtLeast(0L) / 1000.0
-        return builtEngine === owner.engine &&
-            engine === owner.engine &&
-            engineHolder.get() === owner.engine &&
-            playbackSessionKey == owner.sessionKey && sourceSwitchState.sessionKey == owner.sessionKey &&
-            originalPlaybackOwner?.isActive == true && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
-            skipSeekRevision == owner.seekRevision &&
-            (!segment.serverPrompt || (!markerChoice.markers.isNullOrEmpty() && serverReaderCurrent())) &&
-            autoSkipIdentity == owner.mediaId &&
-            !autoSkipCountdown.isSuppressed(segment) &&
-            positionSec >= segment.start &&
-            positionSec < segment.end &&
-            !sourceSwitchState.isSwitching &&
-            !playerExitRequested &&
-            !controlsLocked &&
-            !pip.isInPip &&
-            !castOwned &&
-            !effectiveError &&
-            !current.hasEnded && !current.hasError
-    }
-
-    fun isCurrentAutoSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment): Boolean =
-        ownsSkipAction(owner, segment) &&
-            AutoSkipCountdownPolicy.isCurrent(
-                state = autoSkipCountdown,
-                mediaId = owner.mediaId,
-                segment = segment,
-                epoch = owner.epoch,
-            )
-
-    fun cancelAutomaticSkip(segment: SkipSegment, owner: AutoSkipActionOwner) {
-        if (!isCurrentAutoSkipAction(owner, segment)) return
-        val next = autoSkipCountdown.detachedCopy()
-        AutoSkipCountdownPolicy.bindMedia(next, autoSkipIdentity)
-        AutoSkipCountdownPolicy.cancel(next, segment)
-        autoSkipCountdown = next
-        autoSkipDecision = AutoSkipCountdownDecision.Idle
-    }
-
     // System MediaSession over the live engine: headset/Bluetooth transport, the Android TV
     // now-playing row, assistant play/pause. Scoped to this composition (no background playback
     // exists to outlive it); rebuilt with the engine on a mid-session ExoPlayer fallback.
@@ -1993,6 +1955,10 @@ fun PlayerScreen(
                 playerExitRequested
         ) return@LaunchedEffect
         if (currentPlayable.serverPlaybackIssue()?.stopRetry == true || currentPlayable.serverAccessEnded()) return@LaunchedEffect
+        if (!castOwned && !partyFollower() && engineHolder.get() === engine && sourceSwitchState.playable === currentPlayable &&
+            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && originalPlaybackOwner?.isActive == true) {
+            sourceOptions.observations?.failed(currentPlayable, runtimeMismatch, stallError)
+        }
         val dispatch = currentOnSourceFailed ?: return@LaunchedEffect
         if (currentPlayable.privateSession != null) return@LaunchedEffect
         sourceFailureDispatched = true
@@ -2994,12 +2960,8 @@ fun PlayerScreen(
             markerChoice = if (mounted()) result else ServerSegmentReader.Choice()
         }
     }
-    val skipTimeline = remember(playbackSessionKey, titleMarkers, markerChoice.markers, playerState.durationMs, chapters) {
-        val markers = if (currentPlayable.isLive || currentPlayable.isTrailer) emptyList() else {
-            chapters.map { MpvChapter(it.title, it.startMs / 1000.0) }
-        }
-        SegmentResolver.timeline(titleMarkers + markerChoice.markers.orEmpty(), playerState.durationMs / 1000.0, markers)
-    }
+    val skipTimeline = rememberSkipTimeline(playbackSessionKey, titleMarkers, markerChoice.markers,
+        playerState.durationMs, chapters, currentPlayable.isLive || currentPlayable.isTrailer)
     val skipSegments = skipTimeline.segments
     // A single terminal sample can also revise the duration. That retires old skip targets, but
     // must not promote an early end while this source’s latest timing is still unknown.
@@ -3069,11 +3031,54 @@ fun PlayerScreen(
         }
     }
 
+    val introPrompts by rememberIntroPrompts(skipStore, captionSettings.viewer, skipTimeline, waitingForMarkers)
+    fun skipOwner() = AutoSkipActionOwner(autoSkipIdentity, playbackSessionKey, engine,
+        autoSkipCountdown.epoch, skipSeekRevision, playerState)
+
+    fun ownsSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment): Boolean {
+        val current = owner.engine.state.value
+        return builtEngine === owner.engine &&
+            engine === owner.engine &&
+            engineHolder.get() === owner.engine &&
+            playbackSessionKey == owner.sessionKey && sourceSwitchState.sessionKey == owner.sessionKey &&
+            originalPlaybackOwner?.isActive == true && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+            skipSeekRevision == owner.seekRevision &&
+            (!segment.serverPrompt || (!markerChoice.markers.isNullOrEmpty() && serverReaderCurrent())) &&
+            autoSkipIdentity == owner.mediaId &&
+            !autoSkipCountdown.isSuppressed(segment) &&
+            introPrompts.presentedAt(latestSkipSegments, current.positionMs, autoSkipDecision)?.segment == segment &&
+            (!introPrompts.adjusts(segment) || (owner.stillMounted(current) && skipStore.canEditPriorities)) &&
+            !sourceSwitchState.isSwitching &&
+            !playerExitRequested &&
+            !controlsLocked &&
+            !pip.isInPip &&
+            !castOwned &&
+            !effectiveError &&
+            !current.hasEnded && !current.hasError
+    }
+
+    fun isCurrentAutoSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment): Boolean =
+        ownsSkipAction(owner, segment) &&
+            (AutoSkipCountdownPolicy.isCurrent(autoSkipCountdown, owner.mediaId, segment, owner.epoch) ||
+                // TV Back can dismiss a leading manual pill before its countdown has begun.
+                (introPrompts.leads(segment, owner.engine.state.value.positionMs) &&
+                    autoSkipCountdown.mediaId == owner.mediaId && autoSkipCountdown.epoch == owner.epoch))
+
+    fun cancelAutomaticSkip(segment: SkipSegment, owner: AutoSkipActionOwner) {
+        if (!isCurrentAutoSkipAction(owner, segment)) return
+        val next = autoSkipCountdown.detachedCopy()
+        AutoSkipCountdownPolicy.bindMedia(next, autoSkipIdentity)
+        AutoSkipCountdownPolicy.cancel(next, segment)
+        autoSkipCountdown = next
+        autoSkipDecision = AutoSkipCountdownDecision.Idle
+    }
+
     fun manualSkip(pressed: SkipSegment, owner: AutoSkipActionOwner): Boolean {
         // The active file may have supplied better timing since the viewer pressed the button.
-        val segment = SkipSegments.manualTarget(latestSkipSegments, owner.engine.state.value.positionMs, pressed.kind)
+        val positionMs = owner.engine.state.value.positionMs
+        val segment = SkipSegments.manualTarget(latestSkipSegments, positionMs, pressed.kind, introPrompts)
             ?: return false
-        if (!ownsSkipAction(owner, segment)) return false
+        if (!introPrompts.acceptsCorrection(pressed, segment, positionMs) || !ownsSkipAction(owner, segment)) return false
         val upperBound = latestState.durationMs.takeIf { it > 0L }
         val target = (segment.end * 1000.0).roundToLong()
             .coerceAtLeast(0L)
@@ -3096,13 +3101,16 @@ fun PlayerScreen(
         return true
     }
 
-    val visibleSkip = if (!controlsLocked && !pip.isInPip && !castOwned && !effectiveError &&
+    val visiblePrompt = if (!controlsLocked && !pip.isInPip && !castOwned && !effectiveError &&
         !playerState.hasEnded && !sourceSwitchState.isSwitching && !playerExitRequested) {
-        activeSkipSegment(skipSegments, playerState.positionMs)?.takeUnless { autoSkipCountdown.isSuppressed(it) }
+        introPrompts.presentedAt(skipSegments, playerState.positionMs, autoSkipDecision)?.takeUnless {
+            autoSkipCountdown.isSuppressed(it.segment) || playerState.seekPending && introPrompts.leads(it.segment, playerState.positionMs)
+        }
     } else null
+    val visibleSkip = visiblePrompt?.segment
     val visibleSkipDelay = visibleSkip?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds)
     var skipPillFocusedCancel by remember(playbackSessionKey, visibleSkip?.kind, skipSeekRevision, visibleSkipDelay) {
-        mutableStateOf(false)
+        mutableStateOf(visiblePrompt?.manual == false)
     }
 
     val followingPartyHost = partyUi?.followingHost == true
@@ -3555,11 +3563,10 @@ fun PlayerScreen(
                 pip.enter()
             }
             PlayerKeyboardShortcut.SKIP_SEGMENT -> {
-                val segment = activeSkipSegment(skipSegments, engine.state.value.positionMs)
+                val segment = introPrompts.at(skipSegments, engine.state.value.positionMs)
                     ?.takeUnless { autoSkipCountdown.isSuppressed(it) }
                     ?: return false
-                val owner = AutoSkipActionOwner(autoSkipIdentity, playbackSessionKey, engine, autoSkipCountdown.epoch, skipSeekRevision)
-                if (!manualSkip(segment, owner)) return false
+                if (!manualSkip(segment, skipOwner())) return false
             }
             PlayerKeyboardShortcut.PREVIOUS_EPISODE, PlayerKeyboardShortcut.NEXT_EPISODE -> {
                 if (isLocalSession || currentOnSwitchEpisode == null) return false
@@ -4136,30 +4143,22 @@ fun PlayerScreen(
                     if (!native.hasNoModifiers() || !navigation) return@onKeyEvent false
                 }
                 if (!controlsVisible) {
-                    // TV hidden-chrome SKIP PILL reachability: while a resolved skip segment sits under the
-                    // playhead and its pill has not been waved off, Select seeks past it and Back dismisses the
+                    // TV hidden-chrome SKIP PILL reachability: while a resolved prompt is visible
+                    // and its pill has not been waved off, Select seeks past it and Back dismisses the
                     // pill (rather than leaving the player), so the couch reaches the skip without raising the
                     // whole transport bar. The phone host passes isTvPlayer=false, so this is inert there and
                     // Back keeps its "leave the player" meaning.
                     val activeSkip = visibleSkip.takeIf { isTvPlayer }
                     if (activeSkip != null && !autoSkipCountdown.isSuppressed(activeSkip)) {
-                        val countdownPromptVisible = !activeSkip.serverPrompt &&
-                            (autoSkipDecision as? AutoSkipCountdownDecision.Prompt)
-                                ?.segment == AutoSkipSegmentKey(activeSkip)
-                        val activeSkipOwner = AutoSkipActionOwner(
-                            mediaId = autoSkipIdentity,
-                            sessionKey = playbackSessionKey,
-                            engine = engine,
-                            epoch = autoSkipCountdown.epoch,
-                            seekRevision = skipSeekRevision,
-                        )
+                        val countdownPromptVisible = visiblePrompt?.remainingSeconds != null
+                        val activeSkipOwner = skipOwner()
                         when (event.key) {
                             Key.Back, Key.Escape -> {
                                 cancelAutomaticSkip(activeSkip, activeSkipOwner)
                                 return@onKeyEvent true
                             }
                             Key.Enter, Key.NumPadEnter, Key.DirectionCenter -> {
-                                if (countdownPromptVisible && skipPillFocusedCancel) {
+                                if (visiblePrompt?.selectsCancel(skipPillFocusedCancel) == true) {
                                     cancelAutomaticSkip(activeSkip, activeSkipOwner)
                                 } else {
                                     manualSkip(activeSkip, activeSkipOwner)
@@ -4169,7 +4168,7 @@ fun PlayerScreen(
                             Key.DirectionLeft, Key.DirectionRight -> if (countdownPromptVisible) {
                                 // With a live countdown, Left/Right chooses the primary action or the
                                 // reachable X; without a countdown (Off), those keys retain seek meaning.
-                                skipPillFocusedCancel = event.key == Key.DirectionRight
+                                skipPillFocusedCancel = event.key == Key.DirectionRight || !visiblePrompt.manual
                                 return@onKeyEvent true
                             }
                             else -> Unit
@@ -4757,24 +4756,19 @@ fun PlayerScreen(
         )
 
         // The Skip Intro / Skip Recap / Skip Credits affordance, drawn OVER the chrome (declared last) at
-        // the bottom-right, clear of the transport bar. Shows only while the playhead sits inside a
-        // resolved segment; a tap seeks to the segment end. Engine-agnostic (drives the same local seek
+        // the bottom-right, clear of the transport bar. A tap seeks to the resolved segment end.
+        // Only the intro prompt's appearance can move. Engine-agnostic (drives the same local seek
         // fence the scrubber does), so it works identically on libmpv and ExoPlayer.
         // While locked, the skip affordance is withheld too: it is a tappable seek, exactly the class
         // of accidental input the lock exists to prevent. Withheld in PiP for the same reason the
         // chrome is: nothing in the small window is tappable by the app.
         if (visibleSkip != null) {
-            val skipActionOwner = AutoSkipActionOwner(
-                mediaId = autoSkipIdentity,
-                sessionKey = playbackSessionKey,
-                engine = engine,
-                epoch = autoSkipCountdown.epoch,
-                seekRevision = skipSeekRevision,
-            )
+            val skipActionOwner = skipOwner()
             key(playbackSessionKey, engine, skipSeekRevision, visibleSkip.kind) {
                 SkipButton(
                     segments = skipSegments,
                     positionMs = playerState.positionMs,
+                    introPrompts = introPrompts,
                     emberAccent = emberAccent,
                     decision = autoSkipDecision,
                     countdownState = autoSkipCountdown,
@@ -5098,13 +5092,45 @@ private data class AutoSkipActionOwner(
     val engine: PlayerEngine,
     val epoch: Long,
     val seekRevision: Long,
-)
+    val sample: PlayerState,
+) {
+    fun stillMounted(current: PlayerState): Boolean =
+        !sample.seekPending && !current.seekPending && current.seekLoad == sample.seekLoad &&
+            current.seekRevision == sample.seekRevision && current.durationMs == sample.durationMs
+}
+
+@Composable
+private fun rememberSkipTimeline(
+    session: PlayerPlaybackSessionKey, title: List<SegmentCandidate>, server: List<SegmentCandidate>?,
+    durationMs: Long, chapters: List<PlayerChapter>, ignoreChapters: Boolean,
+): SkipTimeline = remember(session, title, server, durationMs, chapters, ignoreChapters) {
+    val markers = if (ignoreChapters) emptyList() else chapters.map { MpvChapter(it.title, it.startMs / 1000.0) }
+    SegmentResolver.timeline(title + server.orEmpty(), durationMs / 1000.0, markers)
+}
+
+@Composable
+private fun rememberIntroPrompts(
+    store: TrackPreferencesStore, viewer: CaptionViewer?, timeline: SkipTimeline,
+    waitingForMarkers: Boolean,
+): androidx.compose.runtime.State<IntroPromptTiming> {
+    var seconds by remember(store, viewer) { mutableStateOf(store.introPromptSeconds) }
+    DisposableEffect(store, viewer) {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            seconds = store.introPromptSeconds
+        }
+        store.skipKindPrefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { store.skipKindPrefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    return rememberUpdatedState(remember(timeline, seconds, waitingForMarkers) {
+        timeline.introPrompts(seconds, waitingForMarkers)
+    })
+}
 
 private fun activeSkipSegment(segments: List<SkipSegment>, positionMs: Long): SkipSegment? =
     SkipSegments.activeAt(segments, positionMs)
 
-/// The Skip Intro / Skip Recap / Skip Credits button. Renders only while the playhead is inside one of the
-/// resolved [segments]; a tap seeks to that segment's end (ms). Positioned bottom-right, above the
+/// Each prompt uses the original [segments] entry for its label, cancellation key and seek target.
+/// The optional intro offset only moves when the button appears. Positioned bottom-right, above the
 /// transport bar, as ember glass matching the player's other badges. Match the exact TV input sample
 /// because adjacent markers can change within a single second.
 /// A live countdown gets a separate, reachable 48dp X action; Off keeps the manual Skip pill without X.
@@ -5119,20 +5145,18 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
     onSkip: (SkipSegment) -> Unit,
     onCancel: (SkipSegment) -> Unit,
     modifier: Modifier = Modifier,
+    introPrompts: IntroPromptTiming = IntroPromptTiming.Original,
 ) {
     if (segments.isEmpty()) return
-    val active = activeSkipSegment(segments, positionMs) ?: return
+    val prompt = introPrompts.presentedAt(segments, positionMs, decision) ?: return
+    val active = prompt.segment
     if (countdownState.isSuppressed(active)) return
-    val activeKey = AutoSkipSegmentKey(active)
-    val remainingSeconds = (decision as? AutoSkipCountdownDecision.Prompt)
-        ?.takeIf { !active.serverPrompt && it.segment == activeKey }
-        ?.remainingSeconds
-        ?.let { kotlin.math.ceil(it).toInt().coerceAtLeast(1) }
+    val remainingSeconds = prompt.remainingSeconds
     val words = playerSkipWords(active.kind)
     val displayLabel = if (remainingSeconds == null) stringResource(words.manual)
         else stringResource(words.timer, remainingSeconds)
     val spokenLabel = if (remainingSeconds == null) displayLabel else playerCount(words.spoken, remainingSeconds)
-    val cancelActionSelected = remainingSeconds != null && cancelFocused
+    val cancelActionSelected = prompt.selectsCancel(cancelFocused)
     val primaryActionSelected = !cancelActionSelected
     val action = VortXTheme.colors.glassAction(tint = emberAccent)
     val shape = RoundedCornerShape(10.dp)
@@ -5145,7 +5169,7 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(
+        if (prompt.manual) Row(
             modifier = Modifier
                 .sizeIn(minHeight = 48.dp)
                 .vortxGlassProminent(shape, emberAccent)
@@ -5173,26 +5197,29 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
         }
         if (remainingSeconds != null) {
             val cancelLabel = stringResource(words.cancel)
+            val countdown = if (prompt.manual) null else playerCount(R.plurals.intro_prompt_remaining, remainingSeconds)
             val selection = if (cancelActionSelected) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha, emberAccent) else null
             Box(
                 modifier = Modifier
-                    .size(48.dp)
+                    .then(if (prompt.manual) Modifier.size(48.dp) else Modifier.sizeIn(minHeight = 48.dp))
                     .then(if (selection != null) Modifier.vortxGlass(shape, fill = selection.fill,
                         activeFill = Color.White, shadow = VortXGlass.Shadow.disc)
                     else Modifier.vortxPlayerGlass(shape, emberAccent))
                     .clickable(role = Role.Button) { onCancel(active) }
                     .clearAndSetSemantics {
                         contentDescription = cancelLabel
+                        if (countdown != null) stateDescription = countdown
                         selected = cancelActionSelected
                     },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "×",
+                    text = if (prompt.manual) "×" else stringResource(R.string.intro_prompt_cancel_timer, remainingSeconds),
+                    modifier = if (prompt.manual) Modifier else Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     color = selection?.ink ?: Color.White,
                     style = LocalTextStyle.current.copy(shadow = if (cancelActionSelected) null else VortXGlass.inkShadow),
                     fontWeight = FontWeight.Bold,
-                    fontSize = 24.sp,
+                    fontSize = if (prompt.manual) 24.sp else 14.sp,
                 )
             }
         }

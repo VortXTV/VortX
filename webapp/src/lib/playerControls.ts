@@ -39,9 +39,10 @@ import {
   invalidatePendingAutoSkip,
   isAutoSkipSuppressed,
   skipButtonView,
+  type AutoSkipDecision,
   type AutoSkipState,
 } from "./autoSkip";
-import { skipLabel } from "./skip";
+import { skipLabel, skipPromptAt } from "./skip";
 import { NEAR_CREDITS_REMAINING_SECONDS, nearCredits } from "./nextEpisodeTiming";
 import { STILL_WATCHING_COPY, STILL_WATCHING_POLL_MS, createStillWatchingGuard } from "./stillWatching";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
@@ -112,6 +113,7 @@ const TIMING_NOTICE_MS = NOTICE_SECONDS * 1000;
 export interface SkipSegment {
   kind: "intro" | "recap" | "credits" | "preview";
   manualOnly?: boolean;
+  introLeadFloor?: number;
   start: number;
   end: number;
 }
@@ -313,7 +315,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
       <div class="pl-corner">
         <button class="pl-skipseg" id="pl-skipseg" hidden aria-keyshortcuts="S" title="Skip segment (S)"></button>
-        <button class="pl-skipseg-cancel" id="pl-skipseg-cancel" aria-keyshortcuts="Escape" hidden>${icon("close")}</button>
+        <button class="pl-skipseg-cancel" id="pl-skipseg-cancel" aria-keyshortcuts="Escape" hidden><span id="pl-skipseg-count"></span>${icon("close")}</button>
         ${ctx.autoAdvance ? '<button class="pl-stay" id="pl-stay" aria-label="Stay here, cancel the next episode" aria-keyshortcuts="Escape" hidden>Stay here</button>' : ""}
         ${ctx.hasNextEpisode ? `<button class="pl-next" id="pl-next" aria-label="Next episode" aria-keyshortcuts="N" title="Next episode (N)">${icon("fast-forward") || "⟳"}<span>Next Episode</span></button>` : ""}
       </div>
@@ -496,6 +498,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     tip.style.transform = `translateX(-${fraction * 100}%)`;
   };
   const preview = (time: number | null) => {
+    const changed = (previewTime === null) !== (time === null);
     if (previewTime === null && time !== null) previewSource = video.src;
     previewTime = time;
     if (time !== null) {
@@ -510,6 +513,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     setText(seekStatus, time !== null && document.activeElement !== seek ? `Preview ${tipLabel.textContent}` : "");
     tip.style.opacity = time === null ? "" : "1";
     renderProgress();
+    if (changed && introPromptSeconds) paintSkip();
   };
   const keys = createKeySeek(video, () => scrubPointer === null && !holdFrom && canSeek(), preview);
   function cancelSeek(): boolean {
@@ -745,7 +749,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   });
 
   // ---- skip intro / outro ----
-  // The button is shown only while playback is inside a known segment; clicking it jumps past the segment. With
+  // A manual intro prompt can lead or lag a known segment. Its target stays at the original end. With
   // automatic skip on (Settings > Playback), it counts down through real playback only and then skips by itself;
   // the cancel button beside it, Escape or the TV remote's Back stops that for this segment (autoSkip.ts, the apps'
   // countdown policy). The memory lives with the play session, so a source fallback keeps it; a countdown that was
@@ -756,7 +760,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let activeSeg: SkipSegment | null = null;
   let skipDisposed = false;
   const skipViewer = viewerLocal("auto-skip-kinds");
-  let autoSkipKinds = autoSkipKindSetting(skipViewer)?.values;
+  const initialSkip = autoSkipKindSetting(skipViewer);
+  let autoSkipKinds = initialSkip?.values;
+  let introPromptSeconds = initialSkip?.introPromptSeconds ?? 0;
+  let promptSeg: SkipSegment | null = null;
+  let lastDecision: AutoSkipDecision = { kind: "idle" };
+  const readSkip = () => {
+    const current = viewerLocal("auto-skip-kinds");
+    return current && current.key === skipViewer?.key ? autoSkipKindSetting(current) : null;
+  };
   let autoSkip = invalidatePendingAutoSkip(ctx.autoSkipMemory?.get() ?? autoSkipState(ctx.title), null);
   const keepAutoSkip = (next: AutoSkipState): void => {
     autoSkip = next;
@@ -799,28 +811,51 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       video.currentTime = step.decision.targetSeconds;
       activeSeg = null;
     }
-    const view = activeSeg
-      ? skipButtonView(activeSeg, skipLabel(activeSeg.kind), step.decision, isAutoSkipSuppressed(autoSkip, activeSeg))
-      : skipButtonView(null, "", step.decision, false);
-    const shown = JSON.stringify(view);
+    lastDecision = step.decision;
+    paintSkip();
+  };
+  const adjustedPrompt = () => video.seeking || video.ended || video.error || previewTime !== null || !onDemand()
+    ? null : skipPromptAt(skipSegments, video.currentTime, introPromptSeconds);
+  const paintSkip = () => {
+    if (!skipBtn || !mounted()) return;
+    const adjusted = introPromptSeconds !== 0 && (!activeSeg || activeSeg.kind === "intro");
+    promptSeg = lastDecision.kind === "skip" ? null : adjusted ? adjustedPrompt() : activeSeg;
+    // When a later button would hide an automatic countdown, keep the warning and Cancel visible together.
+    const segment = promptSeg ?? (lastDecision.kind === "prompt" ? activeSeg : null);
+    const view = segment
+      ? skipButtonView(segment, skipLabel(segment.kind), lastDecision, isAutoSkipSuppressed(autoSkip, segment))
+      : skipButtonView(null, "", lastDecision, false);
+    const deferred = !promptSeg && view.cancel;
+    const shifted = adjusted && promptSeg?.kind === "intro" && !view.hidden;
+    const shown = JSON.stringify([view, deferred, shifted]);
     if (shown === shownSkip) return;
     shownSkip = shown;
-    skipBtn.hidden = view.hidden;
-    if (!view.hidden) {
+    // Assigning currentTime may set seeking immediately. Return focus before the hidden control loses it.
+    const focusLost = previewTime === null &&
+      (skipCorner?.classList.contains("intro-prompt") || skipCancel?.classList.contains("with-count")) &&
+      ((document.activeElement === skipBtn && (view.hidden || deferred)) || (document.activeElement === skipCancel && !view.cancel));
+    skipBtn.hidden = view.hidden || deferred;
+    if (!skipBtn.hidden) {
       skipBtn.textContent = view.text;
       skipBtn.setAttribute("aria-label", view.ariaLabel);
       skipBtn.title = view.ariaLabel;
     }
     if (skipCancel) {
       skipCancel.hidden = !view.cancel;
+      skipCancel.classList.toggle("with-count", deferred);
+      const count = deferred && lastDecision.kind === "prompt" ? `Skipping intro in ${Math.ceil(lastDecision.remainingSeconds)}s` : "";
+      setText($("pl-skipseg-count")!, count);
       if (view.cancel && activeSeg) {
-        skipCancel.setAttribute("aria-label", cancelAutoSkipLabel(activeSeg));
-        skipCancel.title = cancelAutoSkipLabel(activeSeg);
+        const label = (count ? count + ". " : "") + cancelAutoSkipLabel(activeSeg);
+        skipCancel.setAttribute("aria-label", label);
+        skipCancel.title = label;
       }
     }
     // A running countdown keeps its corner on screen while the rest of the chrome hides, so a skip never comes
     // unannounced. A class, not :has(), which the browsers in older TVs drop.
     skipCorner?.classList.toggle("counting", view.cancel);
+    skipCorner?.classList.toggle("intro-prompt", shifted);
+    if (focusLost) (deferred && skipCancel ? skipCancel : stage).focus({ preventScroll: true });
   };
   /** Cancel a running countdown for the segment playback is in. False when none is running. */
   const cancelCountdown = (): boolean => {
@@ -833,11 +868,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   skipBtn?.addEventListener("click", () => {
     if (!ownsVideo()) return;
-    if (activeSeg && !skipBtn.hidden) {
-      const pressed = activeSeg.kind;
+    if (promptSeg && !skipBtn.hidden) {
+      const pressed = promptSeg;
       skipSegments = ctx.refreshSkipTiming?.(true) ?? skipSegments;
-      const current = skipSegments.find(s => s.kind === pressed && video.currentTime >= s.start && video.currentTime < s.end);
-      if (!current) { renderSkip(); return; }
+      const adjusted = pressed.kind === "intro" && introPromptSeconds !== 0;
+      const current = adjusted ? adjustedPrompt() :
+        skipSegments.find(s => s.kind === pressed.kind && video.currentTime >= s.start && video.currentTime < s.end);
+      if (!current || (adjusted && (current.kind !== pressed.kind || current.start !== pressed.start ||
+          current.end !== pressed.end || readSkip()?.introPromptSeconds !== introPromptSeconds || !ownsVideo()))) {
+        renderSkip();
+        return;
+      }
       keepAutoSkip(completeAutoSkip(autoSkip, current));
       video.currentTime = current.end;
     }
@@ -850,6 +891,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // A seek the viewer makes starts any countdown again from where playback lands.
   onMedia("seeking", () => {
     if (ownsVideo()) keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
+    if (introPromptSeconds) paintSkip();
   });
 
   // ---- still watching? ----
@@ -1030,7 +1072,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const source = !sourceRetired && ctx.sourcePresentation?.();
     if (source) {
       sections.push(`<div class="pl-source-details"><div class="pl-menu-h">Reported source</div>
-        <div class="sb-sample">${sourceBadgeSummary(getSettings(), source, undefined, badgePackEditor()?.pack())}</div></div>`);
+        <div class="sb-sample">${sourceBadgeSummary(getSettings(), source, undefined, badgePackEditor()?.pack())}</div>
+        ${explanation(source.reason)}</div>`);
     }
     if (ctx.live && (ctx.liveProgramme || ctx.liveChannel)) {
       const now = Date.now();
@@ -1394,6 +1437,24 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
+    }
+    // TV Up reaches the intro controls without stealing focus when the prompt appears.
+    if (introPromptSeconds && !openMenu && !stillWatching.isPrompting() && !timing.earOpen() &&
+        document.documentElement.classList.contains("tv") &&
+        !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && e.target instanceof HTMLElement &&
+        (promptSeg?.kind === "intro" || activeSeg?.kind === "intro")) {
+      const buttons = [skipBtn, skipCancel].filter((button): button is HTMLElement => !!button && !button.hidden);
+      const index = buttons.indexOf(e.target);
+      const enter = e.key === "ArrowUp" && (e.target === stage || e.target.matches(".pl-bar button")) && buttons.length;
+      if (enter || (index >= 0 && (tvOK || /^Arrow(Up|Down|Left|Right)$/.test(e.key)))) {
+        if (enter) buttons[0].focus();
+        else if (tvOK) { if (!e.repeat) buttons[index].click(); }
+        else if (e.key === "ArrowDown") stage.focus({ preventScroll: true });
+        else buttons[index + (e.key === "ArrowRight" ? 1 : -1)]?.focus();
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
     }
     // On a focused toolbar button the media keys already yield. Keep Down for the episode drawer.
     if (!openMenu && !stillWatching.isPrompting() && !timing.earOpen() && e.target instanceof HTMLElement &&
@@ -2209,7 +2270,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   onMedia("timeupdate", onTime);
   onMedia("progress", renderProgress);
-  onMedia("seeked", renderStay);
+  onMedia("seeked", () => {
+    renderStay();
+    if (introPromptSeconds) paintSkip();
+  });
   const refreshMoments = () => {
     if (!disposed && moments && openMenu === "settings") {
       momentNotice = "";
@@ -2231,21 +2295,26 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // A temporary viewer can still change speed. Repeat and borrowed captions belong
     // to the original play, even if a second notification switches straight back.
     replayRetired = true;
+    if (introPromptSeconds && !readSkip()) {
+      introPromptSeconds = 0;
+      paintSkip();
+    }
     refreshSpeed();
   };
   const refreshViewer = (event: StorageEvent) => {
     if (skipViewer && event.key === skipViewer.key && ownsVideo()) {
       // A roster rename retires old controls. Only the original account, profile and binding may refresh this play.
-      const current = viewerLocal("auto-skip-kinds");
-      const updated = current?.key === skipViewer.key ? autoSkipKindSetting(current) : null;
+      const updated = readSkip();
       if (updated) {
         const delay = configuredSkipDelay();
         const previousDelay = effectiveAutoSkipDelay(activeSeg, delay, autoSkipKinds);
+        const previousOffset = introPromptSeconds;
+        introPromptSeconds = updated.introPromptSeconds;
         autoSkipKinds = updated.values;
         if (effectiveAutoSkipDelay(activeSeg, delay, autoSkipKinds) !== previousDelay) {
           keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
           renderSkip();
-        }
+        } else if (previousOffset !== introPromptSeconds) paintSkip();
       }
     }
     if (viewerStorageChanged(event) || event.key?.startsWith("vortx.web.addons.v1") ||

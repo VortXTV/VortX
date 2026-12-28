@@ -97,6 +97,7 @@ export interface SourceToolsView {
   otherSort?: SourceSort;
   extra: number;
   limited: boolean;
+  compatibleOnly?: boolean;
   filters: SourceQuickFilters;
   menu: QuickMenu | null;
   /** The listed groups before the range and codec filters, for the counts: only the chosen add-on's when one is. */
@@ -105,7 +106,7 @@ export interface SourceToolsView {
 
 /** The order buttons, the range and codec chips (plus Reset once one is used), the open choices, and the note. */
 export function sourceTools(view: SourceToolsView): string {
-  const active = quickFiltersActive(view.filters);
+  const active = quickFiltersActive(view.filters) || view.compatibleOnly;
   function sortButtons(sort: SourceSort, action: string, title: string): string {
     const buttons = SORT_CHOICES.map(({ id, label }) =>
       `<button class="seg${sort === id ? " selected" : ""}" data-action="${action}" data-sort="${id}" aria-pressed="${sort === id}">${label}</button>`
@@ -124,7 +125,8 @@ export function sourceTools(view: SourceToolsView): string {
       ${order}
       <button class="chip" data-action="source-separate" aria-pressed="${!!view.otherSort}">${view.otherSort ? "Combine sources" : "Group by Instant filter"}</button>${limit}
       <div class="source-quick" role="group" aria-label="Source list filters">${
-        menuChip("range", view.filters, view.menu)}${menuChip("codec", view.filters, view.menu)}${reset}</div>
+        menuChip("range", view.filters, view.menu)}${menuChip("codec", view.filters, view.menu)}
+        <button class="chip${view.compatibleOnly ? " selected" : ""}" data-action="source-compatible" aria-pressed="${!!view.compatibleOnly}">${view.compatibleOnly ? "Show all formats" : "Likely compatible only"}</button>${reset}</div>
     </div>${view.menu ? menuChoices(view.menu, view.filters, view.index) : ""}${help}`;
 }
 

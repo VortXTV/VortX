@@ -110,6 +110,12 @@ enum Issue240PlaybackFailureTests {
                     && method("nextUntriedStream").contains("guard BadSourceAutoRetrySetting.isEnabled() else { return nil }")
                     && section(method("hopToNextSource"), from: "ProviderHealth.noteFailure(", to: "guard switchStream(")
                         .contains("nextUntriedStream()"))
+            let wait = section(exhausted, from: "if hopToNextSource(reason:", to: "awaitedFreshSources = true")
+            check("\(name) a spent hop budget goes straight to the terminal overlay",
+                  wait.contains("sourceHops < maxSourceHops") && wait.contains("downloadedPlayback == nil"))
+            check("\(name) waiting on a row does not keep recording the same provider failure",
+                  exhausted.contains("hopToNextSource(reason: \"fresh sources after wait\", recordFailure: false)")
+                    && method("hopToNextSource").contains("if recordFailure, let dying = currentStream"))
             let audio = method("admitIncomingEpisodeAudio")
             check("\(name) a rejected track still blocks commitment with automatic retry off",
                   audio.contains("let automaticRetry = BadSourceAutoRetrySetting.isEnabled()")

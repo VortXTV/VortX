@@ -518,7 +518,7 @@ class NativeSourceIndexRepositoryTest {
         assertTrue("pendingAutoPick -> sourceSticky.preference(id)?.addon" in load)
         assertTrue("forceRefresh ||" in load && "wantedAddon = wantedAddon" in load.substringAfter("else repo.streamUpdates("))
         val choice = source.indexOf("val selection = if (automatic || advance) automaticChoiceForAdvance(target.id)")
-        val lookup = source.indexOf("startSourceLoad(target.id, switchAddon = if (selection != null) null else bingePreference()?.addon)")
+        val lookup = source.indexOf("startSourceLoad(target.id, switchAddon = if (selection != null) null else bingePreference()?.addon, advance = selection)")
         assertTrue("Both Next paths require an admitted selection before the source lookup", choice in 0 until lookup)
         assertTrue("?: return Result.failure" in source.substring(choice, lookup).substringBefore("else null"))
         assertTrue("selection?.eligible(groups) ?: groups" in source)

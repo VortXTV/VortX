@@ -9,7 +9,33 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
 @MainActor final class SkipTransitionPlayer {
     struct Party { var isFollowing = false }
     var watchPartyPanelModel: Party?
-    var skipSegments = [SkipSegment]()
+    var skipTimeline = SkipTimeline(segments: [], protectedUntil: 0)
+    var skipSegments: [SkipSegment] {
+        get { skipTimeline.segments }
+        set { skipTimeline = SkipTimeline(segments: newValue, protectedUntil: 0) }
+    }
+    var autoSkipKinds = AutoSkipKinds()
+    var skipActionDelayed = false, skipReduceMotion = false
+    var autoSkipCountdownShown: AutoSkipCountdownState { autoSkipCountdown }
+    var watchPartyModel: Party? { watchPartyPanelModel }
+    var controlsHidden: Bool { !controlsVisible }
+    var showOptions = false, stillWatching = false, skipPillFocusedCancel = false
+    var skipLookupRefreshing = false, isCreditsUpNext = false
+    var skipPillDismissedSegment: SkipSegment?
+
+    func sample(_ time: Double) {
+        currentTime = time
+        updateCurrentSkip(at: time)
+    }
+
+    func offset(_ seconds: Int) {
+        let suite = "SkipTransition.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let viewer = UUID()
+        defaults.set(seconds, forKey: AutoSkipKinds.introKey(viewer) + ".promptOffsetSeconds")
+        autoSkipKinds = AutoSkipKinds.read(profile: viewer, in: defaults)
+    }
     var skipTimingPending = false
     var hasStartedPlaying = true, controlsVisible = false, isLocked = false, skipEditActive = false
     var isPaused = false, buffering = false, stillWatchingPrompt = false, loadFailed = false
@@ -22,6 +48,7 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
 
     func issueSeek(to destination: Double, reason: String) {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown)
+        if let visible = currentSkip, !visible.contains(destination) { currentSkip = nil }
         seeks.append(destination)
     }
 
@@ -38,6 +65,165 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
             if !value { failures += 1 }
             print(value ? "PASS" : "FAIL", name)
         }
+        let opening = SkipSegment(kind: .intro, start: 30, end: 60.125)
+        let lead = SkipTransitionPlayer()
+        lead.offset(-5)
+        lead.skipSegments = [opening]
+        lead.sample(24.999)
+        check(lead.currentSkip == nil, "a lead has a lower bound")
+        lead.sample(25)
+        check(lead.currentSkip == opening && lead.autoSkipCountdown.activeSegment == nil,
+              "an early prompt leaves the countdown inactive")
+        let early = lead.makeTap(opening)
+        lead.sourceSwitchGeneration += 1
+        early()
+        check(lead.seeks.isEmpty, "an old early action cannot move a replacement source")
+        let beforeRewind = lead.makeTap(opening)
+        lead.currentTime = 10
+        beforeRewind()
+        check(lead.seeks.isEmpty, "a held early action rechecks the playhead")
+        lead.sample(25)
+        lead.makeTap(opening)()
+        check(lead.seeks == [opening.end] && lead.autoSkipCountdown.isSuppressed(for: opening),
+              "the early action seeks to the original fractional end exactly once")
+
+        let late = SkipTransitionPlayer()
+        late.offset(10)
+        let brief = SkipSegment(kind: .intro, start: 0, end: 5.25, manualOnly: true)
+        late.skipSegments = [brief]
+        late.sample(4.249)
+        check(late.skipActionDelayed, "a short intro can delay its manual action")
+        #if tv
+        check(late.skipPillSegment == nil, "no remote action while the only button is delayed")
+        #endif
+        late.makeTap(brief)()
+        check(late.seeks.isEmpty, "a hidden manual action cannot skip")
+        late.sample(4.25)
+        check(late.currentSkip == brief && !late.skipActionDelayed, "a short intro leaves its last second")
+        late.makeTap(brief)()
+        check(late.seeks == [5.25], "delayed action keeps the admitted target")
+
+        let barrier = SkipTransitionPlayer()
+        barrier.offset(-10)
+        let recapBefore = SkipSegment(kind: .recap, start: 22, end: 26)
+        barrier.skipSegments = [recapBefore, opening]
+        barrier.sample(20)
+        check(barrier.currentSkip == nil, "a lead cannot jump across a future recap")
+        barrier.sample(24)
+        check(barrier.currentSkip == recapBefore, "a lead cannot replace the active recap")
+        barrier.sample(26)
+        check(barrier.currentSkip == opening, "an early intro becomes available after the recap")
+        barrier.skipTimeline = SegmentResolver.timeline([
+            .story(start: 21, end: 28.125, source: .chapter),
+            SegmentCandidate(kind: .intro, start: 30, end: 60, source: .chapter, confidence: 1)
+        ], duration: 300)
+        barrier.sample(20)
+        check(barrier.currentSkip == nil, "a lead cannot jump over an upcoming protected scene")
+        barrier.sample(28)
+        check(barrier.currentSkip == nil, "a lead cannot cut a protected scene short")
+        barrier.sample(28.125)
+        check(barrier.currentSkip?.kind == .intro, "a lead opens at the exact end of protection")
+        barrier.hasStartedPlaying = false
+        barrier.sample(29)
+        check(barrier.currentSkip == nil, "a lead cannot expose an unstarted load")
+        barrier.hasStartedPlaying = true
+        barrier.sample(30)
+        barrier.sample(60)
+        check(barrier.currentSkip == nil, "the prompt ends at the real boundary")
+
+        let chapterIntro = SegmentCandidate(kind: .intro, start: 30, end: 90, source: .chapter, confidence: 1)
+        let original = SkipSegment(kind: .intro, start: 30, end: 90)
+        for pending in [true, false] {
+            let reason = pending ? "a pending lookup" : "an incomplete cache"
+            let unconfirmed = SegmentResolver.timeline(
+                pending ? [chapterIntro] : [chapterIntro, .incompleteCache], duration: 300)
+            let held = SkipTransitionPlayer()
+            held.offset(-10)
+            held.skipSegments = [original]
+            held.sample(20)
+            let press = held.makeTap(original)
+            held.skipTimingPending = pending
+            held.skipTimeline = unconfirmed
+            press()
+            check(held.seeks.isEmpty, "a held lead rechecks \(reason) before seeking")
+
+            let blocked = SkipTransitionPlayer()
+            blocked.offset(-10)
+            blocked.skipTimingPending = pending
+            blocked.skipTimeline = unconfirmed
+            blocked.sample(20)
+            check(blocked.currentSkip == nil, "no leading prompt with \(reason)")
+            blocked.sample(30)
+            check(blocked.currentSkip == original && !blocked.skipActionDelayed,
+                  "\(reason) preserves the true intro start")
+            blocked.makeTap(original)()
+            check(blocked.seeks == [90], "\(reason) preserves the admitted manual end")
+
+            let refreshed = SkipTransitionPlayer()
+            refreshed.offset(-10)
+            refreshed.skipTimingPending = pending
+            refreshed.skipTimeline = unconfirmed
+            refreshed.sample(20)
+            refreshed.skipTimingPending = false
+            refreshed.skipTimeline = SegmentResolver.timeline([
+                chapterIntro, .story(start: 25, end: 28, source: .crowdAPI)
+            ], duration: 300)
+            refreshed.sample(20)
+            check(refreshed.currentSkip == nil, "a scene arriving after \(reason) protects the lead")
+            refreshed.sample(28)
+            check(refreshed.currentSkip == original, "a complete refresh unlocks only the safe lead")
+        }
+
+        for offset in [-10, 0, 10] {
+            let viewer = SkipTransitionPlayer()
+            viewer.offset(offset)
+            viewer.skipSegments = [opening]
+            viewer.autoSkipDelaySeconds = 5
+            for time in 20...33 { viewer.sample(Double(time)) }
+            check(viewer.seeks.isEmpty && viewer.autoSkipRemaining(for: opening) == 1,
+                  "automatic clock and cancellation stay available at offset \(offset)")
+            check(viewer.skipActionDelayed == (offset > 0), "only the manual action can wait at offset \(offset)")
+            viewer.sample(34)
+            check(viewer.seeks == [opening.end], "fixed automatic trigger at offset \(offset)")
+        }
+        #if tv
+        let focus = SkipTransitionPlayer()
+        focus.offset(2)
+        focus.autoSkipDelaySeconds = 5
+        focus.skipSegments = [opening]
+        focus.sample(30)
+        check(focus.skipPillSegment == opening && focus.skipActionDelayed,
+              "the remote can cancel during the manual delay")
+        focus.sample(31)
+        focus.sample(32)
+        check(focus.skipPillFocusedCancel && !focus.skipActionDelayed,
+              "adding the manual button keeps remote focus on the visible Cancel action")
+        #endif
+        let cancel = SkipTransitionPlayer()
+        cancel.autoSkipDelaySeconds = 5
+        cancel.offset(10)
+        cancel.skipSegments = [opening]
+        cancel.sample(30)
+        cancel.cancelAutomaticSkip(opening)
+        for time in 31...41 { cancel.sample(Double(time)) }
+        cancel.makeTap(opening)()
+        check(cancel.seeks.isEmpty && cancel.autoSkipCountdown.isSuppressed(for: opening),
+              "cancel during a delay also suppresses the eventual manual action")
+        let reset = SkipTransitionPlayer()
+        reset.offset(-100)
+        reset.skipSegments = [opening]
+        reset.sample(19.999)
+        check(reset.currentSkip == nil, "out-of-range stored offsets are bounded")
+        reset.sample(20)
+        check(reset.currentSkip == opening, "a stored lead is limited to ten seconds")
+        let held = reset.makeTap(opening)
+        reset.offset(0)
+        reset.sample(20)
+        held()
+        check(reset.currentSkip == nil && reset.seeks.isEmpty, "reset withdraws a lead and its stale action")
+        reset.sample(30)
+        check(reset.currentSkip == opening && !reset.skipActionDelayed, "zero restores the original start")
+
         let chapter = SkipSegment(kind: .intro, start: 0, end: 60)
         for corrected in [SkipSegment(kind: .intro, start: 0, end: 90),
                           SkipSegment(kind: .intro, start: 0, end: 45),
@@ -74,7 +260,9 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
         p.episodeSwitchGeneration += 1
         wrongEpisode()
         check(p.seeks.isEmpty, "a repeated media ID still requires the same episode load")
+        #if !tv
         p.controlsVisible = true
+        #endif
         p.isPaused = true
         let pending = p.makeTap(chapter)
         AutoSkipCountdownPolicy.invalidatePending(state: &p.autoSkipCountdown)
@@ -101,6 +289,9 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
             player.skipSegments = [recap, intro]
             player.updateCurrentSkip(at: player.currentTime)
             player.makeTap(recap)()
+            #if tv
+            player.sample(start)
+            #endif
             check(player.seeks == [start] && player.currentSkip == intro, "recap stops at this episode’s intro \(start)")
             player.makeTap(intro)()
             check(player.seeks == [start, end] && player.currentSkip == nil, "intro seeks to this episode’s end \(end)")

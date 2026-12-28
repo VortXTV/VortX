@@ -205,8 +205,10 @@ struct SourceBadgePreview: View {
     private let lines: [String]
     private let summary: String
     private let release: String?
+    private let sourceNotes: (@MainActor () -> String)?
 
-    init?(style: Style?, name: String, facts: SourceRowFacts?, stream: CoreStream, summary: String) {
+    init?(style: Style?, name: String, facts: SourceRowFacts?, stream: CoreStream, summary: String,
+          sourceNotes: (@MainActor () -> String)? = nil) {
         guard let style else { return nil }
         self.name = name
         self.style = style
@@ -214,6 +216,7 @@ struct SourceBadgePreview: View {
         sample = available.map { SourceBadgeSample($0).applying(style.layout) }
         release = style.layout == nil ? nil : StreamRanking.releaseLabel(stream)
         self.summary = summary
+        self.sourceNotes = sourceNotes
         if style.compact && stream.mediaServerSelectionID == nil {
             lines = []
         } else {
@@ -224,12 +227,12 @@ struct SourceBadgePreview: View {
     }
     var current: Bool { style.visit == Self.currentVisit }
     var palette: SourceBadgeColours? { current ? style.palette : nil }
-    var showsDetails: Bool { current && (!lines.isEmpty || style.layout != nil || (sample != nil && palette != nil)) }
+    var showsDetails: Bool { current && (sourceNotes != nil || !lines.isEmpty || style.layout != nil || (sample != nil && palette != nil)) }
 
     var spoken: String? {
         guard showsDetails else { return nil }
         let text = [name] + [release].compactMap { $0 } + lines.map(StreamRanking.spokenSourceText)
-        return (text + [sample?.spoken ?? summary]).filter { !$0.isEmpty }.joined(separator: ", ")
+        return (text + [sample?.spoken ?? summary, sourceNotes?() ?? ""]).filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     var line: some View {
@@ -240,6 +243,9 @@ struct SourceBadgePreview: View {
                 if !sample.spoken.isEmpty { SourceBadgePreview(sample: sample, palette: palette) }
             } else if !summary.isEmpty {
                 Text(verbatim: summary).font(.subheadline.weight(.medium))
+            }
+            if let notes = sourceNotes?(), !notes.isEmpty {
+                Text(verbatim: notes).font(.subheadline)
             }
             if !lines.isEmpty {
                 Text(verbatim: lines.joined(separator: "\n"))

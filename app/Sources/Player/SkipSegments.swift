@@ -59,10 +59,39 @@ struct SkipSegment: Equatable, Identifiable {
     static let cancelHint = String(localized: "Hides this prompt and will not auto-skip this segment again")
 }
 
+/// Only the manual button moves. Keep the admitted span intact for seeks and countdown identity.
+enum IntroPromptTiming {
+    static let range = -10...10
+
+    // This suffix inherits the profile purge and device-only backup rules of its parent key.
+    static func key(_ profile: UUID) -> String { AutoSkipKinds.introKey(profile) + ".promptOffsetSeconds" }
+
+    static func bounded(_ seconds: Int) -> Int { min(range.upperBound, max(range.lowerBound, seconds)) }
+
+    static func start(for intro: SkipSegment, offset: Int) -> Double {
+        let latest = max(intro.start, intro.end - 1)
+        return min(latest, max(0, intro.start + Double(bounded(offset))))
+    }
+
+    static func label(_ offset: Int) -> String {
+        let value = bounded(offset)
+        if value < 0 { return String(localized: "−\(-value)s (earlier)") }
+        if value > 0 { return String(localized: "+\(value)s (later)") }
+        return String(localized: "0s (at intro start)")
+    }
+
+    static func example(_ offset: Int) -> String {
+        let intro = SkipSegment(kind: .intro, start: 30, end: 90)
+        let time = String(format: "0:%02d", Int(start(for: intro, offset: offset)))
+        return String(localized: "For a 0:30–1:30 intro with auto-skip off, the button appears at \(time) and skips to 1:30.")
+    }
+}
+
 /// Profile choices can only turn a countdown into a manual button. The existing delay remains authoritative.
 struct AutoSkipKinds: Equatable {
     var intro = true
     var recap = true
+    var introPromptOffset = 0
 
     static func introKey(_ profile: UUID) -> String { "vortx.autoSkipIntro." + profile.uuidString }
     static func recapKey(_ profile: UUID) -> String { "vortx.autoSkipRecap." + profile.uuidString }
@@ -70,7 +99,9 @@ struct AutoSkipKinds: Equatable {
     static func read(profile: UUID?, in defaults: UserDefaults = .standard) -> Self {
         guard let profile else { return Self() }
         return Self(intro: defaults.object(forKey: introKey(profile)) as? Bool ?? true,
-                    recap: defaults.object(forKey: recapKey(profile)) as? Bool ?? true)
+                    recap: defaults.object(forKey: recapKey(profile)) as? Bool ?? true,
+                    introPromptOffset: IntroPromptTiming.bounded(
+                        defaults.object(forKey: IntroPromptTiming.key(profile)) as? Int ?? 0))
     }
 
     func delay(for segment: SkipSegment?, configured: Double) -> Double {
@@ -327,6 +358,23 @@ struct SegmentCandidate: Equatable {
 struct SkipTimeline: Equatable {
     let segments: [SkipSegment]
     let protectedUntil: Double
+    var protectedSceneEnds: [Double] = []
+    var hasIncompleteCache = false
+
+    /// The first upcoming cue owns its lead-in. Never offer a jump over another cue or protected scene.
+    func manualPrompt(at position: Double, offset: Int, pending: Bool) -> SkipSegment? {
+        guard position.isFinite, position >= 0 else { return nil }
+        if let active = segments.first(where: { $0.contains(position) }) {
+            if active.kind == .intro, position < IntroPromptTiming.start(for: active, offset: offset) { return nil }
+            return active
+        }
+        // A lookup in flight or an older cache can omit a scene in the gap before this intro.
+        guard offset < 0, !pending, !hasIncompleteCache,
+              let next = segments.first(where: { $0.start > position }),
+              next.kind == .intro, position >= IntroPromptTiming.start(for: next, offset: offset),
+              !protectedSceneEnds.contains(where: { position < $0 && $0 <= next.start }) else { return nil }
+        return next
+    }
 
     // An unknown boundary holds until true EOF, which is handled separately.
     func holdsAdvance(at position: Double) -> Bool { position < protectedUntil }
@@ -405,7 +453,8 @@ enum SegmentResolver {
             result.append(SkipSegment(kind: kind, start: span.start, end: span.end,
                                       manualOnly: span.manualOnly || (incomplete && tail)))
         }
-        return SkipTimeline(segments: result.sorted { $0.start < $1.start }, protectedUntil: last)
+        return SkipTimeline(segments: result.sorted { $0.start < $1.start }, protectedUntil: last,
+                            protectedSceneEnds: stories.map(\.end), hasIncompleteCache: incomplete)
     }
 }
 

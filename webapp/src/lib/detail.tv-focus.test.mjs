@@ -1431,3 +1431,26 @@ test("season chart retains a non-playing remote stop per unavailable row and no 
     assert.deepEqual(f.played, []);
   } finally { cleanUp(host); }
 });
+
+for (const tv of [true, false]) {
+  test(`source guidance retains keyboard focus, rejects detached toggles and restores every format on ${tv ? "TV" : "web"}`, async () => {
+    const group = titled("a", ["Movie H264 AAC", "Movie", "Movie HEVC"]);
+    group.streams[0].url += ".mp4";
+    const host = await overlay({tv, streams:async()=>[group]});
+    try {
+      await openDetail(host, [], "movie", "tt54"); await flush();
+      await press(host, '[data-action="toggle-sources"]');
+      const selector = '[data-action="source-compatible"]';
+      const previous = host.querySelector(selector);
+      await press(host, selector);
+      assert.equal(document.activeElement,host.querySelector(selector));
+      assert.equal(host.querySelectorAll(".stream").length,1);
+      await handleDetailClick(previous);
+      assert.equal(host.querySelectorAll(".stream").length,1,"a replaced control had no effect");
+      await press(host,selector);
+      assert.equal(host.querySelectorAll(".stream").length,3);
+      assert.equal(document.activeElement,host.querySelector(selector));
+      assert.deepEqual(tvFocusFixture.played,[]);
+    } finally { cleanUp(host); }
+  });
+}

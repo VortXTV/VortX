@@ -161,9 +161,29 @@ export function mountedSkipTimeline(timing: SkipTimeline, video?: HTMLVideoEleme
         segments.some(s => s.manualOnly === false && s.kind === "intro") &&
         segments.some(s => s.manualOnly === false && s.kind === "recap")) continue;
     const hold = timing.incompleteStory && (kind === "credits" || kind === "preview");
-    segments.push({ ...cue, end, manualOnly: hold ? true : cue.manualOnly });
+    const segment = { ...cue, end, manualOnly: hold ? true : cue.manualOnly };
+    if (kind === "intro") {
+      // A prompt before the intro must not offer a jump over a protected scene.
+      const floor = protectedSpans.reduce((last, s) => s.end <= start ? Math.max(last, s.end) : last, 0);
+      if (timing.incompleteStory || floor) segment.introLeadFloor = timing.incompleteStory ? start : floor;
+    }
+    segments.push(segment);
   }
   return { segments: segments.sort((a, b) => a.start - b.start), protectedUntil };
+}
+
+/** The manual button has its own window. Never change a cue used by the automatic clock or seek. */
+export function skipPromptAt(segments: SkipSegment[], time: number, seconds: number): SkipSegment | null {
+  const current = segments.find(s => time >= s.start && time < s.end - 0.5);
+  if (current) {
+    // Keep a full second before the existing half-second end guard, or the whole shorter window.
+    return current.kind === "intro" && time < Math.min(current.start + seconds, current.end - 1.5) ? null : current;
+  }
+  if (seconds >= 0 || time < 0) return null;
+  const next = segments.find(s => s.kind === "intro" && s.end - s.start > 0.5 && time < s.start &&
+    time >= Math.max(s.start + seconds, s.introLeadFloor ?? 0));
+  // Respect the full earlier cue, including its end guard, even when its action was dismissed.
+  return next && !segments.some(s => s.start < next.start && s.end > time) ? next : null;
 }
 
 export function normaliseSkipSegments(raw: unknown): SkipSegment[] {
