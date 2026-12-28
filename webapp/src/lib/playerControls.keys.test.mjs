@@ -1795,3 +1795,30 @@ test("the episode drawer keeps the search field, controller and touch drags insi
     delete FakeElement.prototype.replaceChildren;
   }
 });
+
+test("device choices affect the real bar and local capture without changing the seek target", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-choices").key;
+  store.set(key, JSON.stringify({ revision: 1, applied: ["linger", "contrast", "frames"] }));
+  try {
+    withScrubFrames(({ ui, sample, scrub, draws, atlases, writes }) => {
+      assert.ok(ui.stage.classList.contains("pl-solid-controls"));
+      assert.equal(pending(3000).length, 0);
+      fire(6000);
+      assert.ok(ui.hidden());
+      sample(600);
+      scrub("pointerdown", 605);
+      scrub("pointerup", 605);
+      assert.deepEqual(writes, [605]);
+      assert.deepEqual(draws, []);
+      assert.deepEqual(atlases, []);
+    });
+    store.set(key, '{"revision":2,"applied":["linger","unsafe"]}');
+    const ui = mount();
+    try {
+      assert.ok(!ui.stage.classList.contains("pl-solid-controls"));
+      fire(3000);
+      assert.ok(ui.hidden());
+    } finally { ui.dispose(); }
+  } finally { store.delete(key); }
+});

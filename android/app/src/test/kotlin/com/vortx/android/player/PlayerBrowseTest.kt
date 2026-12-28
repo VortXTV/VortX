@@ -63,6 +63,19 @@ class PlayerBrowseTest {
         assertNull(rows.move(start, 0, -1, start.id))
     }
 
+    @Test fun hidingRelatedRetainsRemoteNavigationAndCannotReassignAnEpisodeOrCollection() {
+        val first = BrowseFocus(BrowseRow.RELATED, movies.first().id)
+        val last = BrowseFocus(BrowseRow.RELATED, movies.last().id)
+        assertEquals(BrowseFocus(BrowseRow.RELATED, movies[1].id), rows.afterHidingRelated(first))
+        assertEquals(BrowseFocus(BrowseRow.RELATED, movies[movies.lastIndex - 1].id), rows.afterHidingRelated(last))
+        val show = PlayerBrowseRows(index, emptyList(), movies.take(1))
+        assertNull(show.afterHidingRelated(first))
+        assertNull(show.afterHidingRelated(show.initial()!!))
+        val film = PlayerBrowseRows(PlayerBrowseIndex(emptyList(), null, 0), movies.takeLast(3), movies.take(1))
+        assertNull(film.afterHidingRelated(first))
+        assertNull(film.afterHidingRelated(film.initial()!!))
+    }
+
     @Test fun refreshDoesNotChangeAnExplicitSelection() {
         val older = PlayerBrowseIndex.build(show.copy(videos = episodes.take(2)), "1:2", null, null)
         val first = PlayerBrowseRows(older, emptyList(), emptyList())

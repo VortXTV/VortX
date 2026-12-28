@@ -1,6 +1,7 @@
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountPlayerBrowser } from "./playerBrowseView";
 import { mountActionBar } from "./playerActions";
+import { playbackChoices } from "./playbackChoices";
 import { viewerLocal } from "./viewerLocal";
 import { infoKey, openInfo } from "./playbackInfo";
 import { nativeReplay } from "./nativeReplay";
@@ -116,6 +117,7 @@ let clockTimer: ReturnType<typeof setInterval> | null = null;
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
 /** True once playback has started, so the overlay may hide itself. */
 let autoHide = false;
+let hideAfter = HIDE_AFTER_MS;
 let offSettings: (() => void) | null = null;
 let revealHandler: (() => void) | null = null;
 
@@ -142,6 +144,9 @@ function render(host: HTMLElement, title: string, hasNextEpisode: boolean, canBr
       <div data-player-secondary></div>
     </div>
     <p class="player-error" data-native-status></p>`;
+  const choices = playbackChoices(viewerLocal("playback-choices"))?.active;
+  hideAfter = choices?.has("linger") ? 6000 : HIDE_AFTER_MS;
+  if (choices?.has("contrast")) host.querySelector(".native-transport")?.classList.add("pl-solid-controls");
 }
 
 function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
@@ -276,7 +281,7 @@ function revealChrome(host: HTMLElement): void {
     if (!mounted() || browser?.panel() || info || controlsMenu?.active()) return;
     hideTimer = null;
     setChromeHidden(host, true);
-  }, HIDE_AFTER_MS);
+  }, hideAfter);
 }
 
 function removeKeyHandler(): void {

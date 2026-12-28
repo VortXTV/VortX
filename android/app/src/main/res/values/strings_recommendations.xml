@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recommendation_not_interested">Not interested</string>
+    <string name="recommendation_hide_title">Not interested in %1$s</string>
+    <string name="recommendation_hidden">Hidden from recommendations</string>
+    <string name="recommendation_scope">This choice applies only to recommendations for this profile on this device. You can restore titles in Customize Home.</string>
+    <string name="recommendation_manage">Hidden recommendations (%1$d)</string>
+    <string name="recommendation_empty">No hidden recommendations</string>
+    <string name="recommendation_restore">Restore</string>
+    <string name="recommendation_restore_title">Restore %1$s to recommendations</string>
+    <string name="recommendation_done">Done</string>
+    <string name="recommendation_undo">Undo</string>
+    <string name="recommendation_movie">Movie</string>
+    <string name="recommendation_series">Series</string>
+    <string name="recommendation_untitled">Title %1$s</string>
+</resources>

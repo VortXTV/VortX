@@ -3,6 +3,7 @@ const aliases: Record<string, string> = {
   "Audio & Subtitles": "subtitle captions closed captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
   "Subtitle Style": "saved styles preview subtitles captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
   "Backup & Restore": "backups export import local account encrypted download recovery copia de seguridad sauvegarde बैकअप",
+  "Not interested": "hidden titles restore dismiss recommendations top picks more like this undo",
   "Watch history": "import export download csv json titles episodes completions watched",
   "Game controller": "gamepad remote joystick",
   "Profiles": "manage switch change household profile avatar add rename remove",
@@ -29,6 +30,7 @@ const aliases: Record<string, string> = {
   "preview-permission": "scrub thumbnails storyboard trickplay seek webvtt",
   "toggle-spoiler-safe": "hide unwatched episode thumbnails titles spoilers",
   "player-controls": "player buttons toolbar order reorder layout customize customise hide show more audio subtitles speed sleep timer",
+  "playback-check": "device advice recommendations undo codecs display audio output HDR HEVC AV1 controls contrast thumbnails",
   "playback-sample": "diagnostic sample local clip troubleshoot H.264 record a problem report mark fault",
   "set-time-label": "remaining duration ends at",
   "set-hold-speed": "playback speed",
@@ -49,7 +51,7 @@ const aliases: Record<string, string> = {
 const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "audio-lang", "subtitle-lang", "subtitles-mode"]);
 const localProfile = new Set([
   "toggle-alerts", "alert-cap", "alert-quiet", "alert-from", "alert-until",
-  "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
+  "playback-check", "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
   "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
   "toggle-auto-intros", "toggle-auto-recaps", "toggle-focus-lookup",
 ]);

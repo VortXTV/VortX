@@ -1,6 +1,7 @@
 package com.vortx.android.ui.randompick
 
 import com.vortx.android.home.HomeRail
+import com.vortx.android.home.RecommendationSnapshot
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
@@ -20,7 +21,9 @@ internal object RandomPickPolicy {
      * Prefer the current profile's recommendation rails; fall back to visible VOD catalogs when those
      * have no eligible titles. Continue Watching/private activity and coming-soon rails are separate.
      */
-    fun homeCandidates(catalogs: List<Catalog>, now: Instant = Instant.now()): List<MetaItem> {
+    fun homeCandidates(
+        catalogs: List<Catalog>, now: Instant = Instant.now(), recommendations: RecommendationSnapshot? = null,
+    ): List<MetaItem> {
         val currentYear = now.atOffset(ZoneOffset.UTC).year
         val rows = catalogs.filter { catalog ->
             catalog.id != HomeRail.CONTINUE_CATALOG_ID &&
@@ -28,7 +31,7 @@ internal object RandomPickPolicy {
                 HomeRail.forCatalog(catalog) !in setOf(HomeRail.UPCOMING_EPISODES, HomeRail.UPCOMING_MOVIES)
         }
         fun candidates(rows: List<Catalog>): List<MetaItem> = libraryCandidates(
-            rows.flatMap { it.items }.filter {
+            rows.flatMap { recommendations?.related(it.items) ?: it.items }.filter {
                 !it.watched && it.continueWatchingPermit == null &&
                     knownHomeStartYear(it.year)?.let { year -> year > currentYear } != true
             },

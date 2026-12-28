@@ -27,7 +27,7 @@ function webPalette(colors: ThemeColors) {
 }
 export type WebPalette = ReturnType<typeof webPalette>;
 
-function encode(colors: WebPalette): string {
+export function encodeLocalTheme(colors: WebPalette): string {
   return JSON.stringify({ format: THEME_FORMAT, version: THEME_VERSION, colors });
 }
 
@@ -36,7 +36,7 @@ function decode(raw: string | null): WebPalette | null {
   const result = validateTheme(raw);
   if (!result.ok) return null;
   const colors = webPalette(result.theme.colors);
-  return encode(colors) === raw ? colors : null;
+  return encodeLocalTheme(colors) === raw ? colors : null;
 }
 
 function show(colors: WebPalette) {
@@ -75,7 +75,7 @@ export function localThemeEditor() {
     id: owner.id, binding: owner.binding, current,
     saved: () => current() ? colors : null,
     save(next: WebPalette | null): boolean {
-      const value = next && encode(next);
+      const value = next && encodeLocalTheme(next);
       if ((value && !decode(value)) || !current()) return false;
       try {
         if (value === null) localStorage.removeItem(owner.key);

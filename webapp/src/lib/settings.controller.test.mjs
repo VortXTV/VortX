@@ -121,13 +121,15 @@ test("a change in Settings repaints the page and puts focus back on the control 
     return { value: "" };
   } };
   const mark = { tag: "BUTTON", data: [["action", "toggle-controller"]] };
-  const rerender = Function("host", "renderSettings", "markFocus", "restoreFocus", viewSource([
+  const installed = [{ id: "test" }];
+  const rerender = Function("host", "renderSettings", "markFocus", "restoreFocus", "installed", viewSource([
     viewPart("function rerender(", "function clampScale("),
   ]) + ";return rerender;")(
     host,
-    (target) => calls.push(["render", target]),
+    (target, addons) => { assert.equal(addons, installed); calls.push(["render", target]); },
     (root) => { calls.push(["mark", root]); return mark; },
     (root, marked) => calls.push(["restore", root, marked]),
+    installed,
   );
   rerender();
   assert.deepEqual(calls, [["mark", host], ["render", host], ["restore", host, mark]]);

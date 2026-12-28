@@ -242,6 +242,11 @@ function back(canExit = true): boolean {
     navigate({ name: detail.querySelector("[data-mix-return]") ? "library" : "home" });
     return true;
   }
+  const review = el("main")?.querySelector<HTMLElement>("#playback-check:not([hidden]) [data-check-close]");
+  if (review) { review.click(); return true; }
+  const copy = el("profile-copy");
+  const cancelCopy = copy?.querySelector<HTMLButtonElement>("[data-copy-cancel]");
+  if (cancelCopy && !copy?.closest("[hidden]")) { cancelCopy.click(); return true; }
   const mixCancel = el("series-mixes")?.querySelector<HTMLElement>('[data-mix="cancel"]');
   if (mixCancel) { mixCancel.click(); return true; }
   const controls = el("main")?.querySelector<HTMLElement>('[data-player-editor]:not([hidden]) [data-organize="done"]');

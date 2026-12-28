@@ -6,7 +6,7 @@ import type { MomentSource } from "./savedMoments";
 // sheet never enters the local capture, saved moments or frame export path.
 const SIDE = 8, WIDTH = 160, HEIGHT = 90;
 
-export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, source: MomentSource) {
+export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, source: MomentSource, captureLocal = true) {
   const times = new Map<number, number>();
   let sheet: HTMLCanvasElement | undefined;
   let blocked = false, displayed: number | undefined;
@@ -117,7 +117,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   }
   const reset = ["emptied", "loadstart", "durationchange", "ended", "error", "enterpictureinpicture"];
   for (const event of reset) video.addEventListener(event, clear);
-  video.addEventListener("timeupdate", capture);
+  if (captureLocal) video.addEventListener("timeupdate", capture);
   const output = pictureOutput(video, clear);
   document.addEventListener("visibilitychange", clear);
   window.addEventListener?.("pagehide", clear);

@@ -295,3 +295,16 @@ test("controller Back above the season chart dismisses the trailer first", () =>
   assert.deepEqual(actions, ["Close"]);
   assert.deepEqual(state.calls, []);
 });
+
+test("Back dismisses the playback review before leaving Settings", () => {
+  reset({ route: "settings" });
+  const main = document.getElementById("main");
+  main.innerHTML = '<div id="playback-check"><button data-check-close>Done</button></div>';
+  const review = main.querySelector("#playback-check");
+  review.querySelector("button").addEventListener("click", () => { review.hidden = true; });
+  assert.ok(browser.controllerNavigate("back"));
+  assert.ok(review.hidden);
+  assert.equal(state.route, "settings");
+  assert.ok(browser.controllerNavigate("back"));
+  assert.equal(state.route, "home");
+});

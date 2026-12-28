@@ -1,0 +1,237 @@
+import Combine
+import Foundation
+
+/// Isolated hosts. No user defaults suite, credentials, account, player or transport is opened.
+private final class Values: UserDefaults, @unchecked Sendable {
+    var values: [String: Any] = [:]
+    var writable = true
+    override func dictionaryRepresentation() -> [String: Any] { values }
+    override func data(forKey key: String) -> Data? { values[key] as? Data }
+    override func string(forKey key: String) -> String? { values[key] as? String }
+    override func set(_ value: Any?, forKey key: String) { if writable { values[key] = value } }
+    override func removeObject(forKey key: String) { if writable { values[key] = nil } }
+}
+
+struct MetaPreview: Equatable {
+    let id: String
+    let type: String
+    let name: String
+}
+
+struct UserProfile {
+    let id: UUID
+    var isKids = false
+    var pin: String?
+    var usesOwnAccount = false
+}
+@MainActor final class ProfileStore {
+    static let shared = ProfileStore()
+    @Published var activeID: UUID?
+    @Published var profiles: [UserProfile] = []
+    @Published var pickedThisLaunch = true
+    var needsPicker: Bool { !pickedThisLaunch }
+    var active: UserProfile? { profiles.first { $0.id == activeID } }
+    var challenged = false
+    struct Picker { let pinChallenge: UserProfile? }
+    func pickerPresentation() -> Picker { Picker(pinChallenge: challenged ? active : nil) }
+    static func activeIsKids() -> Bool { shared.active?.isKids == true }
+    var accepted = true
+    func nativePreferenceProjectionMatches(_ target: PlaybackMutationTarget) -> Bool {
+        accepted && target == CoreBridge.shared.current
+    }
+}
+struct CredentialScopeRegistry {
+    enum Scope: Equatable { case signedOutDevice, account(UUID) }
+    struct Capture: Equatable {
+        var scope: Scope
+        var generation: UInt64 = 0
+        var namespace: String {
+            guard case let .account(id) = scope else { return "signed-out-device" }
+            return "account." + id.uuidString.lowercased()
+        }
+    }
+}
+enum PlaybackMutationTarget: Equatable {
+    struct Binding: Equatable {
+        let profileID: UUID
+        let credential: CredentialScopeRegistry.Capture
+        let sessionGeneration = UUID()
+    }
+    case native(Binding?)
+    @MainActor func stillOwnsCurrentContext(core: CoreBridge) -> Bool { self == core.current }
+}
+@MainActor final class CoreBridge {
+    static let shared = CoreBridge()
+    var current = PlaybackMutationTarget.native(nil)
+}
+enum DevicePlaybackMemory {
+    static let ownerKey = "test.owner"
+    static let signedOutOwner = "signed-out-device"
+}
+@MainActor final class VortXSyncManager {
+    static let shared = VortXSyncManager()
+    struct Account { let id: String }
+    enum Restore { case ready, restoring, failed }
+    @Published var isSignedIn = true
+    @Published var accountRestoreState = Restore.ready
+    @Published var accountReconnectRequired = false
+    @Published var nativeOwnAccountResyncUnavailable: [UUID] = []
+    var account: Account?
+    static let credentialScopeDidChangeNote = Notification.Name("fixture.owner.changed")
+    static func suppressHousekeeping(_ writes: @escaping @MainActor () -> Void) { writes() }
+}
+
+@main @MainActor enum RecommendationFeedbackTests {
+    static func main() {
+        let defaults = Values(suiteName: nil)!
+        let profiles = ProfileStore.shared
+        let core = CoreBridge.shared
+        let sync = VortXSyncManager.shared
+        let a = UUID(), b = UUID(), account = UUID()
+        profiles.profiles = [UserProfile(id: a), UserProfile(id: b)]
+        let store = RecommendationFeedback(defaults: defaults)
+        func install(_ profile: UUID, _ id: UUID, _ slot: String = "original") {
+            profiles.activeID = profile
+            sync.account = .init(id: id.uuidString.lowercased())
+            defaults.set(sync.account!.id, forKey: DevicePlaybackMemory.ownerKey)
+            core.current = .native(.init(profileID: profile, credential: .init(scope: .account(id))))
+            store.install(target: core.current, binding: slot)
+        }
+        let movie = MetaPreview(id: "Provider:Q/42?opaque=one", type: "movie", name: "  First\nStory  ")
+        let series = MetaPreview(id: movie.id, type: "series", name: "A Series")
+        let different = MetaPreview(id: movie.id.lowercased(), type: "movie", name: "Another")
+        let source = [movie, series, different]
+        precondition(store.viewer == nil)
+        install(a, account)
+        let viewer = store.viewer!
+        let first = store.hide(movie, for: viewer)!
+        precondition(store.visible(source) == [series, different] && source.count == 3)
+        precondition(store.entries(for: viewer).map(\.name) == ["First Story"])
+        let key = "vortx.local.hiddenRecommendations.v1." + a.uuidString
+        let saved = defaults.data(forKey: key)!
+        precondition(!String(decoding: saved, as: UTF8.self).contains("opaque"))
+        precondition(store.hide(movie, for: viewer) == nil)
+        precondition(store.undo(first) && store.visible(source) == source)
+        precondition(!store.undo(first))
+        let stale = store.hide(movie, for: viewer)!
+        _ = store.hide(series, for: viewer)
+        precondition(!store.undo(stale))
+        let second = store.entries(for: viewer)[0]
+        let rendered = store.revision
+        precondition(store.restore(second, for: viewer, expectedRevision: rendered))
+        precondition(store.visible(source) == [series, different])
+        precondition(!store.restore(second, for: viewer, expectedRevision: rendered))
+        _ = store.hide(series, for: viewer)
+        precondition(!store.restore(second, for: viewer, expectedRevision: rendered))
+        precondition(store.restore(second, for: viewer, expectedRevision: store.revision))
+        let reopened = RecommendationFeedback(defaults: defaults)
+        reopened.install(target: core.current, binding: "original")
+        precondition(reopened.visible(source) == [series, different])
+        profiles.pickedThisLaunch = false
+        precondition(store.viewer == nil && store.entries(for: viewer).isEmpty)
+        profiles.pickedThisLaunch = true
+        precondition(store.hide(series, for: viewer) == nil)
+        profiles.challenged = true
+        precondition(store.viewer == nil)
+        profiles.challenged = false
+        profiles.profiles[0].pin = "set"
+        precondition(store.viewer == nil)
+        profiles.profiles[0].pin = nil
+        profiles.profiles[0].isKids = true
+        precondition(store.viewer == nil && store.hide(movie, for: viewer) == nil)
+        profiles.profiles[0].isKids = false
+        profiles.accepted = false
+        precondition(store.viewer == nil)
+        profiles.accepted = true
+        sync.accountRestoreState = .restoring
+        precondition(store.viewer == nil)
+        sync.accountRestoreState = .ready
+        let old = store.viewer!
+        install(b, account)
+        precondition(store.entries(for: old).isEmpty && store.visible(source) == source)
+        precondition(store.hide(series, for: old) == nil)
+        _ = store.hide(series, for: store.viewer!)
+        install(a, account)
+        precondition(store.visible(source) == [series, different] && store.hide(series, for: old) == nil)
+        let secondary = "vortx.local.hiddenRecommendations.v1." + b.uuidString
+        precondition(defaults.data(forKey: secondary) != nil)
+        defaults.set("keep", forKey: "unrelated")
+        store.reconcile(retaining: [a, b])
+        store.reconcile(retaining: [a])
+        store.reconcile(retaining: [a, b])
+        precondition(defaults.data(forKey: secondary) == nil && store.visible(source) == [series, different])
+        precondition(defaults.string(forKey: "unrelated") == "keep")
+        let previous = store.viewer!
+        core.current = .native(nil)
+        precondition(store.viewer == nil && store.entries(for: previous).isEmpty)
+        install(a, account, "replacement")
+        precondition(store.visible(source) == source && store.entries(for: store.viewer!).isEmpty)
+        install(a, account)
+        precondition(store.entries(for: store.viewer!).isEmpty)
+        _ = store.hide(movie, for: store.viewer!)
+        install(a, UUID())
+        precondition(store.visible(source) == source)
+        let next = store.viewer!
+        defaults.set("unclaimed", forKey: DevicePlaybackMemory.ownerKey)
+        precondition(store.entries(for: next).isEmpty && store.hide(movie, for: next) == nil)
+        install(a, account)
+        defaults.set(Data("broken".utf8), forKey: key)
+        install(a, account)
+        let current = store.viewer!
+        precondition(store.entries(for: current).isEmpty)
+        defaults.writable = false
+        precondition(store.hide(movie, for: current) == nil && store.visible(source) == source)
+        defaults.writable = true
+        for n in 0..<RecommendationFeedback.limit {
+            let item = MetaPreview(id: "opaque/\(n)", type: "series", name: "Series \(n)")
+            precondition(store.hide(item, for: current) != nil)
+        }
+        let full = store.entries(for: current)
+        let undo = store.hide(movie, for: current)!
+        precondition(store.entries(for: current).count == RecommendationFeedback.limit)
+        precondition(store.undo(undo) && store.entries(for: current) == full)
+        defaults.removeObject(forKey: key)
+        precondition(store.entries(for: current).isEmpty)
+        precondition(!store.restore(full[0], for: current, expectedRevision: store.revision))
+        let pending = store.hide(movie, for: current)!
+        reopened.install(target: core.current, binding: "original")
+        precondition(reopened.hide(series, for: reopened.viewer!) != nil)
+        if store.undo(pending) || store.visible(source) != [different] {
+            print("FAIL stale undo overwrote a later write to the same local preference")
+            exit(1)
+        }
+        store.reconcile(retaining: [])
+        precondition(store.viewer == nil && defaults.data(forKey: key) == nil)
+        store.install(target: core.current, binding: "original")
+        precondition(store.visible(source) == source && store.hide(movie, for: current) == nil)
+        sync.isSignedIn = false
+        sync.account = nil
+        core.current = .native(.init(profileID: a, credential: .init(scope: .signedOutDevice)))
+        store.install(target: core.current, binding: "device")
+        precondition(store.viewer == nil)
+        defaults.set(DevicePlaybackMemory.signedOutOwner, forKey: DevicePlaybackMemory.ownerKey)
+        let guest = store.viewer!
+        precondition(store.entries(for: guest).isEmpty)
+        precondition(store.hide(movie, for: guest) != nil)
+        sync.nativeOwnAccountResyncUnavailable = [a]
+        precondition(store.viewer == nil && store.entries(for: guest).isEmpty)
+        sync.nativeOwnAccountResyncUnavailable = []
+        let active = store.viewer!
+        precondition(store.visible(source) == [series, different])
+        let unsafeTitle = MetaPreview(id: "safe", type: "movie", name: "https://example.invalid/title")
+        precondition(store.hide(unsafeTitle, for: active) == nil)
+        let latin = MetaPreview(id: "é", type: "movie", name: "First")
+        let decomposed = MetaPreview(id: "e\u{301}", type: "movie", name: "Second")
+        precondition(store.hide(latin, for: active) != nil && store.visible([latin, decomposed]) == [decomposed])
+        let privateID = "opaque-id-never-a-title"
+        let noTitle = MetaPreview(id: privateID, type: "movie", name: privateID)
+        if store.hide(noTitle, for: active) == nil || store.entries(for: active).first?.name == privateID {
+            print("FAIL missing title either prevented hiding or echoed a provider ID")
+            exit(1)
+        }
+        store.retire()
+        precondition(store.viewer == nil && store.entries(for: active).isEmpty)
+        print("PASS stale undo, guest isolation, resync, private labels, Unicode and retirement")
+        print("PASS viewer, picker, Kids, native rebind, reset, slot reuse, typed opaque IDs, local persistence, bounded undo and individual restore")
+    }
+}

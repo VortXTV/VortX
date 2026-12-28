@@ -26,6 +26,7 @@ import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeWatchBoard
 import com.vortx.android.home.HomeWatchLabels
 import com.vortx.android.home.HomeWatchOptions
+import com.vortx.android.home.recommendationBoard
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.viewmodel.HomeViewModel
@@ -97,7 +98,18 @@ private fun HomeWatchRows(
             }
         }
     } else null
-    CompositionLocalProvider(LocalHomeWatch provides display) { content(display?.board?.rows ?: projected) }
+    val board = display?.board?.rows ?: projected
+    val owner = viewModel.homeWatchOwner.collectAsStateWithLifecycle().value
+    val generation = viewModel.contentOwnerGeneration.collectAsStateWithLifecycle().value
+    val edits = rememberRecommendations()?.takeIf {
+        owner != null && it.snapshot.owner.native == owner && viewModel.homeWatchCurrent(rows, owner, generation)
+    }
+    // Project only the rendered board. The backing Home snapshot still owns its actions and paging.
+    val shown = remember(PublishedHomeRows(board), edits, repository, owner) {
+        if (repository == null) board else edits?.snapshot.recommendationBoard(board, owner)
+    }
+    CompositionLocalProvider(LocalHomeWatch provides display, LocalHomeRecommendations provides edits) { content(shown) }
+    RecommendationUndo(edits)
 }
 
 /** A history card can reuse previously cached artwork, but never consults posters, ratings or metadata services. */

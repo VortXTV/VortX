@@ -120,6 +120,7 @@ fun PlaybackSettingsScreen(
     /// The time label, clock and hold speed rows. The TV host shows its own label and clock rows on the
     /// settings root and has no hold, so it opens this screen with them hidden.
     showPlayerTime: Boolean = true,
+    onOpenDownloads: () -> Unit,
 ) {
     val appContext = LocalContext.current.applicationContext
 
@@ -134,7 +135,7 @@ fun PlaybackSettingsScreen(
         TrackPreferencesStore(appContext, PerformanceMode.isConstrainedDevice(appContext))
     }
 
-    var audioMode by remember { mutableStateOf(AudioOutputMode.current(appContext)) }
+    var audioMode by remember(viewer, roster) { mutableStateOf(AudioOutputMode.current(appContext)) }
     var cacheBytes by remember { mutableStateOf(DiskCacheSetting.storedBytes(appContext)) }
     var perfOverride by remember { mutableStateOf(PerformanceMode.currentOverride(appContext)) }
     val captions = rememberCaptionSettings()
@@ -297,6 +298,8 @@ fun PlaybackSettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
+            PlaybackCheckSection(onOpenDownloads) { audioMode = AudioOutputMode.current(appContext) }
+
             StreamingServerSettingsSection()
 
             com.vortx.android.player.ProtectedReferenceControl()

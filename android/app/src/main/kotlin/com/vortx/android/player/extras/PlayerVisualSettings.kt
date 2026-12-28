@@ -3,7 +3,10 @@ package com.vortx.android.player.extras
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.view.Display
+import com.vortx.android.player.PlaybackAdjustment
 import com.vortx.android.player.VideoScaleMode
+import com.vortx.android.player.effective
+import com.vortx.android.player.retire
 
 /**
  * Small device-scoped player visual settings that the Apple player persists and the Android player did not
@@ -43,11 +46,13 @@ object AspectRatioSetting {
     }
 
     /** The persisted mode, defaulting to [VideoScaleMode.FIT] (Apple's "original"). */
-    fun current(context: Context): VideoScaleMode = fromStorage(prefs(context).getString(KEY, null))
+    fun current(context: Context): VideoScaleMode =
+        fromStorage(PlaybackAdjustment.FRAME.effective(context, prefs(context).getString(KEY, null) ?: ORIGINAL))
 
     /** Persist the chosen mode under Apple's key. */
     fun setCurrent(context: Context, mode: VideoScaleMode) {
         prefs(context).edit().putString(KEY, toStorage(mode)).apply()
+        PlaybackAdjustment.FRAME.retire(context)
     }
 }
 
@@ -85,10 +90,12 @@ object KeepPlayingBackgroundSetting {
     const val KEY = "stremiox.keepPlayingInBackground"
 
     /** Whether to keep playing on background. Defaults to ON, matching Apple. */
-    fun isEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY, true)
+    fun isEnabled(context: Context): Boolean =
+        PlaybackAdjustment.BACKGROUND.effective(context, prefs(context).getBoolean(KEY, true).toString()).toBoolean()
 
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY, enabled).apply()
+        PlaybackAdjustment.BACKGROUND.retire(context)
     }
 }
 

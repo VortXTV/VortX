@@ -523,3 +523,26 @@ test("held Escape dismisses desktop More without stopping playback via the globa
     }
   });
 });
+
+test("desktop transport uses this viewer’s longer timeout and solid backdrop only for opted-in plays", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-choices").key;
+  store.set(key, JSON.stringify({ revision: 1, applied: ["linger", "contrast"] }));
+  try {
+    await withTimers(async ({ fire }) => {
+      const ui = await open();
+      assert.ok(ui.host.querySelector(".native-transport").classList.contains("pl-solid-controls"));
+      fire(3000);
+      assert.ok(ui.shown());
+      fire(6000);
+      assert.ok(ui.hidden());
+      await ui.close();
+      store.delete(key);
+      const next = await open();
+      assert.ok(!next.host.querySelector(".native-transport").classList.contains("pl-solid-controls"));
+      fire(3000);
+      assert.ok(next.hidden());
+      await next.close();
+    });
+  } finally { store.delete(key); }
+});

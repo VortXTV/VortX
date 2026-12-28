@@ -129,6 +129,8 @@ fun CustomizeHomeScreen(
             )
             HomeLayoutButton(false, onAddons, onImportedCollections, existing = catalogs, onItem = onItem)
             PinnedContinueWatchingRow()
+            com.vortx.android.ui.components.RecommendationSettings(
+                com.vortx.android.ui.components.rememberRecommendations(), tv = false)
             if (taste != null) {
                 SurfaceCard(modifier = Modifier.fillMaxWidth()) {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

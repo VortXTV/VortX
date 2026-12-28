@@ -13,7 +13,7 @@ struct PlayerBrowsePolicy {
         var title: String? = nil
     }
 
-    enum Row: String, Hashable { case episodes, navigator, seasons, collection, related }
+    enum Row: String, Hashable { case episodes, navigator, seasons, collection, related, feedback }
 
     struct Cell: Hashable {
         let row: Row
@@ -263,7 +263,7 @@ struct PlayerBrowsePolicy {
         case .seasons:
             guard seasons.count > 1, let index = seasons.firstIndex(of: previous.seasons[cell.index]) else { return false }
             focus(Cell(row: .seasons, index: index))
-        case .related, .collection:
+        case .related, .feedback, .collection:
             // The menu retains the exact ordered title lists for the refreshed drawer.
             focus(cell)
         }
@@ -281,6 +281,9 @@ struct PlayerBrowsePolicy {
         let (row, count) = rows[position]
         let first: Int
         if let focus, focus.row == row { first = focus.index + dx }
+        else if let focus, (row == .feedback && focus.row == .related) || (row == .related && focus.row == .feedback) {
+            first = focus.index
+        }
         else if row == .episodes { first = episodeStart ?? 0 }
         else if row == .seasons { first = activeSeason.flatMap { seasons.firstIndex(of: $0) } ?? 0 }
         else { first = 0 }

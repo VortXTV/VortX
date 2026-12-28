@@ -75,6 +75,8 @@ import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailSurface
+import com.vortx.android.home.recommendationBoard
+import com.vortx.android.ui.components.rememberRecommendations
 import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
@@ -204,6 +206,7 @@ internal fun buildTvAmbientFeed(
     now: Instant,
     zone: ZoneId,
     locale: Locale,
+    forYouRows: List<Catalog> = rows,
 ): TvAmbientFeed {
     val upcomingId = HomeRail.UPCOMING_EPISODES.catalogId
     val continueWatching = rows.firstOrNull { it.id == HomeRail.CONTINUE_CATALOG_ID && !it.readOnly }?.items.orEmpty()
@@ -215,7 +218,7 @@ internal fun buildTvAmbientFeed(
     val today = "· " + DateTimeFormatter.ofPattern("MMM d", locale).withZone(zone).format(now)
     val airingToday = rows.firstOrNull { it.id == upcomingId }?.items.orEmpty()
         .filter { it.type == MediaType.SERIES && it.caption?.endsWith(today) == true }
-    val forYou = rows.filter { HomeRail.forCatalog(it) == HomeRail.FOR_YOU }.flatMap { it.items }
+    val forYou = forYouRows.filter { HomeRail.forCatalog(it) == HomeRail.FOR_YOU }.flatMap { it.items }
 
     fun candidate(item: MetaItem, resumes: Boolean, picture: String?) = AmbientFeed.Candidate(
         id = item.id,
@@ -456,8 +459,12 @@ private fun ambientDisplay(home: HomeViewModel, shownSeconds: Double, activeProf
     if (!home.ownsAmbientRows(rows, viewer.profileId) || watchlist !== watchlistStore.items.value) {
         return TvAmbientDisplay.GENERIC
     }
-    val feed = remember(viewer, rows, watchlist) {
-        buildTvAmbientFeed(rows, watchlist, viewer.isKids, false, Instant.now(), ZoneId.systemDefault(), Locale.getDefault())
+    val recommendations = rememberRecommendations()?.snapshot
+    val owner by home.homeWatchOwner.collectAsStateWithLifecycle()
+    val feed = remember(viewer, rows, watchlist, recommendations, owner) {
+        // Only the generated slide source changes. Keep existing art for explicit upcoming episodes.
+        buildTvAmbientFeed(rows, watchlist, viewer.isKids, false, Instant.now(), ZoneId.systemDefault(), Locale.getDefault(),
+            forYouRows = recommendations.recommendationBoard(rows, owner))
     }
     return feed.display(viewer, shownSeconds)
 }

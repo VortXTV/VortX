@@ -35,6 +35,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,13 +49,17 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.BuildConfig
+import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.profile.ProfileCopyGroup
 import com.vortx.android.profile.AdmittedPickerRoster
+import com.vortx.android.profile.ProfilePreferenceCopy
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.ContinueWatchingOwnerGate
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.profile.captureProfileSelection
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.ui.screens.profiles.profileCopyOptions
 import com.vortx.android.ui.components.SingleLineFormField
 import com.vortx.android.ui.screens.profiles.normalizeCustomAvatar
 import com.vortx.android.ui.theme.VortXAccents
@@ -69,11 +77,15 @@ import kotlinx.coroutines.CancellationException
 /** Presentation adapter only: all durable roster, overlay and tombstone operations stay in ProfileStore. */
 internal interface TvProfileGateway {
     data class Snapshot(val profiles: List<UserProfile>, val activeID: String?, val selectionPending: Boolean = false)
-    class Admission internal constructor(internal val commit: (() -> Unit) -> Boolean)
+    class Admission internal constructor(
+        val copyPreview: ProfilePreferenceCopy? = null,
+        internal val commit: (() -> Unit) -> Boolean,
+    )
     fun read(): Snapshot
     fun capture(profile: UserProfile, adding: Boolean = false, selection: Boolean = false): Admission?
     fun select(profile: UserProfile, admission: Admission): Result<ProfileSelectionRequest>
     fun save(profile: UserProfile, adding: Boolean, admission: Admission): Boolean
+    fun saveCopy(profile: UserProfile, groups: Set<ProfileCopyGroup>, admission: Admission): Boolean = false
     fun remove(profile: UserProfile, admission: Admission): Boolean
 }
 
@@ -115,7 +127,7 @@ internal class StoreTvProfileGateway(
         val captured = editor ?: return null
         val expected = admittedRoster
         if (expected != null && (captured.target.runtime !== expected.mount || captured.account != expected.account)) return null
-        return TvProfileGateway.Admission { action ->
+        return TvProfileGateway.Admission(captured.copyPreview) { action ->
             model.commitEditor(captured) {
                 check(expected == null || store.pickerRoster.value === expected)
                 action()
@@ -141,6 +153,9 @@ internal class StoreTvProfileGateway(
             "Saved profile changes could not be read back"
         }
     }
+
+    override fun saveCopy(profile: UserProfile, groups: Set<ProfileCopyGroup>, admission: TvProfileGateway.Admission) =
+        admission.commit { store.addWithPreferences(profile, checkNotNull(admission.copyPreview), groups) }
 
     override fun remove(profile: UserProfile, admission: TvProfileGateway.Admission): Boolean = admission.commit {
         check(!profile.isOwner && store.profiles.size > 1) { "The main or last profile cannot be deleted" }
@@ -213,7 +228,7 @@ internal fun TvProfileManagement(
         editing = profile; adding = isNew; admission = captured
         restoreKey = if (isNew) "add" else profile.id
     }
-    fun add() = edit(UserProfile(name = "", avatar = "🎬", accentID = snapshot.profiles.find { it.id == snapshot.activeID }?.accentID ?: "ember"), true)
+    fun add() = edit(ProfilePreferenceCopy.newDraft(), true)
     fun finishEditor() {
         editing = null; admission = null; refresh++
         if (returnAfterEditor) onBack()
@@ -291,7 +306,7 @@ private fun TvProfileEditor(
 ) {
     val name = remember(original.id) { TextFieldState(original.name) }
     val avatar = remember(original.id) { TextFieldState(original.avatar) }
-    var accent by remember(original.id) { mutableStateOf(original.accentID) }
+    var manualAccent by remember(original.id) { mutableStateOf<String?>(null) }
     var oled by remember(original.id) { mutableStateOf(original.oled) }
     var kids by remember(original.id) { mutableStateOf(original.isKids) }
     var pin by remember(original.id) { mutableStateOf("") }
@@ -303,6 +318,12 @@ private fun TvProfileEditor(
     val cancelFocus = remember { FocusRequester() }
     var restoreDeleteFocus by remember { mutableStateOf(false) }
     val list = rememberLazyListState()
+    val copyRestricted = kids || pin.isNotEmpty()
+    val options = if (adding) profileCopyOptions(admission.copyPreview, copyRestricted) else null
+    val inherit = adding && !copyRestricted && manualAccent == null && admission.copyPreview?.inheritedAccent != null
+    val accent = manualAccent ?: options?.inheritedAccent ?: original.accentID
+    var groups by remember(original.id, copyRestricted) { mutableStateOf(emptySet<ProfileCopyGroup>()) }
+    val copyFailure = stringResource(R.string.profile_copy_failed)
     val canDelete = !adding && !original.isOwner && gateway.read().profiles.size > 1
     fun save() {
         var draft = original.copy(name = name.text.toString().trim(), avatar = avatar.text.toString().ifEmpty { original.avatar },
@@ -312,8 +333,10 @@ private fun TvProfileEditor(
             pin.length == 4 -> draft.copy(pin = UserProfile.pinHash(pin, original.id))
             else -> draft
         }
-        if (gateway.save(draft, adding, admission)) onDone()
-        else error = "Changes could not be confirmed. Reopen this profile before trying again."
+        val copying = adding && (groups.isNotEmpty() || inherit)
+        val confirmed = if (copying) gateway.saveCopy(draft, groups, admission) else gateway.save(draft, adding, admission)
+        if (confirmed) onDone()
+        else error = if (copying) copyFailure else "Changes could not be confirmed. Reopen this profile before trying again."
     }
     BackHandler { if (confirming) { confirming = false; restoreDeleteFocus = true } else onBack() }
     Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
@@ -335,29 +358,44 @@ private fun TvProfileEditor(
                         if (glyph != null && glyph != text) replace(0, length, glyph)
                     })
             }
-            item { Text("Accent", style = VortXTheme.type.cardTitle) }
-            items(VortXAccents.curated, key = { it.id }) { option ->
-                TvProfileButton(option.label, if (accent == option.id) "Selected" else null,
-                    selectedTint = option.base.takeIf { accent == option.id }, dialog = true, onClick = { accent = option.id })
+            if (options != null) {
+                item { Text(stringResource(R.string.profile_copy_title), style = VortXTheme.type.cardTitle) }
+                item { Text(options.message, style = VortXTheme.type.label) }
+                items(options.rows, key = { "copy-${it.group}" }) { option ->
+                    val selected = option.group in groups
+                    TvProfileButton(option.label,
+                        stringResource(if (selected) R.string.profile_copy_selected else R.string.profile_copy_off, option.detail),
+                        modifier = Modifier.testTag("tv-profile-copy-${option.group}"),
+                        selectedTint = VortXTheme.colors.accent.takeIf { selected }, dialog = true,
+                        onClick = { groups = if (selected) groups - option.group else groups + option.group })
+                }
             }
-            item { TvProfileButton("Background", if (oled) "OLED Black" else "Warm", dialog = true, onClick = { oled = !oled }) }
-            if (!original.isOwner) item {
+            if (ProfileCopyGroup.APPEARANCE !in groups) {
+                item { Text("Accent", style = VortXTheme.type.cardTitle) }
+                items(VortXAccents.curated, key = { it.id }) { option ->
+                    TvProfileButton(option.label, if (accent == option.id) "Selected" else null,
+                        selectedTint = option.base.takeIf { accent == option.id }, dialog = true, onClick = { manualAccent = option.id })
+                }
+                item { TvProfileButton("Background", if (oled) "OLED Black" else "Warm", dialog = true, onClick = { oled = !oled }) }
+            }
+            if (!original.isOwner) item(key = "profile-kids") {
                 TvProfileButton("Kids profile", if (kids) "On · hides adult and CAM/fake sources" else "Off", dialog = true, onClick = { kids = !kids })
             }
-            item {
+            item(key = "profile-pin") {
                 TvProfileButton("Profile PIN", when { removePin -> "Removed on Save"; pin.isNotEmpty() -> "New PIN: ${"•".repeat(pin.length)}"; original.hasPin -> "Set · select digits below to replace"; else -> "No PIN · select four digits below" }, dialog = true, onClick = { pin = ""; removePin = false })
             }
             // Numeric TV buttons keep PIN entry independent of soft-keyboard availability.
-            items(listOf("123", "456", "789", "0")) { digits ->
+            items(listOf("123", "456", "789", "0"), key = { "pin-$it" }) { digits ->
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     digits.forEach { digit -> TvProfileButton(digit.toString(), modifier = Modifier.weight(1f), dialog = true, onClick = { if (pin.length < 4) { pin += digit; removePin = false } }) }
                 }
             }
-            item { TvProfileButton("Delete PIN digit", dialog = true, onClick = { pin = pin.dropLast(1) }) }
+            item(key = "profile-pin-delete") { TvProfileButton("Delete PIN digit", dialog = true, onClick = { pin = pin.dropLast(1) }) }
             if (original.hasPin) item { TvProfileButton("Remove PIN", dialog = true, onClick = { removePin = true; pin = "" }) }
             item { Text("A new profile shares this account and keeps its own history. This editor keeps existing account bindings.", style = VortXTheme.type.label) }
-            error?.let { item { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) } }
-            item { TvProfileButton("Save", enabled = name.text.isNotBlank() && (pin.isEmpty() || pin.length == 4), modifier = Modifier.testTag("tv-profile-save"), dialog = true, onClick = ::save) }
+            error?.let { item { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
+            item(key = "profile-save") { TvProfileButton("Save", enabled = name.text.isNotBlank() && (pin.isEmpty() || pin.length == 4), modifier = Modifier.testTag("tv-profile-save"), dialog = true, onClick = ::save) }
             if (canDelete) item {
                 TvProfileButton("Delete profile", modifier = Modifier.focusRequester(deleteFocus).testTag("tv-profile-delete"), dialog = true, onClick = { confirming = true })
             } else if (!adding) item { Text("The main or last profile cannot be deleted.", style = VortXTheme.type.label) }

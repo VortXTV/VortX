@@ -3757,6 +3757,10 @@ final class VortXSyncManager: ObservableObject {
                 // later guard, crash or quit may leave it next to the previous owner's memory. The account
                 // the memory already belongs to keeps it.
                 DevicePlaybackMemory.purgeForAdoption(adoptingAccountID: candidateAccount.id)
+                // A reset can replace the same account's data key without changing its owner ID.
+                if self.account?.id == candidateAccount.id, self.dataKey != dataKey {
+                    RecommendationFeedback.shared.reconcile(retaining: [])
+                }
                 // The same holds for the downloads from before the update that the boundary for this account
                 // will end: they are recorded as owned by nobody known first, so the next launch, which reads
                 // this account once it is saved, ends them too if the process stops before that boundary.

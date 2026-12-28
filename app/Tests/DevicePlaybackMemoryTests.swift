@@ -352,27 +352,38 @@ struct DevicePlaybackMemoryTests {
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
             "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix,
-        ] + Fixture.skipPrefixes + Fixture.livePrefixes
+        ] + Fixture.skipPrefixes + ["vortx.local.hiddenRecommendations.v1."] + Fixture.livePrefixes
         Fixture.removeEverything()
 
         let patternKey = "vortx.streams.sourceLimits.patternSync." + owner.uuidString + ".viewer"
         let otherPatternKey = "vortx.streams.sourceLimits.patternSync." + second.uuidString + ".viewer"
+        let hiddenKey = "vortx.local.hiddenRecommendations.v1." + owner.uuidString
+        let otherHiddenKey = "vortx.local.hiddenRecommendations.v1." + second.uuidString
+        defaults.set("one", forKey: hiddenKey)
+        defaults.set("two", forKey: otherHiddenKey)
         defaults.set(true, forKey: patternKey)
         defaults.set("v1\nremux", forKey: patternKey + ".except")
         defaults.set(true, forKey: otherPatternKey)
         DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.object(forKey: hiddenKey) == nil && defaults.string(forKey: otherHiddenKey) == "two",
+               "deleting a profile purges its hidden recommendation labels alone")
         expect(defaults.object(forKey: patternKey) == nil && defaults.object(forKey: patternKey + ".except") == nil
                && defaults.bool(forKey: otherPatternKey), "deleting a profile forgets only its own consent and source exceptions")
+        let playbackUndo = "vortx.playbackCheck.undo.v1"
+        defaults.set(Data([1, 2, 3]), forKey: playbackUndo)
         DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.object(forKey: otherHiddenKey) == nil, "sign-out purges hidden recommendation labels")
+        expect(defaults.object(forKey: playbackUndo) == nil, "sign-out forgets local playback check undo")
+        defaults.removeObject(forKey: playbackUndo)
         expect(defaults.object(forKey: otherPatternKey) == nil, "sign-out forgets all local source pattern choices")
         Fixture.removeEverything()
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, source pattern choices, add-on caption preference, skip choices and the Live TV favourites, recent channels and reminders")
+               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, source pattern choices, add-on caption preference, skip choices, hidden recommendations and the Live TV favourites, recent channels and reminders")
         expect(DevicePlaybackMemory.deviceKeys
-                == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey],
-               "the device-wide family is the pending external player handoffs, the remembered usenet releases and the verified track facts")
+                == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey, playbackUndo],
+               "the device-wide family is the pending external player handoffs, the remembered usenet releases, the verified track facts and playback check undo")
 
         // 1. The account purge.
         Fixture.populate()

@@ -1352,6 +1352,14 @@ struct iOSHomeView: View {
     @StateObject private var heroOwner = HomeHeroOwner()
     private var hero: FeaturedHeroModel { heroOwner.model }
     @ObservedObject private var homeTaste = HomeTaste.shared
+    @ObservedObject private var feedback = RecommendationFeedback.shared
+    @State private var recommendationNotice: RecommendationNotice?
+    private var recommendationActions: RecommendationActions? {
+        RecommendationActions(feedback.viewer, notice: $recommendationNotice)
+    }
+    private var visibleInterests: [ForYouRowsModel.Row] {
+        feedback.visibleInterests(forYouRows, store: forYou)
+    }
     @StateObject private var topPicks = TopPicksModel()   // local recommendations from this profile's history
     @StateObject private var becauseYouWatched = BecauseYouWatchedModel()   // "Because you watched <title>" rail, seeded from recent watches
     @StateObject private var traktRails = TraktRailsModel()   // Trakt watchlist as a client-side rail (dormant with empty creds)
@@ -1570,7 +1578,7 @@ struct iOSHomeView: View {
         for section in railPrefs.arrange(HomeRail.iOSDefaultOrder) where !railPrefs.isHidden(section) {
             switch section {
             case .forYou:
-                if forYouEnabled { for row in forYouRows.interestRows { add(row.title, row.items) } }
+                if forYouEnabled { for row in visibleInterests { add(row.title, row.items) } }
             case .smartCollections:
                 for row in forYouRows.collectionRows { rails.append((row.title, row.items.map(\.id))) }
             case .topPicks:
@@ -1933,6 +1941,7 @@ struct iOSHomeView: View {
             .onValueChange(of: macRailSeedKey) { _ in seedMacFocusIfNeeded() }
             .onValueChange(of: homeWatchSnapshot?.request) { _ in if isActive { restoreWatchingFocus() } }
             .onValueChange(of: homeLayout.layout.watching.split) { _ in if isActive { restoreWatchingFocus() } }
+            .onValueChange(of: feedback.revision) { _ in if isActive && path.isEmpty { restoreWatchingFocus() } }
             #endif
             .background(homeAmbientCanvas.ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Home"), isActive: isActive, showsPhoneParty: false)
@@ -2271,6 +2280,7 @@ struct iOSHomeView: View {
 
     var body: some View {
         homeForYouObservers
+            .recommendationNotice($recommendationNotice)
             .preference(key: BrowseAmbientHomeKey.self, value: ambientViewer)
     }
 
@@ -2359,7 +2369,7 @@ struct iOSHomeView: View {
             let items = watchHistory.visible(rail.items)
             if !items.isEmpty {
                 homeRail(PosterRail(title: rail.title, items: items.map(forYouRailItem),
-                                    onTap: handleTap, showWatchedBadges: true), dimming: watchHistory)
+                                    onTap: handleTap, showWatchedBadges: true, recommendation: recommendationActions), dimming: watchHistory)
             }
         }
     }
@@ -2412,12 +2422,12 @@ struct iOSHomeView: View {
     @ViewBuilder
     private func forYouHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
         if forYouEnabled {
-            let rows = watchHistory.interestRows(forYouRows.interestRows)
+            let rows = watchHistory.interestRows(visibleInterests)
             if !rows.isEmpty {
                 iOSForYouHeader(onTune: { tuneInterests() })
                 ForEach(rows) { row in
                     homeRail(PosterRail(title: row.title, eyebrow: row.eyebrow, items: row.items.map(forYouRailItem),
-                                        onTap: handleTap, showWatchedBadges: true), dimming: watchHistory)
+                                        onTap: handleTap, showWatchedBadges: true, recommendation: recommendationActions), dimming: watchHistory)
                 }
             } else if forYou.interests?.isEmpty ?? true {
                 iOSForYouInvite(onTune: { tuneInterests() })
@@ -2456,8 +2466,7 @@ struct iOSHomeView: View {
     private func homeSurpriseCandidates() -> HomeSurprisePool {
         var pool = HomeSurprisePool()
         if !railPrefs.isHidden(.forYou), forYouEnabled {
-            pool.recommendations += forYouRows.currentInterestItems(profileID: profiles.activeID,
-                interests: forYou.interests).map(HomeSurpriseItem.init)
+            pool.recommendations += visibleInterests.flatMap(\.items).map(HomeSurpriseItem.init)
         }
         if profiles.active?.isKids != true, !railPrefs.isHidden(.topPicks) {
             pool.recommendations += homeSuggestions.top.map(HomeSurpriseItem.init)
@@ -2469,6 +2478,9 @@ struct iOSHomeView: View {
             pool.catalogs = visibleHomeRows.filter { allowed.contains($0.id) }
                 .flatMap(\.items).map(HomeSurpriseItem.init)
         }
+        // The random choice is generated too. Leave the normal catalog rows untouched.
+        guard let mask = feedback.mask else { return HomeSurprisePool() }
+        pool.catalogs.removeAll { !mask.allows(type: $0.type, id: $0.id) }
         return pool
     }
 
@@ -2516,7 +2528,7 @@ struct iOSHomeView: View {
                                     RailItem(id: $0.id, type: $0.type, name: $0.name,
                                              poster: $0.poster, progress: 0)
                                 },
-                                onTap: handleTap, showWatchedBadges: true), dimming: watchHistory)
+                                onTap: handleTap, showWatchedBadges: true, recommendation: recommendationActions), dimming: watchHistory)
         }
     }
 
@@ -2773,9 +2785,9 @@ struct iOSHomeView: View {
         guard !top.isEmpty || watched != nil else { return .init() }
         let interests = forYouEnabled && !railPrefs.isHidden(.forYou)
             ? forYouRows.currentInterestItems(profileID: profiles.activeID, interests: forYou.interests) : []
-        return homeTaste.visible(top: top, watched: watched, interests: interests,
+        return feedback.visibleSuggestions(homeTaste.visible(top: top, watched: watched, interests: interests,
                                  editorial: showCuratedRails ? curated.collections : [],
-                                 order: railPrefs.arrange(HomeRail.iOSDefaultOrder))
+                                 order: railPrefs.arrange(HomeRail.iOSDefaultOrder)))
     }
 
     private func refreshTopPicks() {
@@ -6898,6 +6910,7 @@ private struct PosterRailBody: View {
     /// cards carry the resume timecode + progress stripe, not a watched badge).
     /// Declared before `onReachEnd` so the synthesized memberwise init accepts the call-site argument order.
     var showWatchedBadges: Bool = false
+    var recommendation: RecommendationActions? = nil
     /// Live wrappers pass the active-profile watched set; fixture callers pass an inert empty set.
     let watchedIDs: Set<String>
     /// Supplying a static presentation bypasses the live preference/localization/card owners.
@@ -7040,6 +7053,10 @@ private struct PosterRailBody: View {
         )
         .accessibilityHint("Opens details")
         .accessibilityValue(item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : "")
+        .recommendationMenu(recommendation.map { actions in
+            { actions.hide(MetaPreview(id: item.id, type: item.type, name: item.name,
+                                       poster: nil, posterShape: nil, popularity: nil)) }
+        })
 
         #if os(macOS)
         if let macFocus {
@@ -7116,6 +7133,7 @@ struct PosterRail: View {
     var accessibilityProvenance: String? = nil
     var serverRow = false
     var showWatchedBadges: Bool = false
+    var recommendation: RecommendationActions? = nil
     var onReachEnd: (() -> Void)? = nil
     #if os(macOS)
     var macFocus: FocusState<MacBrowseFocus?>.Binding? = nil
@@ -7127,14 +7145,14 @@ struct PosterRail: View {
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
                        onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
                        accessibilityProvenance: accessibilityProvenance, serverRow: serverRow,
-                       showWatchedBadges: showWatchedBadges, watchedIDs: watchedIndex.ids,
+                       showWatchedBadges: showWatchedBadges, recommendation: recommendation, watchedIDs: watchedIndex.ids,
                        onReachEnd: onReachEnd, macFocus: macFocus
         )
         #else
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
                        onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
                        accessibilityProvenance: accessibilityProvenance, serverRow: serverRow,
-                       showWatchedBadges: showWatchedBadges, watchedIDs: watchedIndex.ids,
+                       showWatchedBadges: showWatchedBadges, recommendation: recommendation, watchedIDs: watchedIndex.ids,
                        onReachEnd: onReachEnd)
         #endif
     }

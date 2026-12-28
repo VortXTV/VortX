@@ -122,7 +122,8 @@ struct iOSSettingsView: View {
     @AppStorage(VXProbe.defaultsKey) private var probeLogging = false   // gated diagnostic logging + heartbeat
     @AppStorage(PerformanceMode.overrideKey) private var perfMode = "auto"
     @AppStorage(AudioOutputMode.key) private var audioOutput = AudioOutputMode.auto.rawValue
-    @AppStorage(PlaybackSettings.Key.videoUpscaling) private var videoUpscaling = PlaybackSettings.videoUpscaling.rawValue
+    @AppStorage(PlaybackSettings.Key.videoUpscaling) private var videoUpscaling = PerformanceMode.isConstrainedDevice
+        ? VideoUpscaling.performance.rawValue : VideoUpscaling.standard.rawValue
     // Streaming/seek cache budget, stored as a raw byte count (0 = Off, -1 = Unlimited). @AppStorage is
     // Int-typed; Int is 64-bit on every Apple device this runs on, so the byte budgets are exact.
     @AppStorage(DiskCacheSetting.key) private var diskCacheBytes = 0   // Off by default, matching DiskCacheSetting.storedBytes; the cache is opt-in
@@ -735,7 +736,7 @@ struct iOSSettingsView: View {
                         }
                     }
                     Button {
-                        editingProfile = UserProfile(name: "", avatar: "🎬", accentID: theme.accentID)
+                        editingProfile = ProfilePreferenceCopy.newDraft()
                     } label: {
                         Label("Add Profile", systemImage: "plus")
                     }
@@ -891,6 +892,9 @@ struct iOSSettingsView: View {
     @ViewBuilder private var playbackSection: some View {
         let installedExternalPlayers = discoveredPlayers ?? []
         Section {
+            if PlayerActionSettings.canEdit {
+                PushLink("Device playback check") { PlaybackCheckView() }
+            }
             if PlaybackSettings.directLinksOnlyForced {
                 // This build does not bundle the torrent engine: read-only, no toggle.
                 HStack {
@@ -908,7 +912,7 @@ struct iOSSettingsView: View {
                 ForEach(AudioOutputMode.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
             }
             .accessibilityHint(String(localized: "Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture) and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv."))
-            Picker("Video upscaling", selection: $videoUpscaling) {
+            Picker("Video upscaling", selection: $videoUpscaling.manualPlaybackEdit(.scaling)) {
                 ForEach(VideoUpscaling.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
             }
             if VortXCacheShedPolicy.diskCacheSizeSelectionAvailable {
@@ -2058,6 +2062,7 @@ struct iOSSettingsView: View {
             }
             PushLink("Streaming services") { iOSReorderServicesView() }
             PushLink("Discover & region") { iOSDiscoverSettingsView() }
+            PushLink("Hidden recommendations") { HiddenRecommendationsSettings() }
             // The full "Upcoming" calendar (next air / release dates of library + watchlisted titles).
             NavigationLink("Upcoming") { iOSUpcomingScreen() }
             // Fold Search into Discover (one combined surface with a search field above the browse) so the
@@ -2194,7 +2199,7 @@ struct iOSSettingsView: View {
                 #else
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 #endif
-            Toggle("Recognize image subtitles", isOn: $recogniseImageSubtitles)
+            Toggle("Recognize image subtitles", isOn: $recogniseImageSubtitles.manualPlaybackEdit(.recognition))
                 .tint(Theme.Palette.accent)
         } header: {
             Text("Audio & Subtitles")
@@ -2520,6 +2525,7 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
                                "xperience", "nuvio", "collections.json", "import collections"]
         case .stremioMirror: return ["mirror", "two-way sync", "add-ons", "library", "continue watching"]
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
+                                "device playback check", "recommendations", "format test", "undo", "hardware decoder",
                                 "customize player controls", "customise player controls", "player controls", "toolbar",
                                 "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",

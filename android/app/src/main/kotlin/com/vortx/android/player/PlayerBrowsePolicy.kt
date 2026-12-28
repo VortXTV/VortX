@@ -100,6 +100,14 @@ internal class PlayerBrowseRows(
         BrowseFocus(first, ids(first)[at])
     }
 
+    // The last dismissal leaves selection at the normal initial anchor, never a stale episode action.
+    fun afterHidingRelated(card: BrowseFocus): BrowseFocus? {
+        if (card.row != BrowseRow.RELATED || !contains(card)) return null
+        val ids = ids(BrowseRow.RELATED)
+        val index = ids.indexOf(card.id)
+        return (ids.getOrNull(index + 1) ?: ids.getOrNull(index - 1))?.let { BrowseFocus(BrowseRow.RELATED, it) }
+    }
+
     // null signals Up back to the transport controls.
     fun move(from: BrowseFocus?, x: Int, y: Int, episode: String?): BrowseFocus? {
         if (from == null || !contains(from)) return initial()

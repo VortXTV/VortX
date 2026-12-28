@@ -367,6 +367,7 @@ fun TvShell(
                     )
                 TvDestination.SETTINGS ->
                     TvSettingsScreen(repo = repo, auth = auth, syncManager = syncManager, onItem = onItem, onProfileSelected = onProfileSelected,
+                        onOpenDownloads = { changeDestination(TvDestination.DOWNLOADS) },
                         onOpenProfilePickerTools = onOpenProfilePickerTools,
                         onImportedCollections = onImportedCollections?.let { open -> { open(false) } },
                         importedReturnSignal = if (!importedFromHome) importedReturnSignal else 0)

@@ -101,7 +101,11 @@ struct PlayerBrowseMenu {
         return min(index + 1, collection.count - 1)
     }
     private(set) var savedOrderProof: PlayerSavedOrder.Proof?
-    var similar = [MetaPreview]()
+    let recommendationViewer: RecommendationFeedback.Viewer?
+    private var loadedSimilar = [MetaPreview]()
+    private(set) var similar = [MetaPreview]()
+    private(set) var recommendationRevision = 0
+    var recommendationNotice: RecommendationNotice?
     var loading = true
     var imdb: String?
 
@@ -127,6 +131,7 @@ struct PlayerBrowseMenu {
         guard Self.viewerReady, viewer.stillOwnsCurrentContext(core: core), owner.isCurrent else { return nil }
         self.meta = meta
         self.viewer = viewer
+        recommendationViewer = RecommendationFeedback.shared.viewer
         self.owner = owner
         self.episodeGeneration = episodeGeneration
         self.sourceGeneration = sourceGeneration
@@ -164,7 +169,8 @@ struct PlayerBrowseMenu {
     var counts: [(Row, Int)] {
         [(.episodes, policy.episodes.count), (.navigator, navigatorCount),
          (.seasons, policy.seasons.count > 1 ? policy.seasons.count : 0),
-         (.collection, collection.count), (.related, similar.count)]
+         (.collection, collection.count), (.related, similar.count),
+         (.feedback, remote ? similar.count : 0)]
     }
 
     // One remote row, after the episode rail. Position zero always reopens the system keyboard.
@@ -178,13 +184,18 @@ struct PlayerBrowseMenu {
         if !previous.loading || !previous.collection.isEmpty {
             guard previous.savedOrderProof?.revalidate() != false else { return false }
             savedOrderProof = previous.savedOrderProof
+            guard recommendationViewer == previous.recommendationViewer else { return false }
+            loadedSimilar = previous.loadedSimilar
             similar = previous.similar
+            recommendationRevision = previous.recommendationRevision
+            recommendationNotice = previous.recommendationNotice
             collection = previous.collection
             collectionTitle = previous.collectionTitle
             completedFilms = previous.completedFilms
             currentMovieID = previous.currentMovieID
             imdb = previous.imdb
             loading = previous.loading
+            refreshRecommendations()
         }
         return policy.focus.map(contains) ?? true
     }
@@ -231,6 +242,7 @@ struct PlayerBrowseMenu {
             return policy.sections[cell.index - firstSection].label
         case .seasons: return "Season \(policy.seasons[cell.index])"
         case .collection, .related: return title(cell)?.name ?? ""
+        case .feedback: return String(localized: "Not interested") + ", " + similar[cell.index].name
         }
     }
 
@@ -272,11 +284,18 @@ struct PlayerBrowseMenu {
         counts.flatMap { row, n -> [Cell] in
             let anchor = row == .episodes ? policy.episodeStart ?? 0 : 0
             let range = row == .episodes ? max(0, anchor - 12)..<min(n, anchor + 13) : 0..<n
+            if row == .feedback { return [] }
+            if remote, row == .related {
+                return range.flatMap { [Cell(row: .related, index: $0), Cell(row: .feedback, index: $0)] }
+            }
             return range.map { Cell(row: row, index: $0) }
         }
     }
 
-    func accessibilityID(_ cell: Cell) -> String { "\(cell.key).\(id).\(policy.navigationRevision)" }
+    func accessibilityID(_ cell: Cell) -> String {
+        let base = "\(cell.key).\(id).\(policy.navigationRevision)"
+        return cell.row == .related || cell.row == .feedback ? base + ".\(recommendationRevision)" : base
+    }
 
     mutating func installCollection(_ result: TMDBClient.CollectionChronology?, saved: PlayerSavedOrder?,
                                     guide: FilmWatchOrders.Match?) {
@@ -327,9 +346,37 @@ struct PlayerBrowseMenu {
                 seen.formUnion(film.aliases)
             }
         }
-        similar = PlayerBrowsePolicy.related(items, excluding: seen, type: meta.type)
+        loadedSimilar = PlayerBrowsePolicy.related(items, excluding: seen, type: meta.type)
         loading = false
+        refreshRecommendations()
         seedRemoteFocus()
+    }
+
+    /// Keep the original results for Undo, without re-running title or collection requests.
+    mutating func refreshRecommendations() {
+        let feedback = RecommendationFeedback.shared
+        let next = recommendationViewer == feedback.viewer ? feedback.visible(loadedSimilar) : []
+        guard next != similar else { return }
+        let previous = similar
+        similar = next
+        recommendationRevision &+= 1
+        guard let focus = policy.focus else { seedRemoteFocus(); return }
+        guard focus.row == .related || focus.row == .feedback else { return }
+        if next.isEmpty {
+            policy.focus(nil)
+            seedRemoteFocus()
+        } else {
+            // An action can remove its own cell. Return to the poster before another Select.
+            let kept = previous.indices.contains(focus.index) ? next.firstIndex(of: previous[focus.index]) : nil
+            policy.focus(.init(row: .related, index: kept ?? min(focus.index, next.count - 1)))
+        }
+    }
+
+    mutating func hideRecommendation(_ index: Int) {
+        guard isCurrent, let recommendationViewer, recommendationViewer == RecommendationFeedback.shared.viewer,
+              similar.indices.contains(index) else { return }
+        recommendationNotice = .init(undo: RecommendationFeedback.shared.hide(similar[index], for: recommendationViewer))
+        refreshRecommendations()
     }
 
     enum Pick {
@@ -363,8 +410,15 @@ struct PlayerBrowseMenu {
             let episode = policy.episodes[cell.index]
             guard (episode.released ?? .distantPast) <= Date() else { return nil }
             return episode.id == policy.current ? .current : .episode(episode.id)
+        case .feedback:
+            hideRecommendation(cell.index)
+            return nil
         case .collection, .related:
             guard let title = title(cell) else { return nil }
+            if cell.row == .related {
+                guard let recommendationViewer, recommendationViewer == RecommendationFeedback.shared.viewer,
+                      RecommendationFeedback.shared.mask?.allows(type: title.type, id: title.id) == true else { return nil }
+            }
             let proof = cell.row == .collection ? savedOrderProof : nil
             guard proof?.revalidate() != false else { return nil }
             if title.id == currentMovieID { return .current }

@@ -830,6 +830,13 @@ enum TopShelfSnapshotWriter {
         let profileID: UUID?
         let gate: TopShelfPlan.Gate
         let catalogAccess: CatalogAccess?
+
+        // A late artwork pass must not republish titles hidden since composition.
+        @MainActor var recommendationsCurrent: Bool {
+            guard gate.recommendations == .all, !recommended.isEmpty else { return true }
+            guard let mask = RecommendationFeedback.shared.mask else { return false }
+            return recommended.allSatisfy { mask.allows(type: $0.type, id: $0.id) }
+        }
     }
 
     /// One spotlight slot, as a key into the wide files found on disk.
@@ -837,6 +844,23 @@ enum TopShelfSnapshotWriter {
         let id: String
         let type: String
         let kind: TopShelfSnapshot.SpotlightKind
+    }
+
+    /// A local edit can reuse an acknowledged selection, including a valid empty one after the
+    /// last card was hidden. Never recapture history or start an artwork request just for feedback.
+    @MainActor
+    static func recommendationsDidChange() {
+        guard currentGate().recommendations == .all, currentSettings() == lastSettings,
+              !CoreBridge.shared.hasUnappliedTopShelfProfile else { return }
+        if let parts = lastComposition, parts.gate == currentGate(), parts.profileID == ProfileStore.shared.activeID,
+           parts.catalogAccess?.isCurrent != false, let intent = selectedIntent, intent.isCurrent() {
+            composeAndPublish(continueWatching: parts.continueWatching, source: intent.source,
+                              rows: [], feedbackOnly: true)
+        } else if let empty = lastEmptyIntent, empty.isCurrent() {
+            selectedIntent = empty
+            lastEmptyIntent = nil
+            composeAndPublish(continueWatching: [], source: nil, rows: [], feedbackOnly: true)
+        }
     }
 
     /// The one composition of a publication: the recommended part, the text of both parts and the spotlight
@@ -849,7 +873,7 @@ enum TopShelfSnapshotWriter {
     @MainActor
     private static func composeAndPublish(continueWatching: [TopShelfSnapshot.Item],
                                           source: TraktPlaybackShadow.ContinueWatchingSource?,
-                                          rows: [CoreCWItem]) {
+                                          rows: [CoreCWItem], feedbackOnly: Bool = false) {
         let profiles = ProfileStore.shared
         let gate = TopShelfPlan.gate(gateInput(profiles: profiles))
         guard !gate.isClosed else {
@@ -862,7 +886,7 @@ enum TopShelfSnapshotWriter {
         let shown = gate.continueWatching ? continueWatching : []
         // A part with no rows is no service's rows. A service part is not decorated and gets no wide art.
         let isLocal = source == nil || source == .local || shown.isEmpty
-        let watching = isLocal ? decorate(shown, rows: rows) : shown
+        let watching = isLocal && !feedbackOnly ? decorate(shown, rows: rows) : shown
         let catalogAccess = gate.recommendations == .none ? nil : CatalogAccess()
         let picked = recommendedCandidates(gate: gate, continueWatching: watching)
         let titles: [TopShelfSnapshot.Item]
@@ -887,14 +911,14 @@ enum TopShelfSnapshotWriter {
                                catalogAccess: picked.source == .catalogs ? catalogAccess : nil)
         lastComposition = parts
         wideFolderOwner = owner
-        composeAndPublish(parts, ignoreCooldown: false)
+        composeAndPublish(parts, ignoreCooldown: false, feedbackOnly: feedbackOnly)
     }
 
     /// The second half of a composition: each slot gets the wide file on disk now, the layout is decided from
     /// those files, the content is written, and the wide-art pass is started when the plan asks for it. A wide
     /// commit and a return to the foreground run this half alone, on the parts last composed.
     @MainActor
-    private static func composeAndPublish(_ parts: ShelfParts, ignoreCooldown: Bool) {
+    private static func composeAndPublish(_ parts: ShelfParts, ignoreCooldown: Bool, feedbackOnly: Bool = false) {
         let requested = requestedLayout
         let remoteOn = remoteSpotlightOn
         lastRemoteSpotlightOn = remoteOn
@@ -947,6 +971,10 @@ enum TopShelfSnapshotWriter {
             }
             return
         }
+        guard !feedbackOnly else {
+            if !sameSlots, wideTask != nil { cancelWide(clear: false) }
+            return
+        }
         let storedFilesPresent = !sameSlots || parts.slots.indices.allSatisfy { (index: Int) -> Bool in
             index >= lastWideOutcomes.count || lastWideOutcomes[index] != .stored || stored[index] != nil
         }
@@ -964,7 +992,7 @@ enum TopShelfSnapshotWriter {
     private static func ownsComposition(_ parts: ShelfParts) -> Bool {
         ProfileStore.shared.activeID == parts.profileID && currentGate() == parts.gate && !parts.gate.isClosed
             && selectedIntent?.isCurrent() == true && !CoreBridge.shared.hasUnappliedTopShelfProfile
-            && parts.catalogAccess?.isCurrent != false
+            && parts.catalogAccess?.isCurrent != false && parts.recommendationsCurrent
     }
 
     /// The recommended titles of one publication, exactly as `TopShelfPlan.select` returned them. This is the
@@ -979,12 +1007,17 @@ enum TopShelfSnapshotWriter {
         // An offer made for another profile, or for none, is pending here: it is neither shown nor saved.
         let offer = TopShelfPlan.currentOffer(forYouOffer, madeFor: forYouOfferProfileID?.uuidString,
                                               activeProfileID: profileID)
-        let lists = TopShelfPlan.resolve(forYou: offer, catalogs: builtInCatalogs(), retained: retainedCopy(),
+        let candidates = TopShelfPlan.resolve(forYou: offer, catalogs: builtInCatalogs(), retained: retainedCopy(),
                                          profileID: profileID, now: Date())
-        if let save = lists.save {
+        if let save = candidates.save {
             retainedRecommendations = save
             TopShelfRecommendationStore.save(save)
         }
+        // Keep the retained sources intact for Restore. Common shelves never consult a private viewer.
+        let mask = gate.recommendations == .all ? RecommendationFeedback.shared.mask : nil
+        guard gate.recommendations != .all || mask != nil else { return (nil, []) }
+        let lists = (forYou: candidates.forYou.filter { mask?.allows(type: $0.type, id: $0.id) != false },
+                     catalogs: candidates.catalogs.filter { mask?.allows(type: $0.type, id: $0.id) != false })
         let rails = HomeRailPreferences.shared
         let forYouStore = ForYouStore.shared
         // Home's own rule for showing the For You rail, read at publish time.
@@ -1391,6 +1424,7 @@ enum TopShelfSnapshotWriter {
         let gate = currentGate()
         guard let slots else { return gate.continueWatching && isPrivateGroup }
         return !gate.isClosed && lastWideSlots == slots && lastComposition?.catalogAccess?.isCurrent != false
+            && lastComposition?.recommendationsCurrent != false
     }
 
     /// Whether `generation` is still the fence of its kind of task: the pass's, or with `prefetch` the prefetch's.
@@ -1838,7 +1872,8 @@ enum TopShelfSnapshotWriter {
               HomeContinueWatchingSelection.awaitsRecapture(intent),
               let settings = verifiedLocalSettings, settings == currentSettings(),
               let parts = lastComposition, parts.profileID == profile.id, parts.continueWatchingIsLocal,
-              !parts.gate.isClosed, parts.gate == currentGate(), parts.catalogAccess?.isCurrent != false else { return nil }
+              !parts.gate.isClosed, parts.gate == currentGate(), parts.catalogAccess?.isCurrent != false,
+              parts.recommendationsCurrent else { return nil }
         return target
     }
 

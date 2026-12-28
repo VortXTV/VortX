@@ -1,11 +1,24 @@
 package com.vortx.android.profile
 
+import com.vortx.android.engine.VortxNativeOwner
 import com.vortx.android.ui.badges.BadgePatch
 import com.vortx.android.ui.badges.NativeBadgeRecord
 
 /** Synchronous durable command boundary used by the existing profile UI only in native mode. */
 internal interface NativeProfileGateway {
-    data class Projection(val profiles: List<UserProfile>, val activeID: String, val badges: NativeBadgeRecord? = null)
+    data class Projection(
+        val profiles: List<UserProfile>, val activeID: String, val badges: NativeBadgeRecord? = null,
+        /** Only the native reader can attest to an unrestricted active record. Never serialized. */
+        val adultOwner: VortxNativeOwner? = null,
+    ) {
+        fun permitsAdult(roster: AdmittedPickerRoster, source: UserProfile): Boolean {
+            val owner = adultOwner ?: return false
+            return owner.profileID == activeID && activeID == roster.activeID && source.id == activeID &&
+                owner.scope.accountID.equals("account.${roster.account.id}", ignoreCase = true) &&
+                !roster.needsSelection && !source.isKids && !source.hasPin && profiles == roster.profiles &&
+                profiles.singleOrNull { it.id == activeID } == source
+        }
+    }
     fun saveBadges(mount: Any, expected: NativeBadgeRecord, change: BadgePatch, current: () -> Boolean): Projection =
         error("Native badge settings are unavailable")
     /** Worker-captured metadata only. Publication must not read Session or secure storage. */

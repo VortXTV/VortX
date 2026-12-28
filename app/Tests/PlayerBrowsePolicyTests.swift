@@ -53,6 +53,15 @@ import Foundation
         precondition(movie.move(horizontal: 0, vertical: 0, counts: [(.collection, 0), (.related, 3)]))
         precondition(movie.focus == .init(row: .related, index: 0))
         precondition(!movie.move(horizontal: 0, vertical: -1, counts: [(.related, 3)]))
+        // Each More like this card has a remote action directly below it. Vertical movement
+        // must keep the target column, and the action must never be a playback cell.
+        let withFeedback: [(Policy.Row, Int)] = [(.related, 3), (.feedback, 3)]
+        precondition(movie.move(horizontal: 1, vertical: 0, counts: withFeedback))
+        precondition(movie.move(horizontal: 0, vertical: 1, counts: withFeedback))
+        precondition(movie.focus == .init(row: .feedback, index: 1))
+        precondition(movie.move(horizontal: 1, vertical: 0, counts: withFeedback))
+        precondition(movie.move(horizontal: 0, vertical: -1, counts: withFeedback))
+        precondition(movie.focus == .init(row: .related, index: 2))
         let partial = Policy(ordered: Array(items.prefix(2)), current: "1:2", watched: [], protect: true, now: now)
         let updated = Policy(ordered: Policy.enriched(items, refreshed: items, launch: partial.episodes),
                              current: "1:2", watched: [], protect: true, now: now)

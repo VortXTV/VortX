@@ -549,7 +549,12 @@ fun DetailScreen(
     // BEFORE the engine meta resolves (Apple's `loadSimilarFallback`). Once meta lands with genres, the
     // add-on genre-similar leg (Cinemeta top-by-genre + franchise keyword) is merged BEHIND the deduped
     // recommendations (Apple's `loadSimilar`). Fail-soft on both legs.
-    var similarItems by remember { mutableStateOf<List<MetaItem>>(emptyList()) }
+    var similarItems by remember(viewModel) { mutableStateOf<List<MetaItem>>(emptyList()) }
+    val recommendations = com.vortx.android.ui.components.rememberDetailRecommendations(viewModel)
+    val visibleSimilar = remember(recommendations, similarItems) {
+        recommendations?.snapshot?.related(similarItems).orEmpty()
+    }
+    com.vortx.android.ui.components.RecommendationUndo(recommendations)
     val routeId = viewModel.routeId
     val routeType = viewModel.routeType
     LaunchedEffect(routeId, routeType) {
@@ -1286,12 +1291,13 @@ fun DetailScreen(
                 }
                 // DET-3 More Like This: TMDB recommendations + the add-on genre-similar leg (keyless edge) as
                 // poster tiles that open the nested detail overlay. Hidden for live content and an empty list.
-                if (similarItems.isNotEmpty() && !isLiveType(m.data.type)) {
+                if (visibleSimilar.isNotEmpty() && !isLiveType(m.data.type)) {
                     item {
                         SimilarRail(
                             type = m.data.type,
-                            titles = similarItems,
-                            onOpen = openRelated,
+                            titles = visibleSimilar,
+                            onOpen = { if (recommendations?.current() == true) openRelated(it) },
+                            recommendations = recommendations,
                         )
                     }
                 }
@@ -2037,7 +2043,10 @@ private fun CreditLine(role: String, names: List<String>) {
 /// keyless edge), each opening the nested detail overlay via [onOpen]. Mirrors the Apple detail view's
 /// `moreLikeThisSection`; the caller already dropped an empty list, so this always has tiles to show.
 @Composable
-private fun SimilarRail(type: MediaType, titles: List<MetaItem>, onOpen: (MetaItem) -> Unit, heading: String? = null) {
+private fun SimilarRail(
+    type: MediaType, titles: List<MetaItem>, onOpen: (MetaItem) -> Unit, heading: String? = null,
+    recommendations: com.vortx.android.ui.components.RecommendationEdits? = null,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
         Column(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
             Text(
@@ -2053,14 +2062,16 @@ private fun SimilarRail(type: MediaType, titles: List<MetaItem>, onOpen: (MetaIt
             // No item key: TMDB ids are effectively unique here, but keying by a possibly-repeated id
             // risks the duplicate-key crash the grid screens guard against, and this list is static.
             items(titles) { item ->
-                PosterCard(
-                    title = item.name,
-                    subtitle = cinemaCardFacts(item),
-                    onClick = { onOpen(item) },
-                    modifier = Modifier.width(120.dp),
-                    cinema = true,
-                    art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
-                )
+                com.vortx.android.ui.components.RecommendationPoster(item, recommendations, Modifier.width(120.dp)) {
+                    PosterCard(
+                        title = item.name,
+                        subtitle = cinemaCardFacts(item),
+                        onClick = { onOpen(item) },
+                        modifier = Modifier.width(120.dp),
+                        cinema = true,
+                        art = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
+                    )
+                }
             }
         }
     }

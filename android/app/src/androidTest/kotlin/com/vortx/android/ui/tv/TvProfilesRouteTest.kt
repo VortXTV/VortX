@@ -28,7 +28,16 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.vortx.android.data.PreviewCatalogRepository
+import com.vortx.android.engine.VortxAccountScope
+import com.vortx.android.engine.VortxNativeOwner
+import com.vortx.android.home.HomeLayout
+import com.vortx.android.profile.NativeProfileGateway
+import com.vortx.android.profile.AdmittedPickerRoster
+import com.vortx.android.profile.ProfileCopyGroup
+import com.vortx.android.profile.ProfileDiscoveryPreferences
+import com.vortx.android.profile.ProfilePreferenceCopy
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.ui.theme.VortXTheme
 import org.junit.Assert.*
 import org.junit.Rule
@@ -138,6 +147,30 @@ class TvProfilesRouteTest {
         assertEquals(3, gateway.reload().profiles.size)
     }
 
+    @Test fun remoteChoosesOnlyAppearanceAndCancelDiscardsAllCopyChoices() {
+        val source = owner.copy(oled = true, textScale = 1.2, discovery = ProfileDiscoveryPreferences(hideLiveTab = true))
+        val gateway = FixtureGateway(listOf(source, other), allowCopy = true)
+        management(gateway)
+        enter("tv-profile-add")
+        enter("tv-profile-copy-LAYOUT")
+        enter("tv-profile-cancel")
+        compose.onNodeWithTag("tv-profile-add").assertIsFocused()
+        assertEquals(listOf(source, other), gateway.reload().profiles)
+
+        enter("tv-profile-add")
+        compose.onNodeWithTag("tv-profile-name").performTextReplacement("New viewer")
+        enter("tv-profile-copy-APPEARANCE")
+        compose.onNodeWithTag("tv-profile-copy-APPEARANCE").assertIsFocused()
+        enter("tv-profile-save")
+        val rows = gateway.reload().profiles
+        assertEquals(listOf(source, other), rows.dropLast(1))
+        assertEquals("New viewer", rows.last().name)
+        assertTrue(rows.last().oled)
+        assertEquals(1.2, rows.last().textScale, 0.0)
+        assertNull(rows.last().discovery)
+        compose.onNodeWithTag("tv-profile-add").assertIsFocused()
+    }
+
     @Test fun permittedDeleteConfirmsThroughGatewayAndDoesNotTouchPeerHistory() {
         val gateway = FixtureGateway(listOf(owner, other))
         val ownerHistory = gateway.history.getValue(owner.id)
@@ -229,7 +262,11 @@ class TvProfilesRouteTest {
     }
 
     @Test fun settingsProfilesRouteBackRestoresTheInvokingEntry() {
-        compose.setContent { VortXTheme { TvSettingsScreen(repo = PreviewCatalogRepository()) } }
+        compose.setContent {
+            VortXTheme {
+                TvSettingsScreen(repo = PreviewCatalogRepository(), onOpenDownloads = { fail("Unexpected Downloads navigation") })
+            }
+        }
         compose.onNodeWithText("Profiles").performScrollTo().performSemanticsAction(SemanticsActions.RequestFocus)
             .performKeyInput { pressKey(Key.Enter) }
         compose.waitForIdle()
@@ -237,7 +274,7 @@ class TvProfilesRouteTest {
         compose.onNodeWithText("Profiles").assertIsFocused()
     }
 
-    private class FixtureGateway(initial: List<UserProfile>) : TvProfileGateway {
+    private class FixtureGateway(initial: List<UserProfile>, private val allowCopy: Boolean = false) : TvProfileGateway {
         private var encoded = UserProfile.encodeRoster(initial)
         var active = initial.first().id
         var revision = 0
@@ -250,7 +287,16 @@ class TvProfilesRouteTest {
             val before = read(); val version = revision
             if (!selection && !adding && before.activeID != profile.id) return null
             if (if (adding) before.profiles.any { it.id == profile.id } else before.profiles.none { it == profile }) return null
-            return TvProfileGateway.Admission { action ->
+            val preview = if (allowCopy && adding) {
+                val roster = AdmittedPickerRoster(Any(), SessionOwnerSnapshot.Account("fixture", 1),
+                    before.profiles, active, false, true)
+                val native = NativeProfileGateway.Projection(before.profiles, active, adultOwner =
+                    VortxNativeOwner(VortxAccountScope("account.fixture", active), active, 1L))
+                ProfilePreferenceCopy.capture(roster, before.profiles.single { it.id == active }, profile, HomeLayout(), native) {
+                    version == revision && active == before.activeID
+                }
+            } else null
+            return TvProfileGateway.Admission(preview) { action ->
                 if (version != revision || active != before.activeID) false else runCatching { action(); true }.getOrDefault(false)
             }
         }
@@ -264,6 +310,15 @@ class TvProfilesRouteTest {
             encoded = UserProfile.encodeRoster(if (adding) read().profiles + profile else read().profiles.map { if (it.id == profile.id) profile else it })
             revision++
         }
+        override fun saveCopy(profile: UserProfile, groups: Set<ProfileCopyGroup>, admission: TvProfileGateway.Admission) =
+            admission.commit {
+                checkNotNull(admission.copyPreview).create(profile, groups, { null }, { error("No test catalogue rows") }) {
+                    encoded = UserProfile.encodeRoster(read().profiles + it)
+                    revision++
+                    reload().profiles.last()
+                }
+            }
+
         override fun remove(profile: UserProfile, admission: TvProfileGateway.Admission): Boolean = admission.commit {
             check(!profile.isOwner && read().profiles.size > 1)
             val retained = read().profiles.filter { it.id != profile.id }

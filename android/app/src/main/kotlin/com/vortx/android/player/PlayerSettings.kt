@@ -360,11 +360,12 @@ enum class AudioOutputMode(val storageValue: String, val label: String, val deta
 
         /** The persisted mode, defaulting to [AUTO] (Apple's default). */
         fun current(context: Context): AudioOutputMode =
-            fromStorage(prefs(context).getString(KEY, null)) ?: AUTO
+            fromStorage(PlaybackAdjustment.OUTPUT.effective(context, prefs(context).getString(KEY, null) ?: AUTO.storageValue)) ?: AUTO
 
         /** Persist [mode]. The write side of [current], used by the Settings UI. */
         fun setCurrent(context: Context, mode: AudioOutputMode) {
             prefs(context).edit().putString(KEY, mode.storageValue).apply()
+            PlaybackAdjustment.OUTPUT.retire(context)
         }
     }
 }

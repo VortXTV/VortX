@@ -313,10 +313,12 @@ struct AmbientScreen: View {
     /// Use the same readiness and visibility checks as Home, even for a retained recommendation.
     private func forYou() -> [AmbientFeed.Candidate] {
         let store = ForYouStore.shared
-        guard let active = profiles.activeID, store.ready, store.profileID == active else { return [] }
+        guard let active = profiles.activeID, store.ready, store.profileID == active,
+              let mask = RecommendationFeedback.shared.mask else { return [] }
         return AmbientFeed.recommendations(retained: TopShelfRecommendationStore.load(), profileID: active.uuidString,
                                            hidden: HomeRailPreferences.shared.isHidden(.forYou),
                                            watchedIDs: WatchedIndex.shared.ids, now: Date())
+            .filter { mask.allows(type: $0.type, id: $0.id) }
     }
 
     private func refreshToday() {

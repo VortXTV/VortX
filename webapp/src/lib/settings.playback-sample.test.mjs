@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // Use the actual row, Settings action handler, viewer and MP4. Simulate only the bundler's inline
 // asset, media element and unrelated device/account services. Nothing here decodes or contacts a host.
@@ -28,6 +28,10 @@ const stubs = {
   "../lib/controllerInput": "export const connectedControllerFamily=()=>null;",
 };
 registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL?.endsWith("/lib/tvnav.ts") && ["./player", "./playerControls"].includes(specifier)) {
+    const stub = "export const isPlayerOpen=()=>false,dismissPlayerSurface=()=>false,close=()=>{},hidePlayerControls=()=>false;";
+    return { url: "data:text/javascript," + encodeURIComponent(stub), shortCircuit: true };
+  }
   if (context.parentURL?.endsWith("/views/settings.ts") && stubs[specifier]) {
     return { url: "data:text/javascript," + encodeURIComponent(stubs[specifier]), shortCircuit: true };
   }
@@ -222,10 +226,293 @@ test("profile change, delayed roster change and stale controls cannot replay a r
   }
 });
 
+const check = () => get('[data-action="playback-check"]');
+const panel = () => get("#playback-check");
+const pick = key => get('[data-check-pick="' + key + '"]');
+const undo = key => get('[data-check-undo="' + key + '"]');
+const apply = () => get("[data-check-apply]");
+const choicesKey = () => [...values.keys()].find(key => key.startsWith("vortx.web.playback-choices."));
+function inspect() {
+  assert.ok(check(), "Device playback check is in Settings");
+  assert.equal(check().getAttribute("aria-expanded"), "false");
+  check().click();
+  assert.equal(panel().hidden, false);
+  return panel().textContent;
+}
+
+test("checking is opt-in, local, searchable and distinguishes actual HTML playback from format hints", () => {
+  const probe = document.createElement;
+  const queries = [];
+  document.createElement = tag => {
+    const el = probe(tag);
+    if (tag === "video") el.canPlayType = mime => {
+      queries.push(mime);
+      if (mime.includes("avc1")) return "probably";
+      if (mime.includes("mp4a")) return "maybe";
+      if (mime.includes("av01")) throw Error("private");
+      return "";
+    };
+    return el;
+  };
+  window.innerWidth = 390;
+  window.innerHeight = 844;
+  window.matchMedia = q => ({ matches: ["(pointer: coarse)", "(dynamic-range: high)"].includes(q) });
+  try {
+    renderSettings(host);
+    const search = get("#settings-search");
+    search.value = "codec";
+    emit(search, "input");
+    assert.ok(check() && !check().closest("section").hidden);
+    assert.deepEqual(queries, []);
+    const text = inspect();
+    assert.match(text, /390 × 844 CSS/);
+    assert.match(text, /coarse pointer/i);
+    assert.match(text, /high dynamic range/i);
+    assert.match(text, /H\.264.*probably/i);
+    assert.match(text, /AAC.*maybe/i);
+    assert.match(text, /AV1.*unknown/i);
+    assert.match(text, /not tested/i);
+    assert.doesNotMatch(text, /private/);
+    assert.equal(objects.size, 0);
+    assert.equal(get("video"), null);
+    const v = start();
+    Object.assign(v, { currentTime: 4, videoWidth: 160, videoHeight: 90, readyState: 4,
+      getVideoPlaybackQuality: () => ({ droppedVideoFrames: 3, totalVideoFrames: 48 }) });
+    emit(v, "timeupdate");
+    emit(v, "ended");
+    assert.match(panel().textContent, /HTML video.*finished/i);
+    assert.match(panel().textContent, /3 of 48/);
+    assert.match(panel().textContent, /audio.*untested/i);
+    assert.match(panel().textContent, /dropped frames/i);
+    const failed = start();
+    emit(failed, "error");
+    assert.doesNotMatch(panel().textContent, /3 of 48|finished/i);
+    assert.match(panel().textContent, /could not/i);
+    const next = start();
+    button().click();
+    emit(next, "ended");
+    assert.match(panel().textContent, /stopped/i);
+    assert.deepEqual(writes, []);
+  } finally {
+    document.createElement = probe;
+    delete window.matchMedia;
+    delete window.innerWidth;
+    delete window.innerHeight;
+  }
+});
+
+test("select, preview, cancel, selectively apply and undo after reopening preserve all unrelated settings", async () => {
+  const initial = new Map(values);
+  try {
+    inspect();
+    assert.ok(apply().disabled);
+    assert.equal(pick("linger").getAttribute("aria-pressed"), "false");
+    pick("linger").click();
+    assert.match(panel().textContent, /3 seconds → 6 seconds/);
+    assert.equal(pick("linger").getAttribute("aria-pressed"), "true");
+    assert.deepEqual(writes, []);
+    pick("linger").dispatchEvent(new FakeEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.ok(panel().hidden);
+    assert.equal(document.activeElement, check());
+    inspect();
+    assert.ok(apply().disabled);
+    pick("linger").click();
+    pick("frames").click();
+    pick("contrast").click();
+    pick("frames").click();
+    apply().click();
+    const key = choicesKey();
+    assert.deepEqual(writes, [key]);
+    assert.deepEqual(JSON.parse(values.get(key)), { revision: 1, applied: ["linger", "contrast"] });
+    assert.ok(undo("linger") && undo("contrast") && pick("frames"));
+    assert.equal(document.activeElement, undo("linger"));
+    const { playbackChoices } = await import("./playbackChoices.ts?relaunch");
+    const { viewerLocal } = await import("./viewerLocal.ts?relaunch");
+    assert.deepEqual([...playbackChoices(viewerLocal("playback-choices")).active], ["linger", "contrast"]);
+    renderSettings(host);
+    inspect();
+    pick("frames").click();
+    undo("contrast").click();
+    assert.equal(pick("frames").getAttribute("aria-pressed"), "true", "an unrelated preview survives undo");
+    assert.ok(!apply().disabled);
+    assert.deepEqual(JSON.parse(values.get(key)).applied, ["linger"]);
+    assert.equal(document.activeElement, pick("contrast"));
+    renderSettings(host);
+    inspect();
+    undo("linger").click();
+    assert.deepEqual(JSON.parse(values.get(key)).applied, []);
+    assert.deepEqual(new Map([...values].filter(([name]) => name !== key)), initial);
+  } finally { values.delete(choicesKey()); }
+});
+
+test("a stale review or undo cannot write after a competing edit, corrupt receipt, storage refusal or viewer change", () => {
+  const owner = profiles.activeProfileId();
+  const persist = localStorage.setItem;
+  let second;
+  try {
+    inspect();
+    pick("frames").click();
+    apply().click();
+    const key = choicesKey();
+    const changed = JSON.stringify({ revision: 2, applied: ["contrast"] });
+    values.set(key, changed);
+    undo("frames").click();
+    assert.equal(values.get(key), changed);
+    renderSettings(host);
+    inspect();
+    pick("linger").click();
+    values.set(key, '{"revision":3,"applied":["network"]}');
+    apply().click();
+    assert.match(values.get(key), /network/);
+    renderSettings(host);
+    inspect();
+    assert.equal(pick("linger"), null);
+    assert.doesNotMatch(panel().textContent, /"network"/);
+    values.set(key, changed);
+    renderSettings(host);
+    inspect();
+    localStorage.setItem = () => { throw Error("private details"); };
+    undo("contrast").click();
+    assert.match(panel().textContent, /could not save/i);
+    assert.doesNotMatch(panel().textContent, /private details/);
+    assert.equal(values.get(key), changed);
+    localStorage.setItem = persist;
+    renderSettings(host);
+    inspect();
+    const staleUndo = undo("contrast");
+    second = profiles.addProfile("Another viewer", "blue");
+    assert.ok(panel().hidden);
+    staleUndo.click();
+    renderSettings(host);
+    inspect();
+    assert.equal(undo("contrast"), null);
+    pick("frames").click();
+    const staleApply = apply();
+    profiles.setActiveProfile(owner);
+    staleApply.click();
+    assert.equal(values.get(key), changed);
+    assert.deepEqual([...values.keys()].filter(k => k.startsWith("vortx.web.playback-choices.")), [key]);
+    renderSettings(host);
+    inspect();
+    const roster = "vortx.web.profiles.v1", before = values.get(roster);
+    try {
+      const rows = JSON.parse(before);
+      rows[0].kids = true;
+      values.set(roster, JSON.stringify(rows));
+      undo("contrast").click();
+      assert.equal(values.get(key), changed);
+      renderSettings(host);
+      assert.ok(check()?.disabled || !check());
+    } finally { values.set(roster, before); }
+  } finally {
+    localStorage.setItem = persist;
+    if (second) profiles.deleteProfile(second.id);
+    values.delete(choicesKey());
+  }
+});
+
+test("TV mode, desktop and unavailable APIs report only their own route and retire on selection changes", () => {
+  document.documentElement.classList.add("tv");
+  try {
+    assert.match(inspect(), /TV controls/);
+    assert.match(panel().textContent, /unknown/i);
+    get("[data-check-close]").click();
+    assert.equal(document.activeElement, check());
+    document.documentElement.classList.remove("tv");
+    globalThis.location = { origin: "https://web.vortx.tv" };
+    globalThis.__TAURI__ = { core: { invoke() { throw Error("must not invoke"); } } };
+    renderSettings(host);
+    assert.match(inspect(), /Desktop.*native player/i);
+    get("#settings-search").value = "metadata";
+    emit(get("#settings-search"), "input");
+    assert.ok(panel().hidden);
+    renderSettings(host);
+    get("#settings-search").value = "";
+    emit(get("#settings-search"), "input");
+    inspect();
+    storage("vortx.web.activeProfile.v1");
+    assert.ok(panel().hidden);
+    assert.equal(panel().textContent, "");
+    assert.deepEqual(writes, []);
+  } finally {
+    document.documentElement.classList.remove("tv");
+    delete globalThis.location;
+    delete globalThis.__TAURI__;
+  }
+});
+
+test("deleting a secondary guest also retires its choices and undo history", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const other = profiles.addProfile("Device guest", "blue");
+  const key = viewerLocal("playback-choices").key;
+  values.set(key, JSON.stringify({ revision: 1, applied: ["frames"] }));
+  profiles.deleteProfile(other.id);
+  assert.ok(!values.has(key));
+});
+
+test("a read-only account transition immediately retires advice and pending changes", async () => {
+  const store = await import("./store.ts");
+  inspect();
+  pick("frames").click();
+  const stale = apply();
+  try {
+    store.blockNativeAccountProjection("synthetic");
+    assert.ok(panel().hidden);
+    assert.equal(panel().textContent, "");
+    stale.click();
+    assert.equal(choicesKey(), undefined);
+  } finally { store.setNativeAccountProjection(null); }
+});
+
+test("a viewer change while reading optional frame counters cannot strand media or disclose results", () => {
+  inspect();
+  const v = start();
+  Object.assign(v, { currentTime: 4, videoWidth: 160, readyState: 4, getVideoPlaybackQuality() {
+    window.dispatchEvent(new Event("vortx:profile-changed"));
+    return { droppedVideoFrames: 4, totalVideoFrames: 48 };
+  } });
+  emit(v, "timeupdate");
+  emit(v, "ended");
+  released(v);
+  assert.ok(panel().hidden);
+  assert.equal(panel().textContent, "");
+});
+
+test("TV OK previews exactly once and both packaged Back keys cancel and restore focus", async () => {
+  globalThis.location = { search: "?tv=1", hash: "#/settings" };
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  host.id = "main";
+  const { initTvPlatform } = await import("./tvnav.ts");
+  initTvPlatform();
+  try {
+    for (const keyCode of [461, 10009]) {
+      check().focus();
+      document.activeElement.dispatchEvent(keydown("Enter"));
+      assert.equal(document.activeElement, get("[data-check-close]"));
+      pick("frames").focus();
+      document.activeElement.dispatchEvent(keydown("Enter"));
+      document.activeElement.dispatchEvent(keydown("Enter", { repeat: true }));
+      assert.ok(!apply().disabled);
+      document.activeElement.dispatchEvent(keydown("Unidentified", { keyCode }));
+      assert.ok(panel().hidden);
+      assert.equal(document.activeElement, check());
+      document.activeElement.dispatchEvent(keydown("Unidentified", { keyCode, repeat: true }));
+      assert.equal(location.hash, "#/settings");
+    }
+    assert.deepEqual(writes, []);
+  } finally {
+    document.documentElement.classList.remove("tv");
+    delete globalThis.location;
+  }
+});
+
 test("a retired account immediately loses its test and the old control", () => {
+  inspect();
   const v = start();
   storage("vortx.session.v1");
   released(v);
+  assert.ok(panel().hidden && !panel().textContent);
   button().click();
   assert.equal(get("video"), null);
 });

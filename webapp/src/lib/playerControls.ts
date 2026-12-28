@@ -23,6 +23,7 @@ import { normalSpeed, setRate, speedChoice, SPEEDS, type SpeedMemory } from "./p
 import { onSessionAuthority } from "./vault";
 import { onProfilesChange } from "./profiles";
 import { savedMoments, type MomentSource } from "./savedMoments";
+import { playbackChoices } from "./playbackChoices";
 import { viewerLocal, viewerStorageChanged } from "./viewerLocal";
 import { autoSkipKindSetting } from "./autoSkipKinds";
 import { captionEditor, captionRows, sample } from "./captionStyle";
@@ -368,6 +369,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => host.querySelector<T>("#" + id);
   const stage = $("pl-stage")!;
+  const choices = playbackChoices(viewerLocal("playback-choices"))?.active;
+  if (choices?.has("contrast")) stage.classList.add("pl-solid-controls");
+  const hideAfter = choices?.has("linger") ? 6000 : HIDE_AFTER_MS;
   const touchSeek = $("pl-touch-seek")!;
   const touchVolume = $("pl-touch-volume")!;
   touchVolume.hidden = !getSettings().verticalSwipes;
@@ -389,7 +393,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const frames = frameOwner && ctx.momentSource && ctx.canPreviewFrame && !ctx.live
     ? scrubFrames(video, $<HTMLCanvasElement>("pl-frame")!, {
       ...ctx.momentSource, current: () => frameOwner.current() && !!ctx.canPreviewFrame?.(),
-    }) : undefined;
+    }, !choices?.has("frames")) : undefined;
   const seekStatus = $("pl-seek-status")!;
   const settingsMenu = $("pl-menu-settings")!;
   const subsMenu = $("pl-menu-subs")!;
@@ -1714,7 +1718,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       renderer.controlsChanged();
     }
     window.clearTimeout(hideTimer);
-    if (!video.paused && !openMenu && !browser?.panel() && previewTime === null) hideTimer = window.setTimeout(hideNow, HIDE_AFTER_MS);
+    if (!video.paused && !openMenu && !browser?.panel() && previewTime === null) hideTimer = window.setTimeout(hideNow, hideAfter);
   };
   stage.addEventListener("pointermove", show);
   stage.addEventListener("pointerdown", show);

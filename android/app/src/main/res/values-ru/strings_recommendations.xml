@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recommendation_not_interested">Не интересует</string>
+    <string name="recommendation_hide_title">Не интересует «%1$s»</string>
+    <string name="recommendation_hidden">Скрыто из рекомендаций</string>
+    <string name="recommendation_scope">Изменение касается только рекомендаций для этого профиля на этом устройстве. Вернуть скрытые фильмы и сериалы можно в настройках главного экрана.</string>
+    <string name="recommendation_manage">Скрытые рекомендации (%1$d)</string>
+    <string name="recommendation_empty">Нет скрытых рекомендаций</string>
+    <string name="recommendation_restore">Вернуть</string>
+    <string name="recommendation_restore_title">Вернуть «%1$s» в рекомендации</string>
+    <string name="recommendation_done">Готово</string>
+    <string name="recommendation_undo">Отменить</string>
+    <string name="recommendation_movie">Фильм</string>
+    <string name="recommendation_series">Сериал</string>
+    <string name="recommendation_untitled">Без названия %1$s</string>
+</resources>

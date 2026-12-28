@@ -80,6 +80,8 @@ fun TvCustomizeHomeScreen(
                     style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                 )
                 HomeLayoutButton(true, onAddons, onImportedCollections, existing = catalogs, onItem = onItem)
+                com.vortx.android.ui.components.RecommendationSettings(
+                    com.vortx.android.ui.components.rememberRecommendations(), tv = true)
                 if (taste != null) {
                     TvHomeEditorAction(
                         label = if (taste.enabled) "History recommendations on" else "History recommendations off",

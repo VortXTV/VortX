@@ -2861,6 +2861,15 @@ video::cue {
   max-width: 100%;
   min-width: 0;
 }
+[data-copy-open], [data-copy-panel] button, [data-copy-name] {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+[data-copy-panel] .settings-row-label { flex: 1 1 18rem; }
+[data-copy-panel] .settings-actions { justify-content: flex-end; }
+[data-copy-status]:empty { display: none; }
 .avatar-swatches {
   display: flex;
   flex-wrap: wrap;
@@ -3262,6 +3271,19 @@ video::cue {
 @media (max-height: 32rem) {
   .pl-menu.pa-editor, .pa-native { bottom: .5rem; max-height: calc(100% - 1rem); }
 }
+
+#playback-check .pa-row > div { display: block; flex: 1 1 15rem; min-width: 0; }
+#playback-check .pa-row span { display: block; margin-top: .2rem; }
+#playback-check p { line-height: 1.5; }
+#playback-check .chip, [data-action="playback-check"] { min-height: 44px; white-space: normal; }
+#playback-check [data-check-status] { color: var(--text); }
+#playback-check [data-check-apply] { margin-inline-start: auto; }
+.pl-solid-controls > .pl-top, .pl-solid-controls > .pl-bottom,
+.pl-solid-controls > .pl-center .pl-icon, .native-transport.pl-solid-controls {
+  background: #10141b;
+  color: #fff;
+}
+.native-transport.pl-solid-controls { border-radius: var(--radius-control); }
 
 /* Subtitle Timing group, frame rate list and line picker (inside the Subtitles menu) */
 .pl-menu-status { padding: 0.15rem 0.7rem 0.45rem; font-size: 0.82rem; line-height: 1.35; color: var(--muted); max-width: 18rem; }
@@ -4013,4 +4035,43 @@ video::cue {
 .home-pick .pick-reason {
   overflow-wrap: anywhere;
   margin-block-end: auto;
+}
+.pick-head {
+  display: flex;
+  gap: var(--space-sm);
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: .9rem;
+}
+.pick-head .rail-title {
+  margin: 0 auto 0 0;
+}
+.pick-head [role="status"]:empty {
+  display: none;
+}
+.pick-head .board-unhide, .board-unhide[data-dismiss-pick], [data-hidden-picks] .chip {
+  min-height: 44px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-shadow: none;
+}
+.pick-head .board-unhide, .board-unhide[data-dismiss-pick], [data-hidden-picks] .chip:not([aria-expanded="true"]):enabled {
+  background: var(--surface-2);
+  color: var(--text);
+}
+#hidden-picks-list {
+  margin-block: var(--space-sm);
+  padding: 0;
+}
+#hidden-picks-list li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+  border-top: 1px solid var(--hairline);
+  padding-block: var(--space-sm);
+}
+#hidden-picks-list li span {
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
 }

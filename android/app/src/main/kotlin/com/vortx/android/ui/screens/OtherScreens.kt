@@ -67,6 +67,9 @@ import com.vortx.android.model.Catalog
 import com.vortx.android.home.HOME_RECENT_ID
 import com.vortx.android.ui.components.HomeHistoryArt
 import com.vortx.android.ui.components.LocalHomeWatch
+import com.vortx.android.home.isRecommendationRow
+import com.vortx.android.ui.components.LocalHomeRecommendations
+import com.vortx.android.ui.components.RecommendationPoster
 import com.vortx.android.ui.components.canOpen
 import com.vortx.android.model.DiscoverFilters
 import com.vortx.android.model.DiscoverResult
@@ -942,6 +945,7 @@ internal fun PosterGrid(
     finishPlan: LibraryTimePlan? = null,
 ) {
     val watch = LocalHomeWatch.current
+    val edits = LocalHomeRecommendations.current?.takeIf { homeCatalog?.isRecommendationRow() == true }
     if (items.isEmpty() && header == null && footer == null) {
         EmptyState(emptyHint, modifier)
         return
@@ -980,24 +984,26 @@ internal fun PosterGrid(
             }
             items(section.items, key = ::searchResultItemKey) { item ->
                 LibraryTimeCard(finishPlan, item) {
-                    PosterCard(
-                        title = item.name,
-                        subtitle = cinemaCardFacts(item),
-                        onClick = { if (watch.canOpen(homeCatalog)) onItem(item) },
-                        progress = item.progress,
-                        watched = item.watched || homeCatalog != null && watch?.board?.dimmed(homeCatalog, item) == true,
-                        menuItem = if (showMenu) item else null,
-                        cinema = true,
-                        landscape = true.takeIf { cinemaSearch },
-                        showLabels = true.takeIf { cinemaSearch },
-                        description = item.description.takeIf { cinemaSearch },
-                        art = {
-                            if (homeCatalog?.id == HOME_RECENT_ID) HomeHistoryArt(item)
-                            else if (item.serverTitleOnly) com.vortx.android.ui.components.DefaultPosterArt(item.name)
-                            else if (cinemaSearch) CinemaLandscapeArt(item)
-                            else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
-                        },
-                    )
+                    RecommendationPoster(item, edits) {
+                        PosterCard(
+                            title = item.name,
+                            subtitle = cinemaCardFacts(item),
+                            onClick = { if (watch.canOpen(homeCatalog) && edits?.current() != false) onItem(item) },
+                            progress = item.progress,
+                            watched = item.watched || homeCatalog != null && watch?.board?.dimmed(homeCatalog, item) == true,
+                            menuItem = if (showMenu) item else null,
+                            cinema = true,
+                            landscape = true.takeIf { cinemaSearch },
+                            showLabels = true.takeIf { cinemaSearch },
+                            description = item.description.takeIf { cinemaSearch },
+                            art = {
+                                if (homeCatalog?.id == HOME_RECENT_ID) HomeHistoryArt(item)
+                                else if (item.serverTitleOnly) com.vortx.android.ui.components.DefaultPosterArt(item.name)
+                                else if (cinemaSearch) CinemaLandscapeArt(item)
+                                else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
+                            },
+                        )
+                    }
                     if (onRemove != null) {
                         RemoveBadge(
                             onClick = { onRemove(item.id) },

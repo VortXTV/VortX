@@ -313,8 +313,9 @@ private fun HomeContent(
                 modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
             ) {
+                val recommendations = com.vortx.android.ui.components.LocalHomeRecommendations.current
                 com.vortx.android.ui.randompick.HomeSurpriseControl(
-                    onPick = { viewModel.pickHomeSurprise()?.let { onItem(it); true } ?: false },
+                    onPick = { viewModel.pickHomeSurprise(recommendations?.snapshot)?.let { onItem(it); true } ?: false },
                 )
                 HomeLayoutButton(false, onAddons, onImportedCollections, onItem = onItem)
             }

@@ -45,6 +45,10 @@ import coil3.compose.AsyncImage
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.ui.components.EpisodeFinderDialog
+import com.vortx.android.ui.components.RecommendationAction
+import com.vortx.android.ui.components.RecommendationEdits
+import com.vortx.android.ui.components.RecommendationUndo
+import com.vortx.android.ui.components.rememberDetailRecommendations
 import com.vortx.android.ui.components.admits
 import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.catalog.AddonSimilarClient
@@ -294,10 +298,15 @@ internal fun PlayerBrowserSheet(
         }
     }
     val order = saved?.takeIf { it.current() }
-    val visible = remember(extras, order, detail.poster) { order?.overlay(extras, detail.poster) ?: extras }
+    val recommendations = rememberDetailRecommendations(original)?.takeIf { it.snapshot.owner.native == owner }
+    val visible = remember(extras, order, detail.poster, recommendations) {
+        val ordered = order?.overlay(extras, detail.poster) ?: extras
+        ordered.copy(related = recommendations?.snapshot?.related(ordered.related).orEmpty())
+    }
     androidx.compose.runtime.key(original, owner, detail.id, playable) {
         PlayerBrowseDrawer(
             detail, index, visible, posters, key, protect, tv, accent, ::current, onEpisode, onTitle, dismiss, order,
+            recommendations,
         )
     }
 }
@@ -317,6 +326,7 @@ internal fun PlayerBrowseDrawer(
     onTitle: (MetaItem) -> Unit,
     dismiss: () -> Unit,
     order: PlayerSavedOrder? = null,
+    recommendations: RecommendationEdits? = null,
 ) {
     val latestOrder by rememberUpdatedState(order)
     val latestDismiss by rememberUpdatedState(dismiss)
@@ -413,6 +423,16 @@ internal fun PlayerBrowseDrawer(
             }
         }
     }
+    var hideFocused by remember(path, focus) { mutableStateOf(false) }
+    val related = if (recommendations != null && focus?.row == BrowseRow.RELATED)
+        extras.related.firstOrNull { it.id == focus.id } else null
+    fun hideRelated(item: MetaItem) {
+        if (!active() || recommendations?.current() != true || pendingTitle != null || findIn != null ||
+            extras.related.none { it === item }) return
+        hideFocused = false
+        if (focus?.row == BrowseRow.RELATED && focus.id == item.id) focusOn(rows.afterHidingRelated(focus))
+        recommendations.hide(item)
+    }
     val remote = remember { FocusRequester() }
     val missing = deliberate?.let { !rows.contains(it) } == true
     LaunchedEffect(missing) {
@@ -422,6 +442,7 @@ internal fun PlayerBrowseDrawer(
     }
     if (missing && detail.type != MediaType.MOVIE) return
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        RecommendationUndo(recommendations)
         val finderSeason = findIn
         if (finderSeason != null) {
             val navigation = remember(index, finderSeason, detail.watchedVideoIds, protect) {
@@ -457,12 +478,18 @@ internal fun PlayerBrowseDrawer(
                 Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight -> {
                     val x = when (event.key) { Key.DirectionLeft -> -1; Key.DirectionRight -> 1; else -> 0 }
                     val y = when (event.key) { Key.DirectionUp -> -1; Key.DirectionDown -> 1; else -> 0 }
+                    if (related != null && (y > 0 || y < 0 && hideFocused)) {
+                        hideFocused = y > 0
+                        return@onPreviewKeyEvent true
+                    }
                     val next = rows.move(focus, x, y, activeId)
                     if (next == null && y < 0) dismiss() else if (next != null) focusOn(next)
                     true
                 }
                 Key.Enter, Key.NumPadEnter, Key.DirectionCenter, Key.ButtonA -> {
-                    if (keyEvent.repeatCount == 0 && focus != null) pick(focus)
+                    if (keyEvent.repeatCount == 0 && focus != null) {
+                        if (hideFocused && related != null) hideRelated(related) else pick(focus)
+                    }
                     true
                 }
                 else -> false
@@ -553,7 +580,7 @@ internal fun PlayerBrowseDrawer(
                                 val caption = if (ep == null || hidden) "" else PlayerBrowseText.teaser(ep.overview)
                                 // The last episode can lead the row without stretching its hit target.
                                 val slot = if (ep != null && id == ids.last()) Modifier.fillParentMaxWidth() else Modifier
-                                Box(slot) {
+                                Column(slot) {
                                     BrowserCard(
                                         label = when {
                                             ep != null -> "S" + ep.season + " E" + ep.episode
@@ -564,10 +591,16 @@ internal fun PlayerBrowseDrawer(
                                         active = (ep != null && id == index.current) ||
                                             (row == BrowseRow.COLLECTION && id == extras.collection?.currentPartId),
                                         selectedSeason = row == BrowseRow.SEASONS && id == season?.toString(),
-                                        accent = accent, hidden = hidden, focused = cell == focus,
+                                        accent = accent, hidden = hidden, focused = cell == focus && !hideFocused,
                                         onFocus = { if (it) focusOn(cell) else if (deliberate == cell) focusOn(null) },
                                         onClick = { pick(cell) },
                                     )
+                                    if (recommendations != null && row == BrowseRow.RELATED && item != null) {
+                                        Box(Modifier.width(if (tv) 108.dp else 92.dp)) {
+                                            RecommendationAction(item, { hideRelated(item) }, player = true,
+                                                remote = tv, focused = cell == focus && hideFocused)
+                                        }
+                                    }
                                 }
                             }
                         }

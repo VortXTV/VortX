@@ -47,6 +47,7 @@ export class Node {
   listeners = new Map(); nodes = new Map(); parent;
   classList = { add() {}, remove() {}, toggle() {} }; style = { setProperty() {}, removeProperty() {} };
   addEventListener(name, fn) { this.listeners.set(name, fn); }
+  removeEventListener(name, fn) { if (this.listeners.get(name) === fn) this.listeners.delete(name); }
   removeAttribute() {} focus() {} setAttribute() {}
   contains(node) { return node === this || [...this.nodes.values()].some((value) => value === node || value.contains(node)); }
   closest(selector) { if (selector === "[data-action]" && this.dataset.action) return this; return this.parent?.closest(selector) ?? null; }

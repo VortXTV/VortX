@@ -22,6 +22,14 @@ struct HomeView: View {
     private var focusModel: FocusedItemModel { focusModels.focus }
     private var heroTrailer: HomeHeroTrailerModel { focusModels.trailer }
     @ObservedObject private var homeTaste = HomeTaste.shared
+    @ObservedObject private var feedback = RecommendationFeedback.shared
+    @State private var recommendationNotice: RecommendationNotice?
+    private var recommendationActions: RecommendationActions? {
+        RecommendationActions(feedback.viewer, notice: $recommendationNotice)
+    }
+    private var visibleInterests: [ForYouRowsModel.Row] {
+        feedback.visibleInterests(forYouRows, store: forYou)
+    }
     @StateObject private var topPicks = TopPicksModel()   // local recommendations from this profile's history
     @StateObject private var becauseYouWatched = BecauseYouWatchedModel()   // "Because you watched <title>" rail, seeded from recent watches
     @StateObject private var traktRails = TraktRailsModel()   // Trakt watchlist as a client-side rail (dormant with empty creds)
@@ -434,6 +442,7 @@ struct HomeView: View {
     /// picker is offered once per profile the first time its choices are known and still undecided.
     private var homeForYouHandlers: some View {
         homeChangeHandlers
+        .recommendationNotice($recommendationNotice)
         .onAppear { engineGate.setOpen(engineOpen, announce: false) }
         .onChange(of: engineOpen) { _, open in engineGate.setOpen(open, announce: true) }
         .onChange(of: forYou.interests) { refreshForYou() }
@@ -488,8 +497,8 @@ struct HomeView: View {
         guard !top.isEmpty || watched != nil else { return .init() }
         let interests = forYouEnabled && !railPrefs.isHidden(.forYou)
             ? forYouRows.currentInterestItems(profileID: profiles.activeID, interests: forYou.interests) : []
-        return homeTaste.visible(top: top, watched: watched, interests: interests,
-                                 order: railPrefs.arrange(HomeRail.tvDefaultOrder))
+        return feedback.visibleSuggestions(homeTaste.visible(top: top, watched: watched, interests: interests,
+                                 order: railPrefs.arrange(HomeRail.tvDefaultOrder)))
     }
 
     private func refreshTopPicks() {
@@ -636,8 +645,7 @@ struct HomeView: View {
     private func homeSurpriseCandidates() -> HomeSurprisePool {
         var pool = HomeSurprisePool()
         if !railPrefs.isHidden(.forYou), forYouEnabled {
-            pool.recommendations += forYouRows.currentInterestItems(profileID: profiles.activeID,
-                interests: forYou.interests).map(HomeSurpriseItem.init)
+            pool.recommendations += visibleInterests.flatMap(\.items).map(HomeSurpriseItem.init)
         }
         if profiles.active?.isKids != true, !railPrefs.isHidden(.topPicks) {
             pool.recommendations += homeSuggestions.top.map(HomeSurpriseItem.init)
@@ -649,6 +657,9 @@ struct HomeView: View {
             pool.catalogs = visibleHomeRows.filter { allowed.contains($0.id) }
                 .flatMap(\.items).map(HomeSurpriseItem.init)
         }
+        // The random choice is generated too. Leave the normal catalog rows untouched.
+        guard let mask = feedback.mask else { return HomeSurprisePool() }
+        pool.catalogs.removeAll { !mask.allows(type: $0.type, id: $0.id) }
         return pool
     }
 
@@ -663,9 +674,10 @@ struct HomeView: View {
             // Rows built from the profile's stated interests, each labelled with its reason. Never on a
             // kids profile, and never before this profile's saved choices are known on this device.
             if forYouEnabled {
-                ForYouHomeSectionTV(rows: watchHistory.interestRows(forYouRows.interestRows), showInvite: forYou.interests?.isEmpty ?? true,
+                ForYouHomeSectionTV(rows: watchHistory.interestRows(visibleInterests), showInvite: forYou.interests?.isEmpty ?? true,
                                     focusModel: focusModel, watchHistory: watchHistory,
                                     onTune: { tuneInterests() })
+                    .environment(\.recommendationActions, recommendationActions)
             }
         case .smartCollections:
             if forYouEnabled {
@@ -683,6 +695,7 @@ struct HomeView: View {
             let picks = watchHistory.visible(homeSuggestions.top)
             if !picks.isEmpty {
                 TopPicksRow(items: picks, focusModel: focusModel, watchHistory: watchHistory)
+                    .environment(\.recommendationActions, recommendationActions)
             }
         case .becauseYouWatched:
             // "Because you watched <title>": recommendations named after the most recent seed.
@@ -690,6 +703,7 @@ struct HomeView: View {
                 let items = watchHistory.visible(rail.items)
                 if !items.isEmpty {
                     StreamingRow(title: rail.title, items: items, focusModel: focusModel, watchHistory: watchHistory)
+                        .environment(\.recommendationActions, recommendationActions)
                 }
             }
         case .traktWatchlist:
@@ -1852,6 +1866,7 @@ struct TopPicksRow: View {
     let items: [MetaPreview]
     var focusModel: FocusedItemModel? = nil
     var watchHistory = HomeWatchHistory()
+    @Environment(\.recommendationActions) private var recommendationActions
     @EnvironmentObject private var theme: ThemeManager
     // Watched check + dim on catalog covers (#111): one shared per-profile id set, O(1) per card.
     @ObservedObject private var watchedIndex = WatchedIndex.shared
@@ -1861,10 +1876,11 @@ struct TopPicksRow: View {
             RailHeader(eyebrow: String(localized: "Based on what you watch"), title: String(localized: "Top Picks for you"))
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(items) { item in
+                    ForEach(items, id: \.recommendationIdentity) { item in
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                    isWatched: watchedIndex.ids.contains(item.id), dimHomeArtwork: watchHistory.dims(item),
                                    menu: .catalog,
+                                   onNotInterested: recommendationActions.map { actions in { actions.hide(item) } },
                                    onFocus: focusModel.map { model in
                                        { model.focus(hero(for: item)) }
                                    })
@@ -1896,6 +1912,7 @@ struct ExternalWatchlistRow: View {
     let items: [MetaPreview]
     var focusModel: FocusedItemModel? = nil
     var watchHistory = HomeWatchHistory()
+    @Environment(\.recommendationActions) private var recommendationActions
     @ObservedObject private var watchedIndex = WatchedIndex.shared
 
     var body: some View {
@@ -1903,10 +1920,11 @@ struct ExternalWatchlistRow: View {
             RailHeader(eyebrow: eyebrow, title: title)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(items) { item in
+                    ForEach(items, id: \.recommendationIdentity) { item in
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                    isWatched: watchedIndex.ids.contains(item.id), dimHomeArtwork: watchHistory.dims(item),
                                    menu: .catalog,
+                                   onNotInterested: recommendationActions.map { actions in { actions.hide(item) } },
                                    onFocus: focusModel.map { model in
                                        { model.focus(FocusedHero(id: item.id, type: item.type, title: item.name,
                                                                  backdrop: item.poster, metaLine: item.type.capitalized,
@@ -1930,6 +1948,7 @@ struct StreamingRow: View {
     let items: [MetaPreview]
     var focusModel: FocusedItemModel? = nil
     var watchHistory = HomeWatchHistory()
+    @Environment(\.recommendationActions) private var recommendationActions
     var serverRowID: String?
     @EnvironmentObject private var theme: ThemeManager
     // Watched check + dim on catalog covers (#111): one shared per-profile id set, O(1) per card.
@@ -1940,12 +1959,13 @@ struct StreamingRow: View {
             RailHeader(eyebrow: String(localized: "Streaming now"), title: title)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(items) { item in
+                    ForEach(items, id: \.recommendationIdentity) { item in
                         let key = serverRowID.map { "\($0):\(item.id)" }
                         let titleOnly = key != nil && item.poster == nil
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                    isWatched: watchedIndex.ids.contains(item.id), dimHomeArtwork: watchHistory.dims(item),
                                    menu: .catalog, privateArtwork: titleOnly, serverTitleOnly: titleOnly,
+                                   onNotInterested: recommendationActions.map { actions in { actions.hide(item) } },
                                    onFocus: focusModel.map { model in
                                        {
                                            if let key { model.focusServer(key, hero: titleOnly ? nil : hero(for: item)) }

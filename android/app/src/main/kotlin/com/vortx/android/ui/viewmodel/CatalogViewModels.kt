@@ -30,6 +30,8 @@ import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.home.HomeSuggestionSelection
+import com.vortx.android.home.RecommendationSnapshot
+import com.vortx.android.home.recommendationCurrent
 import com.vortx.android.home.HomeTaste
 import com.vortx.android.home.ImportedCatalogs
 import com.vortx.android.home.ReleaseCalendarModel
@@ -822,14 +824,19 @@ class HomeViewModel internal constructor(
     /** Explicit Home choice: use loaded rows only, then re-admit that one title at the native boundary.
      * This opens ordinary Detail; it cannot resolve a source or start playback. Runs on the UI caller.
      */
-    internal fun pickHomeSurprise(nextInt: (Int) -> Int = kotlin.random.Random.Default::nextInt): MetaItem? {
+    internal fun pickHomeSurprise(
+        recommendations: RecommendationSnapshot?,
+        nextInt: (Int) -> Int = kotlin.random.Random.Default::nextInt,
+    ): MetaItem? {
         val store = ProfileStore.sharedOrNull() ?: return null
         val profile = store.active ?: return null
         if (store.needsPicker || activeProfileId() != profile.id) return null
         val owner = renderedOwner ?: return null
         if (owner.profileId != profile.id) return null
         val published = _state.value as? UiState.Success ?: return null
-        val candidates = RandomPickPolicy.homeCandidates(published.data)
+        fun current() = recommendations.recommendationCurrent(owner, railPreferences?.recommendations?.revision?.value)
+        if (!current()) return null
+        val candidates = RandomPickPolicy.homeCandidates(published.data, recommendations = recommendations)
         val previous = lastHomeSurprise?.takeIf { it.first == owner }?.second
         val chosen = RandomPickPolicy.pick(candidates, previous, { "${it.type.id}:${it.id}" }, nextInt) ?: return null
         val row = published.data.firstOrNull { chosen in it.items } ?: return null
@@ -837,7 +844,7 @@ class HomeViewModel internal constructor(
         // Re-admit one exact item, not every loaded rail; never fetch or synthesize certification.
         val admitted = repo.admitClientHomeRows(listOf(row.copy(items = listOf(chosen))), owner)
             .getOrNull()?.singleOrNull()?.items?.singleOrNull() ?: return null
-        if (admitted != chosen || _state.value != published || renderedOwner != owner ||
+        if (!current() || admitted != chosen || _state.value != published || renderedOwner != owner ||
             store.needsPicker || store.active != profile || activeProfileId() != profile.id) return null
         lastHomeSurprise = owner to "${chosen.type.id}:${chosen.id}"
         return chosen

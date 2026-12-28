@@ -209,7 +209,7 @@ async function renderRoute(route: Route): Promise<void> {
       return;
     }
     case "settings": {
-      renderSettings(mainHost());
+      renderSettings(mainHost(), addons);
       return;
     }
     case "login": {

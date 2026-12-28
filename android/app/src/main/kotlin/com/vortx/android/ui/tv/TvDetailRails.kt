@@ -147,6 +147,7 @@ fun TvSimilarRail(
     onOpen: (MetaItem) -> Unit,
     modifier: Modifier = Modifier,
     heading: String? = null,
+    onNotInterested: ((MetaItem) -> Unit)? = null,
 ) {
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -166,7 +167,8 @@ fun TvSimilarRail(
             // No item key: TMDB ids are effectively unique here, but keying by a possibly-repeated id risks
             // the duplicate-key crash the grid screens guard against, and this list is static per title.
             items(titles) { item ->
-                TvPosterCard(item = item, onClick = { onOpen(item) }, onFocused = {})
+                TvPosterCard(item = item, onClick = { onOpen(item) }, onFocused = {},
+                    onNotInterested = onNotInterested?.let { hide -> { hide(item) } })
             }
         }
     }

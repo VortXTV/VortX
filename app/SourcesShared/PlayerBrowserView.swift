@@ -7,6 +7,7 @@ struct PlayerBrowserView: View {
     typealias Cell = PlayerBrowsePolicy.Cell
     typealias Row = PlayerBrowsePolicy.Row
     @Binding var menu: PlayerBrowseMenu?
+    @ObservedObject private var feedback = RecommendationFeedback.shared
     let activate: (UUID, Cell) -> Void
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -46,6 +47,14 @@ struct PlayerBrowserView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: StremioAccount.credentialBoundaryDidChange)) { _ in
                 if menu?.id == snapshot.id { close() }
+            }
+            .recommendationNotice(Binding(
+                get: { menu?.id == snapshot.id ? menu?.recommendationNotice : nil },
+                set: { value in if menu?.id == snapshot.id { menu?.recommendationNotice = value } }
+            ))
+            .onValueChange(of: feedback.revision) { _ in
+                guard menu?.id == snapshot.id else { return }
+                menu?.refreshRecommendations()
             }
             .task(id: snapshot.id) { await loadTitles(snapshot) }
             .task(id: snapshot.id) { await loadPosters(snapshot) }
@@ -125,13 +134,13 @@ struct PlayerBrowserView: View {
                 #endif
                 .onAppear {
                     if snapshot.remote, let focus = snapshot.policy.focus, focus.row != .episodes {
-                        vertical.scrollTo(focus.row, anchor: .top)
+                        vertical.scrollTo(focus.row == .feedback ? Row.related : focus.row, anchor: .top)
                     }
                 }
                 .onValueChange(of: snapshot.policy.focus?.row) { row in
                     guard let row, snapshot.remote || row == .episodes && keyboardIsActive else { return }
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                        vertical.scrollTo(row, anchor: row == .navigator ? .bottom : .top)
+                        vertical.scrollTo(row == .feedback ? Row.related : row, anchor: row == .navigator ? .bottom : .top)
                     }
                 }
                 .onValueChange(of: snapshot.policy.navigationRevision) { _ in
@@ -176,7 +185,10 @@ struct PlayerBrowserView: View {
 
     private func rail(_ row: Row, _ heading: String, _ count: Int, _ snapshot: PlayerBrowseMenu,
                       viewport: CGFloat = 0) -> some View {
-        let active = snapshot.policy.focus.flatMap { $0.row == row ? $0 : nil }
+        let active = snapshot.policy.focus.flatMap { cell -> Cell? in
+            if cell.row == .feedback, row == .related { return .init(row: row, index: cell.index) }
+            return cell.row == row ? cell : nil
+        }
         let first = row == .episodes ? snapshot.policy.episodeStart : (row == .collection ? snapshot.movieStart : nil)
         // Allow Next to lead the row even when it's the last episode.
         let trailing = max(inset(snapshot), viewport - inset(snapshot) - PlayerBrowseTile.episodeWidth(remote: snapshot.remote))
@@ -234,12 +246,26 @@ struct PlayerBrowserView: View {
                 .frame(minWidth: 144, maxWidth: 590, minHeight: 66)
                 .background(selected ? Color.white : Color.white.opacity(0.16), in: Capsule())
                 .accessibilityHidden(true)
+        } else if cell.row == .related {
+            let selected = snapshot.policy.focus == Cell(row: .feedback, index: cell.index)
+            VStack(alignment: .leading, spacing: 8) {
+                tile
+                Text("Not interested")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(2, reservesSpace: true)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(selected ? Color.black : Color.white)
+                    .frame(width: 162).frame(minHeight: 60)
+                    .background(selected ? Color.white : Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
+            }
+            .accessibilityHidden(true)
         } else {
             tile.accessibilityHidden(true) // The player's single remote catcher supplies the accessible buttons.
         }
         #else
         Button {
-            guard menu?.policy.navigationRevision == snapshot.policy.navigationRevision else { return }
+            guard menu?.policy.navigationRevision == snapshot.policy.navigationRevision,
+                  cell.row != .related || menu?.recommendationRevision == snapshot.recommendationRevision else { return }
             activate(snapshot.id, cell)
         } label: { tile.contentShape(Rectangle()) }
             .buttonStyle(.plain)
@@ -248,6 +274,7 @@ struct PlayerBrowserView: View {
             .accessibilityLabel(Text(verbatim: snapshot.spoken(cell)))
             .accessibilityHint(Text(cell.row == .episodes && snapshot.policy.concealed(cell.index)
                 ? "Reveal preview" : cell.row == .seasons ? "Show season" : cell.row == .episodes ? "Play episode" : "Open details"))
+            .recommendationMenu(hideAction(cell, snapshot))
             .onHover { inside in
                 if inside { focus(cell, in: snapshot) }
                 else if menu?.policy.focus == cell { focus(nil, in: snapshot) }
@@ -258,8 +285,17 @@ struct PlayerBrowserView: View {
         #endif
     }
 
+    private func hideAction(_ cell: Cell, _ snapshot: PlayerBrowseMenu) -> (() -> Void)? {
+        guard cell.row == .related else { return nil }
+        return {
+            guard menu?.id == snapshot.id, menu?.recommendationRevision == snapshot.recommendationRevision else { return }
+            menu?.hideRecommendation(cell.index)
+        }
+    }
+
     private func focus(_ cell: Cell?, in snapshot: PlayerBrowseMenu) {
         guard menu?.id == snapshot.id, menu?.policy.navigationRevision == snapshot.policy.navigationRevision,
+              cell?.row != .related || menu?.recommendationRevision == snapshot.recommendationRevision,
               menu?.policy.focus != cell else { return }
         menu?.policy.focus(cell)
     }
@@ -385,7 +421,7 @@ private struct PlayerBrowseTile: View {
             .accessibilityHidden(true)
             Text(verbatim: snapshot.label(cell))
                 .font(wide ? .body.bold() : .subheadline.bold())
-                .lineLimit(isEpisode || season != nil ? 1 : 2)
+                .lineLimit(isEpisode || season != nil ? 1 : 2, reservesSpace: wide && cell.row == .related)
                 .foregroundStyle(active || season != nil && season == snapshot.policy.activeSeason ? Theme.Palette.accent : .white)
             if isEpisode {
                 // LazyHStack measures the first card. Empty Text would collapse

@@ -531,7 +531,12 @@ private fun TvDetailContent(
     // Fail-soft -- a non-`tt` id / live type / down edge leaves each null/empty and its rail is simply omitted.
     var vortxRatings by remember(detail.id, detail.type) { mutableStateOf<MdbListRatings?>(null) }
     val heroRatings = RatingPresentation.merged(vortxRatings, fallbackIMDb = detail.imdbRating)
-    var similarItems by remember(detail.id) { mutableStateOf<List<MetaItem>>(emptyList()) }
+    var similarItems by remember(viewModel, detail.id, detail.type) { mutableStateOf<List<MetaItem>>(emptyList()) }
+    val recommendations = com.vortx.android.ui.components.rememberDetailRecommendations(viewModel)
+    val visibleSimilar = remember(recommendations, similarItems) {
+        recommendations?.snapshot?.related(similarItems).orEmpty()
+    }
+    com.vortx.android.ui.components.RecommendationUndo(recommendations)
     var watchProviders by remember(detail.id) { mutableStateOf<List<WatchProvider>>(emptyList()) }
     LaunchedEffect(detail.id, detail.type) {
         vortxRatings = null
@@ -1118,11 +1123,12 @@ private fun TvDetailContent(
             // More Like This: TMDB recommendations as focusable poster tiles that open the title (resolving
             // the tile's tmdb: id to a tt id first, the same fail-soft resolve the phone SimilarRail uses).
             // Gated off live content and an empty result.
-            if (similarItems.isNotEmpty() && !tvIsLiveType(detail.type)) {
+            if (visibleSimilar.isNotEmpty() && !tvIsLiveType(detail.type)) {
                 TvSimilarRail(
                     type = detail.type,
-                    titles = similarItems,
-                    onOpen = openRelated,
+                    titles = visibleSimilar,
+                    onOpen = { if (recommendations?.current() == true) openRelated(it) },
+                    onNotInterested = recommendations?.let { it::hide },
                     modifier = Modifier.padding(top = TvDimens.rowGap, bottom = TvDimens.edge),
                 )
             }

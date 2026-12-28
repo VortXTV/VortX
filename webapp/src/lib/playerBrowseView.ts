@@ -158,7 +158,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       panel.append(section);
       const buttons: HTMLButtonElement[] = [];
       rows.push(buttons);
-      return { rail, buttons };
+      return { rail, buttons, section };
     }
     const leave = () => {
       if (!current()) return false;
@@ -414,7 +414,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     function movies(name: string, items: MetaItem[], active?: string) {
       if (!rows.length) message.textContent = "";
       const shelf = row(name);
-      for (const item of items) {
+      function movieCard(item: MetaItem) {
         const card = button("pb-card");
         const box = element("span", "pb-art");
         image(box, item.poster);
@@ -422,7 +422,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         card.append(box, element("strong", "", seen ? "✓ " + item.name : item.name));
         if (active === item.id) card.setAttribute("aria-current", "true");
         card.onclick = async () => {
-          if (resolving || !current()) return;
+          if (resolving || !current() || !shelf.rail.contains(card)) return;
+          if (!active && model.recommendations?.read()?.has(item) !== false) return;
           if (active === item.id) { dismiss(); return; }
           resolving = true;
           message.textContent = "Opening details…";
@@ -432,13 +433,74 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           if (!resolved) { message.textContent = "Couldn’t open this title. Try again."; return; }
           if (leave()) model.open(resolved);
         };
-        shelf.rail.append(card);
         shelf.buttons.push(card);
+        return card;
+      }
+      if (!active) {
+        const viewer = model.recommendations;
+        const actions: HTMLButtonElement[] = [], undoRow: HTMLButtonElement[] = [];
+        rows.push(actions, undoRow);
+        let undo: string | undefined;
+        const feedback = element("div", "pick-head");
+        const note = element("span", "");
+        note.setAttribute("role", "status");
+        feedback.append(note);
+        shelf.section.append(feedback);
+        function draw() {
+          if (!current()) return;
+          const wasInside = shelf.section.contains(document.activeElement);
+          const list = viewer?.read();
+          remembered.delete(shelf.buttons);
+          remembered.delete(actions);
+          remembered.delete(undoRow);
+          shelf.buttons.length = actions.length = undoRow.length = 0;
+          shelf.rail.textContent = "";
+          feedback.querySelector("button")?.remove();
+          note.textContent = "";
+          if (!list) { shelf.section.hidden = true; if (wasInside) focus(close); return; }
+          for (const item of items) {
+            if (list.has(item)) continue;
+            const pair = element("div", "pb-pick");
+            const hide = button("board-unhide", "Not interested");
+            const key = list.keyOf(item);
+            hide.setAttribute("data-dismiss-pick", key);
+            hide.setAttribute("aria-label", "Not interested in " + list.label(item));
+            hide.onclick = () => {
+              if (!current() || !shelf.rail.contains(hide)) return;
+              undo = key;
+              if (!list.hide(item)) { undo = undefined; draw(); note.textContent = list.failure; }
+            };
+            pair.append(movieCard(item), hide);
+            actions.push(hide);
+            shelf.rail.append(pair);
+          }
+          const last = list.entries.find(row => row.key === undo);
+          if (last) {
+            note.textContent = "Hidden from recommendations.";
+            const restore = button("board-unhide", "Undo");
+            restore.setAttribute("data-undo-pick", "");
+            restore.setAttribute("aria-label", "Undo hiding " + last.label);
+            restore.onclick = () => {
+              if (!current() || !feedback.contains(restore)) return;
+              if (list.undo(last.key)) focus(actions.find(b => b.dataset.dismissPick === last.key) ?? close);
+              else { draw(); note.textContent = list.failure; }
+            };
+            undoRow.push(restore);
+            feedback.append(restore);
+          } else undo = undefined;
+          shelf.section.hidden = !actions.length && !last;
+          if (wasInside) focus(undoRow[0] ?? actions[0] ?? close);
+        }
+        const off = viewer?.observe(draw);
+        if (off) signal.addEventListener("abort", off, { once: true });
+        draw();
+      } else {
+        for (const item of items) shelf.rail.append(movieCard(item));
       }
       const selected = items.findIndex(item => item.id === active);
       const start = shelf.buttons[selected + 1] ?? shelf.buttons[selected] ?? shelf.buttons[0];
       if (active) remembered.set(shelf.buttons, start);
-      if (remote && rows.length === 1 && document.activeElement === close) focus(start);
+      if (remote && rows[0] === shelf.buttons && document.activeElement === close) focus(start);
       else if (active) shelf.rail.scrollLeft = start.offsetLeft - shelf.buttons[0].offsetLeft;
       return shelf.buttons;
     }
@@ -467,7 +529,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       }
     });
     void Promise.allSettled([related, collection]).then(() => {
-      if (current() && !rows.length) message.textContent = movie ? "No related titles found." : "No episodes or related titles found.";
+      if (current() && !rows.some(row => row.length)) message.textContent = movie ? "No related titles found." : "No episodes or related titles found.";
     });
     return true;
   }
@@ -493,6 +555,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       next = available[r][col + delta];
       if (!next && horizontal && stepEpisodes?.(selected, delta)) return true;
     }
+    else if (r >= 0 && row && selected.closest(".pb-pick") && row[col]?.closest(".pb-pick")) next = row[col];
     else if (r >= 0 && row) next = remembered.get(row) || row[0];
     if (next) {
       next.focus({ preventScroll: true });

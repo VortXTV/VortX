@@ -53,6 +53,7 @@ import com.vortx.android.BuildConfig
 import com.vortx.android.VortXApplication
 import com.vortx.android.profile.ContinueWatchingOwnerGate
 import com.vortx.android.profile.AdmittedPickerRoster
+import com.vortx.android.profile.ProfilePreferenceCopy
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.profile.UserProfile
@@ -316,11 +317,7 @@ internal fun WhosWatchingScreen(
                                     onClick = {
                                         if (tile.key == "add") {
                                             openEditor(
-                                                UserProfile(
-                                                    name = "",
-                                                    avatar = "🎬",
-                                                    accentID = store.active?.accentID ?: "ember",
-                                                ),
+                                                ProfilePreferenceCopy.newDraft(),
                                                 isNew = true,
                                             )
                                         } else {

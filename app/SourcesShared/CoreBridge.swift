@@ -706,6 +706,24 @@ final class CoreBridge: ObservableObject {
         _ = facade.dispatchForProfile(.object(["type": .string("remove_from_continue_watching"), "metaId": .string(id)]), profileID: profile.uuidString, expectedAccountGeneration: epoch)
     }
 
+    /// A settled, unlocked adult on the current account. Read the acknowledged record in
+    /// place so a view never encodes the account or trusts a partial presentation profile.
+    @MainActor func isUnrestrictedActiveAdult(_ target: PlaybackMutationTarget) -> Bool {
+        let profiles = ProfileStore.shared
+        guard !enginePublicationBlocked, !profiles.needsPicker, !ProfileStore.activeIsKids(),
+              let profile = profiles.active, case .native(let binding?) = target,
+              case .account = binding.credential.scope, profile.id == binding.profileID,
+              profiles.nativePreferenceProjectionMatches(target),
+              let (facade, _) = nativePlaybackBinding(target), let registry = facade.registryBinding,
+              registry.profileID == profile.id.uuidString, registry.scope.account == binding.credential.namespace,
+              let snapshot = facade.profileSnapshot(), snapshot.generation == binding.accountGeneration,
+              snapshot.host["scope"] == .string(registry.scope.account),
+              snapshot.host["ownerProfileId"] == .string(registry.scope.ownerProfileID),
+              UnrestrictedProfileAccess.allows(profile, state: snapshot.state, host: snapshot.host)
+        else { return false }
+        return nativePlaybackBinding(target)?.0 === facade && facade.registryBinding == registry
+    }
+
     /// Account ownership alone does not prove add-on ownership. A secondary with an independent
     /// account can still use Main's installations, which this shortcut must never reorder.
     @MainActor func nativeAddonOrderGeneration(for profile: UserProfile, requirePublishedOrder: Bool = true) -> UUID? {
@@ -920,6 +938,25 @@ final class CoreBridge: ObservableObject {
         if let subtitleRetirement { nativePlaybackReadLifetime.completeRetirement(subtitleRetirement) }
         // A profile read is admissible only after its native account generation is published.
         NativeBadgeProjection.shared.publish(state: state, target: projection, acknowledging: receipt)
+        // Use the slot already resolved for this acknowledged projection. A pending own-account
+        // profile has no settled viewer yet and cannot borrow its previous labels.
+        RecommendationFeedback.shared.reconcile(retaining: Set(profiles.map(\.id)))
+        let feedbackBinding = try? VortxNativeProfiles.expectedBinding(state: state, profileID: activeID)
+        let parental = state["roster"]?["profiles"]?[active]?["parental"]
+        let ceiling = parental?["maturityCeiling"]
+        let activeRecord = state["roster"]?["profiles"]?[active]
+        if parental?["kids"] == .bool(false), ceiling == nil || ceiling == .null,
+           activeRecord?["pin"] == nil || activeRecord?["pin"] == .null,
+           activeRecord?["locked"] == nil || activeRecord?["locked"] == .bool(false),
+           parental?["pin"] == nil || parental?["pin"] == .null,
+           parental?["locked"] == nil || parental?["locked"] == .bool(false),
+           let feedbackBinding, case .string(let kind)? = feedbackBinding.account["kind"], kind != "pending_own" {
+            let parts = [kind, feedbackBinding.account["value"]?.stringValue ?? "", feedbackBinding.transactionID ?? "", slot]
+            RecommendationFeedback.shared.install(target: projection,
+                binding: parts.map { String($0.utf8.count) + ":" + $0 }.joined())
+        } else {
+            RecommendationFeedback.shared.retire()
+        }
         SourcePatternStore.shared.refresh()
         if shouldReloadCredentials {
             VortxNativeCredentialSelectionRelay.shared.publish {

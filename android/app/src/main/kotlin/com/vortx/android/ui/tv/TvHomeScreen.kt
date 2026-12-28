@@ -169,6 +169,7 @@ fun TvHomeScreen(
             } else {
                 TraktHomeBadges(viewModel, s.data) {
                     com.vortx.android.ui.components.MovieFocusHome(viewModel, s.data, modifier) { homeModifier ->
+                        val recommendations = com.vortx.android.ui.components.LocalHomeRecommendations.current
                         TvHomeContent(
                             genres = genres,
                             contentOwnerGeneration = contentOwnerGeneration,
@@ -193,7 +194,7 @@ fun TvHomeScreen(
                             modifier = homeModifier,
                             forYouShowInvite = forYouUi.showInvite,
                             onTuneForYou = { openInterests(false) },
-                            onSurprise = { viewModel.pickHomeSurprise()?.let { onItem(it); true } ?: false },
+                            onSurprise = { viewModel.pickHomeSurprise(recommendations?.snapshot)?.let { onItem(it); true } ?: false },
                             partyRoom = partyRoom,
                         )
                     }

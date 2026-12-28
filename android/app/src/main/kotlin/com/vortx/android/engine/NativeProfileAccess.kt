@@ -147,6 +147,28 @@ internal class NativeProfileAccess(
     }
 
     companion object {
+        /** Read required flags without JSONObject's string-to-boolean coercion. The native wire
+         * omits unset PIN and maturity ceiling fields. A projected UserProfile loses the ceiling. */
+        private fun unrestrictedAdult(read: VortxNativeRead, record: JSONObject?): Boolean {
+            val id = read.owner.profileID
+            if (record == null || record.opt("id") != id || record.opt("deleted") != false ||
+                record.opt("owner") != (id == read.owner.scope.ownerProfileID) ||
+                read.state.has("activeProfileId") && read.state.opt("activeProfileId") != id) return false
+            val policy = record.optJSONObject("parental") ?: return false
+            if (policy.opt("kids") != false || policy.opt("familyEdit") !is Boolean || !policy.isNull("maturityCeiling") ||
+                !record.isNull("pin") || !policy.isNull("pin") ||
+                record.has("locked") && record.opt("locked") != false ||
+                policy.has("locked") && policy.opt("locked") != false) return false
+            return try {
+                when (NativeAccountBinding.read(read.state, id).kind) {
+                    "shared" -> record.getJSONObject("account").opt("value") == read.owner.scope.ownerProfileID &&
+                        id != read.owner.scope.ownerProfileID
+                    "own", "local_only" -> true
+                    else -> false
+                }
+            } catch (_: Exception) { false }
+        }
+
         fun projection(read: VortxNativeRead): NativeProfileGateway.Projection {
             val native = read.state.getJSONObject("roster").getJSONObject("profiles")
             val host = read.state.optJSONObject("hostProfilePreferences") ?: JSONObject()
@@ -163,7 +185,8 @@ internal class NativeProfileAccess(
             }.toList().sortedWith(compareByDescending<UserProfile> { it.isOwner }.thenBy { it.id })
             val id = read.owner.profileID
             val badges = if (NativeSourceBadges.enabled) NativeBadgeRecord.read(native.optJSONObject(id), id) else null
-            return NativeProfileGateway.Projection(profiles, id, badges)
+            val adult = read.owner.takeIf { unrestrictedAdult(read, native.optJSONObject(id)) }
+            return NativeProfileGateway.Projection(profiles, id, badges, adult)
         }
     }
 }

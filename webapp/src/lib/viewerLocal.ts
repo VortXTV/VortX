@@ -1,4 +1,5 @@
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { localRecommendationSlot } from "./profiles";
 import { captionStyleProfile } from "./store";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 
@@ -24,7 +25,7 @@ function observe(identity: string | null) {
 
 /** Device-only preferences share one positive profile selection, including the account projection's
  *  binding and storage slot. Keep the original caption digest intact, with a distinct domain for each preference. */
-export function viewerLocal(namespace: "episode-alerts" | "caption-style" | "playback-rate" | "source-marks" | "saved-moments" | "playback-sample" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "player-actions") {
+export function viewerLocal(namespace: "home.hidden" | "episode-alerts" | "caption-style" | "playback-rate" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "player-actions") {
   const { session, revision, mode } = sessionOwner();
   if (mode === "blocked") { observe(null); return null; }
   const accountId = session?.account.id;
@@ -47,12 +48,16 @@ export function viewerLocal(namespace: "episode-alerts" | "caption-style" | "pla
   const profile = selection();
   if (!profile) return null;
   const generation = profileGeneration;
+  const choice = namespace === "playback-choices";
+  const slot = choice ? localRecommendationSlot(profile.id) : undefined;
+  if (slot === null) return null;
   const hash = canonicalJSONHashSync([accountId ?? null, profile.id, profile.binding ?? null, profile.slot], namespace + "-v1");
   return {
     id: profile.id, binding: profile.binding,
-    key: "vortx.web." + namespace + "." + hash,
+    key: choice && profile.binding ? slot + ".choices" : "vortx.web." + namespace + "." + hash,
     current() {
-      return generation === profileGeneration && !!selection() && generation === profileGeneration;
+      return generation === profileGeneration && !!selection() && (!choice || localRecommendationSlot(profile.id) === slot) &&
+        generation === profileGeneration;
     },
   };
 }

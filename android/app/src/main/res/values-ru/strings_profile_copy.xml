@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="profile_copy_title">Скопировать из текущего профиля</string>
+    <string name="profile_copy_explain">Выберите настройки для копирования при сохранении. Порядок и видимость каталогов применяются к совпадающим рядам на этом устройстве. Аккаунты, история и родительский контроль не копируются.</string>
+    <string name="profile_copy_unavailable">Для копирования войдите в аккаунт и выберите взрослый профиль без ПИН-кода и возрастных ограничений.</string>
+    <string name="profile_copy_protected">Для копирования создайте взрослый профиль без ПИН-кода с общим аккаунтом для просмотра.</string>
+    <string name="profile_copy_empty">Нет подходящих настроек оформления для копирования.</string>
+    <string name="profile_copy_changed">Профиль или его оформление изменились. Закройте редактор и откройте его снова.</string>
+    <string name="profile_copy_failed">Не удалось подтвердить сохранение нового профиля и его настроек. Снова откройте раздел профилей и проверьте результат перед повторной попыткой.</string>
+    <string name="profile_copy_appearance">Оформление</string>
+    <string name="profile_copy_look">%1$s · %2$s · Текст %3$d%%</string>
+    <string name="profile_copy_black">Чёрный OLED</string>
+    <string name="profile_copy_warm">Тёплый</string>
+    <string name="profile_copy_layout">Вкладки и коллекции</string>
+    <string name="profile_copy_layout_detail">Видимые вкладки · %1$d из 4. Экраны с коллекциями · %2$d из 2.</string>
+    <string name="profile_copy_visibility">Видимость каталогов</string>
+    <string name="profile_copy_visibility_detail">Скрытые ряды · %1$d</string>
+    <string name="profile_copy_order">Порядок каталогов</string>
+    <string name="profile_copy_order_detail">Ряды в заданном порядке · %1$d. Копируются без папок.</string>
+    <string name="profile_copy_selected">Выбрано · %1$s</string>
+    <string name="profile_copy_off">Выкл. · %1$s</string>
+</resources>

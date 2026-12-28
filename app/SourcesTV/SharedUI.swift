@@ -1019,6 +1019,7 @@ struct PosterCard: View {
     var privateArtwork = false
     var serverTitleOnly = false
     var focusedVideoID: String? = nil
+    var onNotInterested: (() -> Void)? = nil
     var onFocus: (() -> Void)? = nil   // browse pages report focus to drive the hero backdrop
     var directPlay: (() -> Void)? = nil   // Continue Watching: resume the same link straight into the player
     var onDetails: (() -> Void)? = nil    // Continue Watching: open the full detail page from the long-press menu
@@ -1052,6 +1053,13 @@ struct PosterCard: View {
     var body: some View {
         if menu == .none {
             cardLink
+        } else if let onNotInterested {
+            cardLink.contextMenu {
+                Button(action: onNotInterested) { Label("Not interested", systemImage: "hand.thumbsdown") }
+                Divider()
+                menuItems
+            }
+            .accessibilityAction(named: Text("Not interested"), onNotInterested)
         } else {
             cardLink.contextMenu { menuItems }
         }

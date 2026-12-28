@@ -384,6 +384,8 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         // ProfileStore.shared/activeProfileId available to the source-pin per-profile key.
         runCatching { ProfileStore.init(this) }
             .onFailure { Log.w(TAG, "Profile store init failed; profiles stay at defaults", it) }
+        // Retain the weak preference listeners before account sync or a file import can replace settings.
+        playbackAdviceRetirement = runCatching { com.vortx.android.player.observePlaybackAdvice(this) }.getOrNull()
         if (hasWatchNextLauncher()) {
             tvLists = runCatching { com.vortx.android.tv.TvListManager(this, applicationScope) }.getOrNull()
         }
@@ -542,6 +544,8 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     internal val accountSyncStartup = _accountSyncStartup.asStateFlow()
     private val accountForeground = MutableStateFlow(AccountSyncForeground(active = false))
     private var sourceIndexConsentObserver: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null
+    internal var playbackAdviceRetirement: com.vortx.android.player.PlaybackAdviceRetirement? = null
+        private set
 
     val syncManager: VortXSyncManager?
         get() = (_accountSyncStartup.value as? AccountSyncStartup.Ready)?.manager

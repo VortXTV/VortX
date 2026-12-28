@@ -3,9 +3,11 @@ import { fetchTopPicks, recommendationKey, type CatalogRef, type TopPick } from 
 import { captureMetadataScope } from "../lib/addonOrder";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { catalogKey, featuredPool, type openHomeChoices, pickKey, type HomeChoices } from "../lib/homeChoices";
+import { hiddenRecommendations, pickFailure, pickLabel, type PickList } from "../lib/hiddenRecommendations";
 import { hashFor } from "../lib/router";
 import { libraryText } from "../lib/store";
 import { onSessionAuthority } from "../lib/vault";
+import { blockHeldActivation } from "./sourceBadgeControls";
 
 type Viewer = NonNullable<ReturnType<typeof openHomeChoices>>;
 type Profile = NonNullable<ReturnType<Viewer["current"]>>;
@@ -33,6 +35,10 @@ export function personaliseBoard(
   const section = document.getElementById("top-picks");
   const picks = document.getElementById("top-picks-body");
   const restore = document.getElementById("home-restore-picks");
+  const feedback = document.getElementById("pick-status");
+  const recommendations = viewer && hiddenRecommendations();
+  let painted: PickList | null = null;
+  let undo: string | undefined;
   const auto = document.getElementById("featured-auto");
   const status = document.getElementById("home-status");
   const catalogs = refs.map(catalogKey);
@@ -64,7 +70,6 @@ export function personaliseBoard(
   function controls(): void {
     if (!viewer || !auto || !restore || !status) return;
     const featured = selection();
-    const { dismissed } = viewer.choices;
     status.textContent = featured.length ? `${featured.length} of 3 selected` : "Choose up to 3 rows for this profile on this device";
     auto.hidden = false;
     auto.setAttribute("aria-pressed", String(!featured.length));
@@ -72,7 +77,6 @@ export function personaliseBoard(
       taste.hidden = !addons.length;
       taste.setAttribute("aria-pressed", String(viewer.choices.tasteEnabled === true));
     }
-    restore.hidden = !viewer.choices.tasteEnabled || !dismissed.length;
     pins.forEach((pin, i) => {
       if (!pin) return;
       const index = featured.indexOf(catalogs[i]);
@@ -115,7 +119,11 @@ export function personaliseBoard(
   function paintPicks(clicked?: HTMLButtonElement): void {
     const profile = current();
     if (!profile || !section || !picks || !viewer) return;
-    if (!viewer.allowsTaste()) {
+    painted = recommendations?.read() ?? null;
+    if (!viewer.allowsTaste() || !painted) {
+      if (restore) restore.hidden = true;
+      if (feedback) feedback.textContent = "";
+      undo = undefined;
       mountedPins.clear();
       picks.innerHTML = "";
       section.hidden = true;
@@ -128,6 +136,15 @@ export function personaliseBoard(
     const same = index >= 0 && !clicked ? focused?.getAttribute("href") ?? focused?.getAttribute("data-dismiss-pick") : null;
     const pins = results.length ? pinnedLinks() : [];
     const cards: string[] = [];
+    const latest = painted.entries[0];
+    undo = latest && results.some(({ item }) => pickKey(item) === latest.key) ? latest.key : undefined;
+    if (restore) {
+      restore.hidden = !undo && !viewer.choices.dismissed.length;
+      restore.textContent = undo ? "Undo" : "Restore dismissed picks";
+      if (undo) restore.setAttribute("aria-label", "Undo hiding " + latest.label);
+      else restore.removeAttribute("aria-label");
+    }
+    if (feedback) feedback.textContent = undo ? "Hidden from recommendations." : "";
     for (const { item, seed } of results) {
       const source = live.get(recommendationKey(seed));
       if (!source || source.item.type !== seed.type || !libraryText(item.id)) continue;
@@ -138,15 +155,15 @@ export function personaliseBoard(
         if (pins.some(links => links.has(href))) continue;
       }
       const key = pickKey(item);
-      if (viewer.choices.dismissed.includes(key)) continue;
+      if (viewer.choices.dismissed.includes(key) || painted.has(item)) continue;
       cards.push(`<div class="card-wrap home-pick">${poster(item)}
         <span class="pick-reason">Similar to ${escapeHtml(source.item.name)} in ${source.origin}</span>
-        <button type="button" class="board-unhide" data-dismiss-pick="${key}" aria-label="Dismiss ${escapeHtml(item.name)} from Top Picks">Dismiss</button></div>`);
+        <button type="button" class="board-unhide" data-dismiss-pick="${key}" aria-label="Not interested in ${escapeHtml(pickLabel(item))}">Not interested</button></div>`);
       if (cards.length === 18) break;
     }
     picks.innerHTML = cards.join("");
     for (const card of picks.querySelectorAll<HTMLElement>("a.poster")) watch.decorate(card);
-    section.hidden = !cards.length;
+    section.hidden = !cards.length && !!restore?.hidden;
     if (index >= 0) {
       const next = Array.from(picks.querySelectorAll<HTMLElement>("a, button"));
       const exact = same && next.find(link => (link.getAttribute("href") ?? link.getAttribute("data-dismiss-pick")) === same);
@@ -187,15 +204,29 @@ export function personaliseBoard(
         if (results.length) paintPicks();
       }
     });
+    section?.addEventListener("keydown", blockHeldActivation);
     restore?.addEventListener("click", () => {
-      if (save({ ...viewer.choices, dismissed: [] })) { paintPicks(); auto?.focus(); }
+      if (!current() || !viewer.allowsTaste()) return;
+      if (undo) {
+        const key = undo;
+        if (!painted?.undo(key)) {
+          paintPicks();
+          if (feedback) feedback.textContent = pickFailure;
+          return;
+        }
+        paintPicks();
+        (picks?.querySelector<HTMLElement>(`[data-dismiss-pick="${key}"]`) ?? taste)?.focus();
+      } else if (save({ ...viewer.choices, dismissed: [] })) { paintPicks(); auto?.focus(); }
     });
     picks?.addEventListener("click", event => {
       const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-dismiss-pick]");
       const key = button?.dataset.dismissPick;
-      if (!button || !key || !results.some(({ item }) => libraryText(item.id) && pickKey(item) === key)) return;
-      const dismissed = [key, ...viewer.choices.dismissed.filter(k => k !== key)].slice(0, 100);
-      if (save({ ...viewer.choices, dismissed })) paintPicks(button);
+      if (!button || !key || !picks.contains(button) || !current() || !viewer.allowsTaste()) return;
+      const pick = results.find(({ item }) => pickKey(item) === key);
+      if (!pick) return;
+      const saved = painted?.hide(pick.item);
+      paintPicks(button);
+      if (!saved && feedback) feedback.textContent = pickFailure;
     });
     pins.forEach((pin, i) => pin?.addEventListener("click", () => {
       const key = catalogs[i];

@@ -67,6 +67,9 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.components.HomeHistoryArt
 import com.vortx.android.ui.components.LocalHomeReleaseDay
 import com.vortx.android.ui.components.LocalHomeWatch
+import com.vortx.android.home.isRecommendationRow
+import com.vortx.android.ui.components.LocalHomeRecommendations
+import com.vortx.android.ui.components.RecommendationAction
 import com.vortx.android.ui.components.canOpen
 import com.vortx.android.model.StreamSource
 import com.vortx.android.metadata.PosterArtwork
@@ -116,9 +119,11 @@ fun TvPosterCard(
     onRemoveFromContinueWatching: (() -> Unit)? = null,
     showTraktHistory: Boolean = false,
     homeCatalog: Catalog? = null,
+    onNotInterested: (() -> Unit)? = null,
 ) {
     val watch = LocalHomeWatch.current
     val releaseDay = LocalHomeReleaseDay.current
+    val edits = LocalHomeRecommendations.current?.takeIf { homeCatalog?.isRecommendationRow() == true }
     val colors = VortXTheme.colors
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     val layout = TvPosterLayoutPolicy.layout(posterStyle)
@@ -147,7 +152,7 @@ fun TvPosterCard(
             )
         }
         Surface(
-            onClick = { if (watch.canOpen(homeCatalog) && releaseDay?.accepts(item) != false) onClick() },
+            onClick = { if (watch.canOpen(homeCatalog) && releaseDay?.accepts(item) != false && edits?.current() != false) onClick() },
             onLongClick = if (menu != PosterCardMenu.NONE) ({ menuOpen = true }) else null,
             modifier = Modifier
                 .fillMaxWidth()
@@ -229,6 +234,8 @@ fun TvPosterCard(
                 )
             }
         }
+        if (onNotInterested != null) RecommendationAction(item, onNotInterested)
+        else if (edits != null) RecommendationAction(item, { edits.hide(item) }, onFocused = onFocused)
     }
 }
 

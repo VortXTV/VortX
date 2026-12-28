@@ -90,7 +90,8 @@ struct SettingsView: View {
     @AppStorage(VisualEffects.motionKey) private var effectsMotion = VisualEffects.auto
     @AppStorage(VisualEffects.artworkKey) private var effectsArtwork = VisualEffects.auto
     @AppStorage(AudioOutputMode.key) private var audioOutput = AudioOutputMode.auto.rawValue
-    @AppStorage(PlaybackSettings.Key.videoUpscaling) private var videoUpscaling = PlaybackSettings.videoUpscaling.rawValue
+    @AppStorage(PlaybackSettings.Key.videoUpscaling) private var videoUpscaling = PerformanceMode.isConstrainedDevice
+        ? VideoUpscaling.performance.rawValue : VideoUpscaling.standard.rawValue
     // Streaming/seek cache budget, raw byte count (0 = Off, -1 = Unlimited). Int-typed @AppStorage; Int
     // is 64-bit on Apple TV, so the byte budgets are exact.
     @AppStorage(DiskCacheSetting.key) private var diskCacheBytes = 0   // Off by default, matching DiskCacheSetting.storedBytes; the cache is opt-in
@@ -474,7 +475,7 @@ struct SettingsView: View {
                         .buttonStyle(ChipButtonStyle(selected: profile.id == profiles.activeID))
                     }
                     Button {
-                        editingProfile = UserProfile(name: "", avatar: "🎬", accentID: theme.accentID)
+                        editingProfile = ProfilePreferenceCopy.newDraft()
                     } label: {
                         Label("Add Profile", systemImage: "plus")
                     }
@@ -662,6 +663,12 @@ struct SettingsView: View {
 
     private var playbackSection: some View {
         section("Playback") {
+            if PlayerActionSettings.canEdit {
+                NavigationLink { PlaybackCheckView() } label: {
+                    Label("Device playback check", systemImage: "play.rectangle.on.rectangle")
+                }
+                .buttonStyle(ChipButtonStyle(selected: false))
+            }
             if PlaybackSettings.directLinksOnlyForced {
                 directLinksOnlyRow
                     .vortxSettingsCard()
@@ -678,7 +685,7 @@ struct SettingsView: View {
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             Text(AudioOutputMode(rawValue: audioOutput)?.detail ?? "")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-            choiceRow(String(localized: "Video upscaling"), VideoUpscaling.allCases.map { ($0.rawValue, $0.label) }, selection: $videoUpscaling)
+            choiceRow(String(localized: "Video upscaling"), VideoUpscaling.allCases.map { ($0.rawValue, $0.label) }, selection: $videoUpscaling.manualPlaybackEdit(.scaling))
             Text(VideoUpscaling(rawValue: videoUpscaling)?.detail ?? "")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             if VortXCacheShedPolicy.diskCacheSizeSelectionAvailable {
@@ -1152,6 +1159,10 @@ struct SettingsView: View {
             .buttonStyle(ChipButtonStyle(selected: false))
             Text("Reorder or hide the rows on your Home screen, like Top Picks and collections. Continue Watching always stays pinned at the top.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            NavigationLink { HiddenRecommendationsSettings() } label: {
+                Label("Hidden recommendations", systemImage: "hand.thumbsdown")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
             NavigationLink { TVReorderServicesView() } label: {
                 Label("Streaming services", systemImage: "rectangle.stack.badge.plus")
             }
@@ -1504,7 +1515,7 @@ struct SettingsView: View {
             }
             .toggleStyle(.switch)
             .tint(Theme.Palette.accent)
-            Toggle(isOn: $recogniseImageSubtitles) {
+            Toggle(isOn: $recogniseImageSubtitles.manualPlaybackEdit(.recognition)) {
                 Text("Recognize image subtitles")
                     .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
             }

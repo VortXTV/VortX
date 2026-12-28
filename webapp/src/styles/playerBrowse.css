@@ -94,6 +94,14 @@
   color: var(--text);
   text-align: start;
 }
+.pb-pick {
+  flex: 0 0 clamp(7.5rem, 14vw, 9rem);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+}
+.pb-pick .pb-card { flex: auto; }
 .pb-episode { flex-basis: var(--episode-width); }
 html.tv .pb-overlay button { scroll-margin: 0; }
 .pl-stage .pb-overlay button { text-shadow: none; }

@@ -45,10 +45,12 @@ enum DevicePlaybackMemory {
         SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
         "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.",
+        "vortx.local.hiddenRecommendations.v1.",
     ] + LiveTVPreferences.profileKeyPrefixes
     /// Device-wide values of the same class: the pending external player handoffs, the usenet releases this
-    /// device remembers as missing everywhere or played, and the verified track facts of the files it played.
-    static let deviceKeys = [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey]
+    /// device remembers as missing everywhere or played, its verified track facts and local playback undo.
+    static let deviceKeys = [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey,
+                             "vortx.playbackCheck.undo.v1"]
     /// Who the memory belongs to: an account id, `signedOutOwner` or `unclaimedOwner`. Absent means a build
     /// that recorded no owner wrote it.
     static let ownerKey = "vortx.devicePlaybackMemory.owner"

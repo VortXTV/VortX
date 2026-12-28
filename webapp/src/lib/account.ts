@@ -49,6 +49,7 @@ import {
   blockNativeProfiles,
   hasNativeProfiles,
   registerNativeLookSyncPusher,
+  registerProfileCopyAccess,
   retireNativeLookIntent,
   pendingNativeLookIntent,
   type ProfileLook,
@@ -96,6 +97,8 @@ function setSession(next: Session | null): void {
     }
   }
   cached = next;
+  copyAccess = undefined;
+  createdHere.clear();
   try { bindSettingsSyncState(next); } catch { /* retained intents remain; authority is not rolled back */ }
   if (next && sessionOwner().mode === "blocked") {
     appliedNativeProjection = null;
@@ -251,6 +254,81 @@ function rosterFromDoc(vortx: Record<string, unknown>, doc: Record<string, unkno
   return roster;
 }
 
+// The slim legacy roster omits PINs and retains absent or deleted overlays.
+// Require a current, positively unlocked adult summary. Never retain PIN material.
+let copyAccess: { revision: number; allowed: Set<string> } | undefined;
+const createdHere = new Set<string>();
+
+function reviewCopyAccess(vortx: Record<string, unknown>, doc: Record<string, unknown>, roster: SyncedProfile[]): void {
+  const summary = vortx.profiles;
+  const main = roster.find(row => row.main)?.id;
+  if (!Array.isArray(summary) || !main || main !== mainProfileId(doc) || summary[0]?.main !== true ||
+      summary.filter(row => row?.main).length !== 1) return;
+  // Other clients fold UUID casing. Reject ambiguous spellings across carriers
+  // without equating unrelated, case-sensitive opaque IDs.
+  const aliases = new Map<string, string>();
+  function observeID(value: unknown): value is string {
+    if (typeof value !== "string" || !value.trim()) return false;
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)) return true;
+    const key = value.toLowerCase();
+    if (aliases.has(key) && aliases.get(key) !== value) return false;
+    aliases.set(key, value);
+    return true;
+  }
+  const local = localProfiles();
+  if (!local.every(row => observeID(row.id)) || ![...createdHere].every(observeID)) return;
+  const owner = local[0].id;
+  const edits = doc.profileEdits as Record<string, unknown> | undefined;
+  const denied = new Set<string>();
+  if (vortx.deletedProfiles !== undefined && !Array.isArray(vortx.deletedProfiles)) return;
+  for (const id of vortx.deletedProfiles ?? []) {
+    if (!observeID(id)) return;
+    createdHere.delete(id);
+    denied.add(id);
+  }
+  for (const list of [summary, vortx.roster, edits?.roster]) {
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) return;
+    const seen = new Set<string>();
+    for (const row of list) {
+      if (!row || !observeID(row.id) || seen.has(row.id)) return;
+      seen.add(row.id);
+      // A local row claimed by an account can never fall back to its old device grant.
+      createdHere.delete(row.id);
+      if ((row.main || row.isOwner) && row.id !== main) return;
+      if (row.locked || row.pinHash || row.pin || row.pending || row.deleted || row.restricted ||
+          row.kids || row.isKids || row.settings?.isKids || row.settings?.kids || row.settings?.restricted ||
+          row.parental?.kids || row.parental?.maturityCeiling != null || row.maturityCeiling != null ||
+          row.parental?.pin != null || (row.parental?.locked !== undefined && row.parental.locked !== false)) denied.add(row.id);
+    }
+  }
+  const present = new Set(roster.map(row => row.id));
+  const allowed = new Set<string>();
+  for (const row of summary) {
+    if (row.id === owner && row.id !== main) return;
+    const localId = row.id === main ? owner : row.id;
+    if (!present.has(row.id) || denied.has(row.id) || denied.has(localId) || row.locked !== false ||
+        row.settings?.isKids !== false || (row.pinHash !== undefined && row.pinHash !== "")) continue;
+    allowed.add(localId);
+  }
+  copyAccess = { revision: sessionOwner().revision, allowed };
+}
+
+function captureProfileCopyAccess(id: string) {
+  const { revision, session } = sessionOwner();
+  const review = copyAccess;
+  if (!session || !sameSession(settingsSyncState.session, session)) return null;
+  const owns = captureSessionOwnership(session);
+  const current = () => {
+    const status = accountSyncStatus();
+    return !hasNativeProfiles() && !status.projectionPending && !status.upgradeRequired &&
+      !status.reconnectRequired && !status.unavailable && copyAccess === review &&
+      (review ? review.revision === revision && (review.allowed.has(id) || createdHere.has(id))
+        : !!status.empty && createdHere.has(id)) && owns();
+  };
+  return current() ? current : null;
+}
+
 /** Apply a decrypted sync document to local state (READ-ONLY merge: add-ons, library, metadata keys).
  *  Pure (no network) so it is unit-testable; hydrateFromAccount fetches the doc then calls this. Tolerant
  *  of any missing/odd key - a partial or foreign doc never throws. */
@@ -261,10 +339,16 @@ export function applySyncDoc(doc: Record<string, unknown> | null | undefined): b
 }
 
 function applySyncDocument(doc: Record<string, unknown> | null | undefined): ProjectionOutcome {
-  if (!doc || typeof doc !== "object") return "unavailable";
+  const previousAccess = copyAccess;
+  copyAccess = undefined;
+  if (!doc || typeof doc !== "object") {
+    createdHere.clear();
+    return "unavailable";
+  }
   discardTransferredIntents(settingsSyncState);
   settingsSyncState.legacyBadgeProfile = false;
   if (Object.prototype.hasOwnProperty.call(doc, "nativeSync")) {
+    createdHere.clear();
     try {
       const session = settingsSyncState.session;
       if (!session) return "unavailable";
@@ -284,7 +368,7 @@ function applySyncDocument(doc: Record<string, unknown> | null | undefined): Pro
   appliedNativeProjection = null;
   setNativeAccountProjection(null);
   setNativeProfiles("", null);
-  withSuppressedUp(() => applySyncDocLocally(doc));
+  withSuppressedUp(() => applySyncDocLocally(doc, !previousAccess));
   settingsSyncState.legacyBadgeProfile = mainProfileId(doc) !== null;
   return "applied";
 }
@@ -377,7 +461,7 @@ function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, u
   if (rosterChanged) window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
 }
 
-function applySyncDocLocally(doc: Record<string, unknown>): void {
+function applySyncDocLocally(doc: Record<string, unknown>, firstReview: boolean): void {
   const vortx = (doc.vortx && typeof doc.vortx === "object" ? doc.vortx : {}) as Record<string, unknown>;
 
   // Settings read-down: metadata API keys (doc.apiKeys) + the app/dashboard per-profile appearance,
@@ -465,7 +549,14 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
   // local "You" profile and never the user's real synced roster, and secondary profiles had empty
   // libraries. Ports the dashboard normalizeDoc essentials (roster + tombstones + profileEdits overlay)
   // and writes each profile's library/CW into its own scoped store keys. Read-only: never deletes.
-  const rosterChanged = mergeSyncedProfiles(rosterFromDoc(vortx, doc));
+  const roster = rosterFromDoc(vortx, doc);
+  reviewCopyAccess(vortx, doc, roster);
+  if (!copyAccess) createdHere.clear(); // A sparse or ambiguous claim cannot preserve device provenance.
+  const admitted = new Set([...(copyAccess?.allowed ?? []), ...createdHere]);
+  const rosterChanged = mergeSyncedProfiles(roster, admitted);
+  // First paint can use a cached roster before its permissions arrive. Refresh even if
+  // the names and IDs were unchanged, once the current viewer is positively admitted.
+  const grantArrived = firstReview && !!copyAccess && admitted.has(activeProfileId());
   let byProfileChanged = false;
   const byProfile = vortx.byProfile && typeof vortx.byProfile === "object" ? (vortx.byProfile as Record<string, unknown>) : null;
   if (byProfile) {
@@ -503,7 +594,7 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
     if (addonsChanged || orderChanged || libraryChanged || cwChanged || rosterChanged || byProfileChanged) {
       window.dispatchEvent(new Event("vortx:addons-changed"));
     }
-    if (rosterChanged) window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
+    if (rosterChanged || grantArrived) window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
   }
 }
 
@@ -723,12 +814,16 @@ function requestAccountPull(state: ReceiveState, fullRead = false): Promise<void
 }
 
 function recordAccountProjection(state: ReceiveState, contents: Record<string, unknown>, version?: number): void {
+  const recovering = !!state.readProblem || (state.projection !== undefined && state.projection !== "applied");
   const projection = applySyncDocument(contents);
   state.readProblem = undefined;
   state.empty = undefined;
   state.projection = projection;
   state.receivedVersion = version;
   if (projection === "applied") state.appliedVersion = version;
+  if (recovering && projection === "applied" && copyAccess && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
+  }
 }
 
 /** A user-requested read retries projection even when the server revision has not changed. */
@@ -2133,4 +2228,7 @@ function notify(): void {
 }
 
 // Pure subscription registration; no credential read/write at module import.
+registerProfileCopyAccess(captureProfileCopyAccess, id => {
+  if (settingsSyncState.session && !hasNativeProfiles()) createdHere.add(id);
+});
 onSessionAuthority(reconcileAuthority);

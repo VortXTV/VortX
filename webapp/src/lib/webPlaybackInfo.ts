@@ -130,7 +130,7 @@ export function outputRoute(video: BrowserVideo): "Remote playback" | "Selected 
   } catch { /* No route exposed. */ }
 }
 
-function quality(video: BrowserVideo) {
+export function webFrameCounts(video: BrowserVideo) {
   try {
     const q = video.getVideoPlaybackQuality?.();
     const total = q?.totalVideoFrames ?? video.webkitDecodedFrameCount;
@@ -145,7 +145,7 @@ export function webInfoReader(video: BrowserVideo, hls: Hls | null, info: Return
   let previous: { time: number; frames?: number; video?: number; audio?: number; wall: number; speed: number } | undefined;
   return (): InfoRows => {
     const ready = video.readyState >= 2 && !video.error && !video.seeking;
-    const q = ready ? quality(video) : undefined;
+    const q = ready ? webFrameCounts(video) : undefined;
     const stream = ready ? info?.current(video) : undefined;
     const now = { time: video.currentTime, frames: q?.total, video: video.webkitVideoDecodedByteCount,
       audio: video.webkitAudioDecodedByteCount, wall: performance.now(), speed: video.playbackRate };

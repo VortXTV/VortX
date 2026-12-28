@@ -721,6 +721,9 @@ struct iOSDetailView: View {
     #endif
     @State private var torrentPrime: Task<Void, Never>?  // outstanding torrent /create retry loop, cancelled on disappear / new pick
     @State private var similarItems: [MetaPreview] = []
+    @State private var similarViewer: RecommendationFeedback.Viewer?
+    @ObservedObject private var feedback = RecommendationFeedback.shared
+    @State private var recommendationNotice: RecommendationNotice?
     /// The title's trailers, featurettes, clips and behind-the-scenes videos (Trailers & Extras).
     @State private var titleVideos: [TMDBClient.TitleVideo] = []
     /// Franchise/collection this movie belongs to (TMDB belongs_to_collection -> parts, in release order),
@@ -1317,6 +1320,7 @@ struct iOSDetailView: View {
 
     var body: some View {
         detailLifecycle
+        .recommendationNotice($recommendationNotice)
         .movieFileDialog(movieFiles)
         .alert("Playback", isPresented: Binding(
             get: { moviePlaybackMessage != nil },
@@ -5991,14 +5995,15 @@ struct iOSDetailView: View {
     // MARK: More Like This
 
     @ViewBuilder private var moreLikeThisSection: some View {
-        if !similarItems.isEmpty {
+        let visible = similarViewer == feedback.viewer ? feedback.visible(similarItems) : []
+        if !visible.isEmpty, let actions = RecommendationActions(similarViewer, notice: $recommendationNotice) {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 iOSRailHeader(eyebrow: type == "series" ? "Similar Series" : "Similar Movies",
                               title: "More Like This")
                     .padding(.horizontal, Theme.Space.md)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: Theme.Space.sm) {
-                        ForEach(similarItems.prefix(20)) { item in
+                        ForEach(visible.prefix(20), id: \.recommendationIdentity) { item in
                             NavigationLink {
                                 iOSDetailView(id: item.id, type: item.type, title: item.name)
                             } label: {
@@ -6009,6 +6014,7 @@ struct iOSDetailView: View {
                                               poster: item.poster, progress: 0)
                             }
                             .buttonStyle(.plain)
+                            .recommendationMenu { actions.hide(item) }
                         }
                     }
                     .padding(.horizontal, Theme.Space.md)
@@ -6018,9 +6024,11 @@ struct iOSDetailView: View {
     }
 
     private func loadSimilar(_ meta: CoreMetaItem) {
+        guard let viewer = feedback.viewer else { return }
         guard !LiveTypes.contains(type), !meta.genres.isEmpty else { return }
         Task {
             let items = await AddonClient.similar(type: type, excludingId: id, genres: meta.genres, title: meta.name)
+            guard !Task.isCancelled, feedback.viewer == viewer else { return }
             var merged = items
             // Prepend TMDB recommendations (deduped) for richer "more like this". No key gate: the
             // recommendations call routes through the keyless catalogs edge when the user has no key.
@@ -6030,7 +6038,9 @@ struct iOSDetailView: View {
                     .filter { $0.id != id && $0.id != imdb && !existing.contains($0.id) }
                 merged = recs + items
             }
-            await MainActor.run { similarItems = merged }
+            guard !Task.isCancelled, feedback.viewer == viewer else { return }
+            similarViewer = viewer
+            similarItems = merged
         }
     }
 
@@ -6038,12 +6048,15 @@ struct iOSDetailView: View {
     /// genres for the add-on path, but TMDB recommendations resolve from the tt id alone (keyless edge),
     /// so the rail still populates (#29). The full `loadSimilar` overwrites this once meta arrives.
     private func loadSimilarFallback() {
-        guard similarItems.isEmpty, meta == nil,
+        guard let viewer = feedback.viewer else { return }
+        guard (similarItems.isEmpty || similarViewer != viewer), meta == nil,
               let imdb = ratingsImdbID, !LiveTypes.contains(type) else { return }
         Task {
             let recs = await AddonClient.tmdbSimilar(type: type, imdbID: imdb)
                 .filter { $0.id != id && $0.id != imdb }
-            await MainActor.run { if similarItems.isEmpty { similarItems = recs } }
+            guard !Task.isCancelled, feedback.viewer == viewer, similarItems.isEmpty || similarViewer != viewer else { return }
+            similarViewer = viewer
+            similarItems = recs
         }
     }
 

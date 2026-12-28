@@ -143,6 +143,28 @@ struct HomeCatalogueLayout: Codable, Equatable {
         return ordered(available + loose).map { Group(id: $0, children: nested[$0] ?? []) }
     }
 
+    /// Flatten the current Home order and visibility into a fresh local document. Rebuild every
+    /// row from an installed catalogue. Never carry folder IDs, titles, filters or collection links.
+    func rowPresentation(installed: [String], hidden: [String], ranked: [String]) -> Self? {
+        guard !installed.isEmpty, installed.count <= Self.maxEntries else { return nil }
+        let approved = installed.map(Self.catalogue)
+        let available = Set(approved), suppressed = Set(hidden.map(Self.catalogue))
+        var seen = Set<String>()
+        var rows: [String] = []
+        var copy = Self()
+        for row in ranked.map(Self.catalogue) + approved where available.contains(row) && seen.insert(row).inserted {
+            rows.append(row)
+            if suppressed.contains(row) || !visible(row) || members[row].map({ !visible($0) }) == true {
+                copy.visibility[row] = false
+            }
+        }
+        for group in groups(rows, editing: true) {
+            if group.id.hasPrefix("r.") { copy.order.append(group.id) }
+            else { copy.order.append(contentsOf: group.children) }
+        }
+        return copy
+    }
+
     mutating func move(_ id: String, by offset: Int, among siblings: [String]) {
         guard offset == 1 || offset == -1, let index = siblings.firstIndex(of: id),
               siblings.indices.contains(index + offset) else { return }

@@ -157,6 +157,7 @@ enum SettingsBackup {
     static let deviceLocalKeyPrefixes: [String] = [
         "vortx.episodeReminders.", // Per-viewer alert choices, schedules and spent local-day slots.
         "vortx.sync.",
+        "vortx.playbackCheck.", // Undo belongs to the device where playback choices were applied.
         // Provider consent belongs to this device. Keep manifest URLs and settings local too,
         // including the older keys that predate account and profile scoping.
         "jsProviders.",
@@ -170,6 +171,7 @@ enum SettingsBackup {
         // Local viewer choices and recents. Legacy search keys carry no account identity.
         "vortx.local.addonSearch.v1.",
         "vortx.local.searchRecents.v1.",
+        "vortx.local.hiddenRecommendations.v1.",
         "stremiox.searchHistory.",
         // Never move an install identity, legacy unclaimed collection or private
         // account partition through generic settings. Only verified account

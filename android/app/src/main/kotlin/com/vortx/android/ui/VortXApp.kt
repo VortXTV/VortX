@@ -1992,7 +1992,10 @@ fun VortXApp(
             // (reads and writes the shared `vortx_settings` SharedPreferences the engines already read at
             // load time), so it needs no repository or ViewModel.
             BackHandler { showPlayback = false }
-            PlaybackSettingsScreen(onBack = { showPlayback = false })
+            PlaybackSettingsScreen(onBack = { showPlayback = false }) {
+                showPlayback = false
+                showDownloads = true
+            }
             return@VortXTheme
         }
 

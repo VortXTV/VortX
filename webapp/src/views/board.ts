@@ -68,7 +68,6 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
     <button class="board-unhide" id="edit-catalogs" type="button" aria-expanded="false" aria-controls="catalog-dashboard" hidden>Home layout</button>
     <button class="board-unhide" id="featured-auto" type="button" hidden>Automatic spotlight</button>
     <button class="board-unhide" id="home-taste" type="button" hidden>Use my history and Library for Top Picks</button>
-    <button class="board-unhide" id="home-restore-picks" type="button" hidden>Restore dismissed picks</button>
     <button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
   host.innerHTML = `<div class="board">${tools}${layout?.editable ? dashboardShell() : ""}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? '<div id="home-viewing" hidden></div><section class="rail-section" id="home-releases" aria-labelledby="rail-releases" hidden></section>' : ""}${topPicksPlaceholder()}<div id="home-catalogs">${refs.length ? rails : emptyBoard()}</div></div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
@@ -79,7 +78,11 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
 function topPicksPlaceholder(): string {
   return `
     <section class="rail-section" id="top-picks" aria-labelledby="rail-top-picks" hidden>
-      <h2 class="rail-title" id="rail-top-picks">Top Picks for You</h2>
+      <div class="rail-head pick-head">
+        <h2 class="rail-title" id="rail-top-picks">Top Picks for You</h2>
+        <span role="status" id="pick-status"></span>
+        <button class="board-unhide" id="home-restore-picks" type="button" hidden>Restore dismissed picks</button>
+      </div>
       <div class="rail" id="top-picks-body" role="list">${railSkeleton()}</div>
     </section>`;
 }

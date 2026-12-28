@@ -1,3 +1,4 @@
+import type { hiddenRecommendations } from "./hiddenRecommendations";
 import { filmKey, filmOrder } from "./filmOrder";
 import { readProviderText } from "./responseBytes";
 import { episodeHasAired, isSchedule, sortedVideos } from "./series";
@@ -24,6 +25,7 @@ export interface PlayerBrowse {
   spoilerSafe?: boolean;
   watched: (episodes: Video[]) => ReadonlySet<string>;
   related: () => Promise<MetaItem[]>;
+  recommendations?: ReturnType<typeof hiddenRecommendations>;
   play: (video: Video, stillPlaying?: () => boolean) => void;
   open: (item: MetaItem) => void;
   metadataKey: () => string;

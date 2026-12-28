@@ -6,6 +6,7 @@ import { badgeEditorButton, badgeEditorPanel, wireBadgeEditor } from "./sourceBa
 import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
 import { badgeStyleControls, badgeColours, markControls, wireMarkControls } from "./sourceBadgeControls";
 import { themeControls, wireThemeControls } from "./themeControls";
+import { hiddenPicksPanel, wireHiddenPicks } from "./hiddenPicks";
 import { historyPanel, wireHistoryPanel } from "./historyPanel";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
@@ -71,6 +72,9 @@ import { markFocus, restoreFocus } from "../lib/focusKeep";
 import { isDesktop } from "../lib/desktop";
 import { wirePlayerEditors } from "../lib/playerActions";
 import { wireSettingsSearch } from "./settingsSearch";
+import { copyButton, copyPanel, wireProfileCopy } from "./profileCopy";
+import type { Addon } from "../lib/types";
+import { wirePlaybackCheck } from "../lib/playbackCheck";
 import { playbackSample } from "../lib/playbackSample";
 import { captionEditor, captionRows, sample } from "../lib/captionStyle";
 import {
@@ -161,7 +165,11 @@ let markEditor: ReturnType<typeof sourceMarks> = null;
 let badgePanel: ReturnType<typeof wireBadgeEditor>;
 let checkTheme: ReturnType<typeof wireThemeControls>;
 let diagnostic: ReturnType<typeof playbackSample>;
+let closeHiddenPicks: (() => void) | undefined;
+let playbackCheck: ReturnType<typeof wirePlaybackCheck>;
 let closeHistory: (() => void) | undefined;
+let closeProfileCopy: (() => void) | undefined;
+let installed: Addon[] = [];
 
 if (typeof window !== "undefined") {
   window.addEventListener("vortx:theme-refreshed", () => checkTheme?.());
@@ -197,17 +205,25 @@ onMarkChange(() => {
 });
 
 export function disposeSettingsHistory(): void {
+  closeProfileCopy?.();
+  closeProfileCopy = undefined;
+  installed = [];
+  playbackCheck?.dispose();
+  playbackCheck = undefined;
   badgePanel?.dispose();
   badgePanel = undefined;
+  closeHiddenPicks?.();
+  closeHiddenPicks = undefined;
   closeHistory?.();
   closeHistory = undefined;
 }
 
-export function renderSettings(target: HTMLElement): void {
+export function renderSettings(target: HTMLElement, addons: Addon[] = []): void {
   diagnostic?.dispose();
   const preview = badgePanel?.snapshot();
   disposeSettingsHistory();
   host = target;
+  installed = addons;
   const expanded = target.querySelector<HTMLDetailsElement>(".sb-options")?.open;
   const previous = target.querySelector<HTMLInputElement>("#settings-search");
   const active = activeProfile();
@@ -257,6 +273,8 @@ export function renderSettings(target: HTMLElement): void {
         sample(style), captionRows(captions, row))}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${offlineSection()}
+      ${unavailable || active.kids ? "" : group("Not interested", hiddenPicksPanel(),
+        "Hidden titles stay out of Top Picks and More Like This for this profile on this device. Restore any of your last 100 choices here.")}
       ${unavailable || active.kids ? "" : group("Watch history", historyPanel(),
         "Export available titles, episodes and progress as CSV or JSON. Imports and optional completions stay in this profile on this device. Signing out clears this account’s local copy. Imports leave Continue Watching and your account unchanged.")}
       ${backupSection()}
@@ -268,16 +286,19 @@ export function renderSettings(target: HTMLElement): void {
       .forEach(button => { button.disabled = true; });
   }
   wireSettings(target);
+  closeProfileCopy = wireProfileCopy(target, active.id, installed, rerender);
   const actionViewer = unavailable || active.kids ? null : viewerLocal("player-actions");
   wirePlayerEditors(target, isDesktop(), () => !!actionViewer && actionViewer.id === active.id &&
     actionViewer.binding === active.nativeBinding && actionViewer.current());
   wireMarkControls(target, markEditor, look);
   checkTheme = wireThemeControls(target, active);
+  closeHiddenPicks = wireHiddenPicks(target, active.id, active.nativeBinding);
   closeHistory = wireHistoryPanel(target, active.id, active.nativeBinding);
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
   wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
   badgePanel = wireBadgeEditor(target, badgeEditor, s, preview, rerender);
-  diagnostic = playbackSample(target, active);
+  playbackCheck = wirePlaybackCheck(target, active, isDesktop(), () => diagnostic?.dispose());
+  diagnostic = playbackSample(target, active, playbackCheck?.report);
   const status = target.querySelector<HTMLElement>("[data-offline-status]");
   if (status && !unavailable && !active.kids) void refreshOfflineStatus(status);
 }
@@ -285,7 +306,7 @@ export function renderSettings(target: HTMLElement): void {
 // Playback can keep the page mounted after a rejected account update. Retire those controls
 // immediately without repainting live edits when just the installed list changed.
 if (typeof window !== "undefined") window.addEventListener("vortx:addons-changed", () => {
-  if (host?.querySelector(".caption-sample") && !captions.current()) renderSettings(host);
+  if (host?.querySelector(".caption-sample") && !captions.current()) renderSettings(host, installed);
 });
 
 function group(eyebrow: string, body: string, footer?: string): string {
@@ -344,12 +365,14 @@ function profilesSection(canManageAccount: boolean): string {
       ${isOwnerProfile(active.id) ? "" : row("", `<button class="chip chip-danger" data-action="delete-profile" data-id="${escapeHtml(active.id)}">Delete this profile</button>`, undefined, undefined, "Delete this profile")}
     </div>`;
 
+  const copy = !native && canManageAccount ? row("Copy preferences to a new profile", copyButton,
+    "Preview your appearance, Home layout and catalogue choices on this device.") + copyPanel : "";
   const manage = canManageAccount ? row("Manage account profiles",
     '<a class="chip" href="https://vortx.tv/dashboard#profiles-list" target="_blank" rel="noopener noreferrer" aria-label="Open dashboard to manage account profiles in a new tab">Open dashboard</a>',
     "If prompted, sign in to the same account and scroll to Profiles on the dashboard.") : "";
   return group(
     "Profiles",
-    `<div class="profile-row" role="group" aria-label="Switch profile">${chips}${add}</div>${hasNativeProfiles() ? "" : editor}${manage}`,
+    `<div class="profile-row" role="group" aria-label="Switch profile">${chips}${add}</div>${copy}${hasNativeProfiles() ? "" : editor}${manage}`,
     hasNativeProfiles() ? "Open Profiles in the VortX app to add, rename or remove a profile. PIN-protected, Kids and pending profiles cannot be opened here."
       : "Profiles you add here stay on this browser. Each has its own look, languages, Library and Continue Watching. To manage account profiles, open Profiles in the VortX app.",
   );
@@ -507,6 +530,10 @@ function playbackSection(
       '<button type="button" class="chip" data-action="native-player-controls" aria-expanded="false" hidden>Native player</button>',
       "Choose which actions appear on the player and move the rest to More.") +
     '<div class="pa-editor" data-player-editor hidden></div>' +
+    row("Device playback check",
+      '<button type="button" class="chip" data-action="playback-check" aria-expanded="false" aria-controls="playback-check">Run check</button>',
+      "Review display and format hints. Choose or undo local player changes. No downloads or reports.") +
+    '<div id="playback-check" class="pa-editor" role="group" aria-label="Device playback check" hidden></div>' +
     row("Video playback test",
       '<button type="button" class="chip" data-action="playback-sample" aria-describedby="playback-sample-status">Test video</button>' +
       '<button type="button" class="chip" data-action="restart-sample" hidden>Restart</button>',
@@ -1369,7 +1396,7 @@ function setBackupStatus(message: string): void {
 function rerender(): void {
   if (!host) return;
   const mark = markFocus(host);
-  renderSettings(host);
+  renderSettings(host, installed);
   restoreFocus(host, mark);
   const search = host.querySelector<HTMLInputElement>("#settings-search");
   if (mark && search?.value && (!host.contains(document.activeElement) || document.activeElement?.closest("[hidden]"))) {

@@ -70,6 +70,9 @@ struct DetailView: View {
     @ReducedMotion private var reduceMotion
 
     @State private var similarItems: [MetaPreview] = []
+    @State private var similarViewer: RecommendationFeedback.Viewer?
+    @ObservedObject private var feedback = RecommendationFeedback.shared
+    @State private var recommendationNotice: RecommendationNotice?
     @State private var heroAccess: TVArtworkAccess?
     /// The title's trailers, featurettes, clips and behind-the-scenes videos (Trailers & Extras).
     @State private var titleVideos: [TMDBClient.TitleVideo] = []
@@ -241,6 +244,7 @@ struct DetailView: View {
             }
         }
 
+        .recommendationNotice($recommendationNotice)
         .supplementalEpisodeDestination($supplementalChoice, requestedID: metaRequestID, core: core, profiles: profiles)
         // BEGIN RANDOM PICK EPISODE LIFECYCLE
         .sheet(isPresented: randomEpisodePreviewPresented) {
@@ -1095,14 +1099,16 @@ struct DetailView: View {
     }
 
     @ViewBuilder private var moreLikeThisSection: some View {
-        if !similarItems.isEmpty {
+        let visible = similarViewer == feedback.viewer ? feedback.visible(similarItems) : []
+        if !visible.isEmpty, let actions = RecommendationActions(similarViewer, notice: $recommendationNotice) {
             VStack(alignment: .leading, spacing: Theme.Space.md) {
                 RailHeader(title: "More Like This")
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                        ForEach(similarItems.prefix(20)) { item in
+                        ForEach(visible.prefix(20), id: \.recommendationIdentity) { item in
                             PosterCard(title: item.name, poster: item.poster,
                                        type: item.type, id: item.id)
+                            .recommendationMenu { actions.hide(item) }
                         }
                     }
                     .padding(.horizontal, Theme.Space.screenEdge)
@@ -1113,12 +1119,14 @@ struct DetailView: View {
     }
 
     private func loadSimilar(_ meta: CoreMetaItem) {
+        guard let viewer = feedback.viewer else { return }
         guard !LiveTypes.contains(type) else { return }
         // No genres to seed the add-on similarity walk with: fall back to the meta-independent TMDB
         // recommendations path so the rail still fills (#29).
         guard !meta.genres.isEmpty else { loadSimilarFallback(); return }
         Task {
             let items = await AddonClient.similar(type: type, excludingId: id, genres: meta.genres, title: meta.name)
+            guard !Task.isCancelled, feedback.viewer == viewer else { return }
             var merged = items
             // When a TMDB key is set, prepend TMDB recommendations (deduped) for richer "more like this".
             if ApiKeys.tmdbKey() != nil, let imdb = ratingsImdbID {
@@ -1128,7 +1136,9 @@ struct DetailView: View {
                 merged = recs + items
             }
             // Never clobber an already-filled rail (the #29 fallback) with an empty meta-seeded result.
-            await MainActor.run { if !merged.isEmpty { similarItems = merged } }
+            guard !Task.isCancelled, feedback.viewer == viewer, !merged.isEmpty else { return }
+            similarViewer = viewer
+            similarItems = merged
         }
     }
 
@@ -1138,13 +1148,16 @@ struct DetailView: View {
     /// them directly. Fail-soft, and it only fills while the rail is still empty, so a later richer
     /// meta-seeded result is never clobbered.
     private func loadSimilarFallback() {
-        guard !LiveTypes.contains(type), similarItems.isEmpty,
+        guard let viewer = feedback.viewer else { return }
+        guard !LiveTypes.contains(type), (similarItems.isEmpty || similarViewer != viewer),
               let imdb = ratingsImdbID, ApiKeys.tmdbKey() != nil else { return }
         Task {
             let recs = await AddonClient.tmdbSimilar(type: effectiveType, imdbID: imdb)
                 .filter { $0.id != id && $0.id != imdb }
             guard !recs.isEmpty else { return }
-            await MainActor.run { if similarItems.isEmpty { similarItems = recs } }
+            guard !Task.isCancelled, feedback.viewer == viewer, similarItems.isEmpty || similarViewer != viewer else { return }
+            similarViewer = viewer
+            similarItems = recs
         }
     }
 

@@ -12,10 +12,12 @@ const projectBadgeMetadata = import.meta.env?.VITE_PROFILE_BADGE_SYNC === "1";
 type ObjectValue = Record<string, any>;
 export interface NativeMediaItem { id: string; type?: string; name: string; poster?: string; t?: number; d?: number; resumeId?: string; updatedAt?: number; source: string; }
 export interface NativeAddonMember { identity: string; addon: ObjectValue | null; live: boolean; addedAt: number; removedAt: number; }
+// This local policy flag follows a projected profile through object spread, never its wire JSON.
+export const recommendationRestricted = Symbol("recommendationRestricted");
 export interface NativeSyncProjection {
   scope: string;
   globals: ObjectValue;
-  profiles: { id: string; name: string; main: boolean; avatar?: string; revision?: number; badgeClocks?: unknown; settings: ObjectValue; catalogLayout?: CatalogLayout; binding: string; pending: boolean; locked: boolean; kids: boolean }[];
+  profiles: { id: string; name: string; main: boolean; avatar?: string; revision?: number; badgeClocks?: unknown; settings: ObjectValue; catalogLayout?: CatalogLayout; binding: string; pending: boolean; locked: boolean; kids: boolean; [recommendationRestricted]?: true }[];
   addonsByProfile: Record<string, NativeAddonMember[]>;
   addonOrderByProfile: Record<string, string[]>;
   watchlistByProfile: Record<string, NativeMediaItem[]>;
@@ -491,6 +493,9 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
       ...(projectBadgeMetadata && record.badgeClocks !== undefined ? {badgeClocks: record.badgeClocks} : {}),
       avatar: avatarValue === null ? "🍿" : avatarValue, settings, ...(catalogLayout ? { catalogLayout } : {}),
       binding: canonicalJSON(bound), pending: buckets.pending, locked: typeof profile.pin === "string" && !!profile.pin,
+      ...(parental.kids !== false || parental.maturityCeiling != null || parental.pin != null ||
+          (parental.locked !== undefined && parental.locked !== false) || (profile.locked !== undefined && profile.locked !== false)
+        ? { [recommendationRestricted]: true as const } : {}),
       kids: parental.kids === true });
     if (projectedProfiles[projectedProfiles.length - 1].locked || projectedProfiles[projectedProfiles.length - 1].kids) unsupported = true;
     watchlistByProfile[profileId] = hostWatchlist(hostFields);

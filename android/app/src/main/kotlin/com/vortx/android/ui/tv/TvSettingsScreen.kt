@@ -150,6 +150,7 @@ fun TvSettingsScreen(
     onImportedCollections: (() -> Unit)? = null,
     importedReturnSignal: Int = 0,
     onOpenProfilePickerTools: (() -> Unit)? = null,
+    onOpenDownloads: () -> Unit,
 ) {
     val appContext = LocalContext.current.applicationContext
     val homeRailPreferences = remember(appContext) { HomeRailPreferences.shared(appContext) }
@@ -185,14 +186,14 @@ fun TvSettingsScreen(
     // Seed each control from its store once; write through on every change. There is no reactive prefs stream
     // in these modules and none is needed -- the values are read at player load, so a write-through keeps the
     // UI and the engine in step, exactly as the phone Playback screen does.
-    var audioMode by remember { mutableStateOf(AudioOutputMode.current(appContext)) }
+    val captions = rememberCaptionSettings()
+    var audioMode by remember(route, captions.viewer) { mutableStateOf(AudioOutputMode.current(appContext)) }
     var performance by remember { mutableStateOf(PerformanceMode.currentOverride(appContext)) }
     // All playback settings also edits this preference. Refresh the TV row on return.
     var autoRetry by remember(appContext, route) {
         mutableStateOf(BadSourceAutoRetrySetting.isEnabled(appContext))
     }
     var autoAdd by remember { mutableStateOf(AutoAddLibrarySetting.isEnabled(appContext)) }
-    val captions = rememberCaptionSettings()
     val subtitleStyle = captions.style
     var editingCaptions by remember(captions.viewer) { mutableStateOf(false) }
     var subtitlesOnlyPreferred by remember { mutableStateOf(trackStore.subtitlesOnlyPreferred) }
@@ -423,7 +424,9 @@ fun TvSettingsScreen(
 
     if (route == TvSettingsRoute.PLAYBACK) {
         BackHandler { route = TvSettingsRoute.ROOT }
-        PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier, showPlayerTime = false)
+        PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier, showPlayerTime = false) {
+            onOpenDownloads()
+        }
         return
     }
 
@@ -539,6 +542,7 @@ fun TvSettingsScreen(
     val controlEditorLabel = stringResource(R.string.player_controls_edit)
     val controlSearchTerms = stringResource(R.string.player_controls_search)
     val autoRetryLabel = stringResource(R.string.player_auto_retry)
+    val checkTitle = stringResource(R.string.playback_check_title)
     val sourceFocusLabel = stringResource(R.string.source_movie_focus)
     val trimmedQuery = settingsQuery.trim()
     fun show(vararg terms: String): Boolean =
@@ -776,7 +780,7 @@ fun TvSettingsScreen(
             }
 
             if (show(
-                    "playback", "player", "still watching", "seek", "volume", "default volume",
+                    "playback", "player", checkTitle, "still watching", "seek", "volume", "default volume",
                     controlEditorLabel, controlSearchTerms, "customize player controls", "reorder player controls",
                     autoRetryLabel, "auto retry", "auto-retry", "automatic retry", "failed stream",
                     "gamepad", "game controller", "skip forward", "skip back", "chapter",
@@ -788,7 +792,7 @@ fun TvSettingsScreen(
                 TvSettingsSection("Playback") {
                     TvSettingsNavigationRow(
                         label = "All playback settings",
-                        detail = "Still watching, seek step, default volume, subtitles, and more.",
+                        detail = stringResource(R.string.playback_check_tv_detail),
                         onClick = { route = TvSettingsRoute.PLAYBACK },
                     )
                     if (controlStore.editable) TvSettingsNavigationRow(

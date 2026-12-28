@@ -1,0 +1,226 @@
+import Combine
+import CryptoKit
+import Foundation
+
+/// A local negative preference. No catalog ID, locator, artwork or credential is saved.
+@MainActor final class RecommendationFeedback: ObservableObject {
+    static let shared = RecommendationFeedback()
+    static let limit = 100
+    private static let prefix = "vortx.local.hiddenRecommendations.v1."
+
+    struct Viewer: Equatable {
+        fileprivate let target: PlaybackMutationTarget
+        fileprivate let stamp: String
+        fileprivate let key: String
+        fileprivate let epoch: UInt64
+    }
+
+    struct Entry: Codable, Identifiable, Equatable {
+        let id: String
+        let name: String
+        let type: String
+    }
+
+    struct Undo {
+        fileprivate let viewer: Viewer
+        fileprivate let before: [Entry]
+        fileprivate let after: [Entry]
+        fileprivate let revision: UInt64
+    }
+
+    struct Mask {
+        fileprivate let ids: Set<String>
+        func allows(type: String, id: String) -> Bool {
+            ids.isEmpty || !ids.contains(RecommendationFeedback.identity(type: type, id: id))
+        }
+        func visible(_ items: [MetaPreview]) -> [MetaPreview] {
+            ids.isEmpty ? items : items.filter { allows(type: $0.type, id: $0.id) }
+        }
+    }
+
+    private struct Document: Codable {
+        let stamp: String
+        let entries: [Entry]
+    }
+
+    @Published private(set) var revision: UInt64 = 0
+    private var epoch: UInt64 = 0
+    private var roster: Set<UUID>?
+    private let defaults: UserDefaults
+    private var installation: (target: PlaybackMutationTarget, stamp: String, key: String)?
+    private var cache: (data: Data, document: Document)?
+    private var observations = Set<AnyCancellable>()
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        // Revoke a menu synchronously even on a round-trip within one render pass.
+        func observe<P: Publisher>(_ values: P) where P.Failure == Never {
+            values.dropFirst().sink { [weak self] _ in self?.invalidate() }.store(in: &observations)
+        }
+        let profiles = ProfileStore.shared
+        struct Member: Equatable {
+            let id: UUID
+            let child: Bool
+            let pin: String?
+            let own: Bool
+        }
+        observe(profiles.$profiles.map {
+            $0.map { Member(id: $0.id, child: $0.isKids, pin: $0.pin, own: $0.usesOwnAccount) }
+        }.removeDuplicates())
+        observe(profiles.$activeID.removeDuplicates())
+        observe(profiles.$pickedThisLaunch)
+        let sync = VortXSyncManager.shared
+        observe(sync.$isSignedIn.removeDuplicates())
+        observe(sync.$nativeOwnAccountResyncUnavailable.removeDuplicates())
+        observe(sync.$accountRestoreState.removeDuplicates())
+        NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
+            .sink { [weak self] _ in self?.invalidate() }.store(in: &observations)
+    }
+
+    /// Remote removals can bypass the on-device delete button. Forget inactive slots too,
+    /// before an identifier can reappear in a later acknowledged roster.
+    func reconcile(retaining profiles: Set<UUID>) {
+        guard profiles.isEmpty || profiles != roster else { return }
+        roster = profiles
+        if case .native(let active?)? = installation?.target, !profiles.contains(active.profileID) { retire() }
+        let live = Set(profiles.map { Self.prefix + $0.uuidString })
+        let stale = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(Self.prefix) && !live.contains($0) }
+        guard !stale.isEmpty else { return }
+        VortXSyncManager.suppressHousekeeping { [defaults] in
+            for key in stale { defaults.removeObject(forKey: key) }
+        }
+        cache = nil
+    }
+
+    func retire() {
+        guard installation != nil else { return }
+        installation = nil
+        invalidate()
+    }
+
+    private func invalidate() {
+        epoch &+= 1
+        cache = nil
+        revision &+= 1
+    }
+
+    /// The immutable slot and the acknowledged binding transaction distinguish replacements
+    /// within the same profile. A re-open of the same durable binding keeps its choices.
+    func install(target: PlaybackMutationTarget, binding: String) {
+        guard case .native(let active?) = target, target.stillOwnsCurrentContext(core: .shared) else { return }
+        let key = Self.prefix + active.profileID.uuidString
+        let stamp = Self.digest(active.credential.namespace + "/" + active.profileID.uuidString + "/" + binding)
+        guard installation?.target != target || installation?.stamp != stamp else { return }
+        installation = (target, stamp, key)
+        if let data = defaults.data(forKey: key), read(data, stamp: stamp) == nil {
+            // A later return to the same slot cannot resurrect a replaced viewer's labels.
+            VortXSyncManager.suppressHousekeeping { [defaults] in defaults.removeObject(forKey: key) }
+        }
+        invalidate()
+    }
+
+    var viewer: Viewer? {
+        let profiles = ProfileStore.shared
+        let sync = VortXSyncManager.shared
+        guard let installation, case .native(let binding?) = installation.target,
+              let profile = profiles.active, profile.id == binding.profileID,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              profile.pin?.isEmpty != false, !profile.isKids, !ProfileStore.activeIsKids(),
+              profiles.nativePreferenceProjectionMatches(installation.target),
+              sync.accountRestoreState != .restoring, sync.accountRestoreState != .failed,
+              !sync.accountReconnectRequired, !sync.nativeOwnAccountResyncUnavailable.contains(profile.id) else { return nil }
+        let recorded = defaults.string(forKey: DevicePlaybackMemory.ownerKey)
+        switch binding.credential.scope {
+        case .account(let id):
+            guard sync.isSignedIn, sync.account?.id == id.uuidString.lowercased(),
+                  recorded == sync.account?.id else { return nil }
+        case .signedOutDevice:
+            guard !sync.isSignedIn, sync.account == nil, recorded == DevicePlaybackMemory.signedOutOwner else { return nil }
+        }
+        return Viewer(target: installation.target, stamp: installation.stamp, key: installation.key, epoch: epoch)
+    }
+
+    private nonisolated static func digest(_ value: String) -> String {
+        Data(SHA256.hash(data: Data(value.utf8))).base64EncodedString()
+    }
+
+    /// IDs are opaque, including case, colons and Unicode byte sequences. Never split or
+    /// coerce an add-on ID, or use the display name to infer that two cards are the same.
+    private nonisolated static func identity(type: String, id: String) -> String {
+        digest(String(type.utf8.count) + ":" + type + id)
+    }
+
+    private static func label(_ input: String) -> String? {
+        let value = input.prefix(512).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let title = String(value.prefix(120))
+        guard !title.isEmpty, title.utf8.count <= 480,
+              title.rangeOfCharacter(from: .controlCharacters) == nil,
+              title.range(of: #"(?i)://|www\.|(?:auth(?:orization)?|token|api[_-]?key|password|secret)\s*[:=]|bearer\s+"#,
+                          options: .regularExpression) == nil else { return nil }
+        return title
+    }
+
+    private func read(_ data: Data, stamp: String) -> Document? {
+        if let cache, cache.data == data, cache.document.stamp == stamp { return cache.document }
+        guard data.count <= 96 * 1024, let doc = try? JSONDecoder().decode(Document.self, from: data),
+              doc.stamp == stamp, doc.entries.count <= Self.limit,
+              Set(doc.entries.map(\.id)).count == doc.entries.count,
+              doc.entries.allSatisfy({ ($0.type == "movie" || $0.type == "series")
+                  && Data(base64Encoded: $0.id)?.count == 32 && Self.label($0.name) == $0.name }) else { return nil }
+        cache = (data, doc)
+        return doc
+    }
+
+    func entries(for owner: Viewer) -> [Entry] {
+        guard viewer == owner, let data = defaults.data(forKey: owner.key) else { return [] }
+        return read(data, stamp: owner.stamp)?.entries ?? []
+    }
+
+    var mask: Mask? {
+        guard let viewer else { return nil }
+        return Mask(ids: Set(entries(for: viewer).map(\.id)))
+    }
+
+    func visible(_ items: [MetaPreview]) -> [MetaPreview] { mask?.visible(items) ?? [] }
+
+    func hide(_ item: MetaPreview, for owner: Viewer) -> Undo? {
+        guard viewer == owner, item.type == "movie" || item.type == "series", !item.id.isEmpty else { return nil }
+        let existing = entries(for: owner)
+        let id = Self.identity(type: item.type, id: item.id)
+        let title = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let placeholder = title.isEmpty || title == item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let name = Self.label(placeholder ? String(localized: "Untitled") + " · " + id.prefix(6) : title) else { return nil }
+        let entry = Entry(id: id, name: name, type: item.type)
+        let next = [entry] + existing.prefix(Self.limit - 1)
+        guard !existing.contains(where: { $0.id == entry.id }), save(next, for: owner) else { return nil }
+        return Undo(viewer: owner, before: existing, after: next, revision: revision)
+    }
+
+    func undo(_ action: Undo) -> Bool {
+        guard action.revision == revision, entries(for: action.viewer) == action.after else { return false }
+        return save(action.before, for: action.viewer)
+    }
+
+    func restore(_ entry: Entry, for owner: Viewer, expectedRevision: UInt64) -> Bool {
+        guard expectedRevision == revision else { return false }
+        let existing = entries(for: owner)
+        guard existing.contains(entry) else { return false }
+        return save(existing.filter { $0.id != entry.id }, for: owner)
+    }
+
+    private func save(_ entries: [Entry], for owner: Viewer) -> Bool {
+        guard viewer == owner, let data = try? JSONEncoder().encode(Document(stamp: owner.stamp, entries: entries)),
+              data.count <= 96 * 1024 else { return false }
+        VortXSyncManager.suppressHousekeeping { [defaults] in
+            if entries.isEmpty { defaults.removeObject(forKey: owner.key) }
+            else { defaults.set(data, forKey: owner.key) }
+        }
+        guard viewer == owner, defaults.data(forKey: owner.key) == (entries.isEmpty ? nil : data) else { return false }
+        cache = nil
+        revision &+= 1
+        #if os(tvOS)
+        TopShelfSnapshotWriter.recommendationsDidChange()
+        #endif
+        return true
+    }
+}

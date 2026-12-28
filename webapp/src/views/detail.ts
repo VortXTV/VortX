@@ -6,6 +6,8 @@ import type { FocusedMovie } from "../lib/focusLookup";
 import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
+import { pickKey } from "../lib/homeChoices";
+import { hiddenRecommendations, pickFailure, pickLabel } from "../lib/hiddenRecommendations";
 import { filmOrder } from "../lib/filmOrder";
 import { rating, relatedTitles, type PlayerBrowse } from "../lib/playerBrowse";
 import { streamSubtitleChoices } from "../lib/streamSubtitles";
@@ -155,6 +157,9 @@ interface DetailState {
   releaseOrder?: boolean;
   similarCurrent?: () => boolean;
   similarReady?: Promise<void>;
+  recommendations?: ReturnType<typeof hiddenRecommendations>;
+  paintSimilar?: () => void;
+  undoPick?: string;
   // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
   // hide are listed too. All three are for this title or episode only and never saved.
   quickFilters: SourceQuickFilters;
@@ -381,6 +386,11 @@ export async function openDetail(
   void loadRatings(meta); // IMDb/RT/TMDB, only when an MDBList key is set; repaints when it lands
   if (!kids && grant) {
     state.similarCurrent = metadataCurrent;
+    state.recommendations = hiddenRecommendations();
+    const off = state.recommendations?.observe(() => {
+      if (state === openedState) openedState.paintSimilar?.();
+    });
+    if (off) state.metadata.signal.addEventListener("abort", off, { once: true });
     state.similarReady = loadSimilar(meta, installed, {
       current: metadataCurrent, owner: grant, signal: openedState.metadata.signal,
     });
@@ -1385,7 +1395,7 @@ function render(focus?: DetailState["renderedFocus"]): void {
   // Every draw replaces the overlay's buttons, so on the TV the remote's place is carried across it.
   const editing = state.renderedSources ? hostEl.querySelector<HTMLInputElement>(".source-query") : null;
   const caret = editing && editing === document.activeElement ? [editing.selectionStart, editing.selectionEnd] : null;
-  const keepFocus = !focus && (tvFocusOn() || focusWishes[0]?.action === "season-chart" ||
+  const keepFocus = !focus && (tvFocusOn() || document.activeElement?.closest?.("[data-similar]") || focusWishes[0]?.action === "season-chart" ||
     (state.episodeChart && document.activeElement?.closest(".episode-chart")) ||
     (state.episodeNavigation?.chartPick && document.activeElement?.matches(".episode[aria-current]")) || (state.episodeChoice &&
     document.activeElement === hostEl.querySelector('[data-action="find-episodes"]')));
@@ -1405,6 +1415,8 @@ function render(focus?: DetailState["renderedFocus"]): void {
   document.title = `${state.meta.name} · VortX`;
   if (isSeries(state.type)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
+  state.paintSimilar?.();
+  hostEl.querySelector<HTMLElement>("[data-similar]")?.addEventListener("keydown", blockHeldActivation);
   const surface = hostEl.querySelector<HTMLElement>(".detail");
   if (surface && state.postersCurrent) bindPosterOwner(surface, state.postersCurrent);
   const poster = filmLink ? Array.from(hostEl.querySelectorAll<HTMLElement>(".film-order .poster"))
@@ -1610,12 +1622,56 @@ function moreLikeThis(guide?: MetaItem[]): string {
   if (!state?.similar.length || !state.similarCurrent?.()) return "";
   const titles = guide && state.meta ? relatedTitles(state.meta, state.similar, guide) : state.similar;
   if (!titles.length) return "";
-  const cards = titles.map((m) => posterCard(m)).join("");
-  return `
-    <section class="rail-section detail-rail" aria-labelledby="rail-more">
-      <div class="rail-head"><h2 class="rail-title" id="rail-more">More Like This</h2></div>
-      <div class="rail" role="list">${cards}</div>
-    </section>`;
+  const owner = state;
+  // A drawer or another tab may change these choices under the player. Refresh this row
+  // alone, leaving the current episode, source list, scroll position and player intact.
+  owner.paintSimilar = () => {
+    const section = hostEl?.querySelector<HTMLElement>("[data-similar]");
+    if (!section || state !== owner) return;
+    const list = owner.similarCurrent?.() && owner.recommendations?.read();
+    if (!list) { section.remove(); return; }
+    const focused = section.contains(document.activeElement) ? document.activeElement : null;
+    const key = focused?.getAttribute("data-dismiss-pick");
+    const href = focused?.getAttribute("href");
+    const undo = list.entries.find(row => row.key === owner.undoPick);
+    if (!undo) owner.undoPick = undefined;
+    const cards = titles.filter(item => !list.has(item));
+    section.hidden = !cards.length && !undo;
+    section.innerHTML = `
+      <div class="rail-head pick-head">
+        <h2 class="rail-title" id="rail-more">More Like This</h2>
+        <span role="status">${undo ? "Hidden from recommendations." : ""}</span>
+        ${undo ? `<button type="button" class="board-unhide" data-action="undo-pick" data-undo-pick aria-label="Undo hiding ${escapeHtml(undo.label)}">Undo</button>` : ""}
+      </div>
+      <div class="rail" role="list">${cards.map(item => `<div class="card-wrap home-pick">${posterCard(item)}
+        <button class="board-unhide" type="button" data-action="hide-pick" data-dismiss-pick="${pickKey(item)}"
+          aria-label="Not interested in ${escapeHtml(pickLabel(item))}">Not interested</button></div>`).join("")}</div>`;
+    const actions = Array.from(section.querySelectorAll<HTMLButtonElement>("[data-dismiss-pick]"));
+    const restore = section.querySelector<HTMLButtonElement>("[data-undo-pick]");
+    function change(event: Event, button: HTMLButtonElement, item?: MetaItem) {
+      event.stopPropagation();
+      if (state !== owner || !button.isConnected || !section?.contains(button) || isPlayerOpen() ||
+          !owner.similarCurrent?.() || !list || (!item && !undo)) return;
+      owner.undoPick = item && pickKey(item);
+      const saved = item ? list.hide(item) : list.undo(undo!.key);
+      if (!saved) {
+        owner.undoPick = undo?.key;
+        owner.paintSimilar?.();
+        const status = section.querySelector<HTMLElement>('[role="status"]');
+        if (status) status.textContent = pickFailure;
+        return;
+      }
+      section.querySelector<HTMLElement>(item ? "[data-undo-pick]" : `[data-dismiss-pick="${undo!.key}"]`)?.focus();
+    }
+    actions.forEach((button, index) => button.addEventListener("click", event => change(event, button, cards[index])));
+    restore?.addEventListener("click", event => change(event, restore));
+    if (focused && !isPlayerOpen()) {
+      const same = href ? Array.from(section.querySelectorAll<HTMLElement>(".poster")).find(a => a.getAttribute("href") === href)
+        : actions.find(button => button.dataset.dismissPick === key);
+      (same ?? restore ?? actions[0] ?? hostEl?.querySelector<HTMLElement>(".hero-actions button"))?.focus({ preventScroll: true });
+    }
+  };
+  return '<section class="rail-section detail-rail" data-similar aria-labelledby="rail-more"></section>';
 }
 
 /** The immersive detail shell: a tall full-bleed backdrop + dual scrim filling the first screen, with
@@ -2812,6 +2868,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
       releaseOrder: owner.releaseOrder, watchedMovies: completedMovieIds,
       watched: videos => completedEpisodeIds(item.id, videos.map(v => v.id).filter(id => !owner.ambiguousEpisodes?.has(id))),
       metadataKey: () => getSettings().tmdbKey ?? "",
+      recommendations: owner.recommendations,
       related: async () => {
         await owner.similarReady;
         return current() && owner.similarCurrent?.() ? owner.similar : [];
