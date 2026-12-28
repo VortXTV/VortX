@@ -4523,7 +4523,7 @@ struct TVPlayerView: View {
         .foregroundStyle(.white)
         .font(.system(size: 20))
         .padding(22)
-        .frame(width: 930)
+        .frame(width: 1400)
         .background(Color.black.opacity(infoReduceTransparency ? 1 : 0.90),
                     in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(.white.opacity(0.24)))
@@ -18029,7 +18029,8 @@ struct TVPlayerView: View {
         var items = [RemoteCatcher.AccessibilityItem(id: "playback.info.close", label: String(localized: "Hide playback info"))]
         guard let sample = playbackInfoSample, sample.owner == PlaybackInfoOwner(playbackInfoPlayer) else { return items }
         for section in sample.sections {
-            let value = section.rows.map { "\($0.label), \($0.value)" }.joined(separator: ". ")
+            let value = (section.rows.map { "\($0.label), \($0.spokenValue)" } + [section.note].compactMap { $0 })
+                .joined(separator: ". ")
             items.append(.init(id: "playback.info.\(section.id)", label: section.title, value: value,
                                traits: .staticText, isEnabled: false))
         }

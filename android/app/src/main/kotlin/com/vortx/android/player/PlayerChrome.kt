@@ -387,6 +387,7 @@ internal fun PlayerChrome(
     onSelectEnginePreference: (PlayerEngineRouter.Override) -> Unit = {},
     /// The guarded snapshot is available only while this mount owns the open Info sheet.
     playbackInfo: () -> List<Pair<String, String>> = { emptyList() },
+    playbackMeters: (@Composable () -> Unit)? = null,
     problem: PlaybackProblemUi? = null,
     serverVideoChoices: List<ServerVideoChoice> = emptyList(),
     serverStereoTrack: () -> PlayerTrack? = { null },
@@ -1956,6 +1957,7 @@ internal fun PlayerChrome(
             )
             ControlSheet.INFO -> CompositionLocalProvider(LocalGlassOpaque provides true) {
                 val rows = playbackInfo()
+                var showMeters by remember(page, scrubOwner) { mutableStateOf(false) }
                 if (problem?.mode == PlaybackProblemUi.Mode.ACTIVE) {
                     val decoder = remember(rows) { problemDecoder(rows) }
                     LaunchedEffect(problem, decoder) { if (decoder != null) problem.tick(decoder) }
@@ -1971,6 +1973,10 @@ internal fun PlayerChrome(
                     title = stringResource(R.string.playback_info_title),
                     options = buildList {
                         add(SheetOption(stringResource(R.string.playback_info_close), false))
+                        if (playbackMeters != null) add(SheetOption(
+                            stringResource(if (showMeters) R.string.playback_meter_stop else R.string.playback_meter_start),
+                            selected = false, dismissOnPick = false, onPick = { showMeters = !showMeters },
+                        ))
                         if (problem != null) add(problemOption(problem))
                         if (server != null && rows.isNotEmpty() && !sourceSwitching) {
                             if (serverVideoChoices.isNotEmpty()) add(review("Video tracks", ControlSheet.QUALITY))
@@ -1980,7 +1986,9 @@ internal fun PlayerChrome(
                                 add(review(sourcesTitle, ControlSheet.SOURCES))
                         }
                     },
-                    accessory = { PlaybackInfoRows(rows, isTvPlayer) },
+                    accessory = {
+                        if (showMeters) playbackMeters?.invoke() else PlaybackInfoRows(rows, isTvPlayer)
+                    },
                     emberAccent = emberAccent,
                     onDismiss = { openSheet = ControlSheet.NONE },
                 )

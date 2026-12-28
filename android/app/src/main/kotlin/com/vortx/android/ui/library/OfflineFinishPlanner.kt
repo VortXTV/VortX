@@ -14,9 +14,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.downloads.OfflineInventory
 import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.engine.NativeCatalogRepository
@@ -42,6 +44,12 @@ internal class OfflinePlanner(
     val failed: Boolean,
     val retry: () -> Unit,
     val select: (FinishWithin) -> Unit,
+    val records: List<DownloadRecord>,
+    val readyOnly: Boolean,
+    val current: () -> Boolean,
+    val sizes: Map<DownloadRecord, Long>,
+    val trip: TripFilter?,
+    val applyTrip: (TripFilter?) -> Unit,
 )
 
 /** Both downloads lists use the same inventory. Neither transfer ticks nor changing a limit
@@ -64,6 +72,8 @@ internal fun rememberOfflinePlanner(
         profiles.active?.id == profile && profiles.active?.isKids == false &&
         !profiles.needsPicker && (!readyOnly || latestViewer())
     var limit by remember(token, prepared, profile, readyOnly) { mutableStateOf(FinishWithin.OFF) }
+    val credentials = DebridKeys.credentialRevision.collectAsStateWithLifecycle().value
+    var trip by remember(token, prepared, profile, readyOnly, credentials) { mutableStateOf<TripFilter?>(null) }
     var retry by remember { mutableStateOf(0) }
     val inventory by key(completed, token, prepared, profile, readyOnly, retry, lifecycle) {
         produceState<Result<OfflineInventory>?>(null) {
@@ -86,6 +96,7 @@ internal fun rememberOfflinePlanner(
     val storage = inventory?.getOrNull()?.takeIf { current() }
     val ready = remember(storage) { storage?.sizes?.keys?.toList().orEmpty() }
     val readyGroups = remember(ready) { DownloadStore.groupedDownloads(ready) }
+    val sizes = storage?.sizes.orEmpty()
     val app = LocalContext.current.applicationContext as? VortXApplication
     val snapshot by key(ready, token, prepared, profile, readyOnly, lifecycle) {
         produceState<FinishTimes<DownloadRecord>?>(null) {
@@ -101,9 +112,19 @@ internal fun rememberOfflinePlanner(
     }
     val times = snapshot?.current().orEmpty()
     val groups = if (readyOnly) readyGroups else remember(records) { DownloadStore.groupedDownloads(records) }
-    val plan = remember(groups, ready, times, limit) { limit.downloads(groups, ready, times) }
+    val plan = remember(groups, ready, times, limit, trip, sizes) {
+        val all = limit.downloads(groups, ready, times)
+        trip?.apply(all, sizes) ?: all
+    }
     return OfflinePlanner(plan, storage, limit, inventory == null, inventory?.isFailure == true,
-        retry = { retry++ }, select = { if (current()) limit = it })
+        retry = { retry++ }, select = { if (current()) { trip = null; limit = it } },
+        records = if (readyOnly) ready else records, readyOnly = readyOnly, current = ::current,
+        sizes = sizes, trip = trip, applyTrip = {
+            if (current() && DebridKeys.credentialRevision.value == credentials) {
+                limit = FinishWithin.OFF
+                trip = it
+            }
+        })
 }
 
 @Composable
@@ -116,9 +137,10 @@ internal fun OfflineControls(planner: OfflinePlanner, tv: Boolean) {
             if (tv) TvFilterChip(retry, false, onClick = planner.retry)
             else Chip(retry, false, onClick = planner.retry)
         }
-    } else if (plan.times.isNotEmpty() || planner.limit != FinishWithin.OFF) {
+    } else if (!planner.checking && (plan.times.isNotEmpty() || planner.limit != FinishWithin.OFF)) {
         FinishWithinControls(planner.limit, plan.matching, plan.unknown, tv, offline = plan, onSelect = planner.select)
     }
+    TripPlannerButton(planner, tv)
 }
 
 @Composable

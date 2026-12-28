@@ -5338,9 +5338,19 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// for an HLS asset, which reports no AVAssetTrack objects), which the fingerprint tolerates and rebuilds.
     func containerFrameRate() -> Double { containerFPS }
 
+    /// A readout cannot latch the first-frame receipt or advance the recovery state.
+    private var meterPositionSettled: Bool {
+        recoveryPinnedSourceSeconds == nil && !seekEndBoundary.isPending &&
+            !nativeStartupClock.isSeekPending(generation: itemGeneration)
+    }
+
     /// Current-item evidence is available even for local assets with no access log.
     func playbackStats() -> [(String, String)] {
-        guard activeLoadToken != nil, let item, player.currentItem === item,
+        playbackStats(readMeter: nil)
+    }
+
+    func playbackStats(readMeter: ((PlaybackMeterInput) -> Void)?) -> [(String, String)] {
+        guard let owner = activeLoadToken, let item, player.currentItem === item,
               nativeMediaAdmission?() != false else { return [] }
         var rows = [("Player", "AVPlayer")]
         func add(_ name: String, _ value: String?) {
@@ -5388,16 +5398,33 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
         let events = item.accessLog()?.events ?? []
         add("Indicated bitrate", PlaybackInfo.bitrate(events.last?.indicatedBitrate))
-        add("Transfer rate", PlaybackInfo.bitrate(events.last?.observedBitrate))
-        if let count = AVPlaybackInfo.sum(events.map(\.numberOfDroppedVideoFrames)) { add("Dropped", "\(count) total") }
+        if readMeter == nil { add("Transfer rate", PlaybackInfo.bitrate(events.last?.observedBitrate)) }
+        let dropped = AVPlaybackInfo.sum(events.map(\.numberOfDroppedVideoFrames))
+        if let dropped { add("Dropped", "\(dropped) total") }
         if let count = AVPlaybackInfo.sum(events.map(\.numberOfStalls)) { add("Stalls", String(count)) }
-        let ahead = AVPlaybackInfo.bufferAhead(at: item.currentTime().seconds, ranges: item.loadedTimeRanges.map {
+        let now = item.currentTime().seconds
+        let ranges = item.loadedTimeRanges.map {
             let range = $0.timeRangeValue
             return (range.start.seconds, range.end.seconds)
-        })
-        add("Buffer", PlaybackInfo.buffer(ahead))
+        }
+        if let readMeter {
+            if meterPositionSettled, pendingRequestedSourcePositionSeconds == nil {
+                let span = PlaybackMeterInput.bounds(at: now, ranges: ranges)
+                let sourceSpan = span.flatMap { range -> ClosedRange<Double>? in
+                    let start = range.lowerBound + remuxTimelineOrigin, end = range.upperBound + remuxTimelineOrigin
+                    return start.isFinite && end.isFinite && start < end ? start...end : nil
+                }
+                readMeter(.init(path: isRemuxMounted ? .remux : .direct, revision: seekRequestGeneration,
+                                running: playbackRequested, ahead: span.map { $0.upperBound - now }, cached: sourceSpan,
+                                bytes: PlaybackMeterInput.totalBytes(events.map(\.numberOfBytesTransferred)), dropped: dropped,
+                                activeTransferMbps: events.last.map { $0.observedBitrate / 1e6 }))
+            }
+        } else {
+            add("Buffer", PlaybackInfo.buffer(AVPlaybackInfo.bufferAhead(at: now, ranges: ranges)))
+        }
         if player.rate.isFinite, player.rate > 0, player.rate != 1 { add("Speed", "\(player.rate.formatted())×") }
         if player.isExternalPlaybackActive { add("Output route", String(localized: "External playback")) }
+        guard owner == activeLoadToken, player.currentItem === item, nativeMediaAdmission?() != false else { return [] }
         return rows
     }
 

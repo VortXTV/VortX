@@ -1,4 +1,5 @@
 import type Hls from "hls.js";
+import { transferSpeed } from "./playbackMeters";
 import type { LiveGuideProgramme } from "./liveGuide";
 import { LiveReader, LiveRing, parseLive, recordingAddress, recordingLoader, replayPlaylist, type RecordingWindow } from "./liveRecording";
 import { recordingId, type recordingOwner, RecordingStore, type Capture } from "./liveRecordingStore";
@@ -20,7 +21,7 @@ const button = (value: string, text: string) =>
 /** One mounted player, one writer. The network reader replaces ordinary HLS
  * loading only after consent. The same player then reads just the rolling window. */
 export function mountLiveRecorder(video: HTMLVideoElement, engine: Hls, source: RecordingSource,
-  changed: (badge: string, message?: string) => void) {
+  changed: (badge: string, message?: string) => void, showRate?: (label: string) => void) {
   const { url, station } = source;
   const owner = source.owner;
   const config = engine.config;
@@ -31,7 +32,7 @@ export function mountLiveRecorder(video: HTMLVideoElement, engine: Hls, source: 
   let session: ReturnType<typeof begin> | undefined;
   function begin() {
     return { gate: new AbortController(), approvedAt: Date.now(), ring: new LiveRing(1800, cap * 1024 * 1024),
-      timer: 0, check: 0, lease: 0, starting: true, store: undefined as RecordingStore | undefined,
+      timer: 0, check: 0, lease: 0, starting: true, loadLabel: "", store: undefined as RecordingStore | undefined,
       saving: undefined as Saving | undefined, completed: new Set<string>(), conflict: false,
       loader: undefined as typeof config.loader | undefined, picture: video.src, previous: "", attachingUntil: 0, target: 0 };
   }
@@ -127,9 +128,12 @@ export function mountLiveRecorder(video: HTMLVideoElement, engine: Hls, source: 
       restore = true;
       const poll = async () => {
         try {
-          const target = await reader.poll(async (part, duration) => {
+          const target = await reader.poll(async (part, duration, loadMs) => {
             if (!live()) throw new Error("Playback changed");
             run.ring.push(part);
+            const rate = transferSpeed(part.data.length, loadMs);
+            run.loadLabel = rate ? "Last segment · " + rate : "";
+            showRate?.(run.loadLabel);
             if (shelf.rules.length) shelf = await store.list();
             if (!live() || !permitted(part)) throw new Error("Playback changed");
             const list = source.programmes(run.approvedAt), now = Date.now();
@@ -196,6 +200,7 @@ export function mountLiveRecorder(video: HTMLVideoElement, engine: Hls, source: 
     if (run.starting) return button("stop", "Cancel time shift");
     const span = run.ring.seconds < 60 ? Math.round(run.ring.seconds) + " sec" : Math.floor(run.ring.seconds / 60) + " min";
     return '<div class="pl-menu-h">Time shift · ' + span + ' buffered</div>' +
+      '<div class="pl-menu-detail pl-segment-rate" aria-live="off">' + run.loadLabel + '</div>' +
       button("pause", video.paused ? "Resume" : "Pause live TV") + button("back", "Rewind 30 seconds") +
       button("forward", "Forward 30 seconds") + button("edge", "Return to live") +
       (run.saving ? button("save", "Stop recording") : button("record", "Record from now")) +

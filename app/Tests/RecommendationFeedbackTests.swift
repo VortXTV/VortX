@@ -203,12 +203,18 @@ enum LiveRecordingStorage {
         let groupB = layoutB + ".groups"
         let alternatives = layoutB + ".alternatives.station." + digest
         let unrelated = layoutB + ".other"
+        let tripA = "vortx.local.downloadTrips.v1." + a.uuidString + "." + store.viewer!.stamp
+        let tripB = "vortx.local.downloadTrips.v1." + b.uuidString + ".retired"
+        defaults.set("one", forKey: tripA)
+        defaults.set("two", forKey: tripB)
         let guideA = "vortx.live.layout." + a.uuidString + "." + store.viewer!.stamp + ".guide"
         let guideB = "vortx.live.layout." + b.uuidString + ".second.guide"
         for key in [layout, group, guideA, guideB, layoutB, groupB, alternatives, unrelated] {
             defaults.set("keep", forKey: key)
         }
         store.removeDeleted([b.uuidString])
+        guard defaults.string(forKey: tripB) == nil && defaults.string(forKey: tripA) == "one"
+        else { print("FAIL deleted viewer retained trip consent"); exit(1) }
         guard defaults.string(forKey: guideB) == nil && defaults.string(forKey: guideA) == "keep" &&
                 defaults.string(forKey: layout) == "keep" else { print("FAIL explicit deletion of secondary guide"); exit(1) }
         guard [layoutB, groupB].allSatisfy({ defaults.string(forKey: $0) == nil }) &&
@@ -262,6 +268,7 @@ enum LiveRecordingStorage {
         install(a, account)
         precondition(store.entries(for: store.viewer!).isEmpty)
         precondition(!store.postPlayEnabled(for: store.viewer!))
+        precondition(defaults.string(forKey: tripA) == nil)
         precondition(defaults.string(forKey: guideA) == nil && defaults.string(forKey: layout) == "keep" &&
                      defaults.string(forKey: group) == "keep")
         print("PASS guide deletion, remote roster removal and binding replacement preserve independent layout")

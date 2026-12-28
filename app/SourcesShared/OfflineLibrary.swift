@@ -56,7 +56,9 @@ struct OfflineViewer: Hashable {
     // Older copies of unknown origin remain exclusively in the existing Downloads manager.
     func includes(_ row: DownloadRecord) -> Bool {
         guard case .native(let member?) = target, row.state == .completed,
-              row.ownerUnknown != true, row.heldForOwner != true,
+              row.ownerUnknown != true, row.heldForOwner != true, row.diskRemoval == nil,
+              row.originProfileID == nil || row.originProfileID == member.profileID,
+              row.originViewerStamp == nil || row.originViewerStamp == viewer.stamp,
               row.peerProfileID == nil || row.peerProfileID == member.profileID else { return false }
         switch member.credential.scope {
         case .account(let account):
@@ -138,15 +140,41 @@ extension ServerSavedOriginal {
 
     func copies(for viewer: OfflineViewer) -> [ServerSavedOriginal] {
         guard viewer.currentlyAdmitted, let archive = try? storage.scope(viewer.slot) else { return [] }
-        return archive.copies(viewer: viewer.key).filter(\.validPlayingCopy)
+        return archive.copies(viewer: viewer.key).filter { $0.validPlayingCopy && $0.offlineRemoved != true }
     }
 
     func open(_ copy: ServerSavedOriginal, viewer: OfflineViewer) -> URL? {
-        guard viewer.currentlyAdmitted, copy.viewer == viewer.key, copy.validPlayingCopy,
+        guard viewer.currentlyAdmitted, copy.viewer == viewer.key, copy.validPlayingCopy, copy.offlineRemoved != true,
               let archive = try? storage.scope(viewer.slot),
               let (accepted, url) = archive.playback(id: copy.id, viewer: viewer.key),
               accepted == copy, viewer.currentlyAdmitted else { return nil }
         return url
+    }
+
+    func reviewedCopies(for viewer: OfflineViewer) -> [ServerSavedOriginal] {
+        guard viewer.currentlyAdmitted, let archive = try? storage.scope(viewer.slot) else { return [] }
+        return archive.playerReceipts(viewer: viewer.key).filter(\.validPlayingCopy)
+    }
+
+    func reviewedFile(_ copy: ServerSavedOriginal, viewer: OfflineViewer) -> (file: URL, intact: Bool)? {
+        guard viewer.currentlyAdmitted, copy.viewer == viewer.key, copy.validPlayingCopy,
+              let archive = try? storage.scope(viewer.slot) else { return nil }
+        return archive.playerFile(copy, viewer: viewer.key)
+    }
+
+    func changeReviewedCopy(_ copy: ServerSavedOriginal, viewer: OfflineViewer,
+                            action: ServerOriginalArchive.PlayerChange) throws {
+        guard !CoreBridge.shared.playerActive, !FullscreenPlaybackGate.shared.playerActive,
+              active?.id != copy.id, reviewedFile(copy, viewer: viewer) != nil else { throw ServerOriginalFailure.changed }
+        if action == .restore {
+            guard !copies(for: viewer).contains(where: { $0.library == copy.library && $0.video == copy.video })
+            else { throw ServerOriginalFailure.changed }
+        }
+        let archive = try storage.scope(viewer.slot)
+        guard viewer.currentlyAdmitted else { throw ServerOriginalFailure.changed }
+        try archive.changePlayerFile(copy, viewer: viewer.key, action: action)
+        last = nil
+        revision = UUID()
     }
 
     func remove(_ copy: ServerSavedOriginal, viewer: OfflineViewer) -> Bool {

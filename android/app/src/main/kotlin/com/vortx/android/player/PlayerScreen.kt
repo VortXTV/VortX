@@ -795,6 +795,11 @@ fun PlayerScreen(
         if (partyFollower()) playbackIntent.userPause()
         val original = originalPlaybackOwner
         val smbPlayback = currentPlayable.playbackLease as? com.vortx.android.network.NetworkShareSmbRelay.Playback
+        val downloadId = currentPlayable.downloadedPlaybackAdmission?.recordId
+        if (downloadId != null && !resourceReleaseGate.retainDownload(downloadId)) {
+            retirePlayer()
+            return@LaunchedEffect
+        }
         val needsDownloadAdmission = currentPlayable.downloadedPlaybackAdmission != null && !downloadedFileMounted
         fun downloadAdmissionCurrent() =
             isActive && currentPlayable.privateSession?.alive != false && smbPlayback?.isCurrent() != false &&
@@ -4925,6 +4930,21 @@ fun PlayerScreen(
                     playbackInfoActive() && sourceSwitchState.playable === currentPlayable &&
                         playerState.matchesPlaybackInfo(engine.state.value) &&
                         lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                }
+            },
+            playbackMeters = {
+                val revision = readRevision()
+                val display = diagnosticsView.display
+                val mode = display?.takeIf { it.isValid }?.mode?.modeId
+                key(engine, playbackSessionKey, serverRead, playerState.seekLoad, revision, soundRoute,
+                    display, mode, speed, hardwareDecoding, audioOutputMode, playerState.metadata,
+                    playerState.audioTracks, playerState.subtitleTracks) {
+                    PlaybackMeterPanel(engine as? PlaybackMeterSource, isTvPlayer) {
+                        revision != null && revision == readRevision() && soundRoute == routeChangedAtMs &&
+                            playbackInfoActive() && sourceSwitchState.playable === currentPlayable &&
+                            currentPlayable.providerIsCurrent() && playerState.matchesPlaybackInfo(engine.state.value) &&
+                            display === diagnosticsView.display && mode == display?.takeIf { it.isValid }?.mode?.modeId
+                    }
                 }
             },
             serverVideoChoices = serverVideoChoices,

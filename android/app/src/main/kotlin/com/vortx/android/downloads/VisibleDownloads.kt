@@ -54,7 +54,8 @@ private fun currentDownloadRows(allTitles: Boolean): List<DownloadRecord>? {
     val rows by DownloadStore.records.collectAsStateWithLifecycle()
     // A restarted process has no player grant. Recover the exact adult binding through
     // the same local account read used by the mounted player, never through a saved ID.
-    if (rows.any { it.remoteURL == OfflineSource.MARKER }) {
+    val removed by DownloadStore.removed.collectAsStateWithLifecycle()
+    if (rows.any { it.remoteURL == OfflineSource.MARKER } || removed.any { it.row.remoteURL == OfflineSource.MARKER }) {
         val app = context.applicationContext as? VortXApplication
         val adult = TrackViewer.current(app)
         val proof = if (app != null && adult != null) rememberPlayerAuthority(app, adult) else null

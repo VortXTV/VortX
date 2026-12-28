@@ -82,6 +82,7 @@ struct DetailView: View {
     /// series / any miss, which hides the row. `collectionKey` de-dupes the fetch per imdb id.
     @State private var collection: TMDBClient.CollectionResult?
     @State private var collectionKey: String?
+    @State private var tripCollection: (viewer: DownloadTripViewer, films: [DownloadTripList.Film])?
     /// The current movie's RELEASE-order neighbors inside its TMDB collection (previous/next by
     /// release date — explicitly NOT narrative order), from the SAME keyed/fenced fetch as
     /// `collection`. Movies only; nil hides the rail. Reset with the collection on a title change.
@@ -403,6 +404,7 @@ struct DetailView: View {
             castMembers = []; creditsKey = nil  // new title: reset the cast rail before refetching (H16)
             collection = nil; collectionKey = nil   // new title: drop the old franchise rail before refetching
             collectionNeighbors = nil   // ditto: drop the old release-order neighbors
+            tripCollection = nil
             if effectiveType != "series" { loadMovieStreamsIfNeeded() }
             loadCredits()
             loadCollection()
@@ -772,6 +774,8 @@ struct DetailView: View {
     private func loadCollection() {
         guard effectiveType != "series", let imdb = ratingsImdbID, collectionKey != imdb else { return }
         collectionKey = imdb
+        tripCollection = nil
+        let tripViewer = DownloadTripViewer.current
         let requestedType = effectiveType
         let request = LibraryFranchises.shared.begin(id: id, type: requestedType, imdb: imdb)
         let postPlay = PostPlayCatalog.capture(id: metaRequestID, type: requestedType)
@@ -784,6 +788,10 @@ struct DetailView: View {
                         LibraryFranchises.shared.finish(request, fact: result?.libraryFranchise)
                         if let result, result.libraryFranchise?.identifies(request.id) == true {
                             postPlay?.setOrder(result.releasedParts, imdb: imdb, tmdb: result.currentTMDBID)
+                            if let tripViewer, tripViewer.isCurrent, let fact = result.libraryFranchise {
+                                let films = result.releasedParts.compactMap { DownloadTripList.Film($0, franchise: fact) }
+                                tripCollection = (tripViewer, films)
+                            }
                         }
                     } else {
                         LibraryFranchises.shared.discard(request)
@@ -975,6 +983,10 @@ struct DetailView: View {
         } else if let collection, collection.parts.count > 1 {
             VStack(alignment: .leading, spacing: Theme.Space.md) {
                 RailHeader(eyebrow: "Collection", title: TMDBClient.collectionRowTitle(collection.name))
+                if let plan = tripCollection, plan.viewer.isCurrent, !plan.films.isEmpty {
+                    DownloadTripLink(list: .collection(plan.films))
+                        .padding(.horizontal, Theme.Space.screenEdge)
+                }
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                         ForEach(collection.parts) { item in
@@ -2639,6 +2651,9 @@ struct CoreSeasonedEpisodes: View {
                 WholeEpisodeControls(page: page, core: core, reveal: $revealAllEpisodes, begin: noteEpisodeInteraction)
                     .padding(.horizontal, Theme.Space.screenEdge)
                     .focusSection()
+                DownloadTripLink(list: .series(meta, omit: page.index.hidden.union(page.index.omitted)))
+                    .padding(.horizontal, Theme.Space.screenEdge)
+                    .focusSection()
             }
             if episodeLabelFailed {
                 Text("Couldn’t save the label. Check the episode or clear old labels in Settings.")
@@ -3865,6 +3880,7 @@ struct CoreStreamList: View {
     // affordances (Download / Downloading / Downloaded) the same way iOS does. Device-local only; nothing
     // here syncs or touches the account library.
     @ObservedObject private var downloads = DownloadStore.shared
+    @ObservedObject private var downloadSettings = DownloadTripSettings.shared
     @State private var downloadLaunchID: UUID?
     /// Once the user has confirmed (and dismissed) the storage-eviction warning the first time, never show
     /// it again. Per device (a plain @AppStorage bool), not synced.
@@ -4420,19 +4436,23 @@ struct CoreStreamList: View {
                         secondaryAction
                     }
                     if let titleShareURL { TVTitleShareChip(url: titleShareURL).id(titleShareURL) }
-                    if actionRows.showsDownload, let best {
-                        let candidate = best.mediaServerPlaybackURL == nil ? best :
-                            StreamRanking.rankedCandidates(groups, continuity: remembered, pin: sourcePin,
-                                                           debridCachedHashes: debridCache.cachedHashes)
-                                .first { $0.mediaServerPlaybackURL == nil }
-                        if let best = candidate {
+                    if actionRows.showsDownload, best != nil, let meta {
+                        let choices = downloadSettings.candidates(groups, meta: meta, continuity: remembered,
+                            pin: sourcePin, cached: debridCache.cachedHashes)
+                        if let candidate = choices.first {
                             downloadChip(ready: watchReady) {
                                 let owner = sourcesOwner
-                                guard owner.ownsDevice else { return }
-                                requestDownload { Task { await downloadBest(best, owner: owner) } }
+                                guard owner.ownsDevice, owner.isCurrent else { return }
+                                requestDownload {
+                                    guard owner.ownsDevice, owner.isCurrent, self.meta == meta,
+                                          downloadSettings.candidates(groups, meta: meta, continuity: remembered,
+                                              pin: sourcePin, cached: debridCache.cachedHashes).first == candidate
+                                    else { return }
+                                    Task { await downloadBest(candidate, owner: owner) }
+                                }
                             }
                         } else {
-                            Text("Server download permission could not be verified.")
+                            Text("No available source meets your download quality or permissions.")
                                 .font(Theme.Typography.label).vortxSourceCaption()
                         }
                     }
@@ -4797,7 +4817,7 @@ struct CoreStreamList: View {
     /// `playableURL`) and hands the SAME `PlaybackMeta` this list carries to `DownloadManager`. Device-local
     /// only; writes nothing to the account / libraryItem docs. No-op without a `meta` or a playable URL.
     @MainActor private func downloadBest(_ best: CoreStream, owner: NativeDownloadOwner) async {
-        guard downloads.permitsLibrary, owner.allows(best) else { return }
+        guard downloads.permitsLibrary, owner.isCurrent, owner.allows(best) else { return }
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
@@ -4812,14 +4832,15 @@ struct CoreStreamList: View {
                 for: best, episode: hint, providerEvidence: evidence, permitsProviderCreate: true)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration
-            ), owner.allows(best) else { ref?.nativeUsenetLease?.close(); return }
+            ), owner.isCurrent, owner.allows(best) else { ref?.nativeUsenetLease?.close(); return }
         }
         guard ref != nil || evidence == nil else { return }
         guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: best.isUsenet, resolvedURL: ref?.url,
             fallbackURL: best.playableURL(isEpisode: episodeStreamId != nil)
-        ) else { return }
-        guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
+        ), targetIsCurrent(videoID: targetVideoID, generation: targetGeneration),
+           DownloadSourcePolicy.permits(best, episode: hint, minimum: downloadSettings.minimum(for: pm), resolved: url)
+        else { ref?.nativeUsenetLease?.close(); return }
         let record = await DownloadManager.shared.download(stream: best, meta: pm, resolvedURL: url,
                                         sourceName: best.name, qualityText: StreamRanking.signature(best),
                                         nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner,

@@ -1,5 +1,6 @@
 import { mountHistoryStats, statsMount } from "./historyStats";
 import { offlineSupported } from "../lib/offlineStorage";
+import { mountWatchTrip } from "./tripReview";
 import { bindMovieWatchBadges } from "./movieWatchBadges";
 import { bindPosterOwner, capturePosterViewer } from "../lib/posterOwner";
 import {
@@ -199,11 +200,14 @@ export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: M
     </section>`;
   }).join("");
   const note = native ? `<p>Account Watchlist changes sync automatically and stay queued offline. Save keeps a separate browser-local bookmark; native Account Library membership is managed in VortX.</p>` : "";
+  const trip = viewer && hasTitles ? '<section data-library-trip aria-label="Trip planning"></section>' : "";
   const mixSection = '<section class="rail-section" id="series-mixes" aria-labelledby="mix-title" hidden></section>';
   const offline = offlineSupported() ? '<div><a class="chip" href="#/offline">Offline</a></div>' : "";
-  host.innerHTML = `<div class="board">${offline}${viewer ? statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
+  host.innerHTML = `<div class="board">${offline}${viewer ? statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${trip}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, capturePosterViewer());
+  const planner = board?.querySelector<HTMLElement>("[data-library-trip]");
+  if (planner && viewer) mountWatchTrip(planner, lifetime.signal, () => !!viewer.current());
   const identity = viewer?.current()?.identity;
   if (board && identity?.[1]) {
     const archive = openWatchHistory(identity[1], identity[2] ?? undefined, () => board.isConnected && !lifetime.signal.aborted);

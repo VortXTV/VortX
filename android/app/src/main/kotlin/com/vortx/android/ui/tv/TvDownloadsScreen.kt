@@ -22,6 +22,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.DownloadRemovalButton
+import com.vortx.android.ui.components.DownloadStorageButton
 import com.vortx.android.ui.components.activeDownloadLine
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -81,7 +83,7 @@ import kotlinx.coroutines.launch
 /// this screen plays, pauses, resumes, or deletes moves the same on-disk file and the same local row the phone
 /// would. It renders the same [DownloadStore.groupedDownloads] folders (a series is one folder of episodes; a
 /// movie is a standalone row) with the same per-state action set (Play a finished item, Pause an in-flight one,
-/// Resume a paused or failed one, Delete anything).
+/// Resume a paused or failed one, Remove a stopped item).
 ///
 /// The index stays on this device. A saved player file or server original also requires
 /// its viewer grant, even after a restart.
@@ -123,6 +125,7 @@ fun TvDownloadsScreen(
                 Text(if (offline) stringResource(R.string.offline_title) else "Downloads", style = VortXTheme.type.screenTitle)
                 if (!offline && library != null) OfflineButton(stringResource(R.string.offline_title), true) { offline = true }
                 Spacer(Modifier.weight(1f))
+                if (library != null) DownloadStorageButton(tv = true)
                 // Ad-hoc "Play a link": the couch entry to play a direct/debrid stream URL pasted from a phone.
                 TvFilterChip(label = "Play a link", selected = false, onClick = {
                     playGeneration++
@@ -139,6 +142,9 @@ fun TvDownloadsScreen(
                 OfflineHome(planner, true, { !showLinkSheet && offline }, openPublic, privatePlay,
                     manage = { offline = false }, modifier = Modifier.padding(horizontal = TvDimens.edge))
             } else if (records.isEmpty()) {
+                Column(Modifier.padding(horizontal = TvDimens.edge)) {
+                    com.vortx.android.ui.library.TripPlannerButton(planner, tv = true)
+                }
                 TvEmpty("Titles you download for offline viewing appear here.")
             } else {
                 LazyColumn(
@@ -420,11 +426,7 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                 DownloadReplacementAction(record, tv = true)
                 if (record.remoteURL == com.vortx.android.downloads.OfflineSource.MARKER) {
                     OfflineDeleteAction(record, record.displayTitle, tv = true)
-                } else TvFilterChip(
-                    label = "Delete",
-                    selected = false,
-                    onClick = { DownloadManager.cancel(record.id) },
-                )
+                } else DownloadRemovalButton(record, tv = true)
             }
         }
     }

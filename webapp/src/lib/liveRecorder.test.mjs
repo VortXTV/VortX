@@ -159,3 +159,13 @@ test("a stale owner cannot continue playing a cached, formerly authorised window
   assert.equal(ui.video.paused, true);
   assert.ok(ui.closed);
 });
+
+test("time shift shows the last actual media download in MB/s, never local replay speed",async t=>{
+  const ui=await setup(t);
+  await ui.recorder.act("enable");await ui.recorder.act("approve");
+  assert.doesNotMatch(ui.recorder.menu(), /MB\/s/);
+  await ui.calls[0]({seq:4,duration:4,data:new Uint8Array(1000000)},4,500);
+  assert.match(ui.recorder.menu(), /Last segment · 2.00 MB\/s/);
+  await ui.recorder.act("stop");
+  assert.doesNotMatch(ui.recorder.menu(), /MB\/s/);
+});

@@ -114,8 +114,8 @@ struct UnknownDurationHeading: View {
     }
 }
 
-private func watchTimeLabel(_ milliseconds: UInt64) -> String {
-    let minutes = Int64((milliseconds - 1) / 60_000 + 1)
+func watchTimeLabel(_ milliseconds: UInt64) -> String {
+    let minutes = milliseconds == 0 ? 0 : Int64((milliseconds - 1) / 60_000 + 1)
     return Duration.seconds(minutes * 60).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated))
 }
 
@@ -126,6 +126,11 @@ struct DownloadTimeSummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            if offline.playableMS > 0 {
+                Text("Playable offline · \(watchTimeLabel(offline.playableMS))")
+                    .font(Theme.Typography.cardTitle)
+                    .foregroundStyle(Theme.Palette.textPrimary)
+            }
             if offline.knownMS > 0 {
                 Text("Known time left across all ready downloads · \(watchTimeLabel(offline.knownMS))")
                     .font(Theme.Typography.body)

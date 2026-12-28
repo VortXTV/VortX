@@ -545,6 +545,10 @@ class ProfileStore private constructor(context: Context) {
             next.filter { it.id in adults }, ::keychainAccount)
         com.vortx.android.player.retainSceneCare(file, account.id, adults)
         com.vortx.android.downloads.retainOfflineOwners(file, account.id, account.generation, adults)
+        com.vortx.android.ui.library.retainTripRules(file, account.id, next.filter { it.id in adults }.map {
+            com.vortx.android.downloads.DownloadViewer.create(account.id, account.generation, it.id,
+                keychainAccount(it), activeUsesEngineHistory)
+        })
         com.vortx.android.player.retainCaptionLooks(file, appContext.noBackupFilesDir, account.id,
             next.mapTo(hashSetOf()) { it.id } - deletedProfileIDs,
             next.filter { it.id in adults }.associate { it.id to keychainAccount(it) })
@@ -552,6 +556,7 @@ class ProfileStore private constructor(context: Context) {
             if (id !in liveSlots) com.vortx.android.player.forgetSavedSoundPreset(file, id, account.id)
             com.vortx.android.player.forgetCaptionLooks(file, id, account.id, appContext.noBackupFilesDir,
                 personalOnly = next.any { it.id == id } && id !in deletedProfileIDs)
+            com.vortx.android.ui.library.forgetTripRules(file, account.id, id)
             com.vortx.android.player.subtitles.SeasonCaptionStore.removeViewer(appContext.noBackupFilesDir, account.id, id)
         }
     }

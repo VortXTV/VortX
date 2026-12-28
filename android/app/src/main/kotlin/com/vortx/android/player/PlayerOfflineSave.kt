@@ -1,5 +1,6 @@
 package com.vortx.android.player
 
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -36,6 +37,7 @@ import com.vortx.android.model.Episode
 import com.vortx.android.sources.TrackViewer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -75,7 +77,7 @@ private fun mountedOfflineSave(
     val scope = rememberCoroutineScope()
     var running by remember { mutableStateOf<OfflineTransfer?>(null) }
     var notice by remember { mutableStateOf<Int?>(null) }
-    var progress by remember { mutableStateOf<String?>(null) }
+    var progress by remember { mutableStateOf<OfflineWriteProgress?>(null) }
     DisposableEffect(Unit) {
         onDispose { running?.cancel() }
     }
@@ -83,7 +85,7 @@ private fun mountedOfflineSave(
     val page = sheet.page
     val active = running
     if (active != null) return SheetOption(stringResource(R.string.offline_stop), false,
-        detail = progress ?: stringResource(R.string.offline_starting), dismissOnPick = false, onPick = {
+        detail = offlineWriteLabel(progress, active), dismissOnPick = false, onPick = {
             if (running === active && sheet.page === page) active.cancel()
         })
     val ready = frame.hasPlaybackReceipt()
@@ -108,8 +110,8 @@ private fun mountedOfflineSave(
                     val access = OfflineOwner.capture(captionFile(context), authority, viewer.profileId, create = true)
                         ?: return@withContext OfflineSaveResult.FAILED
                     DownloadManager.saveFromPlayer(transfer, access, { isActive && current() }) { bytes, total ->
-                        progress = context.getString(R.string.offline_progress,
-                            DownloadStore.formatBytes(bytes), DownloadStore.formatBytes(total))
+                        if (isActive && !transfer.cancelled && running === transfer && current() && access.current())
+                            progress = offlineWrite(progress, bytes, total, SystemClock.elapsedRealtime())
                     }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
@@ -156,4 +158,34 @@ private fun mountedOfflineSave(
     return SheetOption(stringResource(R.string.offline_save), false,
         detail = stringResource(notice ?: R.string.offline_offer), dismissOnPick = false,
         onPick = { if (sheet.page === page && current() && ownsPlayer() && running == null) confirm = true })
+}
+
+private data class OfflineWriteProgress(val bytes: Long, val total: Long, val atMs: Long, val speed: Double?) {
+    fun liveSpeed(now: Long): Double? = speed?.takeIf { now >= atMs && now - atMs < 3000L }
+}
+
+// These successful staged writes arrive at byte thresholds, which can be many seconds apart.
+private fun offlineWrite(previous: OfflineWriteProgress?, bytes: Long, total: Long, atMs: Long): OfflineWriteProgress {
+    val speed = previous?.takeIf {
+        it.total == total && bytes > it.bytes && bytes <= total && atMs > it.atMs
+    }?.let { (bytes - it.bytes) / (atMs - it.atMs).toDouble() / 1000.0 }
+    return OfflineWriteProgress(bytes, total, atMs, speed)
+}
+
+@Composable
+private fun offlineWriteLabel(update: OfflineWriteProgress?, active: OfflineTransfer): String {
+    if (update == null) return stringResource(R.string.offline_starting)
+    val saved = stringResource(R.string.offline_progress,
+        DownloadStore.formatBytes(update.bytes), DownloadStore.formatBytes(update.total))
+    if (active.cancelled) return saved
+    val speed = update.liveSpeed(SystemClock.elapsedRealtime()) ?: return saved
+    var expired by remember(update) { mutableStateOf(false) }
+    if (expired) return saved
+    LaunchedEffect(update) {
+        delay((3000L - (SystemClock.elapsedRealtime() - update.atMs)).coerceAtLeast(0L))
+        expired = true
+    }
+    val rate = if (speed < .01) stringResource(R.string.playback_meter_small)
+        else stringResource(R.string.playback_meter_number, speed)
+    return saved + " · " + stringResource(R.string.playback_meter_write, rate)
 }

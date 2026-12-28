@@ -104,10 +104,9 @@ import Foundation
                      && P.meetsFloor(resolution: 0, floor: 0),
                      "the floor is the chosen resolution or better; no recorded resolution means no floor")
         let paths = ["app/SourcesTV/TVPlayerView.swift", "app/SourcesiOS/iOSDetailView.swift", "app/SourcesiOS/iOSBatchDownloadCoordinator.swift", "app/SourcesiOS/iOSRootView.swift"]
-        for path in paths {
+        for path in paths where !path.contains("BatchDownload") {
             let source = try String(contentsOfFile: path, encoding: .utf8)
-            let minimum = path.contains("BatchDownload") ? 2 : 3
-            precondition(source.components(separatedBy: "preserveChosenRelease: true").count >= minimum,
+            precondition(source.components(separatedBy: "preserveChosenRelease: true").count >= 3,
                          "both advance/preload or winner/fallback paths must preserve choice: \(path)")
         }
         let detail = try String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
@@ -189,8 +188,15 @@ import Foundation
                      "the next-episode preparer and the tvOS episode panel keep the watched source class")
         let batch = try String(contentsOfFile: paths[2], encoding: .utf8)
         precondition(!batch.contains("keepInstantSource"), "downloads are not binge picks")
-        precondition(batch.contains("sticky: job.sticky"))
-        precondition(batch.contains("let index = candidates.firstIndex(where: { job.downloadOwner.allows($0) })")
+        let policy = try String(contentsOfFile: "app/SourcesShared/DownloadSourcePolicy.swift", encoding: .utf8)
+        precondition(batch.contains("let candidates = DownloadSourcePolicy.ranked(groups, continuity: job.continuity")
+                     && batch.contains("sticky: job.sticky")
+                     && policy.contains("sticky: sticky,")
+                     && policy.contains("preserveChosenRelease: sticky != nil")
+                     && policy.contains("strictEpisode: sticky != nil"))
+        precondition(batch.contains("guard let ep, job.downloadOwner.isCurrent, let index = candidates.firstIndex(where: {")
+                     && batch.contains("job.downloadOwner.allows($0) && DownloadSourcePolicy.permits($0, episode: ep, minimum: job.minimum)")
+                     && batch.contains("DownloadSourcePolicy.permits(selected.stream, episode: ep, minimum: job.minimum, resolved: selected.url)")
                      && batch.contains("let first = candidates[index]"),
                      "the initial candidate must retain the captured download owner")
         precondition(batch.contains("iOSResolveRankedEpisodeCandidate(\n            [first], episode: ep"),

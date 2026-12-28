@@ -263,7 +263,9 @@ function back(canExit = true): boolean {
   }
   const intro = el("cinema-intro")?.querySelector<HTMLElement>('[data-cinema="cancel"]');
   if (intro) { intro.click(); return true; }
-  const recordingsBack = el("live-recordings")?.querySelector<HTMLElement>('[data-record="close"]');
+  const tripClose = '[data-trip="toggle"][aria-expanded="true"]';
+  const recordingsBack = el("live-recordings")?.querySelector<HTMLElement>(tripClose) ??
+    el("live-recordings")?.querySelector<HTMLElement>('[data-record="close"]');
   if (recordingsBack) { recordingsBack.click(); return true; }
   const comments = el("trakt-reader")?.querySelector<HTMLElement>("[data-trakt-close]");
   if (comments) { comments.click(); return true; }
@@ -279,6 +281,8 @@ function back(canExit = true): boolean {
   if (detail && detail.classList.contains("active")) {
     const cancelMarks = detail.querySelector<HTMLButtonElement>("[data-cancel-prefix]");
     if (cancelMarks) { cancelMarks.click(); return true; }
+    const trip = detail.querySelector<HTMLButtonElement>(tripClose);
+    if (trip && !detail.querySelector(".trailer-overlay")) { trip.click(); return true; }
     const guide = detail.querySelector<HTMLButtonElement>('[data-action="advisory-edit"][aria-expanded="true"]') ??
       detail.querySelector<HTMLButtonElement>('[data-action="advisory-reveal"][aria-pressed="true"]');
     if (guide && !detail.querySelector(".trailer-overlay")) { guide.click(); return true; }
@@ -312,6 +316,7 @@ function back(canExit = true): boolean {
     [el("playback-check"), "[data-check-close]"],
     [el("profile-copy"), "[data-copy-cancel]"],
     [el("series-mixes"), '[data-mix="cancel"]'],
+    [main?.querySelector<HTMLElement>(".trip-planner"), tripClose],
     [main?.querySelector<HTMLElement>("[data-episode-reset]:not([hidden])"), '[data-action="cancel-episode-reset"]'],
     [main?.querySelector<HTMLElement>("[data-player-editor]:not([hidden])"), '[data-organize="done"]'],
     [badges, badges?.querySelector('[data-badge-op="cancel"]:not([hidden])') ? '[data-badge-op="cancel"]:not([hidden])' : '[data-badge-op="done"]'],

@@ -18,6 +18,9 @@ batch=app/SourcesiOS/iOSBatchDownloadCoordinator.swift
   echo 'enum DebridResolve {'
   sed -n '/^    private static func fileComponents(/,/^    }/p; /^    static func episodeMatches(/,/^    }/p' "$shared/DebridResolver.swift"
   echo '}'
+  echo 'enum AppleCWCard {'
+  sed -n '/^    static func isMovieLabel(/,/^    }/p; /^    static func permitsMediaLocation(/,/^    }/p; /^    static func permitsMedia(/,/^    }/p' "$shared/AppleCWStart.swift"
+  echo '}'
   sed '/^\/\/ MARK: - Episode source owner/,$d' "$shared/EpisodePreparationSelection.swift"
   sed -n '/^@MainActor$/,$p' app/SourcesiOS/DownloadQualityPickerView.swift
   echo '@MainActor final class Batch {'
@@ -35,6 +38,6 @@ nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -j 1 -num-
   "$shared"/{DiagnosticPlaybackIntegrityPolicy,ProfileAddonPreferences,InstalledDebridAccess,CoreModels}.swift \
   "$shared"/{SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
   "$shared"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore}.swift \
-  app/SourcesiOS/BatchDownloadMirror.swift "$out/Choices.swift" app/Tests/DownloadSourceChoiceTests.swift \
+  "$shared/DownloadSourcePolicy.swift" app/SourcesiOS/BatchDownloadMirror.swift "$out/Choices.swift" app/Tests/DownloadSourceChoiceTests.swift \
   -o "$out/choices"
 "$out/choices"

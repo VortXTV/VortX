@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { soundSettings, soundAt } from "./nightSound.ts";
 import "./auth-adoption.fixtures.mjs";
-const { nativeInfo } = await import("./nativePlaybackInfo.ts");
+const { nativeInfoReader } = await import("./nativePlaybackInfo.ts");
 
 const defaults = { enabled: false, start: 1320, end: 420, ceiling: 100, codecs: 0 };
 test("local day, overnight, disabled, equal and manual night policies preserve the user ceiling", () => {
@@ -48,6 +48,7 @@ test("reject forged limits, unsupported codecs, partial saves, stale editors and
 });
 
 test("only a measured open route can distinguish local PCM, an encoded carrier, and exclusive output", () => {
+  const nativeInfo = nativeInfoReader();
   const summary = (driver, format, sampleRate = 48000) => nativeInfo({
     "audio-codec-name": "truehd", "current-ao": driver,
     "audio-out-params": { "channel-count": 2, samplerate: sampleRate, format },

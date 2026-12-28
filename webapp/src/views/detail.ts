@@ -1,4 +1,5 @@
 import { bindMovieWatchBadges } from "./movieWatchBadges";
+import { mountWatchTrip, noteEpisodeLengths } from "./tripReview";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { hasArchive, archiveNotice } from "../lib/archiveSource";
 import { liveLocks, LIVE_LOCKS_KEY, LIVE_MEMBERSHIP_CHANGED } from "../lib/liveLocks";
@@ -99,7 +100,7 @@ import { getSettings, updateSettings } from "../lib/settings";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { assessment, sourceExplanation, startKey, viewerStarts, type StartResult } from "../lib/sourceGuidance";
 import { captureSourceChecks, sourcePreferences } from "../lib/sourcePreferences";
-import { movieSeconds, shortlistIndex, sourceMeasurements, type ShortlistRow } from "../lib/sourceShortlist";
+import { movieSeconds, shortlistIndex, sourceMeasurements, tripFileSizes, type ShortlistRow } from "../lib/sourceShortlist";
 import { sourceShortlist } from "./sourceShortlist";
 import { activeProfile } from "../lib/profiles";
 import { SEEN, STYLE, chooseBadgeStyle, shouldChooseBadges } from "../lib/sourceBadgeSettings";
@@ -152,6 +153,7 @@ interface DetailLookup extends StreamLookup {
 
 interface DetailState {
   advisories?: ReturnType<typeof detailAdvisories>;
+  trip?: ReturnType<typeof mountWatchTrip>;
   cinemaCurrent?: () => boolean;
   cancelIntro?: () => void;
   startedFromIntro?: boolean;
@@ -621,7 +623,10 @@ function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" |
   owner.ambiguousEpisodes = ambiguousEpisodeIds(owner.id, videos);
   if (Array.isArray(meta.videos)) {
     flagEpisodeConflicts(owner.id, meta.videos, videos, owner.ambiguousEpisodes);
-    if (owner.chartCurrent) owner.shuffleBlocked = shuffleVetoes(owner.id, meta.videos);
+    if (owner.chartCurrent) {
+      noteEpisodeLengths(meta.videos, videos);
+      owner.shuffleBlocked = shuffleVetoes(owner.id, meta.videos);
+    }
   }
   if (owner.chartCurrent && owner.meta && videos.length) {
     owner.prefix = prefixInventory(owner.meta, meta, videos, owner.liveEpisodes, owner.ambiguousEpisodes);
@@ -1336,6 +1341,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   dismissBadges = null;
   retireBadges();
   owner.movieBadges?.dispose();
+  owner.trip?.dispose();
   owner.advisories?.retire();
   owner.sourcesCurrent = undefined;
   owner.episodeNavigation = undefined;
@@ -1784,9 +1790,12 @@ function render(focus?: DetailState["renderedFocus"]): void {
   renderedReleases = releases();
   state.explanations = new WeakMap();
   document.title = `${state.meta.name} · VortX`;
+  const tripFocus = active?.closest?.(".trip-planner") ? (active as HTMLElement).dataset.trip : undefined;
+  state.trip?.dispose();
   state.refreshEpisodeMarks = undefined;
   if (isSeries(state.type)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
+  bindTrip(hostEl, state);
   paintAdvisories(state);
   state.paintSimilar?.();
   hostEl.querySelector<HTMLElement>("[data-similar]")?.addEventListener("keydown", blockHeldActivation);
@@ -1812,7 +1821,9 @@ function render(focus?: DetailState["renderedFocus"]): void {
   if (here?.parentElement) here.parentElement.scrollLeft = here.offsetLeft - (here.parentElement.firstElementChild as HTMLElement).offsetLeft;
   bindCastBack(hostEl, state);
   const returned = state.castRail?.mount(hostEl);
-  if (poster) poster.focus({ preventScroll: true });
+  if (tripFocus) Array.from(hostEl.querySelectorAll<HTMLElement>("[data-trip]"))
+    .find(node => node.dataset.trip === tripFocus)?.focus({preventScroll:true});
+  else if (poster) poster.focus({ preventScroll: true });
   else if (!returned && (keepFocus || castFocus)) restoreControlFocus(hostEl, before, wishes);
   if (!dismissBadges) landLinkFocus(hostEl);
   if (state.sourceListMode) {
@@ -1895,6 +1906,40 @@ function paintAdvisories(owner: DetailState) {
     () => state !== owner || isPlayerOpen() || !!host.querySelector(".trailer-overlay"));
 }
 
+const tripSlot = '<section data-title-trip aria-label="Trip planning"></section>';
+
+function bindTrip(host: HTMLElement, owner: DetailState) {
+  const root = host.querySelector<HTMLElement>("[data-title-trip]");
+  const meta = owner.meta, episode = owner.openEpisode, labels = owner.labels;
+  if (!root || !meta || owner.liveChannel || owner.mix || owner.editingLabels || owner.episodeChart ||
+      meta.id !== owner.id || meta.type !== owner.type || !["movie", "series"].includes(meta.type)) return;
+  const address = globalThis.location?.hash;
+  const current = () => owner === state && owner.meta === meta && owner.openEpisode === episode &&
+    globalThis.location?.hash === address && !!owner.sourcesCurrent?.() && !concealStarts(owner) &&
+    (meta.type === "movie" || (!!owner.chartCurrent?.() && (!labels || labels.current()))) &&
+    !activeProfile().kids && !activeProfile().restricted;
+  const excluded = (v: Video) => owner.liveEpisodes.has(v) || !!owner.ambiguousEpisodes?.has(v.id) ||
+    !!owner.shuffleBlocked?.has(v.id) || !!labels?.applies(v, "hide") || !!labels?.applies(v, "skip");
+  if (episode && excluded(episode)) return;
+  owner.trip = mountWatchTrip(root, owner.metadata.signal, current, {
+    meta, episode, release: !!owner.releaseOrder, excluded, accepts: owner.prefix?.accepts,
+    open(video) {
+      if (!current() || !meta.videos?.includes(video) || !episodeHasAired(video) || excluded(video) ||
+          isPlayerOpen() || desktop.nativePlaybackOwned() || host.querySelector(".trailer-overlay")) return;
+      disarmLinkFocus();
+      ++detailActionToken;
+      void showEpisode(video);
+    },
+    sizes(quality) {
+      if (!current() || owner.streamsLoading || !owner.listingCurrent?.() || !privateAvailable(owner)) return [];
+      const groups = playableGroups(filteredGroups());
+      const snapshot = shownReleases();
+      return tripFileSizes({groups, settings:getSettings(), episode,
+        allowed: row => privateSource(row) && snapshot.verdict(row) !== "dead"}, quality);
+    },
+  });
+}
+
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
   if (!state) return;
   const guide = canShowOrder(meta) ? filmOrder(meta, state.releaseOrder, completedMovieIds) : null;
@@ -1914,6 +1959,7 @@ function renderMovie(host: HTMLElement, meta: MetaItem): void {
      ${streamPanel(groups)}
      ${creditsRow(meta)}
      ${state.castRail?.html ?? ""}
+     ${tripSlot}
      ${filmOrderRow(guide)}
      ${moreLikeThis(guide?.parts)}`,
   );
@@ -2013,7 +2059,8 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
        ${streamStatusNote(groups)}${providerIssues()}${preview}
        ${state.advisories ? '<div data-advisories></div>' : ""}
        ${overview ? `<p class="desc t-body">${escapeHtml(overview)}</p>` : ""}
-       ${streamPanel(groups)}`,
+       ${streamPanel(groups)}
+       ${tripSlot}`,
     );
     const viewer = state;
     if (viewer.prefix) viewer.refreshEpisodeMarks = () => {
@@ -2058,6 +2105,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
      ${reminderNote ? `<p class="muted small" role="status">${reminderNote}</p>` : ""}
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${creditsRow(meta)}
+     ${videos.length && !owner.episodeChart ? tripSlot : ""}
      ${videos.length ? `<div class="episodes-section">${owner.episodeChart
        ? '<section class="episode-chart" aria-label="Ratings and progress"></section>'
        : seasonSelector(seasons, !!owner.chartCurrent && videos.some(v =>
@@ -2270,6 +2318,8 @@ function setPrivatePlayback(owner: DetailState, enabled: boolean, blocked = fals
   const slot = owner.prefix && hostEl.querySelector<HTMLElement>("[data-episode-watch]");
   const held = owner.privatePlayback?.position;
   owner.privatePlayback = enabled ? owner.privatePlayback ?? {} : undefined;
+  owner.trip?.dispose();
+  if (!enabled) bindTrip(hostEl, owner);
   if (enabled) owner.comments?.close();
   const comments = hostEl.querySelector<HTMLElement>('[data-action="trakt-comments"]');
   if (comments) comments.hidden = enabled;

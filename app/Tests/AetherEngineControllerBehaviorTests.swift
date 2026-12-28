@@ -740,6 +740,13 @@ enum SubtitleFileFetcher {
                 "track zero, native sample rate and bridge delivery remain distinct")
             check(live["Dropped"] == "0 total" && live["Stream bitrate"] == "18.25 Mbps"
                 && live["Buffer"] == "8.5 s ahead", "real zero drops survive the telemetry boundary")
+            fake.playbackReadings["queuedFrames"] = 20
+            fake.playbackReadings["transferMbps"] = 14.0
+            var readings: PlaybackMeterInput?
+            _ = controller.playbackStats(readMeter: { readings = $0 })
+            check(readings?.path == .sampleBuffer && readings?.ahead == 8.5 && readings?.bytes == nil &&
+                  readings?.dropped == 0 && readings?.outputCount == 20 && readings?.activeTransferMbps == 14,
+                  "packet telemetry never promotes the encoded bitrate to a transfer")
             fake.videoRoute = "remoteBypass"
             fake.bufferedPosition = 500; fake.currentTime = 8
             check(rows()["Video decoder"] == nil && rows()["Indicated bitrate"] == "18.25 Mbps"
@@ -749,7 +756,16 @@ enum SubtitleFileFetcher {
             fake.playbackReadings["contiguousBuffer"] = 2.0
             check(rows()["Video decoder"] == nil && rows()["Stream bitrate"] == "18.25 Mbps"
                 && rows()["Buffer"] == "2.0 s ahead", "native remux only uses the current loaded range")
+            fake.playbackReadings["bufferStart"] = 6.0
+            fake.playbackReadings["bufferEnd"] = 10.0
+            fake.playbackReadings["inputBytes"] = Int64(2_000_000)
+            _ = controller.playbackStats(readMeter: { readings = $0 })
+            check(readings?.path == .hlsRemux && readings?.bytes == 2_000_000 && readings?.cached == 6...10,
+                  "native telemetry reports item bounds and player input bytes separately from encoded bitrate")
             fake.isSeeking = true
+            readings = nil
+            _ = controller.playbackStats(readMeter: { readings = $0 })
+            check(readings == nil, "seeking suspends packet and native sampling")
             check(rows()["Buffer"] == nil, "in-flight seeks hide old native buffer readings")
             fake.videoRoute = "software"
             check(rows()["Buffer"] == nil, "in-flight seeks hide old packet cache readings")

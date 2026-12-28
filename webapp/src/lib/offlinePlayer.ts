@@ -61,7 +61,11 @@ export function mountOfflineSave(button: HTMLButtonElement, video: HTMLVideoElem
     try {
       const { duration, videoWidth, videoHeight } = video;
       const inventory = offlineInventory({ ...viewer!, current });
-      const file = await readPublicVideo(url, current, signal);
+      const file = await readPublicVideo(url, current, signal, (percent, rate) => {
+        if (request === pending && !signal.aborted && current())
+          button.textContent = "Cancel offline save · " + percent + "% · " + rate;
+      });
+      if (request === pending && !signal.aborted && current()) button.textContent = "Cancel offline save · Checking file";
       if (!current()) return;
       await inventory.save(file, title, video.currentTime, signal, {duration, videoWidth, videoHeight});
       if (current() && !signal.aborted) {

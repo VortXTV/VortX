@@ -800,6 +800,19 @@ private fun TvDetailContent(
                     item {
                         TraktRatingAction(detail = detail, resolving = playback is Playback.Resolving, tv = true)
                     }
+                    if (!playbackPending && !openingDownload && !resolving) item(key = "trip-review") {
+                        com.vortx.android.ui.library.TripDetailButton(
+                            viewModel, detail, movieCollection, episodeFilters, partyRoom, tv = true,
+                            manual = onQueueInteraction, openRelated = openRelated,
+                            showSources = {
+                                initialFocus.viewerActed()
+                                scope.launch {
+                                    scrollState.scrollTo(0)
+                                    initialFocus.record(runCatching { sourcesFocus.requestFocus() }.getOrDefault(false))
+                                }
+                            },
+                        )
+                    }
                     if (!playbackPending && !openingDownload && !resolving) item(key = "trakt-comments") {
                         Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                             TraktCommentActions(viewModel, detail, selectedEpisodeId, tv = true)

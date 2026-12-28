@@ -2803,3 +2803,53 @@ test("an unconfirmed automatic switch does not loop, and a changed native invent
     assert.equal(f.player.querySelector('[data-native-track="audio:14"]').getAttribute("aria-checked"), "true");
   } finally { delete f.trackSettings; }
 });
+
+test("desktop meters reuse foreground status, show measured cache flow and restart on output change", async () => {
+  const f = await setup();
+  await press();
+  const original = performance;
+  let wall = 10000;
+  globalThis.performance = {now: () => wall};
+  const requests = [];
+  const sample = {
+    "demuxer-cache-state": { start:10, end:48.5, "raw-input-rate":1250000, "fw-bytes":2000000, url:"private" },
+    "demuxer-cache-duration":23.5, "current-vo":"gpu", "current-ao":"coreaudio",
+    "estimated-vf-fps":24, "avsync":-0.012, "vo-delayed-frame-count":3,
+    "mistimed-frame-count":5, "frame-drop-count":30,
+  };
+  f.readStatus = args => {
+    requests.push(args);
+    return {state:"playing",sessionId:"1",details:sample};
+  };
+  try {
+    await pollStatus();
+    assert.equal(requests.at(-1)?.meters, undefined);
+    f.player.onclick({target:f.player.querySelector('[data-native-action="info"]')});
+    await flush();
+    assert.equal(requests.at(-1)?.meters, true);
+    const panel = f.player.querySelector(".pl-info");
+    assert.match(panel.textContent, /Cached range10 – 48.5 s/);
+    assert.match(panel.textContent, /Player input10.00 Mb\/s/);
+    assert.match(panel.textContent, /Forward cache2.00 MB/);
+    assert.match(panel.textContent, /A\/V offset-12 ms/);
+    assert.match(panel.textContent, /Delayed frames3/);
+    assert.match(panel.textContent, /Mistimed frames5/);
+    assert.match(panel.textContent, /Estimated filter rate24 fps/);
+    assert.doesNotMatch(panel.textContent, /private|p95|internet/i);
+    wall += 2000;
+    sample["frame-drop-count"]++;
+    sample["demuxer-cache-duration"] = 18.5;
+    await pollStatus();
+    assert.match(panel.textContent, /Output drops1(?!\d)/);
+    assert.match(panel.textContent, /Buffer low.*high18.5 .*23.5 s/);
+    sample["current-ao"] = "alsa";
+    sample["demuxer-cache-state"] = {start:88, end:22, "raw-input-rate":-1, "fw-bytes":"secret"};
+    sample["avsync"] = Infinity;
+    wall += 2000;
+    await pollStatus();
+    assert.doesNotMatch(panel.textContent, /Output drops|Buffer low|Cached range|Player input|offset|secret/);
+    native.dismissNativeBrowser();
+    await pollStatus();
+    assert.equal(requests.at(-1)?.meters, undefined);
+  } finally { globalThis.performance = original; }
+});

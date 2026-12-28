@@ -93,6 +93,7 @@ enum PlaybackMutationTarget: Equatable {
     }
 
     @MainActor static func main() async throws {
+        try testTrip()
         let movie = row("film", "film", 7_200_000, 5_400_000)
         let episode = row("film", "film:1:2", 3_600_000, 1_799_999, type: "series")
         let done = row("film", "film:1:1", 2_100_000, 0, type: "series", watched: true)

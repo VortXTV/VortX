@@ -56,6 +56,8 @@ import com.vortx.android.player.SceneWords
 import com.vortx.android.player.DownloadCaptionRenderer
 import com.vortx.android.player.StreamSubtitleRenderer
 import com.vortx.android.player.PlayerState
+import com.vortx.android.player.PlaybackMeter
+import com.vortx.android.player.PlaybackMeterSource
 import com.vortx.android.player.PlaybackSeekReceipt
 import com.vortx.android.player.boundedSeekBy
 import com.vortx.android.player.followUpSeekMs
@@ -163,7 +165,7 @@ class MpvPlayer private constructor(
     private val mpv: MPVLib,
     private val appContext: Context,
     caBundlePath: String,
-) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput {
+) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput, PlaybackMeterSource {
 
     private val soundRules = currentSoundRules(appContext)
     @Volatile private var volumeRejected = false
@@ -2149,6 +2151,29 @@ class MpvPlayer private constructor(
         mpv.getPropertyDouble("demuxer-cache-duration")?.takeIf { it >= 0 }
             ?.let { stats += "Buffer ahead" to String.format("%.1fs", it) }
         return stats
+    }
+
+    override fun openPlaybackMeter(): PlaybackMeter {
+        val initial = _state.value
+        var entry: MpvMetadataLoadIdentity.Read? = null
+        return PlaybackMeter(read = {
+            withContext(Dispatchers.IO) {
+                val read = synchronized(subtitleGenerationGate) {
+                    if (released.get() || originalPlaybackOwner?.isActive != true) return@withContext null
+                    metadataLoadIdentity.capture(subtitleLoadGeneration.get(), currentPlayingEntryID())
+                } ?: return@withContext null
+                if (entry != null && entry != read) return@withContext null
+                entry = read
+                readMpvMeter(initial, active = {
+                    synchronized(subtitleGenerationGate) {
+                        val now = _state.value
+                        !released.get() && originalPlaybackOwner?.isActive == true && !now.seekPending &&
+                            initial.seekRevision == now.seekRevision && initial.matchesPlaybackInfo(now) &&
+                            metadataLoadIdentity.accepts(read, subtitleLoadGeneration.get(), currentPlayingEntryID())
+                    }
+                }, mpv::getPropertyString, mpv::getPropertyInt, mpv::getPropertyDouble)
+            }
+        })
     }
 
     override suspend fun readPlaybackInfo(): List<Pair<String, String>>? = withContext(Dispatchers.IO) {

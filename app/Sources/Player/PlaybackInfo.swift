@@ -6,11 +6,19 @@ enum PlaybackInfo {
     struct Row: Identifiable, Equatable {
         let id: String
         let value: String
+        var trend: [Double?] = []
         var label: String { String(localized: String.LocalizationValue(id)) }
+        var spokenValue: String {
+            if value.hasSuffix(" Mb/s") {
+                return value.dropLast(5) + " " + String(localized: "megabits per second")
+            }
+            return value
+        }
     }
     struct Section: Identifiable, Equatable {
         let id: String
         let rows: [Row]
+        var note: String?
         var title: String { String(localized: String.LocalizationValue(id)) }
     }
 
@@ -21,9 +29,9 @@ enum PlaybackInfo {
                        "Video decoder", "Decoded pixels", "Display buffer", "Renderer range", "Renderer request"]),
             ("Audio", ["Source audio", "Audio codec", "Audio format", "Audio pipeline", "Delivery"]),
             ("Output", ["Audio driver", "Audio output", "Output route", "Session format", "System output", "Device rate"]),
-            ("Performance", ["Stream bitrate", "Video bitrate", "Audio bitrate", "Indicated bitrate", "Transfer rate",
+            ("Performance", ["Stream bitrate", "Video bitrate", "Audio bitrate", "Transfer rate",
                              "Buffer", "Measured FPS", "Dropped", "Decoder drops", "Stalls"]),
-            ("Source details", ["Now playing", "Release", "Add-on", "Size"])
+            ("Source details", ["Now playing", "Release", "Add-on", "Size", "Indicated bitrate"])
         ]
         return groups.compactMap { title, fields in
             let rows = fields.compactMap { field -> Row? in
@@ -156,5 +164,50 @@ enum PlaybackInfo {
         guard !tokens.isEmpty, tokens.allSatisfy({ known.contains($0) || videoCodec($0) != nil || audioCodec($0) != nil })
         else { return nil }
         return value
+    }
+}
+
+/// Numeric evidence from the mounted transport. This boundary deliberately has no
+/// URL, source name, device identifier, advertised bitrate or nominal frame rate.
+struct PlaybackMeterInput {
+    enum Path { case demux, direct, remux, sampleBuffer, hls, hlsRemux }
+    var path: Path
+    var revision: UInt64
+    var running: Bool
+    var ahead: Double?
+    var cached: ClosedRange<Double>?
+    var bytes: Int64?
+    var inputBytesPerSecond: Int?
+    var dropped: Int?
+    var outputCount: UInt64?
+    var sourceBytes: Int64?
+    var sourceEpoch: UInt64?
+    var totalFrameDelay: Double?
+    var activeTransferMbps: Double?
+
+    static func bounds(at time: Double, ranges: [(Double, Double)]) -> ClosedRange<Double>? {
+        guard time.isFinite else { return nil }
+        var span: ClosedRange<Double>?
+        for (start, end) in ranges.filter({ $0.0.isFinite && $0.1.isFinite && $0.1 > $0.0 })
+            .sorted(by: { $0.0 < $1.0 }) {
+            if let previous = span, start <= previous.upperBound {
+                span = previous.lowerBound...max(previous.upperBound, end)
+            } else if start > time {
+                break
+            } else {
+                span = start...end
+            }
+        }
+        return span?.contains(time) == true ? span : nil
+    }
+
+    static func totalBytes(_ counts: [Int64]) -> Int64? {
+        guard !counts.isEmpty else { return nil }
+        var total: Int64 = 0
+        for count in counts {
+            guard count >= 0, count <= Int64.max - total else { return nil }
+            total += count
+        }
+        return total
     }
 }

@@ -8,6 +8,10 @@ class FinishTimes<K> internal constructor(
     internal fun current(): Map<K, FinishTime> = if (retained()) rows else emptyMap()
 }
 
-internal data class FinishTime(val remainingMs: Long, val episode: PreferredEpisode? = null) {
+internal data class FinishTime(
+    val remainingMs: Long,
+    val episode: PreferredEpisode? = null,
+    val runtimeMs: Long = remainingMs,
+) {
     val minutes get() = (remainingMs + 59_999) / 60_000
 }

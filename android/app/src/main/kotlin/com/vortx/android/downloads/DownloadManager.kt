@@ -162,13 +162,24 @@ object DownloadManager {
     private fun sharedSettings(context: Context) =
         context.applicationContext.getSharedPreferences(SHARED_SETTINGS_FILE, Context.MODE_PRIVATE)
 
-    /** Whether watched downloads should be auto-deleted (SET-11). Synced, default OFF. */
-    fun isAutoDeleteWatchedEnabled(context: Context): Boolean = synchronized(lock) {
-        sharedSettings(context).getBoolean(AUTO_DELETE_WATCHED_KEY, false)
+    /** The shared switch remains a veto. It cannot grant another adult or device local consent. */
+    private fun consentingViewer(context: Context): DownloadViewer? {
+        val viewer = DownloadViewer.current() ?: return null
+        val shared = sharedSettings(context).all[AUTO_DELETE_WATCHED_KEY] == true
+        val local = com.vortx.android.player.captionFile(context).all[viewer.consentKey] as? String
+        return viewer.takeIf { it.consented(shared, local) }
     }
 
-    fun setAutoDeleteWatchedEnabled(context: Context, enabled: Boolean) {
+    fun isAutoDeleteWatchedEnabled(context: Context): Boolean = synchronized(lock) {
+        consentingViewer(context) != null
+    }
+
+    internal fun setAutoDeleteWatchedEnabled(context: Context, enabled: Boolean, viewer: DownloadViewer) {
         DownloadAutoDeleteWatchedAdmission.setEnabled(lock, enabled) {
+            if (DownloadViewer.current() != viewer) return@setEnabled
+            val local = com.vortx.android.player.captionFile(context).edit()
+            if (it) local.putString(viewer.consentKey, viewer.stamp) else local.remove(viewer.consentKey)
+            local.apply()
             sharedSettings(context).edit().putBoolean(AUTO_DELETE_WATCHED_KEY, it).apply()
         }
     }
@@ -254,6 +265,8 @@ object DownloadManager {
         debridOwnerIdentity: String? = null,
         debridOwnerGeneration: Long? = null,
         episodeReleaseAtMs: Long? = null,
+        tripViewer: String? = null,
+        tripRelease: String? = null,
     ): DownloadRecord = synchronized(lock) {
         if (resolvedUrl == PeerDownload.MARKER || ServerDownloads.requiresConsent(stream) ||
             ServerDownloads.reserved(resolvedUrl, requestHeaders)) {
@@ -368,6 +381,7 @@ object DownloadManager {
             debridOwnerIdentity = debridOwnerIdentity,
             debridOwnerGeneration = debridOwnerGeneration,
             localFilename = "$id.$ext",
+            tripViewer = tripViewer, tripRelease = tripRelease,
             state = if (canStartNow) DownloadState.DOWNLOADING else DownloadState.QUEUED,
             transferGeneration = generation,
         )
@@ -393,7 +407,7 @@ object DownloadManager {
         val source = transfer.source
         fun allowed() = !transfer.cancelled && current() && owner.current()
         val candidate = source.plan(id, owner.key, source.expectedBytes ?: 0)
-        fun duplicate() = DownloadStore.records.value.any { it.remoteURL == OfflineSource.MARKER &&
+        fun duplicate() = DownloadStore.allIndexedRows().any { it.remoteURL == OfflineSource.MARKER &&
             it.serverOriginal?.owner == owner.key && it.type == candidate.type &&
             it.contentId == candidate.contentId && it.videoId == candidate.videoId }
         synchronized(lock) {
@@ -802,12 +816,35 @@ object DownloadManager {
         }
     }
 
-    /** Cancel and remove the download entirely (transfer + record + on-disk file). */
+    /** Revalidate owner and worker bookkeeping under the same lock as resume and cancellation. */
+    internal fun storageBindingCurrent(row: DownloadRecord) =
+        debridOwnerStatus(row) == DownloadDebridOwnerPolicy.Status.CURRENT &&
+            (row.remoteURL != OfflineSource.MARKER || OfflineSource.visible(row, OfflineOwner.currentKey()))
+
+    internal fun storageOwnerCurrent(row: DownloadRecord) =
+        storageBindingCurrent(row) && ServerDownloads.visible(row)
+
+    internal fun changeStorage(
+        entry: DownloadFootprint, action: DiskAction, admit: (() -> Boolean) -> Boolean, current: () -> Boolean,
+    ): Boolean = synchronized(lock) {
+        val row = entry.row
+        if (!restored || row.id in activeGenerations || row.id in legacyStartupReservations ||
+            row.id in pendingEnqueueGenerations || row.id in awaitingUnlock || !current() ||
+            !storageOwnerCurrent(row)) return@synchronized false
+        admit {
+            DownloadStore.changeStorage(entry, action) {
+                current() && storageBindingCurrent(row)
+            }
+        }
+    }
+
+    /** Cancel and remove a pending transfer. A stale queue action must never erase a completed file. */
     fun cancel(id: String) {
         synchronized(lock) {
-            if (DownloadStore.record(id)?.let { ServerDownloads.visible(it) } == false) return
+            val record = DownloadStore.record(id) ?: return
+            if (record.state == DownloadState.COMPLETED || DownloadReaders.busy(id) || !ServerDownloads.visible(record)) return
             cancelWork(id)
-            val generation = DownloadStore.record(id)?.transferGeneration
+            val generation = record.transferGeneration
             releaseSlotReservation(id, generation)
             awaitingUnlock.remove(id)
             persistAwaitingUnlock()
@@ -823,7 +860,7 @@ object DownloadManager {
     internal fun withWatchedReclaimAdmission(context: Context, action: () -> Boolean): Boolean =
         DownloadAutoDeleteWatchedAdmission.admit(
             lock = lock,
-            isEnabled = { sharedSettings(context).getBoolean(AUTO_DELETE_WATCHED_KEY, false) },
+            isEnabled = { consentingViewer(context) != null },
             disabled = { false },
             reclaim = action,
         )
@@ -836,8 +873,8 @@ object DownloadManager {
      *
      * The caller must invoke this from the durable-write completion path followed by the real player-release
      * callback; calling on EOF, progress thresholds, timers, or while a decoder is still open violates this
-     * contract. No active-profile lookup occurs here: a profile switch after playback begins must not reinterpret
-     * the old session's ownership. The store validates exact content/video/type/title/season/episode and the exact
+     * contract. A changed profile may veto this operation but cannot reinterpret the captured playback owner.
+     * The store validates exact content/video/type/title/season/episode and the exact
      * canonical managed file before its tombstone/index transaction runs.
      */
     fun reclaimWatchedDownloadAfterDurableWatchAndDecoderRelease(
@@ -845,7 +882,7 @@ object DownloadManager {
         request: WatchedDownloadReclaimRequest,
     ): WatchedDownloadReclaimResult = DownloadAutoDeleteWatchedAdmission.admit(
         lock = lock,
-        isEnabled = { sharedSettings(context).getBoolean(AUTO_DELETE_WATCHED_KEY, false) },
+        isEnabled = { consentingViewer(context) != null },
         disabled = { WatchedDownloadReclaimResult.DISABLED },
     ) {
         if (request.owner.profileId.isBlank() || !request.localFileUri.startsWith("file:")) {
@@ -860,6 +897,9 @@ object DownloadManager {
             },
         ) ?: return@admit WatchedDownloadReclaimResult.NO_MATCHING_COMPLETED_DOWNLOAD
 
+        val viewer = consentingViewer(context) ?: return@admit WatchedDownloadReclaimResult.DISABLED
+        if (!viewer.canReclaim(record, request.owner, debridOwnerStatus(record) == DownloadDebridOwnerPolicy.Status.CURRENT))
+            return@admit WatchedDownloadReclaimResult.NO_MATCHING_COMPLETED_DOWNLOAD
         val result = DownloadStore.removeCompletedForWatchedReclaim(record)
         if (result == WatchedDownloadReclaimResult.RECLAIMED) pruneQueueOrder()
         result

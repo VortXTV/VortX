@@ -16,6 +16,16 @@ import java.util.UUID
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 
+/** Count a fractional millisecond against the budget. Conflicting clocks cannot prove a duration. */
+internal fun serverTripRuntime(ticks: Long?, durationMs: Long?): Long? {
+    val fromTicks = ticks?.let {
+        if (it !in 1L..864_000_000_000L) return null
+        1 + (it - 1) / 10_000
+    }
+    if (fromTicks != null && durationMs != null && fromTicks != durationMs) return null
+    return (fromTicks ?: durationMs)?.takeIf { it in 1L..86_400_000L }
+}
+
 /** Only an original selected in the foreground can issue a single worker grant. */
 internal object ServerDownloads {
     const val MARKER = "vortx-offline:original-v1"
@@ -165,6 +175,7 @@ internal object ServerDownloads {
             type = if (episode == null) "movie" else "series", season = file.season, episode = file.episode,
             episodeReleaseAtMs = episode?.automaticReleaseAtMs,
             name = name, sourceName = "Server original", qualityText = quality, remoteURL = MARKER, serverOriginal = ref,
+            tripRuntimeMs = serverTripRuntime(file.ticks, file.plex?.durationMs),
             localFilename = "$id.${file.container}", bytesTotal = file.bytes)
         val grant = ServerDownloadGrant(file, ref, token, snapshot.generation, config.id)
         return ServerDownloadOffer(row, previous, grant).takeIf { grant.config() != null && original.current() }

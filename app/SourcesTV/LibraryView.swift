@@ -173,7 +173,8 @@ struct LibraryView: View {
                         // least one download exists. Plays from the local file with pause/resume/delete +
                         // total storage used, and carries the storage-eviction caption. Device-local only.
                         if downloads.permitsLibrary &&
-                            (!downloads.records.isEmpty || !serverDownloads.copies.isEmpty || serverDownloads.transfer != nil ||
+                            (!downloads.records.isEmpty || downloads.hasReviewableRemovals ||
+                             !serverDownloads.copies.isEmpty || serverDownloads.transfer != nil ||
                              serverDownloads.interrupted != nil) {
                             TVDownloadsView()
                                 .padding(.bottom, Theme.Space.lg)

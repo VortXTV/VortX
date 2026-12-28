@@ -740,6 +740,7 @@ struct iOSDetailView: View {
     /// hides the row. `collectionKey` de-dupes the fetch per imdb id.
     @State private var collection: TMDBClient.CollectionResult?
     @State private var collectionKey: String?
+    @State private var tripCollection: (viewer: DownloadTripViewer, films: [DownloadTripList.Film])?
     /// The current movie's RELEASE-order neighbors inside its TMDB collection (previous/next by
     /// release date — explicitly NOT narrative order), from the SAME keyed/fenced fetch as
     /// `collection`. Movies only; nil hides the rail. Each pushed detail page owns its own state,
@@ -3585,6 +3586,8 @@ struct iOSDetailView: View {
     private func loadCollection() {
         guard effectiveType != "series", let imdb = ratingsImdbID, collectionKey != imdb else { return }
         collectionKey = imdb
+        tripCollection = nil
+        let tripViewer = DownloadTripViewer.current
         let requestedType = effectiveType
         let request = LibraryFranchises.shared.begin(id: id, type: requestedType, imdb: imdb)
         let postPlay = PostPlayCatalog.capture(id: metaRequestID, type: requestedType)
@@ -3597,6 +3600,10 @@ struct iOSDetailView: View {
                         LibraryFranchises.shared.finish(request, fact: result?.libraryFranchise)
                         if let result, result.libraryFranchise?.identifies(request.id) == true {
                             postPlay?.setOrder(result.releasedParts, imdb: imdb, tmdb: result.currentTMDBID)
+                            if let tripViewer, tripViewer.isCurrent, let fact = result.libraryFranchise {
+                                let films = result.releasedParts.compactMap { DownloadTripList.Film($0, franchise: fact) }
+                                tripCollection = (tripViewer, films)
+                            }
                         }
                     } else {
                         LibraryFranchises.shared.discard(request)
@@ -4614,11 +4621,11 @@ struct iOSDetailView: View {
     /// `PlaybackMeta`, and hands both to `DownloadManager`. Device-local only; writes nothing to the
     /// account / libraryItem docs.
     private func downloadStream(_ stream: CoreStream, url: URL, owner: NativeDownloadOwner) async {
-        guard owner.allows(stream) else { return }
+        guard owner.isCurrent, owner.allows(stream) else { return }
         let evidence = debridCache.providerEvidence(for: stream)
         let ref = await DebridCoordinator.shared.resolvedPlaybackRef(for: stream, providerEvidence: evidence, permitsProviderCreate: true)
         guard ref != nil || evidence == nil else { return }
-        guard owner.allows(stream) else { ref?.nativeUsenetLease?.close(); return }
+        guard owner.isCurrent, owner.allows(stream) else { ref?.nativeUsenetLease?.close(); return }
         let resolved = ref?.url
         // Only the admitted download may prepare a local listener. LAN servers keep their own prime.
         if resolved == nil, stream.isTorrent, StremioServer.isCustom,
@@ -4669,6 +4676,7 @@ struct iOSDetailView: View {
         core.loadMeta(type: "series", id: m.id, streamType: "series", streamId: video.id)
         var groups: [CoreStreamSourceGroup] = []
         while true {
+            guard owner.isCurrent, owner.ownsDevice, downloads.permitsLibrary else { return }
             groups = iOSDisplayGroups(core.streamGroups(forStreamId: video.id))
             let progress = core.streamLoadProgress(forStreamId: video.id)
             let elapsed = Date().timeIntervalSince(settlementStartedAt)
@@ -4677,7 +4685,7 @@ struct iOSDetailView: View {
             if elapsed >= StreamRanking.completeSetDeadline { break }
             try? await Task.sleep(for: .milliseconds(250))
         }
-        guard downloads.permitsLibrary, owner.isCurrent, !groups.isEmpty else { return }
+        guard downloads.permitsLibrary, owner.isCurrent, owner.ownsDevice, !groups.isEmpty else { return }
         let ep = video.season.flatMap { season in
             video.episode.flatMap { episode in
                 season >= 0 && episode > 0 ? DebridEpisode(season: season, episode: episode) : nil
@@ -5100,6 +5108,9 @@ struct iOSDetailView: View {
                     WholeEpisodeControls(page: choices, core: core, reveal: $revealAllEpisodes) {
                         cancelPendingQuickWatch()
                         episodeRailInitialPosition.userInteracted(scope: episodeRailScope, season: season)
+                    }
+                    if let meta {
+                        DownloadTripLink(list: .series(meta, omit: choices.index.hidden.union(choices.index.omitted)))
                     }
                 }
                 if episodeLabelFailed {
@@ -6021,6 +6032,10 @@ struct iOSDetailView: View {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 iOSRailHeader(eyebrow: "Collection", title: TMDBClient.collectionRowTitle(collection.name))
                     .padding(.horizontal, Theme.Space.md)
+                if let plan = tripCollection, plan.viewer.isCurrent, !plan.films.isEmpty {
+                    DownloadTripLink(list: .collection(plan.films))
+                        .padding(.horizontal, Theme.Space.md)
+                }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: Theme.Space.sm) {
                         ForEach(collection.parts) { item in
@@ -7803,7 +7818,7 @@ struct iOSEpisodeStreams: View {
     /// `PlaybackMeta`, so play-from-local records progress against the right episode. Device-local only.
     private func downloadStream(_ stream: CoreStream, url: URL, sourceAddon: String? = nil,
                                 owner: NativeDownloadOwner) async {
-        guard owner.allows(stream) else { return }
+        guard owner.isCurrent, owner.allows(stream) else { return }
         let target = shownVideo
         let targetGeneration = episodeTargetGeneration
         let ep = debridHint(for: target)
@@ -7815,7 +7830,7 @@ struct iOSEpisodeStreams: View {
         let (ref, isTorrent) = await playbackRef(for: stream, episode: ep, cacheGated: false,
                                                  providerEvidence: evidence, permitsProviderCreate: true)
         guard ref != nil || evidence == nil else { return }
-        guard episodeTargetIsCurrent(target, generation: targetGeneration), owner.allows(stream) else {
+        guard episodeTargetIsCurrent(target, generation: targetGeneration), owner.isCurrent, owner.allows(stream) else {
             ref?.nativeUsenetLease?.close()
             return
         }

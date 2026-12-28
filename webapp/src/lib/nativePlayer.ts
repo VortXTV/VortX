@@ -16,7 +16,7 @@ import { nativeScenes } from "./nativeScenes";
 import { nativeNightSound } from "./nativeNightSound";
 import { soundAt, soundSettings, type PlaybackSound } from "./nightSound";
 import { nativeReplay } from "./nativeReplay";
-import { decoderCategory, nativeInfo } from "./nativePlaybackInfo";
+import { decoderCategory, nativeInfoReader } from "./nativePlaybackInfo";
 import { mountPlaybackProblem } from "./playbackProblem";
 import { el, escapeHtml } from "./dom";
 import { captureProgressAdmission, cwPosition, recordProgress } from "./store";
@@ -709,6 +709,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   // confirmed time, transfer the same trusted start used to open it.
   let transferTime: number | undefined;
   let misses = 0;
+  let readInfo = nativeInfoReader();
   let failedMount: (() => boolean) | undefined;
   const move = async <T>(action: () => Promise<T>) => {
     nearEnd = null;
@@ -716,7 +717,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     seekRevision++;
     episodeClock = null;
     upcoming?.clear();
-    info?.update(nativeInfo());
+    info?.update(readInfo());
     transferTime = undefined;
     previousSample = undefined;
     seeksPending++;
@@ -739,7 +740,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     const parent = from && controlsMenu?.fromMenu(from);
     controlsMenu?.close(false);
     revealChrome(host);
-    info = openInfo(host, nativeInfo(), (restore, back) => {
+    info = openInfo(host, readInfo(), (restore, back) => {
+      readInfo = nativeInfoReader();
       info = undefined;
       if (restore && ownsControls()) {
         if (back && parent) return parent();
@@ -1013,7 +1015,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     // An invoke cannot be cancelled. Discard its late reply without piling more calls behind it.
     if (pending) {
       pending.expired = true;
-      info?.update(nativeInfo());
+      info?.update(readInfo());
       missed();
       return;
     }
@@ -1022,12 +1024,12 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     const requestedAt = performance.now();
     const panel = !document.hidden && canControl() ? info : undefined;
     const recordDetails = problem?.desktopDetails();
-    const status = await nativeStatus(!!panel || !!recordDetails).catch(() => null);
+    const status = await nativeStatus(!!panel || !!recordDetails, !!panel).catch(() => null);
     pending = null;
     if (!ownsMonitor() || poll.expired || poll.revision !== seekRevision) return;
     if (panel && panel === info && !document.hidden && canControl()) {
-      panel.update(nativeInfo(status?.state === "playing" && performance.now() - requestedAt < STATUS_POLL_MS
-        ? status.details : undefined));
+      panel.update(readInfo(status?.state === "playing" && performance.now() - requestedAt < STATUS_POLL_MS
+        ? status.details : undefined, paused));
     }
     if (!status || performance.now() - requestedAt >= STATUS_POLL_MS) {
       missed();

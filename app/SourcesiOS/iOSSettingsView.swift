@@ -213,9 +213,6 @@ struct iOSSettingsView: View {
     @AppStorage(ControllerActionTable.settingKey) private var controllerEnabled = ControllerActionTable.settingDefault
     @State private var controllerFamily: ControllerGlyphFamily?
     @AppStorage("vortx.stillWatchingAfterEpisodes") private var stillWatchingAfterEpisodes = 4
-    /// Auto-delete watched downloads: when ON, a completed download whose title crosses the watched
-    /// threshold is removed to reclaim space. Default OFF. Read by DownloadManager at its watched-state tick.
-    @AppStorage(DownloadManager.autoDeleteWatchedDefaultsKey) private var autoDeleteWatched = false
     /// Default player volume 0-100 (D5): the level a new playback starts at. The in-player volume slider
     /// writes this same key, so the last level persists; this picker sets it explicitly. Read by PlayerScreen.
     #if os(iOS)
@@ -1382,12 +1379,9 @@ struct iOSSettingsView: View {
             #if os(macOS)
             MacDownloadLocationSettings()
             #endif
-            Toggle("Auto-delete watched downloads", isOn: $autoDeleteWatched)
-                .tint(Theme.Palette.accent)
+            DownloadTripSettingsControls()
         } header: {
             Text("Downloads")
-        } footer: {
-            Text("When on, a completed download is removed automatically once you finish watching it, to reclaim space. Off by default, so downloads stay until you delete them.")
         }
     }
 

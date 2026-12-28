@@ -52,6 +52,7 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.SingleSampleMediaSource
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
@@ -178,7 +179,7 @@ internal fun mapMedia3Tracks(tracks: Tracks, serverFile: Boolean): MappedTracks 
 /// negotiates Atmos/E-AC3-JOC/TrueHD passthrough against the device's AudioCapabilities. That is exactly
 /// why the router sends DV/Atmos here.
 @UnstableApi
-class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput {
+class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput, PlaybackMeterSource {
 
     private val appContext = context.applicationContext
 
@@ -227,6 +228,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     private val seekReceipt = PlaybackSeekReceipt()
     private val _state = MutableStateFlow(PlayerState())
     private val metadataInputs = ExoMetadataInputs()
+    private var meterInput: MeterInput? = null
     private val sidecarIdentities = SubtitleSidecarIdentity()
     private val subtitleSelections = SubtitleSelectionAuthority()
     private val replayCaption = ReplayCaptionOwner()
@@ -924,6 +926,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         embeddedReference?.retire()
         routedAudio.clear()
         val metadataLoad = metadataInputs.begin()
+        val input = MeterInput().also { meterInput = it }
         val reference = Media3EmbeddedReferenceCapture(metadataLoad, requireNotNull(originalPlaybackOwner).nativeLiveness)
         embeddedReferenceLoad = metadataLoad
         transportOrigin = null
@@ -990,13 +993,13 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                 server.awaitRetirement()
                 interruptServerPlayback(server)
             }
-            val reader = DataSource.Factory { com.vortx.android.mediaserver.MediaServerDataSource(server) }
+            val reader = input.metered { com.vortx.android.mediaserver.MediaServerDataSource(server) }
             val item = MediaItem.Builder().setUri(conversion?.handle ?: playable.url).setTag(metadataLoad).build()
             val policy = com.vortx.android.mediaserver.ServerReadPolicy(server, conversion)
             if (conversion != null) {
                 reference.fail()
                 // A private VOD manifest contains only local segment handles. No fallback HTTP transport.
-                val source = HlsMediaSource.Factory(DataSource.Factory { JellyfinVideoSource(conversion) })
+                val source = HlsMediaSource.Factory(input.metered { JellyfinVideoSource(conversion) })
                     .setLoadErrorHandlingPolicy(policy).createMediaSource(item)
                 player.setMediaSource(source)
             } else if (server.periods.isEmpty()) {
@@ -1039,10 +1042,10 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                 .setTag(metadataLoad)
                 .build()
             val videoSource = DefaultMediaSourceFactory(appContext, Media3ReferenceExtractorsFactory(reference))
-                .setDataSourceFactory(Media3ReferenceDataSourceFactory(
-                    media3DataSourceFactory(playable.url, requestHeaderPlan.videoHeaders(), playable.userAgent, playable.communityJsTransport), reference))
+                .setDataSourceFactory(input.metered(Media3ReferenceDataSourceFactory(
+                    media3DataSourceFactory(playable.url, requestHeaderPlan.videoHeaders(), playable.userAgent, playable.communityJsTransport), reference)))
                 .createMediaSource(videoItem)
-            val audioSource = ProgressiveMediaSource.Factory(trailerHttp)
+            val audioSource = ProgressiveMediaSource.Factory(input.metered(trailerHttp))
                 .createMediaSource(MediaItem.fromUri(playable.audioUrl))
             player.setMediaSource(
                 mergeMediaSources(
@@ -1067,7 +1070,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         val videoDataSource = media3DataSourceFactory(transport ?: playable.url, requestHeaderPlan.videoHeaders(),
             if (transport != null) MpvEngineFactory.transportUserAgent else trailerUa, playable.communityJsTransport)
         val mediaSourceFactory = DefaultMediaSourceFactory(appContext, Media3ReferenceExtractorsFactory(reference))
-            .setDataSourceFactory(Media3ReferenceDataSourceFactory(videoDataSource, reference))
+            .setDataSourceFactory(input.metered(Media3ReferenceDataSourceFactory(videoDataSource, reference)))
 
         val item = MediaItem.Builder()
             .setUri(transport ?: playable.url)
@@ -1972,6 +1975,62 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             stats += "Buffer ahead" to String.format(java.util.Locale.ROOT, "%.1fs", aheadMs / 1000.0)
         }
         return stats
+    }
+
+    override fun openPlaybackMeter(): PlaybackMeter? {
+        if (subtitleReleased || Looper.myLooper() !== player.applicationLooper || !canControlPlayback()) return null
+        val input = meterInput ?: return null
+        val load = embeddedReferenceLoad ?: return null
+        val initial = state.value
+        val (video, audio) = activeInputFormats()
+        val picture = video != null && video.width > 0 && video.height > 0
+        if ((!picture && (audio == null || matchingAudioTrackId(audio) == null)) || initial.seekPending) return null
+        val period = player.currentPeriodIndex
+        val decoder = metadataInputs.decoderFor(video = true)
+        val counters = if (picture) player.videoDecoderCounters else null
+        val frames = FrameReleaseTimes()
+        val bytes = input.start()
+        val listener = VideoFrameMetadataListener { _, releaseNs, format, _ ->
+            if (!input.current(bytes)) return@VideoFrameMetadataListener
+            val now = state.value
+            if (format == video && embeddedReferenceLoad === load && !now.isPaused && !now.isBuffering &&
+                !now.seekPending && initial.seekRevision == now.seekRevision && originalPlaybackOwner?.isActive == true)
+                frames.record(releaseNs)
+            else frames.reset()
+        }
+        val observing = picture && try {
+            player.setVideoFrameMetadataListener(listener)
+            true
+        } catch (_: RuntimeException) {
+            false
+        }
+        fun current(): Boolean {
+            val now = state.value
+            if (subtitleReleased || !input.current(bytes) || !canControlPlayback() || embeddedReferenceLoad !== load ||
+                now.seekPending || initial.seekRevision != now.seekRevision || !initial.matchesPlaybackInfo(now) ||
+                period != player.currentPeriodIndex || decoder !== metadataInputs.decoderFor(video = true) ||
+                (picture && counters !== player.videoDecoderCounters)) return false
+            val (currentVideo, currentAudio) = activeInputFormats()
+            return video === currentVideo && audio === currentAudio
+        }
+        return PlaybackMeter(read = read@{
+            if (!current()) return@read null
+            counters?.ensureUpdated()
+            if (!player.isPlaying) frames.reset()
+            MeterReading(
+                positionS = player.currentPosition / 1000.0,
+                endS = player.bufferedPosition / 1000.0,
+                bytes = bytes.get(),
+                dropped = counters?.droppedBufferCount,
+                pacing = frames.take(),
+                observesPacing = observing,
+            ).takeIf { current() }
+        }, close = {
+            input.stop(bytes)
+            if (observing && !metadataInputs.isReleased) {
+                try { player.clearVideoFrameMetadataListener(listener) } catch (_: RuntimeException) { }
+            }
+        })
     }
 
     override suspend fun readPlaybackInfo(): List<Pair<String, String>>? {

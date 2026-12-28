@@ -1,3 +1,4 @@
+import Combine
 import AVFoundation
 #if os(macOS)
 import CoreAudio
@@ -6,7 +7,20 @@ import CoreAudio
 /// Describe the route by transport type only. Device names and UIDs can identify
 /// the viewer. Reading the current route must never configure or activate audio.
 @MainActor enum ApplePlaybackOutput {
-    static func rows() -> [(String, String)] {
+    /// Two outputs can have identical transport labels and rates. Invalidate
+    /// the visible history on a switch without learning either device's name.
+    static func observeChanges(_ changed: @escaping @MainActor () -> Void) -> AnyCancellable? {
+        #if os(macOS)
+        // The default device is already polled below.
+        return nil
+        #else
+        return NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in changed() }
+        #endif
+    }
+
+    static func rows(_ routeChanged: (Int) -> Void = { _ in }) -> [(String, String)] {
         #if os(macOS)
         var device = AudioDeviceID(kAudioObjectUnknown)
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -14,6 +28,9 @@ import CoreAudio
         var size = UInt32(MemoryLayout.size(ofValue: device))
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
               &size, &device) == noErr, device != kAudioObjectUnknown else { return [] }
+        // Only a process-local comparison survives the read. Never publish
+        // the temporary audio object handle or a hardware identifier.
+        routeChanged(device.hashValue)
         address.mSelector = kAudioDevicePropertyTransportType
         var transport: UInt32 = 0
         size = UInt32(MemoryLayout.size(ofValue: transport))

@@ -233,7 +233,7 @@ pub fn status() -> PlayerState {
 /// Read one fixed set of properties over a short-lived connection. A caller can
 /// name its session, never a property, transport address or command. In particular
 /// the device name, file path, user metadata and mpv replies stay in this process.
-pub(crate) fn details_for(session: &str) -> Option<Value> {
+pub(crate) fn details_for(session: &str, meters: bool) -> Option<Value> {
     let owner = || {
         let guard = PLAYER.lock().ok()?;
         let current = guard.as_ref()?;
@@ -245,6 +245,16 @@ pub(crate) fn details_for(session: &str) -> Option<Value> {
     let mut stream = try_connect(&captured.1).ok()?;
     configure_ipc_deadline_mode(&stream).ok()?;
     let mut details = json!({});
+    let mut position = None;
+    let live = [
+        "time-pos",
+        "demuxer-cache-state",
+        "cache-speed",
+        "estimated-vf-fps",
+        "mistimed-frame-count",
+        "vo-delayed-frame-count",
+        "avsync",
+    ];
     for (id, key) in [
         "file-format",
         "video-format",
@@ -263,9 +273,10 @@ pub(crate) fn details_for(session: &str) -> Option<Value> {
         "frame-drop-count",
         "decoder-frame-drop-count",
         "demuxer-cache-duration",
-        "seeking",
     ]
     .into_iter()
+    .chain(live.into_iter().filter(|_| meters))
+    .chain(["seeking"])
     .enumerate()
     {
         let request = json!({"command":["get_property", key], "request_id":id});
@@ -280,12 +291,41 @@ pub(crate) fn details_for(session: &str) -> Option<Value> {
                 return None;
             }
         } else if reply["error"] == "success" {
-            if let Some(value) = playback_property(key, data) {
-                details[key] = value;
+            match key {
+                "time-pos" => position = data.as_f64(),
+                "demuxer-cache-state" => details[key] = cache_sample(data, position),
+                _ => {
+                    if let Some(value) = playback_property(key, data) {
+                        details[key] = value;
+                    }
+                }
             }
         }
     }
     (owner()? == captured).then_some(details)
+}
+
+// Only the range containing the active position can describe the current buffer.
+// Keep the position, other ranges and any future cache fields inside this process.
+fn cache_sample(data: &Value, position: Option<f64>) -> Value {
+    let mut sample = json!({});
+    for key in ["raw-input-rate", "fw-bytes"] {
+        if let Some(value) = data[key].as_u64().filter(|&v| v <= (1 << 53) - 1) {
+            sample[key] = json!(value);
+        }
+    }
+    if let (Some(time), Some(ranges)) = (position, data["seekable-ranges"].as_array()) {
+        for range in ranges {
+            if let (Some(start), Some(end)) = (range["start"].as_f64(), range["end"].as_f64()) {
+                if 0.0 <= start && start <= time && time <= end && end <= MAX_START_SECONDS {
+                    sample["start"] = range["start"].clone();
+                    sample["end"] = range["end"].clone();
+                    break;
+                }
+            }
+        }
+    }
+    sample
 }
 
 /// All text comes from an allowlist, including the few subfields we expose
@@ -308,6 +348,7 @@ fn playback_property(key: &str, data: &Value) -> Option<Value> {
         return Some(result);
     }
     let allowed = match key {
+        "avsync" => return (data.as_f64()?.abs() <= 60.0).then(|| data.clone()),
         "file-format" => "matroska matroska,webm mkv webm mov,mp4,m4a,3gp,3g2,mj2 mov mp4 mpegts mpeg avi ogg flac mp3",
         "video-format" => "av1 h264 hevc h265 vp8 vp9 mpeg1video mpeg2video mpeg4 vc1 prores theora",
         "gamma" => "bt.1886 bt.709 srgb gamma2.2 gamma2.4 pq hlg st2084 smpte2084",
@@ -1239,9 +1280,9 @@ mod tests {
             _ipc_directory: Some(directory),
         };
         assert!(PLAYER.lock().unwrap().replace(player).is_none());
-        assert!(details_for("122").is_none());
+        assert!(details_for("122", true).is_none());
         let server = std::thread::spawn(move || {
-            for replace in [false, true] {
+            for (metering, replace) in [(false, false), (true, false), (true, true)] {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(IPC_IO_TIMEOUT)).unwrap();
                 let mut input = BufReader::new(socket.try_clone().unwrap());
@@ -1263,6 +1304,17 @@ mod tests {
                         "current-ao" => json!("coreaudio"),
                         "audio-bitrate" => json!(-1),
                         "frame-drop-count" => json!(0),
+                        "demuxer-cache-state" => {
+                            assert!(metering);
+                            json!({"fw-bytes":1200000,"raw-input-rate":1250000,"path":"private",
+                                "seekable-ranges":[{"start":2,"end":5}, {"start":40,"end":30},
+                                {"start":10,"end":48.5,"title":"private"}]})
+                        }
+                        "time-pos" => json!(25.0),
+                        "avsync" => json!(-0.012),
+                        "vo-delayed-frame-count" => json!(2),
+                        "mistimed-frame-count" => json!(3),
+                        "estimated-vf-fps" => json!(24.0),
                         "seeking" => json!(false),
                         "audio-device" | "path" | "filename" | "metadata" => {
                             panic!("private property")
@@ -1281,7 +1333,19 @@ mod tests {
                 }
             }
         });
-        let details = details_for("123").unwrap();
+        let basic = details_for("123", false).unwrap();
+        assert!(basic.get("avsync").is_none());
+        assert!(basic.get("demuxer-cache-state").is_none());
+        let details = details_for("123", true).unwrap();
+        assert_eq!(
+            details["demuxer-cache-state"],
+            json!({"fw-bytes":1200000,"raw-input-rate":1250000,"start":10,"end":48.5})
+        );
+        assert!(details.get("time-pos").is_none());
+        assert_eq!(details["avsync"], -0.012);
+        assert_eq!(details["vo-delayed-frame-count"], 2);
+        assert_eq!(details["mistimed-frame-count"], 3);
+        assert_eq!(details["estimated-vf-fps"], 24.0);
         assert_eq!(details["video-params"]["w"], 1920);
         assert_eq!(details["audio-out-params"]["format"], "float");
         assert_eq!(details["frame-drop-count"], 0);
@@ -1290,7 +1354,7 @@ mod tests {
         assert!(details.get("audio-bitrate").is_none());
         assert!(!details.to_string().contains("private"));
         assert!(
-            details_for("123").is_none(),
+            details_for("123", true).is_none(),
             "a seek invalidated the sample"
         );
         server.join().unwrap();

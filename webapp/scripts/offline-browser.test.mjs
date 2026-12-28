@@ -177,8 +177,55 @@ async function browser(sample, stage) {
       const [row] = await shelf.list();
       ok(row.title === "Ferry" && row.position >= 1, "restart lost receipt");
       await wait(() => get("play"), "restart list missing");
+      ok(get("review"), "no storage review");
+      get("review").click();
+      await wait(() => /Complete/.test(get("list").textContent), "review did not verify " + status());
+      ok(/verified/i.test(get("list").textContent), "missing verified byte count");
+      let external, altered = false, full = false;
+      const destination = await navigator.storage.getDirectory();
+      const folder = await destination.getDirectoryHandle("picker", {create:true});
+      window.showDirectoryPicker = async () => ({kind:"directory", async getFileHandle(name, options) {
+        const handle = await folder.getFileHandle(name, options);
+        external = handle;
+        return {kind:"file", name,
+          getFile:async () => {
+            const file = await handle.getFile();
+            if (!altered || !file.size) return file;
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            bytes[0] ^= 1; return new Blob([bytes]);
+          },
+          async createWritable(options) {
+            if (full) throw new DOMException("fixture", "QuotaExceededError");
+            return handle.createWritable(options);
+          }};
+      }});
+      const copy = async (move, expected) => {
+        get(move ? "move" : "copy").click();
+        if (move) { ok(get("confirm"), "move needs consent"); get("confirm").click(); }
+        await wait(() => expected.test(status()) && !get("shelf").hidden, "transfer " + status());
+      };
+      await copy(false, /Verified/);
+      ok((await external.getFile()).size === data.length, "wrong copy size");
+      const written = new Uint8Array(await (await external.getFile()).arrayBuffer());
+      ok(data.every((byte, i) => written[i] === byte), "wrong file bytes");
+      ok((await shelf.list())[0].position >= 1, "copy lost resume");
+      altered = true;
+      await copy(true, /Original kept/);
+      ok((await shelf.list()).length === 1, "altered destination removed original");
+      altered = false;
+      full = true;
+      await copy(true, /Original kept/);
+      ok((await shelf.list()).length === 1, "full destination removed original");
+      full = false;
+      await copy(true, /Verified/);
+      ok(!(await shelf.list()).length && get("restore"), "move did not retain undo");
+      await shelf.open(row.id, new AbortController().signal).then(() => { throw Error("removed file opened"); }, () => {});
+      get("restore").click();
+      await wait(() => get("play"), "missing restored playback");
+      ok((await shelf.list())[0].position >= 1, "restore lost resume");
       get("play").click();
       await wait(() => host.querySelector("video")?.currentTime >= 1, "restart did not seek");
+      await shelf.manage([row], "remove").then(() => { throw Error("active reader removed"); }, () => {});
       const retiredVideo = host.querySelector("video");
       const alt = profiles.addProfile("Other", "x");
       ok(!host.textContent.includes("Ferry") && !retiredVideo.getAttribute("src"), "revoked playback or label");
@@ -198,6 +245,14 @@ async function browser(sample, stage) {
       await wait(() => !get("play") && get("import") && !get("import").disabled, "file remains after delete");
       const next = offlineInventory(offlineViewer());
       ok((await next.list()).length === 0, "removed media remounted");
+      ok(get("restore") && get("purge"), "cleanup not recoverable");
+      get("purge").click();
+      ok(get("confirm") && get("cancel"), "purge needs a second confirmation");
+      get("cancel").click();
+      ok((await next.list(true)).length === 1, "cancel deleted media");
+      get("purge").click(); get("confirm").click();
+      await wait(() => !get("restore") && !get("import").disabled, "purge failed");
+      ok(!(await next.list(true)).length, "purged file retained");
       const save = () => next.save(new Blob([data], {type:"video/mp4"}), "https://private.invalid/secret", 0,
         new AbortController().signal);
       await save(); await save();
@@ -225,14 +280,20 @@ async function browser(sample, stage) {
       await replace(new Blob([changed], {type:"video/mp4"}));
       await next.open(rows[0].id, new AbortController().signal)
         .then(() => { throw Error("same-size corruption opened"); }, () => {});
+      ok((await next.inspect(rows[0], new AbortController().signal)).state === "Partial", "same-size corruption confirmed");
+      await replace(null);
+      const [missing] = await next.list();
+      ok((await next.inspect(missing, new AbortController().signal)).state === "Missing", "missing blob undetected");
       await replace(new Blob([data.slice(0,100)], {type:"video/mp4"}));
       db.close();
       const [broken] = await next.list();
       ok(broken.unavailable && broken.bytes === 100, "partial copy counted as complete");
-      await next.remove(broken.id);
+      ok((await next.inspect(broken, new AbortController().signal)).state === "Partial", "partial copy confirmed");
+      await next.manage([broken], "remove");
+      await next.manage(await next.list(true), "purge");
       ok(!(await next.list()).length, "damaged copy could not be removed");
       await save();
-      await next.clear();
+      await next.manage(await next.list(), "remove");
       ok(!(await next.list()).length, "clear failed");
       retire();
     }

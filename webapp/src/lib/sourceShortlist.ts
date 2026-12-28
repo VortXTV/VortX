@@ -236,6 +236,18 @@ function releaseFacts(row: Stream, input: ShortlistInput) {
   };
 }
 
+/** A trip estimate is a manual, read-only projection of already listed files.
+ * Match the requested height exactly. No fallback, ranking change or source identity leaves this call. */
+export function tripFileSizes(input: ShortlistInput, quality: number): number[] {
+  const sizes = new Set<number>();
+  for (const group of input.groups) for (const row of group.streams) {
+    if (!input.allowed(row) || row.infoHash !== undefined || resolutionOf(row) !== quality) continue;
+    const facts = releaseFacts(row, input);
+    if (facts?.bytes) sizes.add(facts.bytes);
+  }
+  return [...sizes].sort((a, b) => a - b);
+}
+
 type Facts = NonNullable<ReturnType<typeof releaseFacts>>;
 export type ShortlistRow = SourceRow & Facts & {
   cost?: number;

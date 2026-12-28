@@ -1,4 +1,5 @@
 import type { OfflineViewer } from "./offlineViewer";
+import { readTransfer } from "./playbackMeters";
 
 // Only this device has the files. No provider, player URL or account identifier
 // belongs to the inventory. A separate store keeps progress updates inexpensive.
@@ -10,6 +11,8 @@ export interface OfflineItem {
   position: number;
   savedAt: number;
   unavailable?: true;
+  expected?: number;
+  removed?: true;
 }
 interface Copy extends Omit<OfflineItem, "position"> { file: Blob; scope: string }
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -19,17 +22,22 @@ function check(signal?: AbortSignal) {
   if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
 }
 
-export function videoTitle(raw: string): string {
-  if (typeof raw !== "string" || raw.length > 160 || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069<>@/\\?#=%&]/.test(raw) ||
-      /(?:\b(?:bearer|token|secret|password|auth(?:orization)?|(?:set-)?cookie(?=\s*:)|api[-_]?key)\b|\b(?:www\.|[a-z0-9-]+\.(?:com|net|org|tv|io|app|invalid)\b)|\b[a-z][\w+.-]*:\S|[\w-]{25,}|[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,})/i.test(raw)) return "Offline video";
+export function videoTitle(raw: string, kind: "offline" | "movie" = "offline"): string {
+  const fallback = kind === "movie" ? "Movie" : "Offline video";
+  if (typeof raw !== "string" || raw.length > 160 || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069<>@/\\=%]/.test(raw) ||
+      /(?:\b(?:www\.|[a-z0-9-]+\.(?:com|net|org|tv|io|app|invalid)\b)|\b[a-z][\w+.-]*:\S|[\w-]{25,}|[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,})/i.test(raw)) return fallback;
+  // Catalogues include real names like “The Secret Garden” and “Anna & the King”.
+  // File labels use the stricter rule, including unqualified field names and query punctuation.
+  if (kind === "offline" ? /[?#&]|\b(?:bearer|token|secret|password|auth(?:orization)?|(?:set-)?cookie(?=\s*:)|api[-_]?key)\b/i.test(raw)
+      : /\b(?:bearer|token|password|auth(?:orization)?|api[-_]?key)\b|\b(?:(?:set-)?cookie|secret|signature|session[-_]?id)\s*:|[?&#]\w+[=:]|&(?:#\w+|sol|colon|equals);/i.test(raw)) return fallback;
   // Basic can also be part of a film title. Check for a credential pair
   // before adding a season label, and when reopening an already labelled row.
   for (const match of raw.matchAll(/\bbasic\s+([a-z0-9+_-]{2,})/gi)) {
     try {
-      if (atob(match[1]).includes(":")) return "Offline video";
+      if (atob(match[1]).includes(":")) return fallback;
     } catch { /* An ordinary word can follow Basic. */ }
   }
-  return raw.trim().replace(/\s+/g, " ") || "Offline video";
+  return raw.trim().replace(/\s+/g, " ") || fallback;
 }
 
 /** Exact public media paths only. Never turn a general add-on or proxy URL into a download. */
@@ -59,7 +67,8 @@ async function capacity(bytes: number) {
 
 /** The user's Save press is the only caller. Browser HTTP caches and credentials
  *  do not participate. Incomplete requests are cancelled before leaving the view. */
-export async function readPublicVideo(raw: string, current: () => boolean, signal: AbortSignal) {
+export async function readPublicVideo(raw: string, current: () => boolean, signal: AbortSignal,
+  progress?: (percent: number, rate: string) => void) {
   const guard = () => { check(signal); if (!current() || !publicVideo(raw)) failed(); };
   guard();
   const response = await fetch(raw, { credentials: "omit", mode: "same-origin", redirect: "error",
@@ -73,7 +82,10 @@ export async function readPublicVideo(raw: string, current: () => boolean, signa
         !length || !/^\d+$/.test(length)) failed();
     await capacity(Number(length));
     guard();
-    const file = await response.blob();
+    const file = progress ? await readTransfer(response, Number(length), signal, (received, rate) => {
+      guard();
+      progress(Math.floor(100 * received / Number(length)), rate);
+    }) : await response.blob();
     guard();
     if (file.size !== Number(length)) failed();
     return file;
@@ -227,20 +239,51 @@ export function offlineInventory(viewer: OfflineViewer) {
   }
   function receipt(row: Copy, place: number, listing = false): OfflineItem {
     const {id, title, bytes, duration, savedAt} = row;
-    if (row.scope !== scope || typeof id !== "string" || !validId.test(id)) failed();
+    if (row.scope !== scope || typeof id !== "string" || !validId.test(id) ||
+        ("removed" in row && row.removed !== true) || (!listing && row.removed)) failed();
+    const removed = row.removed ? { removed: true as const } : {};
     if (videoTitle(title) !== title ||
         !(row.file instanceof Blob) || row.file.size !== bytes || row.file.type !== "video/mp4" ||
         !Number.isSafeInteger(bytes) || bytes <= 0 || !Number.isFinite(duration) || duration <= 0 ||
         !Number.isSafeInteger(savedAt) || !Number.isFinite(new Date(savedAt).getTime())) {
       if (!listing) failed();
       return { id, title: "Unavailable video", bytes: row.file instanceof Blob ? row.file.size : 0,
-        duration: 0, savedAt: 0, position: 0, unavailable: true };
+        duration: 0, savedAt: Number.isSafeInteger(savedAt) ? savedAt : 0, position: 0, unavailable: true,
+        expected: Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0, ...removed };
     }
-    return {id, title, bytes, duration, savedAt, position: position(place, duration)};
+    return {id, title, bytes, duration, savedAt, position: position(place, duration), ...removed};
+  }
+
+  // The slot is opaque. One shared lock covers a local reader until playback
+  // or verification stops. Fail closed on cleanup if cross-tab locks are absent.
+  function exclusive<T>(work: () => Promise<T>) {
+    guard();
+    if (!slot || !navigator.locks?.request) failed();
+    return navigator.locks.request("offline." + slot, { mode: "exclusive", ifAvailable: true }, lock => {
+      if (!lock) failed();
+      return work();
+    });
   }
 
   return {
-    async list(): Promise<OfflineItem[]> {
+    canManage: typeof navigator.locks?.request === "function",
+    async protect(signal: AbortSignal) {
+      guard(signal);
+      if (!slot) failed();
+      if (!navigator.locks?.request) return async () => {};
+      return new Promise<() => Promise<void>>((resolve, reject) => {
+        const held = navigator.locks.request("offline." + slot, { mode: "shared", ifAvailable: true }, lock => {
+          guard(signal);
+          if (!lock) failed();
+          return new Promise<void>(release => {
+            signal.addEventListener("abort", () => release(), { once: true });
+            resolve(() => held);
+          });
+        });
+        void held.catch(reject);
+      });
+    },
+    async list(includeRemoved = false): Promise<OfflineItem[]> {
       guard();
       if (!slot) return [];
       const rows = await transaction<[Copy, number][]>(false, (files, places, done) => {
@@ -254,7 +297,8 @@ export function offlineInventory(viewer: OfflineViewer) {
         };
       });
       guard();
-      return rows.map(([file, place]) => receipt(file, place, true)).sort((a, b) => b.savedAt - a.savedAt);
+      return rows.map(([file, place]) => receipt(file, place, true)).filter(row => includeRemoved || !row.removed)
+        .sort((a, b) => b.savedAt - a.savedAt);
     },
     async save(input: Blob, label: string, start: number, signal: AbortSignal, observed?: Picture) {
       const live = () => guard(signal);
@@ -275,10 +319,19 @@ export function offlineInventory(viewer: OfflineViewer) {
         localStorage.setItem(key, next);
         slot = next;
       }
-      await transaction<void>(true, (files, places) => {
-        files.put(copy);
-        places.put(position(start, duration), id);
+      const write = () => transaction<void>(true, (files, places) => {
+        const previous = files.get(id);
+        previous.onsuccess = () => {
+          try {
+            live();
+            if (previous.result) {
+              if (!navigator.locks?.request || previous.result.scope !== scope || previous.result.removed) failed();
+            } else places.put(position(start, duration), id);
+            files.put(copy);
+          } catch { files.transaction.abort(); }
+        };
       }, signal);
+      await (typeof navigator.locks?.request === "function" ? exclusive(write) : write());
       live();
       return receipt(copy, start);
     },
@@ -295,23 +348,54 @@ export function offlineInventory(viewer: OfflineViewer) {
       guard(signal);
       return {item, file:row.file};
     },
+    async inspect(item: OfflineItem, signal: AbortSignal): Promise<import("./managedMedia").MediaReview> {
+      guard(signal);
+      if (item.removed) failed();
+      if (item.unavailable) return { state: item.bytes ? "Partial" : "Missing", verified: 0 };
+      try {
+        const opened = await this.open(item.id, signal);
+        if (opened.item.savedAt !== item.savedAt || opened.item.bytes !== item.bytes) return { state: "Unchecked", verified: 0 };
+        return { state: "Complete", verified: opened.file.size };
+      } catch (error) {
+        guard(signal);
+        return { state: error instanceof Error && error.message === "unavailable" ? "Partial" : "Unchecked", verified: 0 };
+      }
+    },
     async resume(item: OfflineItem, seconds: number) {
       const {id, duration} = item;
       if (!validId.test(id)) failed();
       return transaction<void>(true, (files, places) => {
-        const present = files.getKey(id);
+        const present = files.get(id);
         present.onsuccess = () => {
-          if (present.result && viewer.current()) places.put(position(seconds, duration), id);
+          if (present.result?.scope === scope && !present.result.removed && present.result.savedAt === item.savedAt &&
+              viewer.current()) places.put(position(seconds, duration), id);
         };
       });
     },
-    async remove(id: string) {
-      if (!validId.test(id)) failed();
-      return transaction<void>(true, (files, places) => { files.delete(id); places.delete(id); });
-    },
-    async clear() {
-      guard();
-      if (slot) await transaction<void>(true, (files, places) => { files.clear(); places.clear(); });
+    async manage(items: OfflineItem[], action: "remove" | "restore" | "purge", signal?: AbortSignal) {
+      guard(signal);
+      if (!items.length || !["remove", "restore", "purge"].includes(action) ||
+          items.some(row => !validId.test(row.id) || !!row.removed !== (action !== "remove"))) failed();
+      // Compare the exact confirmed rows in the same transaction. A later save
+      // or a changed position invalidates the request, including Remove all.
+      await exclusive(() => transaction<void>(true, (files, places) => {
+        for (const item of items) {
+          const copy = files.get(item.id), seek = places.get(item.id);
+          seek.onsuccess = () => {
+            try {
+              guard(signal);
+              const row: Copy = copy.result;
+              if (JSON.stringify(receipt(row, seek.result, true)) !== JSON.stringify(item)) failed();
+              if (action === "purge") { files.delete(item.id); places.delete(item.id); }
+              else {
+                if (action === "restore") delete row.removed;
+                else row.removed = true;
+                files.put(row);
+              }
+            } catch { files.transaction.abort(); }
+          };
+        }
+      }, signal));
     },
   };
 }

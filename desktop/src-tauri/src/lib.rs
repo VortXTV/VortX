@@ -722,12 +722,12 @@ fn mpv_stop() {
 
 /// The player's current state (`playing` / `idle` / `failed` + reason), for the overlay's state line.
 #[tauri::command]
-async fn mpv_status(details_for: Option<String>) -> serde_json::Value {
+async fn mpv_status(details_for: Option<String>, meters: Option<bool>) -> serde_json::Value {
     // Ordinary status checks stay cheap, including on clients without an info panel.
     if let Some(session) = details_for {
         if matches!(player::status(), player::PlayerState::Playing) {
             let sample = tauri::async_runtime::spawn_blocking(move || {
-                player::details_for(&session).map(|details| {
+                player::details_for(&session, meters == Some(true)).map(|details| {
                     serde_json::json!({"state":"playing", "sessionId":session, "details":details})
                 })
             });

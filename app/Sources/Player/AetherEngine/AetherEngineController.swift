@@ -930,6 +930,10 @@ final class AetherEngineController: NSObject, PlayerEngine {
     var playbackInfoGeneration: UInt64? { hasFirstFrame ? mount : nil }
 
     func playbackStats() -> [(String, String)] {
+        playbackStats(readMeter: nil)
+    }
+
+    func playbackStats(readMeter: ((PlaybackMeterInput) -> Void)?) -> [(String, String)] {
         let generation = mount
         guard hasFirstFrame, ownsMount(generation), let player else { return [] }
         var rows = [("Player", "AetherEngine")]
@@ -992,12 +996,46 @@ final class AetherEngineController: NSObject, PlayerEngine {
             // Direct HLS reports declared variant bandwidth, not a packet measurement.
             add(route == "remoteBypass" ? "Indicated bitrate" : "Stream bitrate", PlaybackInfo.bitrate(rate * 1e6))
         }
+        if readMeter == nil, let transfer = sample["transferMbps"] as? Double {
+            add("Transfer rate", PlaybackInfo.bitrate(transfer * 1e6))
+        }
         if !player.isSeeking, !awaitingSeekCompletion {
-            if route == "software" {
-                let ahead = player.bufferedPosition - player.currentTime
-                if ahead > 0 { add("Buffer", PlaybackInfo.buffer(ahead)) }
-            } else if route == "loopback" || route == "remoteBypass" {
-                add("Buffer", PlaybackInfo.buffer(sample["contiguousBuffer"] as? Double))
+            let path: PlaybackMeterInput.Path? = switch route {
+            case "software": .sampleBuffer
+            case "loopback": .hlsRemux
+            case "remoteBypass": .hls
+            default: nil
+            }
+            if let path {
+                var input = PlaybackMeterInput(path: path, revision: seekRevision, running: lastPaused == false)
+                if path == .sampleBuffer {
+                    let ahead = player.bufferedPosition - player.currentTime
+                    if ahead > 0 { input.ahead = ahead }
+                } else {
+                    input.ahead = sample["contiguousBuffer"] as? Double
+                    if let start = sample["bufferStart"] as? Double, let end = sample["bufferEnd"] as? Double,
+                       start.isFinite, end.isFinite, start < end { input.cached = start...end }
+                }
+                if let readMeter {
+                    if player.positionIsSettled {
+                        input.dropped = sample["dropped"] as? Int
+                        if path == .sampleBuffer, let queued = sample["queuedFrames"] as? Int, queued > 0 {
+                            input.outputCount = UInt64(queued)
+                        }
+                        input.activeTransferMbps = sample["transferMbps"] as? Double
+                        input.bytes = sample["inputBytes"] as? Int64
+                        input.sourceEpoch = sample["sourceEpoch"] as? UInt64
+                        input.totalFrameDelay = sample["frameDelay"] as? Double
+                        // A loopback consumer can drain local fragments while its
+                        // source reader is idle, or refill at a different rate.
+                        if path == .hlsRemux, let bytes = sample["sourceBytes"] as? Int64, bytes > 0 {
+                            input.sourceBytes = bytes
+                        }
+                        readMeter(input)
+                    }
+                } else {
+                    add("Buffer", PlaybackInfo.buffer(input.ahead))
+                }
             }
         }
         return ownsMount(generation) ? rows : []

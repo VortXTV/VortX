@@ -24,6 +24,7 @@ struct TVDownloadsView: View {
     @State private var readyGroups: [DownloadGroup] = []
     @ObservedObject private var store = DownloadStore.shared
     @State private var downloadLaunchID: UUID?
+    @State private var missingDownload = false
     private enum RetryFocus: Hashable { case action(UUID), unavailable(UUID) }
     @FocusState private var retryFocus: RetryFocus?
     @ObservedObject private var manager = DownloadManager.shared
@@ -45,6 +46,8 @@ struct TVDownloadsView: View {
                 .padding(.horizontal, Theme.Space.screenEdge)
             if query.enabled {
                 DownloadTimeSummary(offline: offline, limit: $finishWithin, checking: !checked && !query.completed.isEmpty)
+                    .padding(.horizontal, Theme.Space.screenEdge)
+                DownloadTripLink(list: .device)
                     .padding(.horizontal, Theme.Space.screenEdge)
             }
             // Grouped: each series is ONE folder holding its episodes sorted by season then episode
@@ -75,6 +78,11 @@ struct TVDownloadsView: View {
             readyFor = query
         }
         .onDisappear { downloadLaunchID = nil; readyFor = nil; readyGroups = [] }
+        .alert("Download unavailable", isPresented: $missingDownload) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Open Manage storage to check this file. Its download entry has been kept.")
+        }
     }
 
     /// Section title + the total storage used by completed downloads, right-aligned.
@@ -82,6 +90,7 @@ struct TVDownloadsView: View {
         HStack(alignment: .firstTextBaseline) {
             Text("Downloads").sectionTitleStyle()
             Spacer(minLength: Theme.Space.md)
+            DownloadDiskButton()
             Text(store.formattedTotalSize())
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textTertiary)
@@ -172,6 +181,7 @@ struct TVDownloadsView: View {
                     .lineLimit(2)
                 subtitle(record)
                 DownloadTimeLabel(record: record, offline: offline)
+                if record.state == .downloading { DownloadRateLabel(record: record) }
                 if record.state == .downloading || record.state == .paused {
                     ProgressView(value: record.fractionComplete)
                         .tint(Theme.Palette.accent)
@@ -276,7 +286,11 @@ struct TVDownloadsView: View {
             case .queued:
                 EmptyView()
             }
-            actionChip("Delete", "trash", role: .destructive) { manager.cancel(id: record.id) }
+            if record.state == .completed {
+                DownloadDiskButton(record: record)
+            } else {
+                actionChip("Delete", "trash", role: .destructive) { manager.cancelPending(record) }
+            }
         }
     }
 
@@ -292,13 +306,13 @@ struct TVDownloadsView: View {
 
     /// Play a completed download from its LOCAL file. Rebuilds the engine `PlaybackMeta` so progress /
     /// Continue Watching record exactly as for a streamed source; the request is presented `torrent: false`
-    /// because a finished file plays directly (never back through the loopback torrent server). Fail-soft if
-    /// the file was purged out from under us: drop the stale row instead of presenting a dead player.
+    /// because a finished file plays directly (never back through the loopback torrent server).
+    /// Leave a missing file in the index for an explicit storage review.
     private func play(_ record: DownloadRecord) {
         guard store.permitsLibrary else { return }
         guard record.state == .completed, store.fileExists(for: record) else {
             if record.remoteURL == "vortx-offline://server" { ServerOriginalStore.shared.refresh(); return }
-            if record.state == .completed { manager.cancel(id: record.id) }   // file gone -> clean up the stale row
+            if record.state == .completed { missingDownload = true }
             return
         }
         guard let playback = store.playableDownload(id: record.id, expected: record.playbackMeta) else { return }

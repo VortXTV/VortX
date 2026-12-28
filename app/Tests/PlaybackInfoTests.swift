@@ -8,6 +8,14 @@ import Foundation
     var strings: [String: String] = [:], ints: [String: Int] = [:], numbers: [String: Double] = [:]
     var appliedDynamicRange: ContentDynamicRange?
     var requestedHardwareDecoder = "videotoolbox"
+    struct Output { var drawableGeneration: UInt64 = 20 }
+    var metalLayer = Output()
+    var settled = true
+    struct Transport {
+        var seekSettled: Bool, seekGeneration: UInt64 = 3
+        var position: Double? = 8, playbackRequested = true, cachedAhead: Double? = 3.25
+    }
+    func localNNTPPlaybackSample(owner: Int) -> Transport? { Transport(seekSettled: settled) }
     #if os(tvOS)
     var lastReceiptFrameDropsPerMinute: Double?
     #endif
@@ -20,6 +28,12 @@ import Foundation
 
 enum MPVProperty { static let aid = "aid" }
 
+struct MPVDemuxerCacheSnapshot {
+    static func read(from handle: Int, includeMeterData: Bool) -> Self { .init() }
+    var meterRanges: [(Double, Double)] { [(4, 9), (20, 30)] }
+    func integer(_ key: String) -> Int? { key == "raw-input-rate" ? 625_000 : nil }
+}
+
 @MainActor final class AppleFixture {
     let player = AVPlayer()
     var item: AVPlayerItem? { player.currentItem }
@@ -29,6 +43,11 @@ enum MPVProperty { static let aid = "aid" }
     var badgeMetadataItem: AVPlayerItem?
     var infoFormat = AVPlaybackInfo.Format()
     var isRemuxMounted = false
+    var seekRequestGeneration: UInt64 = 1
+    var remuxTimelineOrigin = 0.0
+    var pendingRequestedSourcePositionSeconds: Double?
+    var playbackRequested = true
+    var meterPositionSettled = true
     var selectedRemuxAudioSourceIndex: Int?
     struct AudioTrack {
         enum Delivery { case transcode, streamCopy }
@@ -40,6 +59,16 @@ enum MPVProperty { static let aid = "aid" }
     struct Server { var signaling: Signaling? }
     struct Remote { let authoritativeFrameRate: Double }
     var remuxHLSServer: Server?, remuxRemoteMount: Remote?
+}
+
+private final class MeterSplitItem: AVPlayerItem, @unchecked Sendable {
+    override func currentTime() -> CMTime { CMTime(value: 10, timescale: 1) }
+    override var loadedTimeRanges: [NSValue] {
+        [(8, 13), (13, 19), (21, 90)].map { start, end in
+            NSValue(timeRange: CMTimeRange(start: CMTime(value: Int64(start), timescale: 1),
+                                          end: CMTime(value: Int64(end), timescale: 1)))
+        }
+    }
 }
 
 @main @MainActor enum PlaybackInfoTests {
@@ -72,6 +101,16 @@ enum MPVProperty { static let aid = "aid" }
         mpv.ints["frame-drop-count"] = 0
         check(read()["Video decoder"]?.contains("Hardware") == true && read()["Dropped"] == "0 total",
               "confirmed hardware decode and measured zero")
+        var measured: PlaybackMeterInput?
+        _ = mpv.playbackStats(readMeter: { measured = $0 })
+        check(measured?.cached == 4...9 && measured?.ahead == 3.25 && measured?.inputBytesPerSecond == 625_000 &&
+              measured?.outputCount == 20 && measured?.dropped == 0 && measured?.revision == 3,
+              "mounted demuxer reads only measured rates, counters and the cache range at playhead")
+        mpv.settled = false
+        measured = nil
+        _ = mpv.playbackStats(readMeter: { measured = $0 })
+        check(measured == nil, "unsettled seeks cannot contribute a previous cache sample")
+        mpv.settled = true
         mpv.strings["hwdec-current"] = "no"
         check(read()["Video decoder"]?.contains("software") == true, "verified silent fallback")
         mpv.strings["audio-codec-name"] = "truehd"
@@ -101,7 +140,7 @@ enum MPVProperty { static let aid = "aid" }
         mpv.activeLoadToken = nil
         check(read().isEmpty, "retired mpv load has no rows")
         let apple = AppleFixture()
-        let item = AVPlayerItem(asset: AVMutableComposition())
+        let item = MeterSplitItem(asset: AVMutableComposition())
         apple.player.replaceCurrentItem(with: item)
         apple.badgeMetadataItem = item
         apple.infoFormat = .init(videoCodec: "hvc1", frameRate: 24, range: .pq,
@@ -110,6 +149,25 @@ enum MPVProperty { static let aid = "aid" }
         check(native()["Player"] == "AVPlayer" && native()["Video codec"] == "HEVC"
               && native()["Audio format"] == "2ch · 44.1 kHz" && native()["Input range"] == "HDR (PQ)",
               "AVPlayer without access logs still exposes enabled formats")
+        measured = nil
+        _ = apple.playbackStats(readMeter: { measured = $0 })
+        check(measured?.path == .direct && measured?.bytes == nil && measured?.dropped == nil,
+              "AVPlayer with no events does not manufacture network or drop readings")
+        apple.isRemuxMounted = true
+        apple.remuxTimelineOrigin = 40
+        _ = apple.playbackStats(readMeter: { measured = $0 })
+        check(measured?.cached == 48...59 && measured?.ahead == 9,
+              "native remux bounds follow the achieved source origin without counting a future island")
+        apple.isRemuxMounted = false
+        apple.remuxTimelineOrigin = 0
+        let revoked = apple.playbackStats(readMeter: { _ in apple.nativeMediaAdmission = { false } })
+        check(revoked.isEmpty, "revocation before publication retires the sample")
+        apple.nativeMediaAdmission = nil
+        apple.pendingRequestedSourcePositionSeconds = 2
+        measured = nil
+        _ = apple.playbackStats(readMeter: { measured = $0 })
+        check(measured == nil, "a pending AVPlayer seek retires the playback history")
+        apple.pendingRequestedSourcePositionSeconds = nil
         apple.player.replaceCurrentItem(with: AVPlayerItem(asset: AVMutableComposition()))
         check(native()["Video codec"] == nil && native()["Audio format"] == nil,
               "item replacement drops the previous format sample")
@@ -145,6 +203,14 @@ enum MPVProperty { static let aid = "aid" }
         }
         check(tv.contains("if showStats, type == .menu") && tv.contains("playbackInfoAccessibilityItems"),
               "TV Back dismisses playback info and remote accessibility includes live rows")
+        for path in ["app/SourcesiOS/DownloadQueueView.swift", "app/SourcesiOS/iOSRootView.swift",
+                     "app/SourcesTV/TVDownloadsView.swift"] {
+            let screen = try String(contentsOfFile: path, encoding: .utf8)
+            check(screen.contains("DownloadRateLabel(record: record)"), "actual transfer rows show byte rates in " + path)
+        }
+        let server = try String(contentsOfFile: "app/SourcesShared/ServerOriginalControls.swift", encoding: .utf8)
+        check(server.components(separatedBy: "DownloadRateLabel(transfer: active.id, bytes: store.received)").count == 3,
+              "both owner-filtered server transfers show byte rates")
         if failures != 0 { exit(1) }
     }
 }

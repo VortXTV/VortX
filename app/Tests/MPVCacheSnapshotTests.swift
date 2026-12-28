@@ -18,7 +18,7 @@ private enum MPVCacheSnapshotTests {
     static func double(_ value: Double) -> mpv_node {
         var node = mpv_node(); node.format = MPV_FORMAT_DOUBLE; node.u.double_ = value; return node
     }
-    static func snapshot(_ fields: [(String, mpv_node)]) -> MPVDemuxerCacheSnapshot {
+    static func snapshot(_ fields: [(String, mpv_node)], meter: Bool = false) -> MPVDemuxerCacheSnapshot {
         var keys = fields.map { strdup($0.0) }
         defer { keys.forEach { free($0) } }
         var values = fields.map(\.1)
@@ -27,13 +27,51 @@ private enum MPVCacheSnapshotTests {
                 var list = mpv_node_list(num: Int32(fields.count), values: valueBuffer.baseAddress, keys: keyBuffer.baseAddress)
                 return withUnsafeMutablePointer(to: &list) {
                     var node = mpv_node(); node.format = MPV_FORMAT_NODE_MAP; node.u.list = $0
-                    return MPVDemuxerCacheSnapshot(node: node)
+                    return MPVDemuxerCacheSnapshot(node: node, includeMeterData: meter)
+                }
+            }
+        }
+    }
+
+    static func meter() throws {
+        let rate = ("raw-input-rate", integer(2_000_000))
+        try check("input rate accepts an observed integer only when demanded",
+                  snapshot([rate]).integer(rate.0) == nil && snapshot([rate], meter: true).integer(rate.0) == 2_000_000 &&
+                  snapshot([rate, rate], meter: true).integer(rate.0) == nil &&
+                  snapshot([(rate.0, integer(-1))], meter: true).integer(rate.0) == nil)
+        var keys = [strdup("start"), strdup("end")]
+        defer { keys.forEach { free($0) } }
+        var values = [double(5), double(10)]
+        try keys.withUnsafeMutableBufferPointer { names in
+            try values.withUnsafeMutableBufferPointer { numbers in
+                var map = mpv_node_list(num: 2, values: numbers.baseAddress, keys: names.baseAddress)
+                try withUnsafeMutablePointer(to: &map) { pointer in
+                    var range = mpv_node(); range.format = MPV_FORMAT_NODE_MAP; range.u.list = pointer
+                    try withUnsafeMutablePointer(to: &range) { entry in
+                        var list = mpv_node_list(num: 1, values: entry, keys: nil)
+                        try withUnsafeMutablePointer(to: &list) { storage in
+                            var node = mpv_node(); node.format = MPV_FORMAT_NODE_ARRAY; node.u.list = storage
+                            let pair = ("seekable-ranges", node)
+                            let original = snapshot([pair])
+                            let measured = snapshot([pair], meter: true)
+                            try check("demand-only ranges preserve the existing seek witness",
+                                      original.meterRanges.isEmpty && original.double("seekable-start") == 5 &&
+                                      measured.meterRanges.count == 1 && measured.meterRanges.first?.0 == 5 &&
+                                      measured.meterRanges.first?.1 == 10)
+                            try check("duplicate maps are ambiguous", snapshot([pair, pair], meter: true).meterRanges.isEmpty)
+                            numbers[1] = double(.nan)
+                            try check("nonfinite endpoints cannot describe a buffer", snapshot([pair], meter: true).meterRanges.isEmpty)
+                            numbers[1] = double(1)
+                            try check("invalid bounds cannot describe a buffer", snapshot([pair], meter: true).meterRanges.isEmpty)
+                        }
+                    }
                 }
             }
         }
     }
 
     static func pure() throws {
+        try meter()
         typealias P = MPVCacheReanchorPolicy
         let valid = snapshot([("fw-bytes", integer(0)), ("debug-low-level-seeks", integer(0)),
                               ("underrun", flag(0)), ("idle", flag(1)), ("debug-seeking", double(104.125))])

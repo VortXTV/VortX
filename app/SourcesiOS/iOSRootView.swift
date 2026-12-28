@@ -4192,6 +4192,7 @@ struct DownloadsView: View {
     let onPlay: (DownloadRecord) -> Void
     var readyOnly = false
     @State private var readyGroups: [DownloadGroup] = []
+    @State private var missingDownload = false
 
     @VisibleCore private var core
     @ObservedObject private var profiles = ProfileStore.shared
@@ -4231,11 +4232,13 @@ struct DownloadsView: View {
                         .foregroundStyle(Theme.Palette.textTertiary)
                 }
             }
+            if !readyOnly { DownloadDiskButton() }
             // Grouped: each series is ONE folder holding its episodes sorted season-then-episode (regardless
             // of download order); a movie renders as a standalone row. The grouping is derived from the shared
             // store, so this iOS/Mac screen renders the SAME per-show folders as the Apple TV downloads screen.
             if query.enabled {
                 DownloadTimeSummary(offline: offline, limit: $finishWithin, checking: !checked && !query.completed.isEmpty)
+                if !readyOnly { DownloadTripLink(list: .device) }
             }
             if !readyOnly { ServerOriginalDownloads(onPlay: onPlay) }
             if readyOnly && available.isEmpty {
@@ -4267,6 +4270,11 @@ struct DownloadsView: View {
             readyFor = query
         }
         .onDisappear { readyFor = nil; readyGroups = [] }
+        .alert("Download unavailable", isPresented: $missingDownload) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Open Manage storage to check this file. Its download entry has been kept.")
+        }
         #if os(macOS)
         .alert("Download unavailable", isPresented: $showsUnavailableExternalDownload) {
             Button("OK", role: .cancel) {}
@@ -4348,6 +4356,7 @@ struct DownloadsView: View {
                 if !readyOnly, record.state == .completed {
                     DownloadSubtitleButton(record: record)
                 }
+                if record.state == .downloading { DownloadRateLabel(record: record) }
                 if record.state == .downloading || record.state == .paused {
                     ProgressView(value: record.fractionComplete)
                         .tint(Theme.Palette.accent)
@@ -4453,14 +4462,18 @@ struct DownloadsView: View {
             case .queued:
                 EmptyView()
             }
-            iconButton("trash", "Delete") {
-                #if os(macOS)
-                if let location = record.macDownloadLocationID, downloadLocations.directory(for: location) == nil {
-                    showsUnavailableExternalDownload = true
-                    return
+            if record.state == .completed {
+                DownloadDiskButton(record: record)
+            } else {
+                iconButton("trash", "Delete") {
+                    #if os(macOS)
+                    if let location = record.macDownloadLocationID, downloadLocations.directory(for: location) == nil {
+                        showsUnavailableExternalDownload = true
+                        return
+                    }
+                    #endif
+                    manager.cancelPending(record)
                 }
-                #endif
-                manager.cancel(id: record.id)
             }
         }
     }
@@ -4489,7 +4502,7 @@ struct DownloadsView: View {
                 return
             }
             #endif
-            manager.cancel(id: record.id)   // Missing default-folder file: clean up the stale row.
+            missingDownload = true
             return
         }
         onPlay(record)

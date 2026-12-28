@@ -2078,3 +2078,156 @@ test("a deferred browser volume event cannot discard a quieter choice on a sched
   ui.video.dispatchEvent(new Event("volumechange"));
   assert.equal(JSON.parse(store.get("vortx.web.player.volume.v2")).volume, .15);
 });
+
+test("Live meters isolate the contiguous buffer, short frame history, route and callback lifecycle", () => {
+  const original = performance;
+  let wall = 10000, seq = 0, drops = 2, total = 180;
+  globalThis.performance = { now: () => wall };
+  const callbacks = new Map();
+  const ui = mount({ media: {
+    readyState: 4, videoWidth: 640, videoHeight: 360, sinkId: "",
+    buffered: { length: 2, start: i => [580, 700][i], end: i => [606.25, 900][i] },
+    getVideoPlaybackQuality: () => ({ totalVideoFrames: total, droppedVideoFrames: drops }),
+    requestVideoFrameCallback(fn) { callbacks.set(++seq, fn); return seq; },
+    cancelVideoFrameCallback(id) { callbacks.delete(id); },
+  } });
+  function frame(n, at) {
+    assert.equal(callbacks.size, 1);
+    const fn = callbacks.get(seq);
+    callbacks.delete(seq);
+    fn(at + 5, { presentedFrames: n, presentationTime: at });
+  }
+  try {
+    assert.equal(callbacks.size, 0);
+    ui.stage.dispatchEvent(keydown("Info"));
+    const panel = ui.host.querySelector(".pl-info");
+    const button = document.activeElement;
+    assert.match(panel.textContent, /Buffered range580 – 606.3 s/);
+    assert.doesNotMatch(panel.textContent, /700|900|p95|NaN/);
+    for (let i = 0; i <= 20; i++) frame(i + 1, wall + i * 40);
+    frame(23, wall + 995); // skipped callback is not a frame-time observation
+    wall += 1000; ui.video.currentTime++; total += 23; drops++;
+    tick();
+    assert.match(panel.textContent, /Frame interval.*p50.*p95.*40.0 .*40.0 ms/);
+    assert.match(panel.textContent, /Buffer low.*high5.3 .*6.3 s/);
+    assert.match(panel.textContent, /Output drops1(?!\d)/);
+    assert.ok(panel.querySelector(".pl-history")?.children.length >= 2);
+    assert.equal(panel.querySelector(".pl-history").getAttribute("aria-hidden"), "true");
+    assert.equal(document.activeElement, button);
+    ui.video.sinkId = "private-speaker";
+    tick();
+    assert.doesNotMatch(panel.textContent, /p95|Buffer low|private-speaker|Output drops/);
+    const prior = callbacks.get(seq);
+    ui.video.dispatchEvent(new Event("seeking"));
+    prior(wall, { presentedFrames: 1, presentationTime: wall });
+    assert.equal(callbacks.size, 1, "a cancelled frame cannot schedule a second callback");
+    for (let i = 0; i <= 20; i++) frame(i + 1, wall + i * 30);
+    wall += 1000; ui.video.currentTime++; tick();
+    assert.match(panel.textContent, /30.0 .*30.0 ms/);
+    wall += 31000; ui.video.currentTime += 31; tick();
+    assert.doesNotMatch(panel.textContent, /p95|Buffer low|Output drops/);
+    ui.video.dispatchEvent(new Event("emptied"));
+    const late = callbacks.get(seq);
+    document.hidden = true;
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    assert.equal(callbacks.size, 0);
+    late(wall, { presentedFrames: 2, presentationTime: wall });
+    assert.equal(callbacks.size, 0);
+  } finally { document.hidden = false; globalThis.performance = original; ui.dispose(); }
+});
+
+test("HLS meters count completed active media bytes only, never playlist bitrate, local replay or a retired loader", () => {
+  const original = performance;
+  let wall = 10000;
+  globalThis.performance = { now: () => wall };
+  const ui = mount({ media: { readyState: 4, videoWidth: 1280, videoHeight: 720 } });
+  const listeners = new Map();
+  class Hls {
+    static Events = { FRAG_LOADED: "load", MANIFEST_LOADING: "manifest", MEDIA_DETACHING: "detach" };
+    media = ui.video;
+    levels = [{ bitrate: 90000000 }];
+    on(name, fn) { listeners.set(name, fn); }
+    off(name, fn) { if (listeners.get(name) === fn) listeners.delete(name); }
+  }
+  try {
+    ui.controller.setHls(new Hls());
+    assert.equal(listeners.has("load"), false);
+    ui.stage.dispatchEvent(keydown("Info"));
+    const panel = ui.host.querySelector(".pl-info");
+    const load = listeners.get("load");
+    assert.equal(typeof load, "function");
+    const stats = { loaded: 1250000, loading: { start: wall + 100, end: wall + 600 } };
+    const event = { frag: { type: "main", stats }, networkDetails: { responseURL: "private" } };
+    wall += 1000;
+    for (const invalid of [
+      { ...event, networkDetails: null },
+      { ...event, frag: {type:"subtitle", stats} },
+      { ...event, frag: {type:"main", stats:{...stats, aborted:true}} },
+      { ...event, frag: {type:"main", stats:{...stats, loaded:Infinity}} },
+      { ...event, frag: {type:"main", stats:{...stats, loading:{start:1, end:2}}} },
+    ]) load("load", invalid);
+    tick();
+    assert.doesNotMatch(panel.textContent, /Mb\/s|private|NaN/);
+    load("load", event);
+    load("load", event);
+    wall += 1000;
+    load("load", {...event, part: {stats:{loaded:250000, loading:{start:11300, end:11800}}}});
+    tick();
+    assert.match(panel.textContent, /Last HLS load4.00 Mb\/s/);
+    assert.match(panel.textContent, /HLS received1.50 MB/);
+    assert.doesNotMatch(panel.textContent, /private|90.00 Mb/);
+    ui.video.dispatchEvent(new Event("playing"));
+    tick();
+    assert.match(panel.textContent, /HLS received1.50 MB/, "resuming the same source retains current transfer history");
+    listeners.get("detach")();
+    tick();
+    assert.doesNotMatch(panel.textContent, /Mb\/s|HLS received/);
+    wall += 1000;
+    load("load", {...event, part: {stats:{ loaded: 500000, loading:{start:12200,end:12800} }}});
+    tick();
+    assert.match(panel.textContent, /HLS received0.50 MB/);
+    listeners.get("manifest")();
+    tick();
+    assert.doesNotMatch(panel.textContent, /Mb\/s|HLS received/);
+    ui.controller.setHls(null);
+    assert.equal(listeners.size, 0);
+    load("load", event);
+    tick();
+    assert.doesNotMatch(panel.textContent, /HLS|Mb\/s/);
+    ui.controller.setHls(new Hls());
+    tick();
+    assert.equal(listeners.has("load"), true);
+    ui.controller.dismissSurface();
+    assert.equal(listeners.size, 0);
+  } finally { globalThis.performance = original; ui.dispose(); }
+});
+
+test("direct playback labels decoded byte deltas separately and shows an empty buffer while stalled", () => {
+  const original = performance;
+  let wall = 10000;
+  globalThis.performance = {now:()=>wall};
+  const ui = mount({media:{
+    readyState:4, webkitVideoDecodedByteCount:20000000, webkitAudioDecodedByteCount:4000000,
+    buffered:{length:1,start:()=>500,end:()=>610},
+  }});
+  try {
+    ui.stage.dispatchEvent(keydown("Info"));
+    const panel = ui.host.querySelector(".pl-info");
+    wall += 1000; ui.video.currentTime++;
+    ui.video.webkitVideoDecodedByteCount += 1250000;
+    ui.video.webkitAudioDecodedByteCount += 250000;
+    tick();
+    assert.match(panel.textContent,/Video decoded1.25 MB/);
+    assert.match(panel.textContent,/Audio decoded0.25 MB/);
+    assert.doesNotMatch(panel.textContent,/HLS received|Player input/);
+    ui.video.buffered = {length:1,start:()=>700,end:()=>800};
+    ui.video.readyState = 1;
+    wall += 1000; tick();
+    assert.match(panel.textContent,/Buffered ahead0 s/);
+    assert.doesNotMatch(panel.textContent,/Buffered range|700|800/);
+    ui.video.dispatchEvent(new Event("seeking"));
+    ui.video.readyState = 4;
+    wall += 1000; tick();
+    assert.doesNotMatch(panel.textContent,/Video decoded|Audio decoded/);
+  } finally { globalThis.performance = original; ui.dispose(); }
+});

@@ -255,6 +255,7 @@ enum DownloadSubtitleFile {
 @MainActor final class CoreBridge {
     static let shared = CoreBridge()
     var allowed = true
+    var playerActive = false
     struct NativePlaybackReadCapability {
         @MainActor func permitsSeasonSubtitles() -> Bool { CoreBridge.shared.allowed }
     }
@@ -272,7 +273,7 @@ extension AppleOfflineHomeTests {
                                     stamp: account.uuidString)
         }
         install(one)
-        let owner = OfflineViewer.current!
+        var owner = OfflineViewer.current!
         let library = OfflineLibrary(root: root)
         let sessionForMenu = UUID().uuidString
         let raw = try JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: ["url": url.absoluteString]))
@@ -304,6 +305,13 @@ extension AppleOfflineHomeTests {
         var native = entry.offlineRecord
         precondition(!owner.includes(native))
         native.ownerAccountID = one.uuidString.lowercased()
+        precondition(owner.includes(native))
+        native.originProfileID = UUID()
+        precondition(!owner.includes(native))
+        native.originProfileID = profile
+        native.originViewerStamp = "superseded"
+        precondition(!owner.includes(native))
+        native.originViewerStamp = feedback.viewer!.stamp
         precondition(owner.includes(native))
         native.peerProfileID = UUID()
         precondition(!owner.includes(native))
@@ -384,6 +392,32 @@ extension AppleOfflineHomeTests {
         let restored = OfflineLibrary(root: root)
         precondition(restored.open(saved, viewer: owner) != nil)
         let folder = restored.open(saved, viewer: owner)!.deletingLastPathComponent()
+        let original = restored.open(saved, viewer: owner)!
+        let stamp = ServerOriginalStamp(original)
+        try restored.changeReviewedCopy(saved, viewer: owner, action: .remove)
+        let reopened = OfflineLibrary(root: root)
+        precondition(reopened.open(saved, viewer: owner) == nil && reopened.copies(for: owner).isEmpty)
+        let removed = reopened.reviewedCopies(for: owner).first!
+        precondition(removed.offlineRemoved == true && ServerOriginalStamp(original) == stamp)
+        precondition(reopened.interrupted(for: owner) == nil)
+        install(two)
+        precondition(reopened.reviewedCopies(for: .current!).isEmpty)
+        precondition((try? reopened.changeReviewedCopy(removed, viewer: owner, action: .restore)) == nil)
+        install(one)
+        let reopenedViewer = OfflineViewer.current!
+        let displaced = root.appendingPathComponent("evicted.mp4")
+        try FileManager.default.moveItem(at: original, to: displaced)
+        let evicted = OfflineLibrary(root: root)
+        precondition(evicted.reviewedCopies(for: reopenedViewer) == [removed])
+        guard (try? evicted.changeReviewedCopy(removed, viewer: reopenedViewer, action: .restore)) == nil else {
+            print("FAIL a missing player save was restored after eviction")
+            exit(1)
+        }
+        try FileManager.default.moveItem(at: displaced, to: original)
+        try reopened.changeReviewedCopy(removed, viewer: reopenedViewer, action: .restore)
+        precondition(reopened.copies(for: reopenedViewer) == [saved] && ServerOriginalStamp(original) == stamp)
+        print("PASS recoverable player save, hidden after relaunch, protected across viewer changes, exact restore")
+        owner = reopenedViewer
         let orphan = folder.appendingPathComponent(UUID().uuidString + ".mp4")
         let unrelated = folder.appendingPathComponent("something.mp4")
         try movie.write(to: orphan)
@@ -411,7 +445,12 @@ extension AppleOfflineHomeTests {
         SceneCareAccess.roster = "roster"
         let current = OfflineViewer.current!
         precondition(!restored.remove(saved, viewer: owner))
-        precondition(restored.remove(saved, viewer: current) && restored.copies(for: current).isEmpty)
+        try restored.changeReviewedCopy(saved, viewer: current, action: .remove)
+        let toDelete = restored.reviewedCopies(for: current).first!
+        try restored.changeReviewedCopy(toDelete, viewer: current, action: .delete)
+        precondition(restored.reviewedCopies(for: current).isEmpty && !FileManager.default.fileExists(atPath: original.path))
+        precondition(FileManager.default.fileExists(atPath: unrelated.path))
+        print("PASS permanent player-save deletion keeps unrelated files")
         ServerOriginalFixture.use(.init(body: movie))
         precondition(restored.start(source, viewer: current, session: session, mounted: { true }) != nil)
         for _ in 0..<500 where restored.transfer(for: current) != nil { try await Task.sleep(for: .milliseconds(10)) }
@@ -479,6 +518,7 @@ extension CoreBridge {
 @MainActor final class DownloadStore: ObservableObject {
     static let shared = DownloadStore()
     var permitsLibrary = true
+    var diskOperation: UUID?
     func record(id: UUID) -> DownloadRecord? { nil }
     let fileManager = FileManager.default
     var pendingProgressRecords: [UUID: DownloadRecord] = [:]
@@ -531,6 +571,20 @@ struct iOSPlayerLaunch: Identifiable {
 extension View {
     func macBackAffordance() -> some View { self }
     func iOSPlayerCover(_ player: Binding<iOSPlayerLaunch?>, account: StremioAccount, core: CoreBridge) -> some View { self }
+}
+struct DownloadTripLink: View {
+    enum List { case device }
+    var list: List
+    var body: some View { EmptyView() }
+}
+@MainActor final class FullscreenPlaybackGate {
+    static let shared = FullscreenPlaybackGate()
+    var playerActive = false
+}
+struct DownloadDiskButton: View {
+    var record: DownloadRecord?
+    var offlineViewer: OfflineViewer?
+    var body: some View { EmptyView() }
 }
 struct ChipButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { configuration.label }

@@ -738,8 +738,14 @@ private struct NonSeriesEpisodeLifecycleContractTests {
         expect(downloadStoreSource.contains("head.usesSeriesLifecycle")
                && downloadStoreSource.contains("records.first?.usesSeriesLifecycle"),
                "download sorting and grouping use the lifecycle fence")
-        expect(downloadManagerSource.contains("record.usesSeriesLifecycle"),
-               "download reclamation uses the lifecycle fence")
+        let trip = source("SourcesShared/DownloadTrip.swift")
+        expect(downloadManagerSource.contains("snapshot.history.mayDelete(record, owner: viewer.owner, consent: consent")
+               && trip.contains("row.ownedForTrip(by: owner), finished(row)")
+               && trip.contains("guard let key = Key(row) else { return false }")
+               && trip.contains("record.type == \"movie\", record.season == nil, record.episode == nil")
+               && trip.contains("record.type == \"series\", record.videoId != record.contentId")
+               && trip.contains(#"row.videoId == "\(id):\(season):\(number)""#),
+               "download reclamation requires an owned movie or a matching series episode")
         expect(autoAddSource.contains("meta.usesSeriesLifecycle ? \"series\" : \"movie\""),
                "auto-add fallback request type uses the lifecycle fence")
 

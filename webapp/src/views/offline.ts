@@ -1,3 +1,6 @@
+import { localVideoSound } from "../lib/localVideoSound";
+import { copyMedia, folderHint, mediaBytes as bytes, mediaPicker, type MediaReview } from "../lib/managedMedia";
+import { mountLocalTrip, tripChoices } from "./tripPlanner";
 import { escapeHtml } from "../lib/dom";
 import { freeSpace, offlineInventory, type OfflineItem } from "../lib/offlineInventory";
 import { currentOfflineHost, offlineStatus, offlineSupported } from "../lib/offlineStorage";
@@ -5,10 +8,6 @@ import { offlineViewer } from "../lib/offlineViewer";
 import { onSessionAuthority } from "../lib/vault";
 import { viewerStorageChanged } from "../lib/viewerLocal";
 
-function bytes(size: number) {
-  const unit = size >= 1e9 ? 3 : size >= 1e6 ? 2 : size >= 1e3 ? 1 : 0;
-  return (size / 1000 ** unit).toLocaleString(undefined, { maximumFractionDigits: 2 }) + [" B", " KB", " MB", " GB"][unit];
-}
 function clock(seconds: number) {
   const whole = Math.floor(seconds);
   const minutes = Math.floor(whole / 60);
@@ -16,18 +15,26 @@ function clock(seconds: number) {
     ":" + String(whole % 60).padStart(2, "0");
 }
 
-function card(row: OfflineItem) {
+function card(row: OfflineItem, manage: boolean, result?: MediaReview) {
   const title = escapeHtml(row.title);
-  if (row.unavailable) return `<li class="offline-row">
-    <div><h2>${title}</h2><p class="muted">${bytes(row.bytes)} · Incomplete copy. Delete it or import the original again.</p></div>
-    <button class="chip" data-offline-delete aria-label="Delete incomplete copy">Delete</button></li>`;
+  const size = bytes(row.expected ?? row.bytes) + " estimated";
+  const info = result ? result.state + " · " + bytes(result.verified) + " verified · " : "";
+  const playable = !row.unavailable && (!result || result.state === "Complete");
+  const copy = result?.state === "Complete" && mediaPicker();
+  if (row.removed) return `<li class="offline-row"><div><h2>${title}</h2><p class="muted">${size}</p></div>
+    ${manage ? `<div class="offline-actions"><button class="chip" data-offline-restore aria-label="Restore ${title}">Restore</button>
+    <button class="chip" data-offline-purge aria-label="Delete ${title} permanently">Delete permanently…</button></div>` : ""}</li>`;
   return `<li class="offline-row">
-    <div><h2>${title}</h2><p class="muted">${bytes(row.bytes)} · ${clock(row.duration)} · Saved ${new Date(row.savedAt).toLocaleDateString()}</p>
+    <div><h2>${title}</h2><p class="muted">${info}${size} · ${playable ?
+      clock(row.duration) + " · Saved " + new Date(row.savedAt).toLocaleDateString() :
+      row.unavailable ? "Incomplete copy. Keep your original." : "Check this copy again."}</p>
     ${row.position ? `<progress value="${row.position}" max="${row.duration}" aria-label="Progress for ${title}"></progress>` : ""}</div>
     <div class="offline-actions">
-      <button class="chip" data-offline-play aria-label="${row.position ? "Resume" : "Play"} ${title}">${row.position ? "Resume at " + clock(row.position) : "Play"}</button>
-      ${row.position ? `<button class="chip" data-offline-restart aria-label="Restart ${title}">Start over</button>` : ""}
-      <button class="chip" data-offline-delete aria-label="Delete ${title}">Delete</button>
+      ${playable ? `<button class="chip" data-offline-play aria-label="${row.position ? "Resume" : "Play"} ${title}">${row.position ? "Resume at " + clock(row.position) : "Play"}</button>` : ""}
+      ${playable && row.position ? `<button class="chip" data-offline-restart aria-label="Restart ${title}">Start over</button>` : ""}
+      ${copy ? `<button class="chip" data-offline-copy aria-label="Copy ${title} to folder">Copy to folder</button>` : ""}
+      ${copy && manage ? `<button class="chip" data-offline-move aria-label="Move ${title} to folder">Move to folder…</button>` : ""}
+      ${manage ? `<button class="chip" data-offline-delete aria-label="Remove ${title}">Remove…</button>` : ""}
     </div></li>`;
 }
 
@@ -63,27 +70,41 @@ export function renderOffline(host: HTMLElement): () => void {
           <button class="chip" data-offline-import disabled>Import video</button>
           <input type="file" data-offline-file hidden accept="video/mp4,video/x-m4v,.mp4,.m4v" />
           <button class="chip" data-offline-persist hidden>Request persistent storage</button>
-          <button class="chip" data-offline-clear hidden>Delete all</button>
+          <button class="chip" data-offline-review disabled>Review storage</button>
+          <button class="chip" data-offline-clear hidden>Remove all…</button>
         </div>
       </div>
+      <p data-offline-report class="muted"></p>
       <ul data-offline-list aria-label="Saved videos"></ul>
+      <section data-offline-trip aria-label="Saved video trip plan"></section>
+      <section data-offline-removed hidden>
+        <h2>Recently removed</h2>
+        <p>Restore to undo. Only permanent deletion frees space.</p>
+        <ul data-offline-trash aria-label="Recently removed"></ul>
+      </section>
       <p class="muted">Copies and playback positions stay on this device. Signing out, switching accounts, removing this profile or clearing site data can erase them. Keep your originals.</p>
     </div>`;
   const get = <T extends HTMLElement = HTMLElement>(name: string) => body.querySelector<T>(`[data-offline-${name}]`)!;
   const shelf = get("shelf"), list = get("list"), prompt = get("prompt"), player = get("player");
   const picker = get<HTMLInputElement>("file"), add = get<HTMLButtonElement>("import"), clear = get("clear");
   const persist = get<HTMLButtonElement>("persist");
+  const review = get<HTMLButtonElement>("review"), trash = get("trash");
+  let selected: OfflineItem[] = [];
   const life = new AbortController();
   const current = () => !life.signal.aborted && root.isConnected && viewer.current();
   let active: AbortController | undefined;
   let stopVideo: ((remember: boolean) => Promise<void>) | undefined;
   let generation = 0;
+  const tripBudget = tripChoices();
+  let trip: ReturnType<typeof mountLocalTrip> | undefined;
+  let remountTrip: (() => NonNullable<typeof trip>) | undefined;
   const announce = (text: string) => { if (current()) status.textContent = text; };
   const restore = (target?: HTMLElement) => (target?.isConnected ? target : add).focus({preventScroll:true});
   function reset(target?: HTMLElement) {
     prompt.replaceChildren();
     prompt.hidden = true;
     shelf.hidden = false;
+    if (!trip && !document.hidden && current()) trip = remountTrip?.();
     if (target) restore(target);
   }
 
@@ -99,54 +120,128 @@ export function renderOffline(host: HTMLElement): () => void {
     if (current()) get("keep").textContent = kept ? "Persistent storage enabled" : "The browser may clear files when space runs low.";
   }
 
-  async function refresh(text = "", focus?: string) {
+  async function refresh(text = "", focus?: string, reports?: Map<string, MediaReview>) {
     const mine = ++generation;
-    add.disabled = true;
+    trip?.dispose();
+    trip = remountTrip = undefined;
+    add.disabled = review.disabled = true;
     try {
-      const rows = await library.list();
+      const all = await library.list(true);
+      const rows = all.filter(item => !item.removed), removed = all.filter(item => item.removed);
       if (!current() || mine !== generation) return;
+      selected = rows;
+      const result = (row: OfflineItem) => reports?.get(JSON.stringify(row));
+      const verified = rows.reduce((sum, row) => sum + (result(row)?.verified ?? 0), 0);
       get("total").textContent = rows.length + (rows.length === 1 ? " video" : " videos") + " · " +
-        bytes(rows.reduce((sum, row) => sum + row.bytes, 0));
-      list.innerHTML = rows.map(card).join("");
+        bytes(all.reduce((sum, row) => sum + (row.expected ?? row.bytes), 0)) + " estimated including Recently removed";
+      get("report").textContent = (reports ? bytes(verified) + " verified in saved videos. " +
+        (mediaPicker() ? folderHint : "Verified folder copies are unavailable here.") : "") +
+        (library.canManage ? "" : " Removal and moves need a browser that can protect active playback across tabs.");
+      list.innerHTML = rows.map(row => card(row, library.canManage, result(row))).join("");
+      get("removed").hidden = !removed.length;
+      trash.innerHTML = removed.map(row => card(row, library.canManage)).join("");
+      [...trash.children].forEach((node, index) => {
+        const restore = node.querySelector<HTMLButtonElement>("[data-offline-restore]");
+        const purge = node.querySelector<HTMLButtonElement>("[data-offline-purge]");
+        if (restore) restore.onclick = () => void change(restore, [removed[index]], "restore");
+        if (purge) purge.onclick = () => confirm(purge, [removed[index]], "purge");
+      });
       [...list.children].forEach((node, index) => {
         const row = rows[index];
         const play = node.querySelector<HTMLButtonElement>("[data-offline-play]");
         if (play) play.onclick = () => void open(row, play);
         const restart = node.querySelector<HTMLButtonElement>("[data-offline-restart]");
         if (restart) restart.onclick = () => void open(row, restart, true);
-        const remove = node.querySelector<HTMLButtonElement>("[data-offline-delete]")!;
-        remove.onclick = () => confirm(remove, row);
+        const remove = node.querySelector<HTMLButtonElement>("[data-offline-delete]");
+        if (remove) remove.onclick = () => confirm(remove, [row], "remove");
+        const copy = node.querySelector<HTMLButtonElement>("[data-offline-copy]");
+        if (copy) copy.onclick = () => void transfer(row, copy, false);
+        const move = node.querySelector<HTMLButtonElement>("[data-offline-move]");
+        if (move) move.onclick = () => confirm(move, [row], "move");
       });
-      clear.hidden = !rows.length;
+      clear.hidden = !rows.length || !library.canManage;
+      review.disabled = false;
       add.disabled = false;
+      const saved = rows.flatMap((row, index) => {
+        const play = list.children[index]?.querySelector<HTMLButtonElement>("[data-offline-play]");
+        return play && !row.removed && !row.unavailable ? [{ row, play }] : [];
+      });
+      if (saved.length) remountTrip = () => mountLocalTrip(get("trip"), {
+        current: () => current() && mine === generation,
+        entries: saved.map(({ row }) => ({
+          key: row.id, label: row.title, durationMs: Math.round(row.duration * 1000),
+          positionMs: Math.round(row.position * 1000), bytes: row.bytes, openLabel: row.position ? "Resume" : "Play",
+        })),
+        async verify(index, signal) {
+          if (active || shelf.hidden || signal.aborted) return false;
+          const { row, play } = saved[index];
+          const reader = new AbortController();
+          const cancel = () => reader.abort();
+          signal.addEventListener("abort", cancel, { once: true });
+          try {
+            await library.protect(reader.signal);
+            const { item, file } = await library.open(row.id, reader.signal);
+            return !signal.aborted && !shelf.hidden && !active && play.isConnected &&
+              JSON.stringify(item) === JSON.stringify(row) && file.size === row.bytes;
+          } finally {
+            signal.removeEventListener("abort", cancel);
+            reader.abort();
+          }
+        },
+        open(index) {
+          const { play } = saved[index];
+          if (!active && !shelf.hidden && play.isConnected && !play.disabled) play.click();
+        },
+      }, tripBudget);
+      if (!document.hidden) trip = remountTrip?.();
       announce(text || (rows.length ? "" : "No saved videos yet."));
-      if (focus) restore(list.children[rows.findIndex(row => row.id === focus)]?.querySelector("[data-offline-play]") ?? add);
+      if (focus === "trash") restore(trash.querySelector<HTMLElement>("[data-offline-restore]") ?? add);
+      else if (focus === "review") restore(review);
+      else if (focus) restore(list.children[rows.findIndex(row => row.id === focus)]?.querySelector("[data-offline-play]") ?? add);
     } catch {
       if (!current() || mine !== generation) return;
       list.replaceChildren();
-      clear.hidden = false;
+      trash.replaceChildren();
+      get("removed").hidden = clear.hidden = true;
+      get("report").textContent = get("total").textContent = "";
+      review.disabled = false;
       announce(storageError);
     }
     void measure();
   }
-  function confirm(target: HTMLElement, row?: OfflineItem) {
-    if (!current() || shelf.hidden || active) return;
+  type Change = "remove" | "restore" | "purge";
+  async function change(target: HTMLElement, items: OfflineItem[], action: Change) {
+    if (!current() || !target.isConnected || active || document.hidden) return;
+    const job = begin("Updating saved videos…");
+    try {
+      await library.manage(items, action, job.signal);
+      if (!current()) return;
+      reset();
+      await refresh(action === "purge" ? "Permanently deleted." : action === "restore" ? "Video restored." :
+        "In Recently removed. Choose Restore to undo.", action === "remove" ? "trash" : items[0].id);
+    } catch {
+      if (current()) { reset(target); announce(job.signal.aborted ? "Cancelled." :
+        "Couldn’t change those videos. Check storage and stop active playback in other tabs."); }
+    } finally { active = undefined; }
+  }
+  function confirm(target: HTMLElement, items: OfflineItem[], action: "remove" | "move" | "purge") {
+    if (!current() || !target.isConnected || shelf.hidden || active || document.hidden || !items.length) return;
     shelf.hidden = true;
     prompt.hidden = false;
-    prompt.innerHTML = `<p>${row ? "Delete “" + escapeHtml(row.title) + "” from this device?" : "Delete all offline videos for this profile on this device?"}</p>
-      <div class="offline-actions"><button class="chip" data-offline-cancel>Cancel</button>
-      <button class="chip" data-offline-confirm>${row ? "Delete video" : "Delete all videos"}</button></div>`;
-    const cancel = get("cancel"), remove = get<HTMLButtonElement>("confirm");
+    const label = items.length === 1 ? "“" + escapeHtml(items[0].title) + "”" : items.length + " saved videos";
+    const question = action === "purge" ? "Permanently delete " + label + " and its playback position? This can’t be undone." :
+      action === "move" ? "Copy " + label + " outside this profile? After verification, the original goes to Recently removed." :
+      "Move " + label + " to Recently removed? You can restore it before permanent deletion.";
+    prompt.innerHTML = `<p>${question}</p><div class="offline-actions"><button class="chip" data-offline-cancel>Cancel</button>
+      <button class="chip" data-offline-confirm>${action === "purge" ? "Delete permanently" : action === "move" ? "Choose folder and move" : "Remove"}</button></div>`;
+    const cancel = get("cancel"), confirm = get("confirm");
     cancel.onclick = () => reset(target);
     cancel.focus();
-    remove.onclick = async () => {
-      if (!current() || !remove.isConnected || remove.disabled) return;
-      remove.disabled = true;
-      cancel.hidden = true;
-      try {
-        if (row) await library.remove(row.id); else await library.clear();
-        if (current()) { reset(); await refresh(row ? "Video deleted." : "Offline videos deleted.", "import"); }
-      } catch { if (current()) { reset(target); announce("Couldn’t delete the selected videos. Check storage access."); } }
+    confirm.onclick = () => {
+      if (!confirm.isConnected || !current() || document.hidden) return;
+      reset(target);
+      if (action === "move") void transfer(items[0], target, true);
+      else void change(target, items, action);
     };
   }
   function begin(message: string) {
@@ -161,10 +256,64 @@ export function renderOffline(host: HTMLElement): () => void {
     return job;
   }
 
+  review.onclick = async () => {
+    if (!current() || active || shelf.hidden || document.hidden || review.disabled) return;
+    const job = begin("Checking saved videos…");
+    const reports = new Map<string, MediaReview>();
+    try {
+      const rows = await library.list();
+      for (const [index, row] of rows.entries()) {
+        if (!current() || job.signal.aborted) throw Error();
+        announce("Checking video " + (index + 1) + " of " + rows.length + "…");
+        reports.set(JSON.stringify(row), await library.inspect(row, job.signal));
+      }
+      if (!current() || job.signal.aborted) throw Error();
+      reset();
+      await refresh("Storage review complete.", "review", reports);
+    } catch {
+      if (current()) { reset(review); announce(job.signal.aborted ? "Cancelled." : storageError); }
+    } finally { active = undefined; }
+  };
+
+  async function transfer(row: OfflineItem, target: HTMLElement, move: boolean) {
+    if (!current() || !target.isConnected || active || shelf.hidden || document.hidden) return;
+    const job = begin("Choose a local folder.");
+    const live = () => current() && !document.hidden && !job.signal.aborted;
+    const reader = new AbortController();
+    job.signal.addEventListener("abort", () => reader.abort(), { once: true });
+    try {
+      let released: (() => Promise<void>) | undefined;
+      const name = await copyMedia("mp4", live, async () => {
+        released = await library.protect(reader.signal);
+        announce("Checking saved video…");
+        const { item, file } = await library.open(row.id, reader.signal);
+        if (JSON.stringify(item) !== JSON.stringify(row)) throw Error();
+        const block = 4 * 1024 * 1024;
+        return { bytes: file.size, count: Math.ceil(file.size / block),
+          read: async index => new Uint8Array(await file.slice(index * block, (index + 1) * block).arrayBuffer()) };
+      }, (size, checking) => announce((checking ? "Verifying " : "Copying ") + bytes(size) + " of " + bytes(row.bytes)));
+      reader.abort();
+      await released?.();
+      if (!live()) throw Error();
+      if (move) await library.manage([row], "remove", job.signal);
+      if (!current()) return;
+      reset(target);
+      if (move) await refresh("Verified " + name + " · Restore the original in Recently removed.", "trash");
+      else announce("Verified " + name + " · Original kept.");
+    } catch (error) {
+      if (current()) {
+        reset(target);
+        announce(job.signal.aborted || (error as Error)?.name === "AbortError" ? "Cancelled. Original kept." :
+          "Couldn’t complete the transfer. Original kept. Check the chosen folder for an incomplete copy.");
+      }
+    } finally { reader.abort(); active = undefined; }
+  }
+
   async function open(row: OfflineItem, target: HTMLElement, restart = false) {
-    if (!current() || active || shelf.hidden || document.hidden) return;
+    if (!current() || !list.contains(target) || active || shelf.hidden || document.hidden) return;
     const job = begin("Checking saved video…");
     try {
+      await library.protect(job.signal);
       const {item, file} = await library.open(row.id, job.signal);
       if (!current() || job.signal.aborted || document.hidden) throw Error();
       reset();
@@ -175,8 +324,11 @@ export function renderOffline(host: HTMLElement): () => void {
         <div class="offline-actions"><button class="chip" data-offline-stop>Stop</button>
           <button class="chip" data-offline-back>Back 10s</button>
           <button class="chip" data-offline-toggle>Play</button>
-          <button class="chip" data-offline-ahead>Forward 10s</button></div>`;
+          <button class="chip" data-offline-ahead>Forward 10s</button>
+          <button class="chip" data-offline-night hidden></button></div>`;
       const video = player.querySelector("video")!;
+      const releaseSound = localVideoSound(video, get("night"), () => current() && !job.signal.aborted && video.isConnected);
+      job.signal.addEventListener("abort", releaseSound, { once: true });
       const url = URL.createObjectURL(file);
       let last = 0, ready = false;
       const owns = () => current() && !job.signal.aborted && video.isConnected && video.src === url;
@@ -228,13 +380,14 @@ export function renderOffline(host: HTMLElement): () => void {
       video.src = url;
       toggle.focus();
     } catch {
+      if (stopVideo) await stopVideo(false);
       if (current()) {
         player.replaceChildren();
         player.hidden = true;
         reset(target);
         announce(job.signal.aborted ? "Cancelled." : "Couldn’t open this copy. Check storage or import the video again.");
       }
-    } finally { active = undefined; }
+    } finally { if (!stopVideo) job.abort(); active = undefined; }
   }
 
   add.onclick = () => {
@@ -258,7 +411,7 @@ export function renderOffline(host: HTMLElement): () => void {
         "Couldn’t import this video. Check storage access and choose a complete, unprotected MP4 or M4V.");
     } finally { active = undefined; }
   };
-  clear.onclick = () => confirm(clear);
+  clear.onclick = () => confirm(clear, selected, "remove");
   persist.onclick = async () => {
     if (!current() || persist.hidden || shelf.hidden || document.hidden) return;
     persist.disabled = true;
@@ -275,6 +428,7 @@ export function renderOffline(host: HTMLElement): () => void {
     if (life.signal.aborted) return;
     unsubscribe();
     active?.abort();
+    trip?.dispose();
     void stopVideo?.(current());
     life.abort();
     root.remove();
@@ -293,7 +447,13 @@ export function renderOffline(host: HTMLElement): () => void {
   window.addEventListener("pagehide", dispose, options);
   document.addEventListener("visibilitychange", () => {
     if (!current()) return retire();
-    if (document.hidden) { active?.abort(); void stopVideo?.(true); }
+    if (document.hidden) {
+      trip?.dispose();
+      trip = undefined;
+      tripBudget.expanded = false;
+      active?.abort();
+      void stopVideo?.(true);
+    } else if (!active && !shelf.hidden && !add.disabled) void refresh();
   }, options);
   document.addEventListener("keydown", event => {
     if (event.repeat && (event.key === "Enter" || event.key === " ") && event.target instanceof HTMLElement &&

@@ -175,13 +175,6 @@ struct SettingsView: View {
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
     // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key iOS/Mac and Android bind.
     @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
-    // Auto-delete watched downloads: a completed download whose title becomes fully finished-watched has its
-    // file + record removed to reclaim space. Default OFF, so the feature stays inert until opted into. SAME
-    // key iOS/Mac binds (DownloadManager.autoDeleteWatchedDefaultsKey is the single source of truth for the
-    // name). Enforcement is already cross-platform: DownloadManager reads this key straight off UserDefaults
-    // at each finished-watched signal, and that path is in SourcesShared with no os(iOS) guard, so tvOS was
-    // already honouring the key with no way to set it here.
-    @AppStorage(DownloadManager.autoDeleteWatchedDefaultsKey) private var autoDeleteWatched = false
     /// Deterministic Down-chain insurance across the three top account rows so the spatial focus
     /// engine cannot skip Log Out (it stranded far-right before 80fb9d2 and the owner could not reach it).
     private enum AccountFocus: Hashable { case vortx, importStremio }
@@ -904,18 +897,9 @@ struct SettingsView: View {
 
     // MARK: Downloads
 
-    /// Auto-delete watched downloads. UI only: the enforcement already runs here, since DownloadManager
-    /// reads the same key off UserDefaults at each finished-watched signal from shared code. This is the
-    /// switch that was missing on Apple TV, bound to the SAME key the iOS/Mac view binds, with the same copy.
-    /// Downloads have their own screen on Apple TV, so this sits in Settings next to the other opt-ins rather
-    /// than on the Downloads screen, matching where iOS/Mac put it.
     private var downloadsSection: some View {
         section(String(localized: "Downloads")) {
-            choiceRow(String(localized: "Auto-delete watched downloads"), [("0", "Off"), ("1", "On")],
-                      selection: Binding(get: { autoDeleteWatched ? "1" : "0" },
-                                         set: { autoDeleteWatched = ($0 == "1") }))
-            Text("When on, a completed download is removed automatically once you finish watching it, to reclaim space. Off by default, so downloads stay until you delete them.")
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            DownloadTripSettingsControls()
         }
     }
 

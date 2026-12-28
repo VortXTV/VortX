@@ -1105,6 +1105,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (canReturn() && !openMenu && !browser?.panel() && !problem?.panel()) openSettings(undefined, back, invoker);
     };
   };
+  let refreshInfo: (() => void) | undefined;
   const showInfo = (from?: HTMLElement, focusMore = false) => {
     if (document.hidden || !ownsVideo() || stillWatching.isPrompting() || timing.earOpen() ||
         previewTime !== null || pinch || holdFrom || browser?.panel()) return;
@@ -1114,8 +1115,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     openMenu = "info";
     show();
     let source = hls;
-    let read = webInfoReader(video, source, hlsInfo);
-    info = openInfo(stage, read(), (restore, back) => {
+    let meters = webInfoReader(video, source, hlsInfo);
+    info = openInfo(stage, meters.read(), (restore, back) => {
+      meters.dispose();
+      refreshInfo = undefined;
       window.clearTimeout(infoTimer);
       info = undefined;
       openMenu = null;
@@ -1134,10 +1137,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (!ownsVideo() || document.hidden || !current.panel.isConnected) return current.dismiss(false);
       if (source !== hls) {
         source = hls;
-        read = webInfoReader(video, source, hlsInfo);
+        meters.dispose();
+        meters = webInfoReader(video, source, hlsInfo);
       }
-      current.update(read());
+      current.update(meters.read());
       infoTimer = window.setTimeout(refresh, 1000);
+    };
+    refreshInfo = () => {
+      window.clearTimeout(infoTimer);
+      refresh();
     };
     infoTimer = window.setTimeout(refresh, 1000);
   };
@@ -2890,6 +2898,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
             if (status) { status.hidden = !badge; status.textContent = badge; }
             if (message) flash(message);
             if (openMenu === "settings") buildSettingsMenu();
+          }, label => {
+            if (disposed || next !== hls || openMenu !== "settings") return;
+            const row = settingsMenu.querySelector(".pl-segment-rate");
+            if (row) row.textContent = label;
           });
           if (openMenu === "settings") buildSettingsMenu();
         }).catch(() => { /* An unavailable optional recorder never interrupts ordinary playback. */ });
@@ -2897,7 +2909,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         hlsInfo?.dispose();
         hlsInfo = next ? observeHlsInfo(next) : undefined;
       }
+      const changed = hls !== next;
       hls = next;
+      if (changed) refreshInfo?.();
       syncSpeed();
       if (openMenu === "settings") buildSettingsMenu();
     },

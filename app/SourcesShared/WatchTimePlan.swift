@@ -69,6 +69,10 @@ struct WatchTimePlan {
     }
 
     private var remaining: [Unit: UInt64] = [:]
+    // A measured playhead can shorten the trip without shortening the offline runtime.
+    private var runtimes: [Unit: UInt64] = [:]
+    // A local duration alone cannot establish that an ambiguous playhead was cleared.
+    private var playheadKeys: Set<String>?
     private var selected: [Title: Unit] = [:]
     private var unfinished = Set<Unit>()
 
@@ -78,6 +82,7 @@ struct WatchTimePlan {
               let current = playback["continueWatching"]?.array,
               case .object(let points) = playback["resumeById"] else { return }
 
+        playheadKeys = Set(points.keys)
         // Skip expensive parsing for movies already carrying a measured duration.
         var measured: [String: Bool] = [:]
         if !previews.isEmpty {
@@ -125,6 +130,7 @@ struct WatchTimePlan {
                       row["videoId"] == nil || row["videoId"] == .null || row["videoId"]?.stringValue != nil,
                       let unit = Unit(id, type, row["videoId"]?.stringValue), seen.insert(unit).inserted else { continue }
                 let key = type == "series" ? unit.video : id
+                playheadKeys?.insert(key)
                 if points[key] != nil { projected.insert(key) }
                 if type == "series", points[id] != nil { ambiguousMovies.insert(id) }
                 if isCurrent, selected[unit.title] == nil { selected[unit.title] = unit }
@@ -147,6 +153,7 @@ struct WatchTimePlan {
                     remaining[unit] = nil
                     continue
                 }
+                runtimes[unit] = runtime
                 remaining[unit] = reset ? runtime : runtime - offset
                 if isCurrent, !reset, offset > 0 { unfinished.insert(unit) }
             }
@@ -190,6 +197,7 @@ struct WatchTimePlan {
                   let measured = counter(point["durationMs"]), let saved = counter(context?["durationMs"]),
                   let runtime = measured > 0 ? measured : (saved > 0 ? saved : base),
                   (1...31_536_000_000).contains(runtime), offset <= runtime else { continue }
+            runtimes[unit] = runtime
             remaining[unit] = offset * 10 >= runtime * 9 ? runtime : runtime - offset
         }
     }
@@ -222,11 +230,28 @@ struct WatchTimePlan {
         return (matches, unknown)
     }
 
+    func times(for row: DownloadRecord, measured: UInt64? = nil) -> (runtime: UInt64, left: UInt64)? {
+        guard let unit = Unit(row), let keys = playheadKeys else { return nil }
+        guard let measured, (1...31_536_000_000).contains(measured) else {
+            guard let left = remaining[unit], left > 0 else { return nil }
+            return (runtimes[unit] ?? left, left)
+        }
+        guard let left = remaining[unit], let runtime = runtimes[unit] else {
+            guard !keys.contains(unit.video), !keys.contains(unit.title.id) else { return nil }
+            return (measured, measured)
+        }
+        let offset = runtime - left
+        guard offset == 0 || max(runtime, measured) - min(runtime, measured) <= 1_000,
+              offset < measured else { return nil }
+        return (measured, measured - offset)
+    }
+
     struct Offline {
         let checked: Bool
         fileprivate(set) var readyIDs = Set<UUID>()
         fileprivate(set) var remaining: [UUID: UInt64] = [:]
         fileprivate(set) var knownMS: UInt64 = 0
+        fileprivate(set) var playableMS: UInt64 = 0
         fileprivate(set) var unknownCount = 0
 
         /// Preserve live transfer controls, folder order and the exact row instances.
@@ -253,7 +278,10 @@ struct WatchTimePlan {
                 let firstCopy = counted.insert(unit).inserted
                 if let ms = remaining[unit] {
                     result.remaining[row.id] = ms
-                    if firstCopy { result.knownMS += ms }
+                    if firstCopy {
+                        result.knownMS += ms
+                        result.playableMS += runtimes[unit] ?? ms
+                    }
                 } else if firstCopy {
                     result.unknownCount += 1
                 }

@@ -25,6 +25,8 @@ public struct LoadOptions {
 }
 public struct LiveTelemetry {
     public var droppedFrameCount: Int?, instantBitrateMbps: Double?, observedFps: Double?, forwardBufferSeconds: Double?
+    public var networkTransferredBytes: Int64?, networkThroughputMbps: Double?, accumulatedFrameDelaySeconds: Double?
+    public var demuxerBytesFetched: Int64 = 0, softwareCacheSourceEpoch: UInt64?, producerRestartCount = 0
     public init(drops: Int) { self.droppedFrameCount = drops }
 }
 public struct DecodedVideoFormat {
@@ -127,6 +129,7 @@ public final class AetherPlayerView: NSView {}
     public var activeVideoDecoder: String?, activeAudioDecoder: String?
     public var audioDelivery = AudioDelivery.pcm
     public var videoRoute = "synthetic"
+    public var softwareHostFramesEnqueued = 0
     /// 7.82.0: on by default; on iOS it also picks the native AVPlayer's background policy (AE#1080).
     public var backgroundPlaybackEnabled = true
     private let seekSubject = PassthroughSubject<SeekEvent,Never>()

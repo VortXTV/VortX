@@ -95,3 +95,38 @@ test("a late seek grants only the already playing current video and never revive
     dispose();
   }
 });
+
+test("foreground save shows response byte rate only for its own current request", async t => {
+  const button = document.createElement("button"), video = document.createElement("video");
+  document.body.appendChild(button); document.body.appendChild(video);
+  const url = location.origin + "/media/ferry.mp4";
+  Object.assign(video, {src:url, currentSrc:url, videoWidth:1280, videoHeight:720, readyState:4,
+    currentTime:50, duration:600, paused:false, ended:false});
+  let wall = 10000, stream, cancelled = 0, reads = 0;
+  t.mock.method(performance, "now", () => wall);
+  t.mock.method(globalThis, "fetch", async () => {
+    reads++;
+    const response = new Response(new ReadableStream({
+      start(controller) { stream = controller; }, cancel() { cancelled++; },
+    }), {headers:{"content-length":"2000000","content-type":"video/mp4"}});
+    return Object.defineProperties(response, {url:{value:url},type:{value:"basic"}});
+  });
+  const dispose = mountOfflineSave(button, video, {url,title:"Ferry",current:()=>true}, () => {});
+  t.after(() => dispose());
+  video.dispatchEvent(new FakeEvent("playing"));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(reads, 0);
+  button.click();
+  await new Promise(resolve => setImmediate(resolve));
+  wall += 1000;
+  stream.enqueue(new Uint8Array(1000000));
+  await new Promise(resolve => setImmediate(resolve));
+  const label = button.textContent;
+  button.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(label, "Cancel offline save · 50% · 1.00 MB/s");
+  assert.equal(reads, 1);
+  assert.equal(cancelled, 1);
+  assert.equal(button.textContent, "Save for offline");
+  assert.equal(video.paused, false);
+});

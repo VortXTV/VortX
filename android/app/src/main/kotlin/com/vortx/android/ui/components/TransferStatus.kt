@@ -11,8 +11,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.vortx.android.MeasuredByteRate
+import com.vortx.android.R
 import com.vortx.android.downloads.DownloadActivity
 import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.engine.LocalTorrentObservation
@@ -170,11 +173,21 @@ internal fun activeDownloadLine(record: DownloadRecord): String {
     fun current() = DownloadStore.record(record.id)?.let(attempt::current) == true
     if (!current()) return "Waiting for an update"
     val time = maxOf(now, SystemClock.elapsedRealtime())
+    val rate = remember(attempt) { MeasuredByteRate() }
+    var speed by remember(attempt) { mutableStateOf<Double?>(null) }
+    LaunchedEffect(attempt, now) {
+        speed = rate.sample(SystemClock.elapsedRealtime(), attempt.writtenBytes(record))
+    }
+    val written = speed?.takeIf { current() }?.let {
+        val value = if (it > 0 && it < 10_000) stringResource(R.string.playback_meter_small)
+            else stringResource(R.string.playback_meter_number, it / 1_000_000)
+        stringResource(R.string.playback_meter_write, value) + " · " + progress
+    } ?: progress
     val peer = attempt.peer
     if (peer == null) {
         val unavailable = if (record.isTorrent && record.debridOwnerIdentity == null && record.debridOwnerGeneration == null)
             "Peer stats unavailable" else null
-        return listOfNotNull(attempt.status(time), progress, unavailable).joinToString(" · ")
+        return listOfNotNull(attempt.status(time), written, unavailable).joinToString(" · ")
     }
     return key(attempt) {
         val visible by rememberUpdatedState(::current)
@@ -188,7 +201,7 @@ internal fun activeDownloadLine(record: DownloadRecord): String {
             }
         }
         if (!visible()) "Waiting for an update" else
-            peerDownloadLine(attempt.status(time), progress, latest?.fresh(time))
+            peerDownloadLine(attempt.status(time), written, latest?.fresh(time))
     }
 }
 

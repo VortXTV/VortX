@@ -986,6 +986,17 @@ fun DetailScreen(
                             exit = { viewModel.abandonPlaybackRoute() },
                             modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
                     }
+                    if (!autoWatch && !resolving && playback !is Playback.Ready && downloadLaunch?.isActive != true) {
+                        com.vortx.android.ui.library.TripDetailButton(
+                            viewModel, m.data, movieCollection, episodeFilters, privateRoom, tv = false,
+                            manual = beginDetailInteraction, openRelated = openRelated,
+                            showSources = {
+                                sourcesOpen = true
+                                detailListState.requestScrollToItem(2 + detailFacts)
+                            },
+                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                        )
+                    }
                     if (m.data.type == MediaType.SERIES && !m.data.hasEpisodeChoices &&
                         !viewModel.choosingDownloadSource && m.data.videos.isNotEmpty() && episodeFilters != null) {
                         val rendered = randomEpisodePick

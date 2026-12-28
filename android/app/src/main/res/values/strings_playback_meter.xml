@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playback_meter_start">Show live measurements</string>
+    <string name="playback_meter_stop">Stop measuring and show playback info</string>
+    <string name="playback_meter_title">Live playback measurements</string>
+    <string name="playback_meter_scope">Up to 30 seconds, newest on the right. Player input can include cached reads. Closing this view clears the history.</string>
+    <string name="playback_meter_wait">Waiting for active playback data</string>
+    <string name="playback_meter_unavailable">No current reading</string>
+    <string name="playback_meter_buffer">Buffered ahead</string>
+    <string name="playback_meter_input">Player input</string>
+    <string name="playback_meter_bounds">Playhead to buffered end</string>
+    <string name="playback_meter_cache">Current seekable cache range</string>
+    <string name="playback_meter_positions">%1$.2f s – %2$.2f s</string>
+    <string name="playback_meter_range">%1$d s history · Low %2$s · High %3$s</string>
+    <string name="playback_meter_pacing">Scheduled frame intervals</string>
+    <string name="playback_meter_percentiles">Median %1$.1f ms · 95th percentile %2$.1f ms · %3$d intervals</string>
+    <string name="playback_meter_mistimed">Mistimed frames</string>
+    <string name="playback_meter_sync">Audio and video offset</string>
+    <string name="playback_meter_number">%1$.2f</string>
+    <string name="playback_meter_small">&lt;0.01</string>
+    <string name="playback_meter_seconds">%1$s s</string>
+    <string name="playback_meter_mbps">%1$s Mb/s</string>
+    <string name="playback_meter_ms">%1$+.1f ms</string>
+    <string name="playback_meter_write">File writes %1$s MB/s</string>
+    <string name="playback_meter_thermal">Device thermal status</string>
+    <string name="playback_meter_none">No throttling reported</string>
+    <string name="playback_meter_light">Light</string>
+    <string name="playback_meter_moderate">Moderate</string>
+    <string name="playback_meter_severe">Severe</string>
+    <string name="playback_meter_critical">Critical</string>
+    <string name="playback_meter_emergency">Emergency</string>
+    <string name="playback_meter_shutdown">Shutdown</string>
+</resources>

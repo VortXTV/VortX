@@ -189,7 +189,7 @@ export class LiveReader {
     }
   }
 
-  async poll(accept: (part: LocalPart, target: number) => Promise<void>): Promise<number> {
+  async poll(accept: (part: LocalPart, target: number, loadMs: number) => Promise<void>): Promise<number> {
     const bytes = await this.read(this.url, true);
     const { segments, target } = parseLive(new TextDecoder("utf-8", { fatal: true }).decode(bytes), this.url);
     const edge = segments[segments.length - 1];
@@ -208,10 +208,12 @@ export class LiveReader {
       requireMedia(this.last < 0 || row.seq === this.last + 1);
       const end = row.start === undefined ? undefined : row.start + row.duration * 1000;
       requireMedia(this.permitted(row.start, end));
+      const start = performance.now();
       const data = await this.read(row.url, false);
+      const loadMs = performance.now() - start;
       this.check();
       requireMedia(this.permitted(row.start, end) && clearTransport(data));
-      await accept({ seq: row.seq, duration: row.duration, start: row.start, data }, target);
+      await accept({ seq: row.seq, duration: row.duration, start: row.start, data }, target, loadMs);
       this.check();
       this.last = row.seq;
       this.changed = Date.now();

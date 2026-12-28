@@ -124,6 +124,11 @@ data class DownloadRecord(
     val peerCheckpoint: String? = null,
     /** Optional UTC release time for unattended playback. Older index rows omit it. */
     val episodeReleaseAtMs: Long? = null,
+    /** Device-only planning evidence. These digests cannot identify a source URL or grant a transfer. */
+    val tripViewer: String? = null,
+    val tripRelease: String? = null,
+    /** Exact selected single-file original only, in milliseconds. */
+    val tripRuntimeMs: Long? = null,
 ) {
     /** Display title, episode-aware (matches the streaming episode title format). */
     val displayTitle: String

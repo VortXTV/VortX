@@ -68,10 +68,19 @@ test("guide grants only its selected installation and shows recording rules and 
   location.hash="#/live";
   const digest="a".repeat(32), file={id:digest,start:now,target:4,station:key,durations:[4],bytes:188};
   const shelf={rules:[],files:[file,{...file,id:"b".repeat(32),station:"station."+"c".repeat(64)}]};
-  let closed=0;
+  let closed=0, reads=0;
   t.mock.method(RecordingStore,"open",async()=>({
+    async claim(row){assert.equal(row.id,digest);return true;},
+    release(row){assert.equal(row.id,digest);},
     async list(){return shelf;},async add(rule){shelf.rules.push(rule);return shelf;},
-    async cancel(){shelf.rules=[];return shelf;},async remove(id){assert.equal(id,digest);shelf.files.shift();return shelf;}, close(){closed++;}
+    async cancel(){shelf.rules=[];return shelf;},async inspectPart(row) { assert.equal(row.id, digest); reads++; return new Uint8Array(188); },
+    async manage(row, action, current) {
+      assert.equal(row.id,digest); assert.ok(current());
+      if (action === "remove") row.removed = true;
+      else if (action === "restore") delete row.removed;
+      else { assert.equal(action, "purge"); assert.ok(row.removed); shelf.files.shift(); }
+      return shelf;
+    }, close(){closed++;}
   }));
   document.documentElement.classList.add("tv");
   click('[data-action="live-open"][data-start]');
@@ -89,6 +98,11 @@ test("guide grants only its selected installation and shows recording rules and 
   const savedRule=shelf.rules[0];
   assert.doesNotMatch(JSON.stringify(shelf.rules),/private|Local News|Programme/);
   assert.equal(document.querySelectorAll('[data-record="play"]').length,1,"unlisted station is hidden");
+  click('[data-record="storage"]');await flush();
+  assert.match(find("#live-recordings").textContent, /Complete.*188 B/);
+  assert.equal(reads,1,"checks only an admitted recording");
+  assert.equal(find('[data-record="copy"]'),null,"no picker available");
+  click('[data-record="close"]');
   const {viewerLocal}=await import("./viewerLocal.ts"+query);
   const soundKey=viewerLocal("night-sound").key;
   const soundPrefs=JSON.stringify({enabled:false,start:1320,end:420,ceiling:75,codecs:0});
@@ -125,7 +139,16 @@ test("guide grants only its selected installation and shows recording rules and 
   click('[data-record="close"]');
   document.documentElement.classList.remove("tv");
   click('[data-record="delete"]');assert.equal(shelf.files.length,2);
-  click('[data-record="confirm-delete"]');await flush();assert.equal(shelf.files.length,1);
+  click('[data-record="confirm-delete"]');await flush();
+  assert.equal(shelf.files.length,2);
+  assert.equal(find('[data-record="play"]'),null);
+  click('[data-record="restore"]');await flush();
+  assert.ok(find('[data-record="play"]'));
+  click('[data-record="delete"]');click('[data-record="confirm-delete"]');await flush();
+  click('[data-record="purge"]');assert.equal(shelf.files.length,2);
+  click('[data-record="keep"]');assert.equal(shelf.files.length,2);
+  click('[data-record="purge"]');
+  click('[data-record="confirm-purge"]');await flush();assert.equal(shelf.files.length,1);
   click('[data-record="cancel-rule"]');await flush();assert.equal(shelf.rules.length,0);
   click('[data-record="close"]');
   assert.equal(closed,1);
@@ -146,6 +169,7 @@ test("guide grants only its selected installation and shows recording rules and 
   assert.equal(lookup.recording(transportUrl).current(),false,"a stale listing still vetoes a new grant");
   now=approvedAt;
   location.hash="#/live";
+  delete file.removed;
   shelf.files.unshift(file);
   shelf.rules.push(savedRule);
   const replacement={...addon,manifest:{...addon.manifest,id:"replacement"}};

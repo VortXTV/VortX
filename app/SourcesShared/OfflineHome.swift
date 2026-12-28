@@ -67,6 +67,8 @@ struct OfflineHome: View {
                     Text("Apple TV may remove saved videos when storage is low.")
                         .font(Theme.Typography.label)
                     #endif
+                    DownloadDiskButton(offlineViewer: viewer)
+                    DownloadTripLink(list: .device)
                     transferControls
                     if checked == query {
                         summary
@@ -132,6 +134,7 @@ struct OfflineHome: View {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 if let total = transfer.total {
                     ProgressView(value: Double(transfer.received), total: Double(total))
+                    DownloadRateLabel(transfer: transfer.id, bytes: transfer.received)
                     Text("\(size(transfer.received)) of \(size(total))")
                 } else {
                     ProgressView("Preparing offline save…")
@@ -195,9 +198,13 @@ struct OfflineHome: View {
                 Button { play(entry) } label: { Label("Play", systemImage: "play.fill") }
                     .buttonStyle(ChipButtonStyle())
                     .accessibilityLabel(Text("Play \(entry.title)"))
-                Button(role: .destructive) { pendingDelete = entry } label: { Label("Delete", systemImage: "trash") }
-                    .buttonStyle(ChipButtonStyle())
-                    .accessibilityLabel(Text("Delete \(entry.title)"))
+                if case .server = entry.origin {
+                    Button(role: .destructive) { pendingDelete = entry } label: { Label("Delete", systemImage: "trash") }
+                        .buttonStyle(ChipButtonStyle())
+                        .accessibilityLabel(Text("Delete \(entry.title)"))
+                } else {
+                    DownloadDiskButton(record: entry.record, offlineViewer: viewer)
+                }
                 if launching == entry.id { ProgressView() }
             }
         }
@@ -286,17 +293,10 @@ struct OfflineHome: View {
 
     private func remove(_ entry: Entry) {
         cancelLaunch()
-        guard admitted(entry) != nil else { failed(); return }
-        switch entry.origin {
-        case .playing(let receipt):
-            guard offline.remove(receipt, viewer: viewer) else { failed(); return }
-        case .server(let receipt):
-            server.remove(receipt)
-            if server.copies.contains(receipt) { failed(); return }
-        case .download:
-            store.remove(id: entry.id, requiringFile: entry.file)
-            if store.record(id: entry.id) != nil { failed(); return }
-        }
+        guard case .server(let receipt) = entry.origin, !FullscreenPlaybackGate.shared.playerActive,
+              !CoreBridge.shared.playerActive, admitted(entry) != nil else { failed(); return }
+        server.remove(receipt)
+        if server.copies.contains(receipt) { failed(); return }
         refreshing = UUID()
     }
 

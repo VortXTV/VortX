@@ -3,6 +3,7 @@ import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { movieCountSlot } from "./profiles";
 import { sourcePreferenceProfile } from "./store";
 import { viewerLocal } from "./viewerLocal";
+import { siteCapacity } from "./managedMedia";
 import { sessionOwner } from "./vault";
 import { clearTransport, SEGMENT_LIMIT, type LocalPart } from "./liveRecording";
 import { digest, finish, stationId, validRule, type RecordingRule } from "./liveRecordingRules";
@@ -12,7 +13,7 @@ const RETENTION = 7 * 86400000;
 const MAX_PARTS = 21600;
 const ID = /^[a-f0-9]{32}$/;
 export type Capture = { id: string; station: string; start: number; target: number; event?: string };
-export type Recording = Capture & { durations: number[]; bytes: number };
+export type Recording = Capture & { durations: number[]; bytes: number; removed?: true };
 export type Shelf = { rules: RecordingRule[]; files: Recording[] };
 
 function check(ok: unknown): asserts ok {
@@ -74,7 +75,8 @@ function validCapture(file: Capture): boolean {
 export function validShelf(shelf: Shelf): boolean {
   return !!shelf && Object.keys(shelf).length === 2 && Array.isArray(shelf.rules) && shelf.rules.length <= 128 &&
     shelf.rules.every(validRule) && Array.isArray(shelf.files) && shelf.files.length <= 128 &&
-    shelf.files.every(file => validCapture(file) && Object.keys(file).length === (file.event ? 7 : 6) &&
+    shelf.files.every(file => validCapture(file) && (!("removed" in file) || file.removed === true) &&
+      Object.keys(file).length === (file.event ? 7 : 6) + (file.removed ? 1 : 0) &&
       Number.isSafeInteger(file.bytes) && file.bytes > 0 && Array.isArray(file.durations) &&
       file.durations.length > 0 && file.durations.length <= MAX_PARTS && file.durations.every(duration =>
         Number.isFinite(duration) && duration >= 0.5 && Math.round(duration) <= file.target)) &&
@@ -103,14 +105,17 @@ export function appendRecording(shelf: Shelf, capture: Capture, duration: number
     file = { ...capture, bytes: 0, durations: [] };
     shelf.files.unshift(file);
   }
-  check(file.station === capture.station && file.event === capture.event && file.start === capture.start &&
+  check(!file.removed && file.station === capture.station && file.event === capture.event && file.start === capture.start &&
     file.target === capture.target && file.durations.length < MAX_PARTS);
   file.bytes += bytes;
   return file.durations.push(duration) - 1;
 }
 
 type Owner = NonNullable<ReturnType<typeof recordingOwner>>;
-const partsFor = (id: string) => IDBKeyRange.bound([id, 0], [id, MAX_PARTS]);
+// The reserved final key is never a segment. Update it with the shelf, so a
+// stale tab cannot use an old receipt to read a recently removed recording.
+const removedKey = (id: string) => [id, MAX_PARTS];
+const partsFor = (id: string) => IDBKeyRange.bound([id, 0], removedKey(id));
 
 /** The index and each new segment commit together. A tab can disappear at any
  * point without leaving an unfinished file or an unaccounted segment behind. */
@@ -171,31 +176,49 @@ export class RecordingStore {
     });
   }
 
-  /** A short renewable lease serialises captures in tabs that lack Web Locks. */
-  claim(): Promise<boolean> {
+  /** One renewable capture lease and independent playback leases. The latter
+   * also protect active readers on TV browsers without Web Locks. */
+  claim(file?: Recording): Promise<boolean> {
     return this.transaction((tx, done) => {
-      const store = tx.objectStore("shelf"), request = store.get("lease");
+      const store = tx.objectStore("shelf"), key = file ? "reader." + file.id : "lease";
+      const index = file && store.get("index"), request = store.get(key);
       request.onsuccess = () => {
         const lease = request.result, now = Date.now();
+        if (file && (file.removed || !retained(file) || index?.result?.stamp !== this.stamp ||
+            !index.result.files.some((row: Recording) => JSON.stringify(row) === JSON.stringify(file)))) return done(false);
         if (lease && lease.id !== this.lease && lease.until > now) return done(false);
-        store.put({ id: this.lease, until: now + 15000 }, "lease");
+        store.put({ id: this.lease, until: now + 15000 }, key);
         done(true);
       };
     });
   }
 
-  private edit(change?: (shelf: Shelf, parts: IDBObjectStore) => void, locked = false): Promise<Shelf> {
+  release(file?: Recording) {
+    try {
+      const store = this.db.transaction("shelf", "readwrite").objectStore("shelf");
+      const key = file ? "reader." + file.id : "lease", request = store.get(key);
+      request.onsuccess = () => { if (request.result?.id === this.lease) store.delete(key); };
+    } catch { /* A closing database expires its lease. */ }
+  }
+
+  private edit(change?: (shelf: Shelf, parts: IDBObjectStore) => void, locked = false, idle?: string): Promise<Shelf> {
     return this.transaction((tx, done) => {
       const store = tx.objectStore("shelf"), request = store.get("index"), parts = tx.objectStore("parts");
-      const lease = locked ? store.get("lease") : undefined;
-      (lease ?? request).onsuccess = () => {
+      const lease = locked || idle ? store.get("lease") : undefined;
+      const reader = idle ? store.get("reader." + idle) : undefined;
+      (reader ?? lease ?? request).onsuccess = () => {
         try {
           check(this.current() && (!locked || (lease?.result?.id === this.lease && lease.result.until > Date.now())));
+          if (idle) check((!lease?.result || lease.result.until <= Date.now()) &&
+            (!reader?.result || reader.result.until <= Date.now()));
           const { stamp, ...shelf } = request.result;
           check(stamp === this.stamp && validShelf(shelf));
           const count = shelf.rules.length;
           const removed = prune(shelf, Date.now());
-          for (const id of removed) parts.delete(partsFor(id));
+          for (const id of removed) {
+            parts.delete(partsFor(id));
+            store.delete("reader." + id);
+          }
           change?.(shelf, parts);
           check(this.current() && validShelf(shelf));
           if (change || removed.length || count !== shelf.rules.length) store.put({ stamp, ...shelf }, "index");
@@ -216,15 +239,31 @@ export class RecordingStore {
   cancel(rule: RecordingRule) {
     return this.edit(shelf => { shelf.rules = shelf.rules.filter(row => JSON.stringify(row) !== JSON.stringify(rule)); });
   }
-  remove(id: string) {
+  manage(file: Recording, action: "remove" | "restore" | "purge", approved: () => boolean) {
     return this.edit((shelf, parts) => {
-      check(shelf.files.some(file => file.id === id));
-      shelf.files = shelf.files.filter(file => file.id !== id);
-      parts.delete(partsFor(id));
-    });
+      const entry = shelf.files.find(row => row.id === file.id);
+      check(entry && retained(entry) && JSON.stringify(entry) === JSON.stringify(file) && approved());
+      if (action === "remove") {
+        check(!entry.removed);
+        entry.removed = true;
+        parts.put(true, removedKey(entry.id));
+      } else {
+        check(entry.removed);
+        if (action === "restore") {
+          delete entry.removed;
+          parts.delete(removedKey(entry.id));
+        } else {
+          check(action === "purge");
+          shelf.files = shelf.files.filter(row => row !== entry);
+          parts.delete(partsFor(entry.id));
+        }
+      }
+    }, false, file.id);
   }
-  append(capture: Capture, part: LocalPart, count: number, rule?: RecordingRule) {
-    check(clearTransport(part.data));
+  async append(capture: Capture, part: LocalPart, count: number, rule?: RecordingRule) {
+    check(this.current() && clearTransport(part.data));
+    const capacity = await siteCapacity(MAX_SAVED);
+    check(capacity === null || part.data.byteLength <= capacity);
     return this.edit((shelf, parts) => {
       check(!rule || shelf.rules.some(row => JSON.stringify(row) === JSON.stringify(rule)));
       const index = appendRecording(shelf, capture, part.duration, part.data.length);
@@ -232,13 +271,20 @@ export class RecordingStore {
       parts.add(part.data, [capture.id, index]);
     }, true);
   }
-  async read(file: Recording, seq: number): Promise<Uint8Array> {
-    check(Number.isInteger(seq) && seq >= 0 && seq < file.durations.length && retained(file));
+  async inspectPart(file: Recording, seq: number): Promise<Uint8Array | undefined> {
+    check(!file.removed && Number.isInteger(seq) && seq >= 0 && seq < file.durations.length && retained(file));
     const data = await this.transaction<Uint8Array>((tx, done) => {
-      const request = tx.objectStore("parts").get([file.id, seq]);
-      request.onsuccess = () => done(request.result);
+      const parts = tx.objectStore("parts"), removed = parts.get(removedKey(file.id));
+      const request = parts.get([file.id, seq]);
+      request.onsuccess = () => removed.result === undefined ? done(request.result) : tx.abort();
     }, false);
-    check(retained(file) && data instanceof Uint8Array && clearTransport(data));
+    check(retained(file));
+    if (data === undefined) return;
+    return data instanceof Uint8Array && clearTransport(data) ? data : new Uint8Array();
+  }
+  async read(file: Recording, seq: number): Promise<Uint8Array> {
+    const data = await this.inspectPart(file, seq);
+    check(data?.length);
     return data;
   }
 
@@ -246,10 +292,7 @@ export class RecordingStore {
     if (this.closed) return;
     this.closed = true;
     for (const tx of this.transactions) try { tx.abort(); } catch { /* Already finished. */ }
-    try {
-      const store = this.db.transaction("shelf", "readwrite").objectStore("shelf"), request = store.get("lease");
-      request.onsuccess = () => { if (request.result?.id === this.lease) store.delete("lease"); };
-    } catch { /* A closing database expires its lease. */ }
+    this.release();
     this.db.close();
   }
 }

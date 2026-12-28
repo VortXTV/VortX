@@ -3984,6 +3984,13 @@ class DetailViewModel(
         }
         val request = sourceRequestFence.currentToken() ?: return
         val episode = detail.videos.firstOrNull { it.id == request.targetId }
+        val tripViewer = com.vortx.android.downloads.DownloadViewer.current()?.takeIf {
+            seriesViewer != null && seriesAccess() === seriesViewer &&
+                ProfileStore.sharedOrNull()?.active?.id == request.profileId
+        }?.stamp
+        val release = if (tripViewer != null && episode != null) tripInstallation(source)?.let {
+            com.vortx.android.ui.library.tripRelease(source, it)
+        } else null
         val actionOwner = debridKeys.ownerToken()
         val revision = DebridKeys.credentialRevision.value
         fun current() = PlaybackOwnerEpoch.isCurrent(boundaryOwner) && isActionOwnerCurrent(actionOwner) &&
@@ -4034,6 +4041,7 @@ class DetailViewModel(
                         requestHeaders = playable.headers.takeIf { it.isNotEmpty() },
                         debridOwnerIdentity = debridDownloadOwner?.identity,
                         debridOwnerGeneration = debridDownloadOwner?.generation,
+                        tripViewer = tripViewer, tripRelease = release,
                     )
                     _downloadNotice.value = downloadNoticeFor(record)
                     if (record.type == "series" && record.state != DownloadState.FAILED) {
@@ -4055,6 +4063,7 @@ class DetailViewModel(
                             type = if (type == MediaType.SERIES) "series" else "movie", name = detail.name,
                             season = episode?.season, episode = episode?.episode, poster = detail.poster,
                             episodeReleaseAtMs = episode?.automaticReleaseAtMs,
+                            tripViewer = tripViewer, tripRelease = release,
                             sourceName = "Peer download", qualityText = StreamRanking.qualityLabel(source),
                             isTorrent = true, remoteURL = PeerDownload.MARKER, localFilename = "$unique.mp4")
                         val resumeId = continueWatchingAdmission?.peerTarget?.stoppedId?.takeIf(DownloadManager::hasPeerProgress)
@@ -5224,6 +5233,25 @@ class DetailViewModel(
     // Every mutation swaps [_meta] with the engine's freshly re-pulled [MetaDetail]
     // (see [CatalogRepository]'s watched-state doc comment) so ticks/progress/the library chip update live; a
     // failure is surfaced via [mutationError] instead of clobbering the loaded page with [UiState.Error].
+
+    internal fun canReviewDownloads(shown: MetaDetail): Boolean =
+        !choosingDownloadSource && seriesMix == null && canReviewAdvisories(shown) &&
+            (type == MediaType.MOVIE || type == MediaType.SERIES && id == shown.id) &&
+            viewModelScope.coroutineContext[Job]?.isActive == true
+
+    /** Only the current, already displayed source list. The planner never initiates a lookup. */
+    internal fun tripRows(shown: MetaDetail, selected: String?, groups: UiState<List<StreamGroup>>): List<StreamSource> {
+        val request = sourceRequestFence.currentToken() ?: return emptyList()
+        if (!canReviewDownloads(shown) || selected != _selectedEpisodeId.value || groups !== _streams.value ||
+            request.targetId != selected || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return emptyList()
+        return visiblePlayerGroups().flatMap { it.streams }.filter {
+            !it.nativePlaybackToken.isNullOrBlank() && it.sourceInstallation != null
+        }
+    }
+
+    internal fun tripInstallation(source: StreamSource): String? =
+        visiblePlayerGroups().singleOrNull { group -> group.streams.any { it === source } }
+            ?.takeIf { it.base.isNotBlank() }?.sourceInstanceId
 
     internal fun canReviewAdvisories(shown: MetaDetail): Boolean =
         shown.type == type && shown.id == metaId && !shown.hasEpisodeChoices && liveStation == null &&

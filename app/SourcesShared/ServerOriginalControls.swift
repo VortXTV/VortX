@@ -17,6 +17,7 @@ struct ServerOriginalSaveButton: View {
             if let active = store.transfer, active.edition == stream.mediaServerEditionDigest {
                 Button("Cancel download", role: .cancel) { store.cancel(active) }
                 ProgressView(value: Double(store.received), total: Double(active.bytes))
+                DownloadRateLabel(transfer: active.id, bytes: store.received)
             } else {
                 Button {
                     let offer = ServerOriginalOffer(source: source, stream: stream, target: target, meta: meta)
@@ -100,6 +101,7 @@ struct ServerOriginalDownloads: View {
             if let active = store.transfer {
                 Text(active.title).font(.headline)
                 ProgressView(value: Double(store.received), total: Double(active.bytes))
+                DownloadRateLabel(transfer: active.id, bytes: store.received)
                 Button("Cancel download", role: .cancel) { store.cancel(active) }
             }
             if let notice = store.notice { Text(notice).font(.caption) }

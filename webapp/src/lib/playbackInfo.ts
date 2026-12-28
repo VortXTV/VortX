@@ -1,6 +1,6 @@
 // Rows always come from the active media element or a bounded native sample.
 // Never accept a release label, URL, device name or free-form metadata here.
-export type InfoRows = [string, [string, string | undefined][]][];
+export type InfoRows = [string, [string, string | undefined, number[]?][]][];
 
 export function measured(n: unknown, max: number, min = 0): n is number {
   return typeof n === "number" && Number.isFinite(n) && n >= min && n <= max;
@@ -106,9 +106,21 @@ export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore
       }
     }
     let i = 0;
-    for (const { rows } of sections) for (const [, value] of rows) {
+    for (const { rows } of sections) for (const [, value, trend] of rows) {
       const node = values[i++];
       if (node.textContent !== value) node.textContent = value!;
+      if (trend?.length) {
+        // The text above the bars gives the accessible values. No motion or live announcements.
+        const chart = node.querySelector(".pl-history") ?? node.appendChild(document.createElement("span"));
+        chart.className = "pl-history";
+        chart.setAttribute("aria-hidden", "true");
+        const peak = Math.max(1, ...trend);
+        while (chart.children.length > trend.length) chart.children[0].remove();
+        trend.forEach((n, i) => {
+          const bar = chart.children[i] as HTMLElement || chart.appendChild(document.createElement("span"));
+          bar.style.height = Math.max(4, Math.round(100 * n / peak)) + "%";
+        });
+      }
     }
     if (scrollTop) body.scrollTop = scrollTop;
   };

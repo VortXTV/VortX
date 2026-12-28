@@ -19,6 +19,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.DownloadRemovalButton
+import com.vortx.android.ui.components.DownloadStorageButton
 import com.vortx.android.ui.components.activeDownloadLine
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -122,14 +124,7 @@ fun DownloadsScreen(
                     }
                 },
                 actions = {
-                    if (!offline && records.isNotEmpty()) {
-                        Text(
-                            totalSize,
-                            style = VortXTheme.type.label,
-                            color = colors.textTertiary,
-                            modifier = Modifier.padding(end = VortXTheme.spacing.xs),
-                        )
-                    }
+                    if (!readyOnly && library != null) DownloadStorageButton(tv = false, size = totalSize.takeIf { !offline && records.isNotEmpty() })
                     // Manage queue: reorder pending downloads, pause / retry, and cap how many run at once
                     // (the DownloadQueueScreen). Always available so the concurrency + storage controls stay
                     // reachable even with an empty list.
@@ -200,29 +195,9 @@ fun DownloadsScreen(
     }
 }
 
-/// Auto-delete watched downloads (SET-11, Apple `vortx.downloads.autoDeleteWatched`). A synced policy row.
-/// The reclaim sweep is a separate port (see [DownloadManager.AUTO_DELETE_WATCHED_KEY]); this persists the
-/// choice on Apple's exact key so it round-trips across devices and gates the sweep once that lands.
 @Composable
 private fun AutoDeleteWatchedToggle(modifier: Modifier = Modifier) {
-    val context = LocalContext.current
-    var enabled by remember { mutableStateOf(DownloadManager.isAutoDeleteWatchedEnabled(context)) }
-    Column(modifier = modifier) {
-        SettingsSection(
-            title = "Storage",
-            footer = "When on, a title is removed from downloads once you have finished watching it, to free space.",
-        ) {
-            ToggleRow(
-                label = "Auto-delete watched downloads",
-                detail = null,
-                checked = enabled,
-                onCheckedChange = {
-                    enabled = it
-                    DownloadManager.setAutoDeleteWatchedEnabled(context, it)
-                },
-            )
-        }
-    }
+    com.vortx.android.ui.library.TripDeletionSettings(modifier)
 }
 
 @Composable
@@ -460,15 +435,7 @@ private fun DownloadRowActions(record: DownloadRecord, retry: DownloadRetryButto
         }
         if (record.remoteURL == com.vortx.android.downloads.OfflineSource.MARKER) {
             OfflineDeleteAction(record, record.displayTitle, tv = false)
-        } else Chip(
-            label = "Delete",
-            selected = false,
-            leadingIcon = VortXIcons.delete,
-            // The danger accent marks this as the destructive action, matching the Apple row's `.destructive` role.
-            accent = VortXTheme.colors.danger,
-            accentText = VortXTheme.colors.danger,
-            onClick = { DownloadManager.cancel(record.id) },
-        )
+        } else DownloadRemovalButton(record, tv = false)
     }
 }
 

@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 extension PlaybackInfo {
@@ -79,30 +80,62 @@ struct PlaybackInfoSample: Equatable {
 @MainActor struct PlaybackInfoReadout: View {
     @Binding var sample: PlaybackInfoSample?
     var sourceRows: @MainActor () -> [(String, String)] = { [] }
+    var outputRows: @MainActor ((Int) -> Void) -> [(String, String)] = ApplePlaybackOutput.rows
+    var observeOutput: @MainActor (@escaping @MainActor () -> Void) -> AnyCancellable? = ApplePlaybackOutput.observeChanges
     let currentPlayer: @MainActor () -> (any PlayerEngine)?
 
-    func refresh(_ owner: PlaybackInfoOwner, source: [(String, String)] = []) -> Bool {
+    func refresh(_ owner: PlaybackInfoOwner, source: [(String, String)] = [],
+                 history: PlaybackMeterHistory = PlaybackMeterHistory(),
+                 now: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard !Task.isCancelled, let player = currentPlayer(), PlaybackInfoOwner(player) == owner else {
+            history.reset()
             if sample?.owner == owner { sample = nil }
             return false
         }
-        var rows = player.playbackStats()
+        var reading: PlaybackMeterInput?
+        let capture: (PlaybackMeterInput) -> Void = { reading = $0 }
+        var rows: [(String, String)]
+        switch player {
+        case let av as AVPlayerEngineController: rows = av.playbackStats(readMeter: capture)
+        case let mpv as MPVMetalViewController: rows = mpv.playbackStats(readMeter: capture)
+        #if VORTX_AETHER_ENGINE
+        case let adapter as AetherEngineController: rows = adapter.playbackStats(readMeter: capture)
+        #endif
+        default: rows = player.playbackStats()
+        }
+        var routeStamp: Int?
         if !rows.isEmpty, !rows.contains(where: { $0.0 == "Output route" }) {
-            rows += ApplePlaybackOutput.rows()
+            rows += outputRows { routeStamp = $0 }
         }
         guard !Task.isCancelled, PlaybackInfoOwner(currentPlayer()) == owner else {
+            history.reset()
             if sample?.owner == owner { sample = nil }
             return false
         }
-        let next = PlaybackInfoSample(owner: owner, sections: PlaybackInfo.sections(rows.isEmpty ? [] : rows + source))
+        var sections = PlaybackInfo.sections(rows.isEmpty ? [] : rows + source)
+        if !rows.isEmpty, let reading {
+            // Only the allowlisted output facts can invalidate a route. Never
+            // retain the title, release or other identifying source fields.
+            let fields = ["Output route", "System output", "Session format", "Device rate", "Video path",
+                          "Audio driver", "Audio output", "Video decoder", "Renderer range", "Speed"]
+            let output = rows.compactMap { fields.contains($0.0) ? $0.0 + "=" + $0.1 : nil }
+            let meters = history.sample(reading, output: output, routeStamp: routeStamp, now: now,
+                                        thermal: ProcessInfo.processInfo.thermalState)
+            sections.insert(contentsOf: meters, at: 0)
+        } else {
+            history.reset()
+        }
+        let next = PlaybackInfoSample(owner: owner, sections: sections)
         if sample != next { sample = next }
         return true
     }
 
-    func observe(_ owner: PlaybackInfoOwner) async {
+    func observe(_ owner: PlaybackInfoOwner, history: PlaybackMeterHistory = PlaybackMeterHistory()) async {
         guard !Task.isCancelled, PlaybackInfoOwner(currentPlayer()) == owner else { return }
         let source = sourceRows()
-        while !Task.isCancelled, refresh(owner, source: source) {
+        let changes = observeOutput { [weak history] in history?.reset() }
+        defer { changes?.cancel(); history.reset() }
+        while !Task.isCancelled, refresh(owner, source: source, history: history) {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
         }
     }
@@ -116,9 +149,12 @@ struct PlaybackInfoSample: Equatable {
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 #if os(tvOS)
+                let primary = ["Playback", "Video", "Source details"]
+                let secondary = ["Audio", "Output", "Performance"]
                 HStack(alignment: .top, spacing: 22) {
-                    column(sections.filter { $0.id == "Playback" || $0.id == "Video" || $0.id == "Source details" })
-                    column(sections.filter { $0.id != "Playback" && $0.id != "Video" && $0.id != "Source details" })
+                    column(sections.filter { primary.contains($0.id) })
+                    column(sections.filter { secondary.contains($0.id) })
+                    column(sections.filter { !primary.contains($0.id) && !secondary.contains($0.id) })
                 }
                 #else
                 column(sections)
@@ -145,12 +181,40 @@ struct PlaybackInfoSample: Equatable {
                         field(row)
                             .accessibilityElement(children: .combine)
                             .accessibilityLabel(row.label)
-                            .accessibilityValue(row.value)
+                            .accessibilityValue(row.spokenValue)
+                        if !row.trend.isEmpty { graph(row.trend) }
+                    }
+                    if let note = section.note {
+                        Text(note)
+                            .foregroundStyle(.white.opacity(0.82))
+                            .fixedSize(horizontal: false, vertical: true)
+                            #if !os(tvOS)
+                            .font(.footnote)
+                            #endif
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Each bar represents one sample. Gaps stay blank, a measured zero
+    /// has a visible baseline, and the adjacent text gives the numeric range.
+    private func graph(_ values: [Double?]) -> some View {
+        Canvas { context, size in
+            let peak = values.compactMap { $0 }.max() ?? 0
+            let step = size.width / 31
+            for (index, value) in values.reversed().enumerated() {
+                guard let value else { continue }
+                let height = max(2, peak > 0 ? size.height * value / peak : 0)
+                let rect = CGRect(x: size.width - CGFloat(index + 1) * step, y: size.height - height,
+                                  width: max(1, step - 2), height: height)
+                context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(.white.opacity(0.9)))
+            }
+        }
+        .frame(height: 32)
+        .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+        .accessibilityHidden(true)
     }
 
     @ViewBuilder private func field(_ row: PlaybackInfo.Row) -> some View {

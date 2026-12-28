@@ -201,3 +201,17 @@ test("negative capture and protection headers, wrong MIME and redirect metadata 
   }
   assert.equal(stored, 0);
 });
+
+test("recording download timing uses only the accepted segment read", async t => {
+  const { LiveReader } = await core();
+  let wall = 1000;
+  t.mock.method(performance, "now", () => wall);
+  t.mock.method(globalThis, "fetch", async address => {
+    wall += address === url ? 700 : 250;
+    return response(address === url ? list() : packets(), address);
+  });
+  const seen = [];
+  await new LiveReader(url, new AbortController().signal, () => true)
+    .poll(async (part, _, elapsed) => seen.push([part.data.length, elapsed]));
+  assert.deepEqual(seen, [[564, 250]]);
+});

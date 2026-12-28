@@ -41,6 +41,7 @@ struct FilmOrderRail: View {
                     HStack(spacing: Theme.Space.sm) { modes(release) }
                     VStack(alignment: .leading, spacing: Theme.Space.sm) { modes(release) }
                 }
+                DownloadTripLink(list: .collection(films.map(DownloadTripList.Film.init)))
             }
             .padding(.horizontal, edge)
             ScrollViewReader { reader in

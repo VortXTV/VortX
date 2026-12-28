@@ -53,7 +53,7 @@ internal class NativeFinishTime(playback: JSONObject, library: JSONObject) {
         val offset = row.number("offsetMs")?.takeIf { it in 0L..duration } ?: return unavailable()
         val cleared = retained?.has(video.id) == true && retained.isNull(video.id)
         val resume = if (completed || cleared) 0L else playableDownloadResumeMs(offset, duration)
-        return Point(video, at, FinishTime(duration - resume), !completed && !cleared && (offset == 0L || resume > 0), duration)
+        return Point(video, at, FinishTime(duration - resume, runtimeMs = duration), !completed && !cleared && (offset == 0L || resume > 0), duration)
     }
 
     private fun <K> keep(map: MutableMap<K, Point>, key: K, next: Point) {

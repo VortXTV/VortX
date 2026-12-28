@@ -45,6 +45,7 @@ import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.PrivatePlaybackAction
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.components.removeOfflineCopy
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.tv.TvFilterChip
 import kotlinx.coroutines.CancellationException
@@ -74,7 +75,7 @@ internal fun OfflineDeleteAction(
     val token = PlaybackOwnerEpoch.capture()
     var asking by remember(token) { mutableStateOf<DownloadRecord?>(null) }
     var busy by remember(row, token) { mutableStateOf(false) }
-    val label = stringResource(R.string.offline_delete)
+    val label = stringResource(R.string.disk_remove)
     OfflineButton(label, tv, Modifier.semantics { contentDescription = "$label, $title" }, enabled && !busy) {
         if (enabled && !busy && current()) asking = row
     }
@@ -89,23 +90,19 @@ internal fun OfflineDeleteAction(
         onBusy(true)
         scope.launch {
             val removed = try {
-                val policy = readyDownloadsAccess(context)
-                // The native policy read stays outside the file gate. Inside, only check the
-                // captured profile epoch and access instance and the record's local grant.
-                isActive && current() && policy?.isCurrent() == true && selection.isCurrent() &&
-                    withContext(Dispatchers.IO) {
-                        DownloadStore.removeOffline(row) { isActive && selection.isCurrent() }
-                    }
+                withContext(Dispatchers.IO) {
+                    removeOfflineCopy(context, selection, row) { isActive && current() }
+                }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { false }
             finally { busy = false; onBusy(false) }
-            if (!removed && current()) Toast.makeText(context, R.string.offline_delete_failed, Toast.LENGTH_SHORT).show()
+            if (!removed && current()) Toast.makeText(context, R.string.disk_changed, Toast.LENGTH_SHORT).show()
         }
     }
     AlertDialog(
         onDismissRequest = { asking = null },
-        title = { Text(stringResource(R.string.offline_delete_title)) },
-        text = { Text(stringResource(R.string.offline_delete_detail, title)) },
+        title = { Text(stringResource(R.string.disk_remove)) },
+        text = { Text(title + "\n" + stringResource(R.string.disk_remove_note)) },
         confirmButton = { OfflineButton(label, tv, onClick = ::remove) },
         dismissButton = {
             OfflineButton(stringResource(R.string.offline_cancel), tv, Modifier.focusRequester(cancel)) { asking = null }

@@ -7218,6 +7218,10 @@ final class MPVMetalViewController: PlatformViewController {
     /// A read-only sample of this mounted file. Do not consume the frame-presentation
     /// receipt or use requested output settings as evidence of what actually opened.
     func playbackStats() -> [(String, String)] {
+        playbackStats(readMeter: nil)
+    }
+
+    func playbackStats(readMeter: ((PlaybackMeterInput) -> Void)?) -> [(String, String)] {
         guard mpv != nil, let owner = activeLoadToken, callbackLoadToken(requiresLoadedFile: true) == owner,
               nativeMediaAdmission?() != false else { return [] }
         var rows = [("Player", "VortX Player (mpv)")]
@@ -7313,7 +7317,18 @@ final class MPVMetalViewController: PlatformViewController {
             }
             if diagnosticInt(MPVProperty.aid) != track { rows.removeSubrange(audioStart...) }
         }
-        add("Buffer", PlaybackInfo.buffer(diagnosticDouble("demuxer-cache-duration")))
+        if let readMeter {
+            if let handle = mpv, let transport = localNNTPPlaybackSample(owner: owner), transport.seekSettled {
+                let cache = MPVDemuxerCacheSnapshot.read(from: handle, includeMeterData: true)
+                let range = transport.position.flatMap { PlaybackMeterInput.bounds(at: $0, ranges: cache.meterRanges) }
+                readMeter(.init(path: .demux, revision: transport.seekGeneration, running: transport.playbackRequested,
+                                ahead: transport.cachedAhead, cached: range, inputBytesPerSecond: cache.integer("raw-input-rate"),
+                                dropped: diagnosticInt("frame-drop-count"),
+                                outputCount: w > 0 && h > 0 ? metalLayer.drawableGeneration : nil))
+            }
+        } else {
+            add("Buffer", PlaybackInfo.buffer(diagnosticDouble("demuxer-cache-duration")))
+        }
         if let speed = diagnosticDouble("speed"), speed > 0, speed <= 100, abs(speed - 1) > 0.01 {
             add("Speed", "\(speed.formatted())×")
         }

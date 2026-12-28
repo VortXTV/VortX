@@ -25,6 +25,6 @@ shared=app/SourcesShared
   sed -n '/^    func groupedDownloads(/,/^    }/p; /^    func readyDownloads(/,/^    }/p' "$shared/DownloadStore.swift"
   echo '}'
 } > "$out/Models.swift"
-sources=("$out/Models.swift" "$shared/DownloadModels.swift" "$shared/WatchTimePlan.swift" app/Tests/AppleWatchTimeTests.swift)
+sources=("$out/Models.swift" "$shared/DownloadModels.swift" "$shared/WatchTimePlan.swift" "$shared/DownloadTrip.swift" app/Tests/AppleWatchTimeTests.swift app/Tests/AppleDownloadTripTests.swift)
 swiftc -j 1 -swift-version 6 -warnings-as-errors -parse-as-library "${sources[@]}" -o "$out/watch-time"
 "$out/watch-time"

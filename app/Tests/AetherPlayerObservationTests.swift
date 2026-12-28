@@ -132,9 +132,27 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             engine.liveTelemetry?.forwardBufferSeconds = 492
             check(player.playbackReadings["contiguousBuffer"] as? Double == 2
                 && player.playbackReadings["forwardBuffer"] == nil, "future islands cannot inflate the native buffer")
+            let bounded = player.playbackReadings
+            check(bounded["bufferStart"] as? Double == 0 && bounded["bufferEnd"] as? Double == 10 &&
+                  bounded["inputBytes"] == nil, "only the current range is measured and missing access events stay unknown")
+            engine.liveTelemetry?.networkTransferredBytes = 4_000
+            engine.liveTelemetry?.demuxerBytesFetched = 12_000
+            engine.liveTelemetry?.networkThroughputMbps = 12
+            engine.liveTelemetry?.softwareCacheSourceEpoch = 3
+            engine.liveTelemetry?.accumulatedFrameDelaySeconds = 0.25
+            let rates = player.playbackReadings
+            check(rates["inputBytes"] as? Int64 == 4_000 && rates["sourceBytes"] as? Int64 == 12_000 &&
+                  rates["transferMbps"] as? Double == 12 && rates["sourceEpoch"] as? UInt64 == 3 &&
+                  rates["frameDelay"] as? Double == 0.25, "consumer, source and rendering counters remain distinct")
             engine.currentAVPlayer?.replaceCurrentItem(with: nil)
             check(player.playbackReadings["contiguousBuffer"] == nil, "a stale native item publishes no buffer")
             engine.currentAVPlayer = nil; engine.currentAVPlayerItem = nil
+            engine.videoRoute = "software"
+            engine.softwareHostFramesEnqueued = 8
+            check(player.playbackReadings["queuedFrames"] as? Int == 8,
+                  "the sample buffer route reports only the queue counter")
+            engine.videoRoute = "synthetic"
+            check(player.playbackReadings["queuedFrames"] == nil, "native video cannot inherit a queue counter")
             engine.activeAudioTrackIndex = 99; engine.liveTelemetry = nil; engine.decodedVideoFormat = nil
             check(player.playbackReadings["sampleRate"] == nil && player.playbackReadings["dropped"] == nil
                 && player.playbackReadings["pixelBuffer"] == nil, "lost selection and unavailable samples clear")

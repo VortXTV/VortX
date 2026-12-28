@@ -353,7 +353,7 @@ struct DevicePlaybackMemoryTests {
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
             "vortx.streams.shortlist.v1.", "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix, "vortx.local.trackOptions.v1.",
             "vortx.local.movieWatchCounts.v1.", "vortx.local.cinemaIntro.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
-        ] + Fixture.skipPrefixes + ["vortx.local.episodeEnd.v1.", "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1."] + Fixture.livePrefixes
+        ] + Fixture.skipPrefixes + ["vortx.local.episodeEnd.v1.", "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1.", "vortx.local.downloadTrips.v1."] + Fixture.livePrefixes
         Fixture.removeEverything()
 
         let looks = "stremiox.profile.subtitleLooks.v1.synthetic." + owner.uuidString
@@ -365,6 +365,16 @@ struct DevicePlaybackMemoryTests {
                "deletion removes only the selected profile's caption looks")
         DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
         expect(defaults.data(forKey: looks) == nil, "account purge forgets viewer-named caption presets")
+
+        let trips = "vortx.local.downloadTrips.v1." + owner.uuidString + ".binding"
+        let otherTrips = "vortx.local.downloadTrips.v1." + second.uuidString + ".binding"
+        defaults.set(Data([1]), forKey: trips)
+        defaults.set(Data([2]), forKey: otherTrips)
+        DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.data(forKey: trips) == nil && defaults.data(forKey: otherTrips) == Data([2]),
+               "deleting one viewer removes only their trip preferences and deletion consent")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.data(forKey: otherTrips) == nil, "sign-out forgets local trip preferences and consent")
 
         let counts = "vortx.local.movieWatchCounts.v1." + owner.uuidString
         let secondCounts = "vortx.local.movieWatchCounts.v1." + second.uuidString

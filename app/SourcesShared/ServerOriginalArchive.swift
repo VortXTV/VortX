@@ -10,6 +10,7 @@ struct ServerSavedOriginal: Codable, Equatable, Sendable, Identifiable {
     let bytes: Int64
     let saved: Date
     var offlineDuration: Double? = nil
+    var offlineRemoved: Bool? = nil
     fileprivate var inode: UInt64 = 0
     fileprivate var modified: Date?
     var filename: String { "\(id.uuidString).\(container)" }
@@ -302,6 +303,47 @@ struct ServerOriginalArchive: Sendable {
               let copy = try? JSONDecoder().decode(ServerSavedOriginal.self, from: data),
               copy.id == id, copy.viewer == viewer, valid(copy) else { return nil }
         return copy
+    }
+
+    /// Player saves keep the recovery flag in their own receipt. The file and
+    /// its identity never move. No server edition receives this authority.
+    enum PlayerChange { case remove, restore, delete }
+
+    func playerReceipts(viewer: String) -> [ServerSavedOriginal] {
+        guard let directory = try? folder(viewer, create: false),
+              let names = try? files.contentsOfDirectory(atPath: directory.path) else { return [] }
+        return names.compactMap { name in
+            guard name.hasSuffix(".json"), let id = UUID(uuidString: String(name.dropLast(5))),
+                  name == id.uuidString + ".json",
+                  let copy = read(id, viewer: viewer, directory: directory),
+                  copy.offlineDuration != nil else { return nil }
+            return copy
+        }
+    }
+
+    func playerFile(_ copy: ServerSavedOriginal, viewer: String) -> (file: URL, intact: Bool)? {
+        guard copy.offlineDuration != nil, let directory = try? folder(viewer, create: false),
+              read(copy.id, viewer: viewer, directory: directory) == copy,
+              ServerOriginalStamp(directory.appendingPathComponent(copy.id.uuidString + ".json")) != nil
+        else { return nil }
+        return (directory.appendingPathComponent(copy.filename), exactFile(copy, directory: directory) != nil)
+    }
+
+    func changePlayerFile(_ copy: ServerSavedOriginal, viewer: String, action: PlayerChange) throws {
+        guard let checked = playerFile(copy, viewer: viewer),
+              (copy.offlineRemoved == true) == (action != .remove) else { throw ServerOriginalFailure.changed }
+        let receipt = checked.file.deletingLastPathComponent().appendingPathComponent(copy.id.uuidString + ".json")
+        var info = stat()
+        let missing = lstat(checked.file.path, &info) != 0 && errno == ENOENT
+        guard checked.intact || (missing && action != .restore) else { throw ServerOriginalFailure.changed }
+        if action == .delete {
+            if !missing { try files.removeItem(at: checked.file) }
+            try files.removeItem(at: receipt)
+        } else {
+            var next = copy
+            next.offlineRemoved = action == .remove ? true : nil
+            try JSONEncoder().encode(next).write(to: receipt, options: .atomic)
+        }
     }
 
     func copies(viewer: String) -> [ServerSavedOriginal] {

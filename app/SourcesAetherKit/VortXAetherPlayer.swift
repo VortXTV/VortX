@@ -398,22 +398,33 @@ public final class VortXAetherPlayer {
             result["layout"] = audio.channelLayout
             result["sampleRate"] = audio.sampleRate
         }
+        if videoRoute == "software" { result["queuedFrames"] = engine.softwareHostFramesEnqueued }
         if let live = engine.liveTelemetry {
             result["observedFPS"] = live.observedFps
             result["bitrateMbps"] = live.instantBitrateMbps
             result["dropped"] = live.droppedFrameCount
+            result["inputBytes"] = live.networkTransferredBytes
+            result["sourceBytes"] = live.demuxerBytesFetched
+            result["transferMbps"] = live.networkThroughputMbps
+            result["frameDelay"] = live.accumulatedFrameDelaySeconds
+            result["sourceEpoch"] = live.softwareCacheSourceEpoch ?? UInt64(exactly: live.producerRestartCount)
         }
         // A later loaded range may be separated from the playhead by a gap.
         // Only use the range covering this item’s actual presentation time.
         if !engine.isSeeking, let native = engine.currentAVPlayer, let item = engine.currentAVPlayerItem,
            native.currentItem === item {
             let now = item.currentTime().seconds
-            result["contiguousBuffer"] = item.loadedTimeRanges.compactMap { value -> Double? in
+            let current = item.loadedTimeRanges.compactMap { value -> ClosedRange<Double>? in
                 let range = value.timeRangeValue
                 let start = range.start.seconds, end = range.end.seconds
                 guard start.isFinite, end.isFinite, start <= now, now <= end else { return nil }
-                return end - now
-            }.max()
+                return start...end
+            }.max { $0.upperBound < $1.upperBound }
+            if let current {
+                result["bufferStart"] = current.lowerBound
+                result["bufferEnd"] = current.upperBound
+                result["contiguousBuffer"] = current.upperBound - now
+            }
         }
         return result
     }
