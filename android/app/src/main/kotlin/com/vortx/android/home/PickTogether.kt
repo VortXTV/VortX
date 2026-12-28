@@ -18,12 +18,21 @@ internal enum class GroupMaturity {
     }
 }
 
+internal enum class GroupMood(val genres: List<ForYouGenre>) {
+    ANY(emptyList()),
+    UPBEAT(listOf(ForYouGenre.COMEDY, ForYouGenre.FAMILY)),
+    ADVENTUROUS(listOf(ForYouGenre.ACTION, ForYouGenre.ADVENTURE)),
+    SUSPENSEFUL(listOf(ForYouGenre.MYSTERY, ForYouGenre.THRILLER)),
+    HEARTFELT(listOf(ForYouGenre.DRAMA, ForYouGenre.ROMANCE)),
+}
+
 internal data class GroupVote(
     val likes: Set<ForYouGenre> = emptySet(),
     val avoids: Set<ForYouGenre> = emptySet(),
     val prefer: MediaType? = null,
     val minutes: Int? = null,
     val maturity: GroupMaturity = GroupMaturity.ANY,
+    val mood: GroupMood = GroupMood.ANY,
 ) {
     fun cycle(genre: ForYouGenre) = when (genre) {
         in likes -> copy(likes = likes - genre, avoids = avoids + genre)
@@ -55,7 +64,7 @@ internal class GroupTitle(
 
 internal class GroupMatch(
     val title: GroupTitle, val genreMatches: Int, val matchedGenres: Set<ForYouGenre>, val formatMatches: Int,
-    val least: Int, val total: Int,
+    val least: Int, val total: Int, val moods: List<GroupMood>,
 )
 
 internal class GroupPool private constructor(val titles: List<GroupTitle>) {
@@ -88,9 +97,11 @@ internal class GroupPool private constructor(val titles: List<GroupTitle>) {
                 least = minOf(least, satisfaction)
                 total += satisfaction
             }
-            GroupMatch(title, genreMatches, matched, formatMatches, least, total)
+            // Each viewer can break a tie once, even if both genre tags fit the mood.
+            val moods = votes.mapNotNull { vote -> vote.mood.takeIf { it.genres.any(title.genres::contains) } }
+            GroupMatch(title, genreMatches, matched, formatMatches, least, total, moods)
         }.sortedWith(compareByDescending<GroupMatch> { it.genreMatches }.thenByDescending { it.least }
-            .thenByDescending { it.total })
+            .thenByDescending { it.total }.thenByDescending { it.moods.size })
     }
 
     companion object {

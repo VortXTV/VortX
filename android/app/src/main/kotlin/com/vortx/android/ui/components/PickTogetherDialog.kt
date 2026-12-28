@@ -47,6 +47,7 @@ import com.vortx.android.foryou.ForYouGenre
 import com.vortx.android.foryou.ForYouText
 import com.vortx.android.home.GroupMatch
 import com.vortx.android.home.GroupMaturity
+import com.vortx.android.home.GroupMood
 import com.vortx.android.home.GroupPool
 import com.vortx.android.home.GroupRound
 import com.vortx.android.home.GroupTitle
@@ -57,6 +58,15 @@ import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.tv.TvFilterChip
 import kotlinx.coroutines.launch
+
+@Composable
+private fun GroupMood.label() = stringResource(when (this) {
+    GroupMood.ANY -> R.string.group_mood_any
+    GroupMood.UPBEAT -> R.string.group_mood_upbeat
+    GroupMood.ADVENTUROUS -> R.string.group_mood_adventurous
+    GroupMood.SUSPENSEFUL -> R.string.group_mood_suspenseful
+    GroupMood.HEARTFELT -> R.string.group_mood_heartfelt
+})
 
 @Composable
 internal fun GroupButton(
@@ -114,6 +124,19 @@ private fun VoteControls(
             GroupButton(formatLabel(type), tv, type == vote.prefer, modifier) { update(vote.copy(prefer = type)) }
         }
     }
+    Heading(stringResource(R.string.group_mood))
+    Choices {
+        for (mood in GroupMood.entries) {
+            GroupButton(mood.label(), tv, vote.mood == mood, Modifier.testTag("group-mood-" + mood.name)) {
+                update(vote.copy(mood = mood))
+            }
+        }
+    }
+    if (vote.mood != GroupMood.ANY) {
+        val tags = vote.mood.genres
+        Text(stringResource(R.string.group_mood_hint, labels.genre(tags.first()), labels.genre(tags.last())),
+            style = VortXTheme.type.body)
+    }
     Heading(stringResource(R.string.group_runtime))
     Choices {
         for (minutes in listOf(null, 30, 60, 90, 120, 150, 180)) {
@@ -170,6 +193,13 @@ private fun MatchSummary(match: GroupMatch, votes: List<GroupVote>, labels: ForY
         Text(details.joinToString("  ·  "), style = VortXTheme.type.label)
         val likes = votes.count { it.likes.isNotEmpty() }
         val formats = votes.count { it.prefer != null }
+        for (mood in match.moods.distinct()) {
+            val tags = mood.genres.filter(title.genres::contains).joinToString(" · ") { labels.genre(it) }
+            Text(stringResource(R.string.group_mood_reason, mood.label(), tags), style = VortXTheme.type.body)
+        }
+        if (match.moods.isEmpty() && votes.any { it.mood != GroupMood.ANY }) {
+            Text(stringResource(R.string.group_mood_no_match), style = VortXTheme.type.body)
+        }
         if (likes > 0) Text(stringResource(R.string.group_genre_reason, match.genreMatches, likes), style = VortXTheme.type.body)
         if (match.matchedGenres.isNotEmpty()) {
             Text(match.matchedGenres.joinToString(" · ") { labels.genre(it) }, style = VortXTheme.type.cardTitle)

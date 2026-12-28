@@ -1,6 +1,6 @@
 import { admitsPublicCatalog, type CatalogRef } from "../lib/addon";
 import { escapeHtml } from "../lib/dom";
-import { familyCatalog, familyLimit, familySource, rankFamily, type FamilyVote } from "../lib/familyPicker";
+import { familyCatalog, familyLimit, familyMoods, familySource, rankFamily, type FamilyVote } from "../lib/familyPicker";
 import { hiddenRecommendations } from "../lib/hiddenRecommendations";
 import { catalogKey, openHomeChoices, openHomeViewer, pickKey } from "../lib/homeChoices";
 import { recommendationVisible } from "../lib/homeLayout";
@@ -116,6 +116,7 @@ function mountTurns(dialog: HTMLElement, pool: Parameters<typeof rankFamily>[0],
 
   function paintVote(focus?: string): void {
     const vote = votes[index];
+    const mood = familyMoods.find(choice => choice.key === vote.mood) ?? familyMoods[0];
     const next = index + 1 < votes.length ? "Next person" : "Find our pick";
     turn.innerHTML = `
       <h3 tabindex="-1">Person ${index + 1} of ${votes.length}</h3>
@@ -133,6 +134,11 @@ function mountTurns(dialog: HTMLElement, pool: Parameters<typeof rankFamily>[0],
       <fieldset><legend>Maximum age rating</legend>
         <div class="family-options">${control("age-any", "No limit", vote.age === null)}
           ${[...ratings].map(([age, label]) => control("age-" + age, label, vote.age === age)).join("")}</div>
+      </fieldset>
+      <fieldset><legend>Mood</legend>
+        <div class="family-options">${familyMoods.map(({ key, label }) =>
+          control("mood-" + key, label, mood.key === key)).join("")}</div>
+        ${mood.genres.length ? "<p>Break ties in favour of " + mood.genres.join(" or ") + ".</p>" : ""}
       </fieldset>
       <fieldset><legend>Preferred release year</legend>
         <div class="family-options">${Object.entries(eras).map(([era, label]) =>
@@ -167,7 +173,7 @@ function mountTurns(dialog: HTMLElement, pool: Parameters<typeof rankFamily>[0],
           if (vote.age !== null) notes.push("within rating limit");
           if (vote.minutes !== null) notes.push("within time limit");
           if (vote.avoids.length) notes.push("no avoided genres");
-          if (!notes.length) notes.push(vote.likes.length || vote.era !== "any" ? "no preference matched" : "open to anything");
+          if (!notes.length) notes.push(vote.likes.length || vote.era !== "any" || (vote.mood && vote.mood !== "any") ? "no preference matched" : "open to anything");
           return `<li>Person ${i + 1} · ${escapeHtml(notes.join(", "))}</li>`;
         }).join("")}</ul>
         <p>Pick ${result + 1} of ${results.length}</p>
@@ -201,7 +207,7 @@ function mountTurns(dialog: HTMLElement, pool: Parameters<typeof rankFamily>[0],
     }
     if (action.startsWith("count-")) {
       votes = Array.from({ length: Number(action.slice(6)) }, () => ({
-        likes: [], avoids: [], age: null, minutes: null, era: "any",
+        likes: [], avoids: [], age: null, minutes: null, era: "any", mood: "any",
       }));
     } else if (action === "next") index++;
     else if (action === "previous") index--;
@@ -216,6 +222,7 @@ function mountTurns(dialog: HTMLElement, pool: Parameters<typeof rankFamily>[0],
         else vote.likes.push(genre);
       } else if (action.startsWith("time-")) vote.minutes = action === "time-any" ? null : Number(action.slice(5));
       else if (action.startsWith("age-")) vote.age = action === "age-any" ? null : Number(action.slice(4));
+      else if (action.startsWith("mood-")) vote.mood = familyMoods.find(choice => choice.key === action.slice(5))?.key ?? "any";
       else if (action.startsWith("era-")) vote.era = action.slice(4) as FamilyVote["era"];
       return paintVote(action);
     }

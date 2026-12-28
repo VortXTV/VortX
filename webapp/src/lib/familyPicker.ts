@@ -6,12 +6,21 @@ import type { MetaItem } from "./types";
 
 // One Discover selection, including repeats. Never walk an unbounded provider list to fill a quota.
 export const familyLimit = 192;
+export const familyMoods = [
+  { key: "any", label: "No preference", genres: [] },
+  { key: "upbeat", label: "Upbeat", genres: ["Comedy", "Family"] },
+  { key: "adventurous", label: "Adventurous", genres: ["Action", "Adventure"] },
+  { key: "suspenseful", label: "Suspenseful", genres: ["Mystery", "Thriller"] },
+  { key: "heartfelt", label: "Heartfelt", genres: ["Drama", "Romance"] },
+] as const;
+
 export interface FamilyVote {
   likes: string[];
   avoids: string[];
   age: number | null;
   minutes: number | null;
   era: "any" | "recent" | "earlier";
+  mood?: (typeof familyMoods)[number]["key"];
 }
 interface FamilyTitle {
   id: string;
@@ -345,20 +354,27 @@ export function rankFamily(pool: FamilyTitle[], votes: FamilyVote[], relax = fal
       (vote.avoids.length && (!title.genres.length || vote.avoids.some(has))) ||
       (!relax && vote.likes.length && !vote.likes.some(has)))) continue;
     const scores: number[] = [];
+    let moodVotes = 0;
     const matches = votes.map(vote => {
       const liked = vote.likes.filter(has);
       const era = vote.era !== "any" && title.year !== null && (vote.era === "recent") === (title.year >= 2010);
       const topics = Number(!!vote.likes.length) + Number(vote.era !== "any");
       if (topics) scores.push((Number(!!liked.length) + Number(era)) / topics);
       if (era) liked.push(vote.era === "recent" ? "2010 or later" : "Before 2010");
+      const mood = familyMoods.find(choice => choice.key === vote.mood);
+      const tag = mood?.genres.find(has);
+      if (mood && tag) {
+        moodVotes++;
+        liked.push(mood.label + " · " + tag);
+      }
       return liked;
     });
-    picks.push({ title, matches, scores: scores.sort((a, b) => a - b) });
+    picks.push({ title, matches, moodVotes, scores: scores.sort((a, b) => a - b) });
   }
   return picks.sort((a, b) => {
     for (let i = 0; i < a.scores.length; i++) {
       if (a.scores[i] !== b.scores[i]) return b.scores[i] - a.scores[i];
     }
-    return 0;
+    return b.moodVotes - a.moodVotes;
   });
 }

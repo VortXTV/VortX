@@ -71,6 +71,25 @@ async function discover(items = [story, tale], options = {}) {
   return { ...f, requests, host, find, picker, button, click, begin, choose, load, profiles, store, tv, view, addon };
 }
 
+test("a mood is local to one turn and clearing it restores catalog order", async () => {
+  const f = await discover();
+  f.begin();
+  f.click("mood-upbeat");
+  assert.match(f.picker().textContent, /Comedy or Family/);
+  f.click("next");
+  assert.equal(f.button("mood-any").getAttribute("aria-pressed"), "true");
+  f.click("next");
+  assert.equal(f.find("[data-family-title]").textContent, tale.name);
+  assert.match(f.picker().textContent, /Person 1 · Upbeat · Comedy/);
+  f.click("edit");
+  f.click("mood-any");
+  f.click("next");
+  f.click("next");
+  assert.equal(f.find("[data-family-title]").textContent, story.name);
+  assert.deepEqual(f.local.writes, []);
+  assert.deepEqual(f.tab.writes, []);
+});
+
 test("Discover collects explicit turns, explains a real pick, changes it, and opens plain details without playback or storage", async () => {
   const f = await discover();
   f.begin();

@@ -5,12 +5,27 @@ struct PickTogether {
     typealias Ceiling = CatalogueAdmission.Ceiling
     enum Length: CaseIterable { case either, short, long }
 
+    enum Mood: CaseIterable {
+        case any, upbeat, adventurous, suspenseful, heartfelt
+
+        var genres: [String] {
+            switch self {
+            case .any: []
+            case .upbeat: ["Comedy", "Family"]
+            case .adventurous: ["Action", "Adventure"]
+            case .suspenseful: ["Mystery", "Thriller"]
+            case .heartfelt: ["Drama", "Romance"]
+            }
+        }
+    }
+
     struct Person {
         var likes = Set<String>()
         var avoids = Set<String>()
         var minutes: Int?
         var ceiling = Ceiling.unrestricted
         var length = Length.either
+        var mood = Mood.any
 
         mutating func cycle(_ genre: String) {
             if likes.remove(genre) != nil { avoids.insert(genre) }
@@ -49,6 +64,7 @@ struct PickTogether {
         let supporters: Int
         let genres: [String]
         let lengthVotes: Int
+        let moods: [Mood]
     }
 
     struct Deck {
@@ -65,7 +81,7 @@ struct PickTogether {
     static func rank(_ titles: [Title], for people: [Person], broaden: Bool = false) -> [Match] {
         guard (2...6).contains(people.count) else { return [] }
         let avoids = people.reduce(into: Set<String>()) { $0.formUnion(genreLabels($1.avoids)) }
-        let votes = people.map { (likes: genreLabels($0.likes), length: $0.length) }
+        let votes = people.map { (likes: genreLabels($0.likes), length: $0.length, mood: $0.mood) }
         let wantsGenre = votes.contains { !$0.likes.isEmpty }
         let latest = people.compactMap(\.minutes).min()
         let ceiling = people.map(\.ceiling.rawValue).min() ?? Ceiling.unrestricted.rawValue
@@ -78,7 +94,9 @@ struct PickTogether {
             guard avoids.isEmpty || (!title.genres.isEmpty && title.genres.isDisjoint(with: avoids)) else { continue }
             var supporters = 0, genreVotes = 0, lengthVotes = 0
             var liked = Set<String>()
+            var moods: [Mood] = []
             for person in votes {
+                if !title.genres.isDisjoint(with: person.mood.genres) { moods.append(person.mood) }
                 let overlap = title.genres.intersection(person.likes)
                 let length = title.minutes.map { ($0 <= 90 ? Length.short : .long) == person.length } ?? false
                 if !overlap.isEmpty { genreVotes += 1; liked.formUnion(overlap) }
@@ -86,12 +104,14 @@ struct PickTogether {
                 if length || !overlap.isEmpty { supporters += 1 }
             }
             guard broaden || !wantsGenre || genreVotes > 0 else { continue }
-            scored.append((Match(title: title, supporters: supporters, genres: liked.sorted(), lengthVotes: lengthVotes),
+            scored.append((Match(title: title, supporters: supporters, genres: liked.sorted(), lengthVotes: lengthVotes, moods: moods),
                            genreVotes + lengthVotes))
         }
         // Stable ties preserve the visible catalog's order.
         return scored.sorted {
-            $0.match.supporters == $1.match.supporters ? $0.score > $1.score : $0.match.supporters > $1.match.supporters
+            if $0.match.supporters != $1.match.supporters { return $0.match.supporters > $1.match.supporters }
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.match.moods.count > $1.match.moods.count
         }.map(\.match)
     }
 

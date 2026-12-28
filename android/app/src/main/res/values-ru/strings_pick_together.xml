@@ -7,6 +7,15 @@
     <string name="group_movie">Фильм</string>
     <string name="group_series">Сериал</string>
     <string name="group_either">Неважно</string>
+    <string name="group_mood">Настроение</string>
+    <string name="group_mood_any">Неважно</string>
+    <string name="group_mood_upbeat">Весёлое</string>
+    <string name="group_mood_adventurous">Приключенческое</string>
+    <string name="group_mood_suspenseful">Захватывающее</string>
+    <string name="group_mood_heartfelt">Душевное</string>
+    <string name="group_mood_hint">При равных результатах предпочтение получат жанры «%1$s» или «%2$s».</string>
+    <string name="group_mood_reason">%1$s · %2$s</string>
+    <string name="group_mood_no_match">Указанные жанры не совпали с выбранным настроением.</string>
     <string name="group_runtime">Сколько есть времени?</string>
     <string name="group_no_limit">Без доп. ограничений</string>
     <string name="group_minutes">%1$d мин</string>

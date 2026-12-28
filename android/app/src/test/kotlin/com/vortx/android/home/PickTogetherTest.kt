@@ -54,6 +54,20 @@ class PickTogetherTest {
         assertEquals(names(ranked), names(sample.rank(votes.reversed())))
     }
 
+    @Test fun moodsBreakTiesWithoutBypassingPreferencesOrLimits() {
+        val films = pool(movie("calm", "Drama"), movie("fun", "Comedy", "Family"), movie("trip", "Adventure"),
+            movie("tense", "Mystery"), movie("long", "Comedy", minutes = 151))
+        val upbeat = limits.copy(mood = GroupMood.UPBEAT)
+        val ranked = films.rank(listOf(upbeat, any))
+        assertEquals(listOf("fun", "calm", "trip", "tense"), names(ranked))
+        assertEquals(listOf(GroupMood.UPBEAT), ranked.first().moods)
+        assertEquals("calm", names(films.rank(listOf(upbeat, any.copy(mood = GroupMood.HEARTFELT)))).first())
+        assertEquals("tense", names(films.rank(listOf(upbeat, any.copy(likes = setOf(MYSTERY))), relaxLikes = true)).first())
+        assertFalse("fun" in names(films.rank(listOf(upbeat, any.copy(avoids = setOf(COMEDY))), relaxLikes = true)))
+        assertEquals("trip", names(films.rank(listOf(any.copy(mood = GroupMood.ADVENTUROUS), any))).first())
+        assertEquals("tense", names(films.rank(listOf(any.copy(mood = GroupMood.SUSPENSEFUL), any))).first())
+    }
+
     @Test fun formatIsAPreferenceAndTypedIdsAreDistinct() {
         val movie = movie("same", "Comedy")
         val series = movie.copy(type = MediaType.SERIES)

@@ -7,6 +7,15 @@
     <string name="group_movie">Movie</string>
     <string name="group_series">Series</string>
     <string name="group_either">Either</string>
+    <string name="group_mood">Mood</string>
+    <string name="group_mood_any">No preference</string>
+    <string name="group_mood_upbeat">Upbeat</string>
+    <string name="group_mood_adventurous">Adventurous</string>
+    <string name="group_mood_suspenseful">Suspenseful</string>
+    <string name="group_mood_heartfelt">Heartfelt</string>
+    <string name="group_mood_hint">Break ties in favour of %1$s or %2$s.</string>
+    <string name="group_mood_reason">%1$s · %2$s</string>
+    <string name="group_mood_no_match">No mood matched the listed genres.</string>
     <string name="group_runtime">Time available</string>
     <string name="group_no_limit">No extra limit</string>
     <string name="group_minutes">%1$d min</string>

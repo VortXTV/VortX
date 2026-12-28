@@ -156,6 +156,18 @@ private struct PickTogetherSheet: View {
                 }
             }
         }
+        heading("Mood")
+        FlowLayout(spacing: Theme.Space.xs, constrainOversizedItems: true) {
+            ForEach(PickTogether.Mood.allCases, id: \.self) { mood in
+                chip(mood.label, selected: person.mood == mood) {
+                    group.edit(seat) { $0.mood = mood }
+                }
+            }
+        }
+        if person.mood != .any {
+            let tags = person.mood.genres.map(AddonTerms.localize).formatted(.list(type: .or))
+            hint("Break ties in favour of \(tags).")
+        }
         heading("Maximum runtime")
         hint("Time limits require a known movie runtime. A series preview may cover many episodes.")
         FlowLayout(spacing: Theme.Space.xs) {
@@ -212,8 +224,15 @@ private struct PickTogetherSheet: View {
                 Text(facts(match.title)).foregroundStyle(Theme.Palette.textSecondary)
                 if match.supporters > 0 {
                     Text("Matches preferences from \(match.supporters) of \(group.people.count) people.")
-                } else {
+                } else if match.moods.isEmpty {
                     Text("Fits the group’s limits. Catalog order breaks ties.")
+                }
+                if !match.moods.isEmpty {
+                    let reasons = PickTogether.Mood.allCases.filter(match.moods.contains).map { mood in
+                        let tags = mood.genres.filter(match.title.genres.contains).map(AddonTerms.localize)
+                        return mood.label + " · " + tags.formatted(.list(type: .and))
+                    }
+                    Text("Mood matches · \(reasons.joined(separator: " / "))")
                 }
                 if !match.genres.isEmpty {
                     let names = match.genres.map(AddonTerms.localize).formatted(.list(type: .and))
@@ -291,6 +310,18 @@ private extension PickTogether.Ceiling {
         case .pg: String(localized: "PG / TV-PG")
         case .teen: String(localized: "PG-13 / TV-14")
         case .unrestricted: String(localized: "No rating limit")
+        }
+    }
+}
+
+private extension PickTogether.Mood {
+    var label: String {
+        switch self {
+        case .any: String(localized: "No preference")
+        case .upbeat: String(localized: "Upbeat")
+        case .adventurous: String(localized: "Adventurous")
+        case .suspenseful: String(localized: "Suspenseful")
+        case .heartfelt: String(localized: "Heartfelt")
         }
     }
 }

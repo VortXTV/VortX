@@ -14,6 +14,20 @@ const pool = rows => familyPool(rows, "movie", () => false);
 const order = (rows, votes = [vote(), vote()], relax = false) =>
   rankFamily(pool(rows), votes, relax).map(pick => pick.title.id);
 
+test("one mood per viewer breaks ties without overriding stronger preferences or limits", () => {
+  const rows = [film("calm", { genres: ["Drama"] }), film("fun", { genres: ["Comedy", "Family"] }),
+    film("trip", { genres: ["Adventure"] }), film("tense", { genres: ["Mystery"] })];
+  const happy = vote({ mood: "upbeat" });
+  assert.deepEqual(order(rows, [happy, vote()]), ["fun", "calm", "trip", "tense"]);
+  assert.deepEqual(rankFamily(pool(rows), [happy, vote()])[0].matches, [["Upbeat · Comedy"], []]);
+  assert.equal(order(rows, [happy, vote({ mood: "heartfelt" })])[0], "calm");
+  assert.equal(order(rows, [happy, vote({ likes: ["Mystery"] })], true)[0], "tense");
+  assert.ok(!order(rows, [happy, vote({ avoids: ["Comedy"] })], true).includes("fun"));
+  assert.equal(order(rows, [vote({ mood: "adventurous" }), vote()])[0], "trip");
+  assert.equal(order(rows, [vote({ mood: "suspenseful" }), vote()])[0], "tense");
+  assert.deepEqual(order(rows, [vote({ mood: "constructor" }), vote()]), order(rows));
+});
+
 test("each person gets equal weight and a reason, even when one chooses many genres", () => {
   const votes = [vote({ likes: ["Drama", "Action", "History", "Comedy"], era: "recent" }),
     vote({ likes: ["Adventure"], era: "earlier" })];
