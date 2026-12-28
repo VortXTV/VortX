@@ -5,6 +5,20 @@
 // rather than forgiving: markup with a bare "<" in text, a stray closing tag or an unclosed element throws,
 // and so does a selector it does not understand. No layout, no styles, no HTML error recovery.
 
+import { setTimeout as wait } from "node:timers/promises";
+
+// Native file reads and hashing can outlive several event loop turns under load.
+// Keep the real deadline independent of the player's simulated timers.
+export async function waitForElement(find, selector) {
+  const deadline = performance.now() + 5000;
+  let element;
+  while (!(element = find(selector))) {
+    if (performance.now() >= deadline) throw new Error("Timed out waiting for " + selector);
+    await wait(10);
+  }
+  return element;
+}
+
 const VOID_TAGS = new Set(["area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
 const NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
 const MARKUP = /<!--[\s\S]*?-->|<\/([a-zA-Z][\w-]*)\s*>|<([a-zA-Z][\w-]*)((?:\s+[^\s=/>]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(\/?)>|([^<]+)|(<)/g;

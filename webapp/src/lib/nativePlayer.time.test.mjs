@@ -1,10 +1,9 @@
 import { test } from "node:test";
-import { setTimeout as wait } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
-import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, FakeEvent, keydown, waitForElement } from "./fixtures/fakeDom.mjs";
 
 // The desktop shell's native player overlay: the same time label as the in-page player (Total, Time left, Ends
 // at, remembered), the optional clock, and a bar that hides after three seconds of playback and comes back on
@@ -992,11 +991,7 @@ test("native More keeps a local sidecar separate and Back restores its launcher 
     const input = find("[data-cue-file]");
     input.files = [new File(["00:10:00,000 --> 00:10:01,000\nLocal words"], "private.srt")];
     input.dispatchEvent(new FakeEvent("change"));
-    // Reading and hashing the file runs outside the overlay's fake timers.
-    const deadline = performance.now() + 5000;
-    while (!find("[data-cue-text]") && performance.now() < deadline) await wait(10);
-    const cue = find("[data-cue-text]");
-    assert.ok(cue, "the local subtitle preview mounted");
+    const cue = await waitForElement(find, "[data-cue-text]");
     assert.equal(cue.textContent, "Local words");
     document.activeElement.dispatchEvent(keydown("ArrowLeft"));
     assert.match(find("[data-cue-total]").textContent, /-0\.1/);

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, FakeEvent, keydown, waitForElement } from "./fixtures/fakeDom.mjs";
 
 registerHooks({ resolve(specifier, context, next) {
   if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL)
@@ -254,7 +254,7 @@ test("separate local sidecars on offline and desktop screens cancel without open
   await tick();
   assert.equal(host.querySelector("[data-cue-ruler]"), null);
   choose(new File([text], "private.srt"));
-  for (let i = 0; i < 50 && !host.querySelector("[data-cue-ruler]"); i++) await tick();
+  await waitForElement(selector => host.querySelector(selector), "[data-cue-ruler]");
   assert.match(host.textContent, /2 of 2/);
   assert.doesNotMatch(host.textContent, /private\.srt/);
   assert.ok(tool.adjust(1));
@@ -324,7 +324,7 @@ test("an impulse renders only after choosing audio and stays aligned when the de
   ui.button("audio").click();
   choose();
   const signal = () => ui.menu.querySelector("[data-cue-wave]");
-  for (let i = 0; i < 50 && !signal(); i++) await tick();
+  await waitForElement(selector => ui.menu.querySelector(selector), "[data-cue-wave]");
   assert.match(signal().querySelector("path").getAttribute("d"), /^M60\.5 0v64$/);
   assert.match(ui.menu.textContent, /peak near 00:03\.000/);
   const focused = document.activeElement;
@@ -343,7 +343,7 @@ test("fractional ruler labels preserve the time origin", async t => {
   const input = host.querySelector("[data-cue-file]");
   input.files = [new File(["00:00:06,250 --> 00:00:07,250\nA"], "a.srt")];
   input.dispatchEvent(new FakeEvent("change"));
-  for (let i = 0; i < 50 && !host.querySelector("[data-cue-ruler]"); i++) await tick();
+  await waitForElement(selector => host.querySelector(selector), "[data-cue-ruler]");
   assert.match(host.querySelector("[data-cue-scale]").textContent, /00:02\.250/);
 });
 

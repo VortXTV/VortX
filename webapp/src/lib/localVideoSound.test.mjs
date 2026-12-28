@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 const base = new URL("../", import.meta.url).href;
 const {fresh}=await import(base+'lib/auth-adoption.fixtures.mjs');
-const {createFakeDom,FakeEvent}=await import(base+'lib/fixtures/fakeDom.mjs');
+const {createFakeDom,FakeEvent,waitForElement}=await import(base+'lib/fixtures/fakeDom.mjs');
 const wait=()=>new Promise(r=>setImmediate(r));
 registerHooks({resolve(name,ctx,next) {
   if(ctx.parentURL?.includes('/views/offline.ts') && name==='../lib/offlineInventory')
@@ -144,8 +144,8 @@ test('Offline lets the current viewer preview their own sidecar without opening 
   const input=q('[data-cue-file]');
   input.files=[new File(['00:00:04,000 --> 00:00:05,000\nLocal words'],'private.srt')];
   input.dispatchEvent(new FakeEvent('change'));
-  for(let i=0;i<20&&!q('[data-cue-text]');i++)await wait();
-  assert.equal(q('[data-cue-text]').textContent,'Local words');
+  const cue=await waitForElement(q,'[data-cue-text]');
+  assert.equal(cue.textContent,'Local words');
   q('[data-cue="later"]').click();
   assert.equal(video.currentTime,4);
   assert.equal(video.src,url);
