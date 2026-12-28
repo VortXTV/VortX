@@ -9,7 +9,7 @@ import os
 /// answers. Never touches the engine, so the open detail page's engine meta slot is untouched. nil if
 /// none decode. The calendar shares its verified results with local reminders on every platform.
 enum SeriesMetaFetcher {
-    static func fetch(id: String, bases: [String]) async -> CoreMetaItem? {
+    static func fetch(id: String, bases: [String]) async -> (CoreMetaItem, Data, String?)? {
         struct Wrap: Decodable { let meta: CoreMetaItem? }
         guard let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%?#"))) else { return nil }
         for base in bases {
@@ -19,7 +19,8 @@ enum SeriesMetaFetcher {
             if let (data, response) = try? await URLSession.shared.data(for: req),
                let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                let wrap = try? JSONDecoder().decode(Wrap.self, from: data), let meta = wrap.meta, meta.type == "series", meta.id == id {
-                return meta
+                let origin = http.url == url ? LiveGuideChannel.digest(base + "/manifest.json") : nil
+                return (meta, data, origin)
             }
         }
         return nil
@@ -38,7 +39,7 @@ enum MovieMetaFetcher {
         let releaseInfo: String?
     }
 
-    static func fetch(id: String, bases: [String]) async -> MovieMeta? {
+    static func fetch(id: String, bases: [String]) async -> (MovieMeta, Data, String?)? {
         struct Wrap: Decodable { let meta: MovieMeta? }
         guard let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%?#"))) else { return nil }
         for base in bases {
@@ -49,7 +50,8 @@ enum MovieMetaFetcher {
                   let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let wrap = try? JSONDecoder().decode(Wrap.self, from: data), let m = wrap.meta else { continue }
             guard m.id == id, m.type == "movie" else { continue }
-            return m
+            let origin = http.url == url ? LiveGuideChannel.digest(base + "/manifest.json") : nil
+            return (m, data, origin)
         }
         return nil
     }
@@ -67,6 +69,10 @@ enum MovieMetaFetcher {
 final class ReleaseCalendarModel: ObservableObject {
     /// Ambient observes the raw episode publisher and intentionally includes earlier releases today.
     @Published private(set) var upcoming: [UpcomingEpisode] = []
+    // Home keeps its original next-unreleased card. Upcoming can also show
+    // today's releases and subsequent episodes already in the same response.
+    @Published private(set) var calendarEpisodes: [UpcomingEpisode] = []
+    @Published private(set) var calendarMovies: [UpcomingMovie] = []
     // Only matching saved titles survive the existing calendar publication. Nothing is persisted.
     private(set) var continueWatchingInventories: [String: CWAirInventory] = [:]
 
@@ -85,12 +91,15 @@ final class ReleaseCalendarModel: ObservableObject {
         let episodeLabel: String
         /// Localised short air date ("Jun 30"), precomputed so the caption is a plain string.
         let airDateLabel: String
+        var coverage = ReleaseGrid.Coverage(kind: .episode)
+        var verifiedIdentity = false
     }
 
     /// Exact current inputs, including same-count library replacements and profile retirement.
     struct Scope: Equatable {
         let target: PlaybackMutationTarget
         let account: UInt64
+        let registry: UUID?
         let library: [[String]]
         let bases: [String]
         let zone: String
@@ -99,7 +108,7 @@ final class ReleaseCalendarModel: ObservableObject {
     }
 
     private static func savedLibrary(_ core: CoreBridge) -> [CoreCWItem] {
-        (core.library?.catalog ?? []).filter { item in
+        (core.library?.catalog ?? []).excludingUnboundLive(LiveStationPrivacy.membership, always: true).filter { item in
             (item.type == "series" || item.type == "movie") && !item.id.isEmpty
                 && ReleaseAgenda.isSaved(removed: item.removed, temp: item.temp, previouslyWatched: item.previouslyWatched)
         }
@@ -117,7 +126,7 @@ final class ReleaseCalendarModel: ObservableObject {
         }.map(\.baseUrl)
         let key = ReleaseAgenda.digest([binding.credential.namespace, profile.id.uuidString])
         let library = savedLibrary(core).map { [$0.type, $0.id] }
-        return Scope(target: target, account: account.credentialBoundaryGeneration, library: library,
+        return Scope(target: target, account: account.credentialBoundaryGeneration, registry: core.nativeRegistryBinding?.generation, library: library,
                      bases: bases, zone: TimeZone.current.identifier, profileKey: key)
     }
 
@@ -287,6 +296,7 @@ final class ReleaseCalendarModel: ObservableObject {
         lastSignature = signature
         continueWatchingInventories = [:]
         upcoming.removeAll { !ids.contains($0.seriesId) || $0.airDate <= reference }
+        calendarEpisodes.removeAll { !ids.contains($0.seriesId) || $0.airDate < signature.day }
         guard !ids.isEmpty, !metaBases.isEmpty else { return }
         let savedSeries = Set(owner?.library.compactMap { $0.first == "series" ? $0.last : nil } ?? [])
         loadTask = Task { [weak self] in
@@ -296,12 +306,18 @@ final class ReleaseCalendarModel: ObservableObject {
             // Ambient has its own model and intentionally includes earlier releases from today.
             if self.owner == nil { self.upcoming = built.rows.sorted { $0.airDate < $1.airDate }; return }
             if let owner = self.owner {
+                self.calendarEpisodes = built.calendar
                 self.continueWatchingInventories = built.inventories
                 EpisodeReminderCenter.shared.replaceCalendar(built.rows, checked: Set(ids).subtracting(built.unavailable), for: owner)
             }
             if !built.unavailable.isEmpty { self.lastSignature = nil }
-            self.upcoming = ReleaseAgenda.merged(built.rows, cached: self.upcoming,
+            var merged = ReleaseAgenda.merged(built.rows, cached: self.upcoming,
                 unavailable: built.unavailable, by: \.airDate, now: Date())
+            for index in merged.indices where built.unavailable.contains(merged[index].id) {
+                merged[index].coverage = merged[index].coverage.cached
+                merged[index].verifiedIdentity = false
+            }
+            self.upcoming = merged
             self.scheduleExpiry()
             self.saveCalendar()
         }
@@ -316,6 +332,7 @@ final class ReleaseCalendarModel: ObservableObject {
         simklSeedTask = nil
         continueWatchingInventories = [:]
         upcoming = []; upcomingMovies = []
+        calendarEpisodes = []; calendarMovies = []
         lastSignature = nil; lastMovieSignature = nil
         simklSeedGeneration &+= 1
         simklSeeds = []; simklSeedSessionID = SIMKLAuth.storedSessionID
@@ -326,35 +343,48 @@ final class ReleaseCalendarModel: ObservableObject {
     /// sorted by air date. Pure transform + network, no main-actor state, runs entirely off the caller's actor.
     private static func build(seriesIDs: [String], seriesNames: [String: String], savedSeries: Set<String>,
                               metaBases: [String], reference: Date) async ->
-        (rows: [UpcomingEpisode], unavailable: Set<String>, inventories: [String: CWAirInventory]) {
+        (rows: [UpcomingEpisode], calendar: [UpcomingEpisode], unavailable: Set<String>, inventories: [String: CWAirInventory]) {
+        var calendar = [UpcomingEpisode]()
         var inventories: [String: CWAirInventory] = [:]
         var unavailable = Set<String>()
-        let horizon = ReleaseAgenda.horizon(from: reference, calendar: .current)
+        let window = ReleaseGrid.window(now: reference, calendar: .current)
         var out: [UpcomingEpisode] = []
         for id in seriesIDs {
             guard !Task.isCancelled else { break }
-            guard let meta = await SeriesMetaFetcher.fetch(id: id, bases: metaBases) else {
+            guard let (meta, data, origin) = await SeriesMetaFetcher.fetch(id: id, bases: metaBases) else {
                 unavailable.insert(id)
                 continue
             }
-            guard meta.behaviorHints?.hasScheduledVideos != true else { continue }
-            if savedSeries.contains(id), !meta.indicatesLive {
+            let fields = ReleaseGrid.Metadata(data: data, provider: origin)
+            guard meta.permitsRelease, !meta.indicatesLive, !fields.blocked, !fields.live,
+                  !LiveStationPrivacy.membership.withholds(id, provider: origin) else { continue }
+            if savedSeries.contains(id) {
                 inventories[id] = CWAirInventory(meta: meta)
             }
-            // Retain the original date precision for offline viewing and all-day exports.
-            let next = (meta.videos ?? []).compactMap { video -> (CoreVideo, Date, ReleaseAgenda.Stamp)? in
-                guard let stamp = ReleaseAgenda.Stamp.parse(video.released) else { return nil }
+            // Keep the original precision for local calendar days and exports.
+            let videos = meta.videos ?? []
+            let verified = ReleaseGrid.verified(meta)
+            let membership = LiveStationPrivacy.membership
+            let dated = videos.enumerated().compactMap { index, video -> (Int, CoreVideo, Date, ReleaseAgenda.Stamp)? in
+                guard let stamp = ReleaseAgenda.Stamp.parse(video.released), video.permitsRelease,
+                      !membership.withholds(video.id, provider: origin) else { return nil }
                 let date = stamp.date(in: .current)
-                guard date > reference && date < horizon else { return nil }
-                return (video, date, stamp)
-            }.min { $0.1 < $1.1 }
-            guard let (video, air, stamp) = next else { continue }
+                guard window.contains(date) else { return nil }
+                return (index, video, date, stamp)
+            }.sorted { ($0.2, $0.0) < ($1.2, $1.0) }
+            guard !dated.isEmpty, !Task.isCancelled else { continue }
             let name = meta.name.isEmpty ? (seriesNames[id] ?? meta.name) : meta.name
-            out.append(UpcomingEpisode(id: id, seriesId: id, seriesName: name, video: video,
-                                       airDate: air, stamp: stamp, episodeLabel: Self.episodeLabel(for: video),
-                                       airDateLabel: Self.dateLabel(for: air)))
+            func make(_ entry: (Int, CoreVideo, Date, ReleaseAgenda.Stamp)) -> UpcomingEpisode {
+                let (index, video, air, stamp) = entry
+                return UpcomingEpisode(id: id, seriesId: id, seriesName: name, video: video,
+                    airDate: air, stamp: stamp, episodeLabel: Self.episodeLabel(for: video),
+                    airDateLabel: Self.dateLabel(for: air), coverage: fields.coverage(episode: index),
+                    verifiedIdentity: origin != nil && verified.contains(index))
+            }
+            if let next = dated.first(where: { $0.2 > reference }) { out.append(make(next)) }
+            calendar.append(contentsOf: dated.prefix(60).map(make))
         }
-        return (out, unavailable, inventories)
+        return (out, calendar, unavailable, inventories)
     }
 
     /// "S{season}E{episode}" when the season is known, else "E{episode}"; when the add-on omits the episode
@@ -387,6 +417,7 @@ final class ReleaseCalendarModel: ObservableObject {
         let releaseDate: Date
         let stamp: ReleaseAgenda.Stamp
         let releaseDateLabel: String
+        var coverage = ReleaseGrid.Coverage(kind: .movie)
     }
 
     private var lastMovieSignature: Signature?
@@ -403,14 +434,23 @@ final class ReleaseCalendarModel: ObservableObject {
         movieLoadTask?.cancel()
         lastMovieSignature = signature
         upcomingMovies.removeAll { !ids.contains($0.id) || $0.releaseDate <= reference }
+        calendarMovies.removeAll { !ids.contains($0.id) || $0.releaseDate < signature.day }
         guard !ids.isEmpty, !metaBases.isEmpty else { return }
         movieLoadTask = Task { [weak self] in
             let built = await Self.buildMovies(movieIDs: ids, movieNames: movieNames, moviePosters: moviePosters,
                                                metaBases: metaBases, reference: reference)
             guard !Task.isCancelled, let self, self.isCurrent, self.lastMovieSignature == signature else { return }
             if !built.unavailable.isEmpty { self.lastMovieSignature = nil }
-            self.upcomingMovies = ReleaseAgenda.merged(built.rows, cached: self.upcomingMovies,
+            self.calendarMovies = built.rows
+            if let owner = self.owner {
+                EpisodeReminderCenter.shared.replaceMovies(built.rows, checked: Set(ids).subtracting(built.unavailable), for: owner)
+            }
+            var merged = ReleaseAgenda.merged(built.rows, cached: self.upcomingMovies,
                 unavailable: built.unavailable, by: \.releaseDate, now: Date())
+            for index in merged.indices where built.unavailable.contains(merged[index].id) {
+                merged[index].coverage = merged[index].coverage.cached
+            }
+            self.upcomingMovies = merged
             self.scheduleExpiry()
             self.saveCalendar()
         }
@@ -418,21 +458,24 @@ final class ReleaseCalendarModel: ObservableObject {
 
     private static func buildMovies(movieIDs: [String], movieNames: [String: String], moviePosters: [String: String], metaBases: [String], reference: Date) async -> (rows: [UpcomingMovie], unavailable: Set<String>) {
         var unavailable = Set<String>()
-        let horizon = ReleaseAgenda.horizon(from: reference, calendar: .current)
+        let window = ReleaseGrid.window(now: reference, calendar: .current)
         var out: [UpcomingMovie] = []
         for id in movieIDs {
             guard !Task.isCancelled else { break }
-            guard let found = await MovieMetaFetcher.fetch(id: id, bases: metaBases) else {
+            guard let (found, data, origin) = await MovieMetaFetcher.fetch(id: id, bases: metaBases) else {
                 unavailable.insert(id)
                 continue
             }
             guard let stamp = ReleaseAgenda.Stamp.parse(found.released) ?? ReleaseAgenda.Stamp.parse(found.releaseInfo) else { continue }
             let date = stamp.date(in: .current)
-            guard date > reference, date < horizon else { continue }
+            guard window.contains(date) else { continue }
+            let fields = ReleaseGrid.Metadata(data: data, provider: origin)
+            guard !fields.blocked, !fields.live, !LiveStationPrivacy.membership.withholds(id, provider: origin) else { continue }
             let name = found.name ?? ""
             out.append(UpcomingMovie(id: id, name: name.isEmpty ? (movieNames[id] ?? "") : name,
                 poster: found.poster ?? moviePosters[id], releaseDate: date,
-                stamp: stamp, releaseDateLabel: Self.dateLabel(for: date)))
+                stamp: stamp, releaseDateLabel: Self.dateLabel(for: date),
+                coverage: fields.coverage(episode: nil)))
         }
         return (out, unavailable)
     }
@@ -665,7 +708,11 @@ struct UpcomingView: View {
     @EnvironmentObject private var profiles: ProfileStore
     @Environment(\.calendar) private var calendar
     @Environment(\.scenePhase) private var phase
-    @State private var showsMonth = false
+    @ObservedObject private var center = EpisodeReminderCenter.shared
+    @ObservedObject private var privacy = LiveStationPrivacy.shared
+    @State private var span = ReleaseGrid.Span.agenda
+    @State private var filter = ReleaseGrid.Filter()
+    @State private var showFilters = false
     @State private var day = Date()
     @State private var detail: UpcomingCalendarRow?
     #if !os(tvOS)
@@ -677,15 +724,41 @@ struct UpcomingView: View {
 
     private var scope: ReleaseCalendarModel.Scope? { ReleaseCalendarModel.scope(core, account, profiles) }
 
-    private var rows: [UpcomingCalendarRow] {
-        guard model.isCurrent, model.owner == scope else { return [] }
-        let all = model.visibleEpisodes.map(UpcomingCalendarRow.init(episode:))
-            + model.visibleMovies.map(UpcomingCalendarRow.init(movie:))
-        return all.sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+    private var providerNames: [String: String] {
+        guard model.isCurrent, let owner = model.owner, owner == scope else { return [:] }
+        let sources = account.addons.filter { $0.providesMeta && owner.bases.contains($0.baseUrl) }
+        var names = [String: String]()
+        for (index, source) in sources.enumerated() {
+            let id = LiveGuideChannel.digest(source.transportUrl)
+            let label = ReleaseGrid.caption(source.manifest.name, limit: 64)?.addonDisplayText ?? String(localized: "Add-on")
+            names[id] = "\(index + 1) · \(label)"
+        }
+        return names
     }
 
+    private var pool: [UpcomingCalendarRow] {
+        guard model.isCurrent, let owner = model.owner, owner == scope else { return [] }
+        let now = Date(), saved = Set(owner.library)
+        let membership = LiveStationPrivacy.membership
+        var seen = Set<String>()
+        let fresh = model.calendarEpisodes.map(UpcomingCalendarRow.init(episode:))
+            + model.calendarMovies.map(UpcomingCalendarRow.init(movie:))
+        let next = model.visibleEpisodes.map(UpcomingCalendarRow.init(episode:))
+            + model.visibleMovies.map(UpcomingCalendarRow.init(movie:))
+        return (fresh + next).filter { row in
+            (!model.libraryOnly || saved.contains([row.type, row.metaId])) &&
+                !membership.withholds(row.metaId, provider: row.coverage.provider) &&
+                row.media.episodeID.map { !membership.withholds($0, provider: row.coverage.provider) } != false &&
+                row.date >= calendar.startOfDay(for: now) && seen.insert(row.id).inserted
+        }.sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+    }
+
+    private var rows: [UpcomingCalendarRow] { pool.filter { filter.includes($0.coverage) } }
+
     var body: some View {
-        let releases = rows
+        let all = pool
+        let providers = providerNames
+        let releases = all.filter { filter.includes($0.coverage) }
         let sections = Dictionary(grouping: releases) { calendar.startOfDay(for: $0.date) }
         let dates = sections.keys.sorted()
         ScrollView {
@@ -693,24 +766,28 @@ struct UpcomingView: View {
                 if scope == nil {
                     Text("Upcoming is unavailable for this profile.")
                 } else {
-                    controls
+                    controls(all, providers: providers)
                     #if os(tvOS)
                     if let scope { UpcomingEpisodeReminder(scope: scope) }
                     #endif
-                    if showsMonth { grid(days: Set(dates)) }
+                    if span != .agenda { grid(days: Set(dates)) }
                     #if !os(tvOS)
-                    if !releases.isEmpty { exportControls }
+                    if releases.contains(where: { $0.date > Date() }) { exportControls }
                     #endif
-                    if dates.isEmpty {
+                    if dates.isEmpty && !all.isEmpty {
+                        Text("No releases match these filters.")
+                    } else if dates.isEmpty && scope?.bases.isEmpty == true {
+                        Text("Install a metadata add-on to see release dates.")
+                    } else if dates.isEmpty {
                         Text("Nothing upcoming").font(Theme.Typography.sectionTitle)
                         Text("Add a series or movie to your library to see its next release in the coming 45 days.")
-                    } else if showsMonth && sections[calendar.startOfDay(for: day)] == nil {
+                    } else if span != .agenda && sections[calendar.startOfDay(for: day)] == nil {
                         Text("No releases on this day.")
                     }
-                    ForEach(dates.filter { !showsMonth || calendar.isDate($0, inSameDayAs: day) }, id: \.self) { date in
+                    ForEach(dates.filter { span == .agenda || calendar.isDate($0, inSameDayAs: day) }, id: \.self) { date in
                         Text(date, format: .dateTime.weekday(.wide).month(.wide).day())
                             .font(.headline)
-                        ForEach(sections[date] ?? []) { row in calendarRow(row) }
+                        ForEach(sections[date] ?? []) { row in calendarRow(row, providers: providers) }
                     }
                 }
             }
@@ -725,22 +802,34 @@ struct UpcomingView: View {
         .onAppear { reload() }
         .onValueChange(of: scope) { _ in reload() }
         .onValueChange(of: phase) { if $0 == .active { refresh() } }
-        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            retireSelection()
+            day = max(day, calendar.startOfDay(for: Date()))
+            refresh()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in reload() }
         .onReceive(NotificationCenter.default.publisher(for: LibraryAutoAdd.watchlistChangedNote)) { _ in
             retireSelection()
             refresh()
         }
-        .onValueChange(of: releases.map(\.event)) { before, after in
-            if before.isEmpty, let first = after.first { day = first.stamp.date(in: calendar) }
+        .onValueChange(of: all.map(\.coverage)) { filter.reconcile($0) }
+        .onValueChange(of: filter) { _ in
+            retireSelection()
+            if let first = rows.first, !rows.contains(where: { calendar.isDate($0.date, inSameDayAs: day) }) {
+                day = first.date
+            }
+        }
+        .onValueChange(of: releases) { before, after in
+            if before.isEmpty, let first = after.first { day = first.date }
+            if let detail, !after.contains(detail) { self.detail = nil }
             #if !os(tvOS)
-            if before.filter({ selected.contains($0) }) != after.filter({ selected.contains($0) }) {
+            if before.filter({ selected.contains($0.event) }) != after.filter({ selected.contains($0.event) }) {
                 retireSelection()
             }
             #endif
         }
         .sheet(item: $detail) { row in
-            if model.isCurrent, rows.contains(where: { $0.id == row.id }) {
+            if model.isCurrent, rows.contains(row) {
                 NavigationStack {
                     #if os(tvOS)
                     DetailView(type: row.type, id: row.metaId)
@@ -771,8 +860,13 @@ struct UpcomingView: View {
         refresh()
         guard let owner = model.owner else { return }
         let defaults = UserDefaults.standard
-        showsMonth = opensMonth || defaults.bool(forKey: "vortx.releaseMonth." + owner.profileKey)
-        day = rows.first?.date ?? Date()
+        let previous = defaults.string(forKey: "vortx.episodeReminders.grid." + owner.profileKey)
+            .flatMap(ReleaseGrid.Span.init(rawValue:))
+        let legacy: ReleaseGrid.Span = defaults.bool(forKey: "vortx.releaseMonth." + owner.profileKey) ? .month : .agenda
+        span = opensMonth && previous != .week ? .month : (previous ?? legacy)
+        filter = .init()
+        showFilters = false
+        day = pool.first?.date ?? Date()
     }
 
     private func retireSelection() {
@@ -784,53 +878,126 @@ struct UpcomingView: View {
         #endif
     }
 
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack {
-                Button {
-                    guard model.isCurrent, let owner = model.owner else { return }
-                    showsMonth = true
-                    UserDefaults.standard.set(true, forKey: "vortx.releaseMonth." + owner.profileKey)
-                } label: { Label("Month", systemImage: "calendar") }
-                .buttonStyle(ChipButtonStyle(selected: showsMonth))
-                Button {
-                    guard model.isCurrent, let owner = model.owner else { return }
-                    showsMonth = false
-                    UserDefaults.standard.set(false, forKey: "vortx.releaseMonth." + owner.profileKey)
-                } label: { Label("Agenda", systemImage: "list.bullet") }
-                .buttonStyle(ChipButtonStyle(selected: !showsMonth))
+    private func controls(_ pool: [UpcomingCalendarRow], providers: [String: String]) -> some View {
+        let coverage = pool.map(\.coverage)
+        let kinds = ReleaseGrid.Kind.allCases.filter { kind in coverage.contains { $0.matches(kind) } }
+        let sources = Set(coverage.compactMap(\.provider)).sorted { (providers[$0] ?? "") < (providers[$1] ?? "") }
+        let regions = Set(coverage.compactMap(\.region)).sorted()
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.Space.xs) {
+                    pageButton(.week, title: "Week", symbol: "calendar.day.timeline.left")
+                    pageButton(.month, title: "Month", symbol: "calendar")
+                    pageButton(.agenda, title: "Agenda", symbol: "list.bullet")
+                    Button { showFilters.toggle() } label: {
+                        Label("Filters", systemImage: "line.3.horizontal.decrease.circle")
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: showFilters || filter != .init() || model.libraryOnly))
+                    .accessibilityValue(showFilters ? Text("Expanded") : Text("Collapsed"))
+                }
+                .padding(.vertical, Theme.Space.xs)
             }
-            if let owner = model.owner {
+            #if !os(iOS)
+            .focusSection()
+            #endif
+            if showFilters, let owner = model.owner, owner == scope {
+                choices("Release type", values: kinds, selection: $filter.kind) { $0.label }
+                choices("Metadata provider", values: sources, selection: $filter.provider) { providers[$0] ?? "" }
+                choices("Release region", values: regions, selection: $filter.region) {
+                    Locale.current.localizedString(forRegionCode: $0) ?? $0
+                }
                 Toggle("Library only", isOn: Binding(get: { model.libraryOnly }, set: { value in
                     guard model.isCurrent, owner == model.owner else { return }
                     retireSelection()
                     model.setLibraryOnly(value, for: owner)
                 }))
+                .tint(Theme.Palette.accent)
+                #if os(tvOS)
+                .toggleStyle(.switch)
+                #endif
+                if center.owns(owner), owner.registry != nil {
+                    Toggle("Show verified HD and 4K", isOn: Binding(get: { center.qualityConsent != nil }, set: { value in
+                        guard model.isCurrent, owner == model.owner else { return }
+                        center.setQuality(value, for: owner)
+                    }))
+                    .tint(Theme.Palette.accent)
+                    #if os(tvOS)
+                    .toggleStyle(.switch)
+                    #endif
+                    Text("Show a badge when playback on this device confirms the resolution. No searches or notifications.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                }
+            }
+            if filter != .init() {
+                Button { filter = .init() } label: { Label("Clear release filters", systemImage: "xmark") }
+                    .buttonStyle(ChipButtonStyle())
             }
         }
     }
 
+    private func pageButton(_ value: ReleaseGrid.Span, title: LocalizedStringKey, symbol: String) -> some View {
+        Button {
+            guard model.isCurrent, let owner = model.owner, owner == scope else { return }
+            span = value
+            UserDefaults.standard.set(value.rawValue, forKey: "vortx.episodeReminders.grid." + owner.profileKey)
+        } label: { Label(title, systemImage: symbol) }
+        .buttonStyle(ChipButtonStyle(selected: span == value))
+        .accessibilityAddTraits(span == value ? .isSelected : [])
+    }
+
+    @ViewBuilder private func choices<Item: Hashable>(_ title: LocalizedStringKey, values: [Item],
+                                                       selection: Binding<Item?>, label: @escaping (Item) -> String) -> some View {
+        if !values.isEmpty {
+            Text(title).font(Theme.Typography.cardTitle).accessibilityAddTraits(.isHeader)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.Space.xs) {
+                    Button("All") { selection.wrappedValue = nil }
+                        .buttonStyle(ChipButtonStyle(selected: selection.wrappedValue == nil))
+                        .accessibilityHint(Text(title))
+                        .accessibilityAddTraits(selection.wrappedValue == nil ? .isSelected : [])
+                    ForEach(values, id: \.self) { value in
+                        Button { selection.wrappedValue = value } label: { Text(verbatim: label(value)) }
+                            .buttonStyle(ChipButtonStyle(selected: selection.wrappedValue == value))
+                            .accessibilityHint(Text(title))
+                            .accessibilityAddTraits(selection.wrappedValue == value ? .isSelected : [])
+                    }
+                }.padding(.vertical, Theme.Space.xs)
+            }
+            #if !os(iOS)
+            .focusSection()
+            #endif
+        }
+    }
+
     private func grid(days: Set<Date>) -> some View {
-        let cells = ReleaseAgenda.month(containing: day, calendar: calendar)
+        let weekly = span == .week
+        let week = ReleaseGrid.week(containing: day, calendar: calendar)
+        let cells: [Date?] = weekly ? week.map(Optional.some) : ReleaseAgenda.month(containing: day, calendar: calendar)
         let weekdays = calendar.veryShortStandaloneWeekdaySymbols
-        let start = ReleaseAgenda.shift(day, months: 0, calendar: calendar)
-        let next = ReleaseAgenda.shift(day, months: 1, calendar: calendar)
+        let start = shift(0)
+        let next = shift(1)
         let now = Date()
+        let end = ReleaseAgenda.horizon(from: now, calendar: calendar)
         return VStack(spacing: Theme.Space.xs) {
             HStack {
-                Button { day = ReleaseAgenda.shift(day, months: -1, calendar: calendar) } label: {
-                    Image(systemName: "chevron.left").frame(minWidth: 44, minHeight: 44)
+                Button { changePage(-1, days: days) } label: {
+                    Image(systemName: "chevron.backward").frame(minWidth: 44, minHeight: 44)
                 }
-                .accessibilityLabel("Previous month")
+                .accessibilityLabel(weekly ? Text("Previous week") : Text("Previous month"))
                 .disabled(start <= now)
                 Spacer()
-                Text(day, format: .dateTime.month(.wide).year()).font(Theme.Typography.sectionTitle)
-                Spacer()
-                Button { day = next } label: {
-                    Image(systemName: "chevron.right").frame(minWidth: 44, minHeight: 44)
+                if weekly, let first = week.first, let last = week.last {
+                    Text(first..<last, format: .interval.month(.abbreviated).day().year())
+                        .font(Theme.Typography.cardTitle)
+                } else {
+                    Text(day, format: .dateTime.month(.wide).year()).font(Theme.Typography.sectionTitle)
                 }
-                .accessibilityLabel("Next month")
-                .disabled(next >= ReleaseAgenda.horizon(from: now, calendar: calendar))
+                Spacer()
+                Button { changePage(1, days: days) } label: {
+                    Image(systemName: "chevron.forward").frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel(weekly ? Text("Next week") : Text("Next month"))
+                .disabled(next >= end)
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: Theme.Space.xs) {
                 ForEach(0..<7, id: \.self) { index in
@@ -856,35 +1023,110 @@ struct UpcomingView: View {
                         #else
                         .buttonStyle(.plain)
                         #endif
+                        .disabled(date < calendar.startOfDay(for: now) || date >= end)
                         .accessibilityLabel(Text(date, format: .dateTime.weekday(.wide).month(.wide).day()))
                         .accessibilityValue(days.contains(date) ? Text("Releases") : Text("No releases"))
                         .accessibilityAddTraits(chosen ? .isSelected : [])
                     } else { Color.clear.frame(height: 1) }
                 }
             }
+            #if !os(iOS)
+            .focusSection()
+            #endif
+            Button("Today") { day = now }
+                .buttonStyle(ChipButtonStyle(selected: calendar.isDate(day, inSameDayAs: now)))
         }
     }
 
-    private func calendarRow(_ row: UpcomingCalendarRow) -> some View {
-        HStack {
-            UpcomingCalendarRowView(row: row) { _, _ in
-                guard model.isCurrent, rows.contains(where: { $0.event == row.event }) else { return }
-                detail = row
+    private func shift(_ count: Int) -> Date {
+        span == .week ? ReleaseGrid.shift(day, weeks: count, calendar: calendar)
+            : ReleaseAgenda.shift(day, months: count, calendar: calendar)
+    }
+
+    private func changePage(_ offset: Int, days: Set<Date>) {
+        let first = max(shift(offset), calendar.startOfDay(for: Date()))
+        let end = shift(offset + 1)
+        day = days.filter { $0 >= first && $0 < end }.min() ?? first
+    }
+
+    @ViewBuilder private func calendarRow(_ row: UpcomingCalendarRow, providers: [String: String]) -> some View {
+        if let owner = model.owner {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack {
+                    UpcomingCalendarRowView(row: row, provider: row.coverage.provider.flatMap { providers[$0] }) { _, _ in
+                        guard current(row, owner) else { return }
+                        detail = row
+                    }
+                    .posterTitleMenu(type: row.type, id: row.metaId, title: row.title)
+                    .posterTrailerWhile { detail == nil && current(row, owner) }
+                    #if !os(tvOS)
+                    if row.date > Date() {
+                        Button {
+                            guard row.date > Date(), current(row, owner) else { return }
+                            if !selected.insert(row.event).inserted { selected.remove(row.event) }
+                        } label: {
+                            Image(systemName: selected.contains(row.event) ? "checkmark.circle.fill" : "circle")
+                                .font(.title2).frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Select \(row.title.addonDisplayText) for export")
+                        .accessibilityAddTraits(selected.contains(row.event) ? .isSelected : [])
+                    }
+                    #endif
+                }
+                if row.verifiedIdentity, let provider = row.coverage.provider, providers[provider] != nil {
+                    if center.owns(owner) {
+                        releaseReminder(row, owner)
+                        if row.media.global { ReleaseQualityBadge(media: row.media, owner: owner) }
+                    }
+                    ReleaseProgrammeLinks(media: row.media, provider: provider, date: row.date) {
+                        current(row, owner)
+                    }
+                }
             }
-            .posterTitleMenu(type: row.type, id: row.metaId, title: row.title)
-            .posterTrailerWhile { detail == nil && model.isCurrent && rows.contains { $0.event == row.event } }
-            #if !os(tvOS)
-            Button {
-                guard model.isCurrent, rows.contains(where: { $0.event == row.event }) else { return }
-                if !selected.insert(row.event).inserted { selected.remove(row.event) }
-            } label: {
-                Image(systemName: selected.contains(row.event) ? "checkmark.circle.fill" : "circle")
-                    .font(.title2).frame(width: 44, height: 44)
+        }
+    }
+
+    private func current(_ row: UpcomingCalendarRow, _ owner: ReleaseCalendarModel.Scope) -> Bool {
+        model.owner == owner && model.isCurrent && rows.contains(row)
+    }
+
+    @ViewBuilder private func releaseReminder(_ row: UpcomingCalendarRow, _ owner: ReleaseCalendarModel.Scope) -> some View {
+        if let plan = center.plan, let slot = row.slot(owner: owner), slot.fire > Date(),
+           slot.movie == true ? center.eligibleMovies.contains(slot.series) : model.visibleEpisodes.contains(where: {
+               $0.seriesId == row.metaId && $0.video.id == row.media.episodeID && $0.stamp == row.event.stamp
+           }) {
+            let on = plan.follows(slot.series, saved: center.saved.contains(slot.series))
+            if plan.enabled && (center.permitsScheduling || on) {
+                Button {
+                    guard current(row, owner), center.owns(owner), center.plan == plan, slot.fire > Date() else { return }
+                    center.setRelease(slot, following: !on, for: owner)
+                } label: {
+                    if slot.movie == true {
+                        if on { Label("Cancel movie reminder", systemImage: "bell.slash") }
+                        else { Label("Remind me", systemImage: "bell") }
+                    } else {
+                        if on { Label("Mute series", systemImage: "bell.slash") }
+                        else { Label("Follow series", systemImage: "bell") }
+                    }
+                }
+                .buttonStyle(ChipButtonStyle(selected: on))
+                .accessibilityHint(Text(verbatim: row.title.addonDisplayText))
+                .accessibilityValue(on ? Text("On") : Text("Off"))
+                if on && plan.isQuiet(slot.fire, calendar: calendar) {
+                    Text("Skipped during quiet hours.").font(Theme.Typography.label)
+                } else if on && !center.permitsScheduling {
+                    Text("Check new episode alerts in Settings").font(Theme.Typography.label)
+                } else if on && !plan.admitted(saved: center.saved, now: Date(), calendar: calendar).contains(slot) {
+                    Text("Outside your current reminder limit.").font(Theme.Typography.label)
+                } else if on && center.failed {
+                    Text("Some reminders couldn’t be scheduled. Check notification settings and try again.")
+                        .font(Theme.Typography.label)
+                }
+            } else {
+                Text("Check new episode alerts in Settings").font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Select \(row.title) for export")
-            .accessibilityAddTraits(selected.contains(row.event) ? .isSelected : [])
-            #endif
         }
     }
 
@@ -926,7 +1168,20 @@ struct UpcomingView: View {
 /// One flattened calendar row (an episode air date or a movie release date), carrying everything a row needs
 /// pre-derived so the list body stays a pure render. `posterFallback` is the add-on art (episode still / movie
 /// poster) the `PosterArtwork`-by-id resolution falls back to.
-private struct UpcomingCalendarRow: Identifiable {
+private struct UpcomingCalendarRow: Identifiable, Equatable {
+    let coverage: ReleaseGrid.Coverage
+    let verifiedIdentity: Bool
+    let media: LiveReleaseReference
+
+    func slot(owner: ReleaseCalendarModel.Scope) -> EpisodeReminders.Slot? {
+        guard case .instant(let date) = event.stamp, !metaId.isEmpty else { return nil }
+        if let episodeID = media.episodeID {
+            guard !episodeID.isEmpty else { return nil }
+            return .init(owner: owner.profileKey, seriesID: metaId, episodeID: episodeID, fire: date)
+        }
+        return .init(owner: owner.profileKey, movieID: metaId, fire: date)
+    }
+
     var id: String { event.id }
     let event: ReleaseAgenda.Event
     let metaId: String
@@ -934,10 +1189,12 @@ private struct UpcomingCalendarRow: Identifiable {
     let title: String
     let subtitle: String
     let date: Date
-    let dateLabel: String
     let posterFallback: String?
 
     init(episode e: ReleaseCalendarModel.UpcomingEpisode) {
+        coverage = e.coverage
+        verifiedIdentity = e.verifiedIdentity
+        media = LiveReleaseReference(titleID: e.seriesId, episodeID: e.video.id)
         let coordinates = e.video.episode.map { "S" + (e.video.season.map(String.init) ?? "?") + "E" + String($0) }
         event = .init(kind: "series", titleID: e.seriesId, episodeID: coordinates ?? e.video.id,
                       title: e.seriesName, stamp: e.stamp, episodeLabel: coordinates)
@@ -946,18 +1203,19 @@ private struct UpcomingCalendarRow: Identifiable {
         title = e.seriesName.isEmpty ? "Untitled" : e.seriesName
         subtitle = e.episodeLabel
         date = e.airDate
-        dateLabel = e.airDateLabel
         posterFallback = e.video.thumbnail
     }
 
     init(movie m: ReleaseCalendarModel.UpcomingMovie) {
+        coverage = m.coverage
+        verifiedIdentity = m.coverage.provider != nil
+        media = LiveReleaseReference(titleID: m.id, episodeID: nil)
         event = .init(kind: "movie", titleID: m.id, episodeID: nil, title: m.name, stamp: m.stamp)
         metaId = m.id
         type = "movie"
         title = m.name.isEmpty ? "Untitled" : m.name
-        subtitle = "Movie"
+        subtitle = String(localized: "Movie")
         date = m.releaseDate
-        dateLabel = m.releaseDateLabel
         posterFallback = m.poster
     }
 }
@@ -967,22 +1225,40 @@ private struct UpcomingCalendarRow: Identifiable {
 /// keeps no per-platform focus/press chrome; a wiring pass adds any tvOS focus polish where it places the view.
 private struct UpcomingCalendarRowView: View {
     let row: UpcomingCalendarRow
+    let provider: String?
     let onSelect: (String, String) -> Void
+    @AppStorage("vortx.detail.spoilerSafe") private var spoilerSafe = true
+
+    private var metadata: String {
+        let region = row.coverage.region.map { Locale.current.localizedString(forRegionCode: $0) ?? $0 }
+        let kind = row.coverage.kind == .movie || row.coverage.kind == .episode ? nil : row.coverage.kind.label
+        return [kind, provider, region].compactMap { $0 }.joined(separator: " · ")
+    }
 
     var body: some View {
         Button { onSelect(row.metaId, row.type) } label: {
             HStack(spacing: Theme.Space.md) {
                 UpcomingPosterThumb(id: row.metaId, fallback: row.posterFallback)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(row.title)
+                    Text(verbatim: row.title.addonDisplayText)
                         .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
                         .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                    Text(row.subtitle)
-                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+                    HStack {
+                        Text(verbatim: row.subtitle.addonDisplayText).lineLimit(1)
+                        if case .day = row.event.stamp { Text("All day") }
+                        else { Text(verbatim: LiveGuideTimeline.label(row.date)) }
+                    }
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    if !metadata.isEmpty {
+                        Text(verbatim: metadata).font(Theme.Typography.label)
+                            .foregroundStyle(Theme.Palette.accent).lineLimit(2)
+                    }
+                    if let description = row.coverage.description, row.type == "movie" || !spoilerSafe {
+                        Text(verbatim: description.addonDisplayParagraph).font(Theme.Typography.label)
+                            .foregroundStyle(Theme.Palette.textSecondary).lineLimit(3)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text(row.dateLabel)
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.accent).lineLimit(1)
             }
             .padding(.vertical, Theme.Space.xs)
             .contentShape(Rectangle())

@@ -1,5 +1,6 @@
+import { plainDisplayText } from "./displayText";
 import { castEvidence, sameIDs } from "./castMatches";
-import { recommendationFacts } from "./familyPicker";
+import { presentationFacts, recommendationFacts } from "./familyPicker";
 import type { Addon, MetaItem, Video } from "./types";
 
 type Credits = NonNullable<MetaItem["detailCredits"]>;
@@ -19,8 +20,9 @@ const object = (value: unknown) => value && typeof value === "object" && !Array.
 function creditText(raw: unknown): string | undefined {
   if (typeof raw !== "string" || raw.length > 160 || encoder.encode(raw).length > 160) return;
   const value = raw.trim();
-  if (!value || value.toLowerCase() === "null" || value.startsWith("/") || value.includes("://") ||
-      /^[A-Za-z][A-Za-z0-9+.-]*:|[<>@\\\p{Cc}\p{Cf}]|(?:token|auth|password|key)=/iu.test(value)) return;
+  const safe = (name: string) => !!name && name.toLowerCase() !== "null" && !name.startsWith("/") && !name.includes("://") &&
+    !/^[A-Za-z][A-Za-z0-9+.-]*:|[<>@\\\p{Cc}\p{Cf}]|(?:token|auth|password|key)=/iu.test(name);
+  if (!safe(value) || !safe(plainDisplayText(value).trim())) return;
   return value;
 }
 
@@ -106,7 +108,7 @@ function parse(fields: Row, provider?: Addon) {
 
 /** Keep the legacy summary shape for catalogue consumers. */
 export function detailCredits(meta: MetaItem, provider?: Addon): Credits {
-  const { sheet, evidence } = parse(recommendationFacts(meta, true) ? meta as unknown as Row : {}, provider);
+  const { sheet, evidence } = parse(presentationFacts(meta) ? meta as unknown as Row : {}, provider);
   const credits = {
     cast: sheet.people.filter(p => !p.guest).slice(0, 64).map(({ name, roles }) => roles.length ? { name, character: roles[0] } : { name }),
     directors: sheet.directors,
@@ -121,14 +123,14 @@ export function detailCredits(meta: MetaItem, provider?: Addon): Credits {
  *  listing keeps its own installation namespace even on a shared title page. */
 export function bindEpisodeCredits(source: MetaItem, videos: Video[], provider?: Addon, title?: MetaItem) {
   if (!Array.isArray(source.videos) || !videos.length) return;
-  const visible = recommendationFacts(source, true) && (!title || source === title || recommendationFacts(title, true));
+  const visible = presentationFacts(source) && (!title || source === title || presentationFacts(title));
   const projected = new Map(videos.map(v => [v.id, v]));
   for (const row of source.videos) {
     const video = projected.get(row?.id);
     if (!video || row.season !== video.season || row.episode !== video.episode) continue;
     const fields = row as unknown as Row;
     sheets.delete(video);
-    if (!visible || !recommendationFacts(fields, true)) {
+    if (!visible || !presentationFacts(fields)) {
       // This is the new presentation copy from seriesEpisodes. Preserve its route and numbering.
       delete video.overview;
       delete video.description;

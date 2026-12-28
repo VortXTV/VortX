@@ -1488,6 +1488,10 @@ fun TvApp(
                     TvShell(
                         partyRoom = partyRoom,
                         onLiveItem = ::openLiveItem,
+                        onCalendarStation = { vm, item, key ->
+                            com.vortx.android.ui.components.calendarVisit(vm, item, key, detailGeneration,
+                                LiveTVPreferences.shared(queueApplicationContext), profileStore)?.let(::openStation)
+                        },
                         onOpenProfilePickerTools = if (shellDestination == TvDestination.SETTINGS)
                             pickerRestoreStatusEntryAction(syncManager, pickerToolsModel.controller.restoreAvailable,
                                 fileRecoveryPausedNow, pickerToolsModel::openRestoreStatus)

@@ -30,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
@@ -41,6 +42,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.profile.AdmittedPickerRoster
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.metadata.LocalizedMetadataStore
 import com.vortx.android.metadata.PosterArtwork
@@ -109,7 +111,7 @@ fun BoxScope.PosterArt(
 
     FallbackArtwork(
         urls = listOf(resolved, base, posterUrl, fallbackUrl),
-        contentDescription = title,
+        contentDescription = title.displayLabel(),
         modifier = Modifier.fillMaxSize(),
         placeholder = { DefaultPosterArt(title) },
     )
@@ -180,9 +182,10 @@ fun BoxScope.CinemaLandscapeArt(item: MetaItem, showStatus: Boolean = true) {
 fun RailHeader(title: String, eyebrow: String? = null, modifier: Modifier = Modifier) {
     Column(modifier = modifier.padding(start = VortXTheme.spacing.edge, bottom = VortXTheme.spacing.sm)) {
         if (eyebrow != null) {
-            androidx.compose.material3.Text(text = eyebrow.uppercase(), style = VortXTheme.type.eyebrow)
+            androidx.compose.material3.Text(text = eyebrow.displayLabel().uppercase(), style = VortXTheme.type.eyebrow)
         }
-        androidx.compose.material3.Text(text = title, style = VortXTheme.type.sectionTitle)
+        androidx.compose.material3.Text(text = title.displayLabel(), style = VortXTheme.type.sectionTitle,
+            modifier = Modifier.semantics { heading() })
     }
 }
 
@@ -283,7 +286,8 @@ fun PosterRail(
                     RecommendationPoster(item, edits, Modifier.width(geometry.cardWidth.dp)) {
                         PosterCard(
                             title = item.name,
-                            subtitle = item.continueWatchingUnavailableMessage ?: edition ?: cinemaCardFacts(item),
+                            subtitle = item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item),
+                            editionLabel = edition.takeIf { item.continueWatchingUnavailableMessage == null },
                             onClick = {
                                 if (watch.canOpen(catalog) && releaseDay?.accepts(item) != false && edits?.current() != false) {
                                     movieFocus?.open(); onItem(item)
@@ -319,7 +323,7 @@ fun PosterRail(
                             // The policy width is the artwork/card width. Keep the inter-card rhythm in the
                             // LazyRow arrangement so the measured card never loses pixels to an end inset.
                             modifier = Modifier.width(geometry.cardWidth.dp).then(movieFocus?.modifier ?: Modifier)
-                                .then(if (edition != null) Modifier.semantics { contentDescription = "${item.name}, $edition" }
+                                .then(if (edition != null) Modifier.semantics { contentDescription = "${item.name.displayLabel()}, $edition" }
                                     else if (card != null) Modifier.semantics { contentDescription = card.accessibleName } else Modifier),
                         )
                     }
@@ -362,7 +366,7 @@ fun Badge(text: String, modifier: Modifier = Modifier, style: BadgeStyle = Badge
     val colors = VortXTheme.colors
     val tint = colors.control
     androidx.compose.material3.Text(
-        text = text.uppercase(),
+        text = text.displayLabel().uppercase(),
         style = VortXTheme.type.eyebrow.copy(
             color = colors.textPrimary,
             shadow = if (style == BadgeStyle.Status) VortXGlass.inkShadow else null,

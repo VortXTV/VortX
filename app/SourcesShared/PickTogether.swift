@@ -148,12 +148,15 @@ struct PickTogether {
 
     /// Configured manifests can represent personal collections despite an ordinary catalog name.
     /// Keep public subpaths while withholding credentials, query controls and opaque configurations.
-    private static func publicOrigin(_ raw: String) -> Bool {
+    static func publicOrigin(_ raw: String) -> Bool {
         guard raw.utf8.count <= 8192, !raw.contains("\\"),
               raw.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
               let url = URLComponents(string: raw), url.scheme?.lowercased() == "https",
-              url.host?.isEmpty == false, url.user == nil, url.password == nil,
-              url.query == nil, url.fragment == nil, url.url != nil else { return false }
+              let host = url.host?.lowercased(), host.utf8.count <= 253,
+              host.range(of: #"\A[a-z0-9.-]+\.[a-z]{2,}\z"#, options: .regularExpression) != nil,
+              ![".local", ".internal", ".localdomain", ".localhost", ".lan", ".home", ".arpa", ".onion"].contains(where: host.hasSuffix),
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.url != nil else { return false }
         let parts = url.percentEncodedPath.split(separator: "/")
         guard parts.count <= 12, parts.last?.lowercased() == "manifest.json" else { return false }
         return parts.dropLast().allSatisfy { path in
@@ -330,10 +333,18 @@ enum CatalogueAdmission {
         return result
     }
 
+    private static func safeKeyword(_ value: String) -> Bool {
+        value.passesDisplayCheck { text in
+            guard safe(text) else { return false }
+            let label = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !["spoiler", "spoilers"].contains(label.lowercased())
+        }
+    }
+
     private static func safeRating(_ value: String) -> Bool {
-        guard value.utf8.count <= 40, safe(value) else { return false }
-        let code = value.uppercased().filter { $0.isLetter || $0.isNumber }
-        return !code.isEmpty && !["NC17", "X", "XX", "XXX", "R18", "18", "X18", "TVX"].contains(code)
+        value.passesDisplayCheck { text in
+            CoreLink.eligibleCertificate(text) && safe(text)
+        }
     }
 
     fileprivate static let ratings: [String: Ceiling] = [
@@ -342,7 +353,11 @@ enum CatalogueAdmission {
     ]
 
     static func safeCatalog(_ label: String) -> Bool {
-        guard safe(label), !label.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        label.passesDisplayCheck(safeCatalogText)
+    }
+
+    private static func safeCatalogText(_ label: String) -> Bool {
+        guard safe(label) else { return false }
         let text = label.lowercased().filter(\.isLetter)
         return !["foryou", "history", "watchlist", "continuewatching", "becauseyou", "recentlywatched",
                  "recommend", "library", "mylist", "private", "favorites", "favourites", "personalized",
@@ -351,8 +366,8 @@ enum CatalogueAdmission {
     }
 
     private static func safe(_ text: String) -> Bool {
-        guard text.utf8.count <= 512, text.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
-        guard let unsafeText else { return false }
+        guard text.utf8.count <= 512, text.rangeOfCharacter(from: .controlCharacters) == nil,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let unsafeText else { return false }
         return unsafeText.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil
     }
 
@@ -372,7 +387,10 @@ enum CatalogueAdmission {
                       meta.previewDismissed, meta.previewNotInterested, meta.previewIsLive, meta.previewRegionBlocked,
                       meta.previewPrivate, meta.previewIsPrivate, meta.previewLive, meta.snakeLiveFlag,
                       meta.previewRestricted, meta.previewIsRestricted, meta.previewBlocked, meta.previewScheduled,
-                      meta.previewIsScheduled, meta.previewGeoBlocked, meta.previewHiddenRecommendations, meta.previewSnakeSchedule]
+                      meta.previewIsScheduled, meta.previewSnakeIsScheduled, meta.previewGeoBlocked,
+                      meta.previewHiddenRecommendations, meta.previewSnakeSchedule, meta.previewExplicit,
+                      meta.previewIsExplicit, meta.previewSnakeExplicit, meta.previewSpoiler,
+                      meta.previewIsSpoiler, meta.previewSnakeSpoiler]
         let required = [meta.previewAvailableInRegion, meta.previewRegionAvailable, meta.previewVisible,
                         meta.previewAvailable]
         if let alias = meta.previewAliasID, alias.value?.utf8.elementsEqual(meta.id.utf8) != true { return false }
@@ -398,9 +416,9 @@ enum CatalogueAdmission {
 
     static func preview(_ meta: CoreMeta, region: String?, includeFuture: Bool = false) -> Title? {
         guard meta.id.first?.isWhitespace == false, meta.id.last?.isWhitespace == false, safe(meta.id),
-              safe(meta.name), !meta.name.trimmingCharacters(in: .whitespaces).isEmpty,
+              meta.name.passesDisplayCheck(safe),
               (meta.links?.count ?? 0) <= 64, (meta.releaseInfo?.utf8.count ?? 0) <= 128 else { return nil }
-        guard visible(meta, region: region, includeFuture: includeFuture) else { return nil }
+        guard !meta.excludesTitleSearch, visible(meta, region: region, includeFuture: includeFuture) else { return nil }
         var evidence = Evidence()
         if let info = meta.releaseInfo, !evidence.release(info, info: true, includeFuture: includeFuture) { return nil }
         let years = [meta.previewYear, meta.previewReleaseYear].compactMap { $0 } + (meta.behaviorHints?.years ?? [])
@@ -415,15 +433,14 @@ enum CatalogueAdmission {
         var genres = Set<String>(), ratings = Set<String>(), times = Set<Int>()
         var unknownTime = false
         func addGenre(_ value: String) -> Bool {
-            guard value.utf8.count <= 64, safe(value) else { return false }
+            guard value.utf8.count <= 64, value.passesDisplayCheck(safe) else { return false }
             let labels = genreLabels([value])
             guard !labels.isEmpty else { return false }
             genres.formUnion(labels)
             return true
         }
-        if let field = meta.previewGenres {
-            guard let values = field.value, values.count <= 32, values.allSatisfy(addGenre) else { return nil }
-        }
+        guard let keywords = meta.previewKeywordLabels, keywords.allSatisfy(safeKeyword),
+              let labels = meta.previewGenreLabels, labels.allSatisfy(addGenre) else { return nil }
         for field in [meta.previewRuntime, meta.previewDuration].compactMap({ $0 }) {
             if let raw = field.value, let time = duration(raw) { times.insert(time) }
             else { unknownTime = true }
@@ -440,11 +457,13 @@ enum CatalogueAdmission {
             ratings.insert(value.trimmingCharacters(in: .whitespaces).uppercased())
         }
         for link in meta.links ?? [] {
-            guard link.category.utf8.count <= 64 else { return nil }
+            guard !link.restrictedForDiscovery, link.category.utf8.count <= 64 else { return nil }
             let category = link.category.lowercased().filter(\.isLetter)
             switch category {
             case "genre", "genres":
                 guard addGenre(link.name) else { return nil }
+            case "keyword", "keywords":
+                guard safeKeyword(link.name) else { return nil }
             case "released", "releasedate", "releaseinfo", "firstairdate", "year", "releaseyear":
                 let yearOnly = ["releaseinfo", "year", "releaseyear"].contains(category)
                 guard link.name.utf8.count <= 128, evidence.release(link.name, info: yearOnly, includeFuture: includeFuture) else { return nil }
@@ -456,7 +475,8 @@ enum CatalogueAdmission {
                 // Reject a malformed link before the ordinary, permissive Discover scanner sees it.
                 guard let value = duration(link.name) else { return nil }
                 times.insert(value)
-            case "adult", "isadult", "sensitive", "issensitive", "nsfw", "isnsfw", "hidden", "ishidden",
+            case "explicit", "isexplicit", "spoiler", "isspoiler",
+                 "adult", "isadult", "sensitive", "issensitive", "nsfw", "isnsfw", "hidden", "ishidden",
                  "dismissed", "notinterested", "regionblocked", "live", "islive", "hasscheduledvideos", "private", "isprivate",
                  "restricted", "isrestricted", "blocked", "scheduled", "isscheduled",
                  "geoblocked", "hiddenfromrecommendations":

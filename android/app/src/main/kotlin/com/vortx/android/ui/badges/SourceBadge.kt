@@ -22,6 +22,7 @@ import androidx.compose.ui.semantics.semantics
 import com.vortx.android.R
 import com.vortx.android.ui.components.Badge
 import com.vortx.android.ui.components.BadgeStyle
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXTheme
 import org.json.JSONArray
 import org.json.JSONObject
@@ -105,7 +106,7 @@ internal fun PresentedSourceBadge(art: BadgeArt, item: PresentedBadge, spokenByR
 @Composable
 internal fun SourceBadge(art: BadgeArt, kind: String, raw: String, surface: Color = art.surface,
                          spokenByRow: Boolean = false,
-                         fallback: @Composable () -> Unit = { Text(raw, style = VortXTheme.type.label) }) {
+                         fallback: @Composable () -> Unit = { Text(raw.displayLabel(), style = VortXTheme.type.label) }) {
     val badge = remember(art.catalog, kind, raw) { art.catalog.resolve(kind, raw) }
     if (badge == null) {
         fallback()

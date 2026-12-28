@@ -267,7 +267,7 @@ struct PlayerBrowseMenu {
             let episode = policy.episodes[cell.index]
             let coordinate = "S\(episode.season) E\(episode.number)"
             if policy.navigation.filtered, !policy.concealed(cell.index), let title = episode.title, !title.isEmpty {
-                return coordinate + " · " + title
+                return coordinate + " · " + title.addonDisplayText
             }
             return coordinate
         case .navigator:
@@ -281,13 +281,13 @@ struct PlayerBrowseMenu {
             if cell.index < firstSection { return String(localized: "Show all episodes") }
             return policy.sections[cell.index - firstSection].label
         case .seasons: return "Season \(policy.seasons[cell.index])"
-        case .collection, .related: return title(cell)?.name ?? ""
+        case .collection, .related: return title(cell)?.name.addonDisplayText ?? ""
         }
     }
 
     func caption(_ cell: Cell) -> String {
         guard cell.row == .episodes, contains(cell), !policy.concealed(cell.index) else { return "" }
-        return PlayerBrowsePolicy.teaser(policy.episodes[cell.index].overview)
+        return PlayerBrowsePolicy.teaser(policy.episodes[cell.index].overview).addonDisplayText
     }
 
     func score(_ cell: Cell) -> String? {

@@ -1,7 +1,7 @@
 import { hasArchive, displayStream } from "./archiveSource";
 import { AddonHttpError, healthGeneration, measureService } from "./serviceHealth";
 import { isLiveType, recordingDenied, recordingHeaders, recordingMetadataDenied, refuseRecording } from "./liveGuide";
-import { hideStation, stationAllowed, stationHeaders, wallHeaders } from "./liveMultiviewPolicy";
+import { hideStation, releaseWithheld, stationAllowed, stationHeaders, wallHeaders, withholdRelease } from "./liveMultiviewPolicy";
 import { readStrictJson } from "./themeJson";
 import { creditFields, detailCredits } from "./detailCredits";
 import { familySource, recommendationFacts, recommendationIndex } from "./familyPicker";
@@ -548,6 +548,7 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
         if (!Array.isArray(data?.metas)) throw new ProviderError("Invalid catalogue");
         // The Live cursor must see all memberships before the station veto is applied.
         const cards = catalogCards(data.metas);
+        if ((type === "movie" || type === "series") && releaseWithheld(data)) cards.forEach(withholdRelease);
         // Even a malformed repeat with no display name can withdraw a previously accepted card.
         if (!live) observe(true, data);
         if (data.metas.length && !cards.length) throw new ProviderError("Invalid catalogue");
@@ -946,6 +947,7 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
       if (!meta) continue;
       if (isLiveType(type) && typeof meta === "object" &&
           (recordingDenied(data) || recordingDenied(data.meta) || recordingInstallationDenied(addon, type, id))) refuseRecording(meta);
+      if ((type === "movie" || type === "series") && releaseWithheld(data)) withholdRelease(meta);
       detail?.received?.(addon, incomplete);
       if (detail?.stationMeta && isLiveType(type)) {
         if (!stationAllowed(data) || !stationAllowed(data.meta)) hideStation(meta);

@@ -5151,9 +5151,13 @@ struct PlayerScreen: View {
               let source = observedSource else { return }
         let tracks = player.audioAndSubtitleTracks()
         sourceNoteStarted = load
+        let consent = castOwnsPlayback ? nil : EpisodeReminderCenter.shared.qualityConsent
+        let facts = consent == nil ? nil : player.playbackMetadataFacts()
+        let measurement = SourcePlaybackNotes.Measurement(width: facts?.width ?? 0, height: facts?.height ?? 0,
+            consent: consent, registry: core.nativeRegistryBinding?.generation)
         SourcePlaybackNotes.shared.record(.started(audio: tracks.audio.contains(where: \.isSelectable),
                                                     captions: tracks.subtitles.contains(where: \.isSelectable)),
-            viewer: sourceNoteViewer, meta: source.meta, group: source.group, stream: source.stream)
+            viewer: sourceNoteViewer, meta: source.meta, group: source.group, stream: source.stream, measurement: measurement)
     }
 
     private func observeSourceFailure() {
@@ -18132,12 +18136,12 @@ struct PlayerScreen: View {
                                                            releases: UsenetReleaseMemory.shared.snapshot())
             for group in SourceQuickFilterPolicy.playerWindow(ordered, order: order) {
                 groupCount += 1
-                let heading = SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)")
+                let heading = SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)").addonDisplayText
                 rs.append(Row(label: heading + " · " + String(localized: "\(group.streams.count) shown"), isHeader: true))
                 for stream in group.streams {
                     count += 1
                     let info = StreamRanking.sourceRowDetail(stream)
-                    let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
+                    let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)").addonDisplayText
                     let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
                     let notes = SourceExplanations.player(stream: stream, group: group.id,
                         meta: privatePlayback == nil ? (pendingAdvance?.meta ?? curMeta) : nil, audio: sessionAudioLanguages?.first, viewer: sourceNoteViewer)
@@ -18157,7 +18161,7 @@ struct PlayerScreen: View {
     }
 
     private func sourceLabel(_ s: CoreStream) -> String {
-        SourcePresentationPolicy.label(name: s.name, description: s.description)
+        AddonSourceDisplay.lines(name: s.name, description: s.description, filename: nil).first ?? String(localized: "Source")
     }
 
     // MARK: - Track / panel actions

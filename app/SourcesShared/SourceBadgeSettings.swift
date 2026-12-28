@@ -222,8 +222,8 @@ struct SourceBadgePreview: View {
         if style.compact && stream.mediaServerSelectionID == nil {
             lines = []
         } else {
-            lines = SourcePresentationPolicy.playerText(name: stream.name, description: stream.description,
-                                                        filename: stream.behaviorHints?.filename)
+            lines = AddonSourceDisplay.lines(name: stream.name, description: stream.description,
+                                             filename: stream.behaviorHints?.filename)
                 .filter { $0 != name }
         }
     }
@@ -233,7 +233,7 @@ struct SourceBadgePreview: View {
 
     var spoken: String? {
         guard showsDetails else { return nil }
-        let text = [name] + [release].compactMap { $0 } + lines.map(StreamRanking.spokenSourceText)
+        let text = [name] + [release].compactMap { $0 } + lines.map { StreamRanking.spokenSourceText($0.withoutDisplayIsolates) }
         return (text + [sample?.spoken ?? summary, sourceNotes?() ?? ""]).filter { !$0.isEmpty }.joined(separator: ", ")
     }
 

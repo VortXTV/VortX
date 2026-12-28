@@ -35,6 +35,7 @@ import com.vortx.android.model.StreamGroup
 import com.vortx.android.singularity.LanguageIndexClient
 import com.vortx.android.singularity.TitleLanguageObservations
 import com.vortx.android.singularity.TitleLanguageRow
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassChip
 import kotlinx.coroutines.Dispatchers
@@ -185,7 +186,7 @@ fun TitleLanguageChipRow(
 @Composable
 private fun LanguagePill(label: String, horizontal: Dp, vertical: Dp) {
     Text(
-        text = label,
+        text = label.displayLabel(),
         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
         maxLines = 1,
         modifier = Modifier

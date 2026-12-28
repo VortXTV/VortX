@@ -1,7 +1,8 @@
+import { isolateDisplayText } from "../lib/displayText";
 import { catalogRefs, searchType, supportsResource } from "../lib/addon";
 import { addonOrder, type AddonTask } from "../lib/addonOrder";
 import { onSearchStorageChanged, ordinarySearch, searchTypes, supportsSearch } from "../lib/addonSearch";
-import { exportGuard, isBingeCat, layoutName } from "../lib/homeLayout";
+import { catalogueLabel, exportGuard, isBingeCat, providerName } from "../lib/homeLayout";
 import { escapeHtml } from "../lib/dom";
 import { discoverTypes } from "./discover";
 import type { Addon } from "../lib/types";
@@ -32,8 +33,10 @@ export function mountAddonOrder(root: HTMLElement, addons: Addon[]): void {
   let view = addonOrder(addons, task);
   let rows: Addon[] = [];
   const safe = exportGuard(view.addons);
-  const name = (row: Addon) => task === "search" && (!layoutName(row.manifest.name) || !safe(row.manifest.name))
-    ? "Add-on" : row.manifest.name || "Add-on";
+  const name = (row: Addon) => {
+    const raw = row.manifest.name;
+    return task === "search" ? catalogueLabel(raw, "Add-on", safe) : isolateDisplayText(providerName(raw)) || "Add-on";
+  };
   const controls = root.appendChild(document.createElement("div"));
   const status = root.appendChild(document.createElement("p"));
   status.className = "addon-intro";
@@ -52,9 +55,12 @@ export function mountAddonOrder(root: HTMLElement, addons: Addon[]): void {
       <div class="catalog-switch" role="group" aria-label="Minimum HD web links before skipping backups">
         ${[1, 2, 3].map(n => `<button type="button" class="chip${n === roles.needed ? " selected" : ""}" data-needed="${n}" aria-pressed="${n === roles.needed}">${n} ${n === 1 ? "link" : "links"}</button>`).join("")}
         <button type="button" class="chip" data-backup-reset${roles.selected.size || roles.needed !== 2 ? "" : " disabled"}>Reset backups</button></div>` : "";
+    const labels = rows.map(name);
+    const counts = new Map<string, number>();
+    for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
     const list = rows.map((row, index) => {
-      const label = escapeHtml(name(row));
-      const suffix = rows.some(other => other !== row && name(other) === name(row))
+      const label = escapeHtml(labels[index]);
+      const suffix = counts.get(labels[index])! > 1
         ? ` (installation ${addons.indexOf(row) + 1})` : "";
       const move = (direction: "up" | "down", disabled: boolean) =>
         `<button type="button" class="chip" data-order-move="${direction}" data-index="${index}" aria-label="Move ${label}${suffix} ${direction}"${disabled ? " disabled" : ""}>${direction === "up" ? "Up" : "Down"}</button>`;

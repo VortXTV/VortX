@@ -15,6 +15,8 @@ import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.SourceSortPolicy
 import com.vortx.android.sources.SourceObservations
+import com.vortx.android.ui.displayLabel
+import com.vortx.android.ui.forSpeech
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -302,6 +304,9 @@ private val privateSourceHeading = Regex(
     """(?i)(?:^|[^\p{L}])(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session|(?:auth|access|refresh|api)?[-_ ]?token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credentials?|session[-_ ]?id)\s*[:=]?\s*$""",
 )
 
+private fun String.privateHeading(): Boolean = privateSourceHeading.containsMatchIn(this) ||
+    ((endsWith(':') || endsWith('=')) && privateSourceLine.containsMatchIn(this))
+
 private fun String.displayLine(): Boolean =
     isNotBlank() && length <= 1024 && !privateSourceLine.containsMatchIn(this)
 
@@ -310,7 +315,9 @@ internal data class PlayerSourceChoice(
     val selected: Boolean,
     private val reading: SourcePrefsSnapshot,
 ) {
-    val addon by lazy { source.addon.trim().takeIf { it.displayLine() && it.none(Char::isISOControl) } }
+    val addon by lazy {
+        source.addon.trim().displayLabel(allowed = { it.displayLine() && it.none(Char::isISOControl) }).ifBlank { null }
+    }
     private val lines by lazy {
         val fields = listOf(source.title, source.description).filterNotNull().filter(String::isNotBlank)
         val result = linkedSetOf<String>()
@@ -320,9 +327,11 @@ internal data class PlayerSourceChoice(
             for (part in field.lineSequence()) {
                 val line = part.trim()
                 if (line.isEmpty()) continue
-                val heading = privateSourceHeading.containsMatchIn(line) ||
-                    ((line.endsWith(':') || line.endsWith('=')) && privateSourceLine.containsMatchIn(line))
-                if (!skipValue && !heading && line.displayLine()) result.add(line)
+                val visible = if (fields.isEmpty() || field == source.filename) line else line.displayLabel()
+                val decoded = visible.forSpeech()
+                // A hidden heading still suppresses the following value, even across fields.
+                val heading = line.privateHeading() || decoded.privateHeading()
+                if (!skipValue && !heading && line.displayLine() && decoded.displayLine()) result.add(visible)
                 skipValue = heading
                 if (result.size == 16) break
             }

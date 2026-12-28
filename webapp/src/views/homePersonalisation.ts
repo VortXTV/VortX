@@ -1,9 +1,10 @@
+import { displayText } from "../lib/displayText";
 import type { Addon, MetaItem } from "../lib/types";
 import { fetchTopPicks, recommendationKey, type CatalogRef, type TopPick } from "../lib/addon";
 import { captureMetadataScope } from "../lib/addonOrder";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { catalogKey, featuredPool, type openHomeChoices, pickKey, type HomeChoices } from "../lib/homeChoices";
-import { hiddenRecommendations, pickFailure, pickLabel, type PickList } from "../lib/hiddenRecommendations";
+import { hiddenRecommendations, displayPick, pickFailure, pickLabel, type PickList } from "../lib/hiddenRecommendations";
 import { hashFor } from "../lib/router";
 import { libraryText } from "../lib/store";
 import { onSessionAuthority } from "../lib/vault";
@@ -141,7 +142,7 @@ export function personaliseBoard(
     if (restore) {
       restore.hidden = !undo && !viewer.choices.dismissed.length;
       restore.textContent = undo ? "Undo" : "Restore dismissed picks";
-      if (undo) restore.setAttribute("aria-label", "Undo hiding " + latest.label);
+      if (undo) restore.setAttribute("aria-label", "Undo hiding " + displayPick(latest.label));
       else restore.removeAttribute("aria-label");
     }
     if (feedback) feedback.textContent = undo ? "Hidden from recommendations." : "";
@@ -157,8 +158,8 @@ export function personaliseBoard(
       const key = pickKey(item);
       if (viewer.choices.dismissed.includes(key) || painted.has(item)) continue;
       cards.push(`<div class="card-wrap home-pick">${poster(item)}
-        <span class="pick-reason">Similar to ${escapeHtml(source.item.name)} in ${source.origin}</span>
-        <button type="button" class="board-unhide" data-dismiss-pick="${key}" aria-label="Not interested in ${escapeHtml(pickLabel(item))}">Not interested</button></div>`);
+        <span class="pick-reason">Similar to ${escapeHtml(displayText(source.item.name))} in ${source.origin}</span>
+        <button type="button" class="board-unhide" data-dismiss-pick="${key}" aria-label="Not interested in ${escapeHtml(displayPick(pickLabel(item)))}">Not interested</button></div>`);
       if (cards.length === 18) break;
     }
     picks.innerHTML = cards.join("");

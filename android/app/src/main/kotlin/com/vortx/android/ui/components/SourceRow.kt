@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXShapes
@@ -155,7 +156,7 @@ fun SourceRow(
             if (facts.isNotEmpty()) {
                 if (art == null) {
                     Text(
-                        text = facts.joinToString(" · "),
+                        text = facts.joinToString(" · ") { it.displayLabel() },
                         style = VortXTheme.type.label.copy(color = if (enabled) colors.textPrimary else colors.artworkDetail),
                     )
                 } else if (arranged == null) {

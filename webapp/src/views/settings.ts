@@ -862,11 +862,11 @@ function notificationsSection(): string {
     (value.quiet ? step("alert-from", "Quiet from", value.from) + step("alert-until", "Quiet until", value.until) : "") : "";
   return group("notifications", "Notifications",
     row(master, toggle("toggle-alerts", value.enabled, false, master),
-      "Choose Episode alerts on a series page. Reopen the series to refresh its schedule.",
-      value.enabled ? "Turning this off clears your series reminders." : undefined) +
+      "Choose Episode alerts on a series page or set in-app release reminders in Library’s Upcoming calendar.",
+      value.enabled ? "Turning this off clears your series and calendar reminders." : undefined) +
     controls + '<p class="settings-footer" role="status" data-alert-status></p>',
     browser ? "While VortX is open and visible, reminders appear in VortX or as private browser notifications if you allow them. Turning this on may ask for permission."
-      : "Reminders appear in VortX only while it’s open and visible. Only episodes with a confirmed airtime can trigger a reminder.");
+      : "Reminders appear in VortX only while it’s open and visible. All-day calendar reminders use 09:00 local time.");
 }
 
 /** One-tap quality presets: each bundles several Streams knobs. "Custom" = none match exactly. */

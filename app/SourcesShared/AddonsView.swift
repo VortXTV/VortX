@@ -316,6 +316,10 @@ struct AddonsView: View {
     @State private var installFailed = false
     @State private var addonSheet: AddonSheet?   // the per-add-on Configure / Change-URL sheet
     @State private var updateReview: CoreBridge.AddonUpdateReview?
+    #if os(tvOS)
+    @FocusState private var manifestFocused: Bool
+    @State private var directEntryRequested = false
+    #endif
     @State private var showPairing = false         // the Install-by-QR "pair once, add many" sheet
     @State private var visibilityUpdate: String?
     @State private var visibilityOperation = UUID()
@@ -387,7 +391,7 @@ struct AddonsView: View {
                                         .font(Theme.Typography.cardTitle)
                                         .foregroundStyle(Theme.Palette.textPrimary)
                                     Spacer()
-                                    Image(systemName: "chevron.right").foregroundStyle(Theme.Palette.textTertiary)
+                                    Image(systemName: "chevron.forward").foregroundStyle(Theme.Palette.textTertiary).accessibilityHidden(true)
                                 }
                                 .padding(usesCompactAddonLayout ? Theme.Space.sm : Theme.Space.md)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -415,7 +419,7 @@ struct AddonsView: View {
                                             .font(Theme.Typography.cardTitle)
                                             .foregroundStyle(Theme.Palette.textPrimary)
                                         Spacer()
-                                        Image(systemName: "chevron.right").foregroundStyle(Theme.Palette.textTertiary)
+                                        Image(systemName: "chevron.forward").foregroundStyle(Theme.Palette.textTertiary).accessibilityHidden(true)
                                     }
                                     .padding(usesCompactAddonLayout ? Theme.Space.sm : Theme.Space.md)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -490,7 +494,17 @@ struct AddonsView: View {
                 case .services(let name, let selection): InstalledServiceEditor(name: name, selection: selection)
                 }
             }
+            #if os(tvOS)
+            .sheet(isPresented: $showPairing, onDismiss: {
+                guard directEntryRequested else { return }
+                directEntryRequested = false
+                manifestFocused = core.captureAddonPairingViewer() != nil
+            }) {
+                AddonPairingView(onDirectEntry: { directEntryRequested = true })
+            }
+            #else
             .sheet(isPresented: $showPairing) { AddonPairingView() }
+            #endif
             #if os(tvOS)
             .fullScreenCover(isPresented: $showSignIn) { LoginView(account: account).vortxDialogSurface() }
             #else
@@ -514,11 +528,15 @@ struct AddonsView: View {
         let field = installField(editor)
         let shown = field.wrappedValue
         return VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text("Add an add-on")
+            Text("Add an add-on").accessibilityAddTraits(.isHeader)
                 .font(Theme.Typography.cardTitle)
                 .foregroundStyle(Theme.Palette.textPrimary)
             HStack(spacing: Theme.Space.md) {
                 TextField("https://…/manifest.json", text: field)
+                    .accessibilityLabel("Add-on manifest URL").privacySensitive()
+                    #if os(tvOS)
+                    .focused($manifestFocused)
+                    #endif
                     .font(.system(size: 16, design: .monospaced))
                     .disableAutocorrection(true)
                     .frame(maxWidth: 560)
@@ -557,7 +575,7 @@ struct AddonsView: View {
                     .font(Theme.Typography.cardTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                 Spacer()
-                Image(systemName: "chevron.right").foregroundStyle(Theme.Palette.textTertiary)
+                Image(systemName: "chevron.forward").foregroundStyle(Theme.Palette.textTertiary).accessibilityHidden(true)
             }
             .padding(Theme.Space.md)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -583,6 +601,10 @@ struct AddonsView: View {
     private func retireAddonViewer() {
         addonSheet = nil
         showPairing = false
+        #if os(tvOS)
+        directEntryRequested = false
+        manifestFocused = false
+        #endif
         clearInstall()
         visibilityOperation = UUID()
         visibilityUpdate = nil
@@ -734,16 +756,16 @@ struct AddonsView: View {
                     .frame(width: usesCompactAddonLayout ? 20 : 28, alignment: .leading)
                     .accessibilityLabel("Add-on position \(row.index + 1)")
                 #endif
-                addonIcon(addon, isOff: isOff)
+                addonIcon(addon, isOff: isOff).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: usesCompactAddonLayout ? 3 : Theme.Space.xs) {
-                    Text(addon.manifest.name).font(Theme.Typography.cardTitle)
+                    Text(verbatim: addon.manifest.name.addonDisplayText).font(Theme.Typography.cardTitle)
                         .foregroundStyle(isOff ? Theme.Palette.textTertiary : Theme.Palette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)   // wrap by word, never by glyph
                         .accessibilityActions { moveActions(cards, index: row.index) }
-                    Text(isOff ? "Off for this profile" : addon.capabilities)
+                    Text(isOff ? String(localized: "Off for this profile") : addon.capabilities)
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(addon.host).font(.system(size: 16, design: .monospaced)).foregroundStyle(Theme.Palette.textTertiary)
+                    Text(verbatim: URL(string: addon.transportUrl)?.host ?? "").font(.system(size: 16, design: .monospaced)).foregroundStyle(Theme.Palette.textTertiary)
                         .lineLimit(1).truncationMode(.middle)
                     let h = health.status[addon.transportUrl] ?? .unknown
                     HStack(spacing: 6) {
@@ -826,7 +848,7 @@ struct AddonsView: View {
                         Label("Move", systemImage: "arrow.up.arrow.down")
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
-                    .accessibilityLabel("Move \(row.addon.manifest.name), position \(row.index + 1)")
+                    .accessibilityLabel("Move \(row.addon.manifest.name.addonDisplayText), position \(row.index + 1)")
                 }
             }
         }
@@ -867,6 +889,7 @@ struct AddonsView: View {
                         addonSheet = .editURL(addon, target)
                     }
                 } label: { Image(systemName: "link") }
+                    .accessibilityLabel("Update manifest URL for \(addon.manifest.name.addonDisplayText)")
                     .buttonStyle(ChipButtonStyle(selected: false))
                     .fixedSize()
             }
@@ -895,7 +918,7 @@ struct AddonsView: View {
         .buttonStyle(ChipButtonStyle(selected: !isOff))
         .fixedSize()
         .disabled(visibilityUpdate != nil)
-        .accessibilityLabel(working ? "Saving add-on visibility" : (isOff ? "Show \(addon.manifest.name) for this profile" : "Hide \(addon.manifest.name) for this profile"))
+        .accessibilityLabel(working ? "Saving add-on visibility" : (isOff ? "Show \(addon.manifest.name.addonDisplayText) for this profile" : "Hide \(addon.manifest.name.addonDisplayText) for this profile"))
     }
 
     private func updateVisibility(_ addon: CoreDescriptor, disabled: Bool) {
@@ -1050,17 +1073,17 @@ struct AddonReorderView: View {
                 let addon = row.addon
                 HStack(spacing: Theme.Space.md) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(addon.manifest.name)
+                        Text(verbatim: addon.manifest.name.addonDisplayText)
                             .font(Theme.Typography.cardTitle)
                             .foregroundStyle(Theme.Palette.textPrimary)
                             .lineLimit(1)
-                        Text(addon.host)
+                        Text(verbatim: URL(string: addon.transportUrl)?.host ?? "")
                             .font(.system(size: 14, design: .monospaced))
                             .foregroundStyle(Theme.Palette.textTertiary)
                             .lineLimit(1).truncationMode(.middle)
                     }
                     Spacer()
-                    Image(systemName: "line.3.horizontal").foregroundStyle(Theme.Palette.textTertiary)
+                    Image(systemName: "line.3.horizontal").foregroundStyle(Theme.Palette.textTertiary).accessibilityHidden(true)
                 }
                 .padding(.vertical, usesWideAddonLayout ? Theme.Space.sm : 4)
                 .listRowBackground(Color.clear.vortxGlassListRow(
@@ -1148,11 +1171,11 @@ struct AddonReorderTVView: View {
                 .frame(width: 44, alignment: .leading)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(addon.manifest.name)
+                Text(verbatim: addon.manifest.name.addonDisplayText)
                     .font(Theme.Typography.cardTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1)
-                Text(addon.host)
+                Text(verbatim: URL(string: addon.transportUrl)?.host ?? "")
                     .font(.system(size: 16, design: .monospaced))
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .lineLimit(1).truncationMode(.middle)
@@ -1163,13 +1186,13 @@ struct AddonReorderTVView: View {
                 .fixedSize()
                 .disabled(!AddonReorderMove.upEnabled(index: index, count: cards.rows.count))
                 .focused($focused, equals: .up(row.focusID))
-                .accessibilityLabel("Move \(addon.manifest.name) up")
+                .accessibilityLabel("Move \(addon.manifest.name.addonDisplayText) up")
             Button { move(cards, index: index, by: 1) } label: { Image(systemName: "arrow.down") }
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .fixedSize()
                 .disabled(!AddonReorderMove.downEnabled(index: index, count: cards.rows.count))
                 .focused($focused, equals: .down(row.focusID))
-                .accessibilityLabel("Move \(addon.manifest.name) down")
+                .accessibilityLabel("Move \(addon.manifest.name.addonDisplayText) down")
         }
         .padding(Theme.Space.md)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1195,9 +1218,9 @@ private struct ConfigureAddonView: View {
     var body: some View {
         VStack(spacing: Theme.Space.lg) {
             VStack(spacing: Theme.Space.xs) {
-                Text("Configure").font(.title2).fontWeight(.bold)
+                Text("Configure").font(.title2).accessibilityAddTraits(.isHeader).fontWeight(.bold)
                     .foregroundStyle(Theme.Palette.textPrimary)
-                Text(addon.manifest.name).font(.subheadline)
+                Text(verbatim: addon.manifest.name.addonDisplayText).font(.subheadline)
                     .foregroundStyle(Theme.Palette.textSecondary)
             }
             if let url = addon.configureURL {
@@ -1268,8 +1291,8 @@ private struct InstalledServiceEditor: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.md) {
-                Text("Playback services").font(.title2).bold()
-                Text(name).font(.headline)
+                Text("Playback services").font(.title2).accessibilityAddTraits(.isHeader).bold()
+                Text(verbatim: name.addonDisplayText).font(.headline)
                 Text("Choose which accounts VortX may use for this add-on on this device and profile. TorBox also applies to NZBs. Your saved Usenet servers and direct links stay available.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 ForEach(DebridService.allCases) { service in
@@ -1347,15 +1370,16 @@ private struct EditAddonURLView: View {
     var body: some View {
         VStack(spacing: Theme.Space.lg) {
             VStack(spacing: Theme.Space.xs) {
-                Text("Update add-on").font(.title2).fontWeight(.bold)
+                Text("Update add-on").font(.title2).accessibilityAddTraits(.isHeader).fontWeight(.bold)
                     .foregroundStyle(Theme.Palette.textPrimary)
-                Text(addon.manifest.name).font(.subheadline)
+                Text(verbatim: addon.manifest.name.addonDisplayText).font(.subheadline)
                     .foregroundStyle(Theme.Palette.textSecondary)
             }
             Text("Keep the current URL to refresh this add-on's latest manifest, or paste a new URL after reconfiguring it. Your existing add-on stays until the update confirms.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 .multilineTextAlignment(.center).frame(maxWidth: 520)
             TextField("https://…/manifest.json", text: $url)
+                .accessibilityLabel("Add-on manifest URL").privacySensitive()
                 .font(.system(size: 16, design: .monospaced))
                 .disableAutocorrection(true)
                 .frame(maxWidth: 560)

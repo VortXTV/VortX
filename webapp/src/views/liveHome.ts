@@ -1,7 +1,8 @@
+import { displayText, displayInitial } from "../lib/displayText";
 import { acceptsCatalog, type CatalogRef } from "../lib/addon";
 import { addonOrder } from "../lib/addonOrder";
 import { escapeHtml, httpUrl } from "../lib/dom";
-import { eventLabel } from "../lib/liveAgenda";
+import { displayEvent } from "../lib/liveAgenda";
 import { channelsFrom, isLiveType, onLiveMemoryPurged } from "../lib/liveGuide";
 import { LiveGroupChoices, LiveLineup } from "../lib/liveLineup";
 import { isRailHidden, sourcePreferenceProfile } from "../lib/store";
@@ -80,15 +81,15 @@ export function bindHomeStations(addons: Addon[], refs: CatalogRef[], readable: 
       const shown = group.channels.slice(0, 24);
       const focused = document.activeElement && host.contains(document.activeElement) ? document.activeElement.getAttribute("data-station") : undefined;
       const html = shown.map((row, i) => {
-        const safe = eventLabel(row.name, "Live channel") || "Live channel";
+        const safe = displayEvent(row.name, "Live channel") || "Live channel";
         const name = escapeHtml(safe);
         const art = httpUrl(row.logo);
         return `<div class="card-wrap live-card" role="listitem"><button class="poster" type="button" data-station="${i}">
           ${art ? `<img class="poster-art live-art" loading="lazy" referrerpolicy="no-referrer" src="${escapeHtml(art)}" alt="">`
-            : `<span class="poster-art live-art poster-art-empty" aria-hidden="true">${escapeHtml(safe.slice(0, 1))}</span>`}
+            : `<span class="poster-art live-art poster-art-empty" aria-hidden="true">${escapeHtml(displayInitial(safe))}</span>`}
           <span class="poster-name"><bdi>${name}</bdi></span></button></div>`;
       }).join("");
-      host.innerHTML = `<div class="rail-head"><h2 id="rail-stations" class="rail-title"><bdi>${escapeHtml(group.name)}</bdi></h2>
+      host.innerHTML = `<div class="rail-head"><h2 id="rail-stations" class="rail-title"><bdi>${escapeHtml(displayText(group.name))}</bdi></h2>
         <button type="button" class="board-unhide" data-station="all">Open group in Live</button></div>
         <div class="rail" role="list">${html}</div>`;
       host.hidden = false;

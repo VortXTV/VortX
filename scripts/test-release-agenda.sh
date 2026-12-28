@@ -1,14 +1,27 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p app/build
-dir="$(mktemp -d app/build/calendar.XXXXXXXX)"
-trap 'rm -f "$dir/agenda" "$dir/reminders"; rmdir "$dir"' EXIT
+root="$(pwd)/app/build"
+root="${RELEASE_AGENDA_TEST_ROOT:-$root}"
+mkdir -p "$root"
+dir="$(mktemp -d "$root/calendar.XXXXXXXX")"
+trap 'rm -f "$dir/agenda" "$dir/reminders" "$dir/metadata.swift" "$dir/grid"; rmdir "$dir"' EXIT
 swiftc -swift-version 6 -o "$dir/agenda" app/SourcesShared/ReleaseAgenda.swift app/Tests/ReleaseAgendaTests.swift
 "$dir/agenda"
 swiftc -swift-version 6 -warnings-as-errors -o "$dir/reminders" app/SourcesShared/ReleaseAgenda.swift \
     app/SourcesShared/EpisodeReminders.swift app/Tests/EpisodeReminderTests.swift
 "$dir/reminders"
+# Use the shipping decoders for release and identity checks, without a player or transport.
+{
+    echo 'import Foundation'
+    echo 'struct CoreStream: Decodable, Equatable, Sendable { let ytId: String? }'
+    sed -n '/^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p; /^struct CoreLink:/,/^}/p;
+            /^struct CoreVideo:/,/^}/p; /^extension Array where Element == CoreVideo {/,/^}/p;
+            /^extension ISO8601DateFormatter {/,/^}/p' app/SourcesShared/CoreModels.swift
+} > "$dir/metadata.swift"
+swiftc -swift-version 6 -parse-as-library -warnings-as-errors -j 1 -o "$dir/grid" "$dir/metadata.swift" \
+    app/SourcesShared/{AddonDisplayText,ReleaseAgenda,ReleaseGrid,EpisodeReminders,LiveGuide}.swift app/Tests/ReleaseGridTests.swift
+"$dir/grid"
 python3 - <<'PY'
 from pathlib import Path
 def require(file, *fragments):

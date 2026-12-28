@@ -1,4 +1,4 @@
-import { recommendationCard, recommendationFacts } from "./familyPicker";
+import { recommendationCard, recommendationFacts, presentationFacts, alternateNames, originFields } from "./familyPicker";
 import { seriesEpisodes } from "./series";
 import type { Addon, MetaItem } from "./types";
 import { MAX_SEASON } from "./vortxLink";
@@ -8,13 +8,7 @@ const fields = (row: unknown) => row && typeof row === "object" && !Array.isArra
 const scalar = (value: unknown) => typeof value === "string" || typeof value === "number" ? value : null;
 const cuts = ["edition", "editionName", "editionId", "cut", "cutName", "cutId", "version", "versionName", "variant"];
 const videoFields = new Set(["defaultvideoid", "featuredvideoid", "videoid"]);
-const alternate = ["alternateName", "alternateNames", "alternateTitle", "alternateTitles", "alternativeTitles",
-  "originalTitle", "originalName", "alias", "aliases", "aka", "akas", "transliteration", "transliterations",
-  "romanizedTitle", "romaji", "localizedTitle", "translatedTitle", "otherTitles"];
-const origins = ["region", "regions", "country", "countries", "originCountry", "productionCountries", "countryOfOrigin"];
 const fieldName = (key: string) => key.replace(/[\s_.-]/g, "").toLowerCase();
-const names = new Set(alternate.map(fieldName));
-const regions = new Set(origins.map(fieldName));
 const editions = new Set(cuts.map(fieldName));
 
 // The cursor, displayed refinements and Detail check must understand the same fields.
@@ -60,7 +54,7 @@ export function searchPageKey(item: MetaItem): string {
   const key: unknown[] = [item.type, item.id, item.name];
   searchFields(item, (field, value) => {
     const edition = editions.has(field);
-    if (!edition && !videoFields.has(field) && !regions.has(field) &&
+    if (!edition && !videoFields.has(field) && !originFields.has(field) &&
         !/^(?:is)?(?:year|releaseyear|releaseinfo|released|releasedate|firstairdate|premiered|season|seasonnumber|seasons)$/.test(field)) return;
     const part = (v: unknown) => edition ? [factValue(field, v), editionID(v)] : factValue(field, v);
     key.push([field, Array.isArray(value) ? value.map(part) : part(value)]);
@@ -116,8 +110,8 @@ export function searchFacts(item: MetaItem, safe: (value: string) => boolean) {
   if ((item.type !== "movie" && item.type !== "series") || !recommendationCard(item, item.type) ||
       !safe(item.name) || item.name.trim() === item.id.trim()) return;
   // Unreadable dates carry no facet value. Keep every independent visibility veto.
-  const facts = recommendationFacts(item, true) ??
-    recommendationFacts({ ...item, year: null, releaseYear: null, releaseInfo: null, releaseDate: null }, true);
+  const facts = presentationFacts(item) ??
+    presentationFacts({ ...item, year: null, releaseYear: null, releaseInfo: null, releaseDate: null });
   if (!facts) return;
   const aliases = new Set<string>(), countries = new Set<string>(), versions = new Set<string>();
   const seasons = new Set<string>(), episodes = new Map<string, string>();
@@ -159,7 +153,7 @@ export function searchFacts(item: MetaItem, safe: (value: string) => boolean) {
       }
       return;
     }
-    const target = names.has(field) ? aliases : regions.has(field) ? countries : editions.has(field) ? versions : null;
+    const target = alternateNames.has(field) ? aliases : originFields.has(field) ? countries : editions.has(field) ? versions : null;
     if (!target) return;
     for (const part of Array.isArray(raw) ? raw.slice(0, 32) : [raw]) {
       if (typeof part === "object" && !recommendationFacts(part)) continue;

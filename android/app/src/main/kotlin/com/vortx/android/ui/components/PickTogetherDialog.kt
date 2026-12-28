@@ -52,6 +52,7 @@ import com.vortx.android.home.GroupRound
 import com.vortx.android.home.GroupTitle
 import com.vortx.android.home.GroupVote
 import com.vortx.android.model.MediaType
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.tv.TvFilterChip
@@ -165,7 +166,7 @@ private fun MatchSummary(match: GroupMatch, votes: List<GroupVote>, labels: ForY
     )
     Column(Modifier.fillMaxWidth().background(VortXTheme.colors.control, VortXShapes.control)
         .padding(20.dp).semantics { liveRegion = LiveRegionMode.Polite }, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(title.item.name, style = VortXTheme.type.screenTitle, modifier = Modifier.semantics { heading() })
+        Text(title.item.name.displayLabel(), style = VortXTheme.type.screenTitle, modifier = Modifier.semantics { heading() })
         Text(details.joinToString("  ·  "), style = VortXTheme.type.label)
         val likes = votes.count { it.likes.isNotEmpty() }
         val formats = votes.count { it.prefer != null }

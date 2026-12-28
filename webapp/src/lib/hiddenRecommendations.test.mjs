@@ -641,3 +641,52 @@ for (const change of ["rebind", "restricted parent", "removed parent", "rename"]
     assert.equal(!!open()?.read(1), change === "rename");
   });
 }
+
+test("Settings reveals readable hidden labels only on request and retains their original private record", async () => {
+  const f = await fixture();
+  const { hiddenRecommendations } = await import("./hiddenRecommendations.ts" + f.query);
+  const picks = hiddenRecommendations();
+  const title = item("fiction", "Rome &amp;amp; Paris &lt;img&gt;");
+  assert.ok(picks.read().hide(title));
+  const { renderSettings, disposeSettingsHistory } = await import("../views/settings.ts" + f.query);
+  renderSettings(f.host);
+  try {
+    assert.doesNotMatch(f.host.textContent, /Rome/);
+    f.find("[data-manage-picks]").click();
+    const row = f.find("#hidden-picks-list");
+    assert.match(row.textContent, /Rome & Paris <img>/);
+    assert.match(row.querySelector("button").getAttribute("aria-label"), /Rome & Paris <img>/);
+    assert.equal(row.querySelector("img"), null);
+    assert.equal(picks.read().entries[0].label, title.name);
+  } finally { disposeSettingsHistory(); }
+});
+
+test("Calendar obeys native parental ceiling", async() => {
+  const f = await fixture(session());
+  const { projectNativeSync } = await import("./nativeSyncProjection.ts" + f.query);
+  const doc = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url), "utf8")).cases[0].document;
+  const p = doc.nativeSync.profiles[doc.nativeSync.ownerProfileId].profile;
+  const open = (await import("./hiddenRecommendations.ts" + f.query)).hiddenRecommendations;
+  const { CINEMETA_URL } = await import("./addon.ts" + f.query);
+  const ops = await import("./releaseCalendar.ts" + f.query);
+  const alerts = await import("./episodeAlerts.ts" + f.query);
+  const provider = {...f.provider, transportUrl: CINEMETA_URL};
+  const saved = {...item("tt3333333", "Private title"), released: "2030-01-01", certification: "18"};
+  const projectViewer = () => {
+    const view = projectNativeSync(doc), row = view.profiles.find(r=>r.main);
+    const roster = [{...row, look: {}, restricted:!!(row.locked||row.pending||row.kids)}];
+    f.profiles.setNativeProfiles(nativeScope, roster);
+    f.local.values.set(selected+"."+nativeScope, row.id);
+    f.store.setNativeAccountProjection({...view, scope: nativeScope, profiles: roster, libraryByProfile: {[row.id]:[saved]}, watchlistByProfile: {[row.id]:[]}});
+    window.dispatchEvent(new Event("vortx:profile-changed"));
+  };
+  projectViewer();
+  assert.ok(open());
+  ops.rememberReleases(provider, [saved], true);
+  assert.equal(ops.calendarRows([provider]).length, 1, "unrestricted baseline");
+  p.parental = {...p.parental, maturityCeiling: 12};
+  projectViewer();
+  assert.equal(!!open(), false, "native selection restricted");
+  ops.rememberReleases(provider, [saved], true);
+  assert.deepEqual([ops.calendarRows([provider]).length, !!alerts.calendarPreferences()], [0, false], "calendar must not show mature titles for restricted profile");
+});

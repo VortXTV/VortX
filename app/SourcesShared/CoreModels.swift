@@ -422,7 +422,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         let value: Value?
         init(from decoder: Decoder) { value = try? decoder.singleValueContainer().decode(Value.self) }
     }
-    var previewGenres: PreviewFact<[String]>?
+    var previewGenres, previewKeywords: PreviewFact<[String]>?
+    var previewGenre, previewKeyword: PreviewFact<String>?
     var previewRuntime, previewDuration: PreviewFact<String>?
     var previewRuntimeMinutesField, previewDurationMinutes: PreviewFact<Int>?
     var previewCertification, previewAgeRating, previewContentRating: PreviewFact<String>?
@@ -558,6 +559,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
             value = text.flatMap { $0.utf8.count == 4 && $0.utf8.allSatisfy { (48...57).contains($0) } ? $0 : nil }
         }
     }
+    var previewExplicit, previewIsExplicit, previewSnakeExplicit: PreviewFact<Bool>?
+    var previewSpoiler, previewIsSpoiler, previewSnakeSpoiler: PreviewFact<Bool>?
     var previewAdult, previewIsAdult, previewNSFW, previewIsNSFW: PreviewFact<Bool>?
     var previewSensitive, previewIsSensitive, previewHidden, previewIsHidden: PreviewFact<Bool>?
     var previewDismissed, previewNotInterested, previewIsLive, previewRegionBlocked: PreviewFact<Bool>?
@@ -725,6 +728,26 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
             }
         }
     }
+    struct PreviewScore: Decodable, Sendable {
+        let value: Double?
+        init(from decoder: Decoder) {
+            let input = try? decoder.singleValueContainer()
+            if let text = try? input?.decode(String.self) {
+                value = Self.parse(text)
+            } else if let score = try? input?.decode(Double.self), (0...10).contains(score) {
+                value = score
+            } else { value = nil }
+        }
+
+        static func parse(_ raw: String) -> Double? {
+            guard raw.utf8.count <= 16 else { return nil }
+            let text = raw.trimmingCharacters(in: .whitespaces)
+            guard text.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 }),
+                  let score = Double(text), (0...10).contains(score) else { return nil }
+            return score
+        }
+    }
+    var previewIMDbScore, previewSnakeIMDbScore: PreviewScore?
     var voteCount, votes, snakeVoteCount, imdbVotes, snakeIMDbVotes: CatalogFact?
     var status, seriesStatus, snakeSeriesStatus, releaseStage, snakeReleaseStage: CatalogFact?
     var theatricalReleaseDate, digitalReleaseDate, homeReleaseDate, physicalReleaseDate: ReleaseStamp?
@@ -752,9 +775,13 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
             case ageRestricted, isAgeRestricted, age_restricted, is_age_restricted
             case snakeEdition = "edition_id", snakeCut = "cut_id"
         }
+        let genres, keywords: PreviewFact<[String]>?
+        let genre, keyword: PreviewFact<String>?
         let defaultVideoId, featuredVideoId: String?
         let allowedRegions, availableRegions, blockedRegions: PreviewFact<[String]>?
         private enum CodingKeys: String, CodingKey, CaseIterable {
+            case explicit, isExplicit, is_explicit, spoiler, isSpoiler, is_spoiler
+            case genre, genres, keyword, keywords
             case hasScheduledVideos, live, isLive, adult, isAdult, nsfw, isNSFW, sensitive, isSensitive
             case hidden, isHidden, dismissed, notInterested, regionBlocked, isPrivate, `private`
             case availableInRegion, regionAvailable, available, visible
@@ -808,6 +835,10 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
             cutIDs = [SearchKey.cutId, .cutID, .snakeCut].compactMap {
                 try? fields?.decode(CatalogFact.self, forKey: $0).value
             }
+            genre = try? hints?.decode(PreviewFact<String>.self, forKey: .genre)
+            keyword = try? hints?.decode(PreviewFact<String>.self, forKey: .keyword)
+            genres = try? hints?.decode(PreviewFact<[String]>.self, forKey: .genres)
+            keywords = try? hints?.decode(PreviewFact<[String]>.self, forKey: .keywords)
             defaultVideoId = try? hints?.decode(String.self, forKey: .defaultVideoId)
             featuredVideoId = try? hints?.decode(String.self, forKey: .featuredVideoId)
             futureOnly = (try? hints?.decode(Bool.self, forKey: .upcoming)) == true
@@ -816,7 +847,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
             excludesGroupPicks = hints == nil || CodingKeys.allCases.contains { key in
                 guard let hints, hints.contains(key), !ratings.contains(key) else { return false }
                 switch key {
-                case .allowedRegions, .availableRegions, .blockedRegions, .released, .releaseDate, .alternateDate,
+                case .genre, .genres, .keyword, .keywords,
+                     .allowedRegions, .availableRegions, .blockedRegions, .released, .releaseDate, .alternateDate,
                      .firstAirDate, .year, .releaseYear, .defaultVideoId, .featuredVideoId: return false
                 case .upcoming, .unreleased, .isReleased:
                     return (try? hints.decode(Bool.self, forKey: key)) == nil
@@ -828,6 +860,32 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         }
     }
     var behaviorHints: ScheduleHints?
+
+    /// A safe-looking top-level list cannot override a restricted singular tag
+    /// or a second label inside the provider's hints. Malformed input stays unknown.
+    private func previewLabels(_ list: PreviewFact<[String]>?, _ single: PreviewFact<String>?,
+                               _ nestedList: PreviewFact<[String]>?, _ nestedSingle: PreviewFact<String>?,
+                               limit: Int) -> [String]? {
+        var result: [String] = []
+        for case let field? in [list, nestedList] {
+            guard let labels = field.value, labels.count <= limit - result.count else { return nil }
+            result.append(contentsOf: labels)
+        }
+        for case let field? in [single, nestedSingle] {
+            guard let label = field.value, result.count < limit else { return nil }
+            result.append(label)
+        }
+        return result
+    }
+
+    var previewGenreLabels: [String]? {
+        previewLabels(previewGenres, previewGenre, behaviorHints?.genres, behaviorHints?.genre, limit: 32)
+    }
+
+    var previewKeywordLabels: [String]? {
+        previewLabels(previewKeywords, previewKeyword, behaviorHints?.keywords, behaviorHints?.keyword, limit: 128)
+    }
+
     struct ScheduleFlag: Decodable, Sendable {
         let value: Bool?
         init(from decoder: Decoder) { value = try? decoder.singleValueContainer().decode(Bool.self) }
@@ -906,6 +964,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         case snakeSeasonNumber = "season_number"
         case searchDefaultVideoId = "defaultVideoId", searchFeaturedVideoId = "featuredVideoId"
         case voteCount, votes, imdbVotes, status, seriesStatus, releaseStage
+        case previewIMDbScore = "imdbRating", previewSnakeIMDbScore = "imdb_rating"
+        case previewGenre = "genre", previewKeyword = "keyword", previewKeywords = "keywords"
         case snakeLiveFlag = "is_live"
         case snakeIMDbVotes = "imdb_votes"
         case snakeSeriesStatus = "series_status"
@@ -920,6 +980,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         case previewGenres = "genres", previewRuntime = "runtime", previewDuration = "duration"
         case previewCertification = "certification", previewAgeRating = "ageRating"
         case previewContentRating = "contentRating", previewMPAA = "mpaa"
+        case previewExplicit = "explicit", previewIsExplicit = "isExplicit", previewSnakeExplicit = "is_explicit"
+        case previewSpoiler = "spoiler", previewIsSpoiler = "isSpoiler", previewSnakeSpoiler = "is_spoiler"
         case previewAdult = "adult", previewIsAdult = "isAdult", previewNSFW = "nsfw"
         case previewIsNSFW = "isNSFW", previewSensitive = "sensitive", previewIsSensitive = "isSensitive"
         case previewHidden = "hidden", previewIsHidden = "isHidden"
@@ -1650,6 +1712,7 @@ struct CoreMetaItem: Decodable, Sendable {
     // Preserve only the provider's decision for counts and dates. A partial or private
     // catalogue may still be usable for ordinary Details and manual playback.
     let permitsAirInventory: Bool
+    let permitsRelease: Bool
 
     init(from decoder: Decoder) throws {
         let row = try decoder.container(keyedBy: CodingKeys.self)
@@ -1697,6 +1760,7 @@ struct CoreMetaItem: Decodable, Sendable {
             boxOffice = budget == nil && revenue == nil ? nil : .init(currency: currency, budget: budget, revenue: revenue)
         } else { boxOffice = nil }
         permitsAirInventory = (try? CoreVideo.allowsAirInventory(decoder, titleID: id)) == true
+        permitsRelease = (try? CoreVideo.ReleasePermission(from: decoder).allowed) == true
     }
 
     /// A title ID is not a version of its metadata. A higher-priority add-on can finish later with
@@ -1708,7 +1772,7 @@ struct CoreMetaItem: Decodable, Sendable {
             && description == other.description && releaseInfo == other.releaseInfo
             && runtime == other.runtime && links == other.links && videos == other.videos
             && contentAdvisories == other.contentAdvisories && indicatesLive == other.indicatesLive
-            && permitsAirInventory == other.permitsAirInventory
+            && permitsAirInventory == other.permitsAirInventory && permitsRelease == other.permitsRelease
             && detailCastCredits == other.detailCastCredits && directors == other.directors && writers == other.writers
             && showDetailCredits == other.showDetailCredits
             && episodeGuests == other.episodeGuests && originalDetailLogo == other.originalDetailLogo && boxOffice == other.boxOffice
@@ -2034,9 +2098,11 @@ struct CoreLink: Decodable, Equatable, Sendable {
     let url: String?
 
     let character: String?
+    let restrictedForDiscovery: Bool
     /// Absent means unmarked. An invalid flag prevents use as a content advisory.
     let advisorySpoiler: Bool?
     private enum CodingKeys: String, CodingKey {
+        case explicit, isExplicit, is_explicit, is_spoiler
         case name, category, url, character, role, spoiler, isSpoiler
         case id, titleId, seriesId, libraryId, metaId, videoId, episodeId, season, episode, parentId
         case titleID, seriesID, libraryID, metaID, videoID, episodeID, parentID
@@ -2127,11 +2193,40 @@ struct CoreLink: Decodable, Equatable, Sendable {
             category = ""
             url = nil
             character = nil
+            restrictedForDiscovery = false
             advisorySpoiler = nil
             return
         }
+        // A link may be flagged independently of the title or carry a nested veto.
+        func restricted(_ row: KeyedDecodingContainer<CodingKeys>) -> Bool {
+            [CodingKeys.explicit, .isExplicit, .is_explicit, .spoiler, .isSpoiler, .is_spoiler].contains { key in
+                row.contains(key) && (try? row.decode(Bool.self, forKey: key)) != false
+            }
+        }
+        let kind = (try? c.decode(String.self, forKey: .category)) ?? ""
+        // A private keyword, rating or release fact must not justify a public match.
+        // Optional cast and alias links keep their own visibility rules.
+        func restrictedFact(_ searchVisible: Bool) -> Bool {
+            guard !searchVisible, kind.utf8.count <= 64 else { return false }
+            switch kind.lowercased().filter(\.isLetter) {
+            case "genre", "genres", "keyword", "keywords", "imdb", "imdbrating", "votes", "votecount", "imdbvotes",
+                 "status", "seriesstatus", "releasestage", "theatricalrelease", "theatricalreleasedate",
+                 "homerelease", "homereleasedate", "digitalrelease", "digitalreleasedate", "physicalrelease",
+                 "physicalreleasedate", "released", "releasedate", "releaseinfo", "firstairdate", "year", "releaseyear",
+                 "certification", "mpaa", "mpaarating", "rated", "contentrating", "agerating", "maturityrating",
+                 "maturity", "parentalrating", "runtime", "duration", "runtimeminutes", "durationminutes", "season", "seasons":
+                return !Self.permitsSearchHint(decoder, detail: true)
+            default: return false
+            }
+        }
+        let denied = restricted(c) || restrictedFact(searchVisible)
+        if c.contains(.behaviorHints) {
+            let hints = try? c.nestedContainer(keyedBy: CodingKeys.self, forKey: .behaviorHints)
+            restrictedForDiscovery = denied || hints.map(restricted) != false
+        } else { restrictedForDiscovery = denied }
         // Advisory links inherit the selected title. A nested target is outside this format.
-        if c.allKeys.allSatisfy({ [.name, .category, .url, .character, .role, .spoiler, .isSpoiler].contains($0) }),
+        if c.allKeys.allSatisfy({ [.name, .category, .url, .character, .role, .spoiler, .isSpoiler,
+                                   .explicit, .isExplicit, .is_explicit, .is_spoiler].contains($0) }),
            let direct = c.contains(.spoiler) ? try? c.decode(Bool.self, forKey: .spoiler) : false,
            let alias = c.contains(.isSpoiler) ? try? c.decode(Bool.self, forKey: .isSpoiler) : false {
             advisorySpoiler = direct || alias
@@ -2141,7 +2236,6 @@ struct CoreLink: Decodable, Equatable, Sendable {
         character = CoreMetaItem.Credit.text(try? c.decode(String.self, forKey: .character))
             ?? CoreMetaItem.Credit.text(try? c.decode(String.self, forKey: .role))
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        let kind = (try? c.decode(String.self, forKey: .category)) ?? ""
         category = ["actor", "actors", "cast"].contains(kind.lowercased()) && !Self.acting(decoder) ? "" : kind
         url = try? c.decode(String.self, forKey: .url)
     }
@@ -2184,6 +2278,7 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
         }
     }
     let labelScope: LabelScope
+    let releaseScope: LabelScope
     /// Specials can have their own warnings even when they are not numbered for automatic skipping.
     let advisoryScope: LabelScope
     /// Additional provider aliases affect shuffle only, never labels, advisories or Next.
@@ -2199,6 +2294,8 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
         self.season = season
         self.episode = episode
         self.labelScope = .ordinary
+        self.releaseScope = .ordinary
+        self.permitsRelease = true
         self.advisoryScope = .ordinary
         self.shuffleVeto = false
         self.permitsAirInventory = true
@@ -2232,6 +2329,9 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
             .contains { (try? row.decode(Bool.self, forKey: $0)) == true || (try? hints?.decode(Bool.self, forKey: $0)) == true }
         let scope = try? Self.scope(row, id: id)
         labelScope = scope?.label ?? .refused
+        permitsRelease = (try? Self.ReleasePermission(from: decoder).allowed) == true
+        releaseScope = labelScope == .refused
+            ? ((try? Self.scope(row, id: id, forecast: true).label) ?? .refused) : labelScope
         advisoryScope = scope?.advisory ?? .refused
         shuffleVeto = (try? Self.vetoesShuffle(row)) ?? true
         contentAdvisories = try? row.decodeIfPresent(Advisories.self, forKey: .contentAdvisories)
@@ -2256,7 +2356,7 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
         return false
     }
 
-    private static func scope(_ row: KeyedDecodingContainer<Field>, id: String) throws
+    private static func scope(_ row: KeyedDecodingContainer<Field>, id: String, forecast: Bool = false) throws
         -> (label: LabelScope, advisory: LabelScope) {
         var parent: String?
         var special = false
@@ -2274,7 +2374,7 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
                                  .has_scheduled_videos, .isTrailer, .is_trailer, .partId, .partNumber] {
                 if try source.decodeIfPresent(Bool.self, forKey: field) == true { return (.refused, .refused) }
             }
-            if try source.decodeIfPresent(Bool.self, forKey: .isReleased) == false { return (.refused, .refused) }
+            if !forecast, try source.decodeIfPresent(Bool.self, forKey: .isReleased) == false { return (.refused, .refused) }
             for field: Field in [.isSpecial, .special] {
                 if try source.decodeIfPresent(Bool.self, forKey: field) == true { special = true }
             }
@@ -2343,6 +2443,29 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
 
     var contentAdvisories: Advisories? = nil
     let permitsAirInventory: Bool
+    let permitsRelease: Bool
+
+    /// A provider may explicitly say a future episode has not been released.
+    /// This does not override a restriction on showing that episode at all.
+    struct ReleasePermission: Decodable {
+        let allowed: Bool
+        private enum Flag: String, CodingKey {
+            case behaviorHints, behavior_hints, withdrawn, isWithdrawn, is_withdrawn, removed, hidden, isHidden, is_hidden
+            case isPrivate, is_private, privateFlag = "private", blocked, isBlocked, is_blocked, disabled
+        }
+        init(from decoder: Decoder) throws {
+            let root = try decoder.container(keyedBy: Flag.self)
+            var layers = [root]
+            for key: Flag in [.behaviorHints, .behavior_hints] where root.contains(key) {
+                if try !root.decodeNil(forKey: key) { layers.append(try root.nestedContainer(keyedBy: Flag.self, forKey: key)) }
+            }
+            allowed = layers.allSatisfy { row in
+                row.allKeys.allSatisfy { key in
+                    key == .behaviorHints || key == .behavior_hints || (try? row.decode(Bool.self, forKey: key)) == false
+                }
+            }
+        }
+    }
 
     /// Consult both layers on the original decoder. Never retain provider metadata or
     /// reinterpret a malformed refusal as permission to publish a count or release date.

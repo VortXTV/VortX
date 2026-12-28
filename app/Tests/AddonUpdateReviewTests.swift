@@ -91,6 +91,10 @@ enum AddonPairingClient {
     var updateReview: CoreBridge.AddonUpdateReview?
     var addonSheet: String?
     var showPairing = false
+    #if os(tvOS)
+    var directEntryRequested = false
+    var manifestFocused = false
+    #endif
     var visibilityOperation = UUID()
     var visibilityUpdate: String?
     var visibilityMessages: [String: String] = [:]

@@ -62,6 +62,7 @@ struct FeaturedHeroView: View {
     @ObservedObject private var playbackGate = FullscreenPlaybackGate.shared
     @EnvironmentObject private var theme: ThemeManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.cinemaNavigationArtworkInset) private var navigationArtworkInset
     @Environment(\.ambientShowing) private var ambientShowing
     /// The "Auto-play trailers" setting, honored by the other three hero clip call sites (tvOS home + both
@@ -408,7 +409,7 @@ struct FeaturedHeroView: View {
                 titleOrLogo(hero)
                 metaRow(hero)
                 if let overview = hero.description, !overview.isEmpty {
-                    Text(overview)
+                    Text(verbatim: overview.addonDisplayParagraph)
                         .font(Theme.Typography.body)
                         .foregroundStyle(Theme.Palette.textSecondary)
                         .lineLimit(2)
@@ -457,7 +458,7 @@ struct FeaturedHeroView: View {
                 let flick = value.predictedEndTranslation.width
                 guard abs(dx) > abs(value.translation.height) * 1.4,
                       abs(dx) > Self.swipeDistance || abs(flick) > Self.swipeDistance * 2 else { return }
-                model.step(by: dx < 0 ? 1 : -1)
+                model.step(by: (dx < 0) != (layoutDirection == .rightToLeft) ? 1 : -1)
             }
     }
 
@@ -469,11 +470,11 @@ struct FeaturedHeroView: View {
     @ViewBuilder private var pagingArrows: some View {
         if model.pageCount > 1 {
             HStack(spacing: Theme.Space.sm) {
-                CircleIconButton(systemName: "chevron.left", diameter: Theme.Control.circleChrome) {
+                CircleIconButton(systemName: "chevron.backward", diameter: Theme.Control.circleChrome) {
                     model.step(by: -1)
                 }
                 .accessibilityLabel("Previous featured title")
-                CircleIconButton(systemName: "chevron.right", diameter: Theme.Control.circleChrome) {
+                CircleIconButton(systemName: "chevron.forward", diameter: Theme.Control.circleChrome) {
                     model.step(by: 1)
                 }
                 .accessibilityLabel("Next featured title")
@@ -495,13 +496,14 @@ struct FeaturedHeroView: View {
         // Prefer a pooled LOCALIZED logo (user-language clearlogo) over the add-on/metahub logo when one exists.
         ResolvedTitleLogo(id: hero.defaultVideoId ?? hero.id, type: hero.type,
                           fallbackLogo: l10n.logo(for: hero.id) ?? hero.logo,
-                          maxWidth: 320, maxHeight: 110, accessibilityName: l10n.title(for: hero.id) ?? hero.name) {
+                          maxWidth: 320, maxHeight: 110, accessibilityName: (l10n.title(for: hero.id) ?? hero.name).addonDisplayText) {
             heroTitle(hero)
         }
     }
 
     private func heroTitle(_ hero: FeaturedHeroItem) -> some View {
-        Text(l10n.title(for: hero.id) ?? hero.name)
+        Text(verbatim: (l10n.title(for: hero.id) ?? hero.name).addonDisplayText)
+            .accessibilityAddTraits(.isHeader)
             .font(Theme.Typography.hero).tracking(-1)
             .foregroundStyle(Theme.Palette.textPrimary)
             .lineLimit(2).minimumScaleFactor(0.6)
@@ -520,18 +522,18 @@ struct FeaturedHeroView: View {
             if let imdb = hero.imdbRating {
                 HStack(spacing: 5) {
                     Image(systemName: "star.fill").foregroundStyle(Theme.Palette.accent)
-                    Text(imdb).foregroundStyle(Theme.Palette.textSecondary)
+                    Text(verbatim: imdb.addonDisplayText).foregroundStyle(Theme.Palette.textSecondary)
                 }
                 .font(Theme.Typography.label)
             }
             if let r = hero.releaseInfo {
-                Text(r).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                Text(verbatim: r.addonDisplayText).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
             if let rt = hero.runtime {
-                Text(rt).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                Text(verbatim: rt.addonDisplayText).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
             ForEach(Array(hero.genres.prefix(2)), id: \.self) { genre in
-                MetaBadge(text: genre)
+                MetaBadge(text: genre.addonDisplayText)
             }
         }
         // Combine the rating/year/runtime/genre tokens into one VoiceOver phrase.

@@ -1,3 +1,4 @@
+import { displayText } from "../lib/displayText";
 import { supportsResource, type CatalogRef } from "../lib/addon";
 import { addonOrder, affectsAddonOrder } from "../lib/addonOrder";
 import { channelsFrom, isLiveType, liveGroupNames, onLiveMemoryPurged } from "../lib/liveGuide";
@@ -10,8 +11,12 @@ import { onSessionAuthority, sessionOwner } from "../lib/vault";
 // Library titles and the keys used by previews) free of private local edits.
 const labels = new WeakMap<MetaItem, { name: string; current: () => boolean }>();
 export function catalogueName(item: MetaItem): string {
+  return catalogueCaption(item, displayText(item.name));
+}
+
+export function catalogueCaption(item: MetaItem, provider: string): string {
   const local = labels.get(item);
-  return local?.current() ? local.name : item.name ?? "";
+  return local?.current() ? local.name : provider || "Untitled";
 }
 
 // Revoking the grant prevents future projection. A card already painted into

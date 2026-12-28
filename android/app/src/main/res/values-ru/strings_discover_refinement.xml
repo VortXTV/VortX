@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="discover_words">Слова и фразы</string>
-    <string name="discover_words_hint">Разделяйте фразы запятыми. Поиск по фрагментам названий, описаний и жанров в этом каталоге.</string>
+    <string name="discover_words_hint">Разделяйте фразы запятыми. Поиск по фрагментам названий, описаний, жанров и ключевых слов в этом каталоге.</string>
     <string name="discover_words_all">Все слова или фразы</string>
     <string name="discover_words_any">Хотя бы одно слово или фраза</string>
     <string name="discover_words_exclude">Исключить любое совпадение</string>

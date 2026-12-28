@@ -164,6 +164,7 @@ fun TvSettingsScreen(
     onImportedCollections: (() -> Unit)? = null,
     importedReturnSignal: Int = 0,
     onOpenProfilePickerTools: (() -> Unit)? = null,
+    onCalendarStation: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)? = null,
     onOpenDownloads: () -> Unit,
 ) {
     val appContext = LocalContext.current.applicationContext
@@ -420,6 +421,7 @@ fun TvSettingsScreen(
         )
         TvUpcomingScreen(
             viewModel = viewModel<HomeViewModel>(factory = homeFactory),
+            onCalendarStation = onCalendarStation,
             onItem = onItem,
             onBack = { route = TvSettingsRoute.ROOT },
             modifier = modifier,
@@ -749,8 +751,8 @@ fun TvSettingsScreen(
                             onClick = open, focusRequester = importedFocus)
                     }
                     TvSettingsNavigationRow(
-                        label = "Upcoming",
-                        detail = "Next-airing episodes and releases from titles in your Library.",
+                        label = stringResource(R.string.tv_upcoming_title),
+                        detail = stringResource(R.string.tv_upcoming_navigation_description),
                         onClick = { route = TvSettingsRoute.UPCOMING },
                     )
                     TvToggleRow(

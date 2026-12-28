@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
+import { displayText } from "./displayText.ts";
 import { escapeHtml } from "./dom.ts";
 import * as timingContract from "./subtitleTimingContract.ts";
 import { captionLanguage, sdhCaption } from "./subtitleLanguageFilter.ts";
@@ -32,7 +33,7 @@ function controlsShell(ctx) {
   const stage = { innerHTML: "", querySelector: (selector) => selector === "#pl-title" ? title : null };
   const document = { createElement: () => stage };
   const js = stripTypeScriptTypes(controlsSource.replace(/^export /, "") + "\nreturn stageRoot;\n}", { mode: "strip" });
-  const mount = Function("document", "icon", "escapeHtml", js + ";return mountControls;")(document, () => "", escapeHtml);
+  const mount = Function("document", "icon", "escapeHtml", "displayText", js + ";return mountControls;")(document, () => "", escapeHtml, displayText);
   mount({ appendChild() {} }, {}, ctx);
   return { stage, title };
 }

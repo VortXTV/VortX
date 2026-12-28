@@ -69,6 +69,10 @@ import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
 import com.vortx.android.engine.SourceTitleMatch
 import com.vortx.android.model.MediaType
+import com.vortx.android.home.ReleaseIndicators
+import com.vortx.android.home.releasePlaybackKey
+import com.vortx.android.notifications.EpisodeNotificationOwner
+import com.vortx.android.notifications.NewEpisodeNotifications
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.LanguagePriority
@@ -1396,7 +1400,7 @@ class DetailViewModel(
     // automatic retry or change of player is never evidence that a file played.
     internal val sourceObservations = SourceObservations(
         current = ::sourceObservationOwner,
-        failureSource = { video -> sourcePresentation?.failedRow(video) },
+        failureSource = { video -> sourcePresentation?.failedRow(video)?.also(ReleaseIndicators.current::forget) },
     )
 
     private fun sourceObservationOwner(): SourceObservationOwner? {
@@ -2816,7 +2820,9 @@ class DetailViewModel(
      * automatic pick never lowers it, and an automatic picture never lifts it above the anchored label.
      */
     fun recordBingeDimensions(playable: Playable, width: Int, height: Int) {
-        if (sourcePresentation?.dimensions(playable, width, height) != true) return
+        val presented = sourcePresentation ?: return
+        if (!presented.dimensions(playable, width, height)) return
+        observeCalendarQuality(presented, playable, width, height)
         val lines = BingeQualityAdmission.decodedResolutionClass(width, height)
         acceptedMount?.takeIf {
             it.playable.mountIdentity === playable.mountIdentity && it.playable.watchPartyVideoId == playable.watchPartyVideoId &&
@@ -2838,6 +2844,37 @@ class DetailViewModel(
         if (anchor.explicit) sourceSticky.recordDecodedResolution(anchor.token, anchor.choice, floor)
         anchor.choice = anchor.choice.copy(resolution = floor)
         invalidateWarmNextSource()
+    }
+
+    /** Only a measured, presented file from one current installation can supply an indicator. */
+    private fun observeCalendarQuality(presented: SourcePresentation, video: Playable, width: Int, height: Int) {
+        if (width < 1280 || height < 720 || video.privateSession != null || liveStation != null ||
+            video.isTrailer || video.isLive || video.isTorrent || choosingDownloadSource) return
+        val target = video.watchPartyVideoId ?: return
+        if (target != (_selectedEpisodeId.value ?: id)) return
+        val detail = (_meta.value as? UiState.Success)?.data ?: return
+        if (detail.id != id || detail.type != type) return
+        val identity = detail.releasePlaybackKey(target) ?: return
+        val viewer = sourceObservationOwner() ?: return
+        val owner = repo.continueWatchingOwner()
+        val profile = EpisodeNotificationOwner.parse(owner.accountSlot, owner.profileId) ?: return
+        val consent = NewEpisodeNotifications.reminders(app).indicatorConsent(profile) ?: return
+        val row = presented.source
+        val installation = row.sourceInstallation ?: return
+        if (row.nativePlaybackToken.isNullOrBlank() || row.communityJsTransport || row.isYouTubeTrailer) return
+        val group = sourcePublicationBridge.currentGroups(presented.request)?.singleOrNull { group ->
+            group.streams.any { it.sourceInstallation === installation && it.nativePlaybackToken == row.nativePlaybackToken }
+        } ?: return
+        if (group.base.isBlank()) return
+        val provider = com.vortx.android.iptv.guideDigest(group.base)
+        val epoch = PlaybackOwnerEpoch.capture() ?: return
+        val selected = ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return
+        val credentials = viewer.credentials
+        ReleaseIndicators.current.record(consent, identity, row, width, height,
+            android.os.SystemClock.elapsedRealtime(), provider) {
+            PlaybackOwnerEpoch.isCurrent(epoch) && ProfileStore.sharedOrNull()?.preparedPlaybackAccess === selected &&
+                DebridKeys.credentialRevision.value == credentials
+        }
     }
 
     /** Capture the transport and release only after the owner and target have accepted playback. */

@@ -1,7 +1,8 @@
+import { plainDisplayText, isolateDisplayText } from "./displayText";
 import { acceptsCatalog, admitsPublicCatalog, catalogRefs, supportsCatalogGenre, type CatalogRef } from "./addon";
 import type { Addon } from "./types";
 import { catalogKey, openHomeViewer } from "./homeChoices";
-import { activeProfile } from "./profiles";
+import { activeProfile, selectedStorageProfile } from "./profiles";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { communityExclusions, isRailHidden, libraryText } from "./store";
 import { catalogLayoutDigest } from "./nativeSyncProjection";
@@ -26,9 +27,24 @@ export interface HomeLayout {
 export const blankLayout = (): HomeLayout => ({ order: [], names: {}, folders: [], pinned: [], hidden: [] });
 export const folderID = (parts: string[]) => "folder-" + canonicalJSONHashSync(parts, "home-folder-v1");
 const rowID = (key: unknown): key is string => typeof key === "string" && /^[a-f0-9]{64}$/.test(key);
+const privateText = /:\/\/|www\.|\/manifest\.json|(?:auth(?:orization)?|access|session|cookie|token|password|secret|api[_-]?key|key|credentials?)\s*[:=]|bearer\s+|[a-z0-9_-]{32,}/i;
 export function layoutName(value: unknown): value is string {
   return libraryText(value) && value.length <= 60 && value === value.trim() &&
-    !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]|:\/\/|www\.|\/manifest\.json|(?:auth(?:orization)?|access|session|cookie|token|password|secret|api[_-]?key|key|credentials?)\s*[:=]|bearer\s+|[a-z0-9_-]{32,}/i.test(value);
+    !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(value) && !privateText.test(value);
+}
+
+/** Validate both forms before adding our own direction controls. */
+export function catalogueLabel(raw: unknown, fallback: string, safe?: (name: string) => boolean): string {
+  if (!layoutName(raw) || (safe && !safe(raw))) return fallback;
+  const label = plainDisplayText(raw);
+  return layoutName(label) && (!safe || safe(label)) ? isolateDisplayText(label) : fallback;
+}
+
+/** Installed names can be longer than portable catalogue names. */
+export function providerName(raw: unknown): string {
+  if (typeof raw !== "string" || raw.length > 16384 || privateText.test(raw)) return "";
+  const name = plainDisplayText(raw).trim();
+  return privateText.test(name) ? "" : name;
 }
 
 /** Provider options and typed values use the same privacy rules as portable sources. */
@@ -99,16 +115,26 @@ function viewerAllowed(value: unknown): boolean {
   return [row.parental, row.settings, row.look].every(field => field == null || unrestricted(field));
 }
 
+/** Background calendar observations must not initialise or cache a local roster. */
+export function recommendationViewerAllowed(observedId?: string): boolean {
+  try {
+    const selected = selectedStorageProfile();
+    if (!selected || selected.kids || (observedId !== undefined && observedId !== selected.id)) return false;
+    if (selected.nativeScope || observedId === undefined) {
+      const profile = activeProfile();
+      if (profile.id !== selected.id || !viewerAllowed(profile)) return false;
+      if (selected.nativeScope) return !!profile.nativeBinding;
+    }
+    const roster = JSON.parse(localStorage.getItem("vortx.web.profiles.v1") ?? "null");
+    return Array.isArray(roster) && viewerAllowed(roster.find(row => row?.id === selected.id));
+  } catch { return false; }
+}
+
 /** Recheck the current viewer's synced, local-folder and legacy catalogue exclusions on use. */
 export function recommendationVisible(ref: CatalogRef, viewer = openHomeViewer()): boolean {
   try {
     const home = viewer?.current();
-    const profile = activeProfile();
-    if (!viewer || !home || !viewerAllowed(profile)) return false;
-    if (!profile.nativeBinding) {
-      const roster = JSON.parse(localStorage.getItem("vortx.web.profiles.v1") ?? "null");
-      if (!Array.isArray(roster) || !viewerAllowed(roster.find(row => row?.id === profile.id))) return false;
-    }
+    if (!viewer || !home || !recommendationViewerAllowed()) return false;
     const { addon, def } = ref;
     const digest = catalogLayoutDigest([addon.transportUrl, def.type, def.id].join("|"));
     const rail = [def.type, def.id, addon.manifest.id ?? ""].join(":");

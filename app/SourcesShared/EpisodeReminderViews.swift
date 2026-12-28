@@ -75,7 +75,7 @@ struct EpisodeReminderSettings: View {
                 Text("Alerts during quiet hours are skipped. Times use this device’s local clock.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
-            Text("Saved series are included automatically. Use Episode alerts on a series page to follow or mute it. Only episodes with an air time qualify. Your choices stay on this device for this profile.")
+            Text("Saved series are included automatically. In Upcoming, you can mute a series or request a movie reminder. Both use the same daily limit and quiet hours. Only releases with a time qualify. Choices stay on this device for this profile.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         }
     }
@@ -129,7 +129,7 @@ struct SeriesReminderButton: View {
     var body: some View {
         if let scope = center.active, let plan = center.plan, meta.type == "series",
            mounted == nil || (mounted == scope.target && accountGeneration == scope.account),
-           !meta.id.isEmpty, meta.behaviorHints?.hasScheduledVideos != true {
+           !meta.id.isEmpty, meta.permitsRelease, !meta.indicatesLive, !LiveStationPrivacy.membership.withholds(meta.id) {
             let key = EpisodeReminders.series(meta.id)
             let on = plan.follows(key, saved: center.saved.contains(key))
             Button {
@@ -174,7 +174,8 @@ struct UpcomingEpisodeReminder: View {
                 if center.owns(scope),
                    let recent = plan.recent(saved: center.saved, now: context.date, calendar: .current) {
                     HStack {
-                        Label("New episode reminder", systemImage: "bell.fill")
+                        if recent.movie == true { Label("Movie reminder", systemImage: "bell.fill") }
+                        else { Label("New episode reminder", systemImage: "bell.fill") }
                         Text(recent.fire, style: .time)
                     }
                     .foregroundStyle(Theme.Palette.accent)

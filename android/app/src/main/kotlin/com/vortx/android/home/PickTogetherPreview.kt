@@ -1,8 +1,10 @@
 package com.vortx.android.home
 
 import com.vortx.android.foryou.ForYouGenre
+import com.vortx.android.model.DiscoverFacts
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.displayLabel
 import java.time.LocalDate
 import org.json.JSONObject
 
@@ -14,6 +16,7 @@ data class GroupPreview internal constructor(
     private val allowed: Set<String>? = null,
     private val blocked: Set<String> = emptySet(),
     internal val earliest: LocalDate? = null,
+    internal val shelfFacts: DiscoverFacts? = null,
 ) {
     internal fun visibleIn(region: String?): Boolean {
         if (allowed == null && blocked.isEmpty()) return true
@@ -23,8 +26,10 @@ data class GroupPreview internal constructor(
 
     // Catalogue limits narrow visibility only. A row has no authority over a title's age or runtime.
     internal fun withinCatalogue(row: GroupPreview?): GroupPreview {
-        if (row == null || !row.sensitive && row.allowed == null && row.blocked.isEmpty()) return this
-        return copy(sensitive = sensitive || row.sensitive,
+        if (row == null) return this
+        val restricted = row.sensitive || row.shelfFacts?.restricted == true
+        if (!restricted && row.allowed == null && row.blocked.isEmpty()) return this
+        return copy(sensitive = sensitive || restricted,
             allowed = if (allowed == null) row.allowed else row.allowed?.intersect(allowed) ?: allowed,
             blocked = blocked + row.blocked)
     }
@@ -38,6 +43,7 @@ data class GroupPreview internal constructor(
             other.earliest == null -> earliest
             else -> maxOf(earliest, other.earliest)
         },
+        shelfFacts.takeIf { it == other.shelfFacts },
     )
 
     internal companion object {
@@ -98,6 +104,27 @@ data class GroupPreview internal constructor(
         )
         fun sensitive(text: String) = restricted.containsMatchIn(text)
 
+        // Validate every display pass without ever replacing provider text or matching on a decoded value.
+        fun publicLabel(text: String, valid: (String) -> Boolean = HomeLayout::validLabel) =
+            text.length <= 1024 && text.displayLabel(allowed = { valid(it) && !sensitive(it) }).isNotBlank()
+
+        val hintKeys = listOf("behaviorHints", "behavior_hints", "behaviourHints", "behaviour_hints")
+
+        internal val spoilerFlags = setOf("spoiler", "isspoiler", "hasspoilers", "containsspoilers", "spoilers")
+
+        // A named genre or keyword cannot grant broader permission than its enclosing metadata.
+        internal fun restrictedTag(tag: JSONObject): Boolean {
+            for (field in tag.keys()) {
+                if (field.length > 32 || tag.isNull(field)) continue
+                when (fieldName(field)) {
+                    in blockedLinks, in spoilerFlags -> if (tag.opt(field) != false) return true
+                    in visibilityLinks -> if (tag.opt(field) != true) return true
+                    in territories, "behaviorhints", "behaviourhints" -> return true
+                }
+            }
+            return false
+        }
+
         private fun minutes(value: Any?): Int? {
             if (value is Int) return value.takeIf { it in 1..1440 }
             if (value !is String || value.length > 32) return null
@@ -132,20 +159,18 @@ data class GroupPreview internal constructor(
 
         fun from(meta: JSONObject): GroupPreview {
             val links = meta.optJSONArray("links")
-            val hints = meta.optJSONObject("behaviorHints")
-            val alternate = meta.optJSONObject("behavior_hints")
             val tags = meta.optJSONArray("genres")
             if (meta.opt("type") != "movie" && meta.opt("type") != "series" || !hasOneIdentity(meta) ||
                 (links?.length() ?: 0) > 128 || !meta.isNull("links") && links == null ||
-                !meta.isNull("behaviorHints") && hints == null || !meta.isNull("behavior_hints") && alternate == null ||
+                hintKeys.any { !meta.isNull(it) && meta.optJSONObject(it) == null } ||
                 !meta.isNull("genres") && tags == null || (tags?.length() ?: 0) > 32) return GroupPreview(null, null, true)
             var allowed: Set<String>? = null
             var blocked = emptySet<String>()
-            val sources = listOfNotNull(meta, hints, alternate)
+            val sources = listOf(meta) + hintKeys.mapNotNull(meta::optJSONObject)
             val extra = if (tags == null) emptySet() else {
                 val labels = List(tags.length()) { i ->
                     val label = tags.opt(i) as? String ?: return GroupPreview(null, null, true)
-                    if (label.length > 64 || sensitive(label)) return GroupPreview(null, null, true)
+                    if (label.length > 64 || !publicLabel(label)) return GroupPreview(null, null, true)
                     label
                 }
                 genres(labels)
@@ -158,7 +183,8 @@ data class GroupPreview internal constructor(
             fun addRating(raw: Any?) {
                 val value = (raw as? String)?.takeIf { it.length <= 24 }?.trim()?.uppercase()
                 if (value == null || value.isEmpty() || rating != null && rating != value) ambiguousRating = true
-                if (raw is Number && raw.toDouble() >= 18 || value != null && (sensitive(value) || value in adultRatings))
+                if (raw is Number && raw.toDouble() >= 18 ||
+                    raw is String && raw.isNotBlank() && !publicLabel(raw) { it.trim().uppercase() !in adultRatings })
                     restricted = true
                 rating = value
             }
@@ -193,7 +219,7 @@ data class GroupPreview internal constructor(
                 }
             }
             return GroupPreview(rating.takeUnless { ambiguousRating }, time.takeUnless { ambiguousTime }, restricted, extra, allowed, blocked,
-                latestRelease(sources))
+                latestRelease(sources), if (restricted) null else DiscoverFacts.read(meta))
         }
     }
 }
@@ -201,7 +227,9 @@ data class GroupPreview internal constructor(
 /** A repeated identity can revoke a group choice. Keep the original Home card and its display hints. */
 internal fun MetaItem.withGroupEvidence(other: MetaItem): MetaItem {
     val combined = groupPreview?.let { first ->
-        other.groupPreview?.takeIf { name == other.name && genres == other.genres }?.let(first::intersect)
+        other.groupPreview?.takeIf { name == other.name && genres == other.genres }?.let(first::intersect)?.let { shared ->
+            if (description == other.description) shared else shared.copy(shelfFacts = null)
+        }
     } ?: if (groupPreview != null || other.groupPreview != null) {
         // A conflicting merge is an explicit veto. A null preview denotes ordinary local content.
         GroupPreview(null, null, sensitive = true)

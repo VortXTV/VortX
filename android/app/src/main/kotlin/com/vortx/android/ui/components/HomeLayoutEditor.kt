@@ -48,6 +48,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
 import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
 import com.vortx.android.VortXApplication
@@ -195,6 +196,7 @@ private fun HomeLayoutDialog(access: HomeLayoutAccess, state: HomeLayoutDialogSt
                             XperienceAction(stringResource(R.string.home_layout_search), tv) { browsing = true }
                     }
                     HomeFolderExportAction(tv, access, editor)
+                    HomeDiscoverShelfEditor(tv, access)
                 })
         }
     }
@@ -322,15 +324,15 @@ internal fun HomeLayoutEditor(
                         else pluralStringResource(R.plurals.home_layout_count, row.count, row.count))
                     else {
                         row.folder?.let { add(it.name) }
-                        add(entry.installation?.let { stringResource(R.string.home_layout_install_number, entry.addonName, it) }
-                            ?: entry.addonName)
+                        add(entry.installation?.let { stringResource(R.string.home_layout_install_number, entry.addonName.displayLabel(allowed = HomeLayout::validLabel), it) }
+                            ?: entry.addonName.displayLabel(allowed = HomeLayout::validLabel))
                     }
                     layout.rowStyles[row.id]?.let { add(homeRowSummary(it)) }
                     if (row.id in layout.releaseSources) add(stringResource(R.string.home_releases_heading))
                     layout.genres[row.id]?.let { selected ->
                         val genre = entry?.genres?.get(selected)
                         add(if (genre == null) stringResource(R.string.home_layout_genre_unavailable)
-                            else stringResource(R.string.home_layout_genre_value, genre))
+                            else stringResource(R.string.home_layout_genre_value, genre.displayLabel(allowed = HomeLayout::validLabel)))
                     }
                     if (row.id in layout.pinned) add(stringResource(R.string.home_layout_pinned))
                     if (row.id in layout.hidden || row.folder?.id in layout.hidden) add(stringResource(R.string.home_layout_hidden))
@@ -400,7 +402,7 @@ private fun HomeLayoutRowActions(
                     }
                     itemsIndexed(options.entries.toList(), key = { _, option -> option.key }) { index, option ->
                         val active = option.key == selection
-                        XperienceAction(option.value, tv, enabled = selection != null || layout.genres.size < HomeLayout.MAX_GENRES,
+                        XperienceAction(option.value.displayLabel(allowed = HomeLayout::validLabel), tv, enabled = selection != null || layout.genres.size < HomeLayout.MAX_GENRES,
                             detail = if (active) stringResource(R.string.home_layout_genre_selected) else null,
                             modifier = Modifier.fillMaxWidth().testTag("layout-genre-option-$index")
                                 .semantics { selected = active }) { onSave(layout.selectGenre(id, option.key), id) }
@@ -461,7 +463,7 @@ private fun HomeLayoutRowActions(
             if (!editingFolder && (options.isNotEmpty() || selection != null)) {
                 val detail = when {
                     selection == null -> stringResource(R.string.home_layout_genre_all)
-                    selection in options -> stringResource(R.string.home_layout_genre_value, options.getValue(selection))
+                    selection in options -> stringResource(R.string.home_layout_genre_value, options.getValue(selection).displayLabel(allowed = HomeLayout::validLabel))
                     else -> stringResource(R.string.home_layout_genre_unavailable)
                 }
                 XperienceAction(stringResource(R.string.home_layout_genre), tv, detail = detail,
@@ -499,7 +501,8 @@ internal fun HomeFolderButton(
     val detail = buildList {
         add(pluralStringResource(R.plurals.home_layout_count, count, count))
         if (pinned) add(stringResource(R.string.home_layout_pinned))
-        val titles = row.members.asSequence().map { it.title }.filter(HomeLayout::validLabel).take(3).toList()
+        val titles = row.members.asSequence().map { it.title }.filter(HomeLayout::validLabel).take(3)
+            .map { it.displayLabel(allowed = HomeLayout::validLabel) }.filter(String::isNotEmpty).toList()
         if (titles.isNotEmpty()) add(titles.joinToString(" • "))
     }.joinToString(" • ")
     val action = stringResource(if (expanded) R.string.home_layout_folder_close else R.string.home_layout_folder_open)

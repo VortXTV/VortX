@@ -62,7 +62,7 @@ class PlayerTimeLabelWiringTest {
     }
 
     @Test fun `the clock shows in the header when it is turned on`() {
-        val header = body(chrome, "text = playable.title,", "ChromeIcon(")
+        val header = body(chrome, "text = playable.title.displayLabel(),", "ChromeIcon(")
         assertTrue(header.contains("PlayerClock("))
         val clock = body(timeChrome, "internal fun PlayerClock(")
         assertTrue(clock.contains("PlayerTimeLabelSettings.showClock(context)"))

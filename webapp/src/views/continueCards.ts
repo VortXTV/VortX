@@ -1,3 +1,4 @@
+import { displayText } from "../lib/displayText";
 import { finishModes, primaryActions, rowFields, type ContinueOptions, type ContinueView } from "../lib/continueView";
 import { escapeHtml } from "../lib/dom";
 import type { CWEntry } from "../lib/store";
@@ -54,7 +55,7 @@ export function continueCard(row: CWEntry, view: ContinueView) {
   const status = lines.filter(Boolean).join(" · ");
   const progress = Number.isFinite(row.position) && row.position > 0 && Number.isFinite(row.duration) && row.duration >= row.position
     ? ", " + Math.round(100 * row.position / row.duration) + "% watched" : "";
-  return { ...options, action, spoken: escapeHtml(verb + " " + row.name + ", " + status + progress),
+  return { ...options, action, spoken: escapeHtml(verb + " " + displayText(row.name) + ", " + status + progress),
     badge: options.badges ? `<span class="cw-badge">${escapeHtml(status)}</span>` : "" };
 }
 

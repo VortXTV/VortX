@@ -5,7 +5,7 @@ import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
 import { acceptsSearch, catalogPages, distinctTitles, fetchSearchPage, searchableRefs, searchType, type CatalogRef } from "../lib/addon";
 import { onSearchStorageChanged, ordinarySearch } from "../lib/addonSearch";
-import { exportGuard, layoutName, readLayout, visibleBingeSearch } from "../lib/homeLayout";
+import { catalogueLabel, exportGuard, layoutName, readLayout, visibleBingeSearch } from "../lib/homeLayout";
 import { openHomeViewer } from "../lib/homeChoices";
 import { catalogueName, liveCatalogue, watchLiveCatalogue } from "./liveCatalogue";
 import { discoverTypes } from "./discover";
@@ -92,7 +92,7 @@ function bindBingeSearch(addons: Addon[]): (query: string) => BingeSearch {
   let selected = -1;
   const safe = exportGuard(owner.addons);
   const labels = candidates.map(({ addon, def }, i) => {
-    const title = layoutName(def.name) && safe(def.name) ? def.name : "Catalogue";
+    const title = catalogueLabel(def.name, "Catalogue", safe);
     const kind = layoutName(def.type) && safe(def.type) ? " · " + def.type : "";
     return (i + 1) + ". " + title + kind + " · Add-on " + (owner.addons.indexOf(addon) + 1);
   });
@@ -300,8 +300,7 @@ function searchOrder(addons: Addon[], query?: string) {
   if (order.custom) refs.sort((a, b) => order.addons.indexOf(a.addon) - order.addons.indexOf(b.addon));
   const safe = exportGuard(order.addons);
   const labels = refs.map(({ addon, def }, i) => {
-    const name = addon.manifest.name;
-    const provider = layoutName(name) && safe(name) ? name : "Add-on " + (i + 1);
+    const provider = catalogueLabel(addon.manifest.name, "Add-on " + (i + 1), safe);
     return layoutName(def.type) && safe(def.type) ? provider + " · " + def.type : provider;
   });
   return { ...order, refs, labels, allows: order.search?.allows, current: () => order.current() && grants.every(valid => valid()) };

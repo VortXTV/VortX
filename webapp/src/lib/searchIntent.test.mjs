@@ -604,6 +604,35 @@ test("A season count is not a season label, and opaque edition identifiers get d
   assert.deepEqual(document.getElementById("search-options").querySelectorAll("button").map(x => x.textContent), ["Any", "4"]);
 });
 
+test("display labels in refinements keep original search input, routes and private names separate", async t => {
+  const row = { ...film, name: "Night &amp;amp; Valley", aliases: ["La Vall&eacute;e", "token&#61;synthetic"], edition: "Restored &amp; Extended" };
+  const f = await setup(t, () => [row, { ...film, id: "private", name: "token&#61;synthetic" }]);
+  await f.load();
+  f.open();
+  assert.equal(f.rows().length, 1);
+  assert.match(f.rows()[0].textContent, /Night & Valley/);
+  assert.match(f.rows()[0].textContent, /La Vallée/);
+  assert.match(f.rows()[0].textContent, /Restored & Extended/);
+  assert.doesNotMatch(f.get("#search-refinements").textContent, /synthetic/);
+  f.input("valley");
+  assert.equal(f.rows().length, 1);
+  assert.equal(row.name, "Night &amp;amp; Valley");
+});
+
+test("display labels restore focused raw region when the default and an offered option read identically", async t => {
+  const f = await setup(t, url => url.pathname.includes("skip=") ? [{ ...film, id: "other", country: "Aberdeen" }] : [{ ...film, country: "Any" }]);
+  await f.load();
+  f.open();
+  f.click('[data-facet="region"]');
+  const option = f.get('[data-pick="1"]');
+  assert.equal(option.textContent, "Any");
+  option.focus();
+  await f.loadMoreSearch();
+  assert.equal(document.activeElement?.getAttribute("data-pick"), "2");
+  document.activeElement.click();
+  assert.equal(f.rows().length, 1);
+});
+
 test("Mixed edition labels and movie video IDs distinguish the cursor, sparse choice and Detail reply", async t => {
   const f = await setup(t, () => []);
   const { searchFacts, searchPageKey, searchCompetition, searchVisit } = await import("./searchIntent.ts" + f.query);

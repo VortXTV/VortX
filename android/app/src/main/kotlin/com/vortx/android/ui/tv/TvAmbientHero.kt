@@ -54,6 +54,8 @@ import com.vortx.android.player.rememberSoundSettings
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.mayAutoplayTrailer
+import com.vortx.android.ui.components.leadingScrim
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.prefs.VisualEffects
 import com.vortx.android.ui.prefs.currentVisualEffects
 import com.vortx.android.ui.theme.VortXMotion
@@ -242,7 +244,7 @@ private fun TvHeroBackdropLayer(item: MetaItem?, reducedMotion: Boolean) {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Brush.horizontalGradient(0f to colors.canvas, 0.6f to Color.Transparent)),
+                .background(leadingScrim(colors.canvas, 0.6f)),
         )
         Box(
             Modifier
@@ -269,7 +271,7 @@ private fun TvHeroOverlay(item: MetaItem) {
                 // The clearlogo IS the title in image form; expose the name for accessibility, not the art.
                 AsyncImage(
                     model = logo,
-                    contentDescription = item.name,
+                    contentDescription = item.name.displayLabel(),
                     contentScale = ContentScale.Fit,
                     alignment = Alignment.BottomStart,
                     modifier = Modifier.heightIn(max = 132.dp).widthIn(max = 420.dp),
@@ -277,7 +279,7 @@ private fun TvHeroOverlay(item: MetaItem) {
             } else {
                 Text(text = item.type.label.uppercase(), style = VortXTheme.type.eyebrow)
                 Text(
-                    text = item.name,
+                    text = item.name.displayLabel(),
                     style = VortXTheme.type.hero,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -291,14 +293,14 @@ private fun TvHeroOverlay(item: MetaItem) {
             ).joinToString("   ·   ")
             if (meta.isNotBlank()) {
                 Text(
-                    text = meta,
+                    text = meta.displayLabel(),
                     style = VortXTheme.type.label.copy(color = colors.textSecondary),
                     modifier = Modifier.padding(top = VortXTheme.spacing.sm),
                 )
             }
             item.description?.takeIf { it.isNotBlank() }?.let {
                 Text(
-                    text = it,
+                    text = it.displayLabel(multiline = true),
                     style = VortXTheme.type.body.copy(color = colors.textSecondary),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,

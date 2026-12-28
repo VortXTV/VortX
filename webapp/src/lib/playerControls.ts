@@ -1,3 +1,4 @@
+import { displayText } from "./displayText";
 import { mountUpNext } from "./upNextView";
 import type { UpNext } from "./upNext";
 import type { PlayerBrowse } from "./playerBrowse";
@@ -405,7 +406,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   host.appendChild(stageRoot);
   // Set the (untrusted, add-on-supplied) title as plain text so it can never be reinterpreted as HTML.
   const titleEl = stageRoot.querySelector<HTMLElement>("#pl-title");
-  if (titleEl) titleEl.textContent = ctx.privatePlayback ? "Private playback · " + ctx.title : ctx.title;
+  if (titleEl) titleEl.textContent = (ctx.privatePlayback ? "Private playback · " : "") + displayText(ctx.title);
 
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => host.querySelector<T>("#" + id);
   const stage = $("pl-stage")!;

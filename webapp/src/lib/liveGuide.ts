@@ -82,6 +82,28 @@ export interface LiveGuideProgramme {
   recordingDenied?: boolean;
 }
 
+// Retain explicit catalogue references only for the original provider row.
+// An edited projection or a restored reminder is never a programme identity.
+type CatalogueRefs = Record<string, string | number | undefined>;
+const programmeLinks = new WeakMap<LiveGuideProgramme, CatalogueRefs>();
+export function programmeRefs(row: LiveGuideProgramme) { return programmeLinks.get(row); }
+
+function catalogueRefs(fields: Record<string, unknown>): CatalogueRefs | undefined {
+  const refs: CatalogueRefs = {};
+  for (const group of [fields, fields.behaviorHints, fields.behavior_hints, fields.rights, fields.permissions]) {
+    if (group == null) continue;
+    if (typeof group !== "object" || Array.isArray(group)) return;
+    for (const [key, value] of Object.entries(group)) {
+      const name = key.toLowerCase().replace(/[_-]/g, "");
+      if (!/^(?:(?:movie|episode|video|series|show|parent|title|meta|imdb|tmdb|tvdb)id|(?:season|episode)(?:number)?)$/.test(name)) continue;
+      if ((typeof value !== "string" && typeof value !== "number") ||
+          (typeof value === "string" && value.length > 256) || (name in refs && refs[name] !== value)) return;
+      refs[name] = value;
+    }
+  }
+  return refs;
+}
+
 export interface LiveGuideWindow {
   start: number;
   end: number;
@@ -444,6 +466,10 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
       end: dated[next]?.start ?? start + DEFAULT_PROGRAMME_MS,
       ...(overview ? { overview } : {}),
     };
+    if (occurrence) {
+      const refs = catalogueRefs(fields);
+      if (refs) programmeLinks.set(programme, refs);
+    }
     if (station && !stationAllowed(video)) hideStation(programme);
     return programme;
   });
@@ -1083,6 +1109,28 @@ export class LivePrefs {
     const updated = LiveReminderPolicy.reconciled(this.reminders, channel, rows, now);
     if (updated.length === this.reminders.length && updated.every((r, index) => this.reminders[index] === r)) return;
     this.saveReminders(updated);
+  }
+
+  // A second surface may still be showing the previous state of the guide.
+  // Recheck the exact saved slot and generation before changing it.
+  toggleListedReminder(candidate: LiveReminder, selected: boolean, binding: symbol, now: number): boolean {
+    if (this.readAt !== forgottenCount || this.reminderEpoch !== binding || !candidate.event ||
+        !LiveReminderPolicy.canRemind(candidate, now)) return false;
+    const current = LiveReminderPolicy.pruned(this.reminders, now);
+    if (LiveReminderPolicy.slot(candidate, current) !== (selected ? "set" : "free") ||
+        (!selected && current.length >= LiveReminderPolicy.LIMIT)) return false;
+    try {
+      const key = this.key(LIVE_REMINDERS_KEY);
+      if (this.storage.getItem(key) !== this.reminderSnapshot) return false;
+      const next = LiveReminderPolicy.toggled(candidate, current, now);
+      const text = next.length ? LiveReminderPolicy.encode(next) : null;
+      if (text === null) this.storage.removeItem(key); else this.storage.setItem(key, text);
+      if (this.storage.getItem(key) !== text || this.readAt !== forgottenCount || binding !== this.reminderEpoch) return false;
+      this.reminders = next;
+      this.reminderSnapshot = text;
+      this.changed();
+      return true;
+    } catch { return false; }
   }
 
   toggleReminder(reminder: LiveReminder, now = Date.now()): void {

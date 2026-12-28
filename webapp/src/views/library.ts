@@ -1,3 +1,4 @@
+import { calendarMount, mountLibraryCalendar } from "./releaseCalendar";
 import { mountHistoryStats, statsMount } from "./historyStats";
 import { offlineSupported } from "../lib/offlineStorage";
 import { mountWatchTrip } from "./tripReview";
@@ -203,9 +204,10 @@ export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: M
   const trip = viewer && hasTitles ? '<section data-library-trip aria-label="Trip planning"></section>' : "";
   const mixSection = '<section class="rail-section" id="series-mixes" aria-labelledby="mix-title" hidden></section>';
   const offline = offlineSupported() ? '<div><a class="chip" href="#/offline">Offline</a></div>' : "";
-  host.innerHTML = `<div class="board">${offline}${viewer ? statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${trip}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
+  host.innerHTML = `<div class="board">${offline}${viewer ? statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${viewer ? calendarMount : ""}${trip}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, capturePosterViewer());
+  if (board && viewer) mountLibraryCalendar(board, addons, lifetime.signal);
   const planner = board?.querySelector<HTMLElement>("[data-library-trip]");
   if (planner && viewer) mountWatchTrip(planner, lifetime.signal, () => !!viewer.current());
   const identity = viewer?.current()?.identity;

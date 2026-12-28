@@ -18,6 +18,7 @@ type Device = Navigator & { connection?: Connection; getBattery?: () => Promise<
 export interface FocusedMovie {
   id: string;
   installed: Addon[];
+  provider: Addon;
   title: Promise<MetaItem | null>;
   signal: AbortSignal;
   order: ReturnType<typeof addonOrder>;
@@ -133,7 +134,7 @@ export function bindFocusLookup(installed: () => Addon[]) {
       adopted = true;
       remove();
       measure("vortx.focus.open", issued);
-      return { id, installed: list, title, order, signal: controller.signal, current: valid, cancel };
+      return { id, installed: list, provider: first, title, order, signal: controller.signal, current: valid, cancel };
     } };
     interest = item;
     const begin = async () => {

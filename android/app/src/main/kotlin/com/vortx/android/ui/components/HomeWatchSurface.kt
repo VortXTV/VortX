@@ -31,6 +31,7 @@ import com.vortx.android.home.HomeWatchOptions
 import com.vortx.android.home.recommendationBoard
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.viewmodel.HomeViewModel
 import kotlinx.coroutines.flow.map
 
@@ -150,6 +151,6 @@ internal fun BoxScope.CachedPosterArt(item: MetaItem, contentScale: ContentScale
             ImageRequest.Builder(context).data(poster).networkCachePolicy(CachePolicy.DISABLED)
                 .diskCachePolicy(CachePolicy.READ_ONLY).memoryCachePolicy(CachePolicy.READ_ONLY).build()
         }
-        AsyncImage(request, item.name, Modifier.fillMaxSize(), contentScale = contentScale)
+        AsyncImage(request, item.name.displayLabel(), Modifier.fillMaxSize(), contentScale = contentScale)
     }
 }

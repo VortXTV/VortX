@@ -1,3 +1,4 @@
+import { displayText } from "../lib/displayText";
 import { escapeHtml } from "../lib/dom";
 import { mountGuide } from "./discoverGuide";
 import { icon } from "../lib/icons";
@@ -32,7 +33,7 @@ export function dismissDiscoverPreview(withdrawnCard?: HTMLElement): void {
 }
 
 function summary(item: MetaItem): string {
-  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const text = (value: unknown) => displayText(value).trim();
   const genres = Array.isArray(item.genres) ? item.genres.map(text).filter(Boolean).slice(0, 3) : [];
   const facts = [item.type === "movie" ? "Movie" : "Series", text(item.releaseInfo), text(item.runtime), ...genres];
   const rating = text(item.imdbRating);
@@ -42,7 +43,7 @@ function summary(item: MetaItem): string {
       ${/^(?:[0-9](?:\.\d)?|10(?:\.0)?)$/.test(rating) ? `<strong>${icon("star")} ${rating}/10</strong>` : ""}
       ${escapeHtml(facts.filter(Boolean).join(" · "))}
     </div>
-    <h2 id="discover-preview-title">${escapeHtml(item.name)}</h2>
+    <h2 id="discover-preview-title">${escapeHtml(displayText(item.name) || "Untitled")}</h2>
     ${description ? `<p>${escapeHtml(description)}</p>` : ""}`;
 }
 
@@ -50,7 +51,7 @@ function summary(item: MetaItem): string {
 export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowed: () => boolean, guide: string | null): void {
   showDiscoverDialog(trigger, allowed, `
     <div class="discover-preview-panel">
-      ${guide ? `<h2 id="discover-preview-title">${escapeHtml(item.name)}</h2>` : summary(item)}
+      ${guide ? `<h2 id="discover-preview-title">${escapeHtml(displayText(item.name) || "Untitled")}</h2>` : summary(item)}
       <div class="discover-preview-actions">
         <button type="button" class="chip" data-preview="back">${icon("back")} Back to Discover</button>
         ${guide ? `<button type="button" class="chip selected" data-day="0" aria-pressed="true">Today</button>
@@ -124,7 +125,8 @@ export function showDiscoverDialog(trigger: HTMLElement, allowed: () => boolean,
       if (!event.repeat && controls[index]?.tagName === "BUTTON") controls[index].click();
       return;
     }
-    const next = key === "Tab" ? !event.shiftKey : key === "ArrowRight" || key === "ArrowDown";
+    const next = key === "Tab" ? !event.shiftKey : key === "ArrowDown" ||
+      key === (getComputedStyle(dialog).direction === "rtl" ? "ArrowLeft" : "ArrowRight");
     const target = index + (next ? 1 : -1);
     const count = controls.length;
     controls[key === "Tab" ? (target + count) % count : Math.max(0, Math.min(target, count - 1))].focus();

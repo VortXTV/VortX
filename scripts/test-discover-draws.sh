@@ -10,6 +10,8 @@ s=app/SourcesShared
     sed '/^@main/,$d' app/Tests/RecommendationFeedbackTests.swift
     python3 -IB scripts/apple-discover-fixtures.py "$work/Models.swift"
     cat "$work/Models.swift"
+    sed -n '/^struct CoreBoardRow:/,/^}$/p' "$s/CoreModels.swift"
+    sed -n '/^enum ForYouGenre:/,/^}$/p; /^enum ForYouEra:/,/^}$/p' "$s/ForYouInterests.swift"
     echo 'struct HomeReleases {'
     sed -n '/^    .*static func timestamp(_ text:/,/^    }$/p' "$s/HomeReleases.swift"
     echo '}'
@@ -18,7 +20,7 @@ s=app/SourcesShared
     cat app/Tests/DiscoverDrawTests.swift
 } > "$work/DiscoverFixtures.swift"
 swiftc -swift-version 6 -warnings-as-errors -parse-as-library \
-    "$s/RecommendationFeedback.swift" "$s/DiscoverDraws.swift" "$s/PickTogether.swift" "$work/DiscoverFixtures.swift" \
+    "$s/RecommendationFeedback.swift" "$s/DiscoverDraws.swift" "$s/DiscoverShelves.swift" "$s/PickTogether.swift" "$s/AddonDisplayText.swift" "$work/DiscoverFixtures.swift" \
     -o "$work/DiscoverDrawTests"
 "$work/DiscoverDrawTests"
 # A restrictive query cannot walk additional catalogue pages via a last visible cell.

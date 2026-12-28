@@ -51,6 +51,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -68,6 +76,8 @@ import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.ErrorState
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.safeAddonHost
+import com.vortx.android.ui.safeAddonName
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXAccents
@@ -82,7 +92,7 @@ import kotlin.math.roundToInt
 /// `AddonsView.swift:424` -> `toggleAddon`) and drag-reorder priority mode (Apple
 /// `AddonsView.swift:476 .onMove` / `AddonReorderView`). QR pairing and the add-on catalog/store
 /// browser remain separate parity work.
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AddonsScreen(
     viewModel: AddonsViewModel,
@@ -173,12 +183,13 @@ fun AddonsScreen(
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
             title = {
-                Text(if (reorderMode) "Reorder Add-ons" else "Add-ons", style = VortXTheme.type.screenTitle,
+                Text(stringResource(if (reorderMode) R.string.addon_reorder_title else R.string.addons_title), style = VortXTheme.type.screenTitle,
+                    modifier = Modifier.semantics { heading() },
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             },
             navigationIcon = {
                 IconButton(onClick = { if (reorderMode) reorderMode = false else onBack() }) {
-                    NavigationBackIcon(contentDescription = "Back")
+                    NavigationBackIcon(contentDescription = stringResource(R.string.addon_back))
                 }
             },
             actions = {
@@ -187,7 +198,7 @@ fun AddonsScreen(
                 // Apple's Reorder entry point). Each drop applies immediately, so "Done" just exits.
                 if (canManageAddons && protectedSources.isEmpty() && installed.size > 1) {
                     TextButton(onClick = { reorderMode = !reorderMode }) {
-                        Text(if (reorderMode) "Done" else "Reorder", color = colors.accent, style = VortXTheme.type.label)
+                        Text(stringResource(if (reorderMode) R.string.addon_action_done else R.string.addon_reorder), color = colors.accent, style = VortXTheme.type.label)
                     }
                 }
             },
@@ -251,10 +262,12 @@ fun AddonsScreen(
                         modifier = Modifier.padding(VortXTheme.spacing.md),
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                     ) {
-                        Text("Install an add-on", style = VortXTheme.type.cardTitle)
+                        Text("Install an add-on", style = VortXTheme.type.cardTitle, modifier = Modifier.semantics { heading() })
                         OutlinedTextField(
                             value = urlInput,
                             onValueChange = { viewModel.onUrlChange(it, viewer) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            label = { Text(stringResource(R.string.addon_manifest_label)) },
                             placeholder = { Text("https://…/manifest.json", style = VortXTheme.type.body) },
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
@@ -264,9 +277,10 @@ fun AddonsScreen(
                             ),
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                             Chip(
-                                label = if (installing) "Installing…" else "Install",
+                                label = stringResource(if (installing) R.string.addon_installing else R.string.addon_install),
                                 selected = true,
                                 enabled = !installing && urlInput.isNotBlank(),
                                 onClick = { viewModel.install(viewer) },
@@ -276,7 +290,7 @@ fun AddonsScreen(
                             // (Apple `AddonsView` "Install by QR").
                             val qrToken = viewer?.token
                             if (qrToken != null) Chip(
-                                label = "Install by QR",
+                                label = stringResource(R.string.addon_install_by_qr),
                                 selected = false,
                                 leadingIcon = VortXIcons.qrCode,
                                 onClick = { if (viewModel.retains(viewer)) onInstallByQr(qrToken) },
@@ -341,7 +355,15 @@ fun AddonsScreen(
                                 canEdit = canEdit,
                                 onToggle = { viewModel.toggleAddon(addon, viewer) },
                                 onRemove = { viewModel.remove(addon, viewer) },
-                                onConfigure = { if (viewModel.retains(viewer)) addon.configureUrl?.let { openInBrowser(context, it) } },
+                                onConfigure = {
+                                    viewModel.retains(viewer) && viewer?.canEdit == true &&
+                                        viewModel.accountReadiness.value == AddonAccountReadiness.Ready &&
+                                        viewModel.state.value is UiState.Success &&
+                                        viewModel.routeManagement.value === rendered &&
+                                        locks.withConfiguration(rendered, addon) {
+                                            addon.configureUrl?.let { openAddonPage(context, it) } == true
+                                        }
+                                },
                                 onChangeUrl = { if (viewModel.retains(viewer)) changeUrlAddon = addon },
                                 visibilityBusy = loadingManagement || changingVisibility != null,
                                 visibilityChanging = changingVisibility == addon.transportUrl,
@@ -365,13 +387,15 @@ private fun AddonRow(
     canEdit: Boolean,
     onToggle: () -> Unit,
     onRemove: () -> Unit,
-    onConfigure: () -> Unit,
+    onConfigure: () -> Boolean,
     onChangeUrl: () -> Unit,
     visibilityBusy: Boolean,
     visibilityChanging: Boolean,
     visibilityMessage: String?,
 ) {
     val colors = VortXTheme.colors
+    val name = safeAddonName(addon.name, addon.transportUrl) ?: stringResource(R.string.addon_unnamed)
+    var openFailed by remember(addon, canEdit) { mutableStateOf(false) }
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
         // Info row + a separate actions row (mirrors Apple `AddonsView.addonRow`): the fixed-size action
         // chips never steal width from the name/detail column, so a narrow phone wraps them instead of
@@ -394,26 +418,24 @@ private fun AddonRow(
                     } else {
                         AsyncImage(
                             model = addon.logo,
-                            contentDescription = addon.name,
+                            contentDescription = null,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
                 }
                 Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .alpha(if (addon.isDisabled) 0.45f else 1f),
+                    modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(addon.name, style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(name, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(
                         text = listOfNotNull(
-                            if (addon.isDisabled) "Off" else null,
+                            if (addon.isDisabled) stringResource(R.string.addon_state_off) else null,
                             addon.capabilities,
-                            addon.host,
+                            safeAddonHost(addon.transportUrl),
                         ).joinToString(" · "),
-                        style = VortXTheme.type.label.copy(color = colors.textTertiary),
-                        maxLines = 1,
+                        style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     AddonHealthIndicator(health)
@@ -424,16 +446,22 @@ private fun AddonRow(
             // except that a protected add-on switched off elsewhere always keeps its eye to come back on.
             FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                 if (canEdit && addon.isConfigurable) {
+                    val action = stringResource(R.string.addon_configure)
+                    val description = stringResource(R.string.addon_action_named, action, name)
                     Chip(
-                        label = "Configure",
+                        label = action,
+                        modifier = Modifier.semantics { contentDescription = description },
                         selected = false,
                         leadingIcon = VortXIcons.sources,
-                        onClick = onConfigure,
+                        onClick = { openFailed = !onConfigure() },
                     )
                 }
                 if (canEdit && !addon.isProtected && !addon.isOfficial) {
+                    val action = stringResource(R.string.addon_change_url)
+                    val description = stringResource(R.string.addon_action_named, action, name)
                     Chip(
-                        label = "Change URL",
+                        label = action,
+                        modifier = Modifier.semantics { contentDescription = description },
                         selected = false,
                         leadingIcon = VortXIcons.link,
                         onClick = onChangeUrl,
@@ -446,33 +474,27 @@ private fun AddonRow(
                         if (visibilityChanging) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                         else Icon(
                             imageVector = if (addon.isDisabled) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                            contentDescription = if (addon.isDisabled) "Turn on ${addon.name}" else "Turn off ${addon.name}",
+                            contentDescription = stringResource(if (addon.isDisabled) R.string.addon_turn_on_label
+                                else R.string.addon_turn_off_label, name),
                             tint = if (addon.isDisabled) colors.textTertiary else colors.accent,
                         )
                     }
                 }
                 if (canEdit && !addon.isProtected) {
                     IconButton(onClick = onRemove) {
-                        Icon(VortXIcons.delete, contentDescription = "Remove ${addon.name}", tint = colors.danger)
+                        Icon(VortXIcons.delete, contentDescription = stringResource(R.string.addon_remove_label, name), tint = colors.danger)
                     }
                 }
             }
+            if (openFailed) Text(
+                stringResource(R.string.addon_configure_failed),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = VortXTheme.type.label.copy(color = colors.textPrimary),
+            )
             visibilityMessage?.let {
                 Text(it, style = VortXTheme.type.label.copy(color = colors.danger))
             }
         }
-    }
-}
-
-/// Open [url] in the phone's browser (Apple `ConfigureAddonView` phone path opens the config page in a
-/// browser). The add-on hands back a NEW manifest URL after configuration, which the user pastes into
-/// "Install an add-on".
-private fun openInBrowser(context: android.content.Context, url: String) {
-    runCatching {
-        context.startActivity(
-            android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
-        )
     }
 }
 
@@ -507,7 +529,8 @@ private fun ChangeAddonUrlDialog(
         title = { Text("Update add-on", style = VortXTheme.type.cardTitle) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                Text(addon.name, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+                Text(safeAddonName(addon.name, addon.transportUrl) ?: stringResource(R.string.addon_unnamed),
+                    style = VortXTheme.type.label.copy(color = colors.textSecondary))
                 Text(
                     "Keep the current URL to refresh this add-on's latest manifest, or paste a new URL " +
                         "after reconfiguring it. Your existing add-on stays until the update confirms.",
@@ -516,6 +539,8 @@ private fun ChangeAddonUrlDialog(
                 OutlinedTextField(
                     value = url,
                     onValueChange = { url = it },
+                    label = { Text(stringResource(R.string.addon_manifest_label)) },
+                    visualTransformation = PasswordVisualTransformation(),
                     placeholder = { Text("https://…/manifest.json", style = VortXTheme.type.body) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -568,7 +593,7 @@ internal fun AddonHealthIndicator(health: AddonHealth) {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(modifier = Modifier.size(8.dp).background(color, CircleShape))
-        Text(label, style = VortXTheme.type.label.copy(color = color))
+        Text(label, style = VortXTheme.type.label.copy(color = colors.textSecondary))
     }
 }
 
@@ -590,7 +615,10 @@ private fun AddonReorderList(
     val order = remember(addons.map { it.presentationKey }) { addons.toMutableStateList() }
     var draggingUrl by remember { mutableStateOf<String?>(null) }
     var dragOffset by remember { mutableStateOf(0f) }
-    val rowHeightPx = with(LocalDensity.current) { (REORDER_ROW_HEIGHT_DP + REORDER_ROW_GAP_DP).dp.toPx() }
+    val height = REORDER_ROW_HEIGHT_DP.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val rowHeightPx = with(LocalDensity.current) { (height + REORDER_ROW_GAP_DP.dp).toPx() }
+    val up = stringResource(R.string.addon_move_up)
+    val down = stringResource(R.string.addon_move_down)
 
     Column(
         modifier = modifier
@@ -605,11 +633,26 @@ private fun AddonReorderList(
         )
         order.forEach { addon ->
             key(addon.presentationKey) {
+                val name = safeAddonName(addon.name, addon.transportUrl) ?: stringResource(R.string.addon_unnamed)
                 val dragging = draggingUrl == addon.transportUrl
+                fun move(delta: Int): Boolean {
+                    val from = order.indexOf(addon)
+                    val to = from + delta
+                    if (!enabled || draggingUrl != null || from < 0 || to !in order.indices) return false
+                    order.add(to, order.removeAt(from))
+                    onApply(order.map { it.transportUrl })
+                    return true
+                }
                 SurfaceCard(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(REORDER_ROW_HEIGHT_DP.dp)
+                        .height(height)
+                        .semantics(mergeDescendants = true) {
+                            if (enabled) customActions = buildList {
+                                if (addon != order.first()) add(CustomAccessibilityAction(up) { move(-1) })
+                                if (addon != order.last()) add(CustomAccessibilityAction(down) { move(1) })
+                            }
+                        }
                         .zIndex(if (dragging) 1f else 0f)
                         .graphicsLayer { translationY = if (dragging) dragOffset else 0f },
                 ) {
@@ -621,9 +664,9 @@ private fun AddonReorderList(
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
                     ) {
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(addon.name, style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(name, style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
-                                text = addon.host,
+                                text = safeAddonHost(addon.transportUrl).orEmpty(),
                                 style = VortXTheme.type.label.copy(color = colors.textTertiary),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -631,7 +674,7 @@ private fun AddonReorderList(
                         }
                         Icon(
                             imageVector = Icons.Filled.DragHandle,
-                            contentDescription = "Reorder ${addon.name}",
+                            contentDescription = stringResource(R.string.addon_reorder_label, name),
                             tint = colors.textTertiary,
                             // The HANDLE owns the drag (immediate, no long-press), so the rest of the
                             // row stays free for the Column's scroll gesture.

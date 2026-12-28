@@ -19,8 +19,10 @@ import com.vortx.android.data.CatalogRepository
 import com.vortx.android.home.CatalogLayout
 import com.vortx.android.home.CatalogLayoutEditor
 import com.vortx.android.home.CatalogLayoutStore
+import com.vortx.android.home.HomeLayout
 import com.vortx.android.model.InstalledAddon
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.displayLabel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -181,7 +183,7 @@ fun catalogLayoutTitle(entry: CatalogLayoutEditor.Entry): String {
         "tv" -> stringResource(R.string.catalog_layout_type_tv)
         else -> null
     }
-    return CatalogLayoutEditor.title(entry.name, entry.type, label)
+    return CatalogLayoutEditor.title(entry.name, entry.type, label).displayLabel(allowed = HomeLayout::validLabel)
 }
 
 /** What the Undo prompt says about [change]. */

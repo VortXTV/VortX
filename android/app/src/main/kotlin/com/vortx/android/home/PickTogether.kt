@@ -109,7 +109,7 @@ internal class GroupPool private constructor(val titles: List<GroupTitle>) {
         /** Shared by group picks and Discover draws. Never infer a public row from the poster alone. */
         internal fun ordinaryCatalogue(id: String, title: String, type: String?): Boolean {
             if (type != "movie" && type != "series" || title.length > 256 || id.length > 8192 ||
-                !HomeLayout.validLabel(title) || GroupPreview.sensitive(title) || personal.containsMatchIn(title.lowercase())) return false
+                !GroupPreview.publicLabel(title) { HomeLayout.validLabel(it) && !personal.containsMatchIn(it.lowercase()) }) return false
             val origin = id.substringBeforeLast("|$type|", "")
             if ("://" in origin && !HomeCatalogueSource.ordinarySearch(origin)) return false
             val name = id.substringAfterLast(CatalogLayoutKey.SEPARATOR)
@@ -121,8 +121,8 @@ internal class GroupPool private constructor(val titles: List<GroupTitle>) {
                 item.continueWatchingPermit != null || item.continueWatchingActivityAtMillis != null || item.continueWatchingAdmission != null ||
                 item.continueWatchingUnavailableMessage != null || item.resumeSeconds != null || item.progress != null ||
                 item.preferredEpisode != null || item.serverTitleOnly || item.inferredEditorialType ||
-                item.name == item.id || !HomeLayout.validName(item.name) || GroupPreview.sensitive(item.name) ||
-                item.genres.size > 32 || item.genres.any { it.length > 64 || GroupPreview.sensitive(it) }) return false
+                item.name == item.id || !GroupPreview.publicLabel(item.name, HomeLayout::validName) ||
+                item.genres.size > 32 || item.genres.any { it.length > 64 || !GroupPreview.publicLabel(it) }) return false
             if ((item.year?.take(4)?.toIntOrNull() ?: 0) > today.year || item.groupPreview.earliest?.isAfter(today) == true) return false
             return item.previewRelease?.let {
                 runCatching { !LocalDate.parse(it.take(10)).isAfter(today) }.getOrDefault(false)

@@ -60,12 +60,12 @@ struct TVPlayerEpisodePanel: View {
                                 .foregroundStyle(Theme.Palette.accent)
                         }
                     }
-                    Text(episode.episodeTitle)
+                    Text(verbatim: episode.episodeTitle.addonDisplayText)
                         .font(.title3.weight(.medium))
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     if let overview = episode.overview, !overview.isEmpty {
-                        Text(overview)
+                        Text(verbatim: overview.addonDisplayParagraph)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -100,7 +100,7 @@ struct TVPlayerSourcesPanel: View {
                 ForEach(groups, id: \.id) { group in
                     VStack(alignment: .leading, spacing: 12) {
                         if !group.addon.isEmpty {
-                            Text(group.addon)
+                            Text(verbatim: group.addon.addonDisplayText).accessibilityAddTraits(.isHeader)
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
                         }
@@ -129,7 +129,7 @@ struct TVPlayerSourcesPanel: View {
                 if isCurrent {
                     Image(systemName: "play.fill").font(.caption).foregroundStyle(Theme.Palette.accent)
                 }
-                Text(label)
+                Text(verbatim: label.addonDisplayText)
                     .font(.title3.weight(isCurrent ? .semibold : .regular))
                     .foregroundStyle(isCurrent ? Theme.Palette.accent : .primary)
                     .lineLimit(2)

@@ -563,3 +563,24 @@ test("Stats applies resets and removals across episode padding and known aliases
   assert.deepEqual(archive.read(), before);
   f.dispose();
 });
+
+test("history keeps original imported titles searchable and mirrors only horizontal date steps", async () => {
+  const f = await page(), prior = globalThis.getComputedStyle;
+  await f.load([{ ...movie, title: "Caf&eacute; &amp; Tea" }]);
+  f.render();
+  f.open();
+  globalThis.getComputedStyle = () => ({ direction: "rtl" });
+  try {
+    f.click(f.find('[data-stats-on="2024-02-28"]'));
+    document.activeElement.dispatchEvent(keydown("ArrowLeft"));
+    assert.equal(document.activeElement.getAttribute("data-stats-on"), "2024-02-29");
+    f.click(document.activeElement);
+    assert.match(f.get("list").textContent, /Café & Tea/);
+    f.press("titles");
+    f.search("Caf&eacute;");
+    assert.match(f.get("list").textContent, /Café & Tea/);
+  } finally {
+    globalThis.getComputedStyle = prior;
+    f.dispose();
+  }
+});

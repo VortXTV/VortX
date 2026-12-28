@@ -94,6 +94,7 @@ import com.vortx.android.profile.ProfileStore
 import com.vortx.android.stats.rememberWatchStatsViewer
 import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.randompick.RandomLibraryPickHeader
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.CollectionsHub
@@ -287,21 +288,21 @@ private fun DiscoverFilterChips(filters: DiscoverFilters?, hideLive: Boolean, on
         if (types.isNotEmpty()) {
             ChipScrollRow {
                 types.forEach { option ->
-                    Chip(label = option.label, selected = option.selected, onClick = { onSelect(option.requestJson) })
+                    Chip(label = option.label.displayLabel(), selected = option.selected, onClick = { onSelect(option.requestJson) })
                 }
             }
         }
         if (filters.catalogs.size > 1) {
             ChipScrollRow {
                 filters.catalogs.forEach { option ->
-                    Chip(label = option.label, selected = option.selected, onClick = { onSelect(option.requestJson) })
+                    Chip(label = option.label.displayLabel(), selected = option.selected, onClick = { onSelect(option.requestJson) })
                 }
             }
         }
         if (filters.genres.isNotEmpty()) {
             ChipScrollRow {
                 filters.genres.forEach { option ->
-                    Chip(label = option.label, selected = option.selected, onClick = { onSelect(option.requestJson) })
+                    Chip(label = option.label.displayLabel(), selected = option.selected, onClick = { onSelect(option.requestJson) })
                 }
             }
         }
@@ -563,7 +564,7 @@ private fun LibraryFilterChips(filters: LibraryFilters?, onSelect: (String) -> U
     if (filters.sorts.isNotEmpty()) {
         ChipScrollRow {
             filters.sorts.forEach { option ->
-                Chip(label = option.label, selected = option.selected, onClick = { onSelect(option.requestJson) })
+                Chip(label = option.label.displayLabel(), selected = option.selected, onClick = { onSelect(option.requestJson) })
             }
         }
     }

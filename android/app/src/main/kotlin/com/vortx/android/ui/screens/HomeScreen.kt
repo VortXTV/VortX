@@ -70,6 +70,7 @@ import com.vortx.android.home.UPCOMING_MOVIES_CATALOG_ID
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HOME_RECENT_ID
 import com.vortx.android.home.isHomeContinue
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.home.PhoneHeroPolicy
 import com.vortx.android.ui.home.PhoneHeroRequest
 import com.vortx.android.ui.HomeRowItem
@@ -127,6 +128,7 @@ fun HomeScreen(
     onImportedCollections: (() -> Unit)? = null,
     onAddons: (() -> Unit)? = null,
     liveRow: (@Composable () -> Unit)? = null,
+    onCalendarStation: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)? = null,
 ) {
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { viewModel.refreshContinueWatchingOnFocus() }
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -162,6 +164,7 @@ fun HomeScreen(
             if (genres.catalogs.isEmpty()) {
                 Column(modifier.fillMaxSize()) {
                     HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
+                    com.vortx.android.ui.components.UpcomingEntry(viewModel, onItem, onCalendarStation)
                     if (liveRow != null) liveRow() else EmptyState("No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
                         Modifier.weight(1f))
                 }
@@ -186,6 +189,7 @@ fun HomeScreen(
                             viewModel,
                             homeModifier,
                             liveRow,
+                            onCalendarStation,
                         )
                     }
                 }
@@ -212,6 +216,7 @@ private fun HomeContent(
     viewModel: HomeViewModel,
     modifier: Modifier,
     liveRow: (@Composable () -> Unit)?,
+    onCalendarStation: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)?,
 ) {
     val shelf = LocalContinueShelf.current
     val catalogs = genres.catalogs
@@ -330,6 +335,7 @@ private fun HomeContent(
                 com.vortx.android.ui.components.HomePickTogether(
                     viewModel, sourceRows, rows, genres, onItem, tv = false,
                 )
+                com.vortx.android.ui.components.UpcomingEntry(viewModel, onItem, onCalendarStation)
                 HomeLayoutButton(false, onAddons, onImportedCollections, onItem = onItem)
             }
         }
@@ -578,11 +584,11 @@ private fun PhoneHeroHeader(
         if (backdrops.isNotEmpty() || !item.poster.isNullOrBlank()) {
             ArtworkOverFallback(
                 preferred = backdrops,
-                contentDescription = item.name,
+                contentDescription = item.name.displayLabel(),
                 fallback = {
                     FallbackArtwork(
                         urls = listOf(item.poster),
-                        contentDescription = item.name,
+                        contentDescription = item.name.displayLabel(),
                         modifier = Modifier.fillMaxSize(),
                     )
                 },
@@ -608,7 +614,7 @@ private fun PhoneHeroHeader(
                 if (PhoneHeroPolicy.shouldShowLogo(logoUrl, failedLogoUrl)) {
                     AsyncImage(
                         model = logoUrl,
-                        contentDescription = item.name,
+                        contentDescription = item.name.displayLabel(),
                         contentScale = ContentScale.Fit,
                         alignment = Alignment.BottomStart,
                         modifier = Modifier.heightIn(max = 96.dp).fillMaxWidth(0.64f),
@@ -617,7 +623,7 @@ private fun PhoneHeroHeader(
                 } else {
                     Text(text = item.type.label.uppercase(), style = VortXTheme.type.eyebrow)
                     Text(
-                        text = item.name,
+                        text = item.name.displayLabel(),
                         style = VortXTheme.type.hero,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -631,14 +637,14 @@ private fun PhoneHeroHeader(
                 ).joinToString("   ·   ")
                 if (meta.isNotBlank()) {
                     Text(
-                        text = meta,
+                        text = meta.displayLabel(),
                         style = VortXTheme.type.label.copy(color = colors.textSecondary),
                         modifier = Modifier.padding(top = 4.dp),
                     )
                 }
                 item.description?.takeIf { it.isNotBlank() }?.let { synopsis ->
                     Text(
-                        text = synopsis,
+                        text = synopsis.displayLabel(multiline = true),
                         style = VortXTheme.type.body.copy(color = colors.textSecondary),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,

@@ -38,7 +38,7 @@ struct HomeBingeCatView: View {
                                     if !search { load() }
                                 } label: {
                                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                                        Text(source.title)
+                                        Text(verbatim: source.title.addonDisplayText)
                                         Text("Installed instance \(source.instance)").font(Theme.Typography.label)
                                     }
                                 }
@@ -103,8 +103,8 @@ struct HomeBingeCatView: View {
                     VStack(alignment: .leading, spacing: Theme.Space.sm) {
                         Image(systemName: item.type == "series" ? "tv" : "film")
                             .foregroundStyle(Theme.Palette.accent).accessibilityHidden(true)
-                        Text(item.name).font(Theme.Typography.cardTitle).lineLimit(3)
-                        if let year = item.releaseInfo { Text(year).font(Theme.Typography.label) }
+                        Text(verbatim: item.name.addonDisplayText).font(Theme.Typography.cardTitle).lineLimit(3)
+                        if let year = item.releaseInfo { Text(verbatim: year.addonDisplayText).font(Theme.Typography.label) }
                     }
                     .frame(maxWidth: .infinity, minHeight: 124, alignment: .leading)
                     .padding(Theme.Space.md).vortxSettingsCard()

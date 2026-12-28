@@ -2657,6 +2657,10 @@ fun VortXApp(
                     } else HomeWithPinnedFolders(tv = false, onPlay = ::playShareFile) {
                         HomeScreen(
                             viewModel = viewModel<HomeViewModel>(factory = factory),
+                            onCalendarStation = if (hiddenTabs.hideLive) null else { vm, item, key ->
+                                com.vortx.android.ui.components.calendarVisit(vm, item, key, detailGeneration,
+                                    LiveTVPreferences.shared(appContext), profileStore)?.let(::openStation)
+                            },
                             liveRow = com.vortx.android.ui.components.rememberLiveHomeRow(
                                 factory, !hiddenTabs.hideLive, tv = false, open = ::openLiveItem),
                             onItem = onItem,

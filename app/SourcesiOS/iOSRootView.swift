@@ -1470,6 +1470,7 @@ struct iOSHomeView: View {
     #if os(macOS)
     /// macOS keyboard browse: which Home poster card is focused. Passed to each rail so its cards become
     /// `.focusable()` and join native arrow traversal; nil on iOS (this whole member is macOS-only).
+    @Environment(\.layoutDirection) private var layoutDirection
     @FocusState private var macFocus: MacBrowseFocus?
     @State private var macGenreIDs: [String: [String]] = [:]
     @State private var macCatalogueIDs: [String: [String]] = [:]
@@ -1477,6 +1478,7 @@ struct iOSHomeView: View {
     /// of focus stability before cross-fading the billboard (otherwise the hero flickers every 0.3-0.5s).
     @State private var macFocusDebounceTask: Task<Void, Never>?
     @State private var macReleaseIDs: [String] = []
+    @State private var macDiscoveryRows: [DiscoverShelfKeyboard.Targets] = []
     @State private var macStationIDs: [String: [String]] = [:]
     #endif
 
@@ -1649,6 +1651,7 @@ struct iOSHomeView: View {
                     rails.append((HomeReleaseKeyboard.rail, macReleaseIDs))
                 }
                 if !profiles.needsPicker {
+                    rails += macDiscoveryRows.map { ($0.rail, $0.ids) }
                     rails += cataloguePresentation.keyboardRails(expanded: homeLayout.window.expanded,
                         genreIDs: macGenreIDs, boardLabel: { row in
                             LiveGuideChannel.isLinearType(row.type) ? LiveStationKeyboard.provider(row.id)
@@ -1689,8 +1692,9 @@ struct iOSHomeView: View {
             macFocus = .card(rail: rails[0].title, item: rails[0].ids[0]); return
         }
         switch direction {
-        case .left:  i = max(0, i - 1)
-        case .right: i = min(rails[r].ids.count - 1, i + 1)
+        case .left, .right:
+            let forward = (direction == .right) != (layoutDirection == .rightToLeft)
+            i = max(0, min(rails[r].ids.count - 1, i + (forward ? 1 : -1)))
         case .up:    if r > 0 { r -= 1; i = min(i, rails[r].ids.count - 1) }
         case .down:  if r < rails.count - 1 { r += 1; i = min(i, rails[r].ids.count - 1) }
         @unknown default: break
@@ -1997,6 +2001,15 @@ struct iOSHomeView: View {
             .onPreferenceChange(HomeReleaseKeyboard.self) { ids in
                 macReleaseIDs = ids
                 if isActive { restoreWatchingFocus() }
+            }
+            .onPreferenceChange(DiscoverShelfKeyboard.self) { rows in
+                let previous = macDiscoveryRows
+                macDiscoveryRows = rows
+                guard isActive, path.isEmpty else { return }
+                if case let .card(rail, id) = macFocus, let old = previous.first(where: { $0.rail == rail }),
+                   let next = rows.first(where: { $0.rail == rail })?.restoring(id, from: old) {
+                    macFocus = .card(rail: rail, item: next)
+                } else { restoreWatchingFocus() }
             }
             .onPreferenceChange(HomeGenreKeyboard.self) { ids in
                 macGenreIDs = ids
@@ -2764,7 +2777,7 @@ struct iOSHomeView: View {
             }
             if row.pageFailed {
                 Button { core.loadBoardRowNextPage(row, retry: true) } label: {
-                    Label("Retry \(row.title)", systemImage: "arrow.clockwise")
+                    Label("Retry \(row.title.addonDisplayText)", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .padding(.horizontal, Theme.Space.md)
@@ -5039,7 +5052,7 @@ struct iOSSearchView: View {
                         query = title
                         submitTouchSearch(title)
                     } label: {
-                        Label(title, systemImage: "magnifyingglass").lineLimit(1)
+                        Label(title.addonDisplayText, systemImage: "magnifyingglass").lineLimit(1)
                     }
                     .buttonStyle(ChipButtonStyle())
                     .fixedSize(horizontal: true, vertical: false)
@@ -5631,6 +5644,8 @@ struct iOSDiscoverView: View {
             }
             DiscoverPickButton(draws: draws, page: discover.pageGeneration, query: filters,
                                isActive: isActive && path.isEmpty && !showFilters && !showTogether && !hasSearchQuery)
+            DiscoverReviewButton(draws: draws, page: discover.pageGeneration, query: filters,
+                                 isActive: isActive && path.isEmpty && !showFilters && !showTogether && !hasSearchQuery && draws.route == nil)
         }
     }
 
@@ -7079,7 +7094,7 @@ struct PosterGrid: View {
                 .buttonStyle(CardFocusStyle(scale: 1.04))
                 .environment(\.cinemaCardHasExternalLift, true)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(Text(MovieWatchBadge.title(item.name, count: moviePlays)))
+                .accessibilityLabel(Text(MovieWatchBadge.title(item.name.addonDisplayText, count: moviePlays)))
                 .accessibilityHint("Opens details")
                 .accessibilityValue(item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : "")
                 .modifier(PosterContextMenu(item: item, menu: menu))
@@ -7127,7 +7142,8 @@ struct iOSGroupHeader: View {
                     .font(Theme.Typography.eyebrow).tracking(1.5).textCase(.uppercase)
                     .foregroundStyle(Theme.Palette.accent)
             }
-            Text(title)
+            Text(verbatim: title.addonDisplayText)
+                .accessibilityAddTraits(.isHeader)
                 .font(Theme.Typography.screenTitle).tracking(-1)
                 .foregroundStyle(Theme.Palette.textPrimary)
             Rectangle()
@@ -7188,6 +7204,7 @@ private struct MacPosterSourceLookup: ViewModifier {
 
 private struct PosterRailBody: View {
     @Environment(\.homeCatalogueShape) private var homeCatalogueShape
+    @Environment(\.accessibilityReduceMotion) private var reduceRailMotion
     @Environment(\.cwDisplay) private var cwDisplay
     @Environment(\.movieWatchCounts) private var movieCounts
     let title: String
@@ -7253,21 +7270,21 @@ private struct PosterRailBody: View {
             // Watching" exactly as the mockup and the tvOS home do.
             HStack(alignment: .lastTextBaseline, spacing: Theme.Space.sm) {
                 VStack(alignment: .leading, spacing: 4) {
-                    if let eyebrow { Text(eyebrow).eyebrowStyle() }
-                    Text(title).sectionTitleStyle()
+                    if let eyebrow { Text(verbatim: eyebrow.addonDisplayText).eyebrowStyle() }
+                    Text(verbatim: title.addonDisplayText).sectionTitleStyle()
                 }
                 Spacer(minLength: Theme.Space.sm)
                 if let upcomingCalendar {
                     UpcomingCalendarLink(model: upcomingCalendar)
                 } else if let onSeeAll {
                     Button(action: onSeeAll) {
-                        Label("See all", systemImage: "chevron.right")
+                        Label("See all", systemImage: "chevron.forward")
                             .font(Theme.Typography.label.weight(.semibold))
                             .foregroundStyle(Theme.Palette.accent)
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityHint("Opens the full \(title) catalog")
+                    .accessibilityHint("Opens the full \(title.addonDisplayText) catalog")
                 }
             }
             .padding(.horizontal, Theme.Space.md)
@@ -7357,7 +7374,7 @@ private struct PosterRailBody: View {
         .id(item.catalogIdentity)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(MovieWatchBadge.title(
-            accessibilityProvenance.map { "\(item.name), \($0)" } ?? item.name, count: moviePlays
+            accessibilityProvenance.map { "\(item.name.addonDisplayText), \($0)" } ?? item.name.addonDisplayText, count: moviePlays
         )))
         .accessibilityHint(watching?.hint(play: menu == .continueWatching)
             ?? (menu == .continueWatching
@@ -7386,7 +7403,7 @@ private struct PosterRailBody: View {
                     eligible: accessibilityProvenance == nil && !serverRow && upcomingCalendar == nil && !item.cwUpNext))
                 // Only the old and new focused cells receive a changed Bool as focus walks the row.
                 .onValueChange(of: isFocused) { focused in
-                    if focused { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(item.catalogIdentity, anchor: .center) } }
+                    if focused { withAnimation(reduceRailMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo(item.catalogIdentity, anchor: .center) } }
                 }
         } else {
             base
@@ -7406,7 +7423,7 @@ private struct PosterRailBody: View {
     private func page(by direction: Int, _ proxy: ScrollViewProxy) {
         let next = max(0, min(items.count - 1, pageIndex + direction * Self.pageStride))
         pageIndex = next
-        withAnimation(.easeOut(duration: 0.28)) {
+        withAnimation(reduceRailMotion ? nil : .easeOut(duration: 0.28)) {
             proxy.scrollTo(items[next].catalogIdentity, anchor: .leading)
         }
     }
@@ -7418,7 +7435,7 @@ private struct PosterRailBody: View {
             // liquid-glass material (redesign) instead of a flat black plate. White chevron for contrast on
             // the warm-dark glass; under Reduce Transparency the primitive stands down to an opaque warm
             // surface, so the control stays legible. Appearance only: the paging action is unchanged.
-            Image(systemName: forward ? "chevron.right" : "chevron.left")
+            Image(systemName: forward ? "chevron.forward" : "chevron.backward")
                 .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 38, height: 60)
@@ -7427,7 +7444,7 @@ private struct PosterRailBody: View {
         .buttonStyle(.plain)
         .padding(.horizontal, Theme.Space.xs)
         .transition(.opacity)
-        .accessibilityLabel(forward ? "Scroll right" : "Scroll left")
+        .accessibilityLabel(forward ? Text("Scroll forward") : Text("Scroll back"))
     }
 }
 
@@ -7726,7 +7743,7 @@ private struct LandscapeArtiOS: View {
                         .frame(maxWidth: geo.size.width * 0.62, maxHeight: geo.size.height * 0.44, alignment: .bottomLeading)
                         .padding(8)
                 } else {
-                    Text(title)
+                    Text(verbatim: title.addonDisplayText)
                         .font(.system(size: 13, weight: .bold)).lineLimit(2)
                         .foregroundStyle(.white).shadow(color: .black.opacity(0.6), radius: 3, y: 1)
                         .padding(8)
@@ -7904,7 +7921,7 @@ private struct CinemaPosterCardBody: View {
                 // portrait crops the poster to the card so non-2:3 add-on posters fill cleanly (F37).
                 Group {
                     if serverTitleOnly || watching?.options.art == .title {
-                        ServerTitleArt(title: displayName, type: type, accent: Theme.Palette.accent,
+                        ServerTitleArt(title: displayName.addonDisplayText, type: type, accent: Theme.Palette.accent,
                                        showTitle: presentation.hidesLabels)
                     } else if presentation.usesInertArtwork {
                         WarmCachedPosterImage(url: nil)
@@ -8014,25 +8031,25 @@ private struct CinemaPosterCardBody: View {
             // shown). The caption (Upcoming Episodes "S2E5 · Jun 30") is a functional date, not a title, so
             // it stays visible even with labels hidden.
             if !presentation.hidesLabels {
-                Text(displayName)
+                Text(verbatim: displayName.addonDisplayText)
                     .font(Theme.Typography.cardTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1).frame(width: cardW, alignment: .leading)
             }
             if let episode = watching?.episodeLabel {
-                Text(episode).font(Theme.Typography.eyebrow)
+                Text(verbatim: episode.addonDisplayText).font(Theme.Typography.eyebrow)
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true).frame(width: cardW, alignment: .leading)
             }
             if !cinemaFacts.isEmpty {
-                Text(cinemaFacts.joined(separator: "  ·  "))
+                Text(verbatim: cinemaFacts.map(\.addonDisplayText).joined(separator: "  ·  "))
                     .font(Theme.Typography.eyebrow)
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .lineLimit(1).frame(width: cardW, alignment: .leading)
             }
             // Optional secondary caption (Upcoming Episodes: "S2E5 · Jun 30"); absent on every other rail.
             if let caption, !cinemaFacts.contains(caption) {
-                Text(caption)
+                Text(verbatim: caption.addonDisplayText)
                     .font(Theme.Typography.eyebrow)
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .lineLimit(1).frame(width: cardW, alignment: .leading)
@@ -8342,7 +8359,7 @@ private struct MacBackAffordance: ViewModifier {
 
     private var backButton: some View {
         Button { dismiss() } label: {
-            Label("Back", systemImage: "chevron.left")
+            Label("Back", systemImage: "chevron.backward")
                 .labelStyle(.titleAndIcon)
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.white)

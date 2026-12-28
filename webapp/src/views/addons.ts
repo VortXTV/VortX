@@ -1,3 +1,5 @@
+import { providerName } from "../lib/homeLayout";
+import { displayText, displayInitial, plainDisplayText, isolateDisplayText } from "../lib/displayText";
 import type { Addon } from "../lib/types";
 import { LIVE_LOCKS_KEY } from "../lib/liveLocks";
 import { mountAddonOrder } from "./addonOrderControls";
@@ -85,13 +87,14 @@ export function renderAddons(host: HTMLElement, addons: Addon[], onChange: Addon
         on the device where you added the playlist.
       </p>
       <form class="addon-form" id="addon-form">
-        <input class="search-input" id="addon-url" type="url" inputmode="url" autocomplete="off"
+        <input class="search-input" id="addon-url" type="url" dir="ltr" inputmode="url" autocomplete="off"
                placeholder="https://your-addon.example/manifest.json" aria-label="Add-on manifest URL" aria-describedby="addon-error" />
         <button class="chip" type="submit"${notice ? " disabled" : ""}>Install</button>
       </form>
       <p class="addon-error" id="addon-error" role="alert"${notice ? "" : " hidden"}>${escapeHtml(notice ?? "")}</p>
       ${!notice && directoryViewer() ? directoryInvitation() : ""}
       ${blocked ? "" : '<section id="addon-order" aria-label="Add-on priority"></section>'}
+      ${rows ? '<h2 class="rail-title">Installed add-ons</h2>' : ""}
       <div class="addon-list">${rows}</div>
     </div>`;
   // Bind the original links to this render's controls without writing them into the page.
@@ -115,29 +118,31 @@ function addonRow(addon: Addon, editable: boolean): string {
   const checked = isReviewedCommunityAddon(addon);
   const hosted = /^https?:\/\/iptv\.vortx\.tv\.?(?::\d+)?\/c\//i.test(transportUrl);
   const logo = checked || hosted ? "" : httpUrl(manifest.logo);
+  const label = isolateDisplayText(providerName(manifest.name)) || "Add-on";
+  const name = escapeHtml(label);
   const art = logo
     ? `<img class="addon-logo" src="${escapeHtml(logo)}" alt="" />`
-    : `<div class="addon-logo addon-logo-empty" aria-hidden="true">${escapeHtml((manifest.name ?? "?").slice(0, 1))}</div>`;
+    : `<div class="addon-logo addon-logo-empty" aria-hidden="true">${escapeHtml(displayInitial(label))}</div>`;
   const types = (manifest.types ?? []).join(", ");
   const isCinemeta = transportUrl === CINEMETA_URL;
   const removeBtn = isCinemeta
     ? `<span class="chip chip-static">Default</span>`
-    : !editable ? "" : `<button class="chip" data-action="remove-addon">Remove</button>`;
+    : !editable ? "" : `<button class="chip" data-action="remove-addon" aria-label="Remove ${name}">Remove</button>`;
   // Add-ons that expose a configuration page (debrid keys, catalog options) get a Configure link that
   // opens it in a new tab. Stremio signals this with manifest.behaviorHints.configurable.
   const configurable = (manifest as { behaviorHints?: { configurable?: boolean } }).behaviorHints?.configurable === true;
   const configureBtn = editable && configurable && !hosted
-    ? `<a class="chip" data-configure-addon href="${escapeHtml(configureUrl(transportUrl))}" target="_blank" rel="noopener noreferrer">Configure</a>`
+    ? `<a class="chip" data-configure-addon aria-label="Configure ${name}" href="${escapeHtml(configureUrl(transportUrl))}" target="_blank" rel="noopener noreferrer">Configure</a>`
     : "";
   return `
     <div class="addon-card">
       ${art}
       <div class="addon-text">
         <div class="addon-name">
-          ${escapeHtml(manifest.name ?? "Add-on")}
-          <span class="addon-health ${checked ? "online" : "checking"}" data-health-url role="status">${checked ? "Manifest checked" : HEALTH_LABEL.checking}</span>
+          <h3>${name}</h3>
+          <span class="addon-health ${checked ? "online" : "checking"}" data-health-url role="status" aria-label="${name} health">${checked ? "Manifest checked" : HEALTH_LABEL.checking}</span>
         </div>
-        <div class="addon-desc">${escapeHtml(manifest.description ?? "")}</div>
+        <div class="addon-desc">${escapeHtml(displayText(manifest.description))}</div>
         ${types ? `<div class="addon-types">${escapeHtml(types)}</div>` : ""}
       </div>
       <span class="addon-actions">${configureBtn}${removeBtn}</span>
@@ -351,7 +356,8 @@ function wireDirectory(host: HTMLElement, isCurrent: () => boolean, busy: () => 
     const now = directoryViewer();
     return now?.id === viewer.id && now.binding === viewer.binding;
   };
-  let items: CommunityListing[] = [];
+  type Listing = CommunityListing & { label: string; summary: string; keywords: string };
+  let items: Listing[] = [];
   let query = "";
   const reset = () => {
     directories.get(host)?.abort();
@@ -366,16 +372,16 @@ function wireDirectory(host: HTMLElement, isCurrent: () => boolean, busy: () => 
   };
   close.addEventListener("click", () => { if (current()) reset(); });
 
-  const review = (item: CommunityListing) => {
+  const review = (item: Listing) => {
     if (!current() || communityExclusions().has(item.transportUrl)) return;
     status.textContent = "Review this community listing";
     body.innerHTML = `<div class="addon-card"><div class="addon-text">
-      <strong>${escapeHtml(item.name)}</strong>
+      <h3>${escapeHtml(item.label)}</h3>
       <p class="addon-intro">Installing sends your IP address and browser details to <bdi>${escapeHtml(item.address)}</bdi>
         to check its manifest. This independent add-on may receive your searches and titles after installation.
         Your installed list can sync to your account.</p>
       <button class="chip" type="button" data-directory="back">Back to results</button>
-      <button class="chip" type="button" data-directory="install">Install add-on</button>
+      <button class="chip" type="button" data-directory="install" aria-label="Install add-on ${escapeHtml(item.label)}">Install add-on</button>
     </div></div>`;
     const back = body.querySelector<HTMLButtonElement>('[data-directory="back"]')!;
     const install = body.querySelector<HTMLButtonElement>('[data-directory="install"]')!;
@@ -406,26 +412,26 @@ function wireDirectory(host: HTMLElement, isCurrent: () => boolean, busy: () => 
   };
 
   const list = () => {
-    body.innerHTML = `<input class="search-input" type="search" autocomplete="off"
+    body.innerHTML = `<input class="search-input" type="search" dir="auto" autocomplete="off"
       aria-label="Search community add-ons" placeholder="Search community add-ons">
       <div class="addon-list"></div>`;
     const search = body.querySelector("input")!;
     const results = body.querySelector<HTMLElement>(".addon-list")!;
     const draw = () => {
       const term = query.trim().toLowerCase();
-      const matches = items.filter(item => (item.name + " " + item.description + " " + item.address).toLowerCase().includes(term));
+      const matches = items.filter(item => item.keywords.includes(term));
       const shown = matches.slice(0, 30);
       const excluded = communityExclusions();
       status.textContent = !shown.length ? "No matching add-ons." : matches.length > shown.length
         ? `Showing 30 of ${matches.length}. Search to narrow the list.` : `${matches.length} results`;
       results.innerHTML = shown.map(item => `<div class="addon-card">
         <div class="addon-text">
-          <div class="addon-name">${escapeHtml(item.name)}</div>
+          <h3>${escapeHtml(item.label)}</h3>
           <div class="addon-types">${escapeHtml(item.address)}</div>
-          <div class="addon-desc">${escapeHtml(item.description)}</div>
+          <div class="addon-desc">${escapeHtml(item.summary)}</div>
         </div>
         ${excluded.has(item.transportUrl) ? '<span class="chip chip-static">Installed or disabled</span>'
-          : '<button class="chip" type="button" data-directory="review">Review</button>'}
+          : `<button class="chip" type="button" data-directory="review" aria-label="Review ${escapeHtml(item.label)}">Review</button>`}
       </div>`).join("");
       results.querySelectorAll(".addon-card").forEach((card, index) => {
         card.querySelector("button")?.addEventListener("click", () => {
@@ -451,7 +457,13 @@ function wireDirectory(host: HTMLElement, isCurrent: () => boolean, busy: () => 
     status.textContent = "Loading community add-ons…";
     const received = await communityListings(request.signal).catch(() => []);
     if (!current() || directories.get(host) !== request) return;
-    items = received;
+    // Index both original spellings and visible labels once for this directory view.
+    items = received.map(item => {
+      const label = providerName(item.name) || "Add-on";
+      const summary = plainDisplayText(item.description);
+      const keywords = [item.name, item.description, item.address, label, summary].join(" ").toLowerCase();
+      return { ...item, label: isolateDisplayText(label), summary: isolateDisplayText(summary), keywords };
+    });
     if (items.length) list();
     else {
       reset();

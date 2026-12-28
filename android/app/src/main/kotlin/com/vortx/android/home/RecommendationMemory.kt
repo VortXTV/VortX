@@ -69,7 +69,7 @@ internal class RecommendationOwner private constructor(
     }
 }
 
-private val movieDatabaseId = Regex("tmdb:(?:(movie|tv|series|show):)?([1-9][0-9]{0,11})")
+private val movieDatabaseId = Regex("(tmdb|tvdb):(?:(movie|tv|series|show):)?([1-9][0-9]{0,11})")
 
 /** Only equivalent public spellings participate in exclusions. Never rewrite the provider's actual route. */
 internal fun MetaItem.recommendationIds(): List<String> {
@@ -77,9 +77,10 @@ internal fun MetaItem.recommendationIds(): List<String> {
     val imdb = com.vortx.android.sources.CanonicalContentIdentity.imdb(id.removePrefix("imdb:"))
     if (imdb != null) return listOf(imdb, "imdb:$imdb")
     val match = movieDatabaseId.matchEntire(id) ?: return listOf(id)
-    val value = match.groupValues[2]
-    val keys = if (type == MediaType.MOVIE) listOf("tmdb:$value", "tmdb:movie:$value")
-        else listOf("tmdb:$value", "tmdb:tv:$value", "tmdb:series:$value", "tmdb:show:$value")
+    val source = match.groupValues[1]
+    val value = match.groupValues[3]
+    val keys = if (type == MediaType.MOVIE) listOf("$source:$value", "$source:movie:$value")
+        else listOf("$source:$value", "$source:tv:$value", "$source:series:$value", "$source:show:$value")
     return if (id in keys) keys else listOf(id)
 }
 

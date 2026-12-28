@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="discover_home_title">Discover shelves</string>
+    <string name="discover_home_hint">Each shelf updates from matching titles in visible Home catalogues. Empty shelves stay saved. Removing a shelf keeps its filters in Discover.</string>
+    <string name="discover_home_empty">Save filters in Discover to add a shelf here. It updates as your visible Home catalogues change.</string>
+    <string name="discover_home_add">Add to Home</string>
+    <string name="discover_home_remove">Remove from Home</string>
+    <string name="discover_show_home">Show on Home</string>
+    <string name="discover_shortcuts">Quick filters</string>
+    <string name="discover_shortcuts_hint">Choose a starting point, then edit the selected filters. These shortcuts work offline and leave the current catalogue in place.</string>
+    <string name="discover_shortcut_light">A light movie</string>
+    <string name="discover_shortcut_finished">Completed series</string>
+    <string name="discover_shortcut_anime">Highly rated anime</string>
+    <string name="discover_shortcut_anthology">A tense anthology</string>
+    <string name="discover_kind">Title type and rating</string>
+    <string name="discover_acclaimed">Highly rated</string>
+    <string name="discover_acclaimed_hint">IMDb rating of 7.5 or higher and at least 1,000 reported votes.</string>
+    <string name="discover_mood">Mood</string>
+    <string name="discover_mood_upbeat">Upbeat</string>
+    <string name="discover_mood_tense">Tense</string>
+    <string name="discover_mood_imaginative">Imaginative</string>
+    <string name="discover_mood_heartfelt">Heartfelt</string>
+    <string name="discover_taste">Likes and dislikes</string>
+    <string name="discover_taste_hint">Select once to include, twice to exclude and again to clear. At least one liked genre must match. Any disliked genre rules out a title.</string>
+    <string name="discover_taste_like">Include %1$s</string>
+    <string name="discover_taste_avoid">Exclude %1$s</string>
+    <string name="discover_taste_edit">Genres and eras</string>
+    <string name="discover_use_interests">Use my genres and eras</string>
+    <string name="discover_anthology">Anthology</string>
+    <string name="discover_why">Why these titles?</string>
+    <string name="discover_why_mood">Genre matches your mood</string>
+    <string name="discover_why_genre">Matches your genre choices</string>
+    <string name="discover_why_year">Matches your selected years</string>
+    <string name="discover_why_words">Matches your word filters</string>
+    <string name="discover_why_votes">Meets your minimum vote count</string>
+    <string name="discover_why_status">Matches the selected series status</string>
+    <string name="discover_why_stage">Matches the selected release stage</string>
+    <string name="discover_why_runtime">Within your duration range</string>
+    <string name="discover_why_seasons">Matches your season count</string>
+    <string name="discover_why_rating">Matches your age rating</string>
+    <string name="discover_share_title">Preview sharing</string>
+    <string name="discover_share_hint">Only the title types and IMDb IDs below will be shared. Choose an app to continue.</string>
+    <string name="discover_share_empty">No eligible public IMDb IDs in these results.</string>
+    <string name="discover_share_open">Choose app</string>
+    <string name="discover_share_failed">No sharing app is available on this device.</string>
+    <string name="discover_share_private">Title previews are available only for public catalogues.</string>
+</resources>

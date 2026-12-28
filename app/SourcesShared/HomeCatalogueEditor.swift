@@ -183,6 +183,7 @@ private struct HomeCatalogueEditor: View {
                     Text(message).font(Theme.Typography.label).foregroundStyle(Theme.Palette.warn)
                 }
                 watchOptions
+                DiscoverHomeEditor(owner: owner)
                 xperience
                 bingeCat
                 catalogueSection
@@ -474,10 +475,10 @@ private struct HomeCatalogueEditor: View {
     @ViewBuilder private func catalogue(_ id: String, siblings: [String]) -> some View {
         if let item = inventory.items[id] {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                Text(item.title).font(Theme.Typography.cardTitle)
-                Text("\(item.addon) · Installed instance \(item.instance)")
+                Text(verbatim: item.title.addonDisplayText).font(Theme.Typography.cardTitle)
+                Text("\(item.addon.addonDisplayText) · Installed instance \(item.instance)")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                controls(id: id, siblings: siblings, title: item.title)
+                controls(id: id, siblings: siblings, title: item.title.addonDisplayText)
                 if item.supportsReleases {
                     HomeRowAppearance(title: item.title, style: layout[style: id]) { style in
                         update { $0[style: id] = style }
@@ -495,13 +496,13 @@ private struct HomeCatalogueEditor: View {
                         if unavailable {
                             Label("Genre unavailable", systemImage: "exclamationmark.triangle")
                         } else if let selected {
-                            Label("Genre · \(selected)", systemImage: "line.3.horizontal.decrease.circle.fill")
+                            Label("Genre · \(selected.addonDisplayText)", systemImage: "line.3.horizontal.decrease.circle.fill")
                         } else {
                             Label("Choose genre", systemImage: "line.3.horizontal.decrease.circle")
                         }
                     }
                     .buttonStyle(ChipButtonStyle(selected: selected != nil))
-                    .accessibilityHint("Filter \(item.title) on Home")
+                    .accessibilityHint("Filter \(item.title.addonDisplayText) on Home")
                 }
                 if item.supportsReleases {
                     let selected = layout.releaseSources.contains(id)
@@ -516,7 +517,7 @@ private struct HomeCatalogueEditor: View {
                         Label("Latest releases", systemImage: selected ? "checkmark.circle.fill" : "circle")
                     }
                     .buttonStyle(ChipButtonStyle(selected: selected))
-                    .accessibilityLabel("Latest releases from \(item.title)")
+                    .accessibilityLabel("Latest releases from \(item.title.addonDisplayText)")
                     .accessibilityValue(selected ? Text("On") : Text("Off"))
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
@@ -652,7 +653,7 @@ private struct HomeRowAppearance: View {
             }
             .buttonStyle(ChipButtonStyle(selected: expanded))
             .focused($header)
-            .accessibilityLabel("Row appearance for \(title)")
+            .accessibilityLabel("Row appearance for \(title.addonDisplayText)")
             .accessibilityValue(expanded ? Text("Expanded") : Text("Collapsed"))
             Text(summary).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             if expanded {
@@ -754,7 +755,7 @@ private struct HomeGenrePicker: View {
             if store.owner == owner, revision == store.revision {
                 let selected = store.layout.genres[row]
                 LazyVStack(alignment: .leading, spacing: Theme.Space.md) {
-                    Text(title).screenTitleStyle()
+                    Text(verbatim: title.addonDisplayText).screenTitleStyle()
                     Text("Choose a genre for this catalogue on Home.").font(Theme.Typography.body)
                     if let selected, source?.url(for: selected) == nil {
                         Text("This genre filter is unavailable. Check the add-on or clear the filter.")
@@ -769,11 +770,11 @@ private struct HomeGenrePicker: View {
                                 let value = options[index]
                                 let chosen = selected?.value.utf8.elementsEqual(value.utf8) == true
                                 Button { apply(value) } label: {
-                                    Label(value, systemImage: chosen ? "checkmark.circle.fill" : "circle")
+                                    Label(value.addonDisplayText, systemImage: chosen ? "checkmark.circle.fill" : "circle")
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .buttonStyle(RowFocusStyle())
-                                .accessibilityLabel(Text(value))
+                                .accessibilityLabel(Text(verbatim: value.addonDisplayText))
                                 .accessibilityAddTraits(chosen ? .isSelected : [])
                             }
                         } else {

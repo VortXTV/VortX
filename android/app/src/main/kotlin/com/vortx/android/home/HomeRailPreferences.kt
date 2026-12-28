@@ -94,7 +94,7 @@ internal object HomeCatalogLayoutPolicy {
     fun presentation(catalog: Catalog, layout: HomeCatalogLayout): HomeCatalogPresentation =
         if (
             layout == HomeCatalogLayout.WALL &&
-            !isHomeWatchRail(catalog.id) && !isHomeReleaseRail(catalog.id) &&
+            !isHomeWatchRail(catalog.id) && !isHomeProjectedShelf(catalog.id) &&
             HomeRail.forCatalog(catalog) == HomeRail.ADDON_CATALOGS
         ) {
             HomeCatalogPresentation.WALL

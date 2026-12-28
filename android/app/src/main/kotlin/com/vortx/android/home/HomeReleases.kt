@@ -1,5 +1,6 @@
 package com.vortx.android.home
 
+import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
@@ -19,7 +20,7 @@ private val numericTitle = Regex("""(tmdb|tvdb|kitsu|anilist|mal|anidb):(?:(movi
 
 internal fun isHomeReleaseRail(id: String) = id == TODAY || id == YESTERDAY
 
-private fun MetaItem.releaseKey(): String? {
+internal fun MetaItem.publicHomeTitleKey(): String? {
     if (inferredEditorialType || serverTitleOnly || preferredEpisode != null || continueWatchingPermit != null ||
         continueWatchingAdmission != null || type != MediaType.MOVIE && type != MediaType.SERIES) return null
     HomeProjection.identity(type.id, id)?.let { return it }
@@ -42,9 +43,13 @@ private fun releaseTime(value: String, zone: ZoneId): Instant? = try {
     }
 } catch (_: DateTimeException) { null }
 
+// Discover and release shelves use the same cached artwork, source permissions and action checks.
+internal typealias HomeProjectedShelf = HomeReleaseDay
+
 internal class HomeReleaseDay(
     val catalog: Catalog,
     private val sources: List<Catalog>,
+    val discoveryOwner: ContinueWatchingOwner? = null,
     private val allowed: (Catalog, MetaItem) -> Boolean,
 ) {
     // Retain the original title and its precise source, including any genre page admission.
@@ -87,7 +92,7 @@ internal fun projectHomeReleases(
             if (index % 64 == 0 && !current()) return unchanged()
             if (item.type.id != catalog.type) continue
             val raw = item.previewRelease ?: continue
-            val key = item.releaseKey() ?: continue
+            val key = item.publicHomeTitleKey() ?: continue
             val time = releaseTime(raw, zone) ?: continue
             if (time < previous || !HomeLayout.validLabel(item.name)) continue
             if (time > now) {

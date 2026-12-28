@@ -22,6 +22,16 @@ class PlayerBrowsePresentationTest {
     private val group = CollectionClient.MovieCollection(1, "Films", movies.take(5), movies[2].id)
     private val rows = PlayerBrowseRows(empty, group.parts, movies.drop(5), group.currentPartId)
 
+    @Test fun mirroredRowsMoveByScreenDirectionWithoutChangingVerticalNavigationOrIds() {
+        val next = rows.initial()!!
+        assertEquals(movies[4].id, rows.move(next, -1, 0, null, rtl = true)?.id)
+        assertEquals(movies[2].id, rows.move(next, 1, 0, null, rtl = true)?.id)
+        assertEquals(movies[4].id, rows.move(next, 1, 0, null)?.id)
+        assertEquals(rows.move(next, 0, 1, null), rows.move(next, 0, 1, null, rtl = true))
+        val last = next.copy(id = movies[4].id)
+        assertEquals(last, rows.move(last, -1, 0, null, rtl = true))
+    }
+
     @Test fun returningFromRelatedDefaultsToNextFilmInsteadOfJumpingBackToTheFirst() {
         val next = rows.initial()!!
         val related = rows.move(next, 0, 1, null)

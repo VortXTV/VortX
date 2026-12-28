@@ -152,3 +152,57 @@ test("movie and series draws exclude live or scheduled titles, whether the flag 
     }
   }
 });
+
+test("moods and taste presets use exact stated genres, season completion and exclusion evidence", () => {
+  const title = { ...show, genres: ["Family", "Animation", "Anthology", "Anime"], status: "Ended" };
+  const rules = { mood: "Upbeat", anime: "include", anthology: "include", likes: "Family, Comedy", dislikes: "Crime", status: "Ended" };
+  assert.ok(admits(rules, title));
+  for (const changes of [{ status: "Canceled" }, { status: undefined }, { genres: ["Family", "Anime"] },
+    { genres: ["Family", "Anthology", "Anime series"] }, { genres: [...title.genres, "Crime"] }])
+    assert.equal(admits(rules, { ...title, ...changes }), false);
+  for (const rule of [{ anime: "exclude" }, { dislikes: "History" }, { anthology: "exclude" }])
+    assert.equal(admits(rule, { ...title, genres: [] }), false);
+  assert.equal(admits({ anime: "exclude" }, { ...title, genres: ["Animation"] }), true);
+  for (const [mood, genre] of [["Tense", "Mystery"], ["Heartfelt", "Romance"], ["Imaginative", "Science Fiction"]]) {
+    assert.ok(admits({ mood }, { ...title, genres: [genre] }));
+    assert.equal(admits({ mood }, { ...title, genres: [genre + " anthology"] }), false);
+  }
+  for (const rule of [{ mood: "missing" }, { anime: "yes" }, { anthology: "no" }, { likes: "bad,,set" }])
+    assert.ok(compile(rule).error);
+});
+
+test("offline shortcuts produce editable constraints or refuse an unsupported phrase, with no inferred facts", async () => {
+  const { shortcutFilters, matchReason } = await import("./discoverFilters.ts");
+  const shortcut = shortcutFilters("acclaimed completed series without anime", "series");
+  assert.deepEqual(shortcut, { minRating: "7.5", minVotes: "1000", status: "Ended", anime: "exclude" });
+  const applied = compile(shortcut, "series");
+  const title = { ...show, status: "Ended", imdbRating: "7.5", vote_count: 1000 };
+  assert.ok(applied.matches(discoverFacts(title)));
+  assert.match(matchReason(applied.values, discoverFacts(title)), /Ended|7\.5/);
+  for (const bad of [{ imdbRating: "7.4" }, { vote_count: 999 }, { vote_count: undefined }, { genres: ["Anime"] }])
+    assert.equal(applied.matches(discoverFacts({ ...title, ...bad })), false);
+  assert.deepEqual(shortcutFilters("something funny under 90 minutes", "movie"), { mood: "Upbeat", maxMinutes: "89" });
+  assert.equal(shortcutFilters("completed series", "movie"), null);
+  assert.equal(shortcutFilters("funny or secret mystery", "movie"), null);
+  assert.equal(shortcutFilters("acclaimed by a friend", "movie"), null);
+});
+
+test("a contradictory IMDb alias cannot supply an acclaim score", () => {
+  assert.equal(admits({ minRating: "7.5" }, { ...film, imdb_rating: "6.8" }), false);
+  assert.equal(admits({ minRating: "7.5" }, { ...film, imdbScore: "unrated" }), false);
+  assert.ok(admits({ minRating: "7.5" }, { ...film, imdb_rating: 7.9 }));
+});
+
+test("catalog keyword tags match exactly without changing legacy phrase searches or inferring a missing exclusion", () => {
+  const tags = { ...film, keywords: ["Time travel", { name: "Space Opera" }], links: [{ category: "Keyword", name: "Near future" }] };
+  for (const keywordIn of ["TIME TRAVEL", "space  opera", "near future", "rain, time travel"]) {
+    assert.ok(admits({ keywordIn, keywordOut: "Crime" }, tags));
+  }
+  assert.equal(admits({ keywordIn: "time" }, tags), false);
+  assert.equal(admits({ keywordOut: "space opera" }, tags), false);
+  assert.equal(admits({ keywordOut: "crime" }, film), false);
+  assert.equal(admits({ keywordIn: "secret" }, film), false);
+  assert.equal(admits({ all: "time travel" }, tags), false);
+  for (const keywords of [["https://never.invalid/secret"], [{ name: "token=secret" }], [4], [null]])
+    assert.equal(admits({ keywordOut: "drama" }, { ...film, keywords }), false);
+});

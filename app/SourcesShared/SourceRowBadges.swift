@@ -371,7 +371,9 @@ struct SourceBadgeLines: View {
         ForEach(pieces.indices, id: \.self) { index in
             switch pieces[index] {
             case .badge(let badge): SourceBadgeItem(badge: badge, palette: palette)
-            case .addon(let name): SourceRowBadge(text: name.uppercased()).lineLimit(1)
+            case .addon(let name):
+                let label = name.addonDisplayText
+                SourceRowBadge(text: label.uppercased(), spoken: label).lineLimit(1)
             case .release(let release): SourceRowBadge(text: release.uppercased(), spoken: release)
             case .torrent: SourceRowBadge(text: "TORRENT")
             case .keep(let text):

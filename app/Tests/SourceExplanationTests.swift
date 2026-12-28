@@ -33,6 +33,12 @@ struct SourceBadgeVisit: Equatable {
 struct PlaybackMeta {
     var libraryId: String
     var videoId: String
+    var type: String = "series"
+    var season: Int? = 1, episode: Int? = 1
+}
+@MainActor final class EpisodeReminderCenter {
+    static let shared = EpisodeReminderCenter()
+    var qualityConsent: UUID? = UUID()
 }
 private func prefs(order: Bool = false) -> StreamRanking.WorkerPreferences {
     let source = SourcePreferences.Snapshot(useAddonOrder: order, typeOrder: SourceType.allCases,
@@ -117,9 +123,10 @@ private func prefs(order: Bool = false) -> StreamRanking.WorkerPreferences {
         let player = SourceExplanations.player(stream: a, group: "first", meta: nil, audio: "en", viewer: .current)
         expect(player().contains("Selected audio") && !player().contains("Top pick"), "player panel explains its own audio ordering without asserting a Watch decision")
         try observations(a, b, row(a.name!, header: "two"))
+        measuredReleases(a, b)
         TouchObservationHost().exercise(a, "touch")
         TVObservationHost().exercise(a, "tv")
-        let menu = SourceExplanations.player(stream: a, group: "one", meta: PlaybackMeta(libraryId: "tv", videoId: "episode"),
+        let menu = SourceExplanations.player(stream: a, group: "one", meta: PlaybackMeta(libraryId: "tt7654321", videoId: "tt7654321:1:1"),
                                               audio: "en", viewer: .current)
         expect(menu().contains("Playback was interrupted") && menu().contains("Audio seen at start"),
                "a matching menu reads the exact source's latest observation")
@@ -130,6 +137,51 @@ private func prefs(order: Bool = false) -> StreamRanking.WorkerPreferences {
         let restricted = locked.caption(index.groups[0].rows[1], available: true, confirmed: true, meta: nil)
         expect(locked.recommendation(a) == nil && !restricted.contains("Top pick") && !restricted.contains("Preferred")
                && !restricted.contains("cache"), "a missing visit cannot reveal personalized labels")
+    }
+
+    static func measuredReleases(_ a: CoreStream, _ b: CoreStream) {
+        typealias Notes = SourcePlaybackNotes
+        let notes = Notes()
+        let viewer = Notes.Viewer.current!
+        let meta = PlaybackMeta(libraryId: "tt1234567", videoId: "tt1234567:1:1")
+        let now = Date()
+        let consent = UUID(), registry = UUID()
+        func result(_ id: String = "tt1234567:1:1", type: String = "series", permission: UUID? = consent,
+                    generation: UUID? = registry, elapsed: TimeInterval = 0) -> Notes.Quality? {
+            notes.firstQuality(viewer: viewer, type: type, titleID: "tt1234567", videoID: id, consent: permission,
+                               registry: generation, now: now.addingTimeInterval(elapsed))
+        }
+        func start(_ row: CoreStream, _ width: Int, _ height: Int, permission: UUID? = consent) {
+            notes.record(.started(audio: true, captions: false), viewer: viewer, meta: meta, group: "one", stream: row,
+                         measurement: .init(width: width, height: height, consent: permission, registry: registry), now: now)
+        }
+        var disputed = meta
+        disputed.episode = 2
+        notes.record(.started(audio: true, captions: false), viewer: viewer, meta: disputed, group: "one", stream: a,
+                     measurement: .init(width: 3840, height: 2160, consent: consent, registry: registry), now: now)
+        expect(result() == nil, "player coordinates must agree with the claimed episode ID")
+        start(b, 0, 0)
+        expect(result() == nil, "a 2160p label is not measured video")
+        start(b, 3840, 2160, permission: nil)
+        expect(result() == nil, "a start without consent cannot be revived")
+        start(a, 1280, 720)
+        expect(result() == .hd, "actual HD from an exact accepted start")
+        expect(notes.qualityDeadlines == [now.addingTimeInterval(86_400)], "an open badge retires at the measured start deadline")
+        expect(result("different") == nil && result(type: "movie") == nil, "separate episodes and media types")
+        expect(result(permission: nil) == nil && result(permission: UUID()) == nil &&
+               result(generation: UUID()) == nil && result(generation: nil) == nil, "consent and installation retirement")
+        expect(result(elapsed: 86_400) == nil && result(elapsed: -1) == nil, "never stale or future evidence")
+        start(b, 3840, 2160)
+        expect(result() == .ultraHD, "a verified 4K start supersedes HD")
+        notes.record(.interrupted, viewer: viewer, meta: meta, group: "one", stream: b, now: now)
+        expect(result() == .hd, "a failed route loses only its own quality signal")
+        notes.record(.mismatch, viewer: viewer, meta: meta, group: "one", stream: a, now: now)
+        expect(result() == nil && notes.qualityDeadlines.isEmpty, "no valid route remains")
+        start(a, 720, 480)
+        expect(result() == nil, "SD never earns HD")
+        start(a, 1920, 1080)
+        CredentialScopeRegistry.shared.generation += 1
+        expect(result() == nil, "retired viewer loses visible evidence immediately")
     }
 
     static func observations(_ a: CoreStream, _ b: CoreStream, _ variant: CoreStream) throws {

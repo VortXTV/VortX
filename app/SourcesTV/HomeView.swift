@@ -791,7 +791,7 @@ struct HomeView: View {
                                        resumeHoardTask = nil
                                        homeSurpriseRoute = route
                                    })
-                            .accessibilityLabel(Text(item.name))
+                            .accessibilityLabel(Text(verbatim: item.name.addonDisplayText))
                             .accessibilityHint("Opens details")
                     }
                 }
@@ -1130,8 +1130,8 @@ struct RailHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let eyebrow { Text(eyebrow).eyebrowStyle() }
-            Text(title).sectionTitleStyle()
+            if let eyebrow { Text(verbatim: eyebrow.addonDisplayText).eyebrowStyle() }
+            Text(verbatim: title.addonDisplayText).sectionTitleStyle()
         }
         .padding(.horizontal, Theme.Space.screenEdge)
     }
@@ -1146,8 +1146,8 @@ struct GroupHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let eyebrow { Text(eyebrow).eyebrowStyle(Theme.Palette.accent) }
-            Text(title).screenTitleStyle()
+            if let eyebrow { Text(verbatim: eyebrow.addonDisplayText).eyebrowStyle(Theme.Palette.accent) }
+            Text(verbatim: title.addonDisplayText).screenTitleStyle()
             Rectangle()
                 .fill(Theme.Palette.accent)
                 .frame(width: 64, height: 4)
@@ -1301,14 +1301,14 @@ struct CoreContinueWatchingRow: View {
                             .accessibilityElement(children: .combine)
                             .accessibilityLabel(
                                 intent?.source.isPrivate != true && traktSessionID == nil
-                                    ? item.name
-                                    : "\(item.name), From \(intent?.source.label ?? "Trakt")"
+                                    ? item.name.addonDisplayText
+                                    : "\(item.name.addonDisplayText), From \(intent?.source.label ?? "Trakt")"
                             )
                             .accessibilityValue(watching.value(displayProgress[item.id] ?? item.progress))
                             .accessibilityHint(watching.hint(play: play != nil))
                             .accessibilityAction(named: Text("Details")) { openCardDetails(item) }
                         if let caption = captions[item.id] {
-                            Text(caption).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                            Text(verbatim: caption.addonDisplayText).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         }
                         }
                     }

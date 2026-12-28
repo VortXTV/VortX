@@ -78,10 +78,10 @@ struct DownloadQualityPickerView: View {
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Choose a download")
+                Text("Choose a download").accessibilityAddTraits(.isHeader)
                     .font(Theme.Typography.sectionTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
-                Text(request.subtitle ?? request.meta.name)
+                Text(verbatim: (request.subtitle ?? request.meta.name).addonDisplayText)
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .lineLimit(1)
@@ -111,7 +111,7 @@ struct DownloadQualityPickerView: View {
                     .foregroundStyle(Theme.Palette.accent)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: Theme.Space.xs) {
-                        Text(stream.name ?? String(localized: "Source"))
+                        Text(verbatim: stream.name?.addonDisplayText ?? String(localized: "Source"))
                             .font(Theme.Typography.cardTitle)
                             .foregroundStyle(Theme.Palette.textPrimary)
                             .lineLimit(2)

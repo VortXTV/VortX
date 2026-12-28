@@ -201,7 +201,7 @@ private struct HomeGenrePage: View {
             } else if grid {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Space.md) {
-                        Text(title).screenTitleStyle()
+                        Text(verbatim: title.addonDisplayText).screenTitleStyle()
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: min(cardWidth, 240), maximum: 360))], spacing: Theme.Space.md) {
                             ForEach(cards, id: \.catalogIdentity) { item in card(item) }
                         }
@@ -222,7 +222,7 @@ private struct HomeGenrePage: View {
                             .font(Theme.Typography.cardTitle)
                     }
                     .buttonStyle(ChipButtonStyle())
-                    .accessibilityLabel("Open \(title)")
+                    .accessibilityLabel("Open \(title.addonDisplayText)")
                     #if os(macOS)
                     .modifier(HomeGenreTarget(row: visit.row, item: HomeGenreKeyboard.header(visit.row)))
                     .preference(key: HomeGenreKeyboard.self, value: [
@@ -333,10 +333,10 @@ private struct HomeGenrePage: View {
                 Image(systemName: item.type == "series" ? "tv" : "film")
                     .foregroundStyle(Theme.Palette.accent).accessibilityHidden(true)
                     .opacity(!LiveTypes.contains(item.type) && watchHistory.dims(item) ? 0.62 : 1)
-                Text(item.name).font(Theme.Typography.cardTitle).lineLimit(3)
-                if let year = item.releaseInfo { Text(year).font(Theme.Typography.label) }
+                Text(verbatim: item.name.addonDisplayText).font(Theme.Typography.cardTitle).lineLimit(3)
+                if let year = item.releaseInfo { Text(verbatim: year.addonDisplayText).font(Theme.Typography.label) }
                 if let genres = item.genres, !genres.isEmpty {
-                    Text(genres.prefix(2).joined(separator: " · ")).font(Theme.Typography.label)
+                    Text(verbatim: genres.prefix(2).map(\.addonDisplayText).joined(separator: " · ")).font(Theme.Typography.label)
                         .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
                 }
             }
@@ -345,7 +345,7 @@ private struct HomeGenrePage: View {
             .padding(Theme.Space.md).vortxSettingsCard()
         }
         .buttonStyle(RowFocusStyle())
-        .accessibilityLabel(Text(item.name))
+        .accessibilityLabel(Text(verbatim: item.name.addonDisplayText))
         .posterTitleMenu(type: item.type, id: item.id, title: item.name)
         .posterTrailerWhile { visit.current }
     }

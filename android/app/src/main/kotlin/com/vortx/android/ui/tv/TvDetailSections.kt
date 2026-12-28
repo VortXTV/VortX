@@ -63,6 +63,8 @@ import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.person.CastMember
 import com.vortx.android.person.PersonSeed
+import com.vortx.android.ui.displayLabel
+import com.vortx.android.ui.forSpeech
 import com.vortx.android.ui.screens.PersonScreen
 import com.vortx.android.ui.screens.spoilerVeiled
 import com.vortx.android.ui.theme.VortXIcons
@@ -537,13 +539,13 @@ private fun TvEpisodeCard(
                         style = VortXTheme.type.label.copy(color = colors.textPrimary),
                     )
                     Text(
-                        text = if (titleHidden) stringResource(R.string.episode_find_hidden) else episode.title,
+                        text = if (titleHidden) stringResource(R.string.episode_find_hidden) else episode.title.displayLabel(),
                         style = VortXTheme.type.body.copy(fontWeight = FontWeight.SemiBold),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(top = 2.dp),
                     )
-                    val summary = if (veiled) "Select to reveal" else episode.overview
+                    val summary = if (veiled) "Select to reveal" else episode.overview?.displayLabel(multiline = true)
                     summary?.takeIf { it.isNotBlank() }?.let {
                         Text(
                             text = it,
@@ -648,27 +650,27 @@ internal fun TvCastTile(member: CastMember, onTap: (() -> Unit)?) {
             ) {
                 if (member.profileUrl.isNullOrBlank()) {
                     Text(
-                        text = castInitials(member.name),
+                        text = castInitials(member.name.displayLabel().forSpeech()),
                         style = VortXTheme.type.sectionTitle.copy(color = colors.textTertiary),
                     )
                 } else {
                     AsyncImage(
                         model = member.profileUrl,
-                        contentDescription = member.name,
+                        contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
             }
             Text(
-                text = member.name,
+                text = member.name.displayLabel(),
                 style = VortXTheme.type.label.copy(fontWeight = FontWeight.SemiBold),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             member.character?.takeIf { it.isNotBlank() }?.let {
                 Text(
-                    text = it,
+                    text = it.displayLabel(),
                     style = VortXTheme.type.eyebrow.copy(color = colors.textTertiary),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -712,7 +714,7 @@ private fun TvCreditLine(role: String, names: List<String>) {
             style = VortXTheme.type.label.copy(color = colors.textTertiary, fontWeight = FontWeight.SemiBold),
         )
         Text(
-            text = names.joinToString(", "),
+            text = names.joinToString(", ") { it.displayLabel() },
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,

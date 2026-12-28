@@ -47,6 +47,6 @@ cat > "$out/filmOrders.json" <<'JSON'
 [{"name":"Example","films":[{"imdb":"tt9000021","tmdb":992,"title":"First","year":2010,"story":1},{"imdb":"tt9000022","tmdb":993,"title":"Second","year":2011,"story":2}]}]
 JSON
 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 "$out/Models.swift" \
-    "$s"/{HomeCatalogueLayout,HomeWatching,PortableWatchHistory,ProfileAddonPreferences,HomeProjection,HomeReleases,FilmWatchOrders}.swift \
+    "$s"/{AddonDisplayText,HomeCatalogueLayout,HomeWatching,PortableWatchHistory,ProfileAddonPreferences,HomeProjection,HomeReleases,FilmWatchOrders}.swift \
     "$out/Access.swift" "$s/CastMatches.swift" app/Tests/{CastMatchesTests,CastMatchAdmissionTests}.swift -o "$out/check"
 "$out/check"

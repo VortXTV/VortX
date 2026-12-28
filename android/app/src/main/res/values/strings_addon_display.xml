@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addon_unnamed">Add-on</string>
+    <string name="addon_search_label">Search add-ons</string>
+    <string name="addon_manifest_label">Manifest URL</string>
+    <string name="addon_action_named">%1$s · %2$s</string>
+    <string name="addon_open_pairing">Open pairing in browser</string>
+    <string name="addon_open_configuration">Open settings in browser</string>
+    <string name="addon_browser_failed">Couldn’t open the page. Try scanning the code with a phone.</string>
+    <string name="addon_pairing_invalid">This pairing link is unavailable. Start a new pairing session.</string>
+    <string name="addon_qr_unavailable">The QR code is unavailable.</string>
+    <string name="addon_pairing_qr">Add-on pairing QR code</string>
+    <string name="addon_pairing_help">Scan with your phone or open the pairing page on this device. Paste an add-on manifest URL there to install it here and sync it to your account.</string>
+    <string name="addon_configuration_help">Scan with your phone or open settings on this device. Use Install by QR to add the configured link.</string>
+    <string name="addon_turn_on_label">Turn on %1$s</string>
+    <string name="addon_turn_off_label">Turn off %1$s</string>
+    <string name="addon_remove_label">Remove %1$s</string>
+    <string name="addon_reorder_label">Reorder %1$s</string>
+    <string name="addon_show_sources">Show sources from %1$s</string>
+    <string name="addon_expand_sources">Expand sources from %1$s</string>
+    <string name="addon_collapse_sources">Collapse sources from %1$s</string>
+    <string name="addon_configure_failed">Couldn’t open add-on settings. Check that the add-on is still installed and a browser is available.</string>
+    <string name="addon_back">Back</string>
+    <string name="addon_pairing_owner">Return to Add-ons and start pairing from a profile that manages its own add-ons.</string>
+    <string name="addon_pairing_start">Starting pairing…</string>
+    <string name="addon_pairing_start_failed">Couldn’t start pairing. Check your connection and try again.</string>
+    <string name="addon_pairing_ended">Pairing ended.</string>
+    <string name="addon_pairing_installed">Installed</string>
+    <string name="addon_pairing_failed">Failed</string>
+    <string name="addon_configuration_qr">Add-on settings QR code</string>
+    <string name="addon_action_done">Done</string>
+    <string name="addon_reorder">Reorder</string>
+    <string name="addon_reorder_title">Reorder add-ons</string>
+    <string name="addon_move_up">Move up</string>
+    <string name="addon_move_down">Move down</string>
+    <string name="addon_install">Install</string>
+    <string name="addon_installing">Installing…</string>
+    <string name="addon_change_url">Change URL</string>
+</resources>

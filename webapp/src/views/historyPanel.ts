@@ -1,3 +1,4 @@
+import { displayText } from "../lib/displayText";
 import { mountHistoryStats, statsMount } from "./historyStats";
 import { openWatchHistory } from "../lib/store";
 import { historyByteLimit, historyFile, type HistoryEntry } from "../lib/watchHistoryFile";
@@ -120,7 +121,7 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
       const li = document.createElement("li");
       const episode = row.metaId === row.videoId ? "" : " · " + row.videoId.slice(row.metaId.length + 1);
       const progress = row.watched ? "Watched" : Math.floor(row.offsetMs / 60000) + " min in";
-      li.textContent = row.title + episode + " · " + row.watchedAt.slice(0, 10) + " · " + progress;
+      li.textContent = displayText(row.title) + episode + " · " + row.watchedAt.slice(0, 10) + " · " + progress;
       list.appendChild(li);
     }
     get("previous").disabled = !page;

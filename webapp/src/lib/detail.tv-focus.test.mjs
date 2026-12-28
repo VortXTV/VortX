@@ -586,7 +586,7 @@ test("top three keeps duplicate installations and split sections independent, in
   const a = titled("first", titles), b = titled("second", titles);
   for (const group of [a, b]) {
     group.transportUrl = "https://private.invalid/secret";
-    group.addonName = "Studio & Co";
+    group.addonName = group === a ? "Studio & Co" : "Studio &amp; Co";
   }
   const host = await overlay({ streams: async () => [a, b] });
   try {
@@ -1605,5 +1605,56 @@ test("series shuffle rejects raw episode vetoes without losing the provider's ma
     await press(host, '.episode[data-video-id="opaque-pick-3"]');
     assert.deepEqual(requests, ["opaque-pick-3"]);
     assert.deepEqual(f.played, []);
+  } finally { cleanUp(host); }
+});
+
+test("Detail headings, source badges and speech agree without changing the selected stream", async () => {
+  const stream = { url: "https://media.invalid/one?x=1&amp;y=2", name: "Night &amp;amp; Day 1080p",
+    description: "Caf&eacute;&#10;A &lt;button&gt; \u202eB" };
+  const host = await overlay({ streams: async () => [{ transportUrl: "one", addonName: "Rock &amp; Roll", streams: [stream] }] });
+  globalThis.tvFocusFixture.meta = async id => ({ ...movie(id), name: "Wind &amp; Rain",
+    logo: "https://image.invalid/logo.png", description: "Snow &amp; Sun", genres: ["Rock &amp; Roll"] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    assert.equal(host.querySelector("h1 img")?.getAttribute("alt"), "Wind & Rain");
+    assert.equal(document.title, "Wind & Rain · VortX");
+    assert.equal(host.querySelector(".desc").textContent, "Snow & Sun");
+    assert.match(host.querySelector(".meta-facts").textContent, /Rock & Roll/);
+    await press(host, '[data-action="toggle-sources"]');
+    assert.deepEqual(focused(host), { action: "toggle-sources" });
+    const row = host.querySelector('[data-action="play-stream"]');
+    assert.equal(row.querySelector(".badge").textContent, "ROCK & ROLL");
+    assert.equal(row.querySelector(".stream-name").textContent, "Night & Day 1080p");
+    assert.equal(row.querySelector(".stream-desc").textContent, "Café\nA <button> B");
+    assert.equal(row.querySelector("button"), null);
+    assert.match(row.getAttribute("aria-label"), /Rock & Roll.*Night & Day 1080p.*Café A <button> B/);
+    await press(host, '[data-action="play-stream"]');
+    assert.deepEqual(globalThis.tvFocusFixture.played, [stream.url]);
+    assert.equal(stream.name, "Night &amp;amp; Day 1080p");
+  } finally { cleanUp(host); }
+});
+
+test("mixed-direction source speech omits unsupported claims before isolating numbers", async () => {
+  const stream = { url: "https://media.invalid/one", name: "Night 1080p", description: "العربية seeders&#58; 12" };
+  const host = await overlay({ streams: async () => [{ transportUrl: "one", addonName: "Local", streams: [stream] }] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    const row = host.querySelector('[data-action="play-stream"]');
+    assert.match(row.querySelector(".stream-desc").textContent, /12/);
+    assert.match(row.getAttribute("aria-label"), /العربية/);
+    assert.doesNotMatch(row.getAttribute("aria-label"), /seeders|12/i);
+  } finally { cleanUp(host); }
+});
+
+test("source pagination rejects unsafe names before and after decoding", async () => {
+  const source = titled("one", Array.from({ length: 45 }, (_, i) => "Film " + i + " 1080p"));
+  source.addonName = "token&equals;synthetic";
+  const host = await overlay({ streams: async () => [source] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    assert.equal(host.querySelector('[data-action="source-more"]').textContent, "Show more from this add-on");
+    assert.doesNotMatch(host.querySelector(".stream").getAttribute("aria-label"), /synthetic/);
   } finally { cleanUp(host); }
 });

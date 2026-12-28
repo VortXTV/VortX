@@ -1,5 +1,6 @@
 import { supportsResource, type CatalogRef } from "../lib/addon";
 import { escapeHtml as html } from "../lib/dom";
+import { displayText, plainDisplayText } from "../lib/displayText";
 import { familySource, recommendationIndex } from "../lib/familyPicker";
 import { hiddenRecommendations } from "../lib/hiddenRecommendations";
 import { openHomeChoices, openHomeViewer, pickKey } from "../lib/homeChoices";
@@ -91,7 +92,12 @@ function edit(panel: HTMLElement, access: SearchAccess, pages: Page[], close: (f
   const picks = hidden?.read(), profile = viewer?.current();
   if (!hidden || !home || !viewer || !picks || !profile) return;
   const { refs, labels, query, owner, dedicated } = access;
-  const safe = exportGuard(access.installed);
+  const publishable = exportGuard(access.installed);
+  const safe = (raw: string) => {
+    if (!publishable(raw)) return false;
+    const label = plainDisplayText(raw);
+    return !!label.trim() && (label === raw || publishable(label));
+  };
   const excluded = new Set([...picks.entries.map(entry => entry.key), ...home.choices.dismissed]);
   const eligible = (ref: CatalogRef) => recommendationVisible(ref, viewer) &&
     familySource(ref.addon.manifest) && familySource(ref.def);
@@ -136,7 +142,7 @@ function edit(panel: HTMLElement, access: SearchAccess, pages: Page[], close: (f
 
   panel.innerHTML = `
     <div class="search-local-bar">
-      <label>Title or alternate name<input id="search-alternate" type="text" autocomplete="off" maxlength="180"
+      <label>Title or alternate name<input id="search-alternate" type="text" dir="auto" autocomplete="off" maxlength="180"
         aria-describedby="search-scope" aria-controls="search-hits" /></label>
       ${command("reset", "Reset")}${command("close", "Close")}
     </div>
@@ -163,7 +169,7 @@ function edit(panel: HTMLElement, access: SearchAccess, pages: Page[], close: (f
 
   function summary(hit: Hit, needle: string, position: number) {
     const parts = [hit.type === "Movies" ? "Movie" : "Series", hit.year || "Year unknown",
-      hit.region.join(", ") || "Region unknown", ...hit.versions];
+      hit.region.map(displayText).join(", ") || "Region unknown", ...hit.versions.map(displayText)];
     if (hit.evidence.has("video") || hit.evidence.has("edition/cutid") || hit.evidence.has("edition/editionid"))
       parts.push("Result " + position);
     if (hit.type === "Series") {
@@ -176,8 +182,8 @@ function edit(panel: HTMLElement, access: SearchAccess, pages: Page[], close: (f
     }
     const alias = hit.aliases.find(value => needle && foldTitle(value).includes(needle)) ?? hit.aliases[0];
     const provider = hit.source === -1 ? "Library" : labels[hit.source];
-    return `<strong>${html(hit.item.name)}</strong>
-      ${alias ? `<span>Also known as ${html(alias)}</span>` : ""}
+    return `<strong>${html(displayText(hit.item.name))}</strong>
+      ${alias ? `<span>Also known as ${html(displayText(alias))}</span>` : ""}
       <span>${html(parts.join(" · "))}</span><span>${html(provider)}</span>`;
   }
 
@@ -210,17 +216,17 @@ function edit(panel: HTMLElement, access: SearchAccess, pages: Page[], close: (f
       const known = pool.some(hit => values(hit, key).length) || selected.has(key);
       if (!known && key === "season") return "";
       return `<button type="button" class="chip" data-facet="${key}" aria-expanded="${active === key}"
-        aria-controls="search-options"${known ? "" : " disabled"}>${facets[key]} · ${html(selected.get(key) ?? (known ? "Any" : "Unknown"))}</button>`;
+        aria-controls="search-options"${known ? "" : " disabled"}>${facets[key]} · ${html(displayText(selected.get(key)) || (known ? "Any" : "Unknown"))}</button>`;
     }).join("");
     offered = active ? ["", ...available] : [];
     choices.setAttribute("aria-label", active ? facets[active] : "Filter options");
     choices.innerHTML = offered.map((value, index) =>
-      `<button type="button" class="chip" data-pick="${index}" aria-pressed="${value === (selected.get(active!) ?? "")}">${html(value || "Any")}</button>`
+      `<button type="button" class="chip" data-pick="${index}" aria-pressed="${value === (selected.get(active!) ?? "")}">${html(displayText(value) || "Any")}</button>`
     ).join("");
     const text = input.value.trim() || query;
     suggestion = !person && !pool.some(hit => hit.titles.includes(local)) ? nearbyPerson(text, people()) ?? "" : "";
-    hints.innerHTML = (person ? command("person", "Remove person · " + person) :
-      suggestion ? command("person", "Show titles with " + suggestion + "?") : "") +
+    hints.innerHTML = (person ? command("person", "Remove person · " + displayText(person)) :
+      suggestion ? command("person", "Show titles with " + displayText(suggestion) + "?") : "") +
       (!needle && originalQuery && pool.some(hit => hit.aliases.some(value => foldTitle(value).includes(originalQuery)))
         ? command("alias", "Match alternate names for “" + query + "”") : "");
     matches = pool.filter(hit => (!input.value.trim() || !!needle && hit.titles.some(name => name.includes(needle))) &&

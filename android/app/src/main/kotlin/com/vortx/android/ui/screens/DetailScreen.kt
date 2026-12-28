@@ -7,6 +7,7 @@ import com.vortx.android.ui.details.RelatedPages
 import com.vortx.android.ui.details.detailMoney
 import com.vortx.android.ui.details.readingScores
 import com.vortx.android.ui.details.rememberDetailPage
+import androidx.compose.ui.semantics.heading
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.LiveBackupButton
 import com.vortx.android.iptv.LiveBackupMenu
@@ -102,6 +103,7 @@ import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.TraktCommentActions
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
+import com.vortx.android.ui.components.leadingScrim
 import com.vortx.android.ui.components.rememberTorrentLabels
 import com.vortx.android.sources.ShortlistPick
 import com.vortx.android.ui.components.PlayedTracks
@@ -182,6 +184,8 @@ import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.sources.SourceSettingsRevision
 import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.displayLabel
+import com.vortx.android.ui.forSpeech
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
 import com.vortx.android.ui.randompick.rememberPrivateEpisodePick
 import com.vortx.android.ui.components.Chip
@@ -1185,7 +1189,7 @@ fun DetailScreen(
                             Column(Modifier.padding(horizontal = VortXTheme.spacing.edge),
                                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                                 synopsis?.let {
-                                    Text(text = it, style = VortXTheme.type.body, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                                    Text(text = it.displayLabel(multiline = true), style = VortXTheme.type.body, maxLines = 4, overflow = TextOverflow.Ellipsis)
                                 }
                                 DetailReadingControl(page, m.data, false, synopsis, heroRatings, money, castMembers, navigation,
                                     visibleEpisodes = {
@@ -1586,7 +1590,7 @@ private fun DetailSkeleton(title: String) {
             modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         ) {
-            Text(text = title, style = VortXTheme.type.screenTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(text = title.displayLabel(), style = VortXTheme.type.screenTitle, modifier = Modifier.semantics { heading() }, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Box(modifier = Modifier.fillMaxWidth(0.4f).heightIn(min = 16.dp, max = 16.dp).clip(VortXShapes.chip).shimmer())
             Box(modifier = Modifier.width(140.dp).heightIn(min = 48.dp, max = 48.dp).clip(VortXShapes.control).shimmer())
         }
@@ -1674,10 +1678,7 @@ private fun Backdrop(m: MetaDetail, imdb: Double?, original: String?) {
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
-                        Brush.horizontalGradient(
-                            0f to Color.Black.copy(alpha = 0.55f),
-                            0.6f to Color.Transparent,
-                        ),
+                        leadingScrim(Color.Black.copy(alpha = 0.55f), 0.6f),
                     ),
             )
             Column(
@@ -1706,14 +1707,15 @@ private fun DetailTitle(m: MetaDetail) {
     if (logo != null) {
         AsyncImage(
             model = logo,
-            contentDescription = m.name,
+            contentDescription = m.name.displayLabel(),
             contentScale = ContentScale.Fit,
             onError = { logoFailed = true },
-            modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().height(110.dp),
+            modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().height(110.dp).semantics { heading() },
         )
     } else {
         Text(
-            text = m.name,
+            text = m.name.displayLabel(),
+            modifier = Modifier.semantics { heading() },
             style = VortXTheme.type.hero,
             color = Color.White,
             maxLines = 2,
@@ -1760,7 +1762,7 @@ private fun MetaRow(m: MetaDetail, imdb: Double?) {
 
 @Composable
 private fun MetaText(text: String) {
-    Text(text = text, style = VortXTheme.type.label.copy(color = Color.White.copy(alpha = 0.82f)))
+    Text(text = text.displayLabel(), style = VortXTheme.type.label.copy(color = Color.White.copy(alpha = 0.82f)))
 }
 
 /// Secondary scores use the same token order and scales as the card badges.
@@ -2140,20 +2142,20 @@ private fun CastTile(member: CastMember, onTap: (() -> Unit)?) {
         ) {
             if (member.profileUrl.isNullOrBlank()) {
                 Text(
-                    text = castInitials(member.name),
+                    text = castInitials(member.name.displayLabel().forSpeech()),
                     style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
                 )
             } else {
                 AsyncImage(
                     model = member.profileUrl,
-                    contentDescription = member.name,
+                    contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
         }
         Text(
-            text = member.name,
+            text = member.name.displayLabel(),
             style = VortXTheme.type.label,
             textAlign = TextAlign.Center,
             maxLines = 2,
@@ -2161,7 +2163,7 @@ private fun CastTile(member: CastMember, onTap: (() -> Unit)?) {
         )
         member.character?.let {
             Text(
-                text = it,
+                text = it.displayLabel(),
                 style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
                 textAlign = TextAlign.Center,
                 maxLines = 1,
@@ -2178,7 +2180,7 @@ private fun castInitials(name: String): String =
 @Composable
 private fun CreditLine(role: String, names: List<String>) {
     Text(
-        text = "$role: ${names.take(6).joinToString(", ")}",
+        text = "$role: ${names.take(6).joinToString(", ") { it.displayLabel() }}",
         style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
         maxLines = 2,
         overflow = TextOverflow.Ellipsis,
@@ -2238,7 +2240,7 @@ internal fun CollectionRail(collection: CollectionClient.MovieCollection, onOpen
         if (filmPosition == null) Column(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
             Text(text = "Collection".uppercase(), style = VortXTheme.type.eyebrow)
             Text(
-                text = CollectionClient.collectionRowTitle(collection.name),
+                text = CollectionClient.collectionRowTitle(collection.name).displayLabel(),
                 style = VortXTheme.type.sectionTitle,
             )
         }
@@ -2313,7 +2315,7 @@ private fun WhereToWatchRail(availability: WatchAvailability, onOpenLink: (Strin
                         if (!provider.logoUrl.isNullOrBlank()) {
                             AsyncImage(
                                 model = provider.logoUrl,
-                                contentDescription = provider.name,
+                                contentDescription = null,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize().padding(6.dp),
                             )
@@ -2325,7 +2327,7 @@ private fun WhereToWatchRail(availability: WatchAvailability, onOpenLink: (Strin
                         }
                     }
                     Text(
-                        text = provider.name,
+                        text = provider.name.displayLabel(),
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
                         textAlign = TextAlign.Center,
                         maxLines = 1,
@@ -2598,17 +2600,18 @@ private const val ADDON_STRIP_STEP = 3
 private fun SourceAddonTab(title: String, count: Int, selected: Boolean, onClick: () -> Unit) {
     val colors = VortXTheme.colors
     val tone = if (selected) colors.glassAction(VortXGlass.chipSelectedAlpha).ink else colors.textPrimary
+    val name = title.displayLabel()
     val sources = "$count source${if (count == 1) "" else "s"}"
     Column(
         modifier = Modifier
-            .widthIn(min = 104.dp)
+            .widthIn(min = 104.dp, max = 280.dp)
             .vortxGlassChip(selected = selected, idleAlpha = VortXGlass.sourceFillAlpha)
-            .clickable(role = Role.Button, onClickLabel = "Show $title sources", onClick = onClick)
+            .clickable(role = Role.Button, onClickLabel = stringResource(R.string.addon_show_sources, name), onClick = onClick)
             .semantics { this.selected = selected }
             .padding(horizontal = VortXTheme.spacing.md, vertical = VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        Text(text = title.uppercase(), style = VortXTheme.type.eyebrow, color = tone, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(text = name.uppercase(), style = VortXTheme.type.eyebrow, color = tone, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(text = sources, style = VortXTheme.type.eyebrow, color = tone, maxLines = 1)
     }
 }
@@ -2616,7 +2619,7 @@ private fun SourceAddonTab(title: String, count: Int, selected: Boolean, onClick
 @Composable
 private fun SourceAddonStepButton(forward: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val colors = VortXTheme.colors
-    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(44.dp)) {
+    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)) {
         Box(
             modifier = Modifier.size(34.dp).vortxGlassChip(selected = false, idleAlpha = VortXGlass.sourceFillAlpha),
             contentAlignment = Alignment.Center,
@@ -2664,7 +2667,7 @@ private fun EpisodeThumb(episode: Episode, veiled: Boolean = false, fallbackUrls
         val artModifier = if (veiled) Modifier.fillMaxSize().blur(14.dp) else Modifier.fillMaxSize()
         FallbackArtwork(
             urls = if (veiled) fallbackUrls else listOf(episode.thumbnail) + fallbackUrls,
-            contentDescription = episode.title.takeUnless { veiled },
+            contentDescription = episode.title.takeUnless { veiled }?.displayLabel(),
             modifier = artModifier,
             placeholder = { DefaultEpisodeThumb() },
         )
@@ -2951,7 +2954,7 @@ private fun SourcesSection(
                                     onDismissRequest = { qualityOpen = false; qualityTier = null },
                                 ) {
                                     DropdownMenuItem(
-                                        text = { Text("‹ Back") },
+                                        text = { Text(stringResource(R.string.tv_debrid_action_back)) },
                                         onClick = { qualityTier = null },
                                     )
                                     if (activeTier != null) {
@@ -3110,7 +3113,7 @@ private fun SourcesSection(
                         sorted.take(take).forEach row@ { source ->
                             val notice = source.archiveNotice
                             if (notice != null) {
-                                Text(notice, color = VortXTheme.colors.textPrimary, modifier = Modifier.fillMaxWidth()
+                                Text(notice.displayLabel(multiline = true), color = VortXTheme.colors.textPrimary, modifier = Modifier.fillMaxWidth()
                                     .vortxGlass(VortXShapes.control, fill = VortXTheme.colors.artworkFill(VortXGlass.sourceFillAlpha),
                                         shadow = VortXGlass.Shadow.card)
                                     .padding(12.dp))
@@ -3190,17 +3193,20 @@ private fun SourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onT
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = addon.uppercase(),
+            text = addon.displayLabel().uppercase(),
+            modifier = Modifier.weight(1f).semantics { heading() },
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
             style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.textPrimary),
         )
         Text(
             text = "$count",
             style = VortXTheme.type.label.copy(color = VortXTheme.colors.textPrimary),
         )
-        Spacer(Modifier.weight(1f))
         Icon(
             imageVector = if (collapsed) VortXIcons.chevronDown else VortXIcons.chevronUp,
-            contentDescription = if (collapsed) "Expand $addon sources" else "Collapse $addon sources",
+            contentDescription = stringResource(if (collapsed) R.string.addon_expand_sources else R.string.addon_collapse_sources,
+                addon.displayLabel()),
             tint = VortXTheme.colors.textPrimary,
         )
     }

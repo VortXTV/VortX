@@ -362,3 +362,16 @@ for (const stage of ["ordinary", "queued", "loaded"]) {
     assert.deepEqual(f.calls, []);
   });
 }
+
+test("readable poster and menu labels never replace the original Library title", async t => {
+  const f = await setup(t);
+  const { browserLibraryItems } = await import("./store.ts" + f.query);
+  const item = { ...movie, name: 'Movie &#38;amp; &quot;Sequel&quot; &#60;button&#62;' };
+  const card = f.render(item);
+  assert.equal(card.getAttribute("title"), 'Movie & "Sequel" <button>');
+  f.open(card);
+  assert.equal(f.menu().getAttribute("aria-label"), 'Movie & "Sequel" <button>');
+  f.menu().children.find(button => button.textContent.trim() === "Add to Library").click();
+  assert.equal(browserLibraryItems()[0].name, item.name);
+  assert.deepEqual(f.calls, []);
+});

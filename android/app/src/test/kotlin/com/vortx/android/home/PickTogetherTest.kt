@@ -256,6 +256,20 @@ class PickTogetherTest {
         )) assertTrue(GroupPool.sample(sequenceOf(catalogue)) { it }.titles.isEmpty())
     }
 
+    @Test fun displayedGroupLabelsAreCheckedAfterEntityDecoding() {
+        val allowed = movie("a", "Drama").copy(name = "Tea &amp; Co")
+        assertEquals(1, pool(allowed).titles.size)
+        for (label in listOf("Ad&#117;lts only", "key&amp;#61;example")) {
+            assertTrue(pool(allowed.copy(name = label)).titles.isEmpty())
+            assertTrue(pool(allowed.copy(genres = listOf(label))).titles.isEmpty())
+            assertTrue(pool(parsed(meta().put("genres", JSONArray().put(label)))).titles.isEmpty())
+        }
+        for (rating in listOf("NC&#45;17", "18&amp;#43;", "Ad&#117;lt")) {
+            assertTrue(pool(parsed(meta().put("certification", rating))).titles.isEmpty())
+            assertTrue(pool(parsed(meta("certificate" to rating))).titles.isEmpty())
+        }
+    }
+
     @Test fun seriesPreviewCannotPromiseSpecificEpisodeLength() {
         val show = movie("show", "Drama", minutes = 30).copy(type = MediaType.SERIES)
         val sample = GroupPool.sample(sequenceOf(row(show).copy(type = "series"))) { it }

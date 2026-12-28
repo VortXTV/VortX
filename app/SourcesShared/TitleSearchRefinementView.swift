@@ -190,8 +190,8 @@ private struct TitleSearchRefinementView: View {
                 toggle("Match search text", selected: filter.title == query) {
                     filter.title = filter.title == query ? "" : query
                 }
-                if let person = index.suggestion {
-                    toggle("Did you mean \(person)?", selected: filter.person == person) {
+                if let person = index.suggestion, let displayName = displayLabel(person) {
+                    toggle("Did you mean \(displayName)?", selected: filter.person == person) {
                         filter.person = filter.person == person ? nil : person
                     }
                     .accessibilityHint("Shows titles with this performer.")
@@ -205,7 +205,8 @@ private struct TitleSearchRefinementView: View {
         facet("Year", values: index.years, selection: $filter.year) { $0 }
         facet("Season", values: index.seasons, selection: $filter.season) { String($0) }
         facet("Region", values: index.regions, selection: $filter.region) { code in
-            code.utf8.count == 2 ? Locale.current.localizedString(forRegionCode: code) ?? code : code
+            let region = code.utf8.count == 2 ? Locale.current.localizedString(forRegionCode: code) : nil
+            return region ?? displayLabel(code) ?? String(localized: "Region")
         }
         if index.truncated {
             Text("Refinement covers the first 4,096 loaded results and 4,096 visible Library entries.")
@@ -273,19 +274,27 @@ private struct TitleSearchRefinementView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    private func displayLabel(_ raw: String) -> String? {
+        let value = raw.addonDisplayText
+        guard Index.label(value.withoutDisplayIsolates) != nil else { return nil }
+        return value
+    }
+
     private func row(_ hit: Index.Hit, selectable: Bool) -> some View {
         let type = hit.type == "movie" ? String(localized: "Movie") : String(localized: "Series")
-        let source = hit.source ?? String(localized: "Library")
+        let source = hit.source.map { displayLabel($0) ?? String(localized: "Add-on") } ?? String(localized: "Library")
+        let regions = hit.regions.compactMap(displayLabel)
+        let aliases = hit.names.dropFirst().compactMap(displayLabel)
         return HStack {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                Text(hit.name).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
-                Text([type, hit.year ?? String(localized: "Year unknown"), hit.edition, source]
+                Text(verbatim: displayLabel(hit.name) ?? type).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+                Text([type, hit.year ?? String(localized: "Year unknown"), hit.edition.flatMap(displayLabel), source]
                         .compactMap { $0 }.joined(separator: " · "))
                 if !selectable { Label("Shared title link", systemImage: "exclamationmark.circle") }
-                if !hit.regions.isEmpty { Text("Region · \(hit.regions.joined(separator: ", "))") }
+                if !regions.isEmpty { Text("Region · \(regions.joined(separator: ", "))") }
                 if !hit.seasons.isEmpty { Text("Seasons · \(hit.seasons.map(String.init).joined(separator: ", "))") }
-                if hit.names.count > 1 {
-                    Text("Also known as \(hit.names.dropFirst().joined(separator: " · "))")
+                if !aliases.isEmpty {
+                    Text("Also known as \(aliases.joined(separator: " · "))")
                 }
             }
             .multilineTextAlignment(.leading)

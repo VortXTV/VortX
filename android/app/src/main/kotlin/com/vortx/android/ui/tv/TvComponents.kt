@@ -80,6 +80,7 @@ import com.vortx.android.ui.components.SavedPosterBadge
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.TraktWatchedBadge
 import com.vortx.android.ui.components.PosterQuickActionMenu
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.ui.search.SearchResultSection
 import com.vortx.android.ui.search.searchResultItemKey
@@ -163,7 +164,7 @@ fun TvPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(layout.aspectRatio)
-                .semantics { contentDescription = if (edition == null) item.name else "${item.name}, $edition" }
+                .semantics { contentDescription = if (edition == null) item.name.displayLabel() else "${item.name.displayLabel()}, $edition" }
                 .onFocusChanged {
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
@@ -223,7 +224,7 @@ fun TvPosterCard(
         }
         if (layout.showLabels) {
             Text(
-                text = item.name,
+                text = item.name.displayLabel(),
                 style = VortXTheme.type.cardTitle.copy(
                     color = if (focused) colors.textPrimary else colors.textPrimary.copy(alpha = 0.85f),
                 ),
@@ -231,7 +232,8 @@ fun TvPosterCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 8.dp),
             )
-            val subtitle = edition ?: item.caption ?: listOfNotNull(item.year, item.type.label).joinToString(" · ")
+            val subtitle = edition ?: (item.caption ?: listOfNotNull(item.year, item.type.label)
+                .joinToString(" · ")).displayLabel()
             if (subtitle.isNotBlank()) {
                 Text(
                     text = subtitle,
@@ -283,14 +285,14 @@ fun TvSourceRow(
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
             Text(
-                text = source.title,
+                text = source.title.displayLabel(),
                 style = VortXTheme.type.body.copy(color = colors.textPrimary),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             val meta = listOfNotNull(
-                source.quality,
-                source.addon,
+                source.quality?.displayLabel(),
+                source.addon.displayLabel(),
                 if (source.isTorrent) "TORRENT" else null,
             ).joinToString(" · ")
             if (meta.isNotBlank()) {
@@ -304,7 +306,7 @@ fun TvSourceRow(
             }
             source.description?.takeIf { it.isNotBlank() }?.let {
                 Text(
-                    text = it,
+                    text = it.displayLabel(),
                     style = VortXTheme.type.label.copy(color = colors.artworkDetail),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -583,7 +585,7 @@ internal fun androidx.compose.foundation.layout.BoxScope.TvPosterArt(item: MetaI
     )
     ArtworkOverFallback(
         preferred = backdrops,
-        contentDescription = item.name,
+        contentDescription = item.name.displayLabel(),
         fallback = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
         preferredOverlay = {
             SavedPosterBadge(item.type.id, item.id)

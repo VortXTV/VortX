@@ -1,3 +1,4 @@
+import { plainDisplayText, isolateDisplayText } from "./displayText";
 import type { EpisodeShuffle } from "./episodeShuffle";
 import type { SeasonSubtitles } from "./seasonSubtitles";
 import type { hiddenRecommendations } from "./hiddenRecommendations";
@@ -42,9 +43,9 @@ export interface PlayerBrowse {
 }
 
 export function episodePreview(raw?: string): string {
-  const parts = raw?.trim().split(/\s+/, 6) ?? [];
+  const parts = plainDisplayText(raw).trim().split(/\s+/, 6);
   const words = Array.from(parts.slice(0, 5).join(" "));
-  return words.slice(0, 56).join("") + (parts.length > 5 || words.length > 56 ? "…" : "");
+  return isolateDisplayText(words.slice(0, 56).join("") + (parts.length > 5 || words.length > 56 ? "…" : ""));
 }
 
 export function browseIndex(videos: Video[], current?: Video) {
@@ -60,17 +61,23 @@ export function browseIndex(videos: Video[], current?: Video) {
 const unsafe = /[@?=\\]|(?:^|\s)\/(?=\S)|[a-z0-9.)_-]\/[\w%\/]|(?:magnet|data|file|https?|ftp):|\b(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session)(?=\b|[_0-9])|token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credential|sessionid|[a-z0-9_-]{28,}|(?:[a-f0-9]{2}[:-]){4}|[\x00-\x08\x0B-\x1F\x7F\u202a-\u202e\u2066-\u2069]/iu;
 const secretPrefix = /(?:^|[^\p{L}])(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session|(?:auth|access|refresh|api)?[-_ ]?token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credentials?|session[-_ ]?id)\s*[:=]?\s*$/iu;
 
-export function sourceLines(values: unknown[]) {
+export function sourceLines(values: unknown[], filename?: string) {
   const lines = new Set<string>();
   let skipNext = false;
-  for (const value of values) {
+  for (let i = 0; i <= values.length; i++) {
+    const literal = i === values.length;
+    const value = literal ? filename : values[i];
     if (typeof value !== "string" || !value.trim()) continue;
     for (const raw of value.split(/\r\n?|\n|\u2028|\u2029/)) {
       const line = raw.trim();
       if (!line) continue;
+      // Screen the original and the readable form before inserting trusted bidi controls.
+      // Keep the cross-field credential guard even when the next value is the filename.
+      const label = literal ? line : plainDisplayText(line).trim();
       const skip = skipNext;
-      skipNext = secretPrefix.test(line);
-      if (!skip && !skipNext && line.length <= 360 && !unsafe.test(line)) lines.add(line);
+      skipNext = secretPrefix.test(line) || secretPrefix.test(label);
+      if (!skip && !skipNext && line.length <= 360 && label && label.length <= 360 &&
+          !unsafe.test(line) && !unsafe.test(label)) lines.add(isolateDisplayText(label));
       if (lines.size === 12) return [...lines];
     }
   }

@@ -182,6 +182,7 @@ import com.vortx.android.ui.components.admits
 import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.ui.components.personalViewer
 import com.vortx.android.ui.components.qrBitmap
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.theme.GlassIcon
 import com.vortx.android.ui.theme.LocalGlassOpaque
@@ -650,7 +651,7 @@ internal fun PlayerChrome(
                         Modifier
                             .focusRequester(tvChromeFocus)
                             .focusProperties {
-                                right = header.firstOrNull()?.let(shortcutFocus::getValue) ?: tvMoreFocus
+                                end = header.firstOrNull()?.let(shortcutFocus::getValue) ?: tvMoreFocus
                                 down = tvTransportFocus
                             }
                     } else {
@@ -666,7 +667,7 @@ internal fun PlayerChrome(
                     )
                 }
                 Text(
-                    text = playable.title,
+                    text = playable.title.displayLabel(),
                     style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold,
@@ -729,7 +730,7 @@ internal fun PlayerChrome(
                     val entry = Modifier.focusRequester(tvPartyFocus).focusProperties {
                         if (isTvPlayer) {
                             up = tvMoreFocus
-                            left = tvMoreFocus
+                            start = tvMoreFocus
                             down = problemFocus ?: tvTransportFocus
                         }
                     }
@@ -1060,7 +1061,7 @@ internal fun PlayerChrome(
                         failedEpisode?.let { failed ->
                             add(SheetOption(stringResource(R.string.player_episode_retry, failed.season, failed.episode), false,
                                 spokenLabel = stringResource(R.string.player_episode_retry_spoken, failed.season, failed.episode),
-                                detail = if (navigation.visible(failed)) failed.title else hidden,
+                                detail = if (navigation.visible(failed)) failed.title.displayLabel() else hidden,
                                 dismissOnPick = false, onPick = onRetryEpisode))
                         }
                         if (episodeChoices.size > 1) {
@@ -1072,10 +1073,10 @@ internal fun PlayerChrome(
                         val visible = navigation.visible(choice.episode)
                         SheetOption(
                             label = if (visible) stringResource(R.string.player_episode_label,
-                                choice.episode.season, choice.episode.episode, choice.episode.title)
+                                choice.episode.season, choice.episode.episode, choice.episode.title.displayLabel())
                                 else stringResource(R.string.player_episode_label, choice.episode.season, choice.episode.episode, hidden),
                             spokenLabel = stringResource(R.string.player_episode_spoken, choice.episode.season,
-                                choice.episode.episode, if (visible) choice.episode.title else hidden),
+                                choice.episode.episode, if (visible) choice.episode.title.displayLabel() else hidden),
                             selected = choice.selected,
                             enabled = playerReplacementChoiceEnabled(choice.selected),
                             isChoice = true,
@@ -3899,8 +3900,8 @@ private fun tvHeaderControlModifier(
     Modifier
         .focusRequester(requester)
         .focusProperties {
-            left?.let { this.left = it }
-            right?.let { this.right = it }
+            left?.let { this.start = it }
+            right?.let { this.end = it }
             this.down = down
         }
 }

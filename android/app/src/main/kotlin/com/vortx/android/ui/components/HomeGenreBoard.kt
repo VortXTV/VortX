@@ -46,6 +46,7 @@ import com.vortx.android.home.applyHomeLayout
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.CatalogPagePrompt
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.screens.PosterGrid
 import com.vortx.android.ui.screens.XperienceAction
 import com.vortx.android.ui.theme.VortXTheme
@@ -185,7 +186,7 @@ internal fun HomeGenreGrid(
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(Modifier.fillMaxSize().background(VortXTheme.colors.canvas).systemBarsPadding()) {
             Row(Modifier.fillMaxWidth().padding(VortXTheme.spacing.edge), verticalAlignment = Alignment.CenterVertically) {
-                Text(catalog.title, Modifier.weight(1f).semantics { heading() }, style = VortXTheme.type.sectionTitle)
+                Text(catalog.title.displayLabel(allowed = HomeLayout::validLabel), Modifier.weight(1f).semantics { heading() }, style = VortXTheme.type.sectionTitle)
                 XperienceAction(stringResource(R.string.xperience_back), false, onClick = onClose)
             }
             if (catalog.items.isNotEmpty() || catalog.hasNextPage) catalog.statusMessage?.let {

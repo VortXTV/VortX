@@ -50,14 +50,18 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.data.AddonManagementSnapshot
+import com.vortx.android.data.AddonViewer
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.iptv.LiveLockChallenge
+import com.vortx.android.iptv.LiveLockRules
 import com.vortx.android.iptv.LiveLockStore
 import com.vortx.android.iptv.LivePlaylistLocks
 import com.vortx.android.iptv.LiveStationBoard
 import com.vortx.android.iptv.guideDigest
 import com.vortx.android.model.Catalog
+import com.vortx.android.model.InstalledAddon
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
@@ -125,13 +129,30 @@ private fun rememberLockSnapshot(owner: ContinueWatchingOwner): LiveLockStore.Sn
     }
 }
 
-/** QR, URL replacement and visibility actions must not reveal a protected source. */
+/** Keep the saved lock revision that produced the row, even before collectors redraw it. */
+internal class LiveSourceLocks(private val rules: LiveLockRules, private val current: () -> Boolean) {
+    fun protectsSource(addon: InstalledAddon) = rules.protectsSource(addon)
+
+    fun withConfiguration(snapshot: AddonManagementSnapshot?, addon: InstalledAddon, action: () -> Boolean): Boolean {
+        if (snapshot == null || !addon.isConfigurable || snapshot.addons.none { it === addon }) return false
+        var accepted = false
+        return snapshot.publishIfCurrent {
+            if (!rules.unavailable && !protectsSource(addon) && current()) accepted = action()
+        } && accepted
+    }
+}
+
 @Composable
-internal fun rememberLiveSourceLocks(viewer: com.vortx.android.data.AddonViewer?): com.vortx.android.iptv.LiveLockRules {
+internal fun rememberLiveSourceLocks(viewer: AddonViewer?): LiveSourceLocks {
     val app = LocalContext.current.applicationContext as? VortXApplication
-        ?: return com.vortx.android.iptv.LiveLockRules()
+        ?: return remember { LiveSourceLocks(LiveLockRules()) { true } }
     val owner = remember(viewer) { app.catalogRepository.continueWatchingOwner() }
-    return rememberLockSnapshot(owner)?.rules ?: com.vortx.android.iptv.LiveLockRules.denied
+    val snapshot = rememberLockSnapshot(owner)
+    return remember(owner, snapshot) {
+        LiveSourceLocks(snapshot?.rules ?: LiveLockRules.denied) {
+            snapshot != null && app.liveLocks.read(owner.accountSlot) === snapshot
+        }
+    }
 }
 
 @Suppress("DEPRECATION") // Android's system credential activity also works on API 26 and 27.

@@ -35,6 +35,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.rememberDiscoverTools
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.DiscoverViewModel
@@ -270,13 +271,13 @@ private fun TvDiscoverFilters(
             },
         )
         if (filters.types.isNotEmpty()) {
-            TvChipRow(filters.types.map { TvChipModel(it.label, it.selected, it.requestJson) }, onChipClick = { onSelect(it.value) })
+            TvChipRow(filters.types.map { TvChipModel(it.label.displayLabel(), it.selected, it.requestJson) }, onChipClick = { onSelect(it.value) })
         }
         if (filters.catalogs.size > 1) {
-            TvChipRow(filters.catalogs.map { TvChipModel(it.label, it.selected, it.requestJson) }, onChipClick = { onSelect(it.value) })
+            TvChipRow(filters.catalogs.map { TvChipModel(it.label.displayLabel(), it.selected, it.requestJson) }, onChipClick = { onSelect(it.value) })
         }
         if (filters.genres.isNotEmpty()) {
-            TvChipRow(filters.genres.map { TvChipModel(it.label, it.selected, it.requestJson) }, onChipClick = { onSelect(it.value) })
+            TvChipRow(filters.genres.map { TvChipModel(it.label.displayLabel(), it.selected, it.requestJson) }, onChipClick = { onSelect(it.value) })
         }
     }
 }

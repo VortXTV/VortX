@@ -12,10 +12,11 @@ struct DiscoverTerms: Codable, Equatable {
     var minimumVotes: Int?
     var status: Status?
     var stage: Stage?
+    var taste: DiscoverTaste?
 
     var activeCount: Int {
         [!all.isEmpty, !any.isEmpty, !exclude.isEmpty, minimumVotes != nil, status != nil, stage != nil]
-            .filter { $0 }.count
+            .filter { $0 }.count + (taste?.activeCount ?? 0)
     }
 
     fileprivate static func fold(_ text: String) -> String {
@@ -25,6 +26,7 @@ struct DiscoverTerms: Codable, Equatable {
     }
 
     fileprivate func matches(_ item: CoreMeta, now: Date) -> Bool {
+        if let taste, !taste.matches(item, now: now) { return false }
         if let minimumVotes {
             guard let count = item.discoverVotes, count >= minimumVotes else { return false }
         }
@@ -32,7 +34,8 @@ struct DiscoverTerms: Codable, Equatable {
         if let stage, item.discoverStage(now: now) != stage { return false }
         guard !all.isEmpty || !any.isEmpty || !exclude.isEmpty else { return true }
         // No joins across fields, URL searches, regular expressions or token expansion.
-        let fields = ([item.name, item.description].compactMap { $0 } + (item.genres ?? [])).map(Self.fold)
+        let labels = item.discoverGenres ?? []
+        let fields = ([item.name, item.description].compactMap { $0 } + labels + (item.discoverKeywords ?? [])).map(Self.fold)
         func present(_ phrase: String) -> Bool { fields.contains { $0.contains(phrase) } }
         return all.allSatisfy(present) && (any.isEmpty || any.contains(where: present))
             && !exclude.contains(where: present)
@@ -46,6 +49,7 @@ struct DiscoverTermInput: Equatable {
     var votes = ""
     var status: DiscoverTerms.Status?
     var stage: DiscoverTerms.Stage?
+    var taste = DiscoverTaste()
 
     var validated: DiscoverTerms? {
         func phrases(_ raw: String) -> [String]? {
@@ -59,9 +63,11 @@ struct DiscoverTermInput: Equatable {
         let digits = votes.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let required = phrases(all), let alternatives = phrases(any), let forbidden = phrases(exclude),
               digits.isEmpty || (digits.utf8.count <= 9 && digits.utf8.allSatisfy { (48...57).contains($0) }),
-              status == nil || stage == nil else { return nil }
+              status == nil || stage == nil, taste.valid,
+              status == nil || taste.kind != .movie, stage == nil || taste.kind != .series else { return nil }
         return DiscoverTerms(all: required, any: alternatives, exclude: forbidden,
-                             minimumVotes: Int(digits), status: status, stage: stage)
+                             minimumVotes: Int(digits), status: status, stage: stage,
+                             taste: taste.activeCount > 0 ? taste : nil)
     }
 }
 
@@ -69,13 +75,13 @@ extension DiscoverTermInput {
     init(_ terms: DiscoverTerms) {
         self.init(all: terms.all.joined(separator: ", "), any: terms.any.joined(separator: ", "),
                   exclude: terms.exclude.joined(separator: ", "), votes: terms.minimumVotes.map(String.init) ?? "",
-                  status: terms.status, stage: terms.stage)
+                  status: terms.status, stage: terms.stage, taste: terms.taste ?? .init())
     }
 }
 
-private extension CoreMeta {
+extension CoreMeta {
     /// Every supplied spelling has to agree. Preserve malformed values as unknown.
-    func discoverFacts(_ facts: [CatalogFact?], categories: Set<String>) -> [String] {
+    fileprivate func discoverFacts(_ facts: [CatalogFact?], categories: Set<String>) -> [String] {
         var labels = facts.compactMap { $0 }.map { $0.value ?? "" }
         for link in links ?? [] where categories.contains(link.category.lowercased()) {
             labels.append(link.name.utf8.count <= 64 ? link.name : "")
@@ -91,7 +97,7 @@ private extension CoreMeta {
         return count
     }
 
-    var discoverStatus: DiscoverTerms.Status? {
+    fileprivate var discoverStatus: DiscoverTerms.Status? {
         guard type == "series" else { return nil }
         func statusValue(_ label: String) -> DiscoverTerms.Status? {
             switch label {
@@ -203,8 +209,10 @@ struct DiscoverQuery: Codable, Equatable {
     var permitsAutomaticPaging: Bool { !restored && terms == DiscoverTerms() }
 
     func matches(_ item: CoreMeta, now: Date) -> Bool {
-        guard terms.matches(item, now: now) else { return false }
+        guard !item.excludesTitleSearch, item.links?.contains(where: \.restrictedForDiscovery) != true,
+              terms.matches(item, now: now) else { return false }
         if filters.isActive {
+            var filters = filters
             if !filters.ageRatings.isEmpty {
                 let ratings = item.discoverFacts([], categories: ["certification", "mpaa", "mpaa rating", "rated",
                                                                    "content rating", "age rating"])
@@ -215,8 +223,21 @@ struct DiscoverQuery: Codable, Equatable {
                 guard release.valid, let instant = release.date, instant > now else { return false }
             }
             if !permitsAutomaticPaging {
-                if !filters.includedGenres.isEmpty, item.genres == nil { return false }
-                if filters.minYear != nil || filters.maxYear != nil, item.releaseYear == nil { return false }
+                if !filters.includedGenres.isEmpty || !filters.excludedGenres.isEmpty {
+                    guard let genres = item.discoverGenres, !genres.isEmpty else { return false }
+                    let set = Set(genres.map(DiscoverTaste.genreKey))
+                    guard set.isDisjoint(with: filters.excludedGenres.map(DiscoverTaste.genreKey)),
+                          filters.includedGenres.isEmpty || !set.isDisjoint(with: filters.includedGenres.map(DiscoverTaste.genreKey))
+                    else { return false }
+                    filters.includedGenres = []
+                    filters.excludedGenres = []
+                }
+                if filters.minYear != nil || filters.maxYear != nil {
+                    guard let year = item.discoverYear, year >= (filters.minYear ?? 0),
+                          year <= (filters.maxYear ?? Int.max) else { return false }
+                    filters.minYear = nil
+                    filters.maxYear = nil
+                }
                 if filters.minMinutes != nil || filters.maxMinutes != nil, item.previewRuntimeMinutes == nil { return false }
                 if filters.minSeasons != nil || filters.maxSeasons != nil, item.previewSeasonCount == nil { return false }
             }
@@ -232,6 +253,9 @@ struct DiscoverQuery: Codable, Equatable {
         let id: UUID
         let name: String
         let query: DiscoverQuery
+        // Previously saved sets remain private to Discover until explicitly added.
+        var home: Bool?
+        var onHome: Bool { home == true }
         var restored: DiscoverQuery {
             var result = query
             result.restored = true
@@ -241,6 +265,7 @@ struct DiscoverQuery: Codable, Equatable {
     let feedback: RecommendationFeedback
     let defaults: UserDefaults
     static let limit = 12
+    static let changed = Notification.Name("vortx.discover.localDrawsChanged")
     static let local = DiscoverDraws(feedback: .shared, defaults: .standard)
 
     private static func safe(_ text: String) -> Bool {
@@ -265,13 +290,43 @@ struct DiscoverQuery: Codable, Equatable {
         return draws
     }
 
-    func save(_ name: String, query: DiscoverQuery, for owner: RecommendationFeedback.Viewer,
+    func save(_ name: String, query: DiscoverQuery, home: Bool = false, for owner: RecommendationFeedback.Viewer,
               replacing previous: [Saved]) -> Bool {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let draw = Saved(id: UUID(), name: title, query: query)
+        let draw = Saved(id: UUID(), name: title, query: query, home: home ? true : nil)
         guard previous.count < Self.limit, Self.valid(draw),
               !previous.contains(where: { DiscoverTerms.fold($0.name) == DiscoverTerms.fold(title) }) else { return false }
         return write([draw] + previous, for: owner, replacing: previous)
+    }
+
+    func update(_ item: Saved, name: String, query: DiscoverQuery, for owner: RecommendationFeedback.Viewer,
+                replacing previous: [Saved]) -> Bool {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let updated = Saved(id: item.id, name: title, query: query, home: item.home)
+        guard let index = previous.firstIndex(of: item), Self.valid(updated),
+              !previous.contains(where: { $0.id != item.id && DiscoverTerms.fold($0.name) == DiscoverTerms.fold(title) })
+        else { return false }
+        var next = previous
+        next[index] = updated
+        return write(next, for: owner, replacing: previous)
+    }
+
+    func setHome(_ item: Saved, enabled: Bool, for owner: RecommendationFeedback.Viewer,
+                 replacing previous: [Saved]) -> Bool {
+        guard let index = previous.firstIndex(of: item), item.onHome != enabled else { return false }
+        var next = previous
+        next[index].home = enabled ? true : nil
+        return write(next, for: owner, replacing: previous)
+    }
+
+    func moveHome(_ item: Saved, by step: Int, for owner: RecommendationFeedback.Viewer,
+                  replacing previous: [Saved]) -> Bool {
+        let slots = previous.indices.filter { previous[$0].onHome }
+        guard step == -1 || step == 1, let source = slots.firstIndex(where: { previous[$0] == item }),
+              slots.indices.contains(source + step) else { return false }
+        var next = previous
+        next.swapAt(slots[source], slots[source + step])
+        return write(next, for: owner, replacing: previous)
     }
 
     func remove(_ item: Saved, for owner: RecommendationFeedback.Viewer, replacing previous: [Saved]) -> Bool {
@@ -286,7 +341,9 @@ struct DiscoverQuery: Codable, Equatable {
             if draws.isEmpty { defaults.removeObject(forKey: owner.drawKey) }
             else { defaults.set(data, forKey: owner.drawKey) }
         }
-        return feedback.viewer == owner && defaults.data(forKey: owner.drawKey) == (draws.isEmpty ? nil : data)
+        guard feedback.viewer == owner, defaults.data(forKey: owner.drawKey) == (draws.isEmpty ? nil : data) else { return false }
+        NotificationCenter.default.post(name: Self.changed, object: nil)
+        return true
     }
 }
 
@@ -332,6 +389,9 @@ final class DiscoverResultPage {
         expires = nil
         let items = source()
         guard query.isActive else { return items }
+        if query.terms.taste?.eras.contains(.recent) == true {
+            expires = Calendar(identifier: .gregorian).dateInterval(of: .year, for: now)?.end
+        }
         let matches = items.filter { item in
             if query.filters.upcomingOnly || query.terms.stage != nil {
                 var dates = [item.premiere.date]

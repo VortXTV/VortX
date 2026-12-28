@@ -15,6 +15,7 @@ import java.time.OffsetDateTime
 import java.time.Year
 import java.time.ZoneId
 import java.util.Locale
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal enum class DiscoverStatus { RETURNING, RUNNING, ENDED, CANCELED, PLANNED, PRODUCTION, PILOT }
@@ -24,7 +25,7 @@ private val spaces = Regex("[\\p{Z}\\s]+")
 private fun normalized(value: String) = Normalizer.normalize(value, Normalizer.Form.NFKC)
     .lowercase(Locale.ROOT).replace(spaces, " ").trim()
 
-/** Literal comma-separated phrases. Each phrase must occur entirely within a single displayed field. */
+/** Literal comma-separated phrases. Each phrase must occur entirely within a single preview field. */
 internal data class DiscoverRefinement(
     val all: String = "",
     val any: String = "",
@@ -32,23 +33,25 @@ internal data class DiscoverRefinement(
     val minVotes: Int? = null,
     val status: DiscoverStatus? = null,
     val stage: DiscoverStage? = null,
+    val taste: DiscoverTaste = DiscoverTaste(),
 ) {
     private fun terms(value: String) = value.take(MAX_TEXT).split(',').map(::normalized).filter(String::isNotEmpty).distinct()
     private val required = terms(all)
     private val alternatives = terms(any)
     private val forbidden = terms(exclude)
     private val groups = listOf(required, alternatives, forbidden)
-    val activeCount = groups.count { it.isNotEmpty() } + listOfNotNull(minVotes, status, stage).size
-    val valid = (minVotes == null || minVotes >= 0) && (stage == null || status == null) &&
+    val activeCount = groups.count { it.isNotEmpty() } + listOfNotNull(minVotes, status, stage).size + taste.activeCount
+    val valid = taste.valid && (taste.kind != MediaType.MOVIE || status == null) &&
+        (taste.kind != MediaType.SERIES || stage == null) && (minVotes == null || minVotes >= 0) && (stage == null || status == null) &&
         listOf(all, any, exclude).all { it.length <= MAX_TEXT && it.none(Char::isISOControl) }
 
     fun matches(item: MetaItem, clock: Clock): Boolean {
-        if (!valid) return false
-        if (minVotes != null && (item.discoverFacts?.votes ?: -1) < minVotes) return false
-        if (status != null && (item.type != MediaType.SERIES || item.discoverFacts?.status != status)) return false
-        if (stage != null && (item.type != MediaType.MOVIE || item.discoverFacts?.stage(clock) != stage)) return false
+        if (!valid || !taste.matches(item, clock)) return false
+        if (minVotes != null && (item.previewFacts?.votes ?: -1) < minVotes) return false
+        if (status != null && (item.type != MediaType.SERIES || item.previewFacts?.status != status)) return false
+        if (stage != null && (item.type != MediaType.MOVIE || item.previewFacts?.stage(clock) != stage)) return false
         if (groups.all { it.isEmpty() }) return true
-        if (item.discoverFacts?.conflictingText == true) return false
+        if (item.previewFacts?.conflictingText == true) return false
         val fields = buildList {
             fun field(value: String) {
                 if (HomeLayout.validLabel(value)) add(normalized(value))
@@ -56,6 +59,7 @@ internal data class DiscoverRefinement(
             field(item.name)
             item.description?.let(::field)
             item.genres.forEach(::field)
+            item.previewFacts?.keywords?.forEach(::field)
         }
         fun found(term: String) = fields.any { term in it }
         return forbidden.none(::found) && required.all(::found) && (alternatives.isEmpty() || alternatives.any(::found))
@@ -75,7 +79,7 @@ internal data class DiscoverQuery(
         item: MetaItem, clock: Clock, year: Int = Year.now(clock).value, strict: Boolean = refinement.activeCount > 0,
     ): Boolean {
         if (strict || refinement.activeCount > 0) with(filters) {
-            val facts = item.discoverFacts
+            val facts = item.previewFacts
             val preview = item.groupPreview
             if (facts?.eligibleType == false || preview?.sensitive == true) return false
             if (includedGenres.isNotEmpty() || excludedGenres.isNotEmpty()) {
@@ -124,6 +128,9 @@ data class DiscoverFacts internal constructor(
     internal val extraGenres: Set<String> = emptySet(),
     internal val conflictingGenres: Boolean = false,
     internal val conflictingText: Boolean = false,
+    internal val score: Double? = null,
+    internal val restricted: Boolean = false,
+    internal val keywords: Set<String> = emptySet(),
     private val supplied: DiscoverStage? = null,
     private val released: Boolean = false,
     private val theatre: DiscoverMoment? = null,
@@ -131,13 +138,17 @@ data class DiscoverFacts internal constructor(
     private val physical: DiscoverMoment? = null,
     private val premiere: DiscoverMoment? = null,
 ) {
+    override fun toString() = "DiscoverFacts"
+
     /** Intersect each field independently. A later page cannot restore a disputed value. */
     internal fun intersect(other: DiscoverFacts, first: MetaItem, next: MetaItem): DiscoverFacts {
         val releaseAgrees = supplied == other.supplied && released == other.released && theatre == other.theatre &&
             digital == other.digital && physical == other.physical && premiere == other.premiere
-        val genresDiffer = conflictingGenres || other.conflictingGenres || first.genres != next.genres
+        val genresDiffer = conflictingGenres || other.conflictingGenres || first.genres != next.genres ||
+            extraGenres != other.extraGenres || keywords != other.keywords
         return copy(
             eligibleType = eligibleType && other.eligibleType && first.name == next.name,
+            score = score.takeIf { it == other.score }, restricted = restricted || other.restricted,
             votes = votes.takeIf { it == other.votes }, status = status.takeIf { it == other.status },
             year = year.takeIf { it == other.year }, seasons = seasons.takeIf { it == other.seasons },
             extraGenres = extraGenres + other.extraGenres, conflictingGenres = genresDiffer,
@@ -178,6 +189,7 @@ data class DiscoverFacts internal constructor(
     }
 
     internal companion object {
+        private val rating = Regex("""(?:[0-9](?:[.][0-9]{1,3})?|10(?:[.]0{1,3})?)""")
         private val seasonCount = Regex("""([1-9][0-9]{0,3})(?:\s+seasons?)?""", RegexOption.IGNORE_CASE)
         private val yearRange = Regex("""([1-9][0-9]{3})(?:\s*[-–—]\s*(?:[1-9][0-9]{3})?)?""")
 
@@ -186,6 +198,19 @@ data class DiscoverFacts internal constructor(
             if (!movie && meta.opt("type") != "series") return DiscoverFacts(eligibleType = false)
             var released = false
             val votes = Evidence<Int>()
+            val score = Evidence<Double>()
+            var restricted = false
+            val keywords = linkedSetOf<String>()
+            fun safeTag(label: Any?) = label is String && label.length <= 64 && GroupPreview.publicLabel(label)
+            fun readKeyword(raw: Any?) {
+                val label = when (raw) {
+                    is String -> raw
+                    is JSONObject -> if (GroupPreview.restrictedTag(raw)) null else raw.opt("name") as? String
+                    else -> null
+                }
+                if (label == null || !safeTag(label) || keywords.size >= 64) restricted = true
+                else keywords += normalized(label)
+            }
             val year = Evidence<Int>()
             val seasons = Evidence<Int>()
             val status = Evidence<DiscoverStatus>()
@@ -199,6 +224,18 @@ data class DiscoverFacts internal constructor(
                 val text = (value as? String)?.trim().orEmpty()
                 if (field.length > 32) return
                 when (val key = GroupPreview.fieldName(field)) {
+                    "genre", "genres" -> if (value is JSONArray) {
+                        if (value.length() > 32 || (0 until value.length()).any { !safeTag(value.opt(it)) }) restricted = true
+                    } else if (!safeTag(value)) restricted = true
+                    "keyword", "keywords" -> if (value is JSONArray) {
+                        if (value.length() > 64) restricted = true
+                        else for (i in 0 until value.length()) readKeyword(value.opt(i))
+                    } else readKeyword(value)
+                    "imdb", "imdbrating" -> {
+                        val raw = if (value is Number) value.toString() else text
+                        score.add(raw.takeIf(rating::matches)?.toDoubleOrNull())
+                    }
+                    in GroupPreview.spoilerFlags -> if (value != false) restricted = true
                     "votecount", "votes", "imdbvotes" -> {
                         val number = if (value is Number) value.toString() else text
                         votes.add(number.takeIf { it.length in 1..10 && it.all { c -> c in '0'..'9' } }?.toIntOrNull())
@@ -245,14 +282,19 @@ data class DiscoverFacts internal constructor(
                     }
                 }
             }
-            for (source in listOfNotNull(meta, meta.optJSONObject("behaviorHints"), meta.optJSONObject("behavior_hints"))) {
+            for (source in listOf(meta) + GroupPreview.hintKeys.mapNotNull(meta::optJSONObject)) {
                 source.keys().forEach { record(it, source.opt(it)) }
             }
             meta.optJSONArray("links")?.let { links ->
                 for (i in 0 until links.length()) {
                     val link = links.optJSONObject(i) ?: continue
                     val category = link.opt("category") as? String ?: continue
-                    if (category.length <= 32) record(category.trim().lowercase(Locale.ROOT), link.opt("name"))
+                    if (category.length > 32) continue
+                    val key = GroupPreview.fieldName(category)
+                    when (key) {
+                        "genre", "genres", "keyword", "keywords" -> if (GroupPreview.restrictedTag(link)) restricted = true
+                    }
+                    record(key, link.opt("name"))
                 }
             }
             val release = !year.invalid && !premiere.invalid && !stages.invalid && !theatre.invalid &&
@@ -262,6 +304,7 @@ data class DiscoverFacts internal constructor(
                 (0 until tags.length()).mapNotNull { (tags.opt(it) as? String)?.takeIf { tag -> tag.length <= 64 } }
                     .mapTo(hashSetOf(), ::normalized)
             return DiscoverFacts(votes.value, status.value, year = year.value, seasons = seasons.value, extraGenres = extra,
+                score = score.value, restricted = restricted, keywords = keywords,
                 supplied = stages.value.takeIf { movie && release }, released = released,
                 theatre = theatre.value.takeIf { movie && release }, digital = digital.value.takeIf { movie && release },
                 physical = physical.value.takeIf { movie && release }, premiere = premiere.value.takeIf { release })
@@ -316,7 +359,7 @@ internal class DiscoverDraw(
 
     private fun allowed() = current() && recommendations.owner.current()
 
-    private fun eligible(): List<MetaItem> {
+    private fun eligible(publicPreview: Boolean = false): List<MetaItem> {
         if (!allowed()) return emptyList()
         val clock = clock()
         val time = Clock.fixed(clock.instant(), clock.zone)
@@ -325,18 +368,26 @@ internal class DiscoverDraw(
             val key = item.drawIdentity()
             val prior = candidates[key]
             if (prior == null && key in candidates) continue
-            if (HiddenRecommendation.key(item) == null || !HomeLayout.validLabel(item.name) ||
-                item.name == item.id || GroupPreview.sensitive(item.name) || item.genres.any(GroupPreview::sensitive) ||
+            if (HiddenRecommendation.key(item) == null || item.name == item.id ||
+                !GroupPreview.publicLabel(item.name, if (publicPreview) HomeLayout::validName else HomeLayout::validLabel) ||
+                item.genres.any { !GroupPreview.publicLabel(it) } || item.previewFacts?.restricted == true ||
                 item.groupPreview?.visibleIn(region) == false || item.watched || item.progress != null ||
                 item.resumeSeconds != null || item.preferredEpisode != null || item.continueWatchingActivityAtMillis != null ||
                 item.continueWatchingAdmission != null || item.continueWatchingPermit != null ||
                 item.continueWatchingUnavailableMessage != null || prior != null && prior.name != item.name ||
-                !query.matches(item, time, strict = true)) {
+                !query.matches(item, time, strict = true) || publicPreview &&
+                (item.groupPreview?.sensitive != false || item.previewFacts?.restricted != false || item.liveEvidence ||
+                    !query.permitsPublicRelease(item, time))) {
                 candidates[key] = null
             } else if (prior == null) candidates[key] = item
         }
         return candidates.values.filterNotNull()
     }
+
+    // The interactive grid keeps all pages, even when only twenty entries can be reviewed.
+    internal fun tasteResults() = eligible().takeIf { allowed() }.orEmpty()
+
+    internal fun publicMatches() = eligible(publicPreview = true).take(20).takeIf { allowed() }.orEmpty()
 
     private fun drawKey(item: MetaItem) = HiddenRecommendation.key(item, item.recommendationIds().first()).orEmpty()
 

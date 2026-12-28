@@ -26,16 +26,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import com.vortx.android.R
 import com.vortx.android.engine.AddonHealth
 import com.vortx.android.engine.AddonHealthStore
 import com.vortx.android.model.StoreAddon
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.displayLabel
+import com.vortx.android.ui.safeAddonName
+import com.vortx.android.ui.storeRowKey
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
@@ -58,9 +66,10 @@ fun AddonStoreScreen(viewModel: AddonStoreViewModel, onBack: () -> Unit, modifie
 
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text("Discover add-ons", style = VortXTheme.type.screenTitle) },
+            title = { Text(stringResource(R.string.addon_discover), style = VortXTheme.type.screenTitle,
+                modifier = Modifier.semantics { heading() }, maxLines = 2, overflow = TextOverflow.Ellipsis) },
             navigationIcon = {
-                IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
+                IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = stringResource(R.string.addon_back)) }
             },
         )
         LazyColumn(
@@ -81,7 +90,7 @@ fun AddonStoreScreen(viewModel: AddonStoreViewModel, onBack: () -> Unit, modifie
                 OutlinedTextField(
                     value = query,
                     onValueChange = viewModel::onQueryChange,
-                    placeholder = { Text("Search add-ons", style = VortXTheme.type.body) },
+                    label = { Text(stringResource(R.string.addon_search_label), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     leadingIcon = { Icon(VortXIcons.search, contentDescription = null, tint = colors.textTertiary) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -105,7 +114,7 @@ fun AddonStoreScreen(viewModel: AddonStoreViewModel, onBack: () -> Unit, modifie
                     if (filtered.isEmpty()) {
                         item { EmptyState("No add-ons match \"$query\".") }
                     } else {
-                        items(filtered, key = { it.transportUrl }) { addon ->
+                        items(filtered, key = { storeRowKey(it.transportUrl) }) { addon ->
                             StoreRow(
                                 addon = addon,
                                 health = health[AddonHealthStore.normalizeUrl(addon.transportUrl)] ?: AddonHealth.Unknown,
@@ -134,6 +143,7 @@ private fun StoreRow(
     onInstall: (() -> Unit)?,
 ) {
     val colors = VortXTheme.colors
+    val name = safeAddonName(addon.name, addon.transportUrl) ?: stringResource(R.string.addon_unnamed)
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(VortXTheme.spacing.md),
@@ -149,14 +159,14 @@ private fun StoreRow(
                     if (addon.logo.isNullOrBlank()) {
                         Icon(VortXIcons.addon, contentDescription = null, tint = colors.textTertiary)
                     } else {
-                        AsyncImage(model = addon.logo, contentDescription = addon.name, modifier = Modifier.fillMaxSize())
+                        AsyncImage(model = addon.logo, contentDescription = null, modifier = Modifier.fillMaxSize())
                     }
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(addon.name, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(name, modifier = Modifier.semantics { heading() }, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (addon.summary.isNotBlank()) {
                         Text(
-                            addon.summary,
+                            addon.summary.displayLabel(multiline = true),
                             style = VortXTheme.type.label.copy(color = colors.textSecondary),
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -164,8 +174,8 @@ private fun StoreRow(
                     }
                     if (addon.types.isNotEmpty()) {
                         Text(
-                            addon.types.take(4).joinToString(" · ") { it.replaceFirstChar(Char::uppercase) },
-                            style = VortXTheme.type.label.copy(color = colors.textTertiary),
+                            addon.types.take(4).joinToString(" · ") { it.displayLabel().replaceFirstChar(Char::uppercase) },
+                            style = VortXTheme.type.label.copy(color = colors.textSecondary),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -178,11 +188,14 @@ private fun StoreRow(
                 if (isInstalled) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(VortXIcons.checkmarkCircle, contentDescription = null, tint = colors.accentBright, modifier = Modifier.size(18.dp))
-                        Text("Installed", style = VortXTheme.type.label.copy(color = colors.accentBright))
+                        Text(stringResource(R.string.addon_pairing_installed), style = VortXTheme.type.label.copy(color = colors.accentBright))
                     }
                 } else if (onInstall != null) {
+                    val action = stringResource(if (isInstalling) R.string.addon_installing else R.string.addon_install)
+                    val description = stringResource(R.string.addon_action_named, action, name)
                     Chip(
-                        label = if (isInstalling) "Installing…" else "Install",
+                        label = action,
+                        modifier = Modifier.semantics { contentDescription = description },
                         selected = true,
                         enabled = !isInstalling,
                         leadingIcon = VortXIcons.add,

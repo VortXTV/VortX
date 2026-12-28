@@ -140,6 +140,37 @@ function directory(t, respond) {
   return { host, render, calls, pushes, changes: () => changes };
 }
 
+test("names in the directory, review and installed controls are text while installation keeps its exact URL", async t => {
+  const manifest = { ...listing.manifest, name: "Caf&eacute; &amp;amp; Film",
+    description: "One&lt;br&gt;Two &#60;script&#62; \u202eOK", logo: undefined };
+  const { host, calls, render } = directory(t, url => Response.json(url === collection
+    ? [{ transportUrl, manifest }] : manifest));
+  click(host, "load");
+  await turn();
+  const section = host.querySelector("#community-addons");
+  assert.match(section.textContent, /Café & Film/);
+  assert.match(section.textContent, /One\nTwo <script> +OK/);
+  assert.equal(section.querySelector("script"), null);
+  const search = section.querySelector('input[type="search"]');
+  for (const term of ["Caf&eacute;", "Café & Film"]) {
+    search.value = term;
+    search.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    assert.equal(find(section, "review").getAttribute("aria-label"), "Review Café & Film");
+  }
+  click(section, "review");
+  assert.match(section.textContent, /Café & Film/);
+  click(section, "install");
+  await turn();
+  assert.deepEqual(calls.map(row => row.url), [collection, transportUrl]);
+  render([{ transportUrl, manifest }]);
+  const card = host.querySelector('[data-action="remove-addon"]').closest(".addon-card");
+  assert.match(card.textContent, /Café & Film/);
+  assert.equal(card.querySelector("button").getAttribute("aria-label"), "Remove Café & Film");
+  assert.equal(card.querySelector("script"), null);
+  assert.equal(card.textContent.includes("\u202e"), false);
+  assert.equal(manifest.name, "Caf&eacute; &amp;amp; Film");
+});
+
 test("community browsing discloses the recipient before any request, filters locally and requires review then Install", async t => {
   const other = { transportUrl: "https://audio.example.org/manifest.json", manifest: { id: "audio", name: "Audio" } };
   const { host, calls, changes, pushes } = directory(t, url => Response.json(url === collection

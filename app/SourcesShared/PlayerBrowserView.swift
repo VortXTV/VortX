@@ -133,13 +133,13 @@ struct PlayerBrowserView: View {
                 }
                 if snapshot.policy.canNavigate {
                     if width > 650 {
-                        Text(verbatim: snapshot.meta.name).font(.headline).lineLimit(1)
+                        Text(verbatim: snapshot.meta.name.addonDisplayText).font(.headline).lineLimit(1)
                         Spacer()
                     }
                     episodeFinder(snapshot)
                         .frame(maxWidth: 540)
                 } else {
-                    Text(verbatim: snapshot.meta.name).font(.headline).lineLimit(1)
+                    Text(verbatim: snapshot.meta.name.addonDisplayText).font(.headline).lineLimit(1)
                     Spacer()
                 }
                 Button(action: close) {

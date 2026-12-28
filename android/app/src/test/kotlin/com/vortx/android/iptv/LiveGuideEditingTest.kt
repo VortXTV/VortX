@@ -177,10 +177,14 @@ class LiveGuideEditingTest {
         assertNull(empty.encode())
         assertNull(GuideEdits.decode("x".repeat(2_000_000)))
         assertNull(GuideEdits.decode("{}"))
+        val original = live.guideChanges.value
         assertTrue(live.saveGuideEdits(state, publisher, empty, saved) { true })
+        val revision = live.guideChanges.value
+        assertNotEquals(original, revision)
         assertEquals(saved, live.guideEdits(state, publisher) { true })
         assertFalse(live.saveGuideEdits(state, publisher, empty, empty) { true })
         assertFalse(live.saveGuideEdits(state, publisher, saved, empty) { false })
+        assertEquals(revision, live.guideChanges.value)
         assertNull(live.guideEdits(state, publisher) { false })
         assertEquals(empty, live.guideEdits(state, publisher.copy(accountSlot = "other")) { true })
         assertNull(live.guideEdits(state, publisher.copy(principal = "account.other")) { true })

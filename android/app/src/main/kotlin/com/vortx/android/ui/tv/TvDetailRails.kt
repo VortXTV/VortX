@@ -32,6 +32,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.ratings.MdbListRatings
 import com.vortx.android.ratings.RatingsFormat
 import com.vortx.android.ui.details.RelatedPages
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 
@@ -104,7 +105,7 @@ fun TvWhereToWatchRail(providers: List<WatchProvider>, modifier: Modifier = Modi
                         if (!provider.logoUrl.isNullOrBlank()) {
                             AsyncImage(
                                 model = provider.logoUrl,
-                                contentDescription = provider.name,
+                                contentDescription = null,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize().padding(8.dp),
                             )
@@ -116,7 +117,7 @@ fun TvWhereToWatchRail(providers: List<WatchProvider>, modifier: Modifier = Modi
                         }
                     }
                     Text(
-                        text = provider.name,
+                        text = provider.name.displayLabel(),
                         style = VortXTheme.type.label.copy(color = colors.textTertiary),
                         textAlign = TextAlign.Center,
                         maxLines = 1,
@@ -206,7 +207,7 @@ fun TvCollectionRail(
     ) {
         if (filmPosition == null) Column(modifier = Modifier.padding(horizontal = TvDimens.edge)) {
             Text(text = "Collection".uppercase(), style = VortXTheme.type.eyebrow)
-            Text(text = CollectionClient.collectionRowTitle(collection.name), style = VortXTheme.type.sectionTitle)
+            Text(text = CollectionClient.collectionRowTitle(collection.name).displayLabel(), style = VortXTheme.type.sectionTitle)
         }
         LazyRow(
             state = androidx.compose.foundation.lazy.rememberLazyListState(filmPosition ?: 0),

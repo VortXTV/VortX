@@ -440,3 +440,31 @@ test("camel-case guest links retain only their display fields after admission", 
   assert.equal(admitted.links.length, 0);
   assert.doesNotMatch(JSON.stringify(admitted), /private\.invalid|nm76543/);
 });
+
+test("display labels expand the decoded synopsis and keep original cast routes", async t => {
+  const meta = { ...film, genres: ["Drama"], description: "One &amp;amp; Two&lt;br&gt;" + "Caf&eacute; ".repeat(40),
+    cast: [{ ...ada, character: "Sister &amp; Friend" }], director: ["Ren&eacute; West", "token&#61;synthetic"] };
+  const f = await setup(t, meta, { rows: [
+    { ...film, id: "tt200", name: "West &amp; East" }, { ...film, id: "tt201", name: "token&#61;synthetic" },
+  ] });
+  await f.open();
+  assert.equal(f.find(".desc").textContent, "One & Two\n" + "Café ".repeat(40));
+  assert.equal(f.action("detail-synopsis"), null);
+  assert.match(f.find(".credits").textContent, /Sister & Friend/);
+  assert.match(f.find(".credits").textContent, /René West/);
+  assert.doesNotMatch(f.find(".credits").textContent, /synthetic/);
+  assert.equal(f.all("[data-cast-target]").length, 1);
+  assert.match(f.find("[data-cast-target]").textContent, /West & East/);
+  assert.equal(meta.cast[0].character, "Sister &amp; Friend");
+});
+
+test("display labels preserve the complete reader text across long entity boundaries", async t => {
+  const head = "x".repeat(8189);
+  const tail = "📺".repeat(900) + " END";
+  const f = await setup(t, { ...film, description: head + "&amp;lt;br&amp;gt;🌙" + tail });
+  await f.open();
+  assert.doesNotMatch(f.find(".desc").textContent, /END/);
+  await f.press("detail-synopsis");
+  assert.equal(f.find(".desc").textContent.length, (head + "\n🌙" + tail).length);
+  assert.ok(f.find(".desc").textContent.endsWith("\n🌙" + tail));
+});

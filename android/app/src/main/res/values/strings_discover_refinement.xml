@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="discover_words">Words and phrases</string>
-    <string name="discover_words_hint">Separate phrases with commas. Matches parts of titles, summaries and genres in this catalogue.</string>
+    <string name="discover_words_hint">Separate phrases with commas. Matches parts of titles, summaries, genres and keywords in this catalogue.</string>
     <string name="discover_words_all">Include all</string>
     <string name="discover_words_any">Include at least one</string>
     <string name="discover_words_exclude">Exclude any</string>

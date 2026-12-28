@@ -1,3 +1,4 @@
+import { displayText } from "../lib/displayText";
 import { escapeHtml } from "../lib/dom";
 import { guideText, type LiveGuideChannel } from "../lib/liveGuide";
 import type { LiveGroup, LiveGroupChoices } from "../lib/liveLineup";
@@ -77,7 +78,7 @@ export class GroupPicker {
     let content = "";
     for (let i = this.offset; i < end; i++) {
       const index = matches?.[i] ?? i;
-      const row = rows[index], name = escapeHtml(row.name);
+      const row = rows[index], name = escapeHtml(displayText(row.name));
       const button = (op: string, label: string, pressed?: boolean, disabled = false) =>
         `<button type="button" class="chip" data-action="live-group-${op}" data-index="${index}" aria-label="${label} ${name}"
           ${pressed === undefined ? "" : `aria-pressed="${pressed}"`} ${disabled ? "disabled" : ""}>${label}</button>`;

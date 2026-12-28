@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import com.vortx.android.ui.components.ContinueShelfHeader
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -23,6 +25,7 @@ import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.posterMenuFor
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
 
@@ -51,7 +54,8 @@ internal fun TvHomeCatalogBrowse(
         ) {
             TvFilterChip("Back to Home", selected = false, onClick = onBack,
                 idleAlpha = VortXGlass.navigationFillAlpha, modifier = Modifier.focusRequester(backFocus))
-            Text(catalog?.title ?: "Catalog unavailable", style = VortXTheme.type.sectionTitle)
+            Text(catalog?.title?.displayLabel() ?: "Catalog unavailable", style = VortXTheme.type.sectionTitle,
+                modifier = Modifier.semantics { heading() })
         }
         if (catalog == null) {
             TvEmpty("This Home row is no longer available.", Modifier.weight(1f))

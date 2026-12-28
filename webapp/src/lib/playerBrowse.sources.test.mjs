@@ -80,3 +80,37 @@ test("vertical remote steps read the whole tall source before changing focus wit
     browser.dispose();
   }
 });
+
+test("the mirrored source drawer moves Left to the next choice without changing its action", async () => {
+  const { query } = await fresh();
+  globalThis.HTMLElement = class {};
+  const { document, FakeElement } = createFakeDom({ Base: globalThis.HTMLElement });
+  globalThis.document = document;
+  const style = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({ direction: "rtl" });
+  FakeElement.prototype.append = function(...nodes) { for (const node of nodes) this.appendChild(node); };
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  host.innerHTML = '<button id="pl-sources">Sources</button>';
+  const { mountPlayerBrowser } = await import("./playerBrowseView.ts" + query);
+  const model = { current: () => true, item: { name: "Film" }, sources: () => [0, 1].map(index => ({
+    addon: "Art &amp; Film", current: index === 0, stream: { name: "Caf&eacute; " + index,
+      behaviorHints: { filename: "A&amp;B.mkv" } },
+    facts: () => ({ quality: "HD", pills: [], facts: [] }),
+    select: () => assert.fail("moving must not play"),
+  })) };
+  const browser = mountPlayerBrowser(host, model, { allowed: () => true, seconds: () => 0, show() {} });
+  try {
+    browser.open("sources", true);
+    const [first, second] = host.querySelectorAll(".pb-source");
+    browser.key({ key: "ArrowLeft" });
+    assert.ok(document.activeElement === second);
+    browser.gamepad({ action: "moveRight" });
+    assert.ok(document.activeElement === first);
+    assert.equal(host.querySelector("h3").textContent, "Art & Film");
+    assert.match(first.textContent, /Café 0.*A&amp;B\.mkv/);
+  } finally {
+    browser.dispose();
+    globalThis.getComputedStyle = style;
+  }
+});

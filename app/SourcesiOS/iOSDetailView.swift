@@ -1124,7 +1124,7 @@ struct iOSDetailView: View {
         // Hide the system nav bar so the full-bleed hero runs edge-to-edge under the status bar; the
         // in-hero circular back chevron (heroChrome) is the back affordance. The swipe-from-edge
         // interactive pop still works with a hidden bar.
-        .navigationTitle(meta?.name ?? title)
+        .navigationTitle(displayedDetailTitle(meta?.name ?? title))
         .inlineNavigationTitle()
         .toolbar(.hidden, for: .navigationBar)
         // Hiding the bar also drops UIKit's edge-swipe back on this pushed page (the recognizer's
@@ -1748,7 +1748,7 @@ struct iOSDetailView: View {
                 // #9: a clamped synopsis reads WITH the ratings block on the hero art; the full
                 // description still flows below the action row for anyone who wants all of it.
                 if !detailOptions.hideSynopsis, let synopsis = heroOverview {
-                    Text(verbatim: synopsis)
+                    Text(verbatim: synopsis.addonDisplayParagraph)
                         .font(Theme.Typography.body)
                         .foregroundStyle(Theme.Palette.textSecondary)
                         .lineLimit(3).truncationMode(.tail)
@@ -1867,7 +1867,7 @@ struct iOSDetailView: View {
             #if os(iOS)
             // macOS supplies its own in-content Back via .macBackAffordance() at the same topLeading anchor;
             // showing this disc too would stack two overlapping back affordances (T24), so gate it to iOS.
-            CircleIconButton(systemName: "chevron.left", diameter: Theme.Control.circleChrome) { dismiss() }
+            CircleIconButton(systemName: "chevron.backward", diameter: Theme.Control.circleChrome) { dismiss() }
                 .accessibilityLabel("Back")
             #endif
             Spacer()
@@ -2233,6 +2233,11 @@ struct iOSDetailView: View {
         return item.originalDetailLogo ?? l10n.originalLogo(for: metaRequestID, type: effectiveType)
     }
 
+    private func displayedDetailTitle(_ value: String) -> String {
+        guard LiveTypes.contains(type) else { return value.addonDisplayText }
+        return LiveAgendaCaption.displayText(value, event: liveChannelPage?.channel.isEventListing ?? !LiveGuideChannel.isLinearType(type))
+    }
+
     /// The title block: the addon-provided logo when present (the editorial signature on the tvOS hero),
     /// otherwise the serif hero type.
     @ViewBuilder private var titleOrLogo: some View {
@@ -2244,7 +2249,7 @@ struct iOSDetailView: View {
         let fallback = meta?.logo ?? seedLogo ?? FeaturedHeroItem.metahubLogo(forId: id)
         ResolvedTitleLogo(id: original == nil ? logoID : nil, type: meta?.type ?? type,
                           fallbackLogo: original ?? l10n.logo(for: id) ?? fallback,
-                          maxWidth: 320, maxHeight: 110, accessibilityName: l10n.title(for: id) ?? meta?.name ?? title) {
+                          maxWidth: 320, maxHeight: 110, accessibilityName: displayedDetailTitle(l10n.title(for: id) ?? meta?.name ?? title)) {
             heroTitle
         }
     }
@@ -2256,7 +2261,8 @@ struct iOSDetailView: View {
         // `maxWidth: .infinity, alignment: .leading` lets the title WRAP/scale within the available
         // width instead, so the title can never make the ZStack exceed the screen. Mirrors tvOS,
         // whose hero title wraps inside a width-bounded VStack with no horizontal fixedSize.
-        Text(l10n.title(for: id) ?? meta?.name ?? title)
+        Text(verbatim: displayedDetailTitle(l10n.title(for: id) ?? meta?.name ?? title))
+            .accessibilityAddTraits(.isHeader)
             .font(Theme.Typography.hero).tracking(-1)
             .foregroundStyle(Theme.Palette.textPrimary)
             .lineLimit(3).minimumScaleFactor(0.6)
@@ -2278,7 +2284,7 @@ struct iOSDetailView: View {
         // minimum width tiny, so it always fits and the genres just truncate. With every provider's score
         // the ratings can outgrow one line too, so they move to their own wrapping line above the facts
         // whenever ratings and facts do not fit side by side.
-        let factsLine = facts.isEmpty ? nil : facts.joined(separator: "  ·  ")
+        let factsLine = facts.isEmpty ? nil : facts.map(\.addonDisplayText).joined(separator: "  ·  ")
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
                 primaryRatings(wrapping: false)
@@ -2430,13 +2436,13 @@ struct iOSDetailView: View {
     private func castMemberTile(_ member: TMDBClient.CastMember) -> some View {
         VStack(spacing: Theme.Space.xs) {
             castPhoto(member)
-            Text(member.name)
+            Text(verbatim: member.name.addonDisplayText)
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
             if let role = member.character, !role.isEmpty {
-                Text(role)
+                Text(verbatim: role.addonDisplayText)
                     .font(Theme.Typography.eyebrow)
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .lineLimit(2)
@@ -2474,7 +2480,7 @@ struct iOSDetailView: View {
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .frame(width: 64, alignment: .leading)
-                Text(names.joined(separator: ", "))
+                Text(verbatim: names.map(\.addonDisplayText).joined(separator: ", "))
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -4725,7 +4731,7 @@ struct iOSDetailView: View {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 HStack(alignment: .center, spacing: Theme.Space.sm) {
                     if let station = liveChannelPage?.channel, station.localName != nil || station.localNumber != nil {
-                        Text(verbatim: station.tileName).font(Theme.Typography.sectionTitle).lineLimit(2)
+                        Text(verbatim: station.displayedTileName).font(Theme.Typography.sectionTitle).lineLimit(2)
                     } else { titleOrLogo }
                     liveBadge
                 }
@@ -4770,7 +4776,7 @@ struct iOSDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, Theme.Space.md)
             } else if let d = m.description, !d.isEmpty {
-                Text(d)
+                Text(verbatim: d.addonDisplayParagraph)
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .lineLimit(3)
@@ -4786,7 +4792,7 @@ struct iOSDetailView: View {
             Text(eyebrow)
                 .font(Theme.Typography.eyebrow).tracking(1.5)
                 .foregroundStyle(Theme.Palette.accent)
-            Text(title)
+            Text(verbatim: title.addonDisplayText)
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textPrimary)
                 .lineLimit(1)
@@ -5529,7 +5535,7 @@ struct iOSDetailView: View {
     private func episodePageButton(forward: Bool, count: Int, pageSize: Int,
                                    action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(forward ? "Next" : "Previous", systemImage: forward ? "chevron.right" : "chevron.left")
+            Label(forward ? "Next" : "Previous", systemImage: forward ? "chevron.forward" : "chevron.backward")
                 .font(Theme.Typography.label)
                 .padding(.horizontal, Theme.Space.sm)
                 .frame(minHeight: 44)
@@ -6341,7 +6347,7 @@ struct iOSDetailView: View {
                                 .frame(width: 48, height: 48)
                                 .background(BundledLogo.plateFill)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                Text(provider.name)
+                                Text(verbatim: provider.name.addonDisplayText)
                                     .font(Theme.Typography.label)
                                     .foregroundStyle(Theme.Palette.textTertiary)
                                     .lineLimit(1).frame(width: 64)
@@ -6438,7 +6444,7 @@ struct CinemaEpisodeRailCard: View {
                         .lineLimit(1)
                     trailingStatus
                 }
-                Text(video.episodeTitle).font(Theme.Typography.cardTitle)
+                Text(verbatim: video.episodeTitle.addonDisplayText).font(Theme.Typography.cardTitle)
                     .foregroundStyle(isWatched ? Color.white.opacity(0.86) : Theme.Palette.textPrimary)
                     .lineLimit(2)
                 if let aired = video.released, aired.count >= 10 {
@@ -6457,7 +6463,7 @@ struct CinemaEpisodeRailCard: View {
                     Label("Tap to reveal", systemImage: "eye.slash").font(Theme.Typography.label)
                         .foregroundStyle(Color.white.opacity(0.86)).accessibilityLabel("Description hidden")
                 } else if let overview = video.overview, !overview.isEmpty {
-                    Text(overview).font(Theme.Typography.body).foregroundStyle(Color.white.opacity(0.92))
+                    Text(verbatim: overview.addonDisplayParagraph).font(Theme.Typography.body).foregroundStyle(Color.white.opacity(0.92))
                         .lineLimit(4).fixedSize(horizontal: false, vertical: true)
                 }
                 Text(progress > 0.01 ? "Resume episode" : "Open sources")
@@ -6480,7 +6486,7 @@ struct CinemaEpisodeRailCard: View {
             contained: true,
             forceOpaque: reduceTransparency || accessibilityContrast == .increased)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(coordinate): \(video.episodeTitle)")
+        .accessibilityLabel("\(coordinate): \(video.episodeTitle.addonDisplayText)")
         .accessibilityValue([status, runtimeLabel, qualityLabel].compactMap { $0 }.joined(separator: ", "))
     }
 }
@@ -6707,7 +6713,7 @@ struct iOSEpisodeStreams: View {
         .background(Theme.Palette.canvas.ignoresSafeArea())
         // iOS-only: a macOS navigationTitle on this pushed episode-streams view crashes the shared NSToolbar.
         #if os(iOS)
-        .navigationTitle(shownTitle)
+        .navigationTitle(shownTitle.addonDisplayText)
         .inlineNavigationTitle()
         .toolbar(.hidden, for: .navigationBar)
         .background(RestoreSwipeBack().frame(width: 0, height: 0).allowsHitTesting(false))
@@ -7113,10 +7119,10 @@ struct iOSEpisodeStreams: View {
             ZStack(alignment: .bottomLeading) {
                 backdrop(height: SourcePresentationPolicy.mobileHeroHeight(width: width, viewport: viewport))
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                    Text(meta.name.uppercased())
+                    Text(verbatim: meta.name.addonDisplayText.uppercased())
                         .font(Theme.Typography.eyebrow).tracking(1.5)
                         .foregroundStyle(Theme.Palette.accent)
-                    Text(shownTitle)
+                    Text(verbatim: shownTitle.addonDisplayText).accessibilityAddTraits(.isHeader)
                         .font(Theme.Typography.hero).tracking(-1)
                         .foregroundStyle(Theme.Palette.textPrimary)
                         .lineLimit(3).minimumScaleFactor(0.6)
@@ -7130,7 +7136,7 @@ struct iOSEpisodeStreams: View {
             }
             #if os(iOS)
             .overlay(alignment: .topLeading) {
-                CircleIconButton(systemName: "chevron.left", diameter: Theme.Control.circleChrome) { dismiss() }
+                CircleIconButton(systemName: "chevron.backward", diameter: Theme.Control.circleChrome) { dismiss() }
                     .accessibilityLabel("Back")
                     .padding(Theme.Space.md)
             }
@@ -7389,10 +7395,10 @@ struct iOSEpisodeStreams: View {
         return ZStack(alignment: .bottomLeading) {
             backdrop(height: height)
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                Text(meta.name.uppercased())
+                Text(verbatim: meta.name.addonDisplayText.uppercased())
                     .font(Theme.Typography.eyebrow).tracking(1.5)
                     .foregroundStyle(Theme.Palette.accent)
-                Text(shownTitle)
+                Text(verbatim: shownTitle.addonDisplayText).accessibilityAddTraits(.isHeader)
                     .font(Theme.Typography.hero).tracking(-1)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(3).minimumScaleFactor(0.6)
@@ -7454,7 +7460,7 @@ struct iOSEpisodeStreams: View {
             // One truncating tail line (see iOSDetailView.metaRow) so this row's minimum width stays tiny
             // and can't force the episode hero wider than the iPhone screen (right-edge clip).
             if !facts.isEmpty {
-                Text(facts.joined(separator: "  ·  ")).lineLimit(1).truncationMode(.tail)
+                Text(verbatim: facts.map(\.addonDisplayText).joined(separator: "  ·  ")).lineLimit(1).truncationMode(.tail)
             }
         }
         .font(Theme.Typography.label)
@@ -8537,11 +8543,12 @@ struct iOSRailHeader: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let eyebrow {
-                Text(eyebrow.uppercased())
+                Text(verbatim: eyebrow.addonDisplayText.uppercased())
                     .font(Theme.Typography.eyebrow).tracking(1.5)
                     .foregroundStyle(Theme.Palette.accent)
             }
-            Text(title)
+            Text(verbatim: title.addonDisplayText)
+                .accessibilityAddTraits(.isHeader)
                 .font(Theme.Typography.sectionTitle)
                 .foregroundStyle(Theme.Palette.textPrimary)
         }
@@ -9082,7 +9089,7 @@ struct iOSSourceList: View {
 
     /// One "add-on name: reason" line in the empty state (errored or answered-empty).
     private func addonReasonRow(_ name: String, _ reason: String) -> some View {
-        Text("\(name): \(reason)")
+        Text("\(name.addonDisplayText): \(reason)")
             .font(Theme.Typography.label)
             .foregroundStyle(Theme.Palette.textTertiary)
             .fixedSize(horizontal: false, vertical: true)
@@ -9560,7 +9567,7 @@ struct iOSSourceList: View {
                 proxy.scrollTo(next == 0 ? SourceAddonTabAnchor.all : .addon(addonTabGroups[next - 1].id), anchor: .leading)
             }
         } label: {
-            Image(systemName: forward ? "chevron.right" : "chevron.left")
+            Image(systemName: forward ? "chevron.forward" : "chevron.backward")
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(disabled ? Theme.Palette.textTertiary : Theme.Palette.accent)
                 .frame(width: 34, height: 34)
@@ -9579,7 +9586,7 @@ struct iOSSourceList: View {
         let sourceCount = String(localized: "\(count) sources")
         Button(action: action) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(title.uppercased())
+                Text(verbatim: title.addonDisplayText.uppercased())
                     .font(Theme.Typography.eyebrow)
                     .tracking(1.1)
                     .lineLimit(1)
@@ -9602,7 +9609,7 @@ struct iOSSourceList: View {
             }
         }
         .vortxCardButton(radius: 28)
-        .accessibilityLabel(Text(verbatim: "\(title), \(sourceCount)"))
+        .accessibilityLabel(Text(verbatim: "\(title.addonDisplayText), \(sourceCount)"))
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
@@ -9707,14 +9714,14 @@ struct iOSSourceList: View {
             VStack(spacing: 2) {
                 Label("Show more", systemImage: "chevron.down")
                 HStack(spacing: 4) {
-                    Text(verbatim: group.group.addon).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: group.group.addon.addonDisplayText).lineLimit(1).truncationMode(.middle)
                     Text("· \(shown) of \(total)").fixedSize()
                 }
                 .font(.caption)
             }
         }
         .buttonStyle(ChipButtonStyle())
-        .accessibilityLabel("Show more from \(group.group.addon), \(shown) of \(total) shown")
+        .accessibilityLabel("Show more from \(group.group.addon.addonDisplayText), \(shown) of \(total) shown")
     }
 
     /// Tappable add-on header: name + source count + a chevron that folds the section away. Styled as
@@ -9723,12 +9730,12 @@ struct iOSSourceList: View {
         let isCollapsed = collapsed.contains(group.id)
         let sourceCount = String(localized: "\(group.streams.count) sources")
         return Button {
-            withAnimation(Theme.Motion.state) {
+            withAnimation(reduceMotion ? nil : Theme.Motion.state) {
                 if isCollapsed { collapsed.remove(group.id) } else { collapsed.insert(group.id) }
             }
         } label: {
             HStack(spacing: Theme.Space.sm) {
-                Text(group.addon.uppercased())
+                Text(verbatim: group.addon.addonDisplayText.uppercased())
                     .font(Theme.Typography.eyebrow).tracking(1.5)
                     .foregroundStyle(.white)
                 Text("\(group.streams.count)")
@@ -9750,7 +9757,7 @@ struct iOSSourceList: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(Text(verbatim: "\(group.addon), \(sourceCount)"))
+        .accessibilityLabel(Text(verbatim: "\(group.addon.addonDisplayText), \(sourceCount)"))
         .accessibilityHint(isCollapsed ? String(localized: "Double-tap to expand") : String(localized: "Double-tap to collapse"))
         .accessibilityValue(isCollapsed ? String(localized: "Collapsed") : String(localized: "Expanded"))
         .accessibilityAddTraits(.isHeader)
@@ -9769,7 +9776,7 @@ struct iOSSourceList: View {
         }
         if let archive = stream.archive {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                Text(verbatim: "\(addon) · \(archive.ordinal + 1) · \(archive.name)")
+                Text(verbatim: "\(addon.addonDisplayText) · \(archive.ordinal + 1) · \(archive.name)")
                 Text(verbatim: archive.description).font(.callout).foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .combine)
@@ -10096,12 +10103,12 @@ struct iOSStreamLabel: View {
                 }
                 if !compactLabels || stream.mediaServerSelectionID != nil {
                     let lines = SourcePresentationPolicy.text(
-                        name: stream.name, description: stream.description,
+                        name: stream.name?.addonDisplayParagraph, description: stream.description?.addonDisplayParagraph,
                         filename: stream.behaviorHints?.filename
                     )
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                         Text(verbatim: line)
-                            .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(line)))
+                            .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(line.withoutDisplayIsolates)))
                             .font(Theme.Typography.label)
                             .foregroundStyle(Theme.Palette.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)

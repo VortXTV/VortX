@@ -1,3 +1,5 @@
+import { displayText } from "./displayText";
+import { displayPick } from "./hiddenRecommendations";
 import { browseCatalog, browseIndex, episodePreview, rating, relatedTitles, sourceLines,
   type BrowseSource, type PlayerBrowse, type SeasonExtras } from "./playerBrowse";
 import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "./episodeNavigation";
@@ -79,7 +81,7 @@ function sourceButton(row: BrowseSource, summary: ReturnType<typeof sourceLabels
     badges.innerHTML = summary(facts);
     labels.append(badges);
   }
-  const [name, ...lines] = sourceLines([stream.name, stream.title, stream.description, stream.behaviorHints?.filename]);
+  const [name, ...lines] = sourceLines([stream.name, stream.title, stream.description], stream.behaviorHints?.filename);
   node.append(element("strong", "", name || "Source"), labels);
   const reason = row.explain?.();
   if (reason) node.append(element("span", "source-guidance", reason));
@@ -171,7 +173,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     const shell = pane = element("div", "pb-overlay pb-" + mode);
     const surface = element("div", "pb-panel");
     const panel = mode === "titles" ? element("div", "pb-content") : surface;
-    const heading = mode === "sources" ? "Choose a source" : model.item.name;
+    const heading = mode === "sources" ? "Choose a source" : displayText(model.item.name) || "Untitled";
     const close = button("pb-close", "×");
     close.setAttribute("aria-label", "Return to player");
     const bar = element("div", "pb-header");
@@ -394,7 +396,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
             const score = rating(ep.rating) || extra?.ratings.get(ep.episode!);
             if (score) box.append(element("span", "pb-score", "★ " + score));
           }
-          const name = show && (ep.title || ep.name);
+          const name = show && displayText(ep.title || ep.name);
           title.textContent = name ? code + " · " + name : code;
           caption.textContent = !aired ? "Upcoming" : show ? episodePreview(ep.overview || ep.description) : "";
         };
@@ -575,7 +577,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           ? "https://images.metahub.space/background/big/" + item.id + "/img" : item.background;
         artwork(box, { ...item, background });
         const seen = active && catalog.guide?.completed?.has(item.id);
-        card.append(box, element("strong", "", seen ? "✓ " + item.name : item.name));
+        card.append(box, element("strong", "", (seen ? "✓ " : "") + displayText(item.name)));
         if (active === item.id) card.setAttribute("aria-current", "true");
         card.onclick = async () => {
           if (context || resolving || !current() || !shelf.rail.contains(card)) return;
@@ -658,7 +660,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
             const pair = element("div", "pb-pick");
             const card = movieCard(item);
             const options = button("pb-options", "•••");
-            const key = list.keyOf(item), label = list.label(item);
+            const key = list.keyOf(item), label = displayPick(list.label(item));
             cards.set(key, card);
             card.setAttribute("aria-keyshortcuts", "Shift+F10");
             options.setAttribute("aria-label", "More options for " + label);
@@ -721,7 +723,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
             note.textContent = "Hidden from recommendations.";
             const restore = button("pb-more", "Undo");
             restore.setAttribute("data-undo-pick", "");
-            restore.setAttribute("aria-label", "Undo hiding " + last.label);
+            restore.setAttribute("aria-label", "Undo hiding " + displayPick(last.label));
             restore.onclick = () => {
               if (!current() || !feedback.contains(restore)) return;
               if (list.undo(last.key)) focus(cards.get(last.key) ?? close);
@@ -757,14 +759,14 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     });
     const immediate = catalog.guide;
     if (immediate && current()) {
-      const label = immediate.name + (model.releaseOrder ? " · Release order" : " · Story order");
+      const label = displayText(immediate.name) + (model.releaseOrder ? " · Release order" : " · Story order");
       const total = immediate.completed?.size;
       movies(label + (total === undefined ? "" : " · " + total + " watched"), immediate.parts, immediate.active);
     }
     const collection = movie && !immediate && catalog.group().then(group => {
       if (!group || !current()) return;
       const prior = panel.querySelector(".pb-rail");
-      const buttons = movies(group.name, group.parts, group.active);
+      const buttons = movies(displayText(group.name), group.parts, group.active);
       if (prior && !prior.contains(document.activeElement) && !context && !panel.scrollTop) {
         panel.insertBefore(buttons[0].closest(".pb-rail")!, prior);
         rows.unshift(rows.pop()!);
@@ -785,6 +787,9 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
 
   function move(direction: string, repeat = false) {
     if (!pane) return false;
+    if ((direction === "Left" || direction === "Right") && globalThis.getComputedStyle?.(pane).direction === "rtl") {
+      direction = direction === "Left" ? "Right" : "Left";
+    }
     if (context) {
       const [hide, back] = context.root.querySelectorAll("button");
       focus(direction === "Left" || direction === "Up" ? hide : back);

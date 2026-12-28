@@ -44,6 +44,8 @@ import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EpisodeNavigation
 import com.vortx.android.ui.components.chartFocus
+import com.vortx.android.ui.displayLabel
+import com.vortx.android.ui.readingBlocks
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.tv.TvFilterChip
@@ -136,7 +138,7 @@ internal fun DetailReadingControl(
         val author = if (options.hideCast || !page.editable) emptyList() else detail.directors
         val writers = if (options.hideCast || !page.editable) emptyList() else detail.writers
         val shown = if (options.hideCast || !page.editable || detail.information == null) emptyList() else visibleEpisodes()
-        ReaderDialog(page, tv, detail.name, options.synopsis(synopsis), ratings, money,
+        ReaderDialog(page, tv, detail.name.displayLabel(), options.synopsis(synopsis), ratings, money,
             cast, author, writers, false, detail.information?.originalBackdrop != null,
             appearances = { detail.appearances(it, navigation, shown, options.hideCast) },
             onPerson = { if (page.editable && page.options.showCredits()) { leave(); onPerson(it) } },
@@ -162,7 +164,7 @@ internal fun EpisodeReadingControl(
     val code = stringResource(R.string.detail_read_episode_code, episode.season, episode.episode)
     ReaderTrigger(page, tv, code, manual, current) { close, leave ->
         val cast = page.options.episodeCredits(detail, episode, members, page.editable, veiled = !navigation.visible(episode))
-        ReaderDialog(page, tv, "$code · ${episode.title}", text, scores, null, cast, emptyList(), emptyList(),
+        ReaderDialog(page, tv, "$code · ${episode.title.displayLabel()}", text, scores, null, cast, emptyList(), emptyList(),
             true, false, appearances = { emptyList() },
             onPerson = { if (page.editable && current() && page.options.showCredits()) { leave(); onPerson(it) } }, onJump = {}, close = close)
     }
@@ -223,9 +225,10 @@ private fun ReaderDialog(
                     if (page.editable && !episode)
                         ReadButton(tv, stringResource(R.string.detail_read_options), dialog = true) { editing = true }
                 }
+                val blocks = remember(synopsis) { synopsis?.readingBlocks().orEmpty() }
                 LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     item { ReadingText(heading, title = true) }
-                    if (synopsis != null) item { ReadingText(synopsis) }
+                    items(blocks) { ReadingText(it.displayLabel(multiline = true, fullReader = true)) }
                     ratings?.let { scores -> item {
                         ReadingText(RatingsFormat.tokens(scores).joinToString("  ·  ") { "${it.label} ${it.value}" })
                     } }
@@ -234,7 +237,7 @@ private fun ReaderDialog(
                         item { ReadingText(stringResource(if (episode) R.string.detail_read_guests else R.string.detail_read_cast), true) }
                         items(cast) { credit ->
                             val person = credit.member
-                            val text = listOfNotNull(credit.name, credit.role).joinToString(" · ")
+                            val text = listOfNotNull(credit.name, credit.role).joinToString(" · ") { it.displayLabel() }
                             if (person == null) ReadingText(text)
                             else {
                                 Text(text, style = VortXTheme.type.body, color = colors.accentBright,
@@ -256,10 +259,10 @@ private fun ReaderDialog(
                         }
                     }
                     if (directors.isNotEmpty()) item {
-                        ReadingText(stringResource(R.string.detail_read_directors, directors.joinToString(", ")))
+                        ReadingText(stringResource(R.string.detail_read_directors, directors.joinToString(", ") { it.displayLabel() }))
                     }
                     if (writers.isNotEmpty()) item {
-                        ReadingText(stringResource(R.string.detail_read_writers, writers.joinToString(", ")))
+                        ReadingText(stringResource(R.string.detail_read_writers, writers.joinToString(", ") { it.displayLabel() }))
                     }
                     if (synopsis == null && ratings == null && money == null && cast.isEmpty() && directors.isEmpty() &&
                         writers.isEmpty()) item { ReadingText(stringResource(R.string.detail_read_empty)) }

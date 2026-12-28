@@ -1,5 +1,5 @@
 import { escapeHtml } from "../lib/dom";
-import { hiddenRecommendations, pickFailure, type PickList } from "../lib/hiddenRecommendations";
+import { hiddenRecommendations, displayPick, pickFailure, type PickList } from "../lib/hiddenRecommendations";
 import { blockHeldActivation } from "./sourceBadgeControls";
 
 export function hiddenPicksPanel(): string {
@@ -38,7 +38,7 @@ export function wireHiddenPicks(host: HTMLElement, id: string, binding?: string)
       visible && !painted.entries.length ? "No hidden titles." : "";
     if (!painted || !visible) return;
     list.innerHTML = painted.entries.map(row => {
-      const label = escapeHtml(row.label), type = row.type === "movie" ? "Movie" : "Series";
+      const label = escapeHtml(displayPick(row.label)), type = row.type === "movie" ? "Movie" : "Series";
       return `<li><span><bdi>${label}</bdi> · ${type}</span>
         <button class="chip" type="button" data-restore-pick="${row.key}" aria-label="Restore ${label} · ${type}">Restore</button></li>`;
     }).join("");

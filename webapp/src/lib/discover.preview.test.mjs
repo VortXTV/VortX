@@ -1312,3 +1312,303 @@ test("repeated titles must agree on every release milestone beyond the first upc
   assert.ok(filters("draw").disabled);
   assert.deepEqual(writes, []);
 });
+
+test("offline shortcuts keep the draft editable, show optional reasons, save distinct tastes and handle TV Back", async () => {
+  initTvPlatform();
+  const row = { ...pool[0], id: "tt1000001", genres: ["Comedy", "Family"], runtime: "84 min" };
+  await setup([row, { ...row, name: "Dark", genres: ["Crime"], id: "tt1000002" }]);
+  try {
+    filters("edit").click();
+    field("shortcut").value = "something funny under 90 minutes";
+    filters("interpret").click();
+    assert.equal(field("maxMinutes").value, "89");
+    assert.equal(host.querySelector('[data-mood="Upbeat"]').getAttribute("aria-pressed"), "true");
+    assert.deepEqual(posters(), [row.name, "Dark"]);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(writes, []);
+    field("likes").value = "Comedy";
+    field("dislikes").value = "Crime";
+    field("name").value = "Bright";
+    filters("save").click();
+    assert.deepEqual(posters(), [row.name]);
+    filters("why").click();
+    assert.match(host.querySelector("#discover-grid .discover-reason").textContent, /comedy|84 min/i);
+    filters("edit").click();
+    field("shortcut").value = "this is unsupported";
+    filters("interpret").click();
+    assert.match(filters("feedback").textContent, /try|shortcut/i);
+    assert.equal(field("likes").value, "comedy");
+    field("name").value = "Second";
+    field("likes").value = "Drama";
+    filters("save").click();
+    filters("edit").click();
+    assert.equal(host.querySelectorAll('[data-discover="saved-apply"]').length, 2);
+    host.querySelectorAll('[data-discover="saved-apply"]')[1].click();
+    assert.deepEqual(posters(), [row.name]);
+    filters("edit").click();
+    field("likes").focus();
+    key("Unidentified", { keyCode: 10009 });
+    assert.ok(document.activeElement === filters("edit"));
+    assert.equal(requests.length, 1);
+  } finally { for (const slot of writes) saved.delete(slot); }
+});
+
+function publicDiscovery(t) {
+  const original = addon.transportUrl;
+  addon.transportUrl = "https://catalog.invalid/manifest.json";
+  t.after(() => { addon.transportUrl = original; });
+}
+
+test("Share preview is explicit, contains only current public IMDb title IDs, and retires before copy on a veto", async t => {
+  publicDiscovery(t);
+  const row = { ...pool[0], id: "tt1000003" };
+  const copied = [];
+  navigator.clipboard = { writeText: async text => copied.push(text) };
+  await setup([row, ...["tt0000000", "tt1000004:1:2", "private:token", "tt12", "tt1000005", "tt1000006"].map((id, i) =>
+    ({ ...row, id, hidden: i === 4, adult: i === 5 }))]);
+  filters("edit").click();
+  field("genre").value = "Drama";
+  filters("apply").click();
+  assert.deepEqual(copied, []);
+  filters("share").click();
+  assert.ok(modal());
+  assert.equal(modal().querySelector("[data-share-ids]").textContent, "movie tt1000003");
+  assert.deepEqual(copied, []);
+  modal().querySelector("[data-share-copy]").click();
+  assert.deepEqual(copied, ["movie tt1000003"]);
+  key("Unidentified", { keyCode: 461 });
+  assert.ok(document.activeElement === filters("share"));
+  filters("share").click();
+  const stale = modal().querySelector("[data-share-copy]");
+  globalThis.fetch = async () => Response.json({ metas: [{ ...row, hidden: true }] });
+  await loadMoreDiscover();
+  stale.click();
+  assert.equal(modal(), null);
+  assert.deepEqual(copied, ["movie tt1000003"]);
+  assert.deepEqual(writes, []);
+});
+
+test("legacy Discover sets remain editable and Home saves validate names without leaking provider data", async t => {
+  publicDiscovery(t);
+  await setup(pool);
+  filters("edit").click();
+  field("genre").value = "Drama";
+  field("name").value = "Before";
+  filters("save").click();
+  const [slot] = writes;
+  try {
+    const doc = JSON.parse(saved.get(slot));
+    for (const key of ["mood", "anime", "anthology", "likes", "dislikes", "keywordIn", "keywordOut"]) delete doc.rows[0].filters[key];
+    saved.set(slot, JSON.stringify(doc));
+    await setup(pool);
+    filters("edit").click();
+    filters("saved-apply").click();
+    filters("edit").click();
+    assert.equal(field("genre").value, "Drama");
+    for (const name of ["https://redacted.invalid/key", "a".repeat(49), "token=masked"]) {
+      field("name").value = name;
+      filters("shelf").click();
+      assert.deepEqual(writes, []);
+    }
+    field("name").value = "Light picks";
+    filters("shelf").click();
+    assert.equal(writes.length, 1);
+    assert.doesNotMatch(saved.get(slot), /catalog.invalid|transport|tt123|Sea Wind|private|synthetic/);
+    filters("edit").click();
+    field("name").value = "LIGHT PICKS";
+    filters("shelf").click();
+    assert.equal(writes.length, 1);
+    assert.equal(requests.length, 1);
+  } finally { saved.delete(slot); }
+});
+
+test("TV can reach new fields, the saved shelf action and reversible numeric shortcut chips without moving the caret", async t => {
+  publicDiscovery(t);
+  initTvPlatform();
+  await setup(pool);
+  filters("edit").click();
+  assert.ok(document.activeElement === field("all"));
+  controllerNavigate("moveUp");
+  assert.ok(document.activeElement === field("dislikes"));
+  controllerNavigate("moveUp");
+  assert.ok(document.activeElement === field("likes"));
+  assert.equal(controllerNavigate("moveLeft"), false);
+  field("shortcut").focus();
+  field("shortcut").value = "anthologies from 2020";
+  key("Enter");
+  assert.equal(field("minYear").value, "2020");
+  assert.equal(field("maxYear").value, "2020");
+  const year = host.querySelector('[data-shortcut-clear="year"]');
+  assert.ok(year && year.textContent.includes("2020"));
+  year.focus(); key("Enter");
+  assert.equal(field("minYear").value, "");
+  assert.equal(field("maxYear").value, "");
+  assert.ok(document.activeElement === filters("interpret"));
+  field("name").focus();
+  controllerNavigate("moveDown");
+  controllerNavigate("moveDown");
+  assert.ok(document.activeElement === filters("shelf"));
+  controllerNavigate("moveUp");
+  assert.ok(document.activeElement === filters("save"));
+  controllerNavigate("back");
+  assert.deepEqual(writes, []);
+});
+
+test("a conflicting shortcut never silently drops the first constraint", async () => {
+  await setup(pool);
+  filters("edit").click();
+  field("maxMinutes").value = "90";
+  for (const phrase of ["tense and upbeat", "anime without anime", "under 50 minutes and under 70 minutes", "from 2020 from 2021"]) {
+    field("shortcut").value = phrase;
+    filters("interpret").click();
+    assert.match(filters("feedback").textContent, /haven’t changed/);
+    assert.equal(field("maxMinutes").value, "90");
+  }
+});
+
+test("configured private catalogs keep ordinary filters but cannot save Home shelves, use Library or export IDs", async t => {
+  const original = addon.transportUrl;
+  t.after(() => { addon.transportUrl = original; });
+  for (const path of ["manifest.json?token=synthetic", "opaque/manifest.json", "stremio/secret/manifest.json", "a/../manifest.json"]) {
+    addon.transportUrl = "https://catalog.invalid/" + path;
+    await setup([{ ...pool[0], id: "tt1110001" }]);
+    filters("edit").click();
+    field("genre").value = "Drama";
+    field("name").value = "Local";
+    assert.ok(filters("shelf").hidden);
+    assert.ok(filters("interests").hidden);
+    filters("shelf").click();
+    assert.deepEqual(writes, []);
+    filters("apply").click();
+    assert.deepEqual(posters(), ["Sea Wind"]);
+    assert.ok(filters("share").hidden);
+    filters("share").click();
+    assert.equal(modal(), null);
+  }
+});
+
+test("Library genres are a deliberate local draft from admitted saved cards of the same kind", async t => {
+  publicDiscovery(t);
+  const one = { ...pool[0], id: "tt2220001", genres: ["Comedy"] };
+  const denied = { ...pool[1], id: "tt2220002", genres: ["Drama"], keywords: ["hentai"] };
+  const other = { ...pool[2], id: "tt2220003", type: "series", genres: ["Adventure"] };
+  await setup([one, denied, other]);
+  for (const row of [one, denied, other]) assert.ok(store.toggleLibrary(row));
+  try {
+    writes.length = 0;
+    filters("edit").click();
+    assert.equal(field("likes").value, "");
+    filters("interests").click();
+    assert.equal(field("likes").value, "comedy");
+    assert.equal(requests.length, 1);
+    assert.deepEqual(writes, []);
+  } finally { for (const row of [one, denied, other]) store.toggleLibrary(row); }
+});
+
+test("Share and shelves reject source restrictions and silent spoiler, explicit or upcoming evidence", async t => {
+  publicDiscovery(t);
+  const flags = [{ explicit: true }, { isSpoiler: true }, { behaviorHints: { isExplicit: true } },
+    { links: [{ category: "spoiler", name: "yes" }] }, { links: [{ category: "keyword", name: "nsfw" }] },
+    { keywords: ["Hentai"] }, { releaseStage: "Announced", upcoming: true }];
+  await setup([{ ...pool[0], id: "tt3339999" }, ...flags.map((row, i) => ({ ...pool[0], ...row, id: "tt111000" + i }))]);
+  filters("edit").click();
+  field("genre").value = "Drama";
+  filters("apply").click();
+  filters("share").click();
+  assert.equal(modal().querySelector("[data-share-ids]").textContent, "movie tt3339999");
+  back().click();
+  for (const restriction of flags.slice(0, 6)) {
+    const def = addon.manifest.catalogs[0];
+    Object.assign(def, restriction);
+    try {
+      await setup(pool);
+      assert.ok(!filters("shelf") || filters("shelf").hidden, JSON.stringify(restriction));
+    } finally { for (const key of Object.keys(restriction)) delete def[key]; }
+  }
+});
+
+test("a local-network manifest is never a public share or shelf source", async t => {
+  const original = addon.transportUrl;
+  t.after(() => { addon.transportUrl = original; });
+  for (const host of ["fixture.local", "fixture.lan", "sub.localhost", "example.home.arpa", "catalog.internal"]) {
+    addon.transportUrl = "https://" + host + "/manifest.json";
+    await setup(pool);
+    assert.ok(!filters("shelf") || filters("shelf").hidden, host);
+  }
+});
+
+test("a redirected or private page retires the share preview and Home action while ordinary paging survives", async t => {
+  publicDiscovery(t);
+  for (const policy of ["redirect", "header", "envelope"]) {
+    const row = { ...pool[0], id: "tt1010101" };
+    await setup([row]);
+    filters("edit").click();
+    field("genre").value = "Drama";
+    filters("apply").click();
+    filters("share").click();
+    const held = modal().querySelector("[data-share-copy]");
+    const next = Response.json({ metas: [{ ...row, id: "tt1010102" }], private: policy === "envelope" },
+      { headers: policy === "header" ? { "Cache-Control": "private, max-age=30" } : {} });
+    if (policy === "redirect") Object.defineProperty(next, "redirected", { value: true });
+    globalThis.fetch = async () => next;
+    await loadMoreDiscover();
+    assert.equal(modal(), null);
+    held.click();
+    assert.ok(filters("share").hidden, policy);
+    assert.ok(filters("shelf").hidden, policy);
+    assert.equal(posters().length, 2);
+    assert.deepEqual(writes, []);
+  }
+});
+
+test("catalogue text stays inert and readable on posters, artwork and preview without rewriting the route", async () => {
+  const item = { ...film, id: "opaque&amp;17", name: "Sky &amp;amp; Sea &#x1F31B;",
+    description: "One&lt;br/&gt;Two &#x3c;img src=x&#x3e;", genres: ["Action &amp; Adventure"] };
+  await setup([item]);
+  const poster = host.querySelector("a.poster");
+  assert.equal(poster.querySelector(".poster-name").textContent, "Sky & Sea 🌛");
+  assert.equal(poster.querySelector("img").getAttribute("alt"), "Sky & Sea 🌛");
+  assert.equal(poster.getAttribute("title"), "Sky & Sea 🌛");
+  assert.match(poster.getAttribute("href"), /opaque%26amp%3B17/);
+  assert.equal(triggers()[0].getAttribute("aria-label"), "Preview Sky & Sea 🌛");
+  const trigger = open();
+  try {
+    assert.equal(modal().querySelector("h2").textContent, "Sky & Sea 🌛");
+    assert.match(modal().textContent, /One\nTwo <img src=x>/);
+    assert.match(modal().textContent, /Action & Adventure/);
+    assert.equal(modal().querySelector("img"), null);
+    assert.equal(requests.length, 1);
+  } finally { key("Escape"); }
+  assert.equal(document.activeElement, trigger);
+  assert.deepEqual(writes, []);
+});
+
+test("preview horizontal remote steps follow the layout direction while Tab and Back retain their order", async () => {
+  await setup();
+  const trigger = open();
+  const style = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({ visibility: "visible", direction: "rtl" });
+  try {
+    key("ArrowLeft");
+    assert.equal(document.activeElement === details(), true);
+    key("ArrowRight");
+    assert.equal(document.activeElement === back(), true);
+    key("Tab");
+    assert.equal(document.activeElement === details(), true);
+  } finally {
+    globalThis.getComputedStyle = style;
+    key("GoBack");
+  }
+  assert.equal(document.activeElement === trigger, true);
+});
+
+test("display labels in Discover choices preserve the original result", async () => {
+  const row = { ...pool[0], name: "Sea &amp; Sky" };
+  await setup([row]);
+  filters("edit").click();
+  field("all").value = "Sea";
+  filters("apply-draw").click();
+  assert.match(filters("choice").textContent, /Sea & Sky/);
+  assert.equal(row.name, "Sea &amp; Sky");
+  assert.deepEqual(writes, []);
+});

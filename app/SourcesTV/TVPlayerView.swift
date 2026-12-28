@@ -2484,9 +2484,13 @@ struct TVPlayerView: View {
               let source = observedSource else { return }
         let tracks = player.audioAndSubtitleTracks()
         sourceNoteStarted = load
+        let consent = EpisodeReminderCenter.shared.qualityConsent
+        let facts = consent == nil ? nil : player.playbackMetadataFacts()
+        let measurement = SourcePlaybackNotes.Measurement(width: facts?.width ?? 0, height: facts?.height ?? 0,
+            consent: consent, registry: core.nativeRegistryBinding?.generation)
         SourcePlaybackNotes.shared.record(.started(audio: tracks.audio.contains(where: \.isSelectable),
                                                     captions: tracks.subtitles.contains(where: \.isSelectable)),
-            viewer: sourceNoteViewer, meta: source.meta, group: source.group, stream: source.stream)
+            viewer: sourceNoteViewer, meta: source.meta, group: source.group, stream: source.stream, measurement: measurement)
     }
 
     private func observeSourceFailure() {
@@ -5836,14 +5840,14 @@ struct TVPlayerView: View {
             groupCount += 1
             rows.append(OptionRow(
                 accessibilityID: "sources.group.\(groupIdentity)",
-                label: SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)") + " · " +
+                label: SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)").addonDisplayText + " · " +
                     String(localized: "\(group.streams.count) shown"),
                 isHeader: true
             ))
             for stream in group.streams {
                 count += 1
                 let info = StreamRanking.sourceRowDetail(stream)
-                let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
+                let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)").addonDisplayText
                 let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
                 let notes = SourceExplanations.player(stream: stream, group: group.id,
                     meta: privatePlayback == nil ? (sourceTargetMeta) : nil, audio: sessionAudioLanguages?.first, viewer: sourceNoteViewer)
@@ -6739,7 +6743,7 @@ struct TVPlayerView: View {
 
     /// A concise one-line label for a source: the first line of its name, else its description.
     private func sourceLabel(_ s: CoreStream) -> String {
-        SourcePresentationPolicy.label(name: s.name, description: s.description)
+        AddonSourceDisplay.lines(name: s.name, description: s.description, filename: nil).first ?? String(localized: "Source")
     }
 
     /// Hand a stream to mpv, routing header-gated HTTP streams through the embedded server's

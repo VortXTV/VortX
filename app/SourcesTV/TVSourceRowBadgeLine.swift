@@ -55,13 +55,15 @@ struct TVSourceRowBadgeLine: View {
     @ViewBuilder private func pills(withFacts: Bool) -> some View {
         if pinned {
             Image(systemName: "pin.fill").font(.system(size: 18, weight: .bold))
+                .accessibilityLabel("Pinned source")
                 .foregroundStyle(Theme.Palette.accent)
         }
         // #134: the exact source this title/episode last played, so returning to the page shows which
         // file the viewer chose instead of the list looking reset to source 0.
         if lastPlayed { SourceRowBadge(text: "✓ PLAYED", style: .status).modifier(fit(.whole, withFacts)) }
         if withFacts, let quality = facts.quality { SourceRowBadge(text: quality, style: .quality).fixedSize() }
-        SourceRowBadge(text: addon.uppercased()).modifier(fit(.truncates, withFacts))
+        let label = addon.addonDisplayText
+        SourceRowBadge(text: label.uppercased(), spoken: label).modifier(fit(.truncates, withFacts))
         if isTorrent { SourceRowBadge(text: "TORRENT").modifier(fit(.whole, withFacts)) }
         // Cache chip: instant from the user's debrid account (coordinator-confirmed raw torrent) OR the
         // add-on already advertises the source as cached. Never on the viewer's own media server.

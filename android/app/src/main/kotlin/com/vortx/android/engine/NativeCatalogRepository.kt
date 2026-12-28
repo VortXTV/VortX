@@ -1014,7 +1014,8 @@ internal class NativeCatalogRepository(
             currentCoroutineContext().ensureActive()
             check(current() && page.groups.singleOrNull()?.let { it.addonId == addon.id && it.status == "ready" } == true)
             val admitted = policyPage(mounted, page, read, slot, listOf(page))
-            val items = EngineState.parseCatalogs(VortxResourceProjection.board(listOf(admitted), addons))
+            val items = EngineState.parseHomeCatalogs(VortxResourceProjection.board(listOf(admitted), addons),
+                mapOf(spec.key to spec.drawEvidence))
                 .flatMap { it.items }.filter { choice.allows(it.type.id) }.distinctBy { it.type to it.id }
             val cursor = CatalogCursor(mounted, spec, page, previous)
             currentCoroutineContext().ensureActive()
@@ -1506,7 +1507,8 @@ internal class NativeCatalogRepository(
     private suspend fun fetchHome(session: VortxNativeSession, read: VortxNativeRead, selection: HomeLoad): List<Catalog> {
         val specs = catalogs(read).filter { canLoad(it, emptySet()) }
         val pages = session.load("board", read.owner, specs.map { it.request() to listOf(it.addon) })
-        val parsedRows = EngineState.parseCatalogs(board(pages, registry(read), read, "board"), specs.associate { it.key to it.title }).associateBy { it.id }
+        val parsedRows = EngineState.parseHomeCatalogs(board(pages, registry(read), read, "board"),
+            specs.associate { it.key to it.drawEvidence }, specs.associate { it.key to it.title }).associateBy { it.id }
         val rows = specs.zip(pages).mapNotNull { (spec, page) ->
             val cursor = CatalogCursor(session, spec, page)
             val failed = page.groups.isNotEmpty() && page.groups.none { it.status == "ready" }
@@ -1573,7 +1575,8 @@ internal class NativeCatalogRepository(
             val extra = if (previous.cursor.offset == 0) emptyList() else listOf("skip" to previous.cursor.offset.toString())
             val page = session.load(slot, read.owner, listOf(previous.spec.request(extra) to listOf(previous.spec.addon))).single()
             requireSettled(page)
-            val next = EngineState.parseCatalogs(board(listOf(page), listOf(previous.spec.addon), read, slot)).flatMap { it.items }
+            val next = EngineState.parseHomeCatalogs(board(listOf(page), listOf(previous.spec.addon), read, slot),
+                mapOf(previous.spec.key to previous.spec.drawEvidence)).flatMap { it.items }
             val cursor = CatalogCursor(session, previous.spec, page, previous.cursor)
             val items = com.vortx.android.home.mergeHomePreviews(previous.catalog.items, next)
             val updated = previous.catalog.copy(items = items, hasNextPage = cursor.more, pageGeneration = cursor.generation,

@@ -864,26 +864,27 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
                 Image(uiImage: heroLogo.image).resizable().aspectRatio(contentMode: .fit)
                     .frame(maxWidth: 540, maxHeight: 180, alignment: .leading)
                     .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
-                    .accessibilityLabel(hero.title)
+                    .accessibilityLabel(hero.title.addonDisplayText)
+                    .accessibilityAddTraits(.isHeader)
             } else {
-                Text(hero.title)
+                Text(verbatim: hero.title.addonDisplayText).accessibilityAddTraits(.isHeader)
                     .font(Theme.Typography.screenTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(2).minimumScaleFactor(0.7)
                     .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
             }
-            Text(hero.metaLine)
+            Text(verbatim: hero.metaLine.addonDisplayText)
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .padding(.top, 14)
             if let genres = hero.genreLine {
-                Text(genres)
+                Text(verbatim: genres.addonDisplayText)
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .padding(.top, 6)
             }
             if let overview = hero.overview, !overview.isEmpty {
-                Text(overview)
+                Text(verbatim: overview.addonDisplayParagraph)
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .lineLimit(3).lineSpacing(5)
@@ -988,7 +989,7 @@ struct LandscapeArt: View {
                     .frame(maxWidth: width * 0.6, maxHeight: height * 0.42, alignment: .bottomLeading)
                     .padding(Theme.Space.md)
             } else {
-                Text(title)
+                Text(verbatim: title.addonDisplayText)
                     .font(.system(size: 22, weight: .bold)).lineLimit(2)
                     .foregroundStyle(.white).shadow(color: .black.opacity(0.6), radius: 4, y: 1)
                     .padding(Theme.Space.md)
@@ -1152,7 +1153,7 @@ struct PosterCard: View {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 Group {
                     if serverTitleOnly || watching?.options.art == .title {
-                        ServerTitleArt(title: displayTitle, type: type, accent: Theme.Palette.accent,
+                        ServerTitleArt(title: displayTitle.addonDisplayText, type: type, accent: Theme.Palette.accent,
                                        showTitle: hidesLabels)
                             .frame(width: cardWidth, height: landscape ? (cardWidth * 9 / 16).rounded() : cardWidth * 1.5)
                             .clipShape(RoundedRectangle(cornerRadius: catalogPrefs.posterRadius.radius, style: .continuous))
@@ -1205,7 +1206,7 @@ struct PosterCard: View {
                         if let moviePlays { MovieWatchBadge(count: moviePlays) }
                     }
                 if !hidesLabels {
-                    Text(displayTitle)
+                    Text(verbatim: displayTitle.addonDisplayText)
                         .font(.system(size: 18, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -1213,7 +1214,7 @@ struct PosterCard: View {
                         .frame(width: cardWidth, alignment: .leading)
                 }
                 if let episode = watching?.episodeLabel {
-                    Text(episode).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    Text(verbatim: episode.addonDisplayText).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true).frame(width: cardWidth, alignment: .leading)
                 }
             }

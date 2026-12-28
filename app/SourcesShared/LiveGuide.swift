@@ -105,6 +105,215 @@ struct LiveGuideChannel: Identifiable, Hashable, Sendable, CustomStringConvertib
     }
 }
 
+/// A title and, for a series, its exact episode. The station's event ID is
+/// independent of these fields. A title string is never a join key.
+struct LiveReleaseReference: Hashable, Sendable {
+    let titleID: String
+    let episodeID: String?
+
+    private static func imdb(_ value: String) -> Bool {
+        value.range(of: #"^tt[0-9]{7,10}\z"#, options: .regularExpression) != nil
+    }
+
+    private static func episodeParent(_ value: String) -> String? {
+        guard value.range(of: #"^tt[0-9]{7,10}:[0-9]{1,4}:[0-9]{1,5}\z"#, options: .regularExpression) != nil else { return nil }
+        return String(value.prefix(while: { $0 != ":" }))
+    }
+
+    var global: Bool {
+        guard Self.imdb(titleID) else { return false }
+        return episodeID.map { Self.episodeParent($0) == titleID } ?? true
+    }
+
+    func stationPreference(provider: String) -> String {
+        LiveGuideChannel.digest("release-station." + provider + "." + (episodeID == nil ? "movie." : "series.") + titleID)
+    }
+
+    private enum Field: String, CodingKey {
+        case behaviorHints, behavior_hints
+        case titleId, titleID, title_id, metaId, metaID, meta_id, parentId, parentID, parent_id
+        case movieId, movieID, movie_id, seriesId, seriesID, series_id, showId, showID, show_id
+        case imdbId, imdbID, imdb_id, episodeId, episodeID, episode_id, videoId, videoID, video_id
+        case season, episode, seasonNumber, season_number, episodeNumber, episode_number
+    }
+
+    private enum Restriction: String, CodingKey {
+        case behaviorHints, behavior_hints
+        case withdrawn, isWithdrawn, is_withdrawn, removed, hidden, isHidden, is_hidden
+        case isPrivate, is_private, privateFlag = "private", blocked, isBlocked, is_blocked, disabled
+    }
+
+    /// A restriction applies to its whole subtree, including station and
+    /// response envelopes. This permission affects release links only.
+    static func permitsLinks(_ decoder: Decoder) throws -> Bool {
+        let root = try decoder.container(keyedBy: Restriction.self)
+        var layers = [root]
+        for key: Restriction in [.behaviorHints, .behavior_hints] where root.contains(key) {
+            if try !root.decodeNil(forKey: key) {
+                layers.append(try root.nestedContainer(keyedBy: Restriction.self, forKey: key))
+            }
+        }
+        for layer in layers {
+            for key in layer.allKeys where key != .behaviorHints && key != .behavior_hints {
+                if try layer.decode(Bool.self, forKey: key) { return false }
+            }
+        }
+        return true
+    }
+
+    /// All aliases must agree. An unrecognised optional value may leave the
+    /// programme visible in the guide, but cannot grant a release link.
+    static func decode(_ decoder: Decoder, event: String) throws -> Self? {
+        guard try permitsLinks(decoder) else { return nil }
+        let root = try decoder.container(keyedBy: Field.self)
+        var rows = [root]
+        for key: Field in [.behaviorHints, .behavior_hints] where root.contains(key) {
+            if try !root.decodeNil(forKey: key) { rows.append(try root.nestedContainer(keyedBy: Field.self, forKey: key)) }
+        }
+        var movie: String?, series: String?, episode: String?, parent: String?, imdb: String?
+        var seasonNumber: Int?, episodeNumber: Int?
+        func accept<T: Equatable>(_ slot: inout T?, _ value: T) -> Bool {
+            if let slot { return slot == value }
+            slot = value
+            return true
+        }
+        for row in rows {
+            for key in row.allKeys {
+                let valid: Bool
+                switch key {
+                case .behaviorHints, .behavior_hints: continue
+                case .movieId, .movieID, .movie_id:
+                    valid = try accept(&movie, row.decode(String.self, forKey: key))
+                case .imdbId, .imdbID, .imdb_id:
+                    valid = try accept(&imdb, row.decode(String.self, forKey: key))
+                case .seriesId, .seriesID, .series_id, .showId, .showID, .show_id:
+                    valid = try accept(&series, row.decode(String.self, forKey: key))
+                case .episodeId, .episodeID, .episode_id, .videoId, .videoID, .video_id:
+                    valid = try accept(&episode, row.decode(String.self, forKey: key))
+                case .titleId, .titleID, .title_id, .metaId, .metaID, .meta_id, .parentId, .parentID, .parent_id:
+                    valid = try accept(&parent, row.decode(String.self, forKey: key))
+                case .season, .seasonNumber, .season_number:
+                    valid = try accept(&seasonNumber, row.decode(Int.self, forKey: key))
+                case .episode, .episodeNumber, .episode_number:
+                    valid = try accept(&episodeNumber, row.decode(Int.self, forKey: key))
+                }
+                if !valid { return nil }
+            }
+        }
+        guard let result = parse(event: event, movie: movie, imdb: imdb, series: series, episode: episode),
+              parent == nil || parent == result.titleID else { return nil }
+        if seasonNumber != nil || episodeNumber != nil {
+            guard let seasonNumber, let episodeNumber,
+                  result.episodeID == "\(result.titleID):\(seasonNumber):\(episodeNumber)" else { return nil }
+        }
+        return result
+    }
+
+    static func parse(event: String, movie: String?, imdb: String?, series: String?, episode: String?) -> Self? {
+        guard event.utf8.count <= 512,
+              [movie, imdb, series, episode].compactMap({ $0 }).allSatisfy({
+                  $0.utf8.count <= 256 && $0.lowercased() != "null" &&
+                      $0.range(of: #"^[A-Za-z0-9_][A-Za-z0-9_:.-]*\z"#, options: .regularExpression) != nil
+              }), imdb.map(Self.imdb) != false else { return nil }
+        let canonicalSeries = episodeParent(event)
+        if series != nil || episode != nil || canonicalSeries != nil {
+            guard movie == nil, !Self.imdb(event), let video = episode ?? (canonicalSeries == nil ? nil : event),
+                  let parent = series ?? episodeParent(video), parent != video,
+                  imdb == nil || imdb == parent, episodeParent(video).map({ $0 == parent }) ?? true,
+                  canonicalSeries == nil || event == video else { return nil }
+            return Self(titleID: parent, episodeID: video)
+        }
+        guard let id = movie ?? imdb ?? (Self.imdb(event) ? event : nil),
+              imdb == nil || imdb == id, !Self.imdb(event) || event == id, episodeParent(id) == nil else { return nil }
+        return Self(titleID: id, episodeID: nil)
+    }
+}
+
+/// A bounded, in-memory projection of successful visible Guide reads. Starting
+/// another read retires the prior grant, even if refresh fails or is cancelled.
+@MainActor final class LiveReleaseListings: ObservableObject {
+    static let shared = LiveReleaseListings()
+
+    struct Match: Identifiable, Equatable {
+        let ticket: UUID
+        let channel: LiveGuideChannel
+        let row: LiveGuideProgramme
+        let deadline: Date
+        var id: String { row.occurrence?.event ?? "" }
+
+        // The loader verified both exact boundaries against the full station response.
+        func canWatch(at now: Date) -> Bool { now < deadline && row.isOn(at: now) }
+    }
+
+    private struct Page {
+        let loaded: Date
+        let current: () -> Bool
+        let items: [LiveReleaseReference: [Match]]
+    }
+
+    private var recent = [String]()
+    private var pending = [String: UUID]()
+    private var pages = [String: Page]()
+    @Published private(set) var revision: UInt64 = 0
+
+    func begin(_ station: LiveGuideChannel, id: UUID) {
+        let key = station.stationKey
+        recent.removeAll { $0 == key }
+        recent.append(key)
+        if recent.count > 64 {
+            let retired = recent.removeFirst()
+            pages[retired] = nil
+            pending[retired] = nil
+        }
+        pending[key] = id
+        pages[key] = nil
+        revision &+= 1
+    }
+
+    func finish(_ station: LiveGuideChannel, id: UUID, rows: [LiveGuideProgramme], at now: Date,
+                current: @escaping () -> Bool) {
+        let key = station.stationKey
+        guard pending[key] == id else { return }
+        pending[key] = nil
+        guard current(), station.isLinearStation, rows.count <= 8192 else { return }
+        var items = [LiveReleaseReference: [Match]]()
+        // Reject ambiguous boundaries in one pass before the Guide's full row checks.
+        var starts = [Date: Int]()
+        for row in rows { starts[row.start, default: 0] += 1 }
+        var count = 0
+        for row in rows where row.end > now {
+            guard let media = row.release, row.occurrence != nil, starts[row.end] == 1 else { continue }
+            // Keep the same ambiguity, provider, redirect and end-boundary
+            // checks as Choose live source in the Guide.
+            guard row.canChooseLive(on: station, in: rows, now: row.start) else { continue }
+            let deadline = min(row.end, now.addingTimeInterval(LiveGuideModel.freshFor))
+            items[media, default: []].append(Match(ticket: id, channel: station, row: row, deadline: deadline))
+            count += 1
+            if count == 128 { break }
+        }
+        guard !items.isEmpty else { return }
+        pages[key] = Page(loaded: now, current: current, items: items)
+        revision &+= 1
+    }
+
+    func contains(_ media: LiveReleaseReference) -> Bool {
+        pages.values.contains { $0.items[media] != nil }
+    }
+
+    func matches(_ media: LiveReleaseReference, provider: String, day: Date, calendar: Calendar, now: Date,
+                 allowed: (LiveGuideChannel) -> Bool) -> [Match] {
+        var result = [Match]()
+        for page in pages.values {
+            guard let items = page.items[media], let station = items.first?.channel,
+                  (0..<LiveGuideModel.freshFor).contains(now.timeIntervalSince(page.loaded)),
+                  media.global || provider == LiveGuideChannel.digest(station.addonBase),
+                  page.current(), allowed(station) else { continue }
+            result += items.filter { $0.row.end > now && calendar.isDate($0.row.start, inSameDayAs: day) }
+        }
+        return result.sorted { ($0.row.start, $0.id) < ($1.row.start, $1.id) }
+    }
+}
+
 /// An occurrence is meaningful only on the exact station whose metadata supplied it.
 struct LiveGuideOccurrence: Equatable, Sendable {
     let stationKey: String
@@ -130,6 +339,7 @@ struct LiveGuideProgramme: Identifiable, Equatable, Sendable {
     var league: String?
     // Present only for tied, fully compared provider records. Never use this for actions.
     var repeatedCell: String?
+    var release: LiveReleaseReference?
 
     /// This grants only the normal live source picker. An archive cannot be inferred from a listing.
     func canChooseLive(on channel: LiveGuideChannel, in rows: [Self], now: Date) -> Bool {
@@ -391,6 +601,8 @@ enum LiveGuidePolicy {
         let released: String?
         let overview: String?
 
+        var release: LiveReleaseReference?
+
         // Optional category fields can be a name or a list. Unknown shapes cannot invalidate the schedule.
         struct Categories: Decodable, Sendable {
             private struct Label: Decodable {
@@ -519,7 +731,7 @@ enum LiveGuidePolicy {
                                       validRange: validRange, kind: video.kind(for: title),
                                       teams: video.participants,
                                       league: video.conflictingCompetition ? nil : (video.league?.single ?? video.competition?.single),
-                                      repeatedCell: video.repeatedCell)
+                                      repeatedCell: video.repeatedCell, release: occurrence == nil ? nil : video.release)
         }
     }
 
@@ -785,7 +997,7 @@ final class LiveGuideModel: ObservableObject {
     private var queue: [LiveGuideChannel] = []
     private var jobs: [UUID: Task<Void, Never>] = [:]
     private static let maxConcurrent = 4
-    private static let freshFor: TimeInterval = 15 * 60
+    fileprivate static let freshFor: TimeInterval = 15 * 60
     private static let retryAfter: TimeInterval = 30
 
     private let clock: () -> Date
@@ -794,12 +1006,14 @@ final class LiveGuideModel: ObservableObject {
     private let listed: (LiveGuideChannel) -> Bool
     private let enabled: (LiveGuideChannel) -> Bool
     private let onDisabled: (LiveGuideChannel) -> Void
+    private let releaseListings: LiveReleaseListings?
     private let onLoaded: (LiveGuideChannel, [LiveGuideProgramme], Date) -> Void
 
     init(current: @escaping () -> Bool, listed: @escaping (LiveGuideChannel) -> Bool = { _ in true },
          clock: @escaping () -> Date = Date.init,
          enabled: @escaping (LiveGuideChannel) -> Bool = { _ in true },
          onDisabled: @escaping (LiveGuideChannel) -> Void = { _ in },
+         releaseListings: LiveReleaseListings? = nil,
          onLoaded: @escaping (LiveGuideChannel, [LiveGuideProgramme], Date) -> Void = { _, _, _ in },
          read: ((URLRequest) async throws -> (Data, URLResponse))? = nil) {
         self.current = current
@@ -808,6 +1022,7 @@ final class LiveGuideModel: ObservableObject {
         self.onDisabled = onDisabled
         self.clock = clock
         self.onLoaded = onLoaded
+        self.releaseListings = releaseListings
         if let read {
             self.read = { request, _ in try await read(request) }
         } else {
@@ -837,7 +1052,9 @@ final class LiveGuideModel: ObservableObject {
                 if schedules[channel]?.hasRemaining(at: now) == true { return }
             }
         }
-        pending[channel] = UUID()
+        let ticket = UUID()
+        pending[channel] = ticket
+        releaseListings?.begin(channel, id: ticket)
         let retained = attempts[channel].map { now >= $0.at } == true ? schedules[channel]?.unexpired(at: now) : nil
         schedules[channel] = retained ?? .loading
         queue.append(channel)
@@ -923,6 +1140,10 @@ final class LiveGuideModel: ObservableObject {
                 // A stale listing retained after a failed refresh is display-only.
                 if case .loaded(let rows) = result, rows.first?.attribution == .station(channel.stationKey),
                    self.current(), self.listed(channel) {
+                    self.releaseListings?.finish(channel, id: id, rows: rows, at: finished) {
+                        [current = self.current, listed = self.listed, enabled = self.enabled] in
+                        current() && listed(channel) && enabled(channel)
+                    }
                     self.onLoaded(channel, rows, finished)
                 }
             }
@@ -943,10 +1164,12 @@ final class LiveGuideModel: ObservableObject {
                 let id, type: String?
                 let videos: [Row]?
                 let disabled: Bool
+                let permitsLinks: Bool
 
                 private enum CodingKeys: String, CodingKey { case id, type, videos, behaviorHints, hasScheduledVideos }
                 init(from decoder: Decoder) throws {
                     let meta = try decoder.container(keyedBy: CodingKeys.self)
+                    permitsLinks = (try? LiveReleaseReference.permitsLinks(decoder)) == true
                     id = try meta.decodeIfPresent(String.self, forKey: .id)
                     type = try meta.decodeIfPresent(String.self, forKey: .type)
                     let hints = try? meta.nestedContainer(keyedBy: CodingKeys.self, forKey: .behaviorHints)
@@ -956,6 +1179,14 @@ final class LiveGuideModel: ObservableObject {
                 }
             }
             let meta: Meta
+            let permitsLinks: Bool
+
+            private enum CodingKeys: String, CodingKey { case meta }
+            init(from decoder: Decoder) throws {
+                let root = try decoder.container(keyedBy: CodingKeys.self)
+                meta = try root.decode(Meta.self, forKey: .meta)
+                permitsLinks = meta.permitsLinks && (try? LiveReleaseReference.permitsLinks(decoder)) == true
+            }
         }
         let redirects = LiveGuideRedirects()
         guard let (data, response) = try? await read(request, redirects),
@@ -969,6 +1200,9 @@ final class LiveGuideModel: ObservableObject {
         if envelope.meta.disabled { return exact ? .disabled : .unavailable }
         guard let videos = envelope.meta.videos else { return .unavailable }
         var rows = videos.compactMap(\.video)
+        if !envelope.permitsLinks {
+            for i in rows.indices { rows[i].release = nil }
+        }
         // A missing identity, redirect or undecodable row can hide a conflicting occurrence.
         let attributed = exact && rows.count == videos.count
         // Compare the complete source objects only when the provider repeats an ID.
@@ -991,5 +1225,30 @@ final class LiveGuideModel: ObservableObject {
         }
         let programmes = LiveGuidePolicy.programmes(from: rows, station: attributed ? channel : nil)
         return programmes.isEmpty ? .unavailable : .loaded(attributed ? programmes : programmes.map(\.displayOnly))
+    }
+}
+
+extension LiveGuidePolicy.VideoInput {
+    // Keep the memberwise construction used for display-only schedules. Only
+    // a complete provider object can establish an external title reference.
+    init(from decoder: Decoder) throws {
+        let row = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(id: try row.decodeIfPresent(String.self, forKey: .id),
+                  title: try row.decodeIfPresent(String.self, forKey: .title),
+                  name: try row.decodeIfPresent(String.self, forKey: .name),
+                  released: try row.decodeIfPresent(String.self, forKey: .released),
+                  overview: try row.decodeIfPresent(String.self, forKey: .overview))
+        category = try row.decodeIfPresent(Categories.self, forKey: .category)
+        categories = try row.decodeIfPresent(Categories.self, forKey: .categories)
+        genre = try row.decodeIfPresent(Categories.self, forKey: .genre)
+        genres = try row.decodeIfPresent(Categories.self, forKey: .genres)
+        type = try row.decodeIfPresent(Categories.self, forKey: .type)
+        groupTitle = try row.decodeIfPresent(Categories.self, forKey: .groupTitle)
+        league = try row.decodeIfPresent(Names.self, forKey: .league)
+        competition = try row.decodeIfPresent(Names.self, forKey: .competition)
+        homeTeam = try row.decodeIfPresent(Names.self, forKey: .homeTeam)
+        awayTeam = try row.decodeIfPresent(Names.self, forKey: .awayTeam)
+        teams = try row.decodeIfPresent(Names.self, forKey: .teams)
+        release = try? LiveReleaseReference.decode(decoder, event: id ?? "")
     }
 }

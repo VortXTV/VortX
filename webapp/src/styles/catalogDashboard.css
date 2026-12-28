@@ -1,11 +1,13 @@
 /* Home uses the same surface and focus colours in the browser, desktop and TV packages. */
 #home-catalogs,
+#home-shelves:not([hidden]),
 .home-folder-rows {
   display: flex;
   flex-direction: column;
   gap: 1.75rem;
   min-width: 0;
 }
+#home-shelves .rail-title { overflow-wrap: anywhere; }
 .home-folder,
 .catalog-dashboard {
   min-width: 0;

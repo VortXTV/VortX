@@ -84,6 +84,7 @@ import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.HomeViewModel
 import com.vortx.android.ui.viewmodel.StremioXViewModelFactory
@@ -485,8 +486,8 @@ private fun TvAmbientScreen(state: AmbientIdleState, slide: AmbientSlide) {
     val density = LocalDensity.current
     val label = when (slide.kind) {
         AmbientSlide.Kind.GENERIC -> stringResource(R.string.ambient_label_generic)
-        AmbientSlide.Kind.CONTINUE_WATCHING -> stringResource(R.string.ambient_label_continue, slide.title)
-        else -> stringResource(R.string.ambient_label_other, slide.title, ambientCaption(slide.kind))
+        AmbientSlide.Kind.CONTINUE_WATCHING -> stringResource(R.string.ambient_label_continue, slide.title.displayLabel())
+        else -> stringResource(R.string.ambient_label_other, slide.title.displayLabel(), ambientCaption(slide.kind))
     }
     Box(
         modifier = Modifier
@@ -566,7 +567,7 @@ private fun AmbientSlideArt(slide: AmbientSlide, minute: Long) {
                 Text(text = ambientCaption(slide.kind).uppercase(), style = VortXTheme.type.eyebrow, color = colors.textSecondary)
                 Spacer(modifier = Modifier.height(8.dp))
                 if (slide.title.isNotEmpty()) {
-                    Text(text = slide.title, style = VortXTheme.type.hero, color = colors.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(text = slide.title.displayLabel(), style = VortXTheme.type.hero, color = colors.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (slide.resumable) {
                     Spacer(modifier = Modifier.height(12.dp))

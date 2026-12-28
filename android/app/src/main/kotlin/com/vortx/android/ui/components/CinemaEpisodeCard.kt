@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.vortx.android.ratings.MdbListRatings
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -63,9 +64,10 @@ fun CinemaEpisodeCard(
     thumb: @Composable () -> Unit,
 ) {
     val status = cinemaEpisodeStatus(watched, progress)
+    val name = title.displayLabel()
     Column(
         modifier = modifier.vortxGlass(VortXShapes.card, VortXGlass.cardFillAlpha, shadow = VortXGlass.Shadow.flat)
-            .semantics { contentDescription = "$code, $title"; stateDescription = status }
+            .semantics { contentDescription = "$code, $name"; stateDescription = status }
             .focusRequester(focusRequester)
             .combinedClickable(onClick = onClick, onLongClick = onToggleWatched)
             .padding(VortXTheme.spacing.md),
@@ -92,13 +94,13 @@ fun CinemaEpisodeCard(
             Text(code, style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.accent), modifier = Modifier.weight(1f))
             Text(status, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textPrimary))
         }
-        Text(title, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(name, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
         listOfNotNull(airDate?.takeIf(String::isNotBlank), runtime?.takeIf(String::isNotBlank)?.let { "Typical · $it" }, quality?.takeIf(String::isNotBlank))
             .takeIf { it.isNotEmpty() }?.let {
-                Text(it.joinToString(" · "), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(it.joinToString(" · ") { field -> field.displayLabel() }, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         overview?.takeIf(String::isNotBlank)?.let {
-            Text(it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary), maxLines = 4, overflow = TextOverflow.Ellipsis)
+            Text(it.displayLabel(multiline = true), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary), maxLines = 4, overflow = TextOverflow.Ellipsis)
         }
         Chip(label = if (watched) "Mark unwatched" else "Mark watched", selected = watched, onClick = onToggleWatched)
         onMarkThrough?.let { EpisodePrefixButton(code, tv = false, it) }

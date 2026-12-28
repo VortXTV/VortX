@@ -180,10 +180,22 @@ internal fun rememberLiveGuideLoader(
     val scope = rememberCoroutineScope()
     val boardCurrent = LocalLiveBoardCurrent.current
     val board = LocalLiveStationBoard.current
+    val retained = guideSource()
+    val model = LocalLiveRecordViewModel.current
+    val viewer = LocalFixtureViewer.current
     remember(board) {
+        val upcoming = if (retained != null && model != null && viewer != null && board != null)
+            UpcomingGuide.capture(model, viewer, live, state, boardCurrent) else null
         LiveGuideLoader(scope, current = { live.isCurrent(state) && (board == null || boardCurrent()) }, onLoaded = { channel, programmes ->
             live.reconcile(state, channel, programmes)
-        })
+        }).also { loader ->
+            if (upcoming != null && retained != null) loader.releaseSink = { channel, rows ->
+                if (retained.live === model && upcoming.current() && boardCurrent()) {
+                    retained.releaseGuide = upcoming
+                    upcoming.programmes.update(upcoming, channel, rows, System.currentTimeMillis())
+                }
+            }
+        }
     }
 }
 

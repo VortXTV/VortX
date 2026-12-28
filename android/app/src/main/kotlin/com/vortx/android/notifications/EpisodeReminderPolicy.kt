@@ -1,6 +1,7 @@
 package com.vortx.android.notifications
 
 import com.vortx.android.deeplink.VortXDeepLinks
+import com.vortx.android.home.ReleaseEvent
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.profile.UserProfile
@@ -133,6 +134,69 @@ internal class EpisodeReminderStore(
     fun currentQueue(): String? = read(QUEUE)
     fun retire() = synchronized(lock) { read(QUEUE) == RETIRED || write(QUEUE, RETIRED) }
 
+    /** Consent and station choices use opaque, device-only keys. A fresh opt-in never
+     * re-admits measurements from before a previous opt-out. */
+    fun indicatorConsent(owner: EpisodeNotificationOwner) = read("quality/${owner.key}")?.takeIf(hash::matches)
+
+    fun indicators(owner: EpisodeNotificationOwner, before: String?, enable: Boolean) = synchronized(lock) {
+        indicatorConsent(owner) == before &&
+            write("quality/${owner.key}", if (enable) digest(UUID.randomUUID().toString()) else "off")
+    }
+
+    fun station(owner: EpisodeNotificationOwner, event: ReleaseEvent) =
+        read("station/${owner.key}/${event.titleKey}")?.takeIf(hash::matches)
+
+    fun rememberStation(owner: EpisodeNotificationOwner, event: ReleaseEvent, before: String?, station: String?) =
+        synchronized(lock) {
+            event.programmeKey != null && (station == null || hash.matches(station)) && station(owner, event) == before &&
+                write("station/${owner.key}/${event.titleKey}", station ?: "off")
+        }
+
+    fun calendarQueue(owner: EpisodeNotificationOwner) =
+        currentQueue()?.takeIf { it.startsWith("$QUEUE_VERSION${owner.key}/") && settings(owner) != null }
+
+    private fun calendarKey(owner: EpisodeNotificationOwner, event: ReleaseEvent) =
+        "calendar/${owner.key}/${event.titleKey}"
+
+    fun calendarReminder(owner: EpisodeNotificationOwner, queue: String, event: ReleaseEvent) =
+        event.programmeKey != null && queue == calendarQueue(owner) &&
+            read(calendarKey(owner, event)) == digest("$queue/${event.reminderKey}")
+
+    fun setCalendarReminder(owner: EpisodeNotificationOwner, queue: String, event: ReleaseEvent, enable: Boolean): Boolean =
+        synchronized(lock) {
+            if (queue != calendarQueue(owner) || event.programmeKey == null ||
+                (event.item.type == MediaType.SERIES && settings(owner)?.enabled(event.item.id) != true)) return false
+            val key = calendarKey(owner, event)
+            if (!enable && !calendarReminder(owner, queue, event)) return false
+            write(key, if (enable) digest("$queue/${event.reminderKey}") else "off")
+        }
+
+    /** Foreground only. An all-day entry has no invented midnight air time. Share the
+     * local-day allowance with episode delivery and never post or schedule work here. */
+    fun reserveCalendar(
+        owner: EpisodeNotificationOwner, queue: String, release: ReleaseEvent, now: Long, zone: ZoneId,
+    ): Boolean = synchronized(lock) {
+        if (!calendarReminder(owner, queue, release)) return false
+        val prefs = settings(owner) ?: return false
+        val local = Instant.ofEpochMilli(now).atZone(zone)
+        val air = release.date.instant
+        if (release.date.day(zone) != local.toLocalDate() || (air != null &&
+                (air > local.toInstant() || air.toEpochMilli() <= prefs.changedAt))) return false
+        val series = release.item.type == MediaType.SERIES
+        if (series && !prefs.enabled(release.item.id)) return false
+        // An all-day announcement waits for the first permitted local hour. A timed
+        // episode, including a quiet one, consumes exactly the same decision as its worker.
+        if (air == null && prefs.silent(local.hour)) return false
+        val event = if (series && air != null) digest(owner.eventKey(release.item.id, air.toEpochMilli()))
+            else digest("date/${owner.key}/${release.reminderKey}")
+        val settled = if (series) episodeKey(owner, release.item.id, release.season ?: return false,
+            release.episode ?: return false) else "release/$event"
+        debit(owner, prefs, settled, event, air?.atZone(zone)?.hour, now, zone, calendarKey(owner, release))
+    }
+
+    private fun episodeKey(owner: EpisodeNotificationOwner, id: String, season: Int, number: Int) =
+        "episode/" + digest("${owner.key}/$id/$season/$number")
+
     /** Reserve immediately before posting, after runtime permission and current-owner admission.
      * A missed alert is skipped. Moving out of quiet hours or raising a cap never drains a backlog. */
     fun reserve(
@@ -149,11 +213,17 @@ internal class EpisodeReminderStore(
         if (release.toLocalDate() != local.toLocalDate()) return false
 
         // A corrected air time changes the WorkManager event, but it is still the same episode.
-        val episodeKey = "episode/" + digest("${owner.key}/$id/${alert.season}/${alert.episode}")
-        if (read(episodeKey) != null) return false
+        debit(owner, prefs, episodeKey(owner, id, alert.season, alert.episode), digest(owner.eventKey(id, air)),
+            release.hour, now, zone)
+    }
 
+    private fun debit(
+        owner: EpisodeNotificationOwner, prefs: EpisodeReminderSettings, settled: String, event: String,
+        hour: Int?, now: Long, zone: ZoneId, calendar: String? = null,
+    ): Boolean {
+        if (read(settled) != null) return false
         // Re-evaluate delivery instants in the current zone, including both sides of a DST change.
-        val event = digest(owner.eventKey(id, air))
+        val local = Instant.ofEpochMilli(now).atZone(zone)
         val key = "delivered/${owner.key}"
         val recent = mutableListOf<String>()
         var count = 0
@@ -163,13 +233,17 @@ internal class EpisodeReminderStore(
             if (Instant.ofEpochMilli(timestamp).atZone(zone).toLocalDate() == local.toLocalDate()) count++
             recent += "$timestamp/$tag"
         }
-        if (prefs.silent(release.hour) || prefs.silent(local.hour) || (prefs.limit != 0 && count >= prefs.limit)) {
+        if (hour != null && prefs.silent(hour) || prefs.silent(local.hour) || (prefs.limit != 0 && count >= prefs.limit)) {
             // A schedule correction must not revive a skipped episode or debit the delivery allowance.
-            write(episodeKey, "1")
+            write(settled, "1")
             return false
         }
         recent += "$now/$event"
-        persist(mapOf(key to recent.joinToString(","), episodeKey to "1"))
+        return persist(buildMap {
+            put(key, recent.joinToString(","))
+            put(settled, "1")
+            if (calendar != null) put(calendar, "off")
+        })
     }
 
     companion object {

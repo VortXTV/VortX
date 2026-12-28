@@ -1,3 +1,4 @@
+import { plainDisplayText, isolateDisplayText } from "./displayText";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { localRecommendationSlot } from "./profiles";
 import { localAgendaKey, nativeAgendaKey, matchupDelimiter, type LiveGuideChannel, type LiveGuideProgramme, type LiveStorage } from "./liveGuide";
@@ -30,6 +31,12 @@ const writtenScore = new RegExp(String.raw`(?:^|[^\p{L}\p{N}])${scoreWord}\s*(?:
 const unsafe = /[\p{Cc}\p{Cf}\uD800-\uDFFF]|:\/\/|(?:token|api[_-]?key|password)=/iu;
 export function eventLabel(text: string, fallback = "Event details hidden"): string {
   return text.length > 512 || unsafe.test(text) || outcome.test(text) || writtenScore.test(text) ? fallback : text;
+}
+
+// Decoding a seemingly benign title can uncover an outcome. Apply the same
+// suppression on both sides of conversion, before placing trusted isolates.
+export function displayEvent(text: string, fallback = "Event details hidden"): string {
+  return isolateDisplayText(eventLabel(plainDisplayText(eventLabel(text, fallback)), fallback));
 }
 
 const identity = (s: string) => s.normalize().toLowerCase().trim().replace(/\s+/g, " ");

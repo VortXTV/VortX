@@ -11,6 +11,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import com.vortx.android.ui.components.ContinueShelfHeader
 import com.vortx.android.ui.components.LocalContinueShelf
 import com.vortx.android.ui.components.activate
@@ -23,6 +25,7 @@ import com.vortx.android.ui.components.HomeWatchSurface
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.ErrorState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.HomeCatalogBrowseViewModel
@@ -43,7 +46,7 @@ fun HomeCatalogSnapshotBrowseScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     Column(modifier.fillMaxSize().navigationBarsPadding()) {
         TopAppBar(
-            title = { Text(target.title, style = VortXTheme.type.screenTitle) },
+            title = { Text(target.title.displayLabel(), style = VortXTheme.type.screenTitle, modifier = Modifier.semantics { heading() }) },
             navigationIcon = { IconButton(onClick = onBack) { NavigationBackIcon("Back") } },
         )
         when (val current = state) {
@@ -53,7 +56,7 @@ fun HomeCatalogSnapshotBrowseScreen(
                 val shelf = LocalContinueShelf.current
                 val catalog = displayed.firstOrNull { it.id == target.id }
                 if (catalog == null) {
-                    ErrorState("${target.title} is no longer available.")
+                    ErrorState("${target.title.displayLabel()} is no longer available.")
                 } else {
                     if (isHomeContinue(catalog.id) && !catalog.readOnly) ContinueShelfHeader(catalog.id, tv = false)
                     catalog.statusMessage?.let { Text(it, style = VortXTheme.type.label, modifier = Modifier.padding(VortXTheme.spacing.edge)) }

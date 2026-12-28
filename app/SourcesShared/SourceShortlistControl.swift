@@ -233,7 +233,7 @@ private extension SourceShortlist.Format {
             Button("Cancel", role: .cancel) { review = nil }
         } message: {
             if let offer = review?.offer {
-                Text(verbatim: [offer.addon, offer.quality, offer.detail(settings.format)].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text(verbatim: [offer.addon.addonDisplayText, offer.quality, offer.detail(settings.format)].filter { !$0.isEmpty }.joined(separator: " · "))
             }
         }
         .alert("Sources changed", isPresented: $error) {
@@ -415,7 +415,7 @@ private extension SourceShortlist.Format {
 
     private func summary(_ offer: List.Offer) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(verbatim: "\(offer.quality) · \(offer.addon)").font(.headline)
+            Text(verbatim: "\(offer.quality) · \(offer.addon.addonDisplayText)").font(.headline)
             let detail = offer.detail(settings.format)
             if !detail.isEmpty { Text(verbatim: detail) }
             if let release = offer.release { Text(verbatim: release) }

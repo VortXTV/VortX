@@ -27,7 +27,7 @@ s=app/SourcesShared
     echo '}'
 } > "$out/Access.swift"
 swiftc -swift-version 6 -warnings-as-errors -strict-concurrency=complete -j 1 "$out/Models.swift" "$out/Access.swift" \
-    "$s"/{PortableWatchHistory,HomeProjection,FilmWatchOrders,TitleSearchRefinement}.swift \
+    "$s"/{AddonDisplayText,PortableWatchHistory,HomeProjection,FilmWatchOrders,TitleSearchRefinement}.swift \
     app/Tests/TitleSearchRefinementTests.swift -o "$out/check"
 "$out/check"
 python3 - <<'PY'

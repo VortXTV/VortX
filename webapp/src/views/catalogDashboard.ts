@@ -1,3 +1,4 @@
+import { displayText } from "../lib/displayText";
 import { escapeHtml } from "../lib/dom";
 import { importLimit, type HomeLayout, type LayoutPreview, type RowStyle } from "../lib/homeLayout";
 
@@ -45,6 +46,12 @@ export function dashboardShell(): string {
         <button type="button" class="board-unhide" id="release-clear" hidden>Clear selection</button>
         <span id="release-status" role="status"></span>
       </div>
+    </section>
+    <section id="home-shelf-options" class="layout-preview" aria-labelledby="shelf-heading" hidden>
+      <h3 id="shelf-heading">Discover shelves</h3>
+      <p>Save a filter from Discover to add a shelf. Shelves update from loaded titles in visible Home catalogs. Reset layout keeps these shelves.</p>
+      <div id="shelf-list"></div>
+      <p id="shelf-status" role="status"></p>
     </section>
     <section class="layout-preview" aria-label="Home preview">
       <h3>View on Home</h3>
@@ -193,7 +200,7 @@ export function layoutEntry(saved: HomeLayout, entry: Entry, choosing: boolean):
     </div>
     ${genre?.expanded ? `<div class="layout-line layout-genres" role="group" aria-label="Choose a genre for ${escapeHtml(name)}">
       ${genre.options ? genre.options.map((option, i) =>
-        `<button type="button" class="board-unhide" id="${id("pick")}-${i}" data-genre-choice aria-pressed="${option === genre.selected}">${escapeHtml(option)}</button>`).join("") :
+        `<button type="button" class="board-unhide" id="${id("pick")}-${i}" data-genre-choice="${escapeHtml(option)}" aria-pressed="${option === genre.selected}">${escapeHtml(displayText(option))}</button>`).join("") :
         `<input class="search-input" id="${id("custom")}" maxlength="60" autocomplete="off" spellcheck="false"
           aria-label="Genre for ${escapeHtml(name)}" placeholder="Genre name" value="${escapeHtml(genre.selected ?? "")}">
         ${button("applygenre", "Apply genre")}`}

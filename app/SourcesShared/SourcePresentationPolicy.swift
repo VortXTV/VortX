@@ -32,22 +32,39 @@ enum SourcePresentationPolicy {
         #"(?i)(?:^|[^\p{L}])(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session|(?:auth|access|refresh|api)?[-_ ]?token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credentials?|session[-_ ]?id)\s*[:=]?\s*$"#)
 
     static func playerText(name: String?, description: String?, filename: String?) -> [String] {
+        playerLines(text(name: name, description: description, filename: filename), display: { $0 })
+    }
+
+    /// Examine the raw and displayed forms together, including headings spanning fields.
+    /// Dropping an encoded heading first would let its following value through the second check.
+    static func playerLines(_ values: [String], display: (String) -> String) -> [String] {
+        func privacy(_ line: String) -> (excluded: Bool, heading: Bool) {
+            let range = NSRange(line.startIndex..., in: line)
+            let excluded = privateLine.firstMatch(in: line, range: range) != nil
+            let heading = (excluded && (line.hasSuffix(":") || line.hasSuffix("="))) ||
+                privateHeading.firstMatch(in: line, range: range) != nil
+            return (excluded || heading || line.utf8.count > 1024, heading)
+        }
         var lines = [String]()
         var skipValue = false
-        for value in text(name: name, description: description, filename: filename) {
+        for value in values {
             guard value.utf8.count <= 16_384 else { continue }
             for part in value.split(whereSeparator: \.isNewline) {
-                let line = part.trimmingCharacters(in: .whitespaces)
-                guard !line.isEmpty else { continue }
-                let range = NSRange(line.startIndex..., in: line)
-                let hidden = skipValue
-                let excluded = privateLine.firstMatch(in: line, range: range) != nil
-                skipValue = (excluded && (line.hasSuffix(":") || line.hasSuffix("="))) ||
-                    privateHeading.firstMatch(in: line, range: range) != nil
-                guard !hidden, !skipValue, !excluded, line.utf8.count <= 1024, !lines.contains(line)
-                else { continue }
-                lines.append(line)
-                if lines.count == 16 { return lines }
+                let raw = part.trimmingCharacters(in: .whitespaces)
+                guard !raw.isEmpty else { continue }
+                let original = privacy(raw)
+                let hidden = skipValue || original.excluded
+                for piece in display(raw).split(whereSeparator: \.isNewline) {
+                    let line = piece.trimmingCharacters(in: .whitespaces)
+                    guard !line.isEmpty else { continue }
+                    let rendered = line == raw ? original : privacy(line)
+                    let withheld = skipValue
+                    skipValue = rendered.heading
+                    guard !hidden, !withheld, !rendered.excluded, !lines.contains(line) else { continue }
+                    lines.append(line)
+                    if lines.count == 16 { return lines }
+                }
+                skipValue = skipValue || original.heading
             }
         }
         return lines

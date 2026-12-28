@@ -1,5 +1,7 @@
 package com.vortx.android.ui.tv
 
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import com.vortx.android.ui.components.LiveBackupButton
 import com.vortx.android.iptv.LiveBackupMenu
 import androidx.activity.compose.BackHandler
@@ -62,6 +64,7 @@ import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
 import com.vortx.android.ui.components.PrivatePlaybackAction
+import com.vortx.android.ui.components.leadingScrim
 import com.vortx.android.ui.components.rememberPrivateDetailPlayback
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlayerEngineRouter
@@ -88,6 +91,7 @@ import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.ui.components.FilmOrderRail
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
 import com.vortx.android.ui.randompick.rememberPrivateEpisodePick
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
@@ -667,7 +671,7 @@ private fun TvDetailContent(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Brush.horizontalGradient(0f to colors.canvas, 0.85f to colors.canvas.copy(alpha = 0.35f))),
+                .background(leadingScrim(colors.canvas, 0.85f, colors.canvas.copy(alpha = 0.35f))),
         )
         Box(
             modifier = Modifier
@@ -683,11 +687,11 @@ private fun TvDetailContent(
             Column(modifier = Modifier.weight(0.52f)) {
                 Text(text = detail.type.label.uppercase(), style = VortXTheme.type.eyebrow)
                 Text(
-                    text = detail.name,
+                    text = detail.name.displayLabel(),
                     style = VortXTheme.type.hero,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = VortXTheme.spacing.xs),
+                    modifier = Modifier.padding(top = VortXTheme.spacing.xs).semantics { heading() },
                 )
                 com.vortx.android.ui.components.MoviePlayDetail(detail, viewModel,
                     Modifier.padding(top = VortXTheme.spacing.sm))
@@ -699,14 +703,14 @@ private fun TvDetailContent(
                 ).joinToString("   ·   ")
                 if (metaLine.isNotBlank()) {
                     Text(
-                        text = metaLine,
+                        text = metaLine.displayLabel(),
                         style = VortXTheme.type.label.copy(color = colors.textSecondary),
                         modifier = Modifier.padding(top = VortXTheme.spacing.sm),
                     )
                 }
                 synopsis?.let {
                     Text(
-                        text = it,
+                        text = it.displayLabel(multiline = true),
                         style = VortXTheme.type.body.copy(color = colors.textSecondary),
                         maxLines = 4,
                         overflow = TextOverflow.Ellipsis,
@@ -1334,7 +1338,7 @@ private fun TvDetailLoading(title: String) {
         verticalArrangement = Arrangement.Center,
     ) {
         Text(
-            text = title,
+            text = title.displayLabel(),
             style = VortXTheme.type.hero,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,

@@ -2980,3 +2980,38 @@ test("Catalogue presentation folder collage rejects landscape, episode, other st
   assert.deepEqual(f.el("home-folder-0").querySelectorAll("img").map(img => img.getAttribute("src")), [item("ok").poster]);
   assert.equal(f.requests.length, 1);
 });
+
+test("catalogue and genre labels display readable text while the provider still receives its declared option", async () => {
+  const f = await setup(["one"]);
+  const row = f.addons[0].manifest.catalogs[0];
+  row.name = "West &amp;amp; East";
+  row.extra = [{ name: "genre", options: ["Music &amp; Dance"] }];
+  await f.load();
+  editHome(f);
+  assert.match(f.el("catalog-label-0").textContent, /West & East/);
+  chooseGenre(f, 0, "Music & Dance");
+  await flush();
+  assert.match(f.requests.at(-1), /genre=Music%20%26amp%3B%20Dance\.json/);
+  assert.match(f.el("rail-0").textContent, /Music & Dance/);
+  assert.match(savedLayout(f)[1], /Music &amp; Dance/);
+});
+
+test("feature labels and catalogue controls screen encoded credentials before isolation", async () => {
+  const f = await setup(["one"]);
+  f.addons[0].manifest.name = "token&#61;synthetic";
+  f.addons[0].manifest.catalogs[0].name = "مرحبا S02E10";
+  await f.load();
+  editHome(f);
+  assert.doesNotMatch(f.el("feature-0").getAttribute("aria-label"), /synthetic/);
+  assert.doesNotMatch(f.el("catalog-list").textContent, /synthetic/);
+  assert.doesNotMatch(f.el("release-sources").textContent, /synthetic/);
+});
+
+test("release source labels retain safe mixed-direction catalogue names", async () => {
+  const f = await setup(["one"]);
+  f.addons[0].manifest.catalogs[0].name = "مرحبا S02E10";
+  await f.load();
+  editHome(f);
+  assert.match(f.el("release-sources").textContent, /مرحبا/);
+  assert.match(f.el("release-sources").textContent, /\u2066S02E10\u2069/);
+});

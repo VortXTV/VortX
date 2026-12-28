@@ -123,6 +123,7 @@ internal class PlayerBrowseRows(
     // null signals Up back to the transport controls.
     fun move(
         from: BrowseFocus?, x: Int, y: Int, episode: String?, remembered: Map<BrowseRow, String> = emptyMap(),
+        rtl: Boolean = false,
     ): BrowseFocus? {
         if (from == null || !contains(from)) return initial()
         val dest = rows.indexOf(from.row) + y
@@ -130,7 +131,7 @@ internal class PlayerBrowseRows(
         val row = rows.getOrNull(dest) ?: return from
         val ids = ids(row)
         val i = when {
-            row == from.row -> (ids.indexOf(from.id) + x).coerceIn(ids.indices)
+            row == from.row -> (ids.indexOf(from.id) + if (rtl) -x else x).coerceIn(ids.indices)
             row == BrowseRow.EPISODES -> ids.indexOf(episode).takeIf { it >= 0 } ?: index.anchor
             row == BrowseRow.SEASONS -> ids.indexOf(index.byId[episode]?.season?.toString()).coerceAtLeast(0)
             row == BrowseRow.COLLECTION -> ids.indexOf(remembered[row]).takeIf { it >= 0 } ?: collectionAnchor

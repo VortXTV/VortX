@@ -1,3 +1,4 @@
+import { displayText } from "./displayText";
 // The same title menu serves poster rails, Continue Watching, saved lists and the featured Play link.
 import { capturePosterViewer, posterCurrent } from "./posterOwner";
 import { icon } from "./icons";
@@ -43,7 +44,15 @@ function readCard(poster: HTMLElement): CardRef | null {
       !document.getElementById("discover-preview") && !document.getElementById("source-badge-chooser") &&
       poster.isConnected && posterCurrent(poster) && poster.getAttribute("href") === href;
   };
-  const name = poster.getAttribute("title") ?? "";
+  let name = poster.getAttribute("title") ?? "";
+  const original = poster.getAttribute("data-poster-name");
+  if (original !== null) {
+    try {
+      const value: unknown = JSON.parse(original);
+      if (typeof value !== "string" || displayText(value) !== name) return null;
+      name = value;
+    } catch { return null; }
+  }
   const image = poster.querySelector<HTMLImageElement>(".poster-art");
   const art = image?.getAttribute("data-poster-original") ?? image?.getAttribute("src") ??
     image?.getAttribute("data-poster-src") ?? undefined;
@@ -134,7 +143,7 @@ function openMenu(card: CardRef, x: number, y: number): void {
   menu.id = "card-menu";
   menu.className = "ctx-menu";
   menu.setAttribute("role", "menu");
-  menu.setAttribute("aria-label", card.item.name || "Title actions");
+  menu.setAttribute("aria-label", displayText(card.item.name) || "Title actions");
   menu.addEventListener("click", () => { if (opened?.menu === menu) closeMenu(true); });
   const open = buildItem("Open", "play", () => {
     location.hash = card.href.replace(/^#/, "");

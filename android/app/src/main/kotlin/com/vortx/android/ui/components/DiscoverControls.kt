@@ -42,17 +42,27 @@ import com.vortx.android.VortXApplication
 import com.vortx.android.catalog.DiscoverRegion
 import com.vortx.android.data.DiscoverDraws
 import com.vortx.android.data.SavedDiscoverDraw
+import com.vortx.android.foryou.ForYouEra
+import com.vortx.android.foryou.ForYouGenre
+import com.vortx.android.foryou.ForYouStore
+import com.vortx.android.foryou.ForYouText
 import com.vortx.android.home.HomeLayout
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.RecommendationSnapshot
 import com.vortx.android.model.DiscoverDraw
+import com.vortx.android.model.DiscoverMood
 import com.vortx.android.model.DiscoverQuery
+import com.vortx.android.model.DiscoverShortcut
+import com.vortx.android.model.DiscoverTaste
+import com.vortx.android.model.GenreFilterState
+import com.vortx.android.model.MediaType
 import com.vortx.android.model.DiscoverRefinement
 import com.vortx.android.model.DiscoverResult
 import com.vortx.android.model.DiscoverStage
 import com.vortx.android.model.DiscoverStatus
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.screens.DiscoverFilterSheet
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.tv.TvDiscoverFilterPanel
@@ -81,6 +91,7 @@ internal class DiscoverTools(
 internal class DiscoverDrawAccess(
     val saved: DiscoverDraws,
     val recommendations: RecommendationSnapshot,
+    val result: DiscoverResult,
     val current: () -> Boolean,
 )
 
@@ -99,7 +110,7 @@ private fun rememberDrawAccess(viewModel: DiscoverViewModel, result: DiscoverRes
     val rails by preferences.state.collectAsStateWithLifecycle()
     if (HomeRail.ADDON_CATALOGS in rails.hidden || !layout.visible(row)) return null
     return remember(viewModel, result, layout, edits, preferences, manager) {
-        DiscoverDrawAccess(preferences.discoverDraws, edits.snapshot) {
+        DiscoverDrawAccess(preferences.discoverDraws, edits.snapshot, result) {
             app.syncManager === manager && !manager.pickerFileRecoveryPaused.value &&
                 viewModel.isCurrentDiscover(result) && edits.snapshot.owner.native == native &&
                 layout.owner.admitsNative(native.principal, native.profileId) && edits.current() &&
@@ -127,9 +138,10 @@ private fun rememberReleaseChange(result: DiscoverResult): Long {
                 changes.collectLatest {
                     while (isActive) {
                         val time = Clock.fixed(Instant.now(), java.time.ZoneId.systemDefault())
+                        val nextYear = java.time.Year.now(time).plusYears(1).atDay(1).atStartOfDay(time.zone).toInstant()
                         val next = result.items.mapNotNull { it.discoverFacts?.nextBoundary(time) }.minOrNull()
+                            ?.let { minOf(it, nextYear) } ?: nextYear
                         value++
-                        if (next == null) break
                         delay(Duration.between(Instant.now(), next).toMillis().coerceAtLeast(1))
                     }
                 }
@@ -147,17 +159,29 @@ internal fun rememberDiscoverTools(
     val extra by viewModel.refinement.collectAsStateWithLifecycle()
     val localOnly = viewModel.localOnly.collectAsStateWithLifecycle().value
     val query = remember(filters, extra) { DiscoverQuery(filters, extra) }
-    val timed = extra.stage != null || localOnly && filters.upcomingOnly
+    val timed = extra.stage != null || extra.taste.eras.isNotEmpty() || localOnly && filters.upcomingOnly
     val change = if (result != null && timed) rememberReleaseChange(result) else 0L
-    val shown = remember(result, query, change, localOnly) { result?.let(viewModel::filteredItems).orEmpty() }
     val access = result?.let { rememberDrawAccess(viewModel, it) }
+    val tasting = extra.taste.activeCount > 0
+    val region = if (tasting) rememberShelfRegion() else null
+    val shown = remember(result, query, change, localOnly, if (tasting) access else null, region) {
+        when {
+            result == null -> emptyList()
+            !tasting -> viewModel.filteredItems(result)
+            access == null -> emptyList()
+            else -> DiscoverDraw(result.items, query, access.recommendations, Clock::systemDefaultZone, region,
+                access.current).tasteResults()
+        }
+    }
     fun currentQuery() = viewModel.localOnly.value == localOnly && viewModel.advancedFilters.value == query.filters &&
         viewModel.refinement.value == query.refinement
     var editing by remember(viewModel, result?.owner, access?.recommendations?.owner) { mutableStateOf(false) }
     var drawing by remember(access, query, change, localOnly) { mutableStateOf<DiscoverDraw?>(null) }
     if (result != null && editing) {
         val draft = remember(query, result.owner, localOnly) { DiscoverFilterDraft(query, localOnly) }
-        val genres = remember(result) { viewModel.advancedGenreOptions(result) }
+        val genres = remember(result, draft.filters.includedGenres, draft.filters.excludedGenres) {
+            (viewModel.advancedGenreOptions(result) + draft.filters.includedGenres + draft.filters.excludedGenres).distinct()
+        }
         val seasons = viewModel.showsAdvancedSeasonFilters(result)
         val dismiss = { editing = false }
         val apply = {
@@ -199,12 +223,13 @@ internal class DiscoverFilterDraft(initial: DiscoverQuery, localOnly: Boolean = 
     var votes by mutableStateOf(TextFieldState(initial.refinement.minVotes?.toString().orEmpty()))
     var status by mutableStateOf(initial.refinement.status)
     var stage by mutableStateOf(initial.refinement.stage)
+    var taste by mutableStateOf(initial.refinement.taste)
     var restored by mutableStateOf(localOnly)
         private set
 
     val query by derivedStateOf {
         DiscoverQuery(filters, DiscoverRefinement(all.text.toString(), any.text.toString(), exclude.text.toString(),
-            votes.text.toString().toIntOrNull(), status, stage))
+            votes.text.toString().toIntOrNull(), status, stage, taste))
     }
     val valid get() = (votes.text.isEmpty() || votes.text.all { it in '0'..'9' } && votes.text.toString().toIntOrNull() != null) &&
         query.refinement.valid
@@ -218,6 +243,7 @@ internal class DiscoverFilterDraft(initial: DiscoverQuery, localOnly: Boolean = 
         votes = TextFieldState(next.refinement.minVotes?.toString().orEmpty())
         status = next.refinement.status
         stage = next.refinement.stage
+        taste = next.refinement.taste
         restored = next.activeCount > 0
     }
 }
@@ -247,7 +273,10 @@ internal fun DiscoverRefinementFields(
     draft: DiscoverFilterDraft, access: DiscoverDrawAccess?, tv: Boolean, modifier: Modifier = Modifier,
 ) {
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (access != null) SavedDraws(draft, access, tv)
+        if (access != null) {
+            SavedDraws(draft, access, tv)
+            DiscoverTasteFields(draft, tv, access)
+        }
         Heading(R.string.discover_words)
         Text(stringResource(R.string.discover_words_hint), style = VortXTheme.type.label,
             color = VortXTheme.colors.textSecondary)
@@ -275,6 +304,8 @@ internal fun DiscoverRefinementFields(
                 }
                 Choice(stringResource(label), tv, draft.status == status, modifier = Modifier.testTag("discover-${status.name}")) {
                     draft.status = status.takeUnless { it == draft.status }
+                    if (draft.status != null && draft.taste.kind == MediaType.MOVIE)
+                        draft.taste = draft.taste.copy(kind = MediaType.SERIES)
                     draft.stage = null
                 }
             }
@@ -289,6 +320,8 @@ internal fun DiscoverRefinementFields(
                 }
                 Choice(stringResource(label), tv, draft.stage == stage, modifier = Modifier.testTag("discover-${stage.name}")) {
                     draft.stage = stage.takeUnless { it == draft.stage }
+                    if (draft.stage != null && draft.taste.kind == MediaType.SERIES)
+                        draft.taste = draft.taste.copy(kind = MediaType.MOVIE)
                     draft.status = null
                 }
             }
@@ -299,13 +332,15 @@ internal fun DiscoverRefinementFields(
 @Composable
 private fun SavedDraws(draft: DiscoverFilterDraft, access: DiscoverDrawAccess, tv: Boolean) {
     val viewer = access.recommendations.owner
-    var entries by remember(viewer) { mutableStateOf(access.saved.read(viewer)) }
+    val revision = access.saved.revision.collectAsStateWithLifecycle().value
+    val entries = remember(viewer, revision) { access.saved.read(viewer) }
+    var showHome by remember(viewer) { mutableStateOf(false) }
+    var preview by remember(access, draft.query) { mutableStateOf(false) }
     var naming by remember(viewer) { mutableStateOf(false) }
     var removing by remember(viewer) { mutableStateOf<SavedDiscoverDraw?>(null) }
     var failed by remember(viewer) { mutableStateOf(false) }
     fun changed(ok: Boolean) {
         failed = !ok
-        entries = access.saved.read(viewer)
         removing = null
         if (ok) naming = false
     }
@@ -326,20 +361,36 @@ private fun SavedDraws(draft: DiscoverFilterDraft, access: DiscoverDrawAccess, t
     val chosen = entries.firstOrNull { it.query == draft.query }
     Choices {
         if (chosen != null) {
+            Choice(stringResource(if (chosen.home) R.string.discover_home_remove else R.string.discover_home_add), tv,
+                modifier = Modifier.testTag("discover-home-toggle")) {
+                changed(access.current() && access.saved.setHome(viewer, entries, chosen, !chosen.home))
+            }
             Choice(stringResource(R.string.discover_draw_remove, chosen.name), tv) { removing = chosen }
         } else {
             Choice(stringResource(R.string.discover_draw_save), tv,
-                enabled = draft.active && draft.valid && entries.size < DiscoverDraws.LIMIT) { naming = true }
+                enabled = draft.active && draft.valid && entries.size < DiscoverDraws.LIMIT) { showHome = false; naming = true }
+            Choice(stringResource(R.string.discover_home_add), tv, modifier = Modifier.testTag("discover-home-new"),
+                enabled = draft.active && draft.valid && entries.size < DiscoverDraws.LIMIT) { showHome = true; naming = true }
         }
+    }
+    if (draft.active && draft.valid) {
+        Choices {
+            Choice(stringResource(R.string.discover_why), tv, modifier = Modifier.testTag("discover-why")) {
+                if (access.current()) preview = true
+            }
+        }
+        if (preview) DiscoverPreviewHost(access, draft.query, tv) { preview = false }
     }
     if (entries.size >= DiscoverDraws.LIMIT) Text(stringResource(R.string.discover_draw_limit), style = VortXTheme.type.label)
     if (naming && chosen == null) {
         val name = remember(viewer) { TextFieldState() }
-        val entry = SavedDiscoverDraw(name.text.toString().trim(), draft.query)
+        val entry = SavedDiscoverDraw(name.text.toString().trim(), draft.query, home = showHome)
         val valid = entry.valid() && draft.valid && entries.none { it.name.equals(entry.name, ignoreCase = true) }
-        SingleLineFormField(name, stringResource(R.string.discover_draw_name), tv, input = InputTransformation.maxLengthReject(HomeLayout.NAME_LIMIT))
+        SingleLineFormField(name, stringResource(R.string.discover_draw_name), tv, input = InputTransformation.maxLengthReject(DiscoverDraws.NAME_LIMIT))
         if (!valid && name.text.isNotEmpty()) Text(stringResource(R.string.discover_draw_invalid), style = VortXTheme.type.label)
+        Text(stringResource(R.string.discover_home_hint), style = VortXTheme.type.label, color = VortXTheme.colors.textSecondary)
         Choices {
+            Choice(stringResource(R.string.discover_show_home), tv, selected = showHome) { showHome = !showHome }
             Choice(stringResource(R.string.discover_draw_confirm), tv, enabled = valid) {
                 changed(access.current() && access.saved.save(viewer, entries, entry))
             }
@@ -369,7 +420,7 @@ private fun DiscoverPickDialog(tv: Boolean, draw: DiscoverDraw, onDismiss: () ->
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 6.dp)
                 .semantics { liveRegion = LiveRegionMode.Polite }, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(item?.name ?: stringResource(R.string.discover_draw_empty), style = VortXTheme.type.body)
+                Text(item?.name?.displayLabel(allowed = HomeLayout::validLabel) ?: stringResource(R.string.discover_draw_empty), style = VortXTheme.type.body)
                 if (item != null) {
                     val kind = stringResource(if (item.type == com.vortx.android.model.MediaType.SERIES)
                         R.string.discover_draw_series else R.string.discover_draw_movie)
@@ -389,4 +440,118 @@ private fun DiscoverPickDialog(tv: Boolean, draw: DiscoverDraw, onDismiss: () ->
             }
         },
     )
+}
+
+private fun GenreFilterState.next() = when (this) {
+    GenreFilterState.OFF -> GenreFilterState.INCLUDE
+    GenreFilterState.INCLUDE -> GenreFilterState.EXCLUDE
+    GenreFilterState.EXCLUDE -> GenreFilterState.OFF
+}
+
+@Composable
+private fun TasteChoice(label: String, state: GenreFilterState, tv: Boolean, onClick: () -> Unit) {
+    val value = when (state) {
+        GenreFilterState.OFF -> label
+        GenreFilterState.INCLUDE -> stringResource(R.string.discover_taste_like, label)
+        GenreFilterState.EXCLUDE -> stringResource(R.string.discover_taste_avoid, label)
+    }
+    Choice(value, tv, selected = state != GenreFilterState.OFF, onClick = onClick)
+}
+
+@Composable
+internal fun DiscoverTasteFields(draft: DiscoverFilterDraft, tv: Boolean, access: DiscoverDrawAccess? = null) {
+    val taste = draft.taste
+    val context = LocalContext.current
+    val labels = remember(context) { ForYouText(context) }
+    Heading(R.string.discover_shortcuts)
+    Text(stringResource(R.string.discover_shortcuts_hint), style = VortXTheme.type.label, color = VortXTheme.colors.textSecondary)
+    Choices {
+        for (shortcut in DiscoverShortcut.entries) {
+            val label = when (shortcut) {
+                DiscoverShortcut.LIGHT_MOVIE -> R.string.discover_shortcut_light
+                DiscoverShortcut.FINISHED -> R.string.discover_shortcut_finished
+                DiscoverShortcut.HIGHLY_RATED_ANIME -> R.string.discover_shortcut_anime
+                DiscoverShortcut.TENSE_ANTHOLOGY -> R.string.discover_shortcut_anthology
+            }
+            Choice(stringResource(label), tv, draft.query == shortcut.query,
+                modifier = Modifier.testTag("discover-shortcut-${shortcut.name}")) { draft.replace(shortcut.query) }
+        }
+    }
+    Heading(R.string.discover_kind)
+    Choices {
+        for (kind in listOf(MediaType.MOVIE, MediaType.SERIES)) {
+            val title = if (kind == MediaType.MOVIE) R.string.discover_draw_movie else R.string.discover_draw_series
+            Choice(stringResource(title), tv, taste.kind == kind, modifier = Modifier.testTag("discover-kind-${kind.name}")) {
+                draft.taste = taste.copy(kind = kind.takeUnless { taste.kind == it })
+                if (kind == MediaType.MOVIE) draft.status = null else draft.stage = null
+            }
+        }
+        Choice(stringResource(R.string.discover_acclaimed), tv, taste.acclaimed) {
+            draft.taste = taste.copy(acclaimed = !taste.acclaimed)
+        }
+    }
+    Text(stringResource(R.string.discover_acclaimed_hint), style = VortXTheme.type.label, color = VortXTheme.colors.textSecondary)
+    Heading(R.string.discover_mood)
+    Choices {
+        for (mood in DiscoverMood.entries) {
+            val title = when (mood) {
+                DiscoverMood.UPBEAT -> R.string.discover_mood_upbeat
+                DiscoverMood.TENSE -> R.string.discover_mood_tense
+                DiscoverMood.IMAGINATIVE -> R.string.discover_mood_imaginative
+                DiscoverMood.HEARTFELT -> R.string.discover_mood_heartfelt
+            }
+            Choice(stringResource(title), tv, taste.mood == mood) {
+                draft.taste = taste.copy(mood = mood.takeUnless { it == taste.mood })
+            }
+        }
+    }
+    taste.mood?.let { mood ->
+        Text(mood.genres.joinToString(stringResource(R.string.smart_collections_summary_or)) { labels.genre(it) },
+            style = VortXTheme.type.label, color = VortXTheme.colors.textSecondary)
+    }
+    Heading(R.string.discover_taste)
+    Text(stringResource(R.string.discover_taste_hint), style = VortXTheme.type.label, color = VortXTheme.colors.textSecondary)
+    var expanded by remember(draft) { mutableStateOf(false) }
+    Choices {
+        TasteChoice(stringResource(R.string.for_you_extra_anime), taste.anime, tv) {
+            draft.taste = taste.copy(anime = taste.anime.next())
+        }
+        TasteChoice(stringResource(R.string.discover_anthology), taste.anthology, tv) {
+            draft.taste = taste.copy(anthology = taste.anthology.next())
+        }
+        if (access != null) {
+            val source = remember(context) { ForYouStore.shared(context) }
+            val state = source.state.collectAsStateWithLifecycle().value
+            val interests = state.interests?.takeIf {
+                state.ready && state.profileId == access.recommendations.owner.native.profileId &&
+                    state.origin?.owner?.profileId == state.profileId && state.origin.store === source
+            }
+            val local = remember(interests) { interests?.let(DiscoverTaste::from) }
+            if (local != null && local.activeCount > 0) Choice(stringResource(R.string.discover_use_interests), tv) {
+                if (access.current() && state === source.state.value) {
+                    draft.taste = taste.copy(likes = local.likes, dislikes = taste.dislikes - local.likes, eras = local.eras)
+                    expanded = true
+                }
+            }
+        }
+        Choice(stringResource(R.string.discover_taste_edit), tv, expanded) { expanded = !expanded }
+    }
+    if (expanded || taste.likes.isNotEmpty() || taste.dislikes.isNotEmpty()) Choices {
+        for (genre in ForYouGenre.entries) {
+            val state = when (genre) {
+                in taste.likes -> GenreFilterState.INCLUDE
+                in taste.dislikes -> GenreFilterState.EXCLUDE
+                else -> GenreFilterState.OFF
+            }
+            if (expanded || state != GenreFilterState.OFF)
+                TasteChoice(labels.genre(genre), state, tv) { draft.taste = taste.cycle(genre) }
+        }
+    }
+    if (expanded || taste.eras.isNotEmpty()) Choices {
+        for (era in ForYouEra.entries) if (expanded || era in taste.eras) {
+            Choice(labels.era(era), tv, era in taste.eras) {
+                draft.taste = taste.copy(eras = if (era in taste.eras) taste.eras - era else taste.eras + era)
+            }
+        }
+    }
 }

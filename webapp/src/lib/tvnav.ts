@@ -217,10 +217,13 @@ function move(dir: Dir): void {
   const filters = current.closest<HTMLElement>("#discover-editor");
   if (filters && (dir === "up" || dir === "down")) {
     const save = filters.querySelector<HTMLElement>('[data-discover="save"]:not([disabled])');
+    const shelf = filters.querySelector<HTMLElement>('[data-discover="shelf"]:not([disabled]):not([hidden])');
     const name = filters.querySelector<HTMLElement>('[data-filter="name"]');
     if (current === name && dir === "down" && save) { focusEl(save); return; }
     if (current === save && dir === "up" && name) { focusEl(name); return; }
-    const fields = [...filters.querySelectorAll<HTMLElement>(".discover-fields input")];
+    if (current === save && dir === "down" && shelf) { focusEl(shelf); return; }
+    if (current === shelf && dir === "up" && save) { focusEl(save); return; }
+    const fields = [...filters.querySelectorAll<HTMLElement>(".discover-taste input, .discover-fields input")];
     const index = fields.indexOf(current);
     const entry = filters.querySelector<HTMLElement>('[data-value][aria-pressed="true"]');
     const target = index >= 0 ? (dir === "up" ? fields[index - 1] : fields[index + 1] ?? entry)
@@ -314,6 +317,7 @@ function back(canExit = true): boolean {
     [el("playback-shortcuts"), '[data-shortcut-op="back"]'],
     [el("settings-order-editor"), '[data-section-op="done"]'],
     [el("service-health"), "[data-health-close]"],
+    [el("release-calendar"), '[data-cal="close"]'],
     [el("history-stats"), "[data-stats-back]"],
     [el("playback-check"), "[data-check-close]"],
     [el("profile-copy"), "[data-copy-cancel]"],

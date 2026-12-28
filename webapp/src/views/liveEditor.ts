@@ -1,3 +1,4 @@
+import { displayText } from "../lib/displayText";
 import { StationEdit } from "./liveStationEdit";
 import { escapeHtml } from "../lib/dom";
 import { guideText } from "../lib/liveGuide";
@@ -66,7 +67,7 @@ export class LiveEditor {
     this.body.innerHTML = `<section id="live-editor" aria-labelledby="live-editor-title">
       <div class="live-guide-bar">
         <button class="chip" type="button" id="live-clear" data-action="live-list-back">${group ? "Back to groups" : "Cancel"}</button>
-        <h2 id="live-editor-title">${escapeHtml(title)}</h2>
+        <h2 id="live-editor-title">${escapeHtml(displayText(title))}</h2>
       </div>
       <p class="muted small">${escapeHtml(this.playlist!.label)} · Only for this profile on this device. ${group
         ? "Hiding a channel hides it in every group. Shared channels follow the first visible group’s order."
@@ -126,7 +127,7 @@ export class LiveEditor {
     for (let i = this.offset; i < end; i++) {
       const index = matches?.[i] ?? i;
       this.page.push(index);
-      const row = rows[index], name = escapeHtml(display(row));
+      const row = rows[index], name = escapeHtml(displayText(display(row)));
       const chosen = this.selected.has(index);
       const number = "stationKey" in row && (draft.stationNumber(row) || row.providerNumbers?.[0]);
       const hidden = "channels" in row ? draft.groupHidden(row) : draft.channelHidden(row);

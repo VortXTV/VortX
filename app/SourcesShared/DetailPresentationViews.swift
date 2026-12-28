@@ -86,13 +86,15 @@ struct DetailSynopsisButton: View {
             .focused($focused)
             .sheet(isPresented: $showing, onDismiss: { focused = true }) {
                 DetailPanel(title: "Full synopsis") {
+                    let parts = DetailPresentation.paragraphs(AddonDisplayText.fullSynopsis(synopsis))
+                        .map(AddonDisplayText.isolate)
                     #if os(tvOS)
                     // Each focus stop fits a remote scroll step, including a long single paragraph.
-                    ForEach(Array(DetailPresentation.paragraphs(synopsis).enumerated()), id: \.offset) { _, part in
+                    ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
                         Text(verbatim: part).lineSpacing(3).fixedSize(horizontal: false, vertical: true).focusable()
                     }
                     #else
-                    Text(verbatim: synopsis).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: parts.joined()).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                     #endif
                 }
             }
@@ -267,20 +269,20 @@ struct DetailCreditsButton: View {
                                                 #endif
                                         }
                                     } label: {
-                                        Label { Text(verbatim: member.name) } icon: { Image(systemName: "person.crop.circle") }
+                                        Label { Text(verbatim: member.name.addonDisplayText) } icon: { Image(systemName: "person.crop.circle") }
                                     }
                                     .buttonStyle(ChipButtonStyle())
                                 } else {
-                                    Text(verbatim: member.name).font(Theme.Typography.cardTitle)
+                                    Text(verbatim: member.name.addonDisplayText).font(Theme.Typography.cardTitle)
                                         #if os(tvOS)
                                         .focusable()
                                         #endif
                                 }
                                 if !member.roleNames.isEmpty {
-                                    let roles = member.roleNames.joined(separator: " · ")
+                                    let roles = member.roleNames.map(\.addonDisplayText).joined(separator: " · ")
                                     #if os(tvOS)
-                                    ForEach(Array(DetailPresentation.paragraphs(roles).enumerated()), id: \.offset) { _, part in
-                                        Text(verbatim: part).fixedSize(horizontal: false, vertical: true)
+                                    ForEach(Array(DetailPresentation.paragraphs(roles.withoutDisplayIsolates).enumerated()), id: \.offset) { _, part in
+                                        Text(verbatim: AddonDisplayText.isolate(part)).fixedSize(horizontal: false, vertical: true)
                                             .foregroundStyle(Theme.Palette.textSecondary).focusable()
                                     }
                                     #else
@@ -412,7 +414,7 @@ struct DetailEpisodeInformation: View {
             }
             #if !os(tvOS)
             if !options.hideSynopsis, let overview = video.overview, !overview.isEmpty {
-                Text(verbatim: overview).lineLimit(3).font(Theme.Typography.body)
+                Text(verbatim: overview.addonDisplayParagraph).lineLimit(3).font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .frame(maxWidth: Theme.Space.readableColumn, alignment: .leading)
             }

@@ -38,6 +38,7 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.R
 import com.vortx.android.home.CatalogLayoutEditor
+import com.vortx.android.home.HomeLayout
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeCatalogLayout
 import com.vortx.android.home.HomeRailPreferences
@@ -47,6 +48,7 @@ import com.vortx.android.ui.components.CatalogLayoutEditorState
 import com.vortx.android.ui.components.catalogLayoutChangeMessage
 import com.vortx.android.ui.components.catalogLayoutTitle
 import com.vortx.android.ui.components.rememberCatalogLayoutEditorState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 
@@ -253,7 +255,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.catalogLayoutItems(ed
                         color = if (shown) VortXTheme.colors.textPrimary else VortXTheme.colors.textTertiary,
                     ),
                 )
-                Text(entry.addonName, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+                Text(entry.addonName.displayLabel(allowed = HomeLayout::validLabel), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
                 if (undoHere) {
                     // This row is on screen with focus, so TalkBack hears the change here.
                     Text(

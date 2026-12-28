@@ -30,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -104,6 +105,8 @@ fun PosterCard(
     description: String? = null,
     reserveLabelSpace: Boolean = false,
     moviePlayItem: MetaItem? = null,
+    /** The search edition line already contains validated, isolated labels. */
+    editionLabel: String? = null,
     art: @Composable BoxScope.() -> Unit = { DefaultPosterArt(title) },
 ) {
     val colors = VortXTheme.colors
@@ -210,16 +213,17 @@ fun PosterCard(
         // dropped when the user opts in. Labels shown is the default, today's look.
         if (showLabels ?: !posterStyle.hideLabels) {
             Text(
-                text = title,
+                text = title.displayLabel(),
                 style = VortXTheme.type.cardTitle.copy(color = if (active) colors.textPrimary else colors.textPrimary.copy(alpha = 0.92f)),
                 maxLines = 2,
                 minLines = if (reserveLabelSpace) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 6.dp),
             )
-            if (subtitle != null) {
+            val caption = editionLabel ?: subtitle?.displayLabel()
+            if (caption != null) {
                 Text(
-                    text = subtitle,
+                    text = caption,
                     style = VortXTheme.type.label.copy(color = colors.textTertiary, fontSize = 12.sp),
                     maxLines = if (description != null || reserveLabelSpace) 2 else 1,
                     minLines = if (reserveLabelSpace) 2 else 1,
@@ -228,7 +232,7 @@ fun PosterCard(
             }
             description?.takeIf(String::isNotBlank)?.let {
                 Text(
-                    text = it,
+                    text = it.displayLabel(multiline = true),
                     style = VortXTheme.type.body.copy(color = colors.textSecondary),
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
@@ -258,7 +262,7 @@ internal fun PosterQuickActionMenu(
     repository: () -> CatalogRepository?,
 ) {
     val releaseDay = LocalHomeReleaseDay.current
-    val owner = if (releaseDay == null) null else LocalHomeWatch.current?.owner
+    val owner = if (releaseDay == null) null else releaseDay.discoveryOwner ?: LocalHomeWatch.current?.owner
     // A null watched flag is the explicit Add to Library action.
     fun fire(watched: Boolean?) {
         val repo = repository() ?: return
@@ -347,7 +351,7 @@ fun DefaultPosterArt(title: String) {
             .background(posterBrush(title, accent)),
     ) {
         Text(
-            text = title,
+            text = title.displayLabel(),
             style = VortXTheme.type.label.copy(color = Color.White.copy(alpha = 0.92f)),
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,

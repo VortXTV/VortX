@@ -43,15 +43,18 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -62,6 +65,7 @@ import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.ui.components.EpisodeFinderDialog
 import com.vortx.android.ui.components.EpisodeOrder
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.episodes.EpisodeChoiceSnapshot
 import com.vortx.android.ui.episodes.rememberEpisodeChoiceSnapshot
 import com.vortx.android.ui.randompick.FinderShuffle
@@ -650,6 +654,7 @@ internal fun PlayerBrowseDrawer(
         LaunchedEffect(vertical.isScrollInProgress, episodeScroll.isScrollInProgress) {
             if (!tv && (vertical.isScrollInProgress || episodeScroll.isScrollInProgress)) focusOn(null)
         }
+        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         Box(Modifier.fillMaxSize().focusRequester(remote)
             .playerSheetBackKeys(path.takeIf { findIn == null && menu == null }, ::back)
             .onPreviewKeyEvent { event ->
@@ -688,7 +693,7 @@ internal fun PlayerBrowseDrawer(
                 Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight -> {
                     val x = when (event.key) { Key.DirectionLeft -> -1; Key.DirectionRight -> 1; else -> 0 }
                     val y = when (event.key) { Key.DirectionUp -> -1; Key.DirectionDown -> 1; else -> 0 }
-                    val next = rows.move(focus, x, y, activeId, remembered)
+                    val next = rows.move(focus, x, y, activeId, remembered, rtl = rtl)
                     if (next == null && y < 0) back() else if (next != null) focusOn(next)
                     true
                 }
@@ -712,7 +717,7 @@ internal fun PlayerBrowseDrawer(
                     Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(detail.name, Modifier.weight(1f), color = Color.White, style = browseInk,
+                    Text(detail.name.displayLabel(), Modifier.weight(1f).semantics { heading() }, color = Color.White, style = browseInk,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     IconButton(onClick = { close() }) { GlassIcon(Icons.Default.ExpandMore, "Close browsing") }
                 }
@@ -757,7 +762,7 @@ internal fun PlayerBrowseDrawer(
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(heading, Modifier.padding(start = 18.dp, bottom = 8.dp), color = Color.White, style = browseInk,
+                            Text(heading.displayLabel(), Modifier.padding(start = 18.dp, bottom = 8.dp).semantics { heading() }, color = Color.White, style = browseInk,
                                 fontSize = if (tv) 18.sp else 16.sp, fontWeight = FontWeight.SemiBold)
                             if (!tv && row == BrowseRow.EPISODES && ids.size > 1) {
                                 TextButton(onClick = ::showFinder, modifier = Modifier.padding(start = 8.dp)) {
@@ -792,15 +797,15 @@ internal fun PlayerBrowseDrawer(
                                     val art = remember(index, detail, cell, item, poster, landscape, hidden, protect) {
                                         index.artwork(cell, detail, item, poster, landscape, protect, hidden)
                                     }
-                                    val caption = if (ep == null || hidden) "" else PlayerBrowseText.teaser(ep.overview)
+                                    val caption = if (ep == null || hidden) "" else PlayerBrowseText.teaser(ep.overview).displayLabel()
                                     val editable = item?.takeIf { row == BrowseRow.RELATED && it in editableTitles }
                                     Box {
                                         BrowserCard(
                                             label = when {
                                                 ep != null -> "S" + ep.season + " E" + ep.episode
                                                 row == BrowseRow.SEASONS -> stringResource(R.string.episode_chart_season, id.toInt())
-                                                item?.watched == true -> "✓ " + item.name
-                                                else -> item?.name.orEmpty()
+                                                item?.watched == true -> "✓ " + item.name.displayLabel()
+                                                else -> item?.name.orEmpty().displayLabel()
                                             }, art = art, tv = tv, episode = ep != null, caption = caption, score = score,
                                             active = (ep != null && id == index.current) ||
                                                 (row == BrowseRow.COLLECTION && id == extras.collection?.currentPartId),

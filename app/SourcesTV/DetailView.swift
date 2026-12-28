@@ -1018,7 +1018,7 @@ struct DetailView: View {
     private func creditLine(_ title: LocalizedStringKey, _ names: [String]) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
             Text(title).foregroundStyle(.secondary)
-            Text(names.prefix(3).joined(separator: ", ")).lineLimit(2)
+            Text(verbatim: names.prefix(3).map(\.addonDisplayText).joined(separator: ", ")).lineLimit(2)
         }
         .padding(.horizontal, Theme.Space.screenEdge)
     }
@@ -1285,7 +1285,7 @@ struct DetailView: View {
                                 .frame(width: 56, height: 56)
                                 .background(BundledLogo.plateFill)
                                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
-                                Text(provider.name)
+                                Text(verbatim: provider.name.addonDisplayText)
                                     .font(Theme.Typography.label)
                                     .foregroundStyle(Theme.Palette.textTertiary)
                                     .lineLimit(1).frame(width: 80)
@@ -1661,7 +1661,7 @@ struct DetailView: View {
                                     // button holds one position across every title and the first screen can no
                                     // longer overflow into a scrolled state that traps the upward focus path.
                                     // Non-focusable, so Watch keeps default focus and the up-path is untouched.
-                                    Text(d)
+                                    Text(verbatim: d.addonDisplayParagraph)
                                         .font(Theme.Typography.body)
                                         .foregroundStyle(Theme.Palette.textSecondary)
                                         .lineLimit(3, reservesSpace: true).lineSpacing(2)
@@ -1739,13 +1739,14 @@ struct DetailView: View {
         ResolvedTitleLogo(id: original == nil ? (m.behaviorHints?.defaultVideoId ?? m.id) : nil, type: m.type,
                           fallbackLogo: original ?? l10n.logo(for: id) ?? m.logo,
                           maxWidth: 640, maxHeight: 200, shadowOpacity: 0.5, shadowRadius: 12,
-                          accessibilityName: l10n.title(for: id) ?? m.name) {
+                          accessibilityName: (l10n.title(for: id) ?? m.name).addonDisplayText) {
             heroTitleText(m)
         }
     }
 
     private func heroTitleText(_ m: CoreMetaItem) -> some View {
-        Text(l10n.title(for: id) ?? m.name)
+        Text(verbatim: (l10n.title(for: id) ?? m.name).addonDisplayText)
+            .accessibilityAddTraits(.isHeader)
             .font(Theme.Typography.hero).tracking(-1.5)
             .foregroundStyle(Theme.Palette.textPrimary)
             .lineLimit(2).minimumScaleFactor(0.6)
@@ -1799,7 +1800,8 @@ struct DetailView: View {
                     Spacer().frame(height: 380)
                     VStack(alignment: .leading, spacing: Theme.Space.sm) {
                         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
-                            Text(verbatim: liveChannelPage?.channel.tileName ?? m.name)
+                            Text(verbatim: liveChannelPage?.channel.displayedTileName ??
+                                 LiveAgendaCaption.displayText(m.name, event: !LiveGuideChannel.isLinearType(type)))
                                 .font(Theme.Typography.hero).tracking(-1.5)
                                 .foregroundStyle(Theme.Palette.textPrimary)
                                 .lineLimit(2).minimumScaleFactor(0.6)
@@ -1845,7 +1847,7 @@ struct DetailView: View {
             }
             .frame(maxWidth: 1000, alignment: .leading)
         } else if let d = m.description, !d.isEmpty {
-            Text(d)
+            Text(verbatim: d.addonDisplayParagraph)
                 .font(Theme.Typography.body)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .lineLimit(3)
@@ -1859,7 +1861,7 @@ struct DetailView: View {
             Text(eyebrow)
                 .font(Theme.Typography.eyebrow).tracking(1.5)
                 .foregroundStyle(Theme.Palette.accent)
-            Text(title)
+            Text(verbatim: title.addonDisplayText)
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textPrimary)
                 .lineLimit(1)
@@ -1919,7 +1921,7 @@ struct DetailView: View {
                     if detailOptions.preferOriginalArtwork, originalDetailLogo(m) != nil {
                         titleOrLogo(m)
                     } else {
-                        Text(m.name)
+                        Text(verbatim: m.name.addonDisplayText).accessibilityAddTraits(.isHeader)
                             .font(Theme.Typography.hero).tracking(-1.5)
                             .foregroundStyle(Theme.Palette.textPrimary)
                             .lineLimit(2).minimumScaleFactor(0.6)
@@ -1929,7 +1931,7 @@ struct DetailView: View {
                     financialsRow()
                     releaseDatesRow()
                     if !detailOptions.hideSynopsis, let d = heroOverview(m), !d.isEmpty {
-                        Text(d)
+                        Text(verbatim: d.addonDisplayParagraph)
                             .font(Theme.Typography.body)
                             .foregroundStyle(Theme.Palette.textSecondary)
                             .lineLimit(3).lineSpacing(2)
@@ -2222,10 +2224,10 @@ struct DetailView: View {
     }
 
     @ViewBuilder private func metaFacts(_ m: CoreMetaItem) -> some View {
-        if let r = m.releaseInfo { Text(r) }
-        if let rt = m.runtime { Text(rt) }
+        if let r = m.releaseInfo { Text(verbatim: r.addonDisplayText) }
+        if let rt = m.runtime { Text(verbatim: rt.addonDisplayText) }
         let genres = m.genres
-        if !genres.isEmpty { Text(genres.prefix(3).joined(separator: " · ")).lineLimit(1) }
+        if !genres.isEmpty { Text(verbatim: genres.prefix(3).map(\.addonDisplayText).joined(separator: " · ")).lineLimit(1) }
     }
 
     /// The PRIMARY rating position on the tvOS hero. VortX hosts the ratings backend, so this shows the FULL
@@ -2372,6 +2374,7 @@ struct DetailView: View {
 /// Series episodes grouped by season: a season selector, then the chosen season's episodes with
 /// thumbnails. Selecting an episode loads that episode's streams from the engine.
 struct CoreSeasonedEpisodes: View {
+    @Environment(\.layoutDirection) private var layoutDirection
     static let seasonPickerAnchor = "detailSeasonPicker"
     let meta: CoreMetaItem
     let videos: [CoreVideo]
@@ -3091,7 +3094,8 @@ struct CoreSeasonedEpisodes: View {
                 for: direction,
                 fromEpisodeIndex: index,
                 episodeCount: episodes.count,
-                columns: Self.episodeColumns
+                columns: Self.episodeColumns,
+                layoutDirection: layoutDirection
             ) {
             case .seasonPicker:
                 guard !seasons.isEmpty else { return }
@@ -3506,17 +3510,17 @@ struct CoreEpisodeStreams: View {
                         Color.clear.frame(height: 0).id(DetailFocusAnchor.top)
                         Spacer().frame(height: 400)   // let the episode still own the top of the screen
                         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                            Text(meta.name.uppercased())
+                            Text(verbatim: meta.name.addonDisplayText.uppercased())
                                 .font(Theme.Typography.eyebrow).tracking(1.5)
                                 .foregroundStyle(Theme.Palette.accent)
-                            Text(episodeTitle)
+                            Text(verbatim: episodeTitle.addonDisplayText).accessibilityAddTraits(.isHeader)
                                 .font(Theme.Typography.screenTitle)
                                 .foregroundStyle(Theme.Palette.textPrimary)
                                 .lineLimit(2).minimumScaleFactor(0.7)
                                 .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
                             episodeMetaRow
                             if !episodeHidden, !feedback.detailOptions.hideSynopsis, let overview = currentVideo.overview, !overview.isEmpty {
-                                Text(overview)
+                                Text(verbatim: overview.addonDisplayParagraph)
                                     .font(Theme.Typography.body)
                                     .foregroundStyle(Theme.Palette.textSecondary)
                                     .lineLimit(4).lineSpacing(2)
@@ -3653,9 +3657,9 @@ struct CoreEpisodeStreams: View {
         HStack(spacing: Theme.Space.md) {
             Text("S\(shownSeason) · E\(currentVideo.episode ?? 0)")
             if let released = currentVideo.released, released.count >= 10 { Text(String(released.prefix(10))) }
-            if let rt = meta.runtime { Text(rt) }
+            if let rt = meta.runtime { Text(verbatim: rt.addonDisplayText) }
             let genres = meta.genres
-            if !genres.isEmpty { Text(genres.prefix(3).joined(separator: " · ")).lineLimit(1) }
+            if !genres.isEmpty { Text(verbatim: genres.prefix(3).map(\.addonDisplayText).joined(separator: " · ")).lineLimit(1) }
         }
         .font(Theme.Typography.label)
         .foregroundStyle(Theme.Palette.textSecondary)
@@ -4183,12 +4187,12 @@ struct CoreStreamList: View {
             } label: {
                 HStack(spacing: Theme.Space.sm) {
                     Label("Show more", systemImage: "chevron.down").fixedSize()
-                    Text(verbatim: page.addon).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: page.addon.addonDisplayText).lineLimit(1).truncationMode(.middle)
                     Text("· \(page.shown) of \(page.total)").fixedSize()
                 }
             }
             .buttonStyle(ChipButtonStyle())
-            .accessibilityLabel("Show more from \(page.addon), \(page.shown) of \(page.total) shown")
+            .accessibilityLabel("Show more from \(page.addon.addonDisplayText), \(page.shown) of \(page.total) shown")
             sourceBackToTop.fixedSize()
         }
     }
@@ -5951,8 +5955,9 @@ struct CoreStreamList: View {
                     Button { randomPlayIntent?.revoke(); sourceFilter = nil } label: { Text("All (\(total))") }
                         .buttonStyle(ChipButtonStyle(selected: sourceFilter == nil))
                     ForEach(groups) { group in
-                        Button { randomPlayIntent?.revoke(); sourceFilter = group.id } label: { Text("\(group.addon) (\(group.streams.count))") }
+                        Button { randomPlayIntent?.revoke(); sourceFilter = group.id } label: { Text("\(group.addon.addonDisplayText) (\(group.streams.count))") }
                             .buttonStyle(ChipButtonStyle(selected: sourceFilter == group.id))
+                            .accessibilityAddTraits(sourceFilter == group.id ? .isSelected : [])
                     }
                 }
                 if let meta {
@@ -5994,7 +5999,7 @@ struct CoreStreamList: View {
         }
         if let archive = stream.archive {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                Text(verbatim: "\(addon) · \(archive.ordinal + 1) · \(archive.name)")
+                Text(verbatim: "\(addon.addonDisplayText) · \(archive.ordinal + 1) · \(archive.name)")
                 Text(verbatim: archive.description).font(.callout).foregroundStyle(Theme.Palette.textSecondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -6213,16 +6218,16 @@ struct CoreStreamList: View {
                         .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                         .modifier(SourceBadgeStandardDetail(release: showsRelease ? StreamRanking.releaseLabel(stream) : nil))
                 } else {
-                    if let name = stream.name, !name.isEmpty {
-                        Text(name).font(Theme.Typography.cardTitle)
-                            .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(name)))
+                    if let name = stream.name?.addonDisplayParagraph, !name.isEmpty {
+                        Text(verbatim: name).font(Theme.Typography.cardTitle)
+                            .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(name.withoutDisplayIsolates)))
                             .foregroundStyle(Theme.Palette.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                             .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }
-                    if let desc = stream.description, !desc.isEmpty {
-                        Text(desc).font(.system(size: 18, weight: .medium)).foregroundStyle(Theme.Palette.textPrimary)
-                            .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(desc)))
+                    if let desc = stream.description?.addonDisplayParagraph, !desc.isEmpty {
+                        Text(verbatim: desc).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textPrimary)
+                            .accessibilityLabel(Text(verbatim: StreamRanking.spokenSourceText(desc.withoutDisplayIsolates)))
                             .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
                             .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }
@@ -6456,12 +6461,12 @@ struct CastMemberCard: View {
                 .scaleEffect(focused ? 1.08 : 1)
                 .shadow(color: .black.opacity(focused ? 0.5 : 0), radius: focused ? 14 : 0, y: 6)
                 .animation(.easeOut(duration: 0.18), value: focused)
-            Text(member.name)
+            Text(verbatim: member.name.addonDisplayText)
                 .font(Theme.Typography.label)
                 .foregroundStyle(focused ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
                 .lineLimit(2).multilineTextAlignment(.center)
             if let role = member.character, !role.isEmpty {
-                Text(role)
+                Text(verbatim: role.addonDisplayText)
                     .font(Theme.Typography.eyebrow)
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .lineLimit(2).multilineTextAlignment(.center)

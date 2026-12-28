@@ -231,6 +231,20 @@ class PlayerSourceSwitchingTest {
         assertEquals(0L, replacement.atSourceSwitchPosition(-50L).startPositionMs)
     }
 
+    @Test fun playerLabelsRecheckDecodedTextAndKeepFileFallbacksLiteral() {
+        val row = source("opaque", "A &amp; B").copy(addon = "Tom &amp; Co",
+            description = "P&#73;N&#58;\n123456\n4K\ncontact&#64;example.invalid")
+        val choice = playerSourceChoices(listOf(row), row).single()
+        assertSame(row, choice.source)
+        assertEquals("A & B", choice.label)
+        assertEquals("Tom & Co", choice.addon)
+        assertEquals("4K", choice.description)
+        val split = row.copy(title = "token&#58;", description = "ExampleValue\nFriendly")
+        assertEquals("Friendly", playerSourceChoices(listOf(split), null).single().label)
+        val file = row.copy(title = "", description = null, filename = "A&amp;B.custom")
+        assertEquals(file.filename, playerSourceChoices(listOf(file), null).single().label)
+    }
+
     @Test fun playerDetailsKeepAuthoredMetadataSeparateFromRoutes() {
         val release = "Example.Series.The.Full.Long.Release.Name.S02E07.2160p.WEB-DL.HEVC.TrueHD.Multi.Group.mkv"
         val direct = source("opaque", release + "\n4K").copy(

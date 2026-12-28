@@ -2355,3 +2355,29 @@ test("legacy remote digit codes reach a local number from Channels and Guide wit
     location.hash = "#/live";
   }
 });
+
+test("guide labels and episode details decode safely without exposing encoded sports results or changing searches", async () => {
+  await open([station("one", "Film &amp;amp; Drama"), station("two", "Sport", { genres: ["Sports"] })], {
+    one: [programme("a", "Caf&eacute; &amp; News", -5, { overview: "One&lt;br&gt;Two &lt;img&gt;" }),
+      programme("b", "Tomorrow", 35)],
+    two: [programme("a", "Blue w&#111;n", -5), programme("b", "Later", 40)],
+  });
+  const link = find(".live-chan-name");
+  assert.equal(link.textContent, "Film & Drama");
+  assert.match(link.getAttribute("aria-label"), /Film & Drama/);
+  const slot = find(".live-cell.on-air a");
+  assert.match(slot.textContent, /Café & News/);
+  assert.match(host.textContent, /Event details hidden/);
+  assert.doesNotMatch(host.textContent, /Blue won|Blue w&#111;n/);
+  click(slot);
+  assert.match(find("#live-programme").textContent, /One\nTwo <img>/);
+  assert.equal(find("#live-programme img"), null);
+  key("Unidentified", { keyCode: 10009 });
+  assert.ok(document.activeElement === slot);
+  const before = reads.length;
+  for (const term of ["Caf&eacute;", "Café"]) {
+    search(term);
+    assert.match(find("#live-results").textContent, /Café & News/);
+  }
+  assert.equal(reads.length, before);
+});

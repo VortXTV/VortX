@@ -1,5 +1,6 @@
 import { showLiveTime } from "./liveWatchTime";
 import { onLiveMemoryPurged } from "../lib/liveGuide";
+import { displayText } from "../lib/displayText";
 import { escapeHtml } from "../lib/dom";
 import { LIVE_LOCKS_KEY, liveLocks } from "../lib/liveLocks";
 import { episodeFilter, episodeLabel, historyStats, searchText } from "../lib/historyStats";
@@ -165,7 +166,7 @@ function showStats(root: HTMLElement, index: Index, current: () => boolean, clos
         const row = group[0], date = shortDate.format(Date.parse(row.watchedAt));
         const label = titles ? `${row.type === "movie" ? "Movie" : "Series"} · ${amount(group.length)} · ${date}`
           : `${episodeLabel(row)} · ${row.watched ? "Marked watched" : "In progress"}`;
-        const primary = detail ? date : row.title;
+        const primary = detail ? date : displayText(row.title);
         return `<li><button type="button" data-stats-record="${i}">
           <strong dir="auto">${escapeHtml(primary)}</strong><span>${escapeHtml(label)}</span>
           <span class="stats-link">${detail ? "Show day" : "Title history"} ›</span>
@@ -187,7 +188,7 @@ function showStats(root: HTMLElement, index: Index, current: () => boolean, clos
     search.placeholder = label;
     search.setAttribute("aria-label", label);
     const total = index.days.get(day)?.length ?? 0, marks = index.dayMarks.get(day) ?? 0;
-    heading.textContent = detail ? detail.rows[0].title + " · " + amount(detail.rows.length)
+    heading.textContent = detail ? displayText(detail.rows[0].title) + " · " + amount(detail.rows.length)
       : byTitle ? "Titles by latest record" : fullDate.format(Date.parse(day)) + " · " + amount(total) +
         (total ? ` · ${number.format(marks)} marked · ${number.format(total - marks)} in progress` : "");
     calendar.innerHTML = calendar.hidden ? "" : monthGrid(index, day, today);
@@ -272,7 +273,8 @@ function showStats(root: HTMLElement, index: Index, current: () => boolean, clos
     const shift = dayOffsets.get(event.key);
     if (shift !== undefined) {
       event.preventDefault();
-      const next = isoDay(Date.parse(event.target.dataset.statsOn) + shift * 86400000);
+      const step = Math.abs(shift) === 1 && globalThis.getComputedStyle?.(calendar).direction === "rtl" ? -shift : shift;
+      const next = isoDay(Date.parse(event.target.dataset.statsOn) + step * 86400000);
       if (next > today || next < "1970-01-01") return;
       const withinMonth = calendar.querySelector<HTMLButtonElement>(`[data-stats-on="${next}"]`);
       if (!withinMonth) return selectDate(next);

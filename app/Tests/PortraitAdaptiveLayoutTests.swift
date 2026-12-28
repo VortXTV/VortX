@@ -128,7 +128,7 @@ private func productionWiringContract(addonSource: String, catalogSource: String
         && catalogSource.contains("#if os(iOS)\n    private func compactCatalogRow")
         && compactAddon.contains("compactTypeChips(addon)")
         && compactAddon.contains("installControl(addon, isInstalled: isInstalled, isInstalling: isInstalling)")
-        && addonSource.contains("FlowLayout(spacing: 6)")
+        && occurrences(of: "FlowLayout(spacing: 6, constrainOversizedItems: true)", in: addonSource) == 2
         && compactCatalog.contains("FlowLayout(spacing: Theme.Space.sm)")
         && compactCatalog.contains("moveToTopButton(keys, index: index)")
         && compactCatalog.contains("moveUpButton(keys, index: index)")
@@ -222,7 +222,7 @@ private enum PortraitAdaptiveLayoutTests {
         harness.check(productionWiringContract(addonSource: addonSource, catalogSource: catalogSource),
                       "shipping SwiftUI branches call the executable seams and retain every action")
 
-        let noStoreFlow = addonSource.replacingOccurrences(of: "FlowLayout(spacing: 6)",
+        let noStoreFlow = addonSource.replacingOccurrences(of: "FlowLayout(spacing: 6, constrainOversizedItems: true)",
                                                             with: "HStack(spacing: 6)")
         harness.check(!productionWiringContract(addonSource: noStoreFlow, catalogSource: catalogSource),
                       "mutant killed: add-on type chips reverted to one HStack")

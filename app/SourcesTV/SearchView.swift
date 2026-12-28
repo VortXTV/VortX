@@ -106,7 +106,7 @@ private struct TVSearchSuggestions: View {
 
     var body: some View {
         ForEach(core.searchSuggestionTitles(for: live.text), id: \.self) { title in
-            Text(title).searchCompletion(title)
+            Text(verbatim: title.addonDisplayText).searchCompletion(title)
         }
     }
 }

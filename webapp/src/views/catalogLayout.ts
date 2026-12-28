@@ -1,8 +1,9 @@
+import { displayText, plainDisplayText } from "../lib/displayText";
 import { acceptsCatalog, catalogRefs, supportsCatalogGenre, supportsResource, type CatalogRef } from "../lib/addon";
 import { escapeHtml } from "../lib/dom";
 import { catalogKey, openHomeViewer } from "../lib/homeChoices";
 import {
-  blankLayout, exportFolders, exportGuard, folderID, importXperience, isBingeCat, layoutGenre, layoutName,
+  blankLayout, catalogueLabel, exportFolders, exportGuard, folderID, importXperience, isBingeCat, layoutGenre, layoutName,
   readLayout, visibleBingeSearch, type HomeLayout, type HomeFolder,
 } from "../lib/homeLayout";
 import { newProfileEditEventID } from "../lib/nativeProfileEvents";
@@ -67,7 +68,8 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     saved = parsed;
   } catch { return fallback; }
   const publishable = exportGuard(addons);
-  const allowedGenre = (i: number, genre: string) => layoutGenre(genre, publishable) &&
+  const safeGenre = (value: string) => layoutGenre(value, publishable) && layoutGenre(plainDisplayText(value), publishable);
+  const allowedGenre = (i: number, genre: string) => safeGenre(genre) &&
     supportsCatalogGenre(refs[i], genre) && keys[i] === catalogKey(refs[i]);
   // A queued page can resume before another tab's visibility change delivers its storage event.
   const readable = () => {
@@ -136,13 +138,13 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     // Missing options means the declared extra accepts text. An explicit empty list permits no values.
     const genreOptions = (i: number) => supportsCatalogGenre(refs[i])
       ? refs[i].def.extra?.find(extra => extra.name === "genre")?.options ?? undefined : [];
-    const canChoose = (options?: string[]) => !options || options.some(value => layoutGenre(value, publishable));
+    const canChoose = (options?: string[]) => !options || options.some(value => safeGenre(value));
     const name = (i: number) => {
       const label = saved.names[keys[i]] ?? title(refs[i]);
       const genre = saved.genres?.[keys[i]];
       if (!genre) return required[i] ? label + (canChoose(genreOptions(i)) ? " · Choose a genre" : " · Genre unavailable") : label;
-      if (!layoutGenre(genre, publishable)) return label + " · Genre unavailable";
-      return label + " · " + genre + (allowedGenre(i, genre) ? "" : " (unavailable)");
+      if (!safeGenre(genre)) return label + " · Genre unavailable";
+      return label + " · " + displayText(genre) + (allowedGenre(i, genre) ? "" : " (unavailable)");
     };
     const parents = new Map<string, HomeFolder>(), folderIndex = new Map<string, number>();
     let pinned = new Set<string>();
@@ -303,7 +305,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         row.querySelector(".rail-title")!.textContent = label;
         row.querySelector(".rail-hide")!.setAttribute("aria-label", "Hide " + label);
         const addon = refs[i].addon.manifest.name;
-        row.querySelector("[data-feature]")!.setAttribute("aria-label", "Feature " + label + " from " + (layoutName(addon) ? addon : "catalogue"));
+        row.querySelector("[data-feature]")!.setAttribute("aria-label", "Feature " + label + " from " + (catalogueLabel(addon, "catalogue")));
         row.hidden = removed.has(keys[i]) || needsGenre(i);
       }
       if (available.some(i => !removed.has(keys[i]) && rows[i]!.hidden)) {
@@ -391,8 +393,8 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         if (!addon.manifest.catalogs?.includes(def) || !supportsResource(addon, "catalog", def.type) ||
             !(genre ? supportsCatalogGenre(refs[i], genre) : acceptsCatalog(def, "browse"))) return [];
         const title = name(i);
-        const label = layoutName(title) ? title : def.type === "movie" ? "Movies" : "Series";
-        const source = layoutName(addon.manifest.name) ? addon.manifest.name : "Catalogue";
+        const label = layoutName(title.replace(/[\u2066-\u2069]/g, "")) ? title : def.type === "movie" ? "Movies" : "Series";
+        const source = catalogueLabel(addon.manifest.name, "Catalogue");
         return [{ i, key: keys[i], type: def.type, label: label + " · " + source, row }];
       });
     }
@@ -455,13 +457,13 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
           const row = index.get(key);
           if (row !== undefined) {
             const addon = refs[row].addon;
-            const source = layoutName(addon.manifest.name) ? addon.manifest.name : "Catalogue";
+            const source = catalogueLabel(addon.manifest.name, "Catalogue");
             const selected = saved.genres?.[key];
             const options = genreOptions(row);
             const expanded = filtering === row;
             const genre = selected || canChoose(options) ? {
-              expanded, selected: selected && layoutGenre(selected, publishable) ? selected : undefined,
-              options: expanded && options ? [...new Set(options.filter(value => layoutGenre(value, publishable)))] : undefined,
+              expanded, selected: selected && safeGenre(selected) ? selected : undefined,
+              options: expanded && options ? [...new Set(options.filter(value => safeGenre(value)))] : undefined,
             } : undefined;
             return layoutEntry(saved, { ...flags, number: row, name: name(row), group, genre, presentation: managed(row),
               source: source + " · Add-on " + (addons.indexOf(addon) + 1) }, choosing === row);
@@ -547,7 +549,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
       if (action === "pick" || action === "applygenre" || action === "clear") {
         if (folder || filtering !== i) return;
         const input = document.getElementById("catalog-custom-" + i) as HTMLInputElement | null;
-        const value = action === "clear" ? undefined : input?.value.trim() ?? button.textContent ?? "";
+        const value = action === "clear" ? undefined : input?.value.trim() ?? button.dataset.genreChoice ?? "";
         if (catalogKey(refs[i]) !== id || !refs[i].addon.manifest.catalogs?.includes(refs[i].def) ||
             (value !== undefined && !allowedGenre(i, value))) {
           status.textContent = input ? "Enter a short, supported genre without a link or access key." : "This genre is unavailable. Reload Home.";

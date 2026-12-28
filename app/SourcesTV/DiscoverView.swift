@@ -309,6 +309,8 @@ struct DiscoverView: View {
             Text("\(shown) shown").font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             Button { draws.clear(for: viewer) } label: { Text("Clear filters") }
                 .buttonStyle(ChipButtonStyle(selected: false))
+            DiscoverReviewButton(draws: draws, page: core.discover?.pageGeneration, query: query,
+                                 isActive: canMoveToPosters)
         }
         .padding(.horizontal, Theme.Space.screenEdge)
     }

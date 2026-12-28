@@ -7,10 +7,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -29,15 +31,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.R
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.components.qrBitmap
+import com.vortx.android.ui.isPairingPage
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.tv.TvAddonActionButton
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
 
 /// Install by QR (Apple `AddonPairingView`, TV/keyboardless flow): this device shows a QR of the relay
@@ -48,9 +59,10 @@ import com.vortx.android.ui.viewmodel.AddonPairingViewModel
 fun AddonPairingScreen(viewModel: AddonPairingViewModel, viewerToken: Any, onBack: () -> Unit, modifier: Modifier = Modifier) {
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text("Install by QR", style = VortXTheme.type.screenTitle) },
+            title = { Text(stringResource(R.string.addon_install_by_qr), style = VortXTheme.type.screenTitle,
+                modifier = Modifier.semantics { heading() }) },
             navigationIcon = {
-                IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = "Back") }
+                IconButton(onClick = onBack) { NavigationBackIcon(contentDescription = stringResource(R.string.addon_back)) }
             },
         )
         AddonPairingSession(viewModel, viewerToken, Modifier.fillMaxSize())
@@ -59,10 +71,10 @@ fun AddonPairingScreen(viewModel: AddonPairingViewModel, viewerToken: Any, onBac
 
 /** Only a visible, explicitly requested pairing for the original viewer may own a relay session. */
 @Composable
-internal fun AddonPairingSession(viewModel: AddonPairingViewModel, viewerToken: Any?, modifier: Modifier) {
+internal fun AddonPairingSession(viewModel: AddonPairingViewModel, viewerToken: Any?, modifier: Modifier, tv: Boolean = false) {
     val viewer = viewModel.viewer.collectAsStateWithLifecycle().value
     if (viewer?.canEdit != true || viewerToken == null || viewer.token !== viewerToken || !viewer.isCurrent()) {
-        Text("Return to Add-ons to start pairing from a profile that manages its own add-ons.")
+        Text(stringResource(R.string.addon_pairing_owner))
         return
     }
     DisposableEffect(viewModel, viewer) {
@@ -70,7 +82,11 @@ internal fun AddonPairingSession(viewModel: AddonPairingViewModel, viewerToken: 
         onDispose { viewModel.stop(viewer) }
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
-    AddonPairingContent(state = state, onRetry = { viewModel.start(viewer) }, modifier = modifier)
+    val context = LocalContext.current
+    AddonPairingContent(state = state, onRetry = { viewModel.start(viewer) }, modifier = modifier, tv = tv,
+        onOpenPage = { page ->
+            viewer.token === viewerToken && viewModel.ownsPage(viewer, page) && openAddonPage(context, page)
+        })
 }
 
 /// The pairing body, without app-bar chrome, so a TV host can drop it into its own focus scaffold.
@@ -79,6 +95,8 @@ fun AddonPairingContent(
     state: AddonPairingViewModel.UiState,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
+    tv: Boolean = false,
+    onOpenPage: (String) -> Boolean,
 ) {
     val colors = VortXTheme.colors
     LazyColumn(
@@ -95,7 +113,7 @@ fun AddonPairingContent(
                     modifier = Modifier.fillMaxWidth().padding(top = VortXTheme.spacing.xl),
                 ) {
                     CircularProgressIndicator(color = colors.accent)
-                    Text("Starting pairing…", style = VortXTheme.type.body.copy(color = colors.textSecondary))
+                    Text(stringResource(R.string.addon_pairing_start), style = VortXTheme.type.body.copy(color = colors.textSecondary))
                 }
             }
 
@@ -106,22 +124,29 @@ fun AddonPairingContent(
                     modifier = Modifier.fillMaxWidth().padding(top = VortXTheme.spacing.xl),
                 ) {
                     Text(
-                        state.message,
+                        stringResource(state.message),
                         style = VortXTheme.type.body.copy(color = colors.danger),
                         textAlign = TextAlign.Center,
                     )
                     if (state.canRetry) {
-                        Chip(label = "Try again", selected = true, onClick = onRetry)
+                        PairingRetry(tv, onRetry)
                     }
                 }
             }
 
             is AddonPairingViewModel.UiState.Active -> {
+                if (!isPairingPage(state.pageUrl)) {
+                    item { Text(stringResource(R.string.addon_pairing_invalid), style = VortXTheme.type.body) }
+                    item { PairingRetry(tv, onRetry) }
+                    return@LazyColumn
+                }
                 item { QrBlock(state.pageUrl) }
                 item {
+                    AddonBrowserButton(stringResource(R.string.addon_open_pairing), tv) { onOpenPage(state.pageUrl) }
+                }
+                item {
                     Text(
-                        "Scan with your phone, then paste any add-on's manifest URL on the page that opens. " +
-                            "Each one installs here and syncs to your account.",
+                        stringResource(R.string.addon_pairing_help),
                         style = VortXTheme.type.body.copy(color = colors.textSecondary),
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth(),
@@ -135,7 +160,7 @@ fun AddonPairingContent(
             is AddonPairingViewModel.UiState.Ended -> {
                 item {
                     Text(
-                        "Pairing ended.",
+                        stringResource(R.string.addon_pairing_ended),
                         style = VortXTheme.type.cardTitle,
                         modifier = Modifier.fillMaxWidth().padding(top = VortXTheme.spacing.lg),
                         textAlign = TextAlign.Center,
@@ -144,10 +169,16 @@ fun AddonPairingContent(
                 if (state.items.isNotEmpty()) {
                     items(state.items, key = { it.deliveryId }) { item -> PairingItemRow(item) }
                 }
-                item { Chip(label = "Pair again", selected = false, onClick = onRetry) }
+                item { PairingRetry(tv, onRetry) }
             }
         }
     }
+}
+
+@Composable
+private fun PairingRetry(tv: Boolean, onRetry: () -> Unit) {
+    val label = stringResource(R.string.catalog_layout_retry)
+    if (tv) TvAddonActionButton(label, onRetry) else Chip(label, selected = true, onClick = onRetry)
 }
 
 @Composable
@@ -166,17 +197,12 @@ private fun QrBlock(pageUrl: String) {
             ) {
                 Image(
                     bitmap = bitmap.asImageBitmap(),
-                    contentDescription = "Pairing QR code",
-                    modifier = Modifier.size(240.dp),
+                    contentDescription = stringResource(R.string.addon_pairing_qr),
+                    modifier = Modifier.widthIn(max = 240.dp).aspectRatio(1f),
                 )
             }
         }
-        Text(
-            pageUrl,
-            style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        else Text(stringResource(R.string.addon_qr_unavailable), style = VortXTheme.type.body)
     }
 }
 
@@ -185,24 +211,20 @@ private fun PairingItemRow(item: AddonPairingViewModel.PairingItem) {
     val colors = VortXTheme.colors
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(VortXTheme.spacing.md),
+            modifier = Modifier.fillMaxWidth().padding(VortXTheme.spacing.md)
+                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(item.label, style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    item.url,
-                    style = VortXTheme.type.label.copy(color = colors.textTertiary),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Text(item.host ?: stringResource(R.string.addon_unnamed),
+                    style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             when (item.status) {
                 AddonPairingViewModel.PairingItemStatus.INSTALLING ->
                     CircularProgressIndicator(color = colors.accent, modifier = Modifier.size(18.dp))
-                AddonPairingViewModel.PairingItemStatus.INSTALLED -> StatusDot("Installed", colors.accentBright)
-                AddonPairingViewModel.PairingItemStatus.FAILED -> StatusDot("Failed", colors.danger)
+                AddonPairingViewModel.PairingItemStatus.INSTALLED -> StatusDot(stringResource(R.string.addon_pairing_installed), colors.accentBright)
+                AddonPairingViewModel.PairingItemStatus.FAILED -> StatusDot(stringResource(R.string.addon_pairing_failed), colors.danger)
             }
         }
     }
@@ -212,6 +234,6 @@ private fun PairingItemRow(item: AddonPairingViewModel.PairingItem) {
 private fun StatusDot(label: String, color: Color) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(color))
-        Text(label, style = VortXTheme.type.label.copy(color = color))
+        Text(label, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textPrimary))
     }
 }

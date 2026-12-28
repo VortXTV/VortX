@@ -28,6 +28,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -38,6 +40,7 @@ import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.DefaultPosterArt
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.cinemaCardFacts
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -93,10 +96,10 @@ fun CinemaQuickViewScreen(
                 }
             }
             Text(item.type.label.uppercase(), style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.accent))
-            Text(item.name, style = VortXTheme.type.hero, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            cinemaCardFacts(item)?.let { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary)) }
+            Text(item.name.displayLabel(), modifier = Modifier.semantics { heading() }, style = VortXTheme.type.hero, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            cinemaCardFacts(item)?.let { Text(it.displayLabel(), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary)) }
             item.description?.takeIf { it.isNotBlank() }?.let {
-                Text(it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary), maxLines = 4, overflow = TextOverflow.Ellipsis)
+                Text(it.displayLabel(multiline = true), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary), maxLines = 4, overflow = TextOverflow.Ellipsis)
             }
             PrimaryButton(text = "Watch", onClick = onWatch, leadingIcon = VortXIcons.playFill)
             Chip(

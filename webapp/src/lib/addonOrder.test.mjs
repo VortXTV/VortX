@@ -6393,3 +6393,16 @@ test("Station controls use confirmed visible recents, fresh programmes and a sin
   logo = "\ud800";
   assert.equal(await launch((await guide())[0],"east"),undefined, "invalid provider text must not break playback");
 });
+
+test("installed cards and ordering screen encoded credentials before adding direction markers", () => {
+  const addon = make("Alpha");
+  addon.manifest.name = "token&amp;#61;synthetic";
+  allow([addon]);
+  show([addon]);
+  assert.doesNotMatch(host.textContent, /synthetic/);
+  assert.doesNotMatch(find('[data-action="remove-addon"]').getAttribute("aria-label"), /synthetic/);
+  for (const task of ["catalog", "stream", "search"]) {
+    pick(task);
+    assert.deepEqual(names(), ["Add-on"]);
+  }
+});

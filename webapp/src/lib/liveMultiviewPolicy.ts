@@ -6,6 +6,26 @@ const capField = /^(?:max(?:imum)?(?:simultaneous|concurrent)?(?:streams|connect
 const activeField = /^active(?:cons|connections|streams)$/;
 const group = /^(?:behaviorhints|behaviourhints|limits|rights|permissions|userinfo)$/;
 
+const withdrawnField = (key: string, value: unknown) =>
+  (/^(?:is)?(?:withdrawn|cancell?ed|deleted|postponed)$/.test(key) && value !== false) ||
+  (key === "status" && typeof value === "string" && /^(withdrawn|cancell?ed|deleted|postponed)$/i.test(value.trim()));
+
+// Preserve an explicit provider refusal when a response is reduced to its
+// individual cards. A future release can still be unavailable for playback.
+const withheld = new WeakSet<object>();
+export function withholdRelease(row: object) { withheld.add(row); }
+export function releaseWithheld(row: unknown, depth = 0): boolean {
+  if (!object(row) || depth > 3) return false;
+  if (withheld.has(row)) return true;
+  return Object.entries(row).some(([name, value]) => {
+    const key = name.replace(/[\s_.-]/g, "").toLowerCase();
+    return withdrawnField(key, value) ||
+      (/^(?:is|has)?(?:private|blocked|hidden|restricted|agerestricted|adult|adultcontent|nsfw|spoilers?|geoblocked|regionblocked|regionrestricted)$/.test(key) && value !== false) ||
+      (/^(?:is)?(?:visible|public|regionavailable|availableinregion)$/.test(key) && value !== true) ||
+      (group.test(key) && releaseWithheld(value, depth + 1));
+  });
+}
+
 /** Combine all supplied ceilings, including malformed/zero values and duplicate catalogue rows,
  *  conservatively. Four is the wall's hard ceiling, never the viewer's starting allowance. */
 export function limit(row: unknown, mode: "listing" | "direct" | "capacity" | "single" = "listing"): number {
@@ -22,6 +42,7 @@ export function limit(row: unknown, mode: "listing" | "direct" | "capacity" | "s
       } else if (group.test(key)) {
         if (!accepts(value, depth + 1)) return false;
       } else if (mode === "capacity") continue;
+      else if (withdrawnField(key, value)) return false;
       else if (mode === "single" && /^(?:no|disable|disallow|is|allow|can)?multiview(?:allowed|enabled)?$/.test(key)) continue;
       else if (/^(?:is|has)?(?:drm(?:protected)?|(?:copy)?protected|encrypted|private|blocked|notwebready|restricted|hidden|geoblocked|regionblocked|georestricted|regionrestricted)$/.test(key) ||
           /^(?:no|disable|disallow)(?:play|playback|multiview)$/.test(key)) {

@@ -1,3 +1,4 @@
+import { plainDisplayText } from "./displayText";
 import { movieAliases } from "./filmOrder";
 import { episodeHasAired, isSchedule, movieVideoID } from "./series";
 import { movieMinutes } from "./libraryTime";
@@ -31,6 +32,7 @@ const clean = (value: unknown, length: number): value is string =>
 
 const linkCategory = (value: string) => value.toLowerCase().replace(/[\s_.-]/g, "");
 const denied = new Set(["adult", "adultcontent", "adultonly", "nsfw", "sensitive", "hidden", "dismissed",
+  "explicit", "explicitcontent", "spoiler", "spoilers", "hasspoilers", "containsspoilers",
   "restricted", "private", "live", "livestream", "livechannel", "livetv", "scheduled", "hasscheduledvideos", "blocked", "upcoming", "unreleased",
   "unavailable", "regionblocked", "geoblocked", "personalized", "personalised", "personal", "regionrestricted",
   "georestricted", "blockedinregion", "hiddenfromrecommendations", "regionunavailable", "unavailableinregion"]);
@@ -42,6 +44,9 @@ const market = /^(?:geo|region|country|market)(?:fenc|lock|allow|deny|access|vis
 const ageKeys = new Set(["certification", "mpaa", "mpaarating", "rated", "agerating", "contentrating", "maturityrating",
   "minimumage", "minage", "maturity", "maturitylevel", "agecertification", "agelimit", "agerequirement", "ageclassification", "parentalrating"]);
 const sensitive = /(?:^|[^a-z])(?:adult|xxx|nsfw|erotic[as]?|porn(?:ography)?|hentai|18\+|[rx][ -]?18\+?|18a|nc[ -]?17|tv[ -]?ma)(?:$|[^a-z])/i;
+const restrictedText = (value: string) => sensitive.test(value) || /(?:^|[^a-z])(?:explicit|spoilers?)(?:$|[^a-z])/i.test(value);
+
+const sensitiveLabel = (value: string) => restrictedText(value) || restrictedText(plainDisplayText(value));
 
 // Apply one policy to provider fields, hints and typed links. Neither a favourable field nor
 // a cosmetic variation in another key can hide a conflicting restriction.
@@ -73,19 +78,27 @@ function admitsField(key: string, value: unknown, facts: Evidence, link: boolean
   }
   if (/^genres?$/.test(key)) {
     const labels = Array.isArray(value) ? value : [value];
-    if (labels.length > 32 || labels.some(label => typeof label !== "string" || label.length > 48 || sensitive.test(label))) return false;
+    if (labels.length > 32 || labels.some(label => typeof label !== "string" || label.length > 48 || sensitiveLabel(label))) return false;
+  }
+  if (/^(?:keywords?|tags?)$/.test(key)) {
+    const labels = Array.isArray(value) ? value : [value];
+    if (labels.length > 128 || labels.some(label => {
+      const text = record(label) ? label.name : label;
+      return typeof text !== "string" || text.length > 256 || sensitiveLabel(text);
+    })) return false;
   }
   if (ageKeys.has(key) || (key === "rating" && typeof value === "string" && /[a-z+]/i.test(value) &&
       certificate(value) !== null)) facts.ages.push(value);
   if (ageKeys.has(key) || key === "rating") {
     if (typeof value === "number" && value >= 18 || typeof value === "string" && /^(?:1[89]|[2-9]\d)\+?$/.test(value.trim())) return false;
-    if (typeof value === "string" && (value.length > 48 || sensitive.test(value) || /^X$/i.test(value.trim()))) return false;
-    if (key !== "rating" && certificate(value) === 18) return false;
+    if (typeof value === "string" && (value.length > 48 || [value, plainDisplayText(value)].some(label =>
+      sensitive.test(label) || /^(?:X|(?:1[89]|[2-9]\d)\+?)$/i.test(label.trim()) ||
+      (key !== "rating" && certificate(label) === 18)))) return false;
   }
   return true;
 }
 
-function familyVisible(value: unknown, facts: Evidence, nested = false): boolean {
+function familyVisible(value: unknown, facts: Evidence, nested = false, label = false): boolean {
   if (!record(value)) return false;
   let count = 0;
   for (const key in value) {
@@ -94,14 +107,21 @@ function familyVisible(value: unknown, facts: Evidence, nested = false): boolean
     const field = linkCategory(key);
     const raw = value[key];
     if (field === "behaviorhints" || field === "behaviourhints") {
-      if (raw != null && (nested || !familyVisible(raw, facts, true))) return false;
+      if (raw != null && (nested || !familyVisible(raw, facts, true, label))) return false;
     } else if (field === "links" && raw != null) {
-      if (!Array.isArray(raw) || raw.length > 80) return false;
+      if (label || !Array.isArray(raw) || raw.length > 80) return false;
       for (const link of raw) {
-        if (!record(link) || typeof link.category !== "string") continue;
+        if (!record(link)) continue;
+        if (!familyVisible(link, facts, nested, true)) return false;
+        if (typeof link.category !== "string") continue;
         if (link.category.length > 48 || !admitsField(linkCategory(link.category), link.name, facts, true)) return false;
       }
     } else if (!admitsField(field, raw, facts, false)) return false;
+    if (/^(?:keywords?|tags?)$/.test(field)) {
+      for (const tag of Array.isArray(raw) ? raw : [raw]) {
+        if (record(tag) && (label || !familyVisible(tag, facts, nested, true))) return false;
+      }
+    }
   }
   return true;
 }
@@ -109,8 +129,8 @@ function familyVisible(value: unknown, facts: Evidence, nested = false): boolean
 const privateFeed = /(?:^|[^a-z])(?:my|your|our|watch ?(?:history|list|later)|continue ?watching|recently ?(?:watched|played|viewed)|recommend(?:ations?|ed) ?for|for ?you|because ?you|private|personal(?:i[sz]ed)?)(?:$|[^a-z])/i;
 const compactFeed = /(?:^|[^a-z])(?:my|your|our)(?:lists?|favou?rites?|library|downloads?|watchlist|history|saved|recommendations?|movies?|series|shows?)(?:$|[^a-z])/i;
 export function familySource(source: { id: string; name?: string }): boolean {
-  return !!recommendationFacts(source) && [source.id, source.name].every(value => value == null ||
-    (typeof value === "string" && value.length <= 256 && !sensitive.test(value) &&
+  return !!recommendationFacts(source) && [source.id, source.name, plainDisplayText(source.name)].every(value => value == null ||
+    (typeof value === "string" && value.length <= 256 && !restrictedText(value) &&
       !privateFeed.test(value.replace(/[\s_.:/-]+/g, " ")) && !compactFeed.test(value)));
 }
 // These are ordered certificate choices, never a conversion from audience scores or genre names.
@@ -134,12 +154,30 @@ type Facts = { age: number | null; rating: string | null; year: number | null; d
 export function recommendationFacts(row: unknown, announced = false): Facts | null {
   const facts: Evidence = { ages: [], years: [], days: [], announced };
   if (!record(row) || isSchedule(row) || !familyVisible(row, facts) ||
-      (typeof row.name === "string" && sensitive.test(row.name))) return null;
+      (typeof row.name === "string" && (sensitive.test(row.name) || sensitive.test(plainDisplayText(row.name))))) return null;
   const ages = facts.ages.map(certificate);
   if (new Set(ages).size > 1 || new Set(facts.years).size > 1 || new Set(facts.days).size > 1) return null;
   const age = ages[0] ?? null;
   return { age, rating: age === null ? null : String(facts.ages[0]).trim().toUpperCase(),
     year: facts.years[0] ?? null, day: facts.days[0] ?? null };
+}
+
+const alternate = ["alternateName", "alternateNames", "alternateTitle", "alternateTitles", "alternativeTitles",
+  "originalTitle", "originalName", "alias", "aliases", "aka", "akas", "transliteration", "transliterations",
+  "romanizedTitle", "romaji", "localizedTitle", "translatedTitle", "otherTitles"];
+const origins = ["region", "regions", "country", "countries", "originCountry", "productionCountries", "countryOfOrigin"];
+// Search and credits vet individual labels. A hidden actor, alias or country
+// does not hide the other labels. Age, visibility and release vetoes still apply
+// to the entire title. Recommendations check every field, including links.
+export const alternateNames: ReadonlySet<string> = new Set(alternate.map(linkCategory));
+export const originFields: ReadonlySet<string> = new Set(origins.map(linkCategory));
+const separateLabel = (key: string) => alternateNames.has(key) || originFields.has(key) ||
+  /^(?:cast|actors?|gueststars?|guests?|directors?|writers?)$/.test(key);
+export function presentationFacts(row: unknown) {
+  if (!record(row) || !Array.isArray(row.links) || row.links.length > 80) return recommendationFacts(row, true);
+  const links = row.links.filter(link => !(record(link) && typeof link.category === "string" &&
+    link.category.length <= 48 && separateLabel(linkCategory(link.category)) && !recommendationFacts(link, true)));
+  return recommendationFacts({ ...row, links }, true);
 }
 
 // Preserve provider routes verbatim. Only typed IDs, verified video hints and the offline

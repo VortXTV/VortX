@@ -189,12 +189,13 @@ internal fun GuideEditButton(panel: GuidePanel, tools: GuideTools, tv: Boolean) 
 }
 
 /** A pointer to an existing Live tab in this activity. Never mount Live just to populate Settings. */
-private class GuideSource : ViewModel() {
+internal class GuideSource : ViewModel() {
     var live: LiveViewModel? = null
+    var releaseGuide: UpcomingGuide? = null
 }
 
 @Composable
-private fun guideSource(): GuideSource? {
+internal fun guideSource(): GuideSource? {
     val owner = LocalViewModelStoreOwner.current ?: return null
     return viewModel(viewModelStoreOwner = owner) { GuideSource() }
 }

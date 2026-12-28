@@ -31,8 +31,13 @@ private final class LocalEpisodeQueue: EpisodeReminderQueue {
     func add(_ slot: EpisodeReminders.Slot) async -> Bool {
         // A locked screen or a shared device must not disclose the title or its episode number.
         let content = UNMutableNotificationContent()
-        content.title = String(localized: "New episode reminder")
-        content.body = String(localized: "An episode you follow is scheduled for now. Check the series for availability.")
+        if slot.movie == true {
+            content.title = String(localized: "Movie reminder")
+            content.body = String(localized: "A movie you follow is scheduled for release. Check the title for availability.")
+        } else {
+            content.title = String(localized: "New episode reminder")
+            content.body = String(localized: "An episode you follow is scheduled for now. Check the series for availability.")
+        }
         content.sound = .default
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -57,6 +62,29 @@ final class EpisodeReminderCenter: ObservableObject {
     @Published private(set) var plan: EpisodeReminders?
     @Published private(set) var failed = false
     private(set) var saved = Set<String>()
+    private(set) var eligibleMovies = Set<String>()
+    // Separate from the alert plan. Flipping this switch must never reconcile
+    // notifications. Only the random consent generation persists on the device.
+    @Published private var consent: UUID?
+    private func consentKey(_ scope: Scope) -> String {
+        "vortx.episodeReminders.quality." + scope.profileKey
+    }
+
+    private func readConsent(_ scope: Scope) -> UUID? {
+        UserDefaults.standard.string(forKey: consentKey(scope)).flatMap(UUID.init(uuidString:))
+    }
+
+    var qualityConsent: UUID? {
+        guard let consent, let active, consent == readConsent(active) else { return nil }
+        return consent
+    }
+
+    func setQuality(_ enabled: Bool, for scope: Scope) {
+        guard owns(scope), consent == readConsent(scope), enabled != (consent != nil) else { return }
+        let next = enabled ? UUID() : nil
+        UserDefaults.standard.set(next?.uuidString, forKey: consentKey(scope))
+        consent = readConsent(scope)
+    }
     var active: Scope? { owner.flatMap { owns($0) ? $0 : nil } }
     private var current: (() -> Bool)?
     private var stored: Data?
@@ -98,9 +126,16 @@ final class EpisodeReminderCenter: ObservableObject {
         #endif
         self.current = current
         owner = scope
+        consent = scope.flatMap(readConsent)
         saved = Set((scope?.library ?? []).compactMap { pair in
             pair.count == 2 && pair[0] == "series" ? EpisodeReminders.series(pair[1]) : nil
         })
+        eligibleMovies = Set((scope?.library ?? []).compactMap { pair in
+            pair.count == 2 && pair[0] == "movie" ? EpisodeReminders.movie(pair[1]) : nil
+        })
+        if scope != nil {
+            eligibleMovies.formUnion(LibraryAutoAdd.watchlistedIDs(ofType: "movie").map(EpisodeReminders.movie))
+        }
         let defaults = UserDefaults.standard
         let raw = scope.flatMap { defaults.object(forKey: EpisodeReminders.key($0.profileKey)) }
         stored = raw as? Data
@@ -166,7 +201,7 @@ final class EpisodeReminderCenter: ObservableObject {
         let scope = owner
         let now = Date()
         var next = incoming
-        next?.trim(source: scope?.cacheKey, saved: saved, now: now)
+        next?.trim(source: scope?.cacheKey, saved: saved, now: now, eligibleMovies: eligibleMovies)
         let desired = next?.admitted(saved: saved, now: now, calendar: .current) ?? []
         failed = false
         #if os(tvOS)
@@ -205,10 +240,47 @@ final class EpisodeReminderCenter: ObservableObject {
         edit(scope) { next in
             let keys = Set(checked.map(EpisodeReminders.series))
             next.candidates.removeAll { keys.contains($0.series) }
-            for row in rows where checked.contains(row.seriesId) && !row.video.id.isEmpty {
+            for row in rows where checked.contains(row.seriesId) && row.verifiedIdentity && !row.video.id.isEmpty {
                 guard case .instant(let fire) = row.stamp else { continue }
                 next.candidates.append(.init(owner: scope.profileKey, seriesID: row.seriesId,
                                              episodeID: row.video.id, fire: fire))
+            }
+        }
+    }
+
+    // Do not request permission from the calendar. A viewer may always
+    // withdraw a choice, even if system permission was subsequently revoked.
+    var permitsScheduling: Bool {
+        guard plan?.enabled == true else { return false }
+        #if os(tvOS)
+        return true
+        #else
+        var allowed = permission == .authorized || permission == .provisional
+        #if os(iOS)
+        allowed = allowed || permission == .ephemeral
+        #endif
+        return allowed && !requesting
+        #endif
+    }
+
+    func setRelease(_ slot: EpisodeReminders.Slot, following: Bool, for scope: Scope) {
+        guard !following || (permitsScheduling && slot.fire > Date()),
+              slot.movie != true || eligibleMovies.contains(slot.series) else { return }
+        edit(scope) { next in
+            next.setRelease(slot, following: following, saved: saved.contains(slot.series))
+        }
+    }
+
+    /// A matching fresh response can reschedule a requested movie. A date-only
+    /// response or withdrawal cancels the old prediction. No movie auto-enrols.
+    func replaceMovies(_ rows: [ReleaseCalendarModel.UpcomingMovie], checked: Set<String>, for scope: Scope) {
+        guard let subscribed = plan?.movies, !subscribed.isEmpty else { return }
+        edit(scope) { next in
+            let keys = Set(checked.map(EpisodeReminders.movie)).intersection(subscribed)
+            next.candidates.removeAll { keys.contains($0.series) }
+            for row in rows where keys.contains(EpisodeReminders.movie(row.id)) {
+                guard row.coverage.provider != nil, case .instant(let fire) = row.stamp else { continue }
+                next.candidates.append(.init(owner: scope.profileKey, movieID: row.id, fire: fire))
             }
         }
     }
@@ -218,7 +290,9 @@ final class EpisodeReminderCenter: ObservableObject {
         let series = EpisodeReminders.series(meta.id)
         let isSaved = saved.contains(series)
         edit(scope) { next in
-            if meta.behaviorHints?.hasScheduledVideos == true {
+            let membership = LiveStationPrivacy.membership
+            if meta.behaviorHints?.hasScheduledVideos == true || meta.indicatesLive || !meta.permitsRelease ||
+                membership.withholds(meta.id) {
                 next.withdraw(series)
                 return
             }
@@ -234,8 +308,9 @@ final class EpisodeReminderCenter: ObservableObject {
             let oldest = ReleaseAgenda.Stamp.utcDay.format(now.addingTimeInterval(-86_400))
             let until = ReleaseAgenda.horizon(from: now, calendar: .current)
             var soonest: (String, Date)?
-            for video in meta.videos ?? [] where !video.id.isEmpty {
-                guard let raw = video.released, raw.utf8.count <= 48, raw.prefix(10) >= oldest,
+            let verified = ReleaseGrid.verified(meta)
+            for (index, video) in (meta.videos ?? []).enumerated() where verified.contains(index) {
+                guard !membership.withholds(video.id), let raw = video.released, raw.utf8.count <= 48, raw.prefix(10) >= oldest,
                       case .instant(let date) = ReleaseAgenda.Stamp.parse(raw),
                       date > now, date < until, date < (soonest?.1 ?? until) else { continue }
                 soonest = (video.id, date)
@@ -273,7 +348,7 @@ struct EpisodeReminderLifecycle: ViewModifier {
     }
 
     private func retireLiveSchedule(_ meta: CoreMetaItem?) {
-        guard let meta, meta.type == "series", meta.behaviorHints?.hasScheduledVideos == true,
+        guard let meta, meta.type == "series", meta.indicatesLive || !meta.permitsRelease,
               let owner = EpisodeReminderCenter.shared.active else { return }
         EpisodeReminderCenter.shared.update(meta, for: owner)
     }
@@ -290,6 +365,7 @@ struct EpisodeReminderLifecycle: ViewModifier {
                 .receive(on: DispatchQueue.main)) { _ in refresh(changedOnly: true) }
             .onReceive(NotificationCenter.default.publisher(for: CoreBridge.xperienceContextChangedNote)
                 .receive(on: DispatchQueue.main)) { _ in refresh(changedOnly: true) }
+            .onReceive(NotificationCenter.default.publisher(for: LibraryAutoAdd.watchlistChangedNote)) { _ in refresh() }
             .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refresh() }
             .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refresh() }
     }

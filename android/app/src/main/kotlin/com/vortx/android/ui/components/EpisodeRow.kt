@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -56,12 +57,13 @@ fun EpisodeRow(
     thumb: @Composable () -> Unit = { DefaultEpisodeThumb() },
 ) {
     val colors = VortXTheme.colors
+    val name = title.displayLabel()
     Row(
         modifier = modifier
             .fillMaxWidth()
             .vortxGlassRow()
             .semantics {
-                contentDescription = "$code, $title"
+                contentDescription = "$code, $name"
                 stateDescription = when {
                     watched -> "Watched"
                     progress != null -> "In progress"
@@ -110,17 +112,17 @@ fun EpisodeRow(
         Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.alpha(if (watched) 0.7f else 1f)) {
             Badge(code)
             Text(
-                text = title,
+                text = name,
                 style = VortXTheme.type.cardTitle,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             airDate?.let {
-                Text(text = it, style = VortXTheme.type.label.copy(color = colors.textTertiary))
+                Text(text = it.displayLabel(), style = VortXTheme.type.label.copy(color = colors.textTertiary))
             }
             overview?.let {
                 Text(
-                    text = it,
+                    text = it.displayLabel(multiline = true),
                     style = VortXTheme.type.body,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,

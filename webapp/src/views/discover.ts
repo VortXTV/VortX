@@ -1,3 +1,4 @@
+import { displayText } from "../lib/displayText";
 import { catalogueArtwork } from "../lib/browsePresentation";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { addonOrder } from "../lib/addonOrder";
@@ -42,7 +43,7 @@ function catalogKey(ref: CatalogRef): string {
 }
 
 function catalogLabel(ref: CatalogRef): string {
-  return ref.def.name?.trim() || `${ref.def.id} ${ref.def.type}`.trim();
+  return displayText(ref.def.name).trim() || `${ref.def.id} ${ref.def.type}`.trim();
 }
 
 // Module state: the active type + selected catalog + that catalog's pagination. The selected catalog
@@ -160,8 +161,8 @@ async function loadSelectedCatalog(): Promise<void> {
   let observeFamily: ReturnType<typeof bindFamilyPicker>;
   const state: CatState = {
     ref, grid, pages: catalogPages(ref, undefined, {
-      observePage(rows) {
-        if (state.filters?.observePage(rows)) observeFamily?.(rows);
+      observePage(rows, envelope, headers, _strict, redirected) {
+        if (state.filters?.observePage(rows, envelope, headers, redirected)) observeFamily?.(rows);
       },
     }), token, controller: new AbortController(),
     canPreview,

@@ -54,6 +54,8 @@ import com.vortx.android.person.CastMember
 import com.vortx.android.search.normalizeForSuggestion
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.rememberRecommendations
+import com.vortx.android.ui.displayLabel
+import com.vortx.android.ui.forSpeech
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.tv.TvDimens
@@ -141,7 +143,7 @@ internal fun SearchRefinementBar(
                 }
             }
             if (person != null) item("person") {
-                IntentChip(stringResource(R.string.search_intent_person, person.name), false, tv,
+                IntentChip(stringResource(R.string.search_intent_person, person.name.displayLabel()), false, tv,
                     Modifier.testTag("nearby-person")) { onPerson(person) }
             }
         }
@@ -263,8 +265,8 @@ private fun <T : Any> Choices(
             LazyRow(Modifier.focusGroup(), contentPadding = PaddingValues(horizontal = edge, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                 items(values) { value ->
-                    val text = label(value)
-                    IntentChip(text, selection == value, tv, Modifier.semantics { contentDescription = "$heading, $text" }) {
+                    val text = label(value).searchDisplayLabel() ?: return@items
+                    IntentChip(text, selection == value, tv, Modifier.semantics { contentDescription = "$heading, ${text.forSpeech()}" }) {
                         change(value.takeUnless { it == selection })
                     }
                 }
@@ -308,13 +310,13 @@ internal fun RefinedTitleRail(
                 var focused by remember { mutableStateOf(false) }
                 val colors = VortXTheme.colors
                 val shape = VortXShapes.control
-                val alias = item.searchFacts?.aliases?.firstOrNull { needle in normalizeForSuggestion(it) }
+                val alias = item.searchFacts?.aliases?.firstOrNull { needle in normalizeForSuggestion(it) }?.searchDisplayLabel()
                 Column(Modifier.width(if (tv) 304.dp else 232.dp).clip(shape).background(colors.control)
                     .border(if (focused) 3.dp else 1.dp, if (focused) colors.accentBright else colors.hairline, shape)
                     .onFocusChanged { focused = it.isFocused }
                     .clickable(role = Role.Button) { onItem(item) }
                     .padding(VortXTheme.spacing.md), verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
-                    Text(item.name, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(item.name.displayLabel(), style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (alias != null) Text(stringResource(R.string.search_intent_also, alias), style = VortXTheme.type.body,
                         color = colors.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     searchEditionLine(item)?.let {

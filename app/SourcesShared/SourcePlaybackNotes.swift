@@ -1,9 +1,10 @@
 import Foundation
 import CryptoKit
+import Combine
 
 /// Process-only observations. A visit change immediately retires access, including a
 /// return to the same profile. Neither ranking nor resume reads this ledger.
-@MainActor final class SourcePlaybackNotes {
+@MainActor final class SourcePlaybackNotes: ObservableObject {
     static let shared = SourcePlaybackNotes()
 
     struct Viewer: Equatable {
@@ -46,7 +47,25 @@ import CryptoKit
         fileprivate let offer: Data
     }
 
+    enum Quality { case hd, ultraHD }
+
+    /// A local opt-in has its own generation. Old readings cannot surface if the
+    /// viewer turns indicators off and on or replaces the installed sources.
+    struct Measurement {
+        let quality: Quality
+        let consent: UUID
+        let registry: UUID
+
+        init?(width: Int, height: Int, consent: UUID?, registry: UUID?) {
+            guard let consent, let registry, (1280...16384).contains(width), (720...8640).contains(height) else { return nil }
+            self.consent = consent
+            self.registry = registry
+            quality = width >= 3840 && height >= 2160 ? .ultraHD : .hd
+        }
+    }
+
     private struct Entry {
+        var measurement: Measurement?
         var started: Date?
         var audio = false
         var captions = false
@@ -60,6 +79,48 @@ import CryptoKit
     private var entries: [Lookup: Entry] = [:]
     static let capacity = 96
     var count: Int { entries.count }
+    @Published private(set) var qualityRevision: UInt64 = 0
+
+    /// Invalidate visible badges at the same instant as the underlying proof.
+    var qualityDeadlines: [Date] {
+        guard owner == .current else { return [] }
+        return Set(entries.values.compactMap { entry -> Date? in
+            guard entry.measurement != nil, entry.failure == nil else { return nil }
+            return entry.started?.addingTimeInterval(86_400)
+        }).sorted()
+    }
+
+    private func title(_ type: String, _ id: String, _ video: String) -> Data? {
+        guard id.utf8.count <= 2048, video.utf8.count <= 2048, type.utf8.count <= 128,
+              let media = try? JSONEncoder().encode([type, id, video]) else { return nil }
+        return Data(HMAC<SHA256>.authenticationCode(for: media, using: salt))
+    }
+
+    /// Proof can cross from a source provider to a metadata provider only
+    /// for a canonical title and an unambiguous matching video.
+    private func admitsMeasurement(_ meta: PlaybackMeta) -> Bool {
+        guard meta.libraryId.range(of: #"^tt[0-9]{7,10}\z"#, options: .regularExpression) != nil else { return false }
+        if meta.type == "movie" { return meta.videoId == meta.libraryId && meta.season == nil && meta.episode == nil }
+        guard meta.type == "series", let season = meta.season, let episode = meta.episode,
+              (0...9999).contains(season), (1...99999).contains(episode) else { return false }
+        return meta.videoId == "\(meta.libraryId):\(season):\(episode)"
+    }
+
+    /// Show one badge for the highest tier with a current successful start.
+    /// Labels, cached flags and unsuccessful attempts carry no dimensions.
+    func firstQuality(viewer: Viewer?, type: String, titleID: String, videoID: String,
+                      consent: UUID?, registry: UUID?, now: Date = Date()) -> Quality? {
+        guard let consent, let registry, let viewer, viewer == owner, viewer == .current,
+              let media = title(type, titleID, videoID) else { return nil }
+        var hd = false
+        for (key, entry) in entries where key.title == media {
+            guard entry.failure == nil, let time = entry.started, (0..<86_400).contains(now.timeIntervalSince(time)),
+                  let reading = entry.measurement, reading.consent == consent, reading.registry == registry else { continue }
+            if reading.quality == .ultraHD { return .ultraHD }
+            hd = true
+        }
+        return hd ? .hd : nil
+    }
 
     /// Only keyed digests survive this call. Bind the exact provider, file selector,
     /// request headers and release. Never infer a pack member from an info hash alone.
@@ -89,31 +150,34 @@ import CryptoKit
                 if budget < 0 { return nil }
             }
         }
-        guard meta.libraryId.utf8.count <= 2048, meta.videoId.utf8.count <= 2048,
-              let media = try? JSONEncoder().encode([meta.libraryId, meta.videoId]),
+        guard let media = title(meta.type, meta.libraryId, meta.videoId),
               let source = try? JSONEncoder().encode(fields) else { return nil }
-        return Lookup(title: Data(HMAC<SHA256>.authenticationCode(for: media, using: salt)),
+        return Lookup(title: media,
                    offer: Data(HMAC<SHA256>.authenticationCode(for: source, using: salt)))
     }
 
     func record(_ event: Event, viewer: Viewer?, meta: PlaybackMeta, group: String, stream: CoreStream,
-                now: Date = Date()) {
+                measurement: Measurement? = nil, now: Date = Date()) {
         guard !Task.isCancelled, let viewer, viewer == .current, let key = key(meta, group, stream) else { return }
+        let prior = entries[key]?.measurement != nil
         if owner != viewer { entries.removeAll(); owner = viewer }
         var entry = entries[key] ?? Entry()
         guard entry.latest <= now else { return }
         switch event {
         case let .started(audio, captions):
-            entry = Entry(started: now, audio: audio, captions: captions)
+            let reading = measurement != nil && admitsMeasurement(meta) ? measurement : nil
+            entry = Entry(measurement: reading, started: now, audio: audio, captions: captions)
         case .failedToStart, .interrupted, .mismatch:
+            entry.measurement = nil
             entry.failed = now
             entry.failure = event
         }
         if entries[key] == nil, entries.count >= Self.capacity,
            let oldest = entries.min(by: { $0.value.latest < $1.value.latest })?.key {
-            entries.removeValue(forKey: oldest)
+            if entries.removeValue(forKey: oldest)?.measurement != nil { qualityRevision &+= 1 }
         }
         entries[key] = entry
+        if prior || entry.measurement != nil { qualityRevision &+= 1 }
     }
 
     /// Menu rows can outlive the currently mounted load. Capture only opaque digests

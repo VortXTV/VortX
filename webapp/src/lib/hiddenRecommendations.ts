@@ -1,3 +1,4 @@
+import { plainDisplayText, isolateDisplayText } from "./displayText";
 import { pickKey } from "./homeChoices";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { localRecommendationSlot } from "./profiles";
@@ -17,6 +18,11 @@ export function pickLabel(item: MetaItem): string {
   const title = validLabel(name) && name !== item.id.trim() ? name : item.type === "movie" ? "Untitled movie" : "Untitled series";
   const year = /^(?:18|19|20)\d\d\b/.exec(item.releaseInfo ?? "")?.[0];
   return year && !title.includes(year) && title.length <= 173 ? title + " (" + year + ")" : title;
+}
+
+export function displayPick(label: string): string {
+  const text = plainDisplayText(label);
+  return validLabel(text) ? isolateDisplayText(text) : "Hidden title";
 }
 
 export const pickFailure = "Couldn’t save this change. Check this profile and try again.";

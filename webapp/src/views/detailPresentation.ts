@@ -2,6 +2,7 @@ import { sameIDs } from "../lib/castMatches";
 import { creditsFor, creditsForEpisode, type DetailCredits, type DetailPerson } from "../lib/detailCredits";
 import { detailMoney, detailPreferences, detailSections, originalArtwork, type DetailChoice, type DetailSection } from "../lib/detailPreferences";
 import { escapeHtml } from "../lib/dom";
+import { displayText, plainDisplayText, isolateDisplayText, displayReaderText } from "../lib/displayText";
 import type { MetaItem, Video } from "../lib/types";
 import { blockHeldActivation } from "./sourceBadgeControls";
 
@@ -18,7 +19,7 @@ const switches = { hideText: "Hide synopses", hideCast: "Hide cast and credits",
 const text = (value: string) => `<bdi>${escapeHtml(value)}</bdi>`;
 const more = (action: string, open: boolean, label: string, close: string) =>
   `<button class="chip" type="button" data-action="detail-${action}" aria-expanded="${open}">${open ? close : label}</button>`;
-const parts = (person: DetailPerson) => person.roles.length ? " (" + person.roles.join(", ") + ")" : "";
+const parts = (person: DetailPerson) => person.roles.length ? " (" + person.roles.map(displayText).join(", ") + ")" : "";
 
 function financials(meta: MetaItem) {
   const { budget, revenue } = detailMoney(meta);
@@ -90,12 +91,14 @@ export class DetailPresentation {
     </section>`;
   }
 
-  private synopsis(value?: string) {
-    if (!value?.trim()) return "";
+  private synopsis(raw?: string) {
+    const value = plainDisplayText(raw);
+    if (!value.trim()) return "";
     const excerpt = value.slice(0, 260).split(/\r\n?|\n/, 4).join("\n").replace(/[\ud800-\udbff]$/, "");
     const long = value.length > 260 || value.split(/\r\n?|\n/, 5).length > 4;
     const closed = this.hideText && !this.expanded;
-    const preview = long && !this.expanded ? excerpt.trimEnd() + "…" : value;
+    const preview = long && this.expanded ? displayReaderText(raw)
+      : isolateDisplayText(long ? excerpt.trimEnd() + "…" : value);
     const button = long || this.hideText ? more("synopsis", this.expanded, this.hideText ? "Show synopsis" : "Full synopsis",
       this.hideText ? "Hide synopsis" : "Show less") : "";
     const reader = long && this.expanded ? ' tabindex="0" data-detail-reader data-action="detail-reader" aria-label="Full synopsis"' : "";
@@ -129,7 +132,7 @@ export class DetailPresentation {
       `<div class="credit"><span class="credit-role">${role}</span><span class="credit-names">${values.join(", ")}</span></div>` : "";
     const person = (p: DetailPerson) => {
       const linked = p.ids.some(id => link?.has(id));
-      const label = text(p.name + parts(p));
+      const label = text(displayText(p.name) + parts(p));
       if (!p.ids.length || !(series || linked)) return label;
       const selected = this.selected === p;
       return `<button type="button" class="detail-person" data-action="detail-person" data-index="${sheet.people.indexOf(p)}"
@@ -138,7 +141,7 @@ export class DetailPresentation {
     const cast = sheet.people.filter(p => !p.guest), guests = sheet.people.filter(p => p.guest);
     const long = cast.length > 5 || guests.length > 5 || sheet.directors.length > 3 || sheet.writers.length > 3;
     const people = (items: DetailPerson[]) => items.slice(0, this.all ? items.length : 5).map(person);
-    const names = (items: string[]) => items.slice(0, this.all ? items.length : 3).map(text);
+    const names = (items: string[]) => items.slice(0, this.all ? items.length : 3).map(name => text(displayText(name)));
     return `<div class="credits">
       ${line("Cast", people(cast))}${line("Guest stars", people(guests))}
       ${line("Director", names(sheet.directors))}${line("Writer", names(sheet.writers))}

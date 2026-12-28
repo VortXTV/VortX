@@ -26,6 +26,13 @@ struct AddonPairingView: View {
     private let core = CoreBridge.shared
     @Environment(\.dismiss) private var dismiss
 
+    #if os(tvOS)
+    var onDirectEntry: (() -> Void)?
+    #else
+    @Environment(\.openURL) private var openURL
+    @State private var openFailed = false
+    #endif
+
     // Session + QR. A Retry belongs to the viewer who opened this sheet.
     @State private var viewer = CoreBridge.shared.captureAddonPairingViewer()
     @State private var presentation: AddonPairingClient.Presentation?
@@ -75,12 +82,17 @@ struct AddonPairingView: View {
         ScrollView {
             VStack(spacing: Theme.Space.lg) {
                 header
-                qrCard
+                qrCard.privacySensitive().accessibilityHidden(true)
                 instructions
                 incomingSection
                 doneButton
             }
+            #if os(tvOS)
             .padding(Theme.Space.xl)
+            #else
+            .padding(.horizontal, Theme.Space.md)
+            .padding(.vertical, Theme.Space.xl)
+            #endif
             .frame(maxWidth: 820)
             .frame(maxWidth: .infinity)
         }
@@ -103,7 +115,7 @@ struct AddonPairingView: View {
 
     private var header: some View {
         VStack(spacing: Theme.Space.xs) {
-            Text("Install by QR").font(.title2).fontWeight(.bold)
+            Text("Install by QR").font(.title2).fontWeight(.bold).accessibilityAddTraits(.isHeader)
                 .foregroundStyle(Theme.Palette.textPrimary)
             Text("Pair once, add as many add-ons as you like.")
                 .font(Theme.Typography.label)
@@ -153,22 +165,43 @@ struct AddonPairingView: View {
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 640)
-                // Text fallback for anyone who can't scan the (decorative) QR: VoiceOver reads it, and on
-                // touch/desktop it can be copied or opened on the same device (tvOS has no text selection).
-                if let pageUrl = session?.pageUrl {
-                    let urlText = Text(pageUrl)
-                        .font(Theme.Typography.label)
-                        .foregroundStyle(Theme.Palette.textPrimary)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .accessibilityLabel("Pairing page URL: \(pageUrl)")
-                    #if os(tvOS)
-                    urlText
-                    #else
-                    urlText.textSelection(.enabled)
-                    #endif
+                #if os(tvOS)
+                if let onDirectEntry {
+                    Button("Enter a manifest URL instead") {
+                        guard isCurrent(generation), AddonPairingReducer.doneState(batch).enabled else { return }
+                        onDirectEntry()
+                        dismiss()
+                    }
+                    .buttonStyle(ChipButtonStyle())
+                    .disabled(!AddonPairingReducer.doneState(batch).enabled)
                 }
+                #else
+                if let offered = session, !creating, !pairing.closedSessions.contains(offered.token) {
+                    let shown = generation
+                    Button {
+                        guard isCurrent(shown), let presentation, !creating, !createFailed else { return }
+                        guard let page = AddonPairingClient.pageForOpening(offered, current: session,
+                            presentation: presentation, viewer: core.captureAddonPairingViewer(), state: pairing)
+                        else { openFailed = true; return }
+                        openFailed = false
+                        openURL(page) { accepted in
+                            guard isCurrent(shown), session == offered else { return }
+                            openFailed = !accepted
+                        }
+                    } label: {
+                        Label("Open pairing page on this device", systemImage: "safari")
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .buttonStyle(ChipButtonStyle())
+                    if openFailed {
+                        Text("Couldn’t open the pairing page. Try again or enter a manifest URL in Add-ons.")
+                            .font(Theme.Typography.label)
+                            .foregroundStyle(Theme.Palette.textPrimary)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                #endif
             }
         }
     }
@@ -186,7 +219,7 @@ struct AddonPairingView: View {
         if !pairing.rows.isEmpty {
             let section = VStack(alignment: .leading, spacing: Theme.Space.md) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("From your phone")
+                    Text("From your phone").accessibilityAddTraits(.isHeader)
                         .font(Theme.Typography.cardTitle)
                         .foregroundStyle(Theme.Palette.textPrimary)
                     Spacer()
@@ -251,9 +284,10 @@ struct AddonPairingView: View {
             Image(systemName: iconName(for: row.state))
                 .font(.system(size: 28))
                 .foregroundStyle(iconColor(for: row.state))
-                .frame(width: 40)
+                .frame(width: 40).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
-                Text(row.name ?? row.url)
+                let label = AddonSourceDisplay.lines(name: row.name, description: nil, filename: nil).first
+                Text(verbatim: label ?? String(localized: "Add-on"))
                     .font(Theme.Typography.cardTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(2)
@@ -538,6 +572,9 @@ struct AddonPairingView: View {
         guard session?.token == token else { return }
         session = nil
         qrImage = nil
+        #if !os(tvOS)
+        openFailed = false
+        #endif
     }
 
     private func startSession() {
@@ -548,6 +585,9 @@ struct AddonPairingView: View {
         dispatch(.authorityChanged(session: authority.id, generation: authority.generation))
         creating = true
         createFailed = false
+        #if !os(tvOS)
+        openFailed = false
+        #endif
 
         let gen = generation
         pollTask = Task { @MainActor in
@@ -711,7 +751,14 @@ struct AddonPairingView: View {
                     if !pairing.isInFlight(sessionToken: token) { return true }
                     dispatch(.retryPendingWork(sessionToken: token))
                 }
-                if !closed { deadline = poll.expiresAt }
+                if !closed {
+                    deadline = poll.expiresAt
+                    // The relay can renew the QR session while it remains on screen.
+                    if let active = session, active.token == token, active.expiresAtMs != poll.expiresAtMs {
+                        session = .init(token: token, pageUrl: active.pageUrl, expiresAtMs: poll.expiresAtMs,
+                                        generation: active.generation, authoritySession: active.authoritySession)
+                    }
+                }
             case let .staleGeneration(currentGeneration):
                 guard case let .stale(recovered) = AddonPairingClient.pollTransition(
                     result: .staleGeneration(currentGeneration), authority: authority

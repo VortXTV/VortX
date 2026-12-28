@@ -132,7 +132,7 @@ struct CinemaQuickView: View {
                             .accessibilityHidden(true)
                         titleAndFacts(wide: wide)
                         if let description = synopsis, !description.isEmpty {
-                            Text(description)
+                            Text(verbatim: description.addonDisplayParagraph)
                                 .font(Theme.Typography.body)
                                 .foregroundStyle(Theme.Palette.textPrimary.opacity(0.92))
                                 .fixedSize(horizontal: false, vertical: true)
@@ -157,7 +157,7 @@ struct CinemaQuickView: View {
         .presentationDetents([.medium, .large], selection: $sheetDetent)
         .presentationDragIndicator(.visible)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Quick view for \(item.name)")
+        .accessibilityLabel("Quick view for \(item.name.addonDisplayText)")
         .onAppear(perform: refreshWatchlist)
         #if !CINEMA_UI_SMOKE_RENDERER
         .task(id: [item.type, item.id]) {
@@ -270,12 +270,12 @@ struct CinemaQuickView: View {
             ResolvedTitleLogo(id: LibraryWatchedMutationPolicy.isCanonicalCatalogID(item.id) ? item.id : nil, type: item.type,
                               fallbackLogo: loadedArtworkKey == ratingRequest ? loadedLogo : nil,
                               maxWidth: wide ? 460 : 320, maxHeight: 84,
-                              accessibilityName: item.name) { titleText }
+                              accessibilityName: item.name.addonDisplayText) { titleText }
                 .frame(minHeight: 84, alignment: .bottomLeading)
                 .accessibilityAddTraits(.isHeader)
             #endif
             if !facts.isEmpty {
-                Text(facts.joined(separator: "  ·  "))
+                Text(verbatim: facts.map(\.addonDisplayText).joined(separator: "  ·  "))
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textPrimary.opacity(0.92))
                     .fixedSize(horizontal: false, vertical: true)
@@ -283,7 +283,7 @@ struct CinemaQuickView: View {
             if let genres = item.genres, !genres.isEmpty {
                 FlowLayout(spacing: Theme.Space.xs) {
                     ForEach(Array(genres.prefix(4)), id: \.self) { genre in
-                        Text(genre)
+                        Text(verbatim: genre.addonDisplayText)
                             .font(Theme.Typography.eyebrow)
                             .foregroundStyle(Theme.Palette.textPrimary.opacity(0.9))
                             .padding(.horizontal, Theme.Space.sm)
@@ -298,7 +298,7 @@ struct CinemaQuickView: View {
     }
 
     private var titleText: some View {
-        Text(item.name)
+        Text(verbatim: item.name.addonDisplayText)
             .font(Theme.Typography.hero)
             .foregroundStyle(Theme.Palette.textPrimary)
             .lineLimit(2)
@@ -397,10 +397,10 @@ struct CinemaQuickView: View {
                                 .frame(width: 72, height: 92)
                                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 .accessibilityHidden(true)
-                            Text(member.name).font(Theme.Typography.label)
+                            Text(verbatim: member.name.addonDisplayText).font(Theme.Typography.label)
                                 .foregroundStyle(Theme.Palette.textPrimary).lineLimit(2)
                             if let character = member.character {
-                                Text(character).font(Theme.Typography.eyebrow)
+                                Text(verbatim: character.addonDisplayText).font(Theme.Typography.eyebrow)
                                     .foregroundStyle(Theme.Palette.textPrimary.opacity(0.82)).lineLimit(2)
                             }
                         }
@@ -676,7 +676,7 @@ struct CinemaBoardCatalogBrowse: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Space.md) {
                 if items.isEmpty {
-                    ContentUnavailableViewCompat(title: target.title, systemImage: "film.stack",
+                    ContentUnavailableViewCompat(title: target.title.addonDisplayText, systemImage: "film.stack",
                                                  message: "This catalog has no available titles right now.")
                         .frame(minHeight: 360)
                 } else if let row {
@@ -698,7 +698,7 @@ struct CinemaBoardCatalogBrowse: View {
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
         #if os(iOS)
-        .navigationTitle(target.title)
+        .navigationTitle(target.title.addonDisplayText)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .macBackAffordance()
@@ -735,7 +735,7 @@ struct CinemaSearchResults: View {
                     CinemaSearchResultCard(item: item)
                 }
                 .buttonStyle(CardFocusStyle(scale: 1.015))
-                .accessibilityLabel(item.name)
+                .accessibilityLabel(item.name.addonDisplayText)
                 .accessibilityHint(quickViewEnabled ? "Opens quick view" : "Opens details")
             }
         }
@@ -798,13 +798,13 @@ private struct CinemaSearchResultCard: View {
 
     private var copy: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(item.name).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(2)
+            Text(verbatim: item.name.addonDisplayText).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(2)
             if !facts.isEmpty {
-                Text(facts.joined(separator: "  ·  "))
+                Text(verbatim: facts.map(\.addonDisplayText).joined(separator: "  ·  "))
                     .font(Theme.Typography.eyebrow).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
             }
             if let description = item.description, !description.isEmpty {
-                Text(description).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary).lineLimit(3)
+                Text(verbatim: description.addonDisplayParagraph).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary).lineLimit(3)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -1,8 +1,11 @@
 package com.vortx.android.ui.tv
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,6 +29,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -40,6 +46,8 @@ import com.vortx.android.engine.AddonHealth
 import com.vortx.android.engine.AddonHealthStore
 import com.vortx.android.model.InstalledAddon
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.safeAddonHost
+import com.vortx.android.ui.safeAddonName
 import com.vortx.android.ui.screens.AddonHealthIndicator
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXGlass
@@ -90,6 +98,7 @@ internal fun tvAddonMove(
 }
 
 /** TV add-on status surface. Network ownership stays in the shared [AddonsViewModel]. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TvAddonsScreen(
     viewModel: AddonsViewModel,
@@ -150,11 +159,19 @@ internal fun TvAddonsScreen(
         }
     }
 
-    // Per-add-on Configure QR (Apple `ConfigureAddonView` tvOS path): TV has no browser, so it shows the
-    // add-on's configuration page as a QR to finish on a phone. Null when no Configure sheet is open.
-    var configureAddon by remember(viewer) { mutableStateOf<InstalledAddon?>(null) }
-    if (canEdit) configureAddon?.takeUnless { it in protectedSources }?.let { addon ->
-        TvAddonConfigureDialog(addon = addon, onDismiss = { configureAddon = null })
+    // Keep configuration available by QR on televisions without a browser.
+    val rendered = management
+    var configureAddon by remember(viewer, rendered, locks) { mutableStateOf<InstalledAddon?>(null) }
+    fun configure(addon: InstalledAddon, action: () -> Boolean) =
+        viewModel.retains(viewer) && viewer?.canEdit == true &&
+            viewModel.accountReadiness.value == AddonAccountReadiness.Ready &&
+            viewModel.state.value is UiState.Success &&
+            viewModel.routeManagement.value === rendered &&
+            locks.withConfiguration(rendered, addon, action)
+    if (canEdit) configureAddon?.takeIf { configure(it) { true } }?.let { addon ->
+        TvAddonConfigureDialog(addon = addon, onDismiss = { configureAddon = null }) { open ->
+            configureAddon === addon && configure(addon, open)
+        }
     }
     var showCommunityProviders by remember { mutableStateOf(false) }
     if (showCommunityProviders) {
@@ -178,7 +195,7 @@ internal fun TvAddonsScreen(
     ) {
         item {
             TvAddonAction(
-                label = stringResource(R.string.tv_debrid_action_back),
+                label = stringResource(R.string.addon_back),
                 onClick = onBack,
                 focusRequester = backFocus,
                 modifier = Modifier.width(180.dp),
@@ -186,7 +203,7 @@ internal fun TvAddonsScreen(
         }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
-                Text(stringResource(R.string.addons_title), style = VortXTheme.type.screenTitle)
+                Text(stringResource(R.string.addons_title), style = VortXTheme.type.screenTitle, modifier = Modifier.semantics { heading() })
                 Text(
                     stringResource(R.string.addon_health_tv_description),
                     style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
@@ -212,7 +229,8 @@ internal fun TvAddonsScreen(
             Text(stringResource(R.string.addon_shared_profile), style = VortXTheme.type.body)
         }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+                verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                 val qrToken = viewer?.token
                 if (canEdit && qrToken != null) {
                     TvAddonAction(
@@ -271,7 +289,7 @@ internal fun TvAddonsScreen(
                             // A protected add-on switched off elsewhere can always be switched back on.
                             onClick = { if (!addon.isProtected || addon.isDisabled) viewModel.toggleAddon(addon, viewer) },
                             onConfigure = if (canEdit && addon.isConfigurable) {
-                                { if (viewModel.retains(viewer)) configureAddon = addon }
+                                { configure(addon) { configureAddon = addon; true } }
                             } else {
                                 null
                             },
@@ -308,7 +326,7 @@ private data class TvAddonMoveFocus(
     val direction: TvAddonMoveDirection,
 )
 
-@OptIn(ExperimentalTvMaterial3Api::class)
+@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun TvAddonRow(
     addon: InstalledAddon,
@@ -324,6 +342,7 @@ private fun TvAddonRow(
 ) {
     val colors = VortXTheme.colors
     val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
+    val name = safeAddonName(addon.name, addon.transportUrl) ?: stringResource(R.string.addon_unnamed)
     val upFocus = remember(addon.presentationKey) { FocusRequester() }
     val downFocus = remember(addon.presentationKey) { FocusRequester() }
     LaunchedEffect(moveFocusSequence, moveFocus) {
@@ -337,14 +356,13 @@ private fun TvAddonRow(
             }
         }
     }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
-        verticalAlignment = Alignment.CenterVertically,
+    Column(
+        modifier = Modifier.fillMaxWidth().focusGroup(),
+        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
     ) {
         Surface(
             onClick = onClick,
-            modifier = Modifier.weight(1f).vortxControlLift(VortXShapes.control),
+            modifier = Modifier.fillMaxWidth().vortxControlLift(VortXShapes.control),
             shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = fill,
@@ -353,7 +371,7 @@ private fun TvAddonRow(
                 focusedContentColor = colors.textPrimary,
                 disabledContainerColor = colors.control,
             ),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = if (VortXTheme.reducedMotion) 1f else 1.02f),
             border = ClickableSurfaceDefaults.border(
                 border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(.28f)), shape = VortXShapes.control),
                 focusedBorder = Border(
@@ -371,19 +389,19 @@ private fun TvAddonRow(
                     verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                 ) {
                     Text(
-                        addon.name,
+                        name,
                         style = VortXTheme.type.cardTitle,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         listOfNotNull(
                             if (addon.isDisabled) stringResource(R.string.addon_state_off) else null,
                             addon.capabilities,
-                            addon.host,
+                            safeAddonHost(addon.transportUrl),
                         ).joinToString(" · "),
-                        style = VortXTheme.type.label.copy(color = colors.textTertiary),
-                        maxLines = 1,
+                        style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     AddonHealthIndicator(health)
@@ -395,6 +413,7 @@ private fun TvAddonRow(
                         addon.isDisabled -> stringResource(R.string.addon_health_turn_on)
                         else -> stringResource(R.string.addon_health_turn_off)
                     },
+                    modifier = Modifier.weight(.55f, fill = false),
                     style = VortXTheme.type.label.copy(
                         color = colors.textSecondary,
                         fontWeight = FontWeight.Medium,
@@ -402,27 +421,32 @@ private fun TvAddonRow(
                 )
             }
         }
-        if (onConfigure != null) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+        ) {
+            if (onConfigure != null) {
+                TvAddonAction(
+                    label = stringResource(R.string.addon_configure),
+                    onClick = onConfigure,
+                    subject = name,
+                )
+            }
             TvAddonAction(
-                label = stringResource(R.string.addon_configure),
-                onClick = onConfigure,
-                modifier = Modifier.width(200.dp),
+                label = stringResource(R.string.addon_move_up),
+                onClick = onMoveUp,
+                subject = name,
+                focusRequester = upFocus,
+                enabled = canMoveUp,
+            )
+            TvAddonAction(
+                label = stringResource(R.string.addon_move_down),
+                onClick = onMoveDown,
+                subject = name,
+                focusRequester = downFocus,
+                enabled = canMoveDown,
             )
         }
-        TvAddonAction(
-            label = "Move up",
-            onClick = onMoveUp,
-            modifier = Modifier.width(150.dp),
-            focusRequester = upFocus,
-            enabled = canMoveUp,
-        )
-        TvAddonAction(
-            label = "Move down",
-            onClick = onMoveDown,
-            modifier = Modifier.width(170.dp),
-            focusRequester = downFocus,
-            enabled = canMoveDown,
-        )
     }
 }
 
@@ -434,13 +458,16 @@ private fun TvAddonAction(
     modifier: Modifier = Modifier,
     focusRequester: FocusRequester? = null,
     enabled: Boolean = true,
+    subject: String? = null,
 ) {
+    val description = subject?.let { stringResource(R.string.addon_action_named, label, it) }
     val colors = VortXTheme.colors
     val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.vortxControlLift(VortXShapes.control).then(
+        modifier = modifier.then(if (description != null) Modifier.semantics { contentDescription = description } else Modifier)
+            .vortxControlLift(VortXShapes.control).then(
             if (focusRequester == null) Modifier else Modifier.focusRequester(focusRequester),
         ),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
@@ -452,7 +479,7 @@ private fun TvAddonAction(
             disabledContainerColor = colors.control,
             disabledContentColor = colors.textTertiary,
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = if (VortXTheme.reducedMotion) 1f else 1.03f),
         border = ClickableSurfaceDefaults.border(
             border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(.28f)), shape = VortXShapes.control),
             focusedBorder = Border(

@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
+import androidx.compose.ui.semantics.heading
 import com.vortx.android.ui.components.BrowseMotion
 import com.vortx.android.ui.components.TraktHomeBadges
 import com.vortx.android.ui.components.showEmptyCatalogContinuation
@@ -67,6 +68,7 @@ import com.vortx.android.home.UPCOMING_EPISODES_CATALOG_ID
 import com.vortx.android.home.UPCOMING_MOVIES_CATALOG_ID
 import com.vortx.android.ui.HomeRowItem
 import com.vortx.android.ui.components.rememberPresentedHomeRows
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.homeFolderReturnIndex
 import com.vortx.android.ui.components.HomeFolderButton
 import com.vortx.android.ui.components.HomeLayoutButton
@@ -334,7 +336,7 @@ private fun TvHomeContent(
     }
     // Hold the row key during a swipe. Always read its current card, including its lookup permission.
     val heroFocus = rememberSettledHeroFocus(focusState.focused, contentOwnerGeneration, catalogLayout)
-    val releaseHero = heroFocus?.rowId?.let { com.vortx.android.home.isHomeReleaseRail(it) } == true
+    val releaseHero = heroFocus?.rowId?.let { com.vortx.android.home.isHomeProjectedShelf(it) } == true
     val heroItem = if (releaseHero) TvHomeFocusState(visibleCatalogs, heroFocus).focusedItem()
         else tvHomeFocusedHero(heroRows, heroFocus)
 
@@ -862,7 +864,8 @@ private fun TvCatalogHeader(
         if (eyebrow != null) {
             Text(text = eyebrow.uppercase(), style = VortXTheme.type.eyebrow)
         }
-        Text(text = catalog.title, style = VortXTheme.type.sectionTitle)
+        Text(text = catalog.title.displayLabel(), style = VortXTheme.type.sectionTitle,
+            modifier = Modifier.semantics { heading() })
         }
         onSeeAll?.let {
             TvFilterChip(
@@ -870,7 +873,7 @@ private fun TvCatalogHeader(
                 selected = false,
                 onClick = it,
                 modifier = (if (seeAllFocus != null) Modifier.focusRequester(seeAllFocus) else Modifier)
-                    .semantics { contentDescription = "See all ${catalog.title}" },
+                    .semantics { contentDescription = "See all ${catalog.title.displayLabel()}" },
             )
         }
     }

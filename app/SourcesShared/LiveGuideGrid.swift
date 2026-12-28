@@ -391,6 +391,7 @@ struct LiveChannelPage: View {
     var title: String = ""
     var backdrop: String? = nil
     var logo: String? = nil
+    var releaseAdmission: (@MainActor () -> Bool)? = nil
     @State private var replacement: LiveStationRoute?
     @ObservedObject private var live = LiveTVPreferences.shared
     @ObservedObject private var profiles = ProfileStore.shared
@@ -398,7 +399,7 @@ struct LiveChannelPage: View {
     var body: some View {
         let channel = replacement?.channel ?? choice.channel
         let destination = LiveChannelDestination(channel: channel, access: choice.access,
-            original: replacement, selection: $replacement)
+            original: replacement, selection: $replacement, releaseAdmission: releaseAdmission)
         Group {
             if !destination.isCurrent || !choice.access.accepts(channel) ||
                 (channel.isLinearStation || channel.isEventListing) && !choice.access.allowsLinearDetail {
@@ -414,7 +415,7 @@ struct LiveChannelPage: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            LiveAlternativeButton(page: destination)
+            if releaseAdmission == nil { LiveAlternativeButton(page: destination) }
         }
         .id(channel.stationKey + (destination.provider == nil ? ".open" : ".bound"))
         .environment(\.liveChannelPage, channel.isLinearStation || channel.isEventListing ? destination : nil)
@@ -441,9 +442,11 @@ struct LiveChannelDestination {
     private let revision: UUID
     private let hasAlternatives: Bool
     private let damagedAlternatives: Bool
+    private let releaseAdmission: (@MainActor () -> Bool)?
 
     @MainActor init(channel: LiveGuideChannel, access: LiveStationAccess, original: LiveStationRoute?,
-                    selection: Binding<LiveStationRoute?>) {
+                    selection: Binding<LiveStationRoute?>, releaseAdmission: (@MainActor () -> Bool)? = nil) {
+        self.releaseAdmission = releaseAdmission
         self.channel = channel
         self.access = access
         self.original = original
@@ -462,11 +465,11 @@ struct LiveChannelDestination {
     /// unambiguous catalogue-only stations keep their normal independent sources.
     private var boundAlternative: Bool { damagedAlternatives || hasAlternatives || original?.authorization != nil }
     var provider: String? {
-        channel.legacyKey == nil || boundAlternative ? LiveGuideChannel.digest(channel.addonBase) : nil
+        channel.legacyKey == nil || boundAlternative || releaseAdmission != nil ? LiveGuideChannel.digest(channel.addonBase) : nil
     }
 
     @MainActor var isCurrent: Bool {
-        guard selection.wrappedValue == original, access.accepts(channel),
+        guard releaseAdmission?() != false, selection.wrappedValue == original, access.accepts(channel),
               !channel.isLinearStation || access.allowsLinearDetail,
               !channel.isEventListing || access.allowsLinearDetail,
               revision == LiveTVPreferences.shared.alternativeRevision else { return false }
@@ -618,7 +621,7 @@ private struct ViewerGuideGrid: View {
         }, enabled: { access.allowsSchedule($0) }, onDisabled: { channel in
             guard let registry, access.canBrowseGuide, access.accepts(channel) else { return }
             live.declineSchedule(channel, binding: binding, registry: registry)
-        }, onLoaded: { channel, rows, now in
+        }, releaseListings: .shared, onLoaded: { channel, rows, now in
             guard access.allowsSchedule(channel), access.accepts(channel) else { return }
             live.reconcile(channel, programmes: rows, binding: binding, now: now)
         }))

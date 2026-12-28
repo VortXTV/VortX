@@ -1,5 +1,6 @@
 package com.vortx.android.ui.tv
 
+import androidx.compose.ui.semantics.heading
 import com.vortx.android.ui.badges.SourceBadgeChooser
 import com.vortx.android.ui.badges.SourceBadgeList
 import com.vortx.android.ui.badges.LocalBadgeArt
@@ -47,6 +48,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.usenet.RepairOptIn
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -567,7 +569,7 @@ private fun TvSourceSectionTabs(
             if (serverOnly && group.streams.isEmpty()) return@itemsIndexed
             val key = keys[index]
             TvFilterChip(
-                label = "${group.addon} (${group.streams.size})",
+                label = "${group.addon.displayLabel()} (${group.streams.size})",
                 selected = jumpGroupKey == key,
                 idleAlpha = VortXGlass.sourceFillAlpha,
                 onClick = { onJump(key) },
@@ -930,7 +932,7 @@ private fun TvBestSourceRow(source: StreamSource, explanation: String, enabled: 
                     maxLines = 1,
                 )
                 Text(
-                    text = StreamRanking.watchLabel(source),
+                    text = StreamRanking.watchLabel(source).displayLabel(),
                     style = VortXTheme.type.body.copy(color = ink, fontWeight = FontWeight.SemiBold),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1025,7 +1027,7 @@ private fun TvSourceControlsRow(
                         expanded = qualityOpen && activeTier != null,
                         onDismissRequest = { onQualityOpenChange(false); onQualityTierChange(null) },
                     ) {
-                        DropdownMenuItem(text = { Text("‹ Back") }, onClick = { onQualityTierChange(null) })
+                        DropdownMenuItem(text = { Text(stringResource(R.string.tv_debrid_action_back)) }, onClick = { onQualityTierChange(null) })
                         if (activeTier != null) {
                             StreamRanking.variantOptions(groups, activeTier).forEach { (label, source) ->
                                 DropdownMenuItem(
@@ -1128,12 +1130,13 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(text = addon.uppercase(), style = VortXTheme.type.eyebrow.copy(color = colors.textPrimary))
+            Text(text = addon.displayLabel().uppercase(), style = VortXTheme.type.eyebrow.copy(color = colors.textPrimary),
+                modifier = Modifier.weight(1f).semantics { heading() }, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(text = "$count", style = VortXTheme.type.label.copy(color = colors.textPrimary))
-            Box(modifier = Modifier.weight(1f))
             Icon(
                 imageVector = if (collapsed) VortXIcons.chevronDown else VortXIcons.chevronUp,
-                contentDescription = if (collapsed) "Expand $addon sources" else "Collapse $addon sources",
+                contentDescription = stringResource(if (collapsed) R.string.addon_expand_sources else R.string.addon_collapse_sources,
+                    addon.displayLabel()),
                 tint = colors.textPrimary,
             )
         }
@@ -1178,7 +1181,7 @@ private fun TvSourceDepthRow(
     val notice = source.archiveNotice
     if (notice != null) {
         var focused by remember { mutableStateOf(false) }
-        Text(notice, color = if (focused) colors.textPrimary else colors.artworkDetail,
+        Text(notice.displayLabel(multiline = true), color = if (focused) colors.textPrimary else colors.artworkDetail,
             modifier = Modifier.fillMaxWidth().vortxControlLift(VortXShapes.control)
                 .background(colors.artworkFill(VortXGlass.sourceFillAlpha), VortXShapes.control)
                 .onFocusChanged {
@@ -1252,12 +1255,12 @@ private fun TvSourceDepthRow(
                     // The meta line: the edged quality pill, then add-on, size and seeders (class and codec live
                     // in the facts tail below, never here).
                     val metaLine = listOfNotNull(
-                        source.addon,
+                        source.addon.displayLabel(),
                         size,
                         seeders?.let { StreamRanking.seedersText(it) },
                     ).joinToString("  ·  ")
                     if (arranged != null) {
-                        Text(source.addon, style = VortXTheme.type.label.copy(color = colors.textPrimary),
+                        Text(source.addon.displayLabel(), style = VortXTheme.type.label.copy(color = colors.textPrimary),
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else if (art != null) {
                         FlowRow(
@@ -1266,7 +1269,7 @@ private fun TvSourceDepthRow(
                             modifier = Modifier.padding(top = 2.dp),
                         ) {
                             facts.quality?.let { SourceBadge(art, "quality", it, spokenByRow = true) }
-                            Text(source.addon, style = VortXTheme.type.label.copy(color = colors.textPrimary),
+                            Text(source.addon.displayLabel(), style = VortXTheme.type.label.copy(color = colors.textPrimary),
                                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.CenterVertically))
                             size?.let { SourceBadge(art, "fact", it, spokenByRow = true) }
                             seeders?.let { SourceBadge(art, "fact", StreamRanking.seedersText(it), spokenByRow = true) }
@@ -1418,7 +1421,7 @@ private fun TvSourceDepthRow(
 @Composable
 private fun TvSourceBadge(text: String, tint: Color, onTint: Color, edge: Color? = null) {
     Text(
-        text = text,
+        text = text.displayLabel(),
         style = VortXTheme.type.eyebrow.copy(color = onTint, fontWeight = FontWeight.SemiBold),
         maxLines = 1,
         modifier = Modifier

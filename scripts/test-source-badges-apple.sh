@@ -180,6 +180,7 @@ check() {
       "${packs[@]}" app/SourcesShared/SourceBadgeColours.swift app/SourcesShared/QRCodeImage.swift \
       app/SourcesShared/SourceBadgePackEditor.swift \
       app/SourcesShared/SourcePresentationPolicy.swift \
+      app/SourcesShared/AddonDisplayText.swift app/SourcesShared/AddonSourceDisplay.swift \
       app/SourcesShared/SourceRowBadges.swift app/SourcesShared/SourceBadgeSettings.swift
     echo "Apple source badge settings and chooser type-checked on $target"
 }

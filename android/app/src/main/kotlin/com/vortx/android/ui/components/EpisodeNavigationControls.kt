@@ -39,6 +39,7 @@ import com.vortx.android.R
 import com.vortx.android.model.Episode
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ratings.EpisodeScores
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.randompick.FinderEpisodeShuffle
 import com.vortx.android.ui.randompick.FinderShuffle
 import com.vortx.android.ui.theme.VortXIcons
@@ -277,11 +278,11 @@ internal fun EpisodeFinderDialog(
                                 .heightIn(min = 52.dp).padding(12.dp),
                             verticalArrangement = Arrangement.Center,
                         ) {
-                            val label = if (visible) row.title else stringResource(R.string.episode_find_hidden)
+                            val label = if (visible) row.title.displayLabel() else stringResource(R.string.episode_find_hidden)
                             Text("S${row.season} E${row.episode} · $label", style = VortXTheme.type.cardTitle,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             navigation.synopsis(row)?.takeIf { it.isNotBlank() }?.let { synopsis ->
-                                Text(synopsis, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(synopsis.displayLabel(multiline = true), color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }

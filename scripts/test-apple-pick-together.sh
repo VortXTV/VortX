@@ -12,5 +12,5 @@ cat > "$dir/filmOrders.json" <<'JSON'
 [{"name":"Example","films":[{"imdb":"tt9000021","tmdb":992,"title":"First","year":2010,"story":1},{"imdb":"tt9000022","tmdb":993,"title":"Second","year":2011,"story":2}]}]
 JSON
 swiftc -j 1 -swift-version 6 -warnings-as-errors -parse-as-library "$dir/Models.swift" \
-    app/SourcesShared/PickTogether.swift app/Tests/PickTogetherTests.swift -o "$dir/test"
+    app/SourcesShared/{AddonDisplayText,PickTogether}.swift app/Tests/PickTogetherTests.swift -o "$dir/test"
 "$dir/test"

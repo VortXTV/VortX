@@ -40,6 +40,7 @@ import com.vortx.android.R
 import com.vortx.android.ui.components.CardTrailerMenu
 import com.vortx.android.ui.components.MoviePlayBadge
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.ui.theme.VortXTheme
@@ -101,7 +102,7 @@ internal fun TvLibraryPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(layout.aspectRatio)
-                .semantics { contentDescription = timeLabel?.let { "${item.name}, $it" } ?: item.name }
+                .semantics { contentDescription = timeLabel?.let { "${item.name.displayLabel()}, $it" } ?: item.name.displayLabel() }
                 .onFocusChanged {
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
@@ -154,7 +155,7 @@ internal fun TvLibraryPosterCard(
         }
         if (layout.showLabels) {
             Text(
-                text = item.name,
+                text = item.name.displayLabel(),
                 style = VortXTheme.type.cardTitle.copy(
                     color = if (focused) colors.textPrimary else colors.textPrimary.copy(alpha = 0.85f),
                 ),

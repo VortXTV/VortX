@@ -55,7 +55,7 @@ shared=(
   app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/SourceSettlementPolicy.swift
   app/Sources/Player/AudioLanguagePolicy.swift app/SourcesShared/FlowLayout.swift
   app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeRules.swift app/SourcesShared/SourceBadgeColours.swift
-  app/SourcesShared/SourceRowBadges.swift app/SourcesShared/UsenetReleaseMemory.swift
+  app/SourcesShared/AddonDisplayText.swift app/SourcesShared/SourceRowBadges.swift app/SourcesShared/UsenetReleaseMemory.swift
 )
 check() {
   local sdk=$1 target=$2

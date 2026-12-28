@@ -38,6 +38,10 @@ import com.vortx.android.home.ImportedCatalogs
 import com.vortx.android.home.ReleaseCalendarModel
 import com.vortx.android.home.ReleaseCalendarOwner
 import com.vortx.android.home.ReleaseCalendarRefresh
+import com.vortx.android.home.ReleaseCalendarRailOutcome
+import com.vortx.android.home.ReleaseFeed
+import com.vortx.android.home.ReleaseWatchlist
+import com.vortx.android.home.releaseProviders
 import com.vortx.android.home.SimklRailsModel
 import com.vortx.android.home.foldSimklUpcomingSeeds
 import com.vortx.android.home.TopPicksModel
@@ -119,6 +123,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -151,6 +156,7 @@ private fun <T> Result<T>.toUiState(): UiState<T> = fold(
 internal data class ReleaseCalendarBoundary(
     val profileId: String,
     val accountId: String,
+    val publisher: ContinueWatchingOwner? = null,
 )
 
 /** Keeps the release-cache generation stable across noisy ctx ticks and advances only on owner changes. */
@@ -311,6 +317,14 @@ class HomeViewModel internal constructor(
     private var suggestionJob: Job? = null
     private var suggestionHistory: List<MetaItem> = emptyList()
     private val releaseCalendar = ReleaseCalendarModel()
+    private val calendarFeed = MutableStateFlow<ReleaseFeed?>(null)
+    internal val releases = calendarFeed.asStateFlow()
+
+    internal fun ownsCalendar(feed: ReleaseFeed, source: CatalogRepository) = source === repo &&
+        releases.value === feed && homeWatchOwnerCurrent(feed.owner, feed.generation) &&
+        repo.continueWatchingOwner() == feed.owner && feed.profile == activeProfileId() &&
+        feed.watchlist.current(watchlistStore?.items?.value, SIMKLAuth.sessionBoundary.value)
+
     private val releaseOwnerTracker = ReleaseCalendarOwnerTracker(currentReleaseBoundary())
     private val pendingContinueWatchingDismissals = linkedSetOf<ContinueWatchingDismissal>()
     private val continueWatchingRollbacks = mutableMapOf<ContinueWatchingDismissal, ContinueWatchingRollback>()
@@ -410,7 +424,10 @@ class HomeViewModel internal constructor(
         }
         watchlistStore?.let { store ->
             scope.launch {
-                store.items.drop(1).collectLatest { refreshPersonalizedRails() }
+                store.items.drop(1).collectLatest {
+                    calendarFeed.value = null
+                    refreshPersonalizedRails()
+                }
             }
         }
         scope.launch {
@@ -430,6 +447,7 @@ class HomeViewModel internal constructor(
             SIMKLAuth.sessionBoundary.drop(1).collectLatest {
                 simklRails.clear()
                 simklWatchlist = emptyList()
+                calendarFeed.value = null
                 clearSelectedContinueWatching()
                 publishHome()
                 refreshPersonalizedRails()
@@ -476,6 +494,7 @@ class HomeViewModel internal constructor(
         sourceHasRows = false
         upcomingEpisodes = emptyList()
         upcomingMovies = emptyList()
+        calendarFeed.value = null
         traktWatchlist = emptyList()
         traktContinueWatchingItems = emptyList()
         clearSelectedContinueWatching()
@@ -600,6 +619,8 @@ class HomeViewModel internal constructor(
         val owner = currentReleaseOwner()
         val historyOwner = repo.continueWatchingOwner()
         val generation = ++personalizedGeneration
+        if (calendarFeed.value?.let { it.owner != historyOwner || it.generation != owner.generation } == true)
+            calendarFeed.value = null
         if (applyReleaseCalendar(releaseCalendar.activate(owner))) publishHome()
         val rows = baseRows
         personalizedJob?.cancel()
@@ -611,11 +632,14 @@ class HomeViewModel internal constructor(
             val libraryResult = libraryWork.await()
             val library = libraryResult.getOrNull()?.items.orEmpty()
             val continueWatching = rows.firstOrNull { it.id == "continue" }?.items.orEmpty()
-            val watchlist = watchlistStore?.items?.value.orEmpty()
+            val localWatchlist = watchlistStore?.items?.value
+            val watchlist = localWatchlist.orEmpty()
+            val watchSession = SIMKLAuth.sessionBoundary.value
             fun requestIsCurrent(): Boolean =
                 generation == personalizedGeneration &&
                     owner == currentReleaseOwner() &&
-                    historyOwner == repo.continueWatchingOwner()
+                    historyOwner == repo.continueWatchingOwner() &&
+                    watchlistStore?.items?.value === localWatchlist && SIMKLAuth.sessionBoundary.value == watchSession
 
             if (!requestIsCurrent()) return@launch
             if (libraryResult.isSuccess) forYouOwned = (continueWatching + library).mapTo(hashSetOf()) { it.id }
@@ -648,13 +672,25 @@ class HomeViewModel internal constructor(
                 // titles here. Awaiting simklWork here does not serialize the other rails (each is its own
                 // async); it only orders the SIMKL fetch before the calendar build that consumes it.
                 val simklSeeds = simklWork.await().items
+                // Native Library appends recent viewing. Only real bookmarks may seed release dates.
+                val saved = if (repo is NativeCatalogRepository) {
+                    val roster = ProfileStore.sharedOrNull()?.pickerRoster?.value
+                    val keys = if (roster != null && !roster.needsSelection && roster.activeID == owner.profileId)
+                        repo.savedPosterUpdates(roster.mount, owner.profileId).first() else emptySet()
+                    library.filter { it.type.id to it.id in keys }
+                } else library
+                if (!requestIsCurrent()) return@async null
                 releaseCalendar.refresh(
                     owner = owner,
-                    library = library,
-                    watchlist = foldSimklUpcomingSeeds(library, watchlist, simklSeeds),
+                    library = saved,
+                    watchlist = foldSimklUpcomingSeeds(saved, watchlist, simklSeeds),
+                    providers = releaseProviders(addonsResult.getOrThrow()),
                     metaBases = upcomingMetaBases(addonsResult.getOrThrow()),
                     onInvalidated = { invalidated ->
-                        if (applyReleaseCalendar(invalidated)) publishHome()
+                        if (requestIsCurrent()) {
+                            calendarFeed.value = null
+                            if (applyReleaseCalendar(invalidated)) publishHome()
+                        }
                     },
                 )
             }
@@ -664,6 +700,14 @@ class HomeViewModel internal constructor(
             mediaServerWork.await()
             if (!requestIsCurrent()) return@launch
             val upcomingChanged = upcoming?.let(::applyReleaseCalendar) == true
+            renderedOwner?.takeIf { it == historyOwner }?.let { publisher ->
+                val outcomes = listOf(upcoming?.episodeOutcome, upcoming?.movieOutcome)
+                val limited = outcomes.any { it == ReleaseCalendarRailOutcome.RETAINED_AFTER_TRANSIENT_FAILURE ||
+                    it == ReleaseCalendarRailOutcome.PARTIAL_AFTER_TRANSIENT_FAILURE }
+                calendarFeed.value = ReleaseFeed(publisher, owner.profileId, owner.generation,
+                    ReleaseWatchlist(localWatchlist, watchSession, simkl.items),
+                    upcoming?.events.orEmpty(), limited, failed = upcoming == null)
+            }
             val externalChanged = traktWatchlist != trakt.items || simklWatchlist != simkl.items
             traktWatchlist = trakt.items
             simklWatchlist = simkl.items
@@ -894,6 +938,7 @@ class HomeViewModel internal constructor(
     private fun currentReleaseBoundary() = ReleaseCalendarBoundary(
         profileId = activeProfileId(),
         accountId = repo.releaseCalendarAccountId(),
+        publisher = repo.continueWatchingOwner(),
     )
 
     private fun currentReleaseOwner(): ReleaseCalendarOwner =
@@ -921,6 +966,7 @@ class HomeViewModel internal constructor(
         retireSuggestions()
         upcomingEpisodes = emptyList()
         upcomingMovies = emptyList()
+        calendarFeed.value = null
         traktWatchlist = emptyList()
         traktContinueWatchingItems = emptyList()
         clearSelectedContinueWatching()

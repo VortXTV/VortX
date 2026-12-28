@@ -204,3 +204,9 @@ test("the desktop shell hides the native Back button and title while its control
     assert.ok(hidden?.[1].split(", ").includes(selector), selector);
   }
 });
+
+test("player text is decoded before privacy screening, leaving a literal filename and intact episode boundaries", () => {
+  assert.deepEqual(sourceLines(["Film &amp;amp; Co", "h&#116;tps&#58;//private.invalid", "A&#117;thorization&#58;",
+    "private-value", "Dolby &#x26; Stereo"], "Film&amp;Co.mkv"), ["Film & Co", "Dolby & Stereo", "Film&amp;Co.mkv"]);
+  assert.equal(episodePreview("Caf&eacute; &amp; Bar at noon today"), "Café & Bar at noon…");
+});

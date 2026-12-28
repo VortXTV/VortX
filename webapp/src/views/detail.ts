@@ -1,3 +1,5 @@
+import { providerName } from "../lib/homeLayout";
+import { displayText, plainDisplayText, isolateDisplayText } from "../lib/displayText";
 import { bindMovieWatchBadges } from "./movieWatchBadges";
 import { mountWatchTrip, noteEpisodeLengths } from "./tripReview";
 import { bindPosterOwner } from "../lib/posterOwner";
@@ -17,7 +19,7 @@ import type { Addon, MetaItem, Stream, Video } from "../lib/types";
 import { pickKey } from "../lib/homeChoices";
 import { episodeAddress, historyId } from "../lib/watchHistoryFile";
 import { recommendationVisible } from "../lib/homeLayout";
-import { hiddenRecommendations, pickFailure, pickLabel } from "../lib/hiddenRecommendations";
+import { hiddenRecommendations, displayPick, pickFailure, pickLabel } from "../lib/hiddenRecommendations";
 import { filmOrder } from "../lib/filmOrder";
 import { postPlayHistory, postPlayPicks, postPlaySetting } from "../lib/postPlay";
 import { rating, relatedTitles, type PlayerBrowse } from "../lib/playerBrowse";
@@ -76,6 +78,7 @@ import { previewTarget } from "../lib/hostedPreview";
 import { traktReader } from "./traktReader";
 import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "../lib/episodeNavigation";
 import { mountEpisodeShuffle, shuffleBag, shuffleCandidates, shuffleVetoes, type EpisodeShuffle } from "../lib/episodeShuffle";
+import { captureReleaseQuality, rememberReleases } from "../lib/releaseCalendar";
 import { seriesAlerts } from "../lib/episodeAlerts";
 import { flagEpisodeConflicts, prefixInventory } from "../lib/episodePrefix";
 import { bindEpisodeWatch, episodeWatchButton } from "./episodeWatch";
@@ -467,6 +470,7 @@ export async function openDetail(
     openedState.metadata.signal.removeEventListener("abort", offer.cancel);
     if (early) offer.signal.removeEventListener("abort", early.cancel);
     if (!offer.current()) meta = null;
+    else if (meta && installed.includes(offer.provider)) openedState.metaSource = offer.provider;
   }
   if (!meta && metadataCurrent()) meta = await detail();
   if (state !== openedState || hostEl !== host || host.isConnected === false || (offered && !routeHere())) return;
@@ -497,6 +501,8 @@ export async function openDetail(
   state.meta = meta;
   state.sourcesCurrent = current;
   if (!kids && !station && !liveChannel && meta.id === id && meta.type === type) {
+    if (state.metaSource && !state.privatePlayback && !mix && !state.incompleteEpisodes && metadataCurrent())
+      rememberReleases(state.metaSource, [meta], true);
     state.advisories = detailAdvisories(meta, metadataCurrent);
     if ((type === "series" || type === "movie") && !isSchedule(meta)) {
       state.presentation = new DetailPresentation(meta, metadataCurrent);
@@ -1216,7 +1222,7 @@ async function retryProvider(node: HTMLElement): Promise<boolean> {
   if (!addon || !current()) return true;
   (owner.retrying ??= new Set()).add(group);
   node.setAttribute("aria-disabled", "true");
-  node.textContent = `Checking ${group.addonName}…`;
+  node.textContent = `Checking ${providerLabel(group.addonName)}…`;
   const hint = movieVideoID(owner.type, owner.id, owner.meta, episode, !!owner.liveChannel);
   const { signal } = owner.followUps ??= new AbortController();
   const [result] = await fetchStreams([addon], owner.type, episode?.id ?? owner.id, { current, movieVideoID: hint, signal, refind: true,
@@ -1824,7 +1830,7 @@ function render(focus?: DetailState["renderedFocus"]): void {
   state.renderedFocus = focus;
   renderedReleases = releases();
   state.explanations = new WeakMap();
-  document.title = `${state.meta.name} · VortX`;
+  document.title = `${displayText(state.meta.name) || "Untitled"} · VortX`;
   const tripFocus = active?.closest?.(".trip-planner") ? (active as HTMLElement).dataset.trip : undefined;
   state.trip?.dispose();
   state.refreshEpisodeMarks = undefined;
@@ -2243,7 +2249,7 @@ function filmOrderRow(order: ReturnType<typeof filmOrder>): string {
     posterCard(film, undefined, film.id === order.active, order.completed?.has(film.id))).join("");
   return `<section class="rail-section detail-rail film-order" aria-labelledby="rail-story">
     <div class="rail-head library-head">
-      <h2 class="rail-title" id="rail-story">${escapeHtml(order.name)} · ${position} of ${order.parts.length}${watched}</h2>
+      <h2 class="rail-title" id="rail-story">${escapeHtml(displayText(order.name))} · ${position} of ${order.parts.length}${watched}</h2>
       <div class="film-options" role="group" aria-label="Watch order">
         <button class="chip" data-action="film-order" data-order="story" aria-pressed="${!release}">Story order</button>
         <button class="chip" data-action="film-order" data-order="release" aria-pressed="${release}">Release order</button>
@@ -2293,11 +2299,11 @@ function moreLikeThis(guide?: MetaItem[]): string {
       <div class="rail-head pick-head">
         <h2 class="rail-title" id="rail-more">More Like This</h2>${pager}
         <span role="status">${undo ? "Hidden from recommendations." : ""}</span>
-        ${undo ? `<button type="button" class="board-unhide" data-action="undo-pick" data-undo-pick aria-label="Undo hiding ${escapeHtml(undo.label)}">Undo</button>` : ""}
+        ${undo ? `<button type="button" class="board-unhide" data-action="undo-pick" data-undo-pick aria-label="Undo hiding ${escapeHtml(displayPick(undo.label))}">Undo</button>` : ""}
       </div>
       <div class="rail" role="list">${cards.map(item => `<div class="card-wrap home-pick">${posterCard(item)}
         <button class="board-unhide" type="button" data-action="hide-pick" data-dismiss-pick="${pickKey(item)}"
-          aria-label="Not interested in ${escapeHtml(pickLabel(item))}">Not interested</button></div>`).join("")}</div>`;
+          aria-label="Not interested in ${escapeHtml(displayPick(pickLabel(item)))}">Not interested</button></div>`).join("")}</div>`;
     for (const button of section.querySelectorAll<HTMLButtonElement>('[data-action="related-page"]')) {
       button.addEventListener("click", event => {
         event.stopPropagation();
@@ -2357,12 +2363,13 @@ function detailShell(bg: string, back: string, body: string): string {
 
 /** The title block: logo-or-serif-title (with a series eyebrow for an open episode) + the meta row. */
 function titleBlock(meta: MetaItem, logo: string, episode?: Video): string {
-  const epTitle = episode ? episode.title || episode.name || `Episode ${episode.episode ?? 0}` : "";
+  const name = escapeHtml(displayText(meta.name) || "Untitled");
+  const epTitle = episode ? displayText(episode.title || episode.name) || `Episode ${episode.episode ?? 0}` : "";
   const titleHtml = episode
-    ? `<span class="detail-eyebrow t-eyebrow">${escapeHtml(meta.name)}</span><h1 class="detail-title t-hero">${escapeHtml(epTitle)}</h1>`
+    ? `<span class="detail-eyebrow t-eyebrow">${name}</span><h1 class="detail-title t-hero">${escapeHtml(epTitle)}</h1>`
     : logo
-      ? `<img class="detail-logo" src="${escapeHtml(logo)}" alt="${escapeHtml(meta.name)}" />`
-      : `<h1 class="detail-title t-hero">${escapeHtml(meta.name)}</h1>`;
+      ? `<h1 class="detail-logo-heading"><img class="detail-logo" src="${escapeHtml(logo)}" alt="${name}" /></h1>`
+      : `<h1 class="detail-title t-hero">${name}</h1>`;
   return `<div class="detail-titleblock${episode ? " episode-caption" : ""}">${titleHtml}${episode ? episodeMetaRow(episode, meta) : metaRow(meta) + ratingsRow()}</div>`;
 }
 
@@ -2376,10 +2383,10 @@ function ratingsRow(): string {
 /** Single-line meta row (rating star + year/runtime/genres joined), so it never forces the hero wider. */
 function metaRow(meta: MetaItem): string {
   const facts: string[] = [];
-  if (meta.releaseInfo) facts.push(meta.releaseInfo);
-  if (meta.runtime) facts.push(formatRuntime(meta.runtime));
+  if (meta.releaseInfo) facts.push(displayText(meta.releaseInfo));
+  if (meta.runtime) facts.push(displayText(formatRuntime(meta.runtime)));
   const g = genres(meta).slice(0, 3);
-  if (g.length) facts.push(g.join(" · "));
+  if (g.length) facts.push(g.map(displayText).join(" · "));
   const raw = meta as MetaItem & { rating?: unknown; vote_average?: unknown };
   const imdb = rating(imdbRating(meta));
   const score = imdb || rating(raw.rating) || rating(raw.vote_average);
@@ -2393,7 +2400,7 @@ function episodeMetaRow(episode: Video, meta: MetaItem): string {
   const facts: string[] = [`S${episode.season ?? 0} · E${episode.episode ?? 0}`];
   const date = episode.released && episode.released.length >= 10 ? episode.released.slice(0, 10) : "";
   if (date) facts.push(date);
-  if (meta.runtime) facts.push(formatRuntime(meta.runtime));
+  if (meta.runtime) facts.push(displayText(formatRuntime(meta.runtime)));
   const score = rating(episode.rating);
   const star = score ? `<span class="rating">Episode ★ ${score}/10</span>` : "";
   return `<div class="meta-row t-label">${star}<span class="meta-facts">${escapeHtml(facts.join("  ·  "))}</span></div>`;
@@ -2539,6 +2546,10 @@ function refreshPrimaryWords(): void {
   else button.removeAttribute("aria-label");
 }
 
+function providerLabel(raw: string): string {
+  return isolateDisplayText(providerName(raw)) || "Add-on";
+}
+
 function providerIssues(): string {
   if (!state || state.streamsLoading || state.torrentCheck || !state.listingCurrent?.() ||
       !state.groups.some(group => group.issue || group.streams.some(hasArchive))) return "";
@@ -2549,14 +2560,16 @@ function providerIssues(): string {
   addons.forEach(({ transportUrl, manifest }, index) => {
     if (slots.has(transportUrl)) return;
     slots.set(transportUrl, index);
-    names.set(manifest.name, (names.get(manifest.name) ?? 0) + 1);
+    const name = providerLabel(manifest.name);
+    names.set(name, (names.get(name) ?? 0) + 1);
   });
   // Keep archive refusals out of ranked rows, keyboard actions and automatic choices.
   const archives: string[] = [];
   let count = 0;
   for (const group of groups) {
     const slot = slots.get(group.transportUrl);
-    const label = group.addonName + (slot !== undefined && (names.get(group.addonName) ?? 0) > 1 ? " #" + (slot + 1) : "");
+    const name = providerLabel(group.addonName);
+    const label = name + (slot !== undefined && (names.get(name) ?? 0) > 1 ? " #" + (slot + 1) : "");
     group.streams.forEach((stream, ordinal) => {
       if (!hasArchive(stream)) return;
       if (++count > 20) return;
@@ -2571,7 +2584,8 @@ function providerIssues(): string {
     if (!group.issue) return "";
     const index = slots.get(group.transportUrl);
     if (index === undefined) return "";
-    const label = escapeHtml(group.addonName) + ((names.get(group.addonName) ?? 0) > 1 ? ` #${index + 1}` : "");
+    const name = providerLabel(group.addonName);
+    const label = escapeHtml(name) + ((names.get(name) ?? 0) > 1 ? ` #${index + 1}` : "");
     const busy = retrying?.has(group);
     const text = busy ? `Checking ${label}…` : `${label} · ${escapeHtml(group.issue)} · Retry`;
     return `<button type="button" class="chip" data-action="retry-provider" data-provider="${index}"
@@ -2875,7 +2889,7 @@ function sourceResults(snapshot: SourceListSnapshot, focused?: Stream): { count:
               (g) =>
                 `<button class="chip${state!.sourceFilter === g.base ? " selected" : ""}" data-action="filter" data-base="${escapeHtml(
                   g.base,
-                )}">${escapeHtml(g.addon)} (${g.streams.length})</button>`,
+                )}">${escapeHtml(providerLabel(g.addon))} (${g.streams.length})</button>`,
             )
             .join("")}
         </div>`
@@ -2957,12 +2971,20 @@ function sourceResults(snapshot: SourceListSnapshot, focused?: Stream): { count:
   }
   const footers = new Map<number, string>();
   snapshot.moves = [];
+  // Preserve distinct installation numbers when two spellings display identically.
+  const captions = new Map<RankedGroup, { text: string; number: number }>();
+  const totals = new Map<string, number>();
+  const unsafe = /[:/?#@=\\]|\w\.[a-z]{2,}\b|[a-z0-9_-]{32,}/i;
+  if (lastBundle.size) for (const group of visible) {
+    const plain = providerName(group.addon);
+    const text = !plain || unsafe.test(group.addon) || unsafe.test(plain) ? "this add-on" : isolateDisplayText(plain);
+    const number = (totals.get(text) ?? 0) + 1;
+    captions.set(group, { text, number });
+    totals.set(text, number);
+  }
   for (const [window, position] of lastBundle) {
-    const label = window.group.addon.trim();
-    const safe = label && !/[:/?#@=\\]|\w\.[a-z]{2,}\b|[a-z0-9_-]{32,}/i.test(label);
-    const matches = visible.filter(group => group.addon.trim() === label);
-    const ordinal = matches.length > 1 ? " (" + (matches.indexOf(window.group) + 1) + ")" : "";
-    const name = (safe ? escapeHtml(label) : "this add-on") + ordinal;
+    const { text, number } = captions.get(window.group)!;
+    const name = escapeHtml(text) + (totals.get(text)! > 1 ? " (" + number + ")" : "");
     const button = (move: (() => SourceRow) | undefined, action: string, text: string) => move
       ? `<button class="chip" data-action="source-${action}" data-index="${snapshot.moves.push(move) - 1}">${text} from ${name}</button>` : "";
     const footer = `<div class="source-addon-page">
@@ -3047,8 +3069,8 @@ function spokenStreamRow(addon: string, torrent: boolean, facts: SourceRowFacts,
     release ?? "",
     hiddenByFilter ? "Hidden by your filters" : "",
     drawn?.speech ?? spokenRowFacts(facts),
-    spokenSourceText(label),
-    spokenSourceText(description),
+    isolateDisplayText(spokenSourceText(label)),
+    isolateDisplayText(spokenSourceText(description)),
   ];
   return parts.map((part) => part.replace(/\s+/g, " ").trim()).filter(Boolean).join(", ");
 }
@@ -3141,12 +3163,13 @@ function presentation(owner: DetailState, stream: Stream, language: string) {
 
 /** One source row: quality, add-on, TORRENT and link pills, the remembered usenet release, Filtered when the
  *  Streams settings would hide it, then range and audio (or a plain junk word), a quiet facts line, and the
- *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
+ *  add-on's own name and description as text. A compact row drops the name and description when the pills or
  *  facts line already say something; its spoken label stays complete. */
 function streamRow(owner: DetailState, snapshot: SourceListSnapshot, group: RankedGroup, stream: Stream, facts: SourceRowFacts, index: number, slot: number, hiddenByFilter = false, compact = false,
   paint: RowBadges | null = null, personal = "", alternative = 0, reason = "", result = ""): string {
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
-  const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
+  const addon = providerLabel(group.addon);
+  const badge = `<span class="badge">${escapeHtml(addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
   const link = facts.linkLabel ? `<span class="qtag">${escapeHtml(facts.linkLabel)}</span>` : "";
   // What this browser remembers about a usenet link: "Unavailable" (listed last) or "Played fine".
@@ -3164,13 +3187,13 @@ function streamRow(owner: DetailState, snapshot: SourceListSnapshot, group: Rank
   // Apply visibility on the first text paint too. Optional artwork can arrive in a later frame.
   const drawn = paint?.now || paint?.pack ? draw(paint.now) : undefined;
   const brief = compact && (drawn?.detailsVisible ?? (!!facts.quality || !!facts.factsLine));
-  const label = stream.name || stream.title || "";
-  const description = stream.description ?? "";
-  const name = label && !brief ? `<div class="stream-name">${escapeHtml(label)}</div>` : "";
-  const desc = description && !brief ? `<div class="stream-desc">${escapeHtml(description)}</div>` : "";
+  const label = plainDisplayText(stream.name || stream.title);
+  const description = plainDisplayText(stream.description);
+  const name = label && !brief ? `<div class="stream-name">${escapeHtml(isolateDisplayText(label))}</div>` : "";
+  const desc = description && !brief ? `<div class="stream-desc">${escapeHtml(isolateDisplayText(description))}</div>` : "";
   const prefix = alternative ? `Alternative ${alternative}` : "";
   const spoken = (art?: ReturnType<typeof sourceBadgeRow>, status = result) => (prefix ? prefix + ", " : "") +
-    spokenStreamRow(group.addon, !!torrentBadge, facts, releaseText, hiddenByFilter, label, description, art) +
+    spokenStreamRow(addon, !!torrentBadge, facts, releaseText, hiddenByFilter, label, description, art) +
     (reason ? ", " + reason : "") + (status ? ", " + status : "");
   const key = `${slot}-${index}`;
   const markId = "source-marks-" + key;
@@ -3434,7 +3457,7 @@ function episodeContent(v: Video, prog: number, conceal: boolean, kind?: Episode
   const epNum = v.episode ?? 0;
   const season = v.season ?? 0;
   const code = `S${season}E${epNum}`;
-  const title = conceal ? "Reveal episode details" : v.title || v.name || `Episode ${epNum}`;
+  const title = conceal ? "Reveal episode details" : displayText(v.title || v.name) || `Episode ${epNum}`;
   const thumb = !conceal && httpUrl(v.thumbnail);
   const art = conceal ? '<span class="episode-thumb pb-concealed" aria-hidden="true"></span>'
     : thumb ? `<img class="episode-thumb" loading="lazy" referrerpolicy="no-referrer" src="${escapeHtml(thumb)}" alt="" />`
@@ -3443,7 +3466,7 @@ function episodeContent(v: Video, prog: number, conceal: boolean, kind?: Episode
   const score = !conceal && rating(v.rating);
   const meta = [code, watched && "✓ Watched", date, score && "★ " + score].filter(Boolean).join(" · ");
   const overview = !conceal && !state?.presentation?.hideText && (v.overview || v.description);
-  const overviewHtml = overview ? `<span class="episode-overview">${escapeHtml(overview)}</span>` : "";
+  const overviewHtml = overview ? `<span class="episode-overview">${escapeHtml(displayText(overview))}</span>` : "";
   // A watched-progress track for an episode that has been started (keyed by the episode video id).
   const bar =
     prog > 0
@@ -3491,7 +3514,7 @@ function genres(meta: MetaItem): string[] {
 function creditsRow(meta: MetaItem): string {
   const line = (role: string, names: string[]): string =>
     names.length
-      ? `<div class="credit"><span class="credit-role">${role}</span><span class="credit-names">${escapeHtml(names.join(", "))}</span></div>`
+      ? `<div class="credit"><span class="credit-role">${role}</span><span class="credit-names">${escapeHtml(names.map(displayText).join(", "))}</span></div>`
       : "";
   const credits = meta.detailCredits;
   if (!credits) return "";
@@ -4097,6 +4120,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   // Start playback SYNCHRONOUSLY inside the click's user-activation window: any `await` between the click and
   // play() (e.g. fetching skip segments) consumes the gesture, so the browser rejects unmuted autoplay and
   // the player falls back to a muted start - the "no sound" bug. So we launch play() with no pre-play await.
+  const quality = subtitleChoiceCurrent && owner?.metaSource && meta && !privatePlayback && !scheduledSource &&
+    !owner.episodeChoice && !owner.mix && !isSchedule(meta) && (!episode || !owner.liveEpisodes.has(episode))
+    ? captureReleaseQuality(owner.metaSource, meta, episode) : undefined;
   const providers = liveProgramme ? groupsAtPlay?.filter(group => group.streams.includes(stream)) : undefined;
   const provider = providers?.length === 1 ? providers[0].transportUrl : undefined;
   const station = liveProgramme && !kids && !episode && how === "viewer" && resumeAt === undefined &&
@@ -4372,6 +4398,12 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     onSourceOutcome: privatePlayback ? undefined : (url, outcome) => {
       if (!current() || token !== currentPlayToken()) return;
       const played = byUrl.get(url);
+      if (quality && played && played.url === url && groupsAtPlay && subtitleChoiceCurrent?.() &&
+          !isSchedule(played as Parameters<typeof isSchedule>[0]) && !declaresProtection(played)) {
+        const matches = groupsAtPlay.filter(group => group.streams.some(row => row.url === url));
+        if (matches.length === 1 && matches[0].streams.includes(played) &&
+            matches[0].streams.filter(row => row.url === url).length === 1) quality(matches[0].transportUrl, outcome);
+      }
       if (station && !stationConfirmed && outcome.kind === "played" && played && currentStation()) {
         stationConfirmed = true;
         const panel = livePanel?.(url);

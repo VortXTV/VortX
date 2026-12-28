@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
+import com.vortx.android.home.HomeLayout
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
@@ -57,6 +58,7 @@ import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.components.catalogLayoutChangeMessage
 import com.vortx.android.ui.components.catalogLayoutTitle
 import com.vortx.android.ui.components.rememberCatalogLayoutEditorState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
@@ -274,7 +276,7 @@ private fun CatalogLayoutRow(editor: CatalogLayoutEditorState, entry: com.vortx.
     val shown = !entry.hidden
     val rowDescription = stringResource(
         if (shown) R.string.catalog_layout_row_description else R.string.catalog_layout_row_hidden_description,
-        title, entry.addonName,
+        title, entry.addonName.displayLabel(allowed = HomeLayout::validLabel),
     )
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -290,7 +292,7 @@ private fun CatalogLayoutRow(editor: CatalogLayoutEditorState, entry: com.vortx.
                         color = if (shown) VortXTheme.colors.textPrimary else VortXTheme.colors.textTertiary,
                     ),
                 )
-                Text(entry.addonName, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+                Text(entry.addonName.displayLabel(allowed = HomeLayout::validLabel), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
             }
             IconButton(onClick = { editor.move(index, -1) }, enabled = index > 0) {
                 Icon(VortXIcons.chevronUp,

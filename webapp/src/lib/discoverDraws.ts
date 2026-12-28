@@ -1,5 +1,5 @@
 import { acceptsCatalog, admitsCatalogType, admitsPublicCatalog, type CatalogRef } from "./addon";
-import { compileFilters, discoverFacts, type DiscoverFilters } from "./discoverFilters";
+import { blankFilters, compileFilters, discoverFacts, originalFilters, type DiscoverFilters } from "./discoverFilters";
 import { familySource, recommendationCard, recommendationFacts, recommendationIndex } from "./familyPicker";
 import { hiddenRecommendations } from "./hiddenRecommendations";
 import { catalogKey, openHomeChoices, pickKey } from "./homeChoices";
@@ -8,21 +8,111 @@ import { catalogLayoutDigest } from "./nativeSyncProjection";
 import { onProfilesChange } from "./profiles";
 import type { MetaItem } from "./types";
 
-type Draw = { catalog: string; type: string; name: string; filters: DiscoverFilters };
+type Shelf = { type: string; name: string; filters: DiscoverFilters };
+type Draw = Shelf & { catalog: string };
 const safe = (value: string) => layoutName(value) && !/(?:magnet|data|file):/iu.test(value);
 const digest = (text: unknown) => typeof text === "string" && /^[a-f0-9]{64}$/.test(text);
 const legacy = "vortx.web.hiddenRails.v1";
 
-function validDraw(row: Draw) {
-  if (!row || !digest(row.catalog) || !safe(row.name) || !["movie", "series"].includes(row.type)) return false;
+function validSet(row: Shelf, catalog?: string) {
+  if (!row || !safe(row.name) || !["movie", "series"].includes(row.type)) return false;
   const { values, active } = compileFilters(row.filters, row.type);
-  return active && JSON.stringify({ catalog: row.catalog, type: row.type, name: row.name, filters: values }) === JSON.stringify(row) &&
-    [values.genre, values.all, values.any, values.exclude].every(text => !text || text.split(", ").every(safe));
+  return active && JSON.stringify({ catalog, type: row.type, name: row.name, filters: values }) === JSON.stringify(row) &&
+    [values.genre, values.all, values.any, values.exclude, values.likes, values.dislikes, values.keywordIn, values.keywordOut]
+      .every(text => !text || text.split(", ").every(safe));
+}
+
+// Accept only the entire original filter shape. Partially missing constraints are corruption.
+function upgrade(row: Draw): Draw {
+  const keys = Object.keys(originalFilters());
+  if (!row?.filters || JSON.stringify(Object.keys(row.filters)) !== JSON.stringify(keys)) return row;
+  return { ...row, filters: { ...blankFilters(), ...row.filters } };
+}
+
+const validDraw = (row: Draw) => digest(row?.catalog) && validSet(row, row.catalog);
+const validShelves = (rows: Shelf[]) => Array.isArray(rows) && rows.length <= 12 &&
+  rows.every(row => validSet(row) && row.name.length <= 48) &&
+  new Set(rows.map(row => row.name.normalize("NFKC").toLowerCase())).size === rows.length;
+
+// Both lists share the profile's existing purgeable draw slot. Home saves no source, title or history.
+export function discoveryLists(viewer: NonNullable<ReturnType<typeof hiddenRecommendations>>, current: () => boolean) {
+  const { owner } = viewer;
+  const key = viewer.key + ".draws";
+  let raw: string | null = null;
+  let rows: Draw[] = [], shelves: Shelf[] = [];
+  let readable = true;
+  try {
+    raw = localStorage.getItem(key);
+    if (raw !== null && raw !== "retired") {
+      const value = raw.length <= 65536 && JSON.parse(raw);
+      const sets = Array.isArray(value?.rows) && value.rows.length <= 50 && value.rows.map(upgrade);
+      readable = digest(value?.owner) && !!sets && sets.every(validDraw) &&
+        (value.shelves === undefined || validShelves(value.shelves)) &&
+        JSON.stringify({ owner: value.owner, rows: value.rows, shelves: value.shelves }) === raw;
+      if (readable && value.owner === owner) { rows = sets; shelves = value.shelves ?? []; }
+    }
+  } catch { readable = false; }
+  const unchanged = () => {
+    try { return readable && localStorage.getItem(key) === raw; } catch { return false; }
+  };
+  function update(next: Draw[], home: Shelf[]) {
+    if (next.length > 50 || !next.every(validDraw) || !validShelves(home)) return false;
+    const text = next.length || home.length ? JSON.stringify({ owner, rows: next, shelves: home.length ? home : undefined }) : null;
+    try {
+      if ((text && text.length > 65536) || !unchanged() || !current() || !viewer.current()) return false;
+      if (text === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, text);
+      if (localStorage.getItem(key) !== text || !current() || !viewer.current()) return false;
+      raw = text;
+      rows = next;
+      shelves = home;
+      return true;
+    } catch { return false; }
+  }
+  return {
+    readable, unchanged,
+    get rows() { return rows; },
+    get shelves() { return shelves; },
+    add(row: Draw) { return update([row, ...rows], shelves); },
+    remove(row: Draw) { return update(rows.filter(item => item !== row), shelves); },
+    addShelf(row: Shelf) { return update(rows, [...shelves, row]); },
+    editShelf(from: number, action: "up" | "down" | "remove") {
+      const next = shelves.slice();
+      if (!next[from]) return false;
+      if (action === "remove") next.splice(from, 1);
+      else {
+        const to = from + (action === "up" ? -1 : 1);
+        if (!next[to]) return false;
+        [next[from], next[to]] = [next[to], next[from]];
+      }
+      return update(rows, next);
+    },
+  };
+}
+
+function filterSource({ addon, def }: CatalogRef) {
+  return (def.type === "movie" || def.type === "series") && addon.manifest.catalogs?.includes(def) &&
+    addon.manifest.catalogs.filter(row => row.type === def.type && row.id === def.id).length === 1 &&
+    admitsCatalogType(addon, def.type) && admitsPublicCatalog(addon) && familySource(addon.manifest) && familySource(def);
+}
+
+// A configured path or query can address a personal feed even when its display name looks public.
+// Keep ordinary local filters available there without exporting IDs or deriving shared Home rows.
+export function discoverySource(ref: CatalogRef, genre?: string) {
+  return filterSource(ref) && /^https:\/\/(?:[a-z0-9-]+\.)+[a-z]{2,63}(?::443)?\/manifest\.json$/i.test(ref.addon.transportUrl) &&
+    !/\.(?:local|localdomain|lan|localhost|home|internal|arpa|onion)(?::443)?\//i.test(ref.addon.transportUrl) &&
+    (!genre || familySource({ id: genre, name: genre }));
+}
+
+export function publicDiscoveryPage(envelope: unknown, headers: Headers, redirected: boolean) {
+  return !redirected && !!recommendationFacts(envelope) &&
+    !/(?:^|,)\s*private\b/i.test(headers.get("cache-control") ?? "") &&
+    !/(?:^|,)\s*(?:authorization|cookie|\*)\s*(?:,|$)/i.test(headers.get("vary") ?? "");
 }
 
 /** Join raw pages before poster deduplication. A malformed, conflicting or withdrawn
  * copy can disqualify a title, but can never supply missing filter facts or a new route. */
-function drawCatalog(type: string, hidden: Set<string>) {
+export function drawCatalog(type: string, hidden: Set<string>) {
   const index = recommendationIndex();
   const seen = new Map<string, { order: number; signature: string }>();
   // Compare repeats at the same instant even when a release date passes between pages.
@@ -57,7 +147,7 @@ function drawCatalog(type: string, hidden: Set<string>) {
     }
     return true;
   }
-  return { observe, allows };
+  return { observe, allows, group: index.group, signature: (id: string) => seen.get(id)?.signature };
 }
 
 // The existing recommendation slot already binds this viewer to their account generation,
@@ -68,18 +158,13 @@ export function openDiscoverDraws(ref: CatalogRef, permitted: () => boolean) {
   if ((type !== "movie" && type !== "series") || !permitted()) return;
   const viewer = hiddenRecommendations(), home = openHomeChoices();
   if (!viewer || !home) return;
-  const { owner } = viewer;
   const catalog = catalogKey(ref);
   const { transportUrl, manifest } = addon;
   const manifestId = manifest.id;
-  const key = viewer.key + ".draws";
   const layoutKey = "vortx.web.catalog-layout.v1." + home.key.slice("vortx.web.home.v1.".length);
   const wire = catalogLayoutDigest([addon.transportUrl, type, id].join("|"));
   const sameCatalog = () => addon.transportUrl === transportUrl && addon.manifest === manifest && manifest.id === manifestId &&
-    def.type === type && def.id === id && addon.manifest.catalogs?.includes(def) &&
-    addon.manifest.catalogs.filter(row => row.type === type && row.id === id).length === 1 &&
-    acceptsCatalog(def, "browse") && admitsCatalogType(addon, type) && admitsPublicCatalog(addon) &&
-    familySource(manifest) && familySource(def) && recommendationVisible(ref);
+    def.type === type && def.id === id && acceptsCatalog(def, "browse") && filterSource(ref) && recommendationVisible(ref);
   try {
     const layoutText = localStorage.getItem(layoutKey);
     const layout = readLayout(layoutText);
@@ -104,42 +189,23 @@ export function openDiscoverDraws(ref: CatalogRef, permitted: () => boolean) {
       return false;
     }
     if (!current()) return;
-    let raw = localStorage.getItem(key);
-    let rows: Draw[] = [];
-    let readable = true;
-    try {
-      if (raw !== null && raw !== "retired") {
-        const value = raw.length <= 65536 && JSON.parse(raw);
-        readable = digest(value?.owner) && Array.isArray(value.rows) && value.rows.length <= 50 &&
-          value.rows.every(validDraw) && JSON.stringify({ owner: value.owner, rows: value.rows }) === raw;
-        if (readable && value.owner === owner) rows = value.rows;
-      }
-    } catch { readable = false; }
-    const saved = () => rows.filter(row => row.catalog === catalog && row.type === type);
-    const unchanged = () => {
-      try { return readable && localStorage.getItem(key) === raw; } catch { return false; }
-    };
-    function update(next: Draw[]) {
-      if (next.length > 50 || !next.every(validDraw)) return false;
-      const text = next.length ? JSON.stringify({ owner, rows: next }) : null;
-      try {
-        if ((text && text.length > 65536) || !unchanged() || !current()) return false;
-        if (text === null) localStorage.removeItem(key);
-        else localStorage.setItem(key, text);
-        if (localStorage.getItem(key) !== text || !current()) return false;
-        raw = text;
-        rows = next;
-        return true;
-      } catch { return false; }
-    }
+    const lists = discoveryLists(viewer, current);
+    const saved = () => lists.rows.filter(row => row.catalog === catalog && row.type === type);
     return {
-      current, saved, unchanged, readable,
+      current, saved, unchanged: lists.unchanged, readable: lists.readable,
+      public: discoverySource(ref),
+      shelf(name: string, filters: DiscoverFilters) {
+        return discoverySource(ref) && lists.addShelf({ type, name, filters });
+      },
+      interests() {
+        return current() && discoverySource(ref) ? new Set(home.current()?.saves().filter(item => item.type === type).map(item => item.id)) : new Set<string>();
+      },
       catalog: drawCatalog(type, hidden),
       save(name: string, filters: DiscoverFilters) {
         if (!safe(name) || saved().some(row => row.name.toLowerCase() === name.toLowerCase())) return false;
-        return update([{ catalog, type, name, filters }, ...rows]);
+        return lists.add({ catalog, type, name, filters });
       },
-      remove(row: Draw) { return saved().includes(row) && update(rows.filter(item => item !== row)); },
+      remove(row: Draw) { return saved().includes(row) && lists.remove(row); },
       observe(check: () => void) {
         const stop = viewer.observe(check);
         const off = onProfilesChange(check);

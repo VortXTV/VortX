@@ -136,6 +136,7 @@ fun TvShell(
     partyRoom: WatchPartyRoom? = null,
     onLiveItem: (LiveViewModel, MetaItem, String) -> Unit = { _, item, _ -> onItem(item) },
     onMixPlay: ((com.vortx.android.ui.library.SeriesMixLaunch) -> Boolean)? = null,
+    onCalendarStation: ((LiveViewModel, MetaItem, String) -> Unit)? = null,
 ) {
     val appContext = LocalContext.current.applicationContext
     // Bumped when the active tab is re-selected on the rail. A depth-aware destination (Add-ons) pops its own
@@ -371,6 +372,7 @@ fun TvShell(
                 TvDestination.SETTINGS ->
                     TvSettingsScreen(repo = repo, auth = auth, syncManager = syncManager, onItem = onItem, onProfileSelected = onProfileSelected,
                         onOpenDownloads = { changeDestination(TvDestination.DOWNLOADS) },
+                        onCalendarStation = if (hiddenTabs.hideLive) null else onCalendarStation,
                         onOpenProfilePickerTools = onOpenProfilePickerTools,
                         onImportedCollections = onImportedCollections?.let { open -> { open(false) } },
                         importedReturnSignal = if (!importedFromHome) importedReturnSignal else 0)

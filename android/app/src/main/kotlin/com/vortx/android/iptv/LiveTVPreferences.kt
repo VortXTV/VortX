@@ -661,6 +661,8 @@ class LiveTVPreferences(
         current() && layoutCurrent(expected, publisher) && storage.read(OWNER_KEY) == expected.ownerTag &&
             current() && layoutCurrent(expected, publisher)
 
+    private val guideRevision = MutableStateFlow(0L)
+    internal val guideChanges = guideRevision.asStateFlow()
     // Statistics have their own consent. Absence means off, while malformed data never enables
     // collection and can still be erased. Parse the bounded ledger outside the preferences lock.
     internal fun readViewing(
@@ -749,7 +751,8 @@ class LiveTVPreferences(
         if (GuideEdits.decode(raw) != previous) return false
         synchronized(this) {
             admitsLayout(expected, publisher, current) && storage.read(slot) == raw &&
-                admitsLayout(expected, publisher, current) && storage.writeGuide(slot, encoded) &&
+                admitsLayout(expected, publisher, current) &&
+                storage.writeGuide(slot, encoded).also { saved -> if (saved) guideRevision.value++ } &&
                 admitsLayout(expected, publisher, current)
         }
     } catch (_: Exception) { false }

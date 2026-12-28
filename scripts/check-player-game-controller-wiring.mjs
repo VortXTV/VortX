@@ -68,7 +68,10 @@ for (const call of ['openPanel(.subtitles)', 'openPanel(.audio)', 'openPanel(.so
 }
 check(tvPanel.includes('timingLinePicker == nil') && tvPanel.includes('subtitleTiming.earTool == nil'),
   'TV: never over the timing tools');
-check(tv.includes('onPress: { handleRemotePress($0) }'), 'TV: remote presses pass the echo gate first');
+const press = declaration(tv, 'onPress: { press in');
+const stale = press.indexOf('guard press != .select || displayedEnd == visibleEpisodeEnd else { return }');
+check(stale >= 0 && press.indexOf('handleRemotePress(press)') > stale && !press.includes('handlePress('),
+  'TV: stale selections are discarded before remote presses pass the echo gate');
 const tvRemote = declaration(tv, 'private func handleRemotePress(_ type: UIPress.PressType) {');
 check(tvRemote.includes('controllerEcho.admitsRemotePress(') && tvRemote.includes('PlayerControllerPad.menuButtonDown')
   && tvRemote.includes('controllerEnabled: gameController.isEnabled') && tvRemote.includes('handlePress(type)'),

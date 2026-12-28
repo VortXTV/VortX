@@ -78,6 +78,17 @@ private struct TVDetailEpisodeListFocusContractTests {
                && TVDetailEpisodeListFocusPolicy.destination(for: .right, fromEpisodeIndex: 3, episodeCount: 10, columns: 4)
                == .native, "row edges keep native behaviour")
 
+        for index in 0..<3 {
+            for direction in [MoveCommandDirection.up, .down, .left, .right] {
+                let mirror: MoveCommandDirection = direction == .left ? .right : (direction == .right ? .left : direction)
+                let actual = TVDetailEpisodeListFocusPolicy.destination(for: direction, fromEpisodeIndex: index,
+                    episodeCount: 3, columns: 4, layoutDirection: .rightToLeft)
+                let expected = TVDetailEpisodeListFocusPolicy.destination(for: mirror, fromEpisodeIndex: index,
+                    episodeCount: 3, columns: 4)
+                expect(actual == expected, "mirrored grid routes \(direction) correctly at \(index)")
+            }
+        }
+
         // A season can grow while its rows are lazily realized. The index boundary stays at the first
         // position, so the existing stable CoreVideo.id focus identity for a deeper episode is unaffected.
         let focusedEpisodeID = "episode-10"

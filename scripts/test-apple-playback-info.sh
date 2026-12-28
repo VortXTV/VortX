@@ -20,7 +20,7 @@ swiftc -target "$(uname -m)-apple-macos14.0" -swift-version 6 -strict-concurrenc
   "$player/PlaybackMetadataFacts.swift" "$player/PlaybackInfo.swift" "$player/AVPlaybackInfo.swift" \
   "$build_dir/Adapters.swift" app/Tests/PlaybackInfoTests.swift -o "$build_dir/check"
 "$build_dir/check"
-ui=(app/SourcesShared/SourcePresentationPolicy.swift "$player/PlaybackMetadataFacts.swift" "$player/PlaybackInfo.swift" "$player/PlaybackMeters.swift" "$player/PlaybackInfoReadout.swift"
+ui=(app/SourcesShared/AddonDisplayText.swift app/SourcesShared/AddonSourceDisplay.swift app/SourcesShared/SourcePresentationPolicy.swift "$player/PlaybackMetadataFacts.swift" "$player/PlaybackInfo.swift" "$player/PlaybackMeters.swift" "$player/PlaybackInfoReadout.swift"
     "$player/ApplePlaybackOutput.swift" app/Tests/PlaybackInfoPresentationTests.swift)
 flags=(-swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -parse-as-library)
 swiftc -target "$(uname -m)-apple-macos14.0" "${flags[@]}" -D VORTX_AETHER_ENGINE "${ui[@]}" -o "$build_dir/presentation"

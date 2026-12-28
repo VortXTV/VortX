@@ -44,6 +44,7 @@ import com.vortx.android.person.CastPage
 import com.vortx.android.person.castBasis
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.tv.TvDimens
@@ -126,7 +127,7 @@ internal fun CastMatchShelf(
                     CastFilter(stringResource(R.string.cast_match_all), chosen.isEmpty()) { chosen = emptyList() }
                 }
                 items(page.performers, key = { it }) { name ->
-                    CastFilter(name, name in chosen) { chosen = page.toggle(chosen, name) }
+                    CastFilter(name.displayLabel(), name in chosen) { chosen = page.toggle(chosen, name) }
                 }
             }
         }
@@ -141,7 +142,7 @@ internal fun CastMatchShelf(
             items(shown, key = { it.item.id }) { match ->
                 val item = match.item
                 val format = stringResource(if (item.type == MediaType.SERIES) R.string.cast_match_series else R.string.cast_match_film)
-                val names = (chosen + match.performers).distinct().take(3).joinToString(", ")
+                val names = (chosen + match.performers).distinct().take(3).joinToString(", ") { it.displayLabel() }
                 var focused by remember { mutableStateOf(false) }
                 Column(Modifier.width(if (tv) 316.dp else 254.dp)) {
                     Column(
@@ -155,10 +156,10 @@ internal fun CastMatchShelf(
                         verticalArrangement = Arrangement.spacedBy(space.sm),
                     ) {
                         Text(listOfNotNull(format, item.year).joinToString(" · "), style = type.label, color = colors.textSecondary)
-                        Text(item.name, style = if (tv) type.sectionTitle else type.cardTitle)
+                        Text(item.name.displayLabel(), style = if (tv) type.sectionTitle else type.cardTitle)
                         Text(stringResource(R.string.cast_match_with, names), style = type.body)
                         if (match.genres.isNotEmpty()) Text(
-                            stringResource(R.string.cast_match_genres, match.genres.joinToString(", ")),
+                            stringResource(R.string.cast_match_genres, match.genres.joinToString(", ") { it.displayLabel() }),
                             style = type.label, color = colors.textSecondary,
                         )
                     }

@@ -229,7 +229,7 @@ struct XperienceCollectionsBrowserView: View {
             }
             ForEach(model.bindingRows) { row in
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                    Text(row.title).font(Theme.Typography.label)
+                    Text(verbatim: row.title.addonDisplayText).font(Theme.Typography.label)
                     genreLabel(row.genre, screen: screen)
                     Text(row.status).foregroundStyle(Theme.Palette.textSecondary)
                     if !row.choices.isEmpty {
@@ -358,7 +358,7 @@ private struct XperienceCollectionPage: View {
         ScrollView {
             if let collection = model.collection(namespace: namespace, id: collectionID) {
                 VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                    Text(collection.title).screenTitleStyle()
+                    Text(verbatim: collection.title.addonDisplayText).screenTitleStyle()
                     if collection.showAllTab {
                         NavigationLink(value: model.route(.folder(namespace, collectionID, nil))) { Label("All catalogs", systemImage: "square.grid.2x2") }
                             .buttonStyle(ChipButtonStyle())
@@ -386,11 +386,11 @@ private struct XperienceCollectionPage: View {
                     .frame(height: isRow ? 64 : nil)
                     .aspectRatio(isRow ? nil : XperiencePresentationPolicy.aspectRatio(folder.tileShape), contentMode: .fit)
                     .accessibilityHidden(true)
-                if !folder.hideTitle { Text(folder.title).font(Theme.Typography.cardTitle) }
+                if !folder.hideTitle { Text(verbatim: folder.title.addonDisplayText).font(Theme.Typography.cardTitle) }
             }
             .padding(Theme.Space.md).frame(maxWidth: .infinity, alignment: .leading)
         }
-        .buttonStyle(RowFocusStyle()).accessibilityLabel(folder.title)
+        .buttonStyle(RowFocusStyle()).accessibilityLabel(folder.title.addonDisplayText)
     }
 }
 
@@ -406,11 +406,11 @@ private struct XperienceFolderPage: View {
             if let collection = model.collection(namespace: namespace, id: collectionID) {
                 let screen = CatalogueExportScreen(CoreBridge.shared.addonsForManagement, local: true)
                 VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                    Text(folderID.flatMap { id in collection.folders.first { $0.id == id }?.title } ?? "All catalogs").screenTitleStyle()
+                    Text(folderID.flatMap { id in collection.folders.first { $0.id == id }?.title.addonDisplayText } ?? "All catalogs").screenTitleStyle()
                     Text("Open a catalog to load its titles. Catalogs follow the exported folder and source order.")
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                     ForEach(collection.folders.filter { folderID == nil || $0.id == folderID }, id: \.id) { folder in
-                        Text(folder.title).font(Theme.Typography.cardTitle)
+                        Text(verbatim: folder.title.addonDisplayText).font(Theme.Typography.cardTitle)
                         ForEach(Array(folder.sources.enumerated()), id: \.offset) { index, source in
                             if LiveTypes.contains(source.type ?? ""), LiveStationPrivacy.restrictsListings {
                                 Text("The channel list has changed. Open Live TV to choose a channel.")
@@ -478,11 +478,11 @@ private struct XperienceCatalogPage: View {
                             NavigationLink(value: model.route(.detail(item.type, item.id, item.name))) {
                                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
                                     Image(systemName: "film").font(Theme.Typography.screenTitle).accessibilityHidden(true)
-                                    Text(item.name).font(Theme.Typography.cardTitle).lineLimit(3)
+                                    Text(verbatim: item.name.addonDisplayText).font(Theme.Typography.cardTitle).lineLimit(3)
                                 }
                                 .padding(Theme.Space.md).frame(maxWidth: .infinity, minHeight: 150, alignment: .leading)
                             }
-                            .buttonStyle(RowFocusStyle()).accessibilityLabel(item.name)
+                            .buttonStyle(RowFocusStyle()).accessibilityLabel(item.name.addonDisplayText)
                             .posterTitleMenu(type: item.type, id: item.id, title: item.name)
                             .posterTrailerWhile { model.accepts(routeGeneration) && activeSelection == selection }
                         }

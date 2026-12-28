@@ -7,13 +7,22 @@ struct EpisodeReminders: Codable, Equatable {
     static let limits = [1, 3, 5, 0]
     static func key(_ owner: String) -> String { "vortx.episodeReminders." + owner }
     static func series(_ id: String) -> String { ReleaseAgenda.digest(["series", id]) }
+    static func movie(_ id: String) -> String { ReleaseAgenda.digest(["movie", id]) }
 
     struct Slot: Codable, Equatable {
         let series: String
         let episode: String
         let fire: Date
         var withdrawn: Bool?
+        var movie: Bool?
         var identifier: String { prefix + ReleaseAgenda.digest([episode, String(fire.timeIntervalSince1970)]) }
+
+        init(owner: String, movieID: String, fire: Date) {
+            movie = true
+            series = EpisodeReminders.movie(movieID)
+            episode = ReleaseAgenda.digest([owner, series, "release"])
+            self.fire = Date(timeIntervalSince1970: fire.timeIntervalSince1970.rounded(.up))
+        }
 
         init(owner: String, seriesID: String, episodeID: String, fire: Date) {
             series = EpisodeReminders.series(seriesID)
@@ -23,6 +32,7 @@ struct EpisodeReminders: Codable, Equatable {
         }
     }
 
+    private(set) var movies: Set<String>?
     var enabled = true
     var limit = 0
     var quiet = false
@@ -43,7 +53,7 @@ struct EpisodeReminders: Codable, Equatable {
     private var valid: Bool {
         Self.limits.contains(limit) && (0..<24).contains(start) && (0..<24).contains(end) && start != end
             && muted.isDisjoint(with: followed) && muted.count + followed.count <= 4096
-            && candidates.count <= 128 && reservations.count <= Self.receiptLimit
+            && (movies?.count ?? 0) <= 60 && candidates.count <= 128 && reservations.count <= Self.receiptLimit
             && (previousEpisodes?.count ?? 0) <= Self.historyLimit
     }
 
@@ -59,13 +69,14 @@ struct EpisodeReminders: Codable, Equatable {
         guard let data = stored as? Data, data.count <= 768_000,
               let plan = try? JSONDecoder().decode(Self.self, from: data), plan.valid,
               plan.previousEpisodes?.allSatisfy(digest) != false,
+              plan.movies?.allSatisfy(digest) != false,
               plan.source.map(digest) != false, plan.muted.allSatisfy(digest), plan.followed.allSatisfy(digest),
               (plan.candidates + plan.reservations).allSatisfy({ digest($0.series) && digest($0.episode) }) else { return nil }
         return plan
     }
 
     func follows(_ series: String, saved: Bool) -> Bool {
-        !muted.contains(series) && (saved || followed.contains(series))
+        !muted.contains(series) && (saved || followed.contains(series) || movies?.contains(series) == true)
     }
 
     mutating func setFollowing(_ on: Bool, series: String, saved: Bool) {
@@ -76,6 +87,28 @@ struct EpisodeReminders: Codable, Equatable {
             muted.insert(series)
             withdraw(series)
         }
+    }
+
+    /// Movies require a deliberate one-off choice. A saved series already
+    /// participates, so its bell edits the existing per-series preference.
+    mutating func setRelease(_ slot: Slot, following: Bool, saved: Bool) {
+        guard !following || enabled else { return }
+        if slot.movie == true {
+            if !following {
+                movies?.remove(slot.series)
+                withdraw(slot.series)
+                return
+            }
+            var next = movies ?? []
+            next.insert(slot.series)
+            guard next.count <= 60 else { return }
+            movies = next
+        } else {
+            setFollowing(following, series: slot.series, saved: saved)
+            guard following else { return }
+        }
+        candidates.removeAll { $0.series == slot.series }
+        candidates.append(slot)
     }
 
     mutating func withdraw(_ series: String) {
@@ -93,13 +126,20 @@ struct EpisodeReminders: Codable, Equatable {
 
     /// Keep only the current library and explicit follows. A changed account or
     /// catalogue source must re-establish its air dates from current metadata.
-    mutating func trim(source: String?, saved: Set<String>, now: Date) {
+    mutating func trim(source: String?, saved: Set<String>, now: Date, eligibleMovies: Set<String>? = nil) {
         if self.source != source || source == nil {
             candidates.removeAll()
+            movies = nil
             self.source = source
             retiredThrough = now
         }
-        if !enabled { retiredThrough = now }
+        if !enabled { retiredThrough = now; movies = nil }
+        if var subscribed = movies {
+            if let eligibleMovies { subscribed.formIntersection(eligibleMovies) }
+            let active = (candidates + reservations).filter { $0.movie == true && now.timeIntervalSince($0.fire) < 600 }
+            subscribed.formIntersection(active.map(\.series))
+            movies = subscribed.isEmpty ? nil : subscribed
+        }
         // Once an explicit follow enters the library, later removal ends the subscription.
         followed.subtract(saved)
         let horizon = ReleaseAgenda.horizon(from: now, calendar: .current)

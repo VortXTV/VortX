@@ -719,14 +719,14 @@ struct CatalogManagerView: View {
     private func catalogIdentity(_ info: CoreBridge.CatalogInfo, isHidden: Bool,
                                  lineLimit: Int) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(info.title)
+            Text(verbatim: info.title.addonDisplayText)
                 .font(Theme.Typography.cardTitle)
                 .foregroundStyle(isHidden ? Theme.Palette.textTertiary : Theme.Palette.textPrimary)
                 .lineLimit(lineLimit)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(info.addonName)
+            Text(verbatim: info.addonName.addonDisplayText)
                 .font(Theme.Typography.label)
-                .foregroundStyle(Theme.Palette.textTertiary)
+                .foregroundStyle(Theme.Palette.textSecondary)
                 .lineLimit(lineLimit)
                 .fixedSize(horizontal: false, vertical: true)
         }

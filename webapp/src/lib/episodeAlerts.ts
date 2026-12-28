@@ -1,8 +1,12 @@
 import { isDesktop } from "./desktop";
-import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { canonicalJSONHashSync, newProfileEditEventID } from "./nativeProfileEvents";
 import { episodeHasAired, isSchedule } from "./series";
 import type { MetaItem, Video } from "./types";
+import { installedUrls, nativeWatchlistItems, savedPosterItems } from "./store";
+import { liveLocks, LIVE_LOCKS_KEY } from "./liveLocks";
 import { onSessionAuthority, sessionOwner } from "./vault";
+import { recommendationViewerAllowed } from "./homeLayout";
+import { localRecommendationSlot } from "./profiles";
 import { viewerLocal, viewerStorageChanged } from "./viewerLocal";
 
 // No catalogue scans or push subscriptions. Keep just the selected series' opaque keys,
@@ -10,7 +14,8 @@ import { viewerLocal, viewerStorageChanged } from "./viewerLocal";
 type Slot = { number: string; at: number };
 type Series = { key: string; pending: Slot[]; seen: string[] };
 type Preferences = { revision: number; enabled: boolean; cap: number; quiet: boolean; from: number; until: number };
-type Schedule = Preferences & { day: number; sent: number; series: Series[] };
+export type ReleaseSlot = { key: string; title: string; installation: string; when: number | string };
+type Schedule = Preferences & { day: number; sent: number; series: Series[]; calendar?: ReleaseSlot[]; qualityGrant?: string };
 const defaults: Schedule = { revision: 0, enabled: false, cap: 0, quiet: false, from: 22, until: 7, day: 0, sent: 0, series: [] };
 const prefix = "vortx.web.episode-alerts.";
 const grace = 5 * 60_000;
@@ -26,6 +31,18 @@ function validSeries(row: Series): boolean {
     slot.at <= 253402300799999 && !seen.has(slot.number));
 }
 
+// An all-day release has no supplied instant. Only the reminder is timed, at
+// 09:00 in the viewer's current zone, even after a clock or time zone change.
+export function reminderTime(when: ReleaseSlot["when"]) {
+  return typeof when === "number" ? when : Date.parse(when + "T09:00:00");
+}
+const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+function validRelease(row: ReleaseSlot) {
+  return digest(row.key) && digest(row.title) && digest(row.installation) && (typeof row.when === "string"
+    ? /^\d{4}-\d\d-\d\d$/.test(row.when) && episodeHasAired({ id: "", released: row.when }, Infinity)
+    : Number.isSafeInteger(row.when) && row.when > 0 && row.when <= 253402300799999);
+}
+
 function decode(raw: string | null): Schedule {
   if (!raw || raw.length > 1_000_000) return defaults;
   try {
@@ -34,7 +51,11 @@ function decode(raw: string | null): Schedule {
         ALERT_CAPS.includes(s.cap) && typeof s.quiet === "boolean" &&
         hour(s.from) && hour(s.until) && s.from !== s.until && Number.isSafeInteger(s.day) && s.day >= 0 &&
         Number.isSafeInteger(s.sent) && s.sent >= 0 && Array.isArray(s.series) && (s.enabled || !s.series.length) &&
-        s.series.every(validSeries)) return s;
+        s.series.every(validSeries) &&
+        (s.qualityGrant === undefined || (typeof s.qualityGrant === "string" &&
+          /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(s.qualityGrant))) &&
+        (s.calendar === undefined || (s.enabled && Array.isArray(s.calendar) && s.calendar.length <= 256 &&
+          s.calendar.every(validRelease) && new Set(s.calendar.map(row => row.key)).size === s.calendar.length))) return s;
   } catch { /* Invalid records never enable alerts. An explicit new opt-in replaces the damaged record. */ }
   return defaults;
 }
@@ -45,6 +66,10 @@ function ownerTag() {
   return canonicalJSONHashSync(session ? [session.account.id, Array.from(session.dataKey)] : null, "episode-alert-owner-v1");
 }
 
+// A storage failure must not allow the old date to fire in this tab. Keep the
+// veto scoped to the exact viewer and slot until a clean schedule is persisted.
+const retired = new Map<string, Set<string>>();
+const slotVersion = (slot: ReleaseSlot) => slot.key + ":" + slot.when;
 let reschedule: (() => void) | undefined;
 function record() {
   try {
@@ -53,14 +78,20 @@ function record() {
     const key = viewer.key + "." + ownerTag();
     const raw = localStorage.getItem(key);
     if (!viewer.current()) return null;
+    const value = decode(raw);
+    const blocked = retired.get(key);
+    if (blocked && value.calendar) value.calendar = value.calendar.filter(slot => !blocked.has(slotVersion(slot)));
     return {
-      viewer, key, value: decode(raw),
+      viewer, key, value,
       save(next: Schedule, refresh = true) {
         try {
+          const denied = retired.get(key);
+          if (denied && next.calendar?.some(slot => denied.has(slotVersion(slot)))) return false;
           const text = JSON.stringify(next);
           if (text.length > 1_000_000 || !viewer.current() || localStorage.getItem(key) !== raw || !viewer.current()) return false;
           if (raw !== text) localStorage.setItem(key, text);
           if (!viewer.current() || localStorage.getItem(key) !== text || !viewer.current()) return false;
+          if (denied === retired.get(key)) retired.delete(key);
           if (refresh && raw !== text) reschedule?.();
           return true;
         } catch { return false; }
@@ -93,7 +124,7 @@ export function episodeAlertSettings() {
           value.quiet !== next.quiet || value.from !== next.from || value.until !== next.until) return false;
       if (action === "toggle-alerts") {
         next.enabled = !next.enabled;
-        if (!next.enabled) next.series = [];
+        if (!next.enabled) { next.series = []; delete next.calendar; }
       } else if (!next.enabled) return false;
       else if (action === "alert-cap" && ALERT_CAPS.some(n => String(n) === choice)) next.cap = Number(choice);
       else if (action === "alert-quiet") next.quiet = !next.quiet;
@@ -103,7 +134,11 @@ export function episodeAlertSettings() {
       } else return false;
       // Do not give a pending quiet or capped slot another chance under a new policy.
       const now = Date.now();
-      if (next.enabled && value.enabled) next.series = consume(latest.value, now, now).next.series;
+      if (next.enabled && value.enabled) {
+        const spent = consume(latest.value, now, now).next;
+        next.series = spent.series;
+        next.calendar = spent.calendar;
+      }
       if (!latest.save(next)) return false;
       // The sole permission request follows an explicit press on this profile's master switch.
       if (!value.enabled && next.enabled && viewer.current()) {
@@ -115,6 +150,94 @@ export function episodeAlertSettings() {
       return true;
     },
   };
+}
+
+export const releaseTitle = (item: Pick<MetaItem, "type" | "id">) =>
+  canonicalJSONHashSync([item.type, item.id], "release-title-v1");
+export const releaseInstallation = (transport: string) =>
+  canonicalJSONHashSync(transport.trim().replace(/^stremio:\/\//i, "https://"), "release-install-v1");
+
+function admitted(id: string) {
+  try { return localRecommendationSlot(id) !== null && recommendationViewerAllowed(id); } catch { return false; }
+}
+
+// An installation or saved title can disappear without the calendar being open.
+function retained(rows: ReleaseSlot[]) {
+  if (!rows.length) return rows;
+  const viewer = viewerLocal("episode-alerts");
+  if (!viewer || !admitted(viewer.id)) return [];
+  const locks = liveLocks();
+  if (!locks.available) return [];
+  const saved = [...savedPosterItems(sessionOwner().session?.account.id), ...nativeWatchlistItems()];
+  const titles = new Set(saved.filter(locks.allowsTitle).map(releaseTitle));
+  const sources = new Set(installedUrls("search").map(releaseInstallation));
+  return locks.current() && viewer.current() && admitted(viewer.id) ? rows.filter(r => titles.has(r.title) && sources.has(r.installation)) : [];
+}
+
+// Refused storage must not keep granting fresh observations in this tab.
+const withdrawn = new Set<string>();
+
+/** Share the private viewer record and daily budget. Neither calendar control
+ * enables the master switch or asks for system notification permission. */
+export function calendarPreferences() {
+  const entry = record();
+  if (!entry || !admitted(entry.viewer.id)) return;
+  const current = () => entry.viewer.current() && admitted(entry.viewer.id);
+  const { value } = entry;
+  const queue = value.calendar ?? [];
+  const quality = value.qualityGrant && !withdrawn.has(value.qualityGrant) ? value.qualityGrant : undefined;
+  return {
+    enabled: value.enabled, quality, key: entry.key, current,
+    selected: (key: string) => current() && queue.some(r => r.key === key),
+    toggleQuality() {
+      try {
+        if (!current()) return false;
+        const saved = entry.save({ ...value, revision: value.revision + 1,
+          qualityGrant: quality ? undefined : newProfileEditEventID() });
+        if (!saved && quality) withdrawn.add(quality);
+        if (saved && value.qualityGrant) withdrawn.delete(value.qualityGrant);
+        return saved;
+      } catch { return false; }
+    },
+    toggle(slot: ReleaseSlot) {
+      if (!value.enabled || !validRelease(slot) || !current()) return false;
+      const remove = queue.some(row => row.key === slot.key);
+      if (!remove && (queue.length >= 256 || !(reminderTime(slot.when) > Date.now()) || !retained([slot]).length)) return false;
+      const calendar = remove ? queue.filter(row => row.key !== slot.key) : [...queue, slot];
+      return entry.save({ ...value, calendar });
+    },
+  };
+}
+
+// Detail replaces a title's schedule. A sparse Home card can only correct
+// dates it supplies or retire slots from its own previous projection.
+export function reconcileCalendar(installation: string, updates: Map<string, ReleaseSlot[] | null>,
+    detail: boolean, previous: Set<string>) {
+  if (!updates.size) return;
+  const entry = record();
+  const queue = entry?.value.calendar;
+  if (!entry || !admitted(entry.viewer.id)) return;
+  if (!queue?.some(row => updates.has(row.title) && row.installation === installation)) {
+    // Retry a refused withdrawal on the next observation, before a returned
+    // date can be selected again. record() already excluded the retired slots.
+    if (retired.has(entry.key)) entry.save(entry.value, false);
+    return;
+  }
+  const now = Date.now();
+  const calendar = queue.flatMap(slot => {
+    const rows = updates.get(slot.title);
+    if (rows === undefined || slot.installation !== installation) return [slot];
+    if (rows === null) return [];
+    const next = rows.find(r => r.key === slot.key);
+    if (!detail && !next && !previous.has(slot.key)) return [slot];
+    return next && reminderTime(slot.when) > now && reminderTime(next.when) > now ? [next] : [];
+  });
+  if (!entry.save({ ...entry.value, calendar })) {
+    const survivors = new Set(calendar.map(slotVersion));
+    const denied = retired.get(entry.key) ?? new Set<string>();
+    for (const slot of queue) if (!survivors.has(slotVersion(slot))) denied.add(slotVersion(slot));
+    if (denied.size) retired.set(entry.key, denied);
+  }
 }
 
 /** Bind once to the validated original listing. A later render or an alternate add-on
@@ -193,8 +316,15 @@ function consume(s: Schedule, now: number, after: number) {
     // so a corrected airtime cannot revive the first episodes in a large batch.
     return { key: row.key, pending, seen };
   });
-  const show = due && day >= s.day && !quiet(s, now) && (!s.cap || sent < s.cap);
-  return { show, next: { ...s, series, day: Math.max(day, s.day), sent: sent + Number(show) } };
+  let release = false;
+  const calendar = s.calendar && retained(s.calendar).filter(slot => {
+    const at = reminderTime(slot.when);
+    if (at > now) return true;
+    if (at > after && now - at < grace && localDay(at) === day && !quiet(s, at)) release = true;
+    return false;
+  });
+  const show = (due || release) && day >= s.day && !quiet(s, now) && (!s.cap || sent < s.cap);
+  return { show, release: release && !due, next: { ...s, series, calendar, day: Math.max(day, s.day), sent: sent + Number(show) } };
 }
 
 /** One foreground clock. On launch or resume read only the active viewer's local queue.
@@ -213,11 +343,11 @@ export function startEpisodeAlerts(region: HTMLElement): void {
     try { notification?.close(); } catch { /* Already closed. */ }
     notification = undefined;
   };
-  const announce = () => {
+  const announce = (release: boolean) => {
     dismiss();
-    const body = "A new episode of a series you follow is scheduled to air now.";
+    const body = release ? "A saved title has a release scheduled today." : "A new episode of a series you follow is scheduled to air now.";
     try {
-      const api = browser();
+      const api = release ? undefined : browser();
       if (api?.permission === "granted") notification = new api("VortX", { body, tag: "episode-reminder" });
     } catch { /* Some browsers expose Notification but do not support its constructor. */ }
     if (!notification) region.textContent = body;
@@ -239,12 +369,21 @@ export function startEpisodeAlerts(region: HTMLElement): void {
     if (!entry?.value.enabled || !visible()) { dismiss(); return; }
     let first = Infinity;
     for (const row of entry.value.series) for (const slot of row.pending) first = Math.min(first, slot.at);
+    let civil = false;
+    if (entry.value.calendar?.length) {
+      const calendar = retained(entry.value.calendar);
+      if (calendar.length !== entry.value.calendar.length && !entry.save({ ...entry.value, calendar }, false)) return;
+      for (const slot of calendar) {
+        civil ||= typeof slot.when === "string";
+        first = Math.min(first, reminderTime(slot.when));
+      }
+    }
     if (!Number.isFinite(first)) return;
     const delay = first - Date.now();
     if (delay > 0) {
       wake = setTimeout(() => {
         if (token === generation && entry.viewer.current()) check();
-      }, Math.min(delay, 2_147_000_000));
+      }, Math.min(delay, civil ? 60_000 : 2_147_000_000));
       return;
     }
     const deliver = () => {
@@ -253,9 +392,9 @@ export function startEpisodeAlerts(region: HTMLElement): void {
       const fresh = record();
       if (!fresh?.value.enabled || fresh.key !== entry.key || fresh.value.revision !== entry.value.revision ||
           !entry.viewer.current()) return;
-      const { show, next } = consume(fresh.value, Date.now(), after);
+      const { show, release, next } = consume(fresh.value, Date.now(), after);
       if (!fresh.save(next, false)) return;
-      if (show && token === generation && visible() && fresh.viewer.current()) announce();
+      if (show && token === generation && visible() && fresh.viewer.current() && (!release || admitted(fresh.viewer.id))) announce(release);
       check();
     };
     // Other tabs use the same viewer key. Re-read under the lock before spending the cap.
@@ -277,8 +416,10 @@ export function startEpisodeAlerts(region: HTMLElement): void {
   document.addEventListener("visibilitychange", check);
   window.addEventListener("vortx:profile-changed", check);
   window.addEventListener("vortx:addons-changed", check);
+  window.addEventListener("vortx:library-changed", check);
   window.addEventListener("storage", event => {
-    if (viewerStorageChanged(event) || event.key === active) { dismiss(); check(); }
+    if (viewerStorageChanged(event) || event.key === active || event.key === LIVE_LOCKS_KEY ||
+        event.key?.startsWith("vortx.web.addons.v1") || event.key?.startsWith("vortx.web.library.v1")) { dismiss(); check(); }
   });
   onSessionAuthority(() => {
     dismiss();

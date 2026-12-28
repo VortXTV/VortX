@@ -10,8 +10,10 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.vortx.android.catalog.CollectionClient
 import com.vortx.android.model.Episode
@@ -56,13 +58,17 @@ class PlayerBrowserDeviceTest {
         order: PlayerSavedOrder? = null,
         landscape: Boolean = false,
         reducedMotion: Boolean = false,
+        rtl: Boolean = false,
         filters: EpisodeChoiceSnapshot? = null,
         episodeAccess: () -> Any? = { ProfileStore.shared.preparedPlaybackChanges.value },
     ) {
         val detail = if (movie) show.copy(type = MediaType.MOVIE, videos = emptyList()) else show
         var showing by mutableStateOf(true)
         compose.setContent {
-            CompositionLocalProvider(LocalReducedMotion provides reducedMotion) {
+            CompositionLocalProvider(
+                LocalReducedMotion provides reducedMotion,
+                LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
+            ) {
                 if (showing) PlayerBrowseDrawer(
                     detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else episodes, extras, emptyMap(),
                     null, true, tv, Color.Yellow, { admitted }, { played = it.id }, { opened = it.id },
@@ -120,6 +126,15 @@ class PlayerBrowserDeviceTest {
         assertEquals(heading.left.value, last.getUnclippedBoundsInRoot().left.value, 1f)
         compose.onNodeWithText("Preview 30 has five words…").assertIsDisplayed()
         press(Key.DirectionLeft)
+        compose.onNodeWithText("Preview 29 has five words…").assertIsDisplayed()
+        compose.onNodeWithText("Preview 30 has five words…").assertDoesNotExist()
+        assertNull(played)
+    }
+
+    @Test fun rtlRemoteMovesRightToThePreviousEpisodeWithoutPlaying() {
+        mount(tv = true, episodes = PlayerBrowseIndex.build(show, "item-29", null, null), rtl = true, reducedMotion = true)
+        compose.onNodeWithText("Preview 30 has five words…").assertIsDisplayed()
+        press(Key.DirectionRight)
         compose.onNodeWithText("Preview 29 has five words…").assertIsDisplayed()
         compose.onNodeWithText("Preview 30 has five words…").assertDoesNotExist()
         assertNull(played)

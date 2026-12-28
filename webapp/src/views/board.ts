@@ -1,3 +1,4 @@
+import { displayText, displayInitial } from "../lib/displayText";
 import { LIVE_LOCKS_KEY } from "../lib/liveLocks";
 import { addonOrder, affectsAddonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
@@ -15,10 +16,12 @@ import { openHomeChoices } from "../lib/homeChoices";
 import { retireContinueEpisodes, type ContinueView } from "../lib/continueView";
 import { continueCard, continueTools, type ContinueCard } from "./continueCards";
 import { bindHomeWatch, type ResumeVisit } from "./homeWatch";
-import { catalogueName, liveCatalogue, watchLiveCatalogue } from "./liveCatalogue";
+import { catalogueCaption, catalogueName, liveCatalogue, watchLiveCatalogue } from "./liveCatalogue";
 import { bindHomeStations } from "./liveHome";
+import { rememberReleases, retireReleases } from "../lib/releaseCalendar";
 import { bindHomeReleases } from "./homeReleases";
-import { isBingeCat } from "../lib/homeLayout";
+import { bindDiscoverShelves } from "./discoverShelves";
+import { catalogueLabel, isBingeCat } from "../lib/homeLayout";
 import { dashboardShell } from "./catalogDashboard";
 import { personaliseBoard } from "./homePersonalisation";
 import { browseArtwork, catalogueArtwork } from "../lib/browsePresentation";
@@ -64,7 +67,7 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
       <section class="rail-section" aria-labelledby="rail-${i}"${layout?.hidden.has(i) ? " hidden" : ""}>
         <div class="rail-head">
           <h2 class="rail-title" id="rail-${i}">${title}</h2>
-          <button type="button" id="feature-${i}" data-feature class="board-unhide" hidden aria-label="Feature ${title} from ${escapeHtml(libraryText(ref.addon.manifest.name) ? ref.addon.manifest.name : "catalog")}">Feature</button>
+          <button type="button" id="feature-${i}" data-feature class="board-unhide" hidden aria-label="Feature ${title} from ${escapeHtml(catalogueLabel(ref.addon.manifest.name, "catalog"))}">Feature</button>
           <button class="rail-hide"${layout?.editable ? "" : ` data-action="hide-rail" data-rail-key="${escapeHtml(railKey(ref))}"`} title="Hide this row" aria-label="Hide ${title}">×</button>
         </div>
         <div class="rail" id="rail-body-${i}" role="list">${railSkeleton()}</div>
@@ -78,7 +81,7 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
     <button class="board-unhide" id="featured-auto" type="button" hidden>Automatic spotlight</button>
     <button class="board-unhide" id="home-taste" type="button" hidden>Use my history and Library for Top Picks</button>
     <button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
-  host.innerHTML = `<div class="board">${tools}${layout?.editable ? dashboardShell() : ""}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? '<div id="home-viewing" hidden></div><section class="rail-section" id="home-stations" aria-labelledby="rail-stations" hidden></section><section class="rail-section" id="home-releases" aria-labelledby="rail-releases" hidden></section>' : ""}${topPicksPlaceholder()}<div id="home-catalogs">${refs.length ? rails : emptyBoard()}</div></div>`;
+  host.innerHTML = `<div class="board">${tools}${layout?.editable ? dashboardShell() : ""}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? '<div id="home-viewing" hidden></div><section class="rail-section" id="home-stations" aria-labelledby="rail-stations" hidden></section><section class="rail-section" id="home-releases" aria-labelledby="rail-releases" hidden></section><div id="home-shelves" hidden></div>' : ""}${topPicksPlaceholder()}<div id="home-catalogs">${refs.length ? rails : emptyBoard()}</div></div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, order.current);
   return { ...order, layout };
@@ -182,11 +185,13 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
   const stations = order.bound ? bindHomeStations(addons, refs, readable) : undefined;
   const repaint = new Map<number, () => void>();
   let releases: ReturnType<typeof bindHomeReleases>;
+  let shelves: ReturnType<typeof bindDiscoverShelves>;
   const watch = bindHomeWatch(viewer, readable, viewingRails, () => {
     repaint.forEach(refresh => refresh());
     layout?.refreshWatch();
     board.refreshWatch();
     releases?.refresh();
+    shelves?.refresh();
     stations?.refresh();
   }, resume);
   const board = personaliseBoard(metadata, refs, readable, posterCard, pool => mountFeatured(pool, readable, () => order.bound),
@@ -220,12 +225,15 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
     if (repeatsChanged) board.refreshWatch();
     releases?.refresh();
     stations?.refresh();
+    shelves?.refresh();
   }, artwork?.track);
   if (layout && viewer) releases = bindHomeReleases(viewer, layout.releaseRows, posterCard, watch);
+  if (layout && viewer) shelves = bindDiscoverShelves(viewer, refs, layout.releaseRows, posterCard, watch);
   releaseBoard = () => {
     artwork?.dispose();
     readers.forEach(reader => reader.abort());
     releases?.dispose();
+    shelves?.dispose();
     stations?.dispose();
     live.dispose();
     watch.dispose();
@@ -239,7 +247,16 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
     if (!body || !current() || order.layout?.hidden.has(i)) return;
     readers.set(i, new AbortController());
     const genre = order.layout?.genres.get(i);
-    const pages = catalogPages(ref, undefined, { genre, privateCatalog: genre !== undefined || isBingeCat(ref.addon.transportUrl) });
+    const privateCatalog = genre !== undefined || isBingeCat(ref.addon.transportUrl);
+    const releaseSource = order.bound && !privateCatalog && (ref.def.type === "movie" || ref.def.type === "series");
+    const shelfPage = shelves?.observeSource(i, genre);
+    const withdrawn = new Set<string>();
+    const pages = catalogPages(ref, undefined, { genre, privateCatalog,
+      observePage: !releaseSource ? shelfPage : (rows, envelope, headers, strict, redirected) => {
+        if (!mounted()) return;
+        for (const id of retireReleases(ref.addon, ref.def.type, rows, envelope).keys()) withdrawn.add(id);
+        shelfPage?.(rows, envelope, headers, strict, redirected);
+      } });
     const mounted = () => readable() && document.getElementById("rail-body-" + i) === body &&
       !order.layout?.hidden.has(i) && order.layout?.genres.get(i) === genre && !isRailHidden(railKey(ref));
     const pending: MetaItem[] = [];
@@ -297,6 +314,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
           added.push({ card, item: items[index] });
           if (!managed) artwork?.track(card);
           releases?.track(card, items[index]);
+          shelves?.track(i, card, items[index]);
           stations?.track(card, items[index]);
         });
         painted = true;
@@ -326,8 +344,14 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         lastVisible = projected.last;
       }
       if (focused) (firstVisible ?? next ?? lastVisible ?? document.getElementById("edit-catalogs"))?.focus();
-      if (added.length) board.rendered(i, added.filter(({ card }) => !card.hidden).map(({ item }) => item));
+      if (added.length) {
+        const shown = added.filter(({ card }) => !card.hidden).map(({ item }) => item);
+        if (releaseSource && mounted())
+          rememberReleases(ref.addon, shown.filter(item => item.type === ref.def.type && !withdrawn.has(item.id)));
+        board.rendered(i, shown);
+      }
       releases?.rendered(i);
+      shelves?.rendered(i);
       stations?.rendered(i);
     }
     await advance();
@@ -345,16 +369,26 @@ const HERO_FADE_MS = 280; // cross-fade out before swapping art + overlay, then 
 
 let releaseFeatured: (() => void) | undefined;
 
+// A context-menu save needs the original provider title, even when the card has
+// a private station alias. Keep only differing originals, as with responsive artwork.
+function posterTitle(item: MetaItem) {
+  const original = item.name ?? "";
+  const title = displayText(original);
+  const raw = original === title ? "" : ` data-poster-name="${escapeHtml(JSON.stringify(original))}"`;
+  return { label: catalogueCaption(item, title), attributes: `title="${escapeHtml(title)}"${raw}` };
+}
+
 /** One featured item's billboard markup (art layer + scrim + bottom-left content block). */
 function featuredHero(item: MetaItem, bg = httpUrl(item.background) || httpUrl(item.poster)): string {
-  const name = escapeHtml(catalogueName(item));
+  const { label, attributes } = posterTitle(item);
+  const name = escapeHtml(label);
   const logo = httpUrl(item.logo);
   const href = hashFor({ name: "detail", type: item.type, id: item.id });
   const title = logo
-    ? `<img class="featured-logo" src="${escapeHtml(logo)}" alt="${name}" />`
+    ? `<h2 class="featured-logo-heading"><img class="featured-logo" src="${escapeHtml(logo)}" alt="${name}" /></h2>`
     : `<h2 class="featured-title t-hero">${name}</h2>`;
   const synopsis = item.description
-    ? `<p class="featured-synopsis">${escapeHtml(item.description)}</p>`
+    ? `<p class="featured-synopsis">${escapeHtml(displayText(item.description))}</p>`
     : "";
   return `
     <div class="featured-bg" style="background-image:${escapeHtml(cssImageURL(bg))}"></div>
@@ -363,7 +397,7 @@ function featuredHero(item: MetaItem, bg = httpUrl(item.background) || httpUrl(i
       ${title}
       ${featuredMeta(item)}
       <div class="featured-actions">
-        <a class="btn-primary" href="${escapeHtml(href)}" title="${name}"${trailerTitle(item) ? " data-trailer-title" : ""}>${icon("play")}<span>Play</span></a>
+        <a class="btn-primary" href="${escapeHtml(href)}" ${attributes}${trailerTitle(item) ? " data-trailer-title" : ""}>${icon("play")}<span>Play</span></a>
       </div>
       ${synopsis}
     </div>`;
@@ -375,9 +409,9 @@ function featuredMeta(item: MetaItem): string {
     ? `<span class="featured-rating">${icon("star")}${escapeHtml(item.imdbRating)}</span>`
     : "";
   const facts: string[] = [];
-  if (item.releaseInfo) facts.push(escapeHtml(item.releaseInfo));
-  if (item.runtime) facts.push(escapeHtml(item.runtime));
-  const genres = (item.genres ?? []).slice(0, 3).join(" · ");
+  if (item.releaseInfo) facts.push(escapeHtml(displayText(item.releaseInfo)));
+  if (item.runtime) facts.push(escapeHtml(displayText(item.runtime)));
+  const genres = (item.genres ?? []).slice(0, 3).map(displayText).join(" · ");
   if (genres) facts.push(escapeHtml(genres));
   if (!star && !facts.length) return "";
   const factSpan = facts.length ? `<span>${facts.join("  ·  ")}</span>` : "";
@@ -622,7 +656,8 @@ export function initSavedPosters(): void {
  *  `progress` fraction (0..1) is given, a thin watched-progress track is drawn under the art (used by
  *  the Continue Watching rail); omitted everywhere else, so other grids are unchanged. */
 export function posterCard(item: MetaItem, progress?: number, current = false, watched = false, resume = false, deferArt = false, card?: ContinueCard): string {
-  const name = escapeHtml(catalogueName(item));
+  const { label, attributes } = posterTitle(item);
+  const name = escapeHtml(label);
   const art = card?.art === false ? "" : browseArtwork(item.poster);
   // Keep sizing local to this render. The Library may next open on a much larger screen.
   const original = art && item.poster && art !== item.poster ? ` data-poster-original="${escapeHtml(item.poster)}"` : "";
@@ -630,7 +665,7 @@ export function posterCard(item: MetaItem, progress?: number, current = false, w
   const href = hashFor({ name: "detail", type: item.type, id: item.id });
   const inner = art
     ? `<img class="poster-art" loading="lazy" decoding="async" referrerpolicy="no-referrer"${original} ${deferArt ? "data-poster-src" : "src"}="${escapeHtml(art)}" alt="${name}" />`
-    : `<div class="poster-art poster-art-empty" aria-hidden="true">${name.slice(0, 1)}</div>`;
+    : `<div class="poster-art poster-art-empty" aria-hidden="true">${escapeHtml(displayInitial(label))}</div>`;
   const caption = card?.labels === false ? "" :
     `<span class="poster-name">${watched ? '<span role="img" aria-label="Watched">✓</span> ' : ""}${name}</span>`;
   const bar =
@@ -638,7 +673,7 @@ export function posterCard(item: MetaItem, progress?: number, current = false, w
       ? `<span class="cw-progress" aria-hidden="true"><span style="width:${Math.min(100, Math.round(progress * 100))}%"></span></span>`
       : "";
   return `
-    <a class="poster" ${card ? `aria-label="${card.spoken}"` : resume ? `aria-label="Resume ${name}"` : 'role="listitem"'}${movie}${trailerTitle(item) ? " data-trailer-title" : ""}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" title="${escapeHtml(item.name ?? "")}">
+    <a class="poster" ${card ? `aria-label="${card.spoken}"` : resume ? `aria-label="Resume ${name}"` : 'role="listitem"'}${movie}${trailerTitle(item) ? " data-trailer-title" : ""}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" ${attributes}>
       ${inner}${bar}
       <span class="poster-saved" role="img" aria-label="Saved in Library"${savedHrefs.has(href) ? "" : " hidden"}>${icon("bookmarkFill")}</span>
       ${caption}${card?.badge ?? ""}
@@ -649,14 +684,14 @@ export function posterCard(item: MetaItem, progress?: number, current = false, w
  *  is a SIBLING of the card anchor (not nested) so clicking it removes rather than navigating. */
 export function removableCard(item: MetaItem, kind: "cw" | "lib" | "watchlist", label: string, progress?: number, card?: ContinueCard): string {
   const resume = kind === "cw" && (item.type === "movie" || item.type === "series");
-  const details = resume && card?.action !== "details" ? `<a class="card-details" href="${escapeHtml(hashFor({ name: "detail", type: item.type, id: item.id }))}" aria-label="Details for ${escapeHtml(item.name ?? "")}">Details</a>` : "";
-  return `<div class="card-wrap"${card ? ' data-cw-card' : ""}${resume || card ? ' role="listitem"' : ""}>${posterCard(item, progress, false, false, resume, false, card)}${details}<button class="card-remove" type="button" data-action="remove-saved" data-id="${escapeHtml(item.id)}" data-type="${escapeHtml(item.type ?? "")}" data-kind="${kind}" aria-label="${escapeHtml(label)}">×</button></div>`;
+  const details = resume && card?.action !== "details" ? `<a class="card-details" href="${escapeHtml(hashFor({ name: "detail", type: item.type, id: item.id }))}" aria-label="Details for ${escapeHtml(catalogueName(item))}">Details</a>` : "";
+  return `<div class="card-wrap"${card ? ' data-cw-card' : ""}${resume || card ? ' role="listitem"' : ""}>${posterCard(item, progress, false, false, resume, false, card)}${details}<button class="card-remove" type="button" data-action="remove-saved" data-id="${escapeHtml(item.id)}" data-type="${escapeHtml(item.type ?? "")}" data-kind="${kind}" aria-label="${escapeHtml(displayText(label))}">×</button></div>`;
 }
 
 const RAIL_TYPE_LABEL: Record<string, string> = { movie: "Movies", series: "Series", channel: "Channels", tv: "TV" };
 
 function railTitle(ref: CatalogRef): string {
-  const base = ref.def.name?.trim() || ref.def.id?.trim() || "Catalog";
+  const base = ref.def.name ? catalogueLabel(ref.def.name, "Catalog") : ref.def.id?.trim() || "Catalog";
   // Qualify with the content type so Cinemeta's duplicate "Popular"/"Featured" movie + series catalogs
   // are distinguishable ("Popular Movies" vs "Popular Series") instead of two identical rail titles.
   const typeLabel = RAIL_TYPE_LABEL[ref.def.type] ?? "";

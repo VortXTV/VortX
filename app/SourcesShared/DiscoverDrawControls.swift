@@ -127,6 +127,7 @@ struct DiscoverFilterEditor<Classic: View>: View {
     @State private var name = ""
     @State private var message: LocalizedStringKey?
     @State private var deleting: DiscoverDraws.Saved?
+    @State private var editing: DiscoverDraws.Saved?
     @Environment(\.dismiss) private var dismiss
 
     init(draft: DiscoverDrawSession.Editor, draws: DiscoverDrawSession,
@@ -148,7 +149,10 @@ struct DiscoverFilterEditor<Classic: View>: View {
                     }
                     ScrollView {
                         VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                            if let owner = draft.owner { savedDraws(owner) }
+                            if let owner = draft.owner {
+                                savedDraws(owner)
+                                DiscoverTasteFields(fields: $fields, owner: owner)
+                            }
                             termFields
                             statusFields
                             classic($filters)
@@ -200,7 +204,7 @@ struct DiscoverFilterEditor<Classic: View>: View {
 
     private var termFields: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text("Title, description and genres").font(Theme.Typography.cardTitle)
+            Text("Title, description, genres and keywords").font(Theme.Typography.cardTitle)
             hint("Separate phrases with commas. Searches only the loaded catalog.")
             field("All terms", text: $fields.all)
             field("Any of these terms", text: $fields.any)
@@ -243,14 +247,22 @@ struct DiscoverFilterEditor<Classic: View>: View {
 
     private func statusChip(_ label: LocalizedStringKey, _ status: DiscoverTerms.Status) -> some View {
         let selected = fields.status == status
-        return Button(label) { fields.stage = nil; fields.status = selected ? nil : status }
+        return Button(label) {
+                fields.stage = nil
+                if fields.taste.kind == .movie { fields.taste.kind = nil }
+                fields.status = selected ? nil : status
+            }
             .buttonStyle(ChipButtonStyle(selected: selected))
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func stageChip(_ label: LocalizedStringKey, _ stage: DiscoverTerms.Stage) -> some View {
         let selected = fields.stage == stage
-        return Button(label) { fields.status = nil; fields.stage = selected ? nil : stage }
+        return Button(label) {
+                fields.status = nil
+                if fields.taste.kind == .series { fields.taste.kind = nil }
+                fields.stage = selected ? nil : stage
+            }
             .buttonStyle(ChipButtonStyle(selected: selected))
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -287,10 +299,21 @@ struct DiscoverFilterEditor<Classic: View>: View {
                             guard DiscoverDraws.local.read(for: owner).contains(item) else { return }
                             draws.apply(item.restored, from: draft)
                         } label: {
-                            Label { Text(verbatim: item.name).lineLimit(2) } icon: { Image(systemName: "line.3.horizontal.decrease.circle") }
+                            Label { Text(verbatim: item.name).lineLimit(2) } icon: { Image(systemName: item.onHome ? "house.fill" : "line.3.horizontal.decrease.circle") }
                         }
                         .buttonStyle(ChipButtonStyle())
                         Spacer(minLength: 0)
+                        Button {
+                            guard draws.accepts(draft), DiscoverDraws.local.read(for: owner).contains(item) else { return }
+                            editing = item
+                            name = item.name
+                            filters = item.query.filters
+                            fields = DiscoverTermInput(item.query.terms)
+                            message = nil
+                        } label: { Image(systemName: "pencil").frame(minWidth: 24, minHeight: 24) }
+                            .buttonStyle(ChipButtonStyle(selected: editing?.id == item.id))
+                            .accessibilityLabel("Edit saved filters")
+                            .accessibilityValue(Text(verbatim: item.name))
                         Button { deleting = item } label: { Image(systemName: "trash").frame(minWidth: 24, minHeight: 24) }
                             .buttonStyle(ChipButtonStyle())
                             .accessibilityLabel("Delete saved filters")
@@ -302,25 +325,50 @@ struct DiscoverFilterEditor<Classic: View>: View {
     }
 
     private func saveControls(_ owner: RecommendationFeedback.Viewer) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+        let full = editing == nil && saved.count >= DiscoverDraws.limit
+        let invalid = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || fields.validated == nil
+            || (!filters.isActive && fields.validated == DiscoverTerms()) || full
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             field("Filter set name", text: $name)
-            Button {
-                guard let terms = fields.validated, draws.accepts(draft) else { return }
-                let query = DiscoverQuery(filters: filters, terms: terms)
-                guard DiscoverDraws.local.save(name, query: query, for: owner, replacing: saved) else {
-                    message = "Couldn’t save. Choose a unique short name without links and check your filters."
-                    return
+            if let editing {
+                Button { save(owner, home: editing.onHome) } label: {
+                    Label("Update saved filters", systemImage: "checkmark")
                 }
-                name = ""
-                saved = DiscoverDraws.local.read(for: owner)
-                message = "Saved on this device."
-            } label: { Label("Save filters", systemImage: "bookmark") }
-            .buttonStyle(ChipButtonStyle())
-            .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || fields.validated == nil
-                      || (!filters.isActive && fields.validated == DiscoverTerms()) || saved.count >= DiscoverDraws.limit)
-            if saved.count >= DiscoverDraws.limit { hint("Delete a saved set before adding another.") }
+                .buttonStyle(ChipButtonStyle(selected: true))
+                .disabled(invalid)
+                Button("Save as a new set") { self.editing = nil; name = ""; message = nil }
+                    .buttonStyle(ChipButtonStyle())
+            } else {
+                Button { save(owner, home: false) } label: { Label("Save filters", systemImage: "bookmark") }
+                    .buttonStyle(ChipButtonStyle())
+                    .disabled(invalid)
+                Button { save(owner, home: true) } label: { Label("Save to Home", systemImage: "house") }
+                    .buttonStyle(ChipButtonStyle())
+                    .disabled(invalid)
+            }
+            hint("Home uses these filters across visible public catalogues on this device. Shelves update as titles load. Arrange them in Home layout.")
+            if full { hint("Delete a saved set before adding another.") }
             if let message { hint(message) }
         }
+    }
+
+    private func save(_ owner: RecommendationFeedback.Viewer, home: Bool) {
+        guard let terms = fields.validated, draws.accepts(draft) else { return }
+        let query = DiscoverQuery(filters: filters, terms: terms)
+        let stored: Bool
+        if let editing {
+            stored = DiscoverDraws.local.update(editing, name: name, query: query, for: owner, replacing: saved)
+        } else {
+            stored = DiscoverDraws.local.save(name, query: query, home: home, for: owner, replacing: saved)
+        }
+        guard stored else {
+            message = "Couldn’t save. Choose a unique short name without links and check your filters."
+            return
+        }
+        name = ""
+        editing = nil
+        saved = DiscoverDraws.local.read(for: owner)
+        message = home ? "Home shelf saved on this device." : "Saved on this device."
     }
 
     private func remove(_ item: DiscoverDraws.Saved) {
@@ -329,6 +377,7 @@ struct DiscoverFilterEditor<Classic: View>: View {
             message = "Couldn’t delete these filters. Reopen Filters and try again."
             return
         }
+        if editing?.id == item.id { editing = nil; name = "" }
         saved = DiscoverDraws.local.read(for: owner)
         message = nil
     }

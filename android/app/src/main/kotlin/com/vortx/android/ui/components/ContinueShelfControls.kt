@@ -56,6 +56,7 @@ import com.vortx.android.model.Catalog
 import com.vortx.android.model.FinishTime
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.library.FinishWithin
 import com.vortx.android.ui.library.finishLabel
 import com.vortx.android.ui.theme.VortXShapes
@@ -336,7 +337,7 @@ internal fun continueCard(item: MetaItem, tv: Boolean): ContinueCard? {
     val status = if (item.preferredEpisode?.upNext == true) stringResource(R.string.cw_up_next) else item.resumeLabel
     val progress = item.progress?.takeIf { it in 0f..1f }?.let { stringResource(R.string.cw_progress, (it * 100).toInt()) }
     val message = notes.joinToString(" · ").ifBlank { null }
-    val label = listOfNotNull(item.name, item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item),
+    val label = listOfNotNull(item.name.displayLabel(), item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item)?.displayLabel(),
         status, progress, message, continueActionLabel(options.action(tv))).joinToString(". ")
     return ContinueCard(options, status.takeIf { options.badge }, message, label)
 }

@@ -241,6 +241,11 @@ struct HomeCatalogueRows<Content: View>: View {
                             watchRequest: watchRequest, filtered: releasePages, onOpen: onRelease)
                 .id(original.id).id(original.key).id(store.releaseRevision)
         }
+        if let original {
+            DiscoverHomeShelves(owner: original, isActive: isActive, history: watchHistory,
+                                request: watchRequest, onOpen: onRelease)
+                .id(original.id).id(original.key)
+        }
         ForEach(presentation.groups) { group in
             if let title = presentation.folders[group.id], let original {
                 folder(group, title: title, covers: cards.covers[group.id] ?? [],

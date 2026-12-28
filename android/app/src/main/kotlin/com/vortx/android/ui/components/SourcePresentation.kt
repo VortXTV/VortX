@@ -1,8 +1,12 @@
 package com.vortx.android.ui.components
 
+import com.vortx.android.ui.displayLabel
+import com.vortx.android.ui.forSpeech
+
 /** Preserve add-on-authored text; parsed badges are supplementary, not a replacement formatter. */
 internal fun sourceAuthoredText(title: String, description: String?): String =
-    listOfNotNull(title, description).filter { it.isNotBlank() }.distinct().joinToString("\n")
+    listOfNotNull(title, description).map { it.displayLabel(multiline = true) }
+        .filter { it.isNotBlank() }.distinct().joinToString("\n")
 
 // Preserve the visible provider text. Only the independently checked fact should be spoken.
 private val authoredSwarm = Regex(
@@ -16,4 +20,5 @@ private val authoredSwarm = Regex(
  * says "Dolby Vision" and "18.4 gigabytes" instead of the pill text. Blank parts are left out.
  */
 internal fun sourceRowSpokenLabel(addon: String, text: String, spokenFacts: String?): String =
-    listOf("$addon source", authoredSwarm.replace(text, " ").trim(), spokenFacts.orEmpty()).filter { it.isNotBlank() }.joinToString(", ")
+    listOf(addon.displayLabel().forSpeech() + " source", authoredSwarm.replace(text.forSpeech(), " ").trim(),
+        spokenFacts.orEmpty().displayLabel().forSpeech()).filter { it.isNotBlank() }.joinToString(", ")

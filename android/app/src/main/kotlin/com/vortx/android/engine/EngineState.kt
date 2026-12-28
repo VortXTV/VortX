@@ -74,6 +74,10 @@ internal object EngineState {
     fun parseCatalogs(json: String, titleMap: Map<String, String> = emptyMap()): List<Catalog> =
         parseCatalogs(json, titleMap, discover = false)
 
+    internal fun parseHomeCatalogs(
+        json: String, limits: Map<String, GroupPreview>, titles: Map<String, String> = emptyMap(),
+    ) = parseCatalogs(json, titles, discover = false, homeLimits = limits)
+
     internal fun parseDiscoverCatalogs(json: String, catalogue: GroupPreview? = null): List<Catalog> =
         parseCatalogs(json, emptyMap(), discover = true, catalogue = catalogue)
 
@@ -82,6 +86,7 @@ internal object EngineState {
 
     private fun parseCatalogs(
         json: String, titleMap: Map<String, String>, discover: Boolean, catalogue: GroupPreview? = null, search: Boolean = false,
+        homeLimits: Map<String, GroupPreview>? = null,
     ): List<Catalog> {
         val root = json.toJsonObjectOrNull() ?: return emptyList()
         val catalogs = root.optJSONArray("catalogs") ?: return emptyList()
@@ -113,12 +118,14 @@ internal object EngineState {
                 // travel separately through Search, Discover and other presentation caches.
                 val source = if (rowType?.let(LiveTypes::contains) == true) null
                     else page.optJSONObject("request")?.optStringOrNull("base")?.let(::guideDigest)
+                // A Home page can narrow its own titles only. Unknown sources cannot seed a public shelf.
+                val limits = if (homeLimits == null) catalogue else homeLimits[rowId] ?: GroupPreview(null, null, sensitive = true)
                 for (metaIdx in 0 until content.length()) {
                     val raw = content.optJSONObject(metaIdx) ?: continue
                     // Only Discover needs a veto for a live card. On the board a station
                     // has no film limits and must retain its ordinary guide identity.
                     val evidence = if (!discover && LiveTypes.contains(raw.optString("type"))) null
-                        else GroupPreview.from(raw).withinCatalogue(catalogue)
+                        else GroupPreview.from(raw).withinCatalogue(limits)
                     val item = parseMetaPreview(raw, evidence, discover, source)
                     if (search) {
                         if (SearchTitleFacts.visible(raw)) {
@@ -982,7 +989,7 @@ internal object EngineState {
         poster = obj.optStringOrNull("poster"),
         year = obj.optStringOrNull("releaseInfo"),
         previewRelease = obj.previewRelease(),
-        discoverFacts = if (discover) com.vortx.android.model.DiscoverFacts.read(obj) else null,
+        discoverFacts = if (discover) groupPreview?.shelfFacts ?: com.vortx.android.model.DiscoverFacts.read(obj) else null,
         description = obj.optStringOrNull("description"),
         posterShape = obj.optStringOrNull("posterShape"),
         logo = obj.optStringOrNull("logo"),

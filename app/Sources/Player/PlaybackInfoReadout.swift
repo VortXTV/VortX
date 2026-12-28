@@ -9,9 +9,9 @@ extension PlaybackInfo {
                                       installation: String? = nil, profile: String = "") -> [(String, String)] {
         var rows: [(String, String)] = []
         func add(_ key: String, _ name: String?, _ description: String? = nil) {
-            guard let line = SourcePresentationPolicy.playerText(name: name, description: description,
+            guard let line = AddonSourceDisplay.lines(name: name, description: description,
                 filename: nil).first(where: { !$0.contains("/") && !$0.contains("\\") }) else { return }
-            rows.append((key, String(line.prefix(128))))
+            rows.append((key, AddonDisplayText.isolate(String(line.withoutDisplayIsolates.prefix(128)))))
         }
         add("Now playing", title)
         // Match the Sources panel, including the viewer-scoped installation and

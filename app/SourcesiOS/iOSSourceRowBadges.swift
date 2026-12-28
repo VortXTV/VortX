@@ -54,7 +54,10 @@ struct iOSSourceRowBadges: View {
                 // Skip the add-on badge when it only repeats the resolution: some add-on configs are
                 // literally named "1080p" / "4K", which rendered as a second quality pill next to the
                 // one above (the reported double tag). Real add-on names still show.
-                if facts.quality?.uppercased() != addon.uppercased() { SourceRowBadge(text: addon.uppercased()) }
+                let label = addon.addonDisplayText
+                if facts.quality?.uppercased() != label.uppercased() {
+                    SourceRowBadge(text: label.uppercased(), spoken: label)
+                }
                 if stream.isTorrent { SourceRowBadge(text: "TORRENT") }
                 // Cache chip: instant from the user's debrid account (coordinator-confirmed raw torrent)
                 // OR the add-on already advertises the source as cached. Never on the viewer's own server.

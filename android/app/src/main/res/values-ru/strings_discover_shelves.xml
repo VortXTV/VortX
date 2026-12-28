@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="discover_home_title">Полки из раздела «Обзор»</string>
+    <string name="discover_home_hint">На полках появляются подходящие фильмы и сериалы из видимых каталогов на главной. Пустые полки сохраняются. При удалении полки фильтры остаются в разделе «Обзор».</string>
+    <string name="discover_home_empty">Сохраните фильтры в разделе «Обзор», чтобы добавить полку. Она обновляется вместе с видимыми каталогами на главной.</string>
+    <string name="discover_home_add">Добавить на главную</string>
+    <string name="discover_home_remove">Убрать с главной</string>
+    <string name="discover_show_home">Показывать на главной</string>
+    <string name="discover_shortcuts">Быстрые фильтры</string>
+    <string name="discover_shortcuts_hint">Выберите вариант и измените фильтры. Быстрые фильтры работают без интернета и сохраняют текущий каталог.</string>
+    <string name="discover_shortcut_light">Лёгкий фильм</string>
+    <string name="discover_shortcut_finished">Завершённые сериалы</string>
+    <string name="discover_shortcut_anime">Аниме с высоким рейтингом</string>
+    <string name="discover_shortcut_anthology">Напряжённая антология</string>
+    <string name="discover_kind">Тип и рейтинг</string>
+    <string name="discover_acclaimed">С высоким рейтингом</string>
+    <string name="discover_acclaimed_hint">Рейтинг IMDb от 7,5 и не менее 1 000 голосов.</string>
+    <string name="discover_mood">Настроение</string>
+    <string name="discover_mood_upbeat">Весёлое</string>
+    <string name="discover_mood_tense">Напряжённое</string>
+    <string name="discover_mood_imaginative">Фантастическое</string>
+    <string name="discover_mood_heartfelt">Душевное</string>
+    <string name="discover_taste">Что нравится и не нравится</string>
+    <string name="discover_taste_hint">Выберите один раз, чтобы включить, дважды — исключить, ещё раз — сбросить. Должен совпасть хотя бы один любимый жанр. Любой исключённый жанр скрывает название.</string>
+    <string name="discover_taste_like">Включить «%1$s»</string>
+    <string name="discover_taste_avoid">Исключить «%1$s»</string>
+    <string name="discover_taste_edit">Жанры и эпохи</string>
+    <string name="discover_use_interests">Мои жанры и эпохи</string>
+    <string name="discover_anthology">Антология</string>
+    <string name="discover_why">Почему эти фильмы и сериалы?</string>
+    <string name="discover_why_mood">Жанр подходит под выбранное настроение</string>
+    <string name="discover_why_genre">Жанры соответствуют вашим фильтрам</string>
+    <string name="discover_why_year">Год соответствует вашему выбору</string>
+    <string name="discover_why_words">Соответствует фильтрам слов</string>
+    <string name="discover_why_votes">Набрано достаточно голосов</string>
+    <string name="discover_why_status">Подходит по статусу сериала</string>
+    <string name="discover_why_stage">Подходит по этапу выхода</string>
+    <string name="discover_why_runtime">Подходит по длительности</string>
+    <string name="discover_why_seasons">Подходит по числу сезонов</string>
+    <string name="discover_why_rating">Подходит по возрастной категории</string>
+    <string name="discover_share_title">Предпросмотр отправки</string>
+    <string name="discover_share_hint">Будут отправлены только указанные ниже типы и идентификаторы IMDb. Выберите приложение для продолжения.</string>
+    <string name="discover_share_empty">В результатах нет подходящих общедоступных идентификаторов IMDb.</string>
+    <string name="discover_share_open">Выбрать приложение</string>
+    <string name="discover_share_failed">На этом устройстве нет приложения для отправки.</string>
+    <string name="discover_share_private">Предпросмотр доступен только для общедоступных каталогов.</string>
+</resources>

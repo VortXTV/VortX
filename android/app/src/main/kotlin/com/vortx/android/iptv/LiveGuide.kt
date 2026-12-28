@@ -1,6 +1,7 @@
 package com.vortx.android.iptv
 
 import com.vortx.android.engine.ArchiveReplayPolicy
+import com.vortx.android.home.releaseAllowed
 import com.vortx.android.model.Catalog
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -65,6 +66,7 @@ data class LiveGuideProgramme(
     internal val recordingDenied: Boolean = false,
     // Proof covers the complete provider record, including fields the display does not render.
     internal val repeatProof: String? = null,
+    internal val releaseKey: String? = null,
 ) {
     fun isOn(nowMs: Long): Boolean = nowMs in startMs until endMs
 }
@@ -183,6 +185,10 @@ object LiveGuidePolicy {
         // The grid uses exact times but saved reminders use rounded seconds, even without event IDs.
         val slots = dated.groupingBy { LiveReminderPolicy.seconds(it.second) }.eachCount()
         val ends = dated.map { it.second }.distinct().zipWithNext().toMap()
+        // A sub-millisecond clock must not acquire an exact Calendar boundary through truncation.
+        val exact = if (attributed && station != null) dated.filter { (row, _) ->
+            exactProgrammeTime(row.opt("released") as? String)
+        }.mapTo(hashSetOf()) { it.second } else emptySet()
         return dated.mapIndexed { index, (video, start) ->
             val title = (video.opt("title") as? String).orEmpty().ifBlank { (video.opt("name") as? String).orEmpty() }.trim()
             val event = providerId(video)
@@ -199,6 +205,8 @@ object LiveGuidePolicy {
                 repeatProof = if (ambiguous && event != null && event in repeated && attributed && station != null)
                     guideDigest(video.toString()) else null,
                 guideTeams = guideTeamLabels(video), guideLeague = guideLeagueLabel(video),
+                releaseKey = if (occurrence != null && start in exact && ends[start] in exact)
+                    video.releaseProgrammeKey() else null,
                 recordingSeries = LiveRecordRights.identity(video, "seriesId"),
                 recordingEpisode = LiveRecordRights.identity(video, "episodeId"),
                 recordingRerun = LiveRecordRights.rerun(video), recordingDenied = !LiveRecordRights.permits(video),
@@ -385,13 +393,17 @@ class LiveGuideLoader(
     private val optedOut = HashSet<String>()
     private val permits = Semaphore(MAX_CONCURRENT)
     private var retired = false
+    internal var releaseSink: ((LiveGuideChannel, List<LiveGuideProgramme>?) -> Unit)? = null
 
     @Synchronized
     fun request(channel: LiveGuideChannel, nowMs: Long = clock(), stillListed: () -> Boolean = { true }) {
         if (!admitted() || !stillListed()) return
         val key = channel.stationKey
         if (key in optedOut) return
-        if (channel.scheduleDisabled) return disable(key)
+        if (channel.scheduleDisabled) {
+            releaseSink?.invoke(channel, null)
+            return disable(key)
+        }
         val previous = attempts[key]
         if (previous != null) {
             val interval = if (previous.failed) RETRY_AFTER_MS else FRESH_FOR_MS
@@ -406,6 +418,7 @@ class LiveGuideLoader(
             }
         }
         if (!pending.add(key)) return
+        releaseSink?.invoke(channel, null)
         val retained = if (previous != null && nowMs >= previous.at) unexpired(key, nowMs) else null
         _schedules.update { it + (key to (retained ?: Schedule.Loading)) }
         scope.launch {
@@ -518,6 +531,7 @@ class LiveGuideLoader(
         // Only a fresh schedule can move a reminder. Retained rows are for display.
         if (fresh != null && fresh.programmes.none { it.displayOnly }) onLoaded(channel, fresh.programmes)
         if (!admitted(key, stillListed)) return
+        releaseSink?.invoke(channel, fresh?.programmes)
         val visible = fresh ?: unexpired(key, finished) ?: Schedule.Unavailable
         attempts[key] = Attempt(finished, failed = fresh == null,
             past = if (visible == Schedule.Unavailable) history(schedule, finished) else null)
@@ -541,7 +555,8 @@ class LiveGuideLoader(
     internal fun schedule(channel: LiveGuideChannel, response: IPTVHttp.Response): Schedule? {
         if (channel.scheduleDisabled) return null
         if (!response.isSuccess) return Schedule.Unavailable
-        val meta = runCatching { JSONObject(response.body).optJSONObject("meta") }.getOrNull() ?: return Schedule.Unavailable
+        val envelope = runCatching { JSONObject(response.body) }.getOrNull() ?: return Schedule.Unavailable
+        val meta = envelope.optJSONObject("meta") ?: return Schedule.Unavailable
         // Keep older guides and redirects visible without granting reminder or restart actions.
         if ((meta.has("id") && meta.opt("id") != channel.id) ||
             (meta.has("type") && meta.opt("type") != channel.type)) return Schedule.Unavailable
@@ -553,7 +568,10 @@ class LiveGuideLoader(
         if (programmes.isEmpty()) return Schedule.Unavailable
         val mayRecord = attributed && !response.recordingDenied && LiveRecordRights.permitsEnvelope(response.body) &&
             LiveRecordRights.permits(meta)
-        return Schedule.Loaded(if (mayRecord) programmes else programmes.map { it.copy(recordingDenied = true) })
+        val mayLink = attributed && envelope.releaseAllowed(onDemand = false) && meta.releaseAllowed(onDemand = false)
+        return Schedule.Loaded(if (mayRecord && mayLink) programmes else programmes.map {
+            it.copy(recordingDenied = it.recordingDenied || !mayRecord, releaseKey = it.releaseKey.takeIf { mayLink })
+        })
     }
 
     private companion object {

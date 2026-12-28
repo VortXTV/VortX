@@ -10,23 +10,35 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -36,13 +48,20 @@ import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
+import com.vortx.android.R
 import com.vortx.android.engine.AddonHealth
 import com.vortx.android.engine.AddonHealthStore
 import com.vortx.android.model.InstalledAddon
 import com.vortx.android.model.StoreAddon
 import com.vortx.android.ui.components.qrBitmap
+import com.vortx.android.ui.displayLabel
+import com.vortx.android.ui.isAddonWebPage
+import com.vortx.android.ui.safeAddonName
+import com.vortx.android.ui.screens.AddonBrowserButton
 import com.vortx.android.ui.screens.AddonHealthIndicator
 import com.vortx.android.ui.screens.AddonPairingSession
+import com.vortx.android.ui.screens.openAddonPage
+import com.vortx.android.ui.storeRowKey
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
@@ -61,12 +80,15 @@ internal fun TvAddonPairingScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val back = remember { FocusRequester() }
+    LaunchedEffect(Unit) { back.requestFocus() }
     Column(modifier = modifier.fillMaxSize().padding(TvDimens.edge)) {
-        TvAddonActionButton(label = "Back", onClick = onBack, modifier = Modifier.width(180.dp))
+        TvAddonActionButton(label = stringResource(R.string.addon_back), onClick = onBack, modifier = Modifier.focusRequester(back).width(180.dp))
         Spacer(Modifier.size(VortXTheme.spacing.md))
         AddonPairingSession(
             viewModel = viewModel,
             viewerToken = viewerToken,
+            tv = true,
             modifier = Modifier.fillMaxWidth().weight(1f),
         )
     }
@@ -88,15 +110,21 @@ internal fun TvAddonStoreScreen(
     val installing by viewModel.installing.collectAsStateWithLifecycle()
     val health by viewModel.health.collectAsStateWithLifecycle()
 
+    val back = remember { FocusRequester() }
+    val stateList = rememberLazyListState()
+    LaunchedEffect(Unit) {
+        if (stateList.firstVisibleItemIndex == 0) runCatching { back.requestFocus() }
+    }
     LazyColumn(
+        state = stateList,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(TvDimens.edge),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
     ) {
-        item { TvAddonActionButton(label = "Back", onClick = onBack, modifier = Modifier.width(180.dp)) }
+        item { TvAddonActionButton(label = stringResource(R.string.addon_back), onClick = onBack, modifier = Modifier.focusRequester(back).width(180.dp)) }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
-                Text("Discover add-ons", style = VortXTheme.type.screenTitle)
+                Text(stringResource(R.string.addon_discover), style = VortXTheme.type.screenTitle, modifier = Modifier.semantics { heading() })
                 Text(
                     if (viewer?.canEdit != true) "Browse community add-ons and their current status."
                     else "Browse the community add-on collection and install with one click. Each shows whether it " +
@@ -116,7 +144,7 @@ internal fun TvAddonStoreScreen(
                 if (filtered.isEmpty()) {
                     item { Text("No add-ons available.", style = VortXTheme.type.body) }
                 } else {
-                    items(filtered, key = { it.transportUrl }) { addon ->
+                    items(filtered, key = { storeRowKey(it.transportUrl) }) { addon ->
                         TvStoreRow(
                             addon = addon,
                             health = health[AddonHealthStore.normalizeUrl(addon.transportUrl)] ?: AddonHealth.Unknown,
@@ -146,6 +174,7 @@ private fun TvStoreRow(
 ) {
     val colors = VortXTheme.colors
     val fill = colors.glassFill(VortXGlass.sourceFillAlpha)
+    val name = safeAddonName(addon.name, addon.transportUrl) ?: stringResource(R.string.addon_unnamed)
     Surface(
         enabled = onInstall != null && !isInstalled && !isInstalling,
         onClick = { if (!isInstalled && !isInstalling) onInstall?.invoke() },
@@ -158,7 +187,7 @@ private fun TvStoreRow(
             focusedContentColor = colors.textPrimary,
             disabledContainerColor = colors.control,
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = if (VortXTheme.reducedMotion) 1f else 1.02f),
         border = ClickableSurfaceDefaults.border(
             border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(.28f)), shape = VortXShapes.control),
             focusedBorder = Border(border = BorderStroke(2.dp, colors.accentBright), shape = VortXShapes.control),
@@ -169,10 +198,10 @@ private fun TvStoreRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
-                Text(addon.name, style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(name, style = VortXTheme.type.cardTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (addon.summary.isNotBlank()) {
                     Text(
-                        addon.summary,
+                        addon.summary.displayLabel(multiline = true),
                         style = VortXTheme.type.label.copy(color = colors.textSecondary),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -183,12 +212,12 @@ private fun TvStoreRow(
             Spacer(Modifier.width(VortXTheme.spacing.md))
             Text(
                 when {
-                    isInstalled -> "Installed"
+                    isInstalled -> stringResource(R.string.addon_pairing_installed)
                     onInstall == null -> ""
-                    isInstalling -> "Installing…"
-                    else -> "Install"
+                    isInstalling -> stringResource(R.string.addon_installing)
+                    else -> stringResource(R.string.addon_install)
                 },
-                style = VortXTheme.type.label.copy(color = if (isInstalled) colors.accentBright else colors.accent),
+                style = VortXTheme.type.label.copy(color = colors.textPrimary),
             )
         }
     }
@@ -197,21 +226,26 @@ private fun TvStoreRow(
 /// Configure an add-on on TV (Apple `ConfigureAddonView` tvOS): a full-screen QR of the add-on's
 /// configuration page to finish on a phone, then paste the configured link back into Install by URL.
 @Composable
-internal fun TvAddonConfigureDialog(addon: InstalledAddon, onDismiss: () -> Unit) {
+internal fun TvAddonConfigureDialog(
+    addon: InstalledAddon, onDismiss: () -> Unit, withConfiguration: (() -> Boolean) -> Boolean,
+) {
     val colors = VortXTheme.colors
-    val url = addon.configureUrl
+    val context = LocalContext.current
+    val url = addon.configureUrl?.takeIf(::isAddonWebPage)
+    val name = safeAddonName(addon.name, addon.transportUrl) ?: stringResource(R.string.addon_unnamed)
     val bitmap: Bitmap? = remember(url) { url?.let { qrBitmap(it) } }
     Dialog(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .clip(RoundedCornerShape(20.dp))
                 .background(colors.control)
-                .padding(VortXTheme.spacing.xl),
+                .verticalScroll(rememberScrollState())
+                .padding(VortXTheme.spacing.lg),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
-            Text("Configure", style = VortXTheme.type.sectionTitle)
-            Text(addon.name, style = VortXTheme.type.body.copy(color = colors.textSecondary))
+            Text(stringResource(R.string.addon_configure), style = VortXTheme.type.sectionTitle, modifier = Modifier.semantics { heading() })
+            Text(name, style = VortXTheme.type.body.copy(color = colors.textSecondary), maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (bitmap != null) {
                 Box(
                     modifier = Modifier
@@ -221,19 +255,23 @@ internal fun TvAddonConfigureDialog(addon: InstalledAddon, onDismiss: () -> Unit
                 ) {
                     Image(
                         bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "Configuration QR code",
-                        modifier = Modifier.size(280.dp),
+                        contentDescription = stringResource(R.string.addon_configuration_qr),
+                        modifier = Modifier.widthIn(max = 220.dp).aspectRatio(1f),
                     )
                 }
+            } else Text(stringResource(R.string.addon_qr_unavailable), style = VortXTheme.type.body)
+            if (url != null) {
+                AddonBrowserButton(stringResource(R.string.addon_open_configuration), tv = true) {
+                    withConfiguration { openAddonPage(context, url) }
+                }
+                Text(
+                    stringResource(R.string.addon_configuration_help),
+                    style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.width(360.dp),
+                )
             }
-            Text(
-                "Scan with your phone to open this add-on's settings, then paste the configured add-on link " +
-                    "back into Install an add-on.",
-                style = VortXTheme.type.label.copy(color = colors.textSecondary),
-                textAlign = TextAlign.Center,
-                modifier = Modifier.width(360.dp),
-            )
-            TvAddonActionButton(label = "Done", onClick = onDismiss, modifier = Modifier.width(200.dp))
+            TvAddonActionButton(label = stringResource(R.string.addon_action_done), onClick = onDismiss, modifier = Modifier.width(200.dp))
         }
     }
 }
@@ -255,7 +293,7 @@ internal fun TvAddonActionButton(label: String, onClick: () -> Unit, modifier: M
             focusedContentColor = colors.textPrimary,
             disabledContainerColor = colors.control,
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = if (VortXTheme.reducedMotion) 1f else 1.03f),
         border = ClickableSurfaceDefaults.border(
             border = Border(BorderStroke(1.dp, VortXGlass.highlightBrush(.28f)), shape = VortXShapes.control),
             focusedBorder = Border(border = BorderStroke(2.dp, colors.accentBright), shape = VortXShapes.control),
@@ -265,7 +303,7 @@ internal fun TvAddonActionButton(label: String, onClick: () -> Unit, modifier: M
             label,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
             style = VortXTheme.type.body,
-            maxLines = 1,
+            maxLines = 3,
             overflow = TextOverflow.Ellipsis,
         )
     }

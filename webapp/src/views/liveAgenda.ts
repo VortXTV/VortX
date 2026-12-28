@@ -1,6 +1,6 @@
 import { escapeHtml as html } from "../lib/dom";
 import { guideText, isOn, type LiveGuideChannel } from "../lib/liveGuide";
-import { agendaDay, agendaEvents, type AgendaEvent, type AgendaMemory, type AgendaStation, type Broadcast } from "../lib/liveAgenda";
+import { agendaDay, agendaEvents, displayEvent, type AgendaEvent, type AgendaMemory, type AgendaStation, type Broadcast } from "../lib/liveAgenda";
 
 const PAGE = 20;
 const date = (ms: number) => new Date(ms).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short", year: "numeric" });
@@ -137,7 +137,7 @@ export class LiveAgenda {
     const follows = event.labels.map((label, i) => {
       const pinned = this.memory.follows.has(label.key);
       const kind = label.kind === "team" ? "Team" : "League";
-      const name = (pinned ? "Unfollow " : "Follow ") + label.name;
+      const name = (pinned ? "Unfollow " : "Follow ") + displayEvent(label.name);
       return button("follow", name + " · " + kind + (label.fromTitle ? " text from title" : ""),
         'data-index="' + i + '" aria-pressed="' + pinned + '"' + (this.memory.editable ? "" : " disabled"));
     }).join("");
@@ -149,7 +149,7 @@ export class LiveAgenda {
     const start = this.broadcastPage * PAGE;
     const info = (row: Broadcast) => this.fresh(row, now) ? status(row, now) : "Listing unavailable · Check the TV guide";
     const choices = others.slice(start, start + PAGE).map(row => channel(row.station, this.live(row, now), info(row))).join("");
-    return '<h2>' + html(event.title) + '</h2><p>' + html(date(first.start) + " · " + time(first.start)) + '</p>' +
+    return '<h2>' + html(displayEvent(event.title)) + '</h2><p>' + html(date(first.start) + " · " + time(first.start)) + '</p>' +
       '<div class="live-guide-bar">' + follows + '</div><h3>Channels</h3>' +
       (correction ? (saved?.playable() ? channel(saved, this.canOpen(event, saved, now), "Your choice" + (own ? " · " + info(own) : "")) : '<p>Saved channel unavailable.</p>') +
         button("remove", "Clear channel correction") : "") +
@@ -217,7 +217,7 @@ export class LiveAgenda {
         const info = statusRow ? status(statusRow, now) : "Check the TV guide";
         return '<button type="button" class="live-match" data-action="live-agenda-event" data-index="' + key + '">' +
           '<span>' + (this.pinned(row) ? "Pinned · " : "") + html(when + " · " + info) + '</span>' +
-          '<strong>' + html(title) + '</strong><span>' + html((league ? league.name + " · " : "") + label) + '</span></button>';
+          '<strong>' + html(displayEvent(title)) + '</strong><span>' + html((league ? displayEvent(league.name) + " · " : "") + label) + '</span></button>';
       }).join("") + '</div>' + paging(matches.length, start) + button("guide", "Open TV guide");
   }
 

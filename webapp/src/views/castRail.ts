@@ -1,6 +1,7 @@
 import { supportsResource, type RecommendationPage, type RecommendationRead } from "../lib/addon";
 import { matchCast, type CastMatch } from "../lib/castMatches";
 import { escapeHtml } from "../lib/dom";
+import { displayText, plainDisplayText } from "../lib/displayText";
 import { recommendationFacts } from "../lib/familyPicker";
 import { hiddenRecommendations } from "../lib/hiddenRecommendations";
 import { openHomeChoices, pickKey } from "../lib/homeChoices";
@@ -73,21 +74,26 @@ export function castPage(type: string, id: string) {
   return {};
 }
 
+function safeName(value: string) {
+  return !!value?.trim() && value.length <= 180 &&
+    !/[\p{Cc}\p{Cf}]|:\/\/|(?:magnet|file|data):|(?:auth|token|password|key)=/iu.test(value);
+}
+
 function allowed(item: MetaItem, providers: Addon[]) {
   const tmdb = item.type === "movie" ? /^tmdb:(?:movie:)?[1-9]\d{0,11}$/ : /^tmdb:(?:(?:tv|series|show):)?[1-9]\d{0,11}$/;
   if (!recommendationFacts(item) || (item.type !== "movie" && item.type !== "series") ||
       /^(?:imdb:)?tt\d+:/i.test(item.id) || (/^tmdb:/i.test(item.id) && !tmdb.test(item.id)) ||
       !/^[a-z0-9][a-z0-9.:_-]{0,159}$/i.test(item.id) || /^(?:magnet|data|file|https?|javascript):/i.test(item.id) ||
-      !item.name?.trim() || item.name.length > 180 || /[\p{Cc}\p{Cf}]|:\/\/|(?:magnet|file|data):|(?:auth|token|password|key)=/iu.test(item.name)) return false;
+      !safeName(item.name) || !safeName(plainDisplayText(item.name))) return false;
   return providers.some(addon => supportsResource(addon, "meta", item.type, item.id));
 }
 
 function reason(row: CastMatch, filters: string[]) {
   const selected = row.people.filter(person => filters.includes(person.key));
   const rest = row.people.filter(person => !filters.includes(person.key));
-  const names = [...selected, ...rest].slice(0, 2).map(person => person.name).join(" and ");
+  const names = [...selected, ...rest].slice(0, 2).map(person => displayText(person.name)).join(" and ");
   const others = row.people.length > 2 ? " +" + (row.people.length - 2) : "";
-  return "With " + names + others + (row.genres.length ? " · " + row.genres.join(", ") : "");
+  return "With " + names + others + (row.genres.length ? " · " + row.genres.map(displayText).join(", ") : "");
 }
 
 /** Build once per admitted response. Filter presses and dismissals update only this shelf. */
@@ -142,13 +148,13 @@ export function castRail(seed: MetaItem, titles: MetaItem[], providers: Addon[],
         <div class="rail cast-filters" role="group" aria-labelledby="cast-hint">
           ${people.map(({ key, name }, i) => !available.has(key) && key !== verified ? "" :
             `<button type="button" class="chip" data-action="cast-filter" data-cast-filter="${i}"
-              aria-pressed="${filters.includes(key)}"${filters.length === 2 && !filters.includes(key) ? " disabled" : ""}>${escapeHtml(name)}</button>`).join("")}
+              aria-pressed="${filters.includes(key)}"${filters.length === 2 && !filters.includes(key) ? " disabled" : ""}>${escapeHtml(displayText(name))}</button>`).join("")}
         </div>` : "";
     root.querySelector<HTMLElement>('[role="status"]')!.textContent = status;
     root.querySelector<HTMLElement>("[data-cast-results]")!.innerHTML = results.length
       ? `<div class="rail" role="list">${results.map(row =>
         `<div role="listitem"><button type="button" class="cast-card" data-action="cast-target" data-cast-target="${matches.indexOf(row)}">
-          <strong>${escapeHtml(row.item.name)}</strong><span>${escapeHtml(reason(row, filters))}</span>
+          <strong>${escapeHtml(displayText(row.item.name))}</strong><span>${escapeHtml(reason(row, filters))}</span>
         </button></div>`).join("")}</div>` : "";
     const focused = restore && matches.findIndex(row => row.item.id === restore?.target);
     restore = undefined;

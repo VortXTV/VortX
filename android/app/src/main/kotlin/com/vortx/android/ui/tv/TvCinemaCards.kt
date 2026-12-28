@@ -48,6 +48,7 @@ import com.vortx.android.ui.components.canOfferCardTrailer
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.PosterQuickActionMenu
 import com.vortx.android.ui.components.cinemaCardFacts
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.search.SearchResultSection
 import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.search.searchResultSectionHeaderKey
@@ -116,7 +117,7 @@ internal fun TvCinemaCard(
                 .fillMaxWidth()
                 .semantics {
                     contentDescription = card?.accessibleName ?:
-                        listOfNotNull(item.name, cinemaCardFacts(item), item.resumeLabel).joinToString(". ")
+                        listOfNotNull(item.name.displayLabel(), cinemaCardFacts(item)?.displayLabel(), item.resumeLabel).joinToString(". ")
                 }
                 .onFocusChanged { if (it.isFocused) onFocused() else onBlurred() }
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
@@ -158,9 +159,9 @@ internal fun TvCinemaCard(
                 if (card?.options?.labels != false) Column(
                     modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(item.name, style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(item.name.displayLabel(), style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     (item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item))?.let {
-                        Text(it, style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(it.displayLabel(), style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     card?.notes?.let {
                         Text(it, style = VortXTheme.type.label.copy(color = colors.textSecondary),
@@ -168,7 +169,8 @@ internal fun TvCinemaCard(
                     }
                     if (!continueWatching) {
                         Text(
-                            item.description?.takeIf(String::isNotBlank) ?: item.genres.take(3).joinToString(" · "),
+                            item.description?.takeIf(String::isNotBlank)?.displayLabel(multiline = true)
+                                ?: item.genres.take(3).joinToString(" · ") { it.displayLabel() },
                             style = VortXTheme.type.label.copy(color = colors.textTertiary),
                             minLines = 2,
                             maxLines = 2,

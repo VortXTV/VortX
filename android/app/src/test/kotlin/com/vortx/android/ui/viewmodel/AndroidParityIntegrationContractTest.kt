@@ -114,7 +114,7 @@ class AndroidParityIntegrationContractTest {
             Requirement(Source.HOME_VIEW_MODEL, "repo.admitClientHomeRows(visibleRows, it).getOrNull()"),
             Requirement(Source.HOME_VIEW_MODEL, "homeSelection.applyToAdmitted(ticket, admitted, if (currentInterests) forYouCatalogs else emptyList(),"),
             Requirement(Source.HOME_VIEW_MODEL, "isLive = railPreferences.taste::isLive"),
-            Requirement(Source.HOME_VIEW_MODEL, "_state.value = UiState.Success(visible)"),
+            Requirement(Source.HOME_VIEW_MODEL, "_state.value = UiState.Success(protected?.generalRows(visible) ?: visible)"),
             Requirement(Source.HOME_VIEW_MODEL, "val topRows = withTopPicksRail(baseRows, picks)"),
             Requirement(Source.HOME_VIEW_MODEL, "val becauseRows = withBecauseYouWatchedRail(topRows, watched)"),
             Requirement(Source.HOME_VIEW_MODEL, "preferences.arrange(enriched, railSurface, preferences.state.value)"),

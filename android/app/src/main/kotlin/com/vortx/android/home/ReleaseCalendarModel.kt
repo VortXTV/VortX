@@ -3,14 +3,17 @@ package com.vortx.android.home
 import com.vortx.android.model.InstalledAddon
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,11 +23,7 @@ import okio.Buffer
 import org.json.JSONObject
 import java.io.IOException
 import java.time.Instant
-import java.time.LocalDate
-import java.time.OffsetDateTime
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -53,6 +52,7 @@ internal data class ReleaseCalendarRefresh(
     val moviesChanged: Boolean,
     val episodeOutcome: ReleaseCalendarRailOutcome,
     val movieOutcome: ReleaseCalendarRailOutcome,
+    val events: List<ReleaseEvent>,
 ) {
     val changed: Boolean get() = episodesChanged || moviesChanged
 }
@@ -73,6 +73,7 @@ internal class ReleaseCalendarModel(
     private var activeOwner: ReleaseCalendarOwner? = null
     private val episodeState = RailState()
     private val movieState = RailState()
+    private var requestNumber = 0L
     private val fetchSlots = Semaphore(MAX_CONCURRENT_FETCHES)
 
     /**
@@ -108,23 +109,28 @@ internal class ReleaseCalendarModel(
         watchlist: List<MetaItem>,
         metaBases: List<String>,
         reference: Instant = Instant.now(),
+        providers: Map<String, ReleaseProvider> = emptyMap(),
+        zone: ZoneId = ZoneId.systemDefault(),
         onInvalidated: (ReleaseCalendarRefresh) -> Unit = {},
     ): ReleaseCalendarRefresh {
         val activated = activate(owner)
         if (activated.episodeOutcome == ReleaseCalendarRailOutcome.STALE_OWNER_IGNORED) return activated
+        val request = ++requestNumber
         if (activated.changed) onInvalidated(activated)
 
         val seeds = (library + watchlist)
             .asSequence()
-            .filter { it.id.startsWith("tt") || it.id.startsWith("tmdb:") }
+            .filter { !it.liveEvidence && !it.serverTitleOnly && !it.inferredEditorialType &&
+                (it.id.startsWith("tt") || it.id.startsWith("tmdb:")) }
             .distinctBy { "${it.type.id}:${it.id}" }
             .toList()
         val series = seeds.filter { it.type == MediaType.SERIES }.take(MAX_TITLES)
         val movies = seeds.filter { it.type == MediaType.MOVIE }.take(MAX_TITLES)
         val bases = metaBases.map(String::trim).filter(String::isNotEmpty).distinct()
 
-        val episodeOwnerSeed = OwnerSeed(owner, series.joinToString(",") { it.id })
-        val movieOwnerSeed = OwnerSeed(owner, movies.joinToString(",") { it.id })
+        val sources = bases.map { it to providers[it] }
+        val episodeOwnerSeed = OwnerSeed(owner, series.map { it.id }, sources)
+        val movieOwnerSeed = OwnerSeed(owner, movies.map { it.id }, sources)
         val episodeInvalidated = episodeState.prepare(episodeOwnerSeed)
         val movieInvalidated = movieState.prepare(movieOwnerSeed)
         if (episodeInvalidated || movieInvalidated) {
@@ -146,26 +152,20 @@ internal class ReleaseCalendarModel(
             )
         }
 
-        val dayAndBases = buildString {
-            append(reference.epochSecond / SECONDS_PER_DAY)
-            append('|')
-            append(bases.joinToString(","))
-        }
-        val episodeSignature = "${episodeOwnerSeed.seedIds}|$dayAndBases"
-        val movieSignature = "${movieOwnerSeed.seedIds}|$dayAndBases"
+        val episodeSignature = "${reference.atZone(zone).toLocalDate()}|$zone"
+        val movieSignature = episodeSignature
         val fetchEpisodes = episodeState.completedSignature != episodeSignature
         val fetchMovies = movieState.completedSignature != movieSignature
         if (!fetchEpisodes && !fetchMovies) return snapshot()
 
-        val horizon = reference.plusSeconds(HORIZON_DAYS * SECONDS_PER_DAY)
         val (builtEpisodes, builtMovies) = coroutineScope {
             val episodeWork = if (fetchEpisodes) async {
-                buildRail(series) { seed -> upcomingEpisode(seed, bases, reference, horizon) }
+                buildRail(series, bases, providers, reference, zone)
             } else {
                 null
             }
             val movieWork = if (fetchMovies) async {
-                buildRail(movies) { seed -> upcomingMovie(seed, bases, reference, horizon) }
+                buildRail(movies, bases, providers, reference, zone)
             } else {
                 null
             }
@@ -174,7 +174,8 @@ internal class ReleaseCalendarModel(
 
         // Another Home refresh can supersede this one while the add-on requests are in flight. Both the
         // monotonic owner and the per-rail seed key must still match before either result may publish.
-        if (activeOwner != owner || episodeState.ownerSeed != episodeOwnerSeed || movieState.ownerSeed != movieOwnerSeed) {
+        if (request != requestNumber || activeOwner != owner || episodeState.ownerSeed != episodeOwnerSeed ||
+            movieState.ownerSeed != movieOwnerSeed) {
             return snapshot(
                 episodeOutcome = ReleaseCalendarRailOutcome.STALE_OWNER_IGNORED,
                 movieOutcome = ReleaseCalendarRailOutcome.STALE_OWNER_IGNORED,
@@ -192,95 +193,24 @@ internal class ReleaseCalendarModel(
     }
 
     private suspend fun buildRail(
-        seeds: List<MetaItem>,
-        build: suspend (MetaItem) -> ItemLookup,
+        seeds: List<MetaItem>, bases: List<String>, providers: Map<String, ReleaseProvider>,
+        reference: Instant, zone: ZoneId,
     ): RailBuild {
-        if (seeds.isEmpty()) return RailBuild(emptyList(), transientFailure = false)
         val outcomes = coroutineScope {
-            seeds.map { seed -> async { fetchSlots.withPermit { build(seed) } } }.awaitAll()
+            seeds.map { seed -> async {
+                fetchSlots.withPermit {
+                    when (val lookup = firstMeta(seed.id, seed.type, bases)) {
+                        is MetaLookup.Found -> withContext(Dispatchers.Default) {
+                            releaseEvents(seed, lookup.meta, providers[lookup.base], reference, zone)
+                        }
+                        MetaLookup.Missing -> emptyList()
+                        MetaLookup.TransientFailure -> null
+                    }
+                }
+            } }.awaitAll()
         }
-        return RailBuild(
-            items = outcomes.mapNotNull { (it as? ItemLookup.Found)?.upcoming }
-                .sortedBy(UpcomingItem::date)
-                .map(UpcomingItem::item),
-            transientFailure = outcomes.any { it === ItemLookup.TransientFailure },
-        )
-    }
-
-    private suspend fun upcomingEpisode(
-        seed: MetaItem,
-        bases: List<String>,
-        reference: Instant,
-        horizon: Instant,
-    ): ItemLookup {
-        val meta = when (val lookup = firstMeta(seed.id, MediaType.SERIES, bases)) {
-            is MetaLookup.Found -> lookup.meta
-            MetaLookup.Missing -> return ItemLookup.Found(null)
-            MetaLookup.TransientFailure -> return ItemLookup.TransientFailure
-        }
-        val videos = meta.optJSONArray("videos") ?: return ItemLookup.Found(null)
-        var best: JSONObject? = null
-        var bestDate: Instant? = null
-        for (index in 0 until videos.length()) {
-            val video = videos.optJSONObject(index) ?: continue
-            val date = releaseInstant(video.optStringOrNull("released")) ?: continue
-            if (date <= reference || date >= horizon || (bestDate != null && date >= bestDate)) continue
-            best = video
-            bestDate = date
-        }
-        val video = best ?: return ItemLookup.Found(null)
-        val date = bestDate ?: return ItemLookup.Found(null)
-        val episode = video.optIntOrNull("episode")
-        val season = video.optIntOrNull("season")
-        val episodeLabel = when {
-            episode == null -> video.optStringOrNull("title") ?: "New episode"
-            season != null -> "S${season}E$episode"
-            else -> "E$episode"
-        }
-        val caption = "$episodeLabel · ${dateLabel(date)}"
-        return ItemLookup.Found(
-            UpcomingItem(
-                item = MetaItem(
-                    id = seed.id,
-                    type = MediaType.SERIES,
-                    name = meta.optStringOrNull("name") ?: seed.name,
-                    poster = video.optStringOrNull("thumbnail")
-                        ?: meta.optStringOrNull("poster")
-                        ?: seed.poster,
-                    caption = caption,
-                ),
-                date = date,
-            ),
-        )
-    }
-
-    private suspend fun upcomingMovie(
-        seed: MetaItem,
-        bases: List<String>,
-        reference: Instant,
-        horizon: Instant,
-    ): ItemLookup {
-        val meta = when (val lookup = firstMeta(seed.id, MediaType.MOVIE, bases)) {
-            is MetaLookup.Found -> lookup.meta
-            MetaLookup.Missing -> return ItemLookup.Found(null)
-            MetaLookup.TransientFailure -> return ItemLookup.TransientFailure
-        }
-        val date = releaseInstant(meta.optStringOrNull("released"))
-            ?: releaseInstant(meta.optStringOrNull("releaseInfo"))
-            ?: return ItemLookup.Found(null)
-        if (date <= reference || date >= horizon) return ItemLookup.Found(null)
-        return ItemLookup.Found(
-            UpcomingItem(
-                item = MetaItem(
-                    id = seed.id,
-                    type = MediaType.MOVIE,
-                    name = meta.optStringOrNull("name") ?: seed.name,
-                    poster = meta.optStringOrNull("poster") ?: seed.poster,
-                    caption = dateLabel(date),
-                ),
-                date = date,
-            ),
-        )
+        val failed = seeds.indices.filter { outcomes[it] == null }.mapTo(hashSetOf()) { seeds[it].id }
+        return RailBuild(outcomes.filterNotNull().flatten(), failed, reference, zone)
     }
 
     private suspend fun firstMeta(id: String, type: MediaType, bases: List<String>): MetaLookup {
@@ -295,8 +225,12 @@ internal class ReleaseCalendarModel(
             }
             when (response) {
                 is UpcomingMetaResponse.Success -> {
-                    val meta = response.payload?.optJSONObject("meta")
-                    if (meta != null) return MetaLookup.Found(meta)
+                    val payload = response.payload ?: continue
+                    if (!payload.releaseAllowed(onDemand = true)) return MetaLookup.Missing
+                    val meta = payload.optJSONObject("meta") ?: continue
+                    if (withContext(Dispatchers.Default) { meta.releaseTitleAllowed(type, id) })
+                        return MetaLookup.Found(meta, base)
+                    if (meta.opt("id") == id) return MetaLookup.Missing
                 }
                 UpcomingMetaResponse.TransientFailure -> sawTransientFailure = true
             }
@@ -316,74 +250,70 @@ internal class ReleaseCalendarModel(
         moviesChanged = moviesChanged,
         episodeOutcome = episodeOutcome,
         movieOutcome = movieOutcome,
+        events = episodeState.events + movieState.events,
     )
 
-    private data class OwnerSeed(val owner: ReleaseCalendarOwner, val seedIds: String)
+    private data class OwnerSeed(
+        val owner: ReleaseCalendarOwner, val seedIds: List<String>, val sources: List<Pair<String, ReleaseProvider?>>,
+    )
 
     private class RailState {
         var ownerSeed: OwnerSeed? = null
         var completedSignature: String? = null
         var items: List<MetaItem> = emptyList()
+        var events: List<ReleaseEvent> = emptyList()
 
         fun clear() {
             ownerSeed = null
             completedSignature = null
             items = emptyList()
+            events = emptyList()
         }
 
         fun prepare(nextOwnerSeed: OwnerSeed): Boolean {
             if (ownerSeed == nextOwnerSeed) return false
-            val changed = items.isNotEmpty()
+            val changed = items.isNotEmpty() || events.isNotEmpty()
             ownerSeed = nextOwnerSeed
             completedSignature = null
             items = emptyList()
+            events = emptyList()
             return changed
         }
 
         fun applyBuild(signature: String, build: RailBuild): RailApply {
             val previous = items
-            if (!build.transientFailure) {
-                items = build.items
-                completedSignature = signature
-                return RailApply(items != previous, ReleaseCalendarRailOutcome.UPDATED)
+            // A failed title can keep its own dates as a read-only hint. A separate title's
+            // withdrawal, correction or honest empty response must always replace its older rows.
+            val today = build.reference.atZone(build.zone).toLocalDate()
+            val retained = events.filter { it.item.id in build.failed && it.date.day(build.zone) >= today }
+                .map { it.copy(attributed = false) }
+            events = (build.events + retained).sortedBy { it.date.order(build.zone) }
+            items = events.asSequence().filter { it.date.instant == null || it.date.instant > build.reference }
+                .distinctBy { it.item.id }.map { it.item }.toList()
+            completedSignature = signature.takeIf { build.failed.isEmpty() }
+            val outcome = when {
+                build.failed.isEmpty() -> ReleaseCalendarRailOutcome.UPDATED
+                retained.isNotEmpty() -> ReleaseCalendarRailOutcome.RETAINED_AFTER_TRANSIENT_FAILURE
+                else -> ReleaseCalendarRailOutcome.PARTIAL_AFTER_TRANSIENT_FAILURE
             }
-
-            // A transient partial/empty response may retain only this rail's cache for the exact same
-            // owner+seed key. A changed key was already cleared by prepare(), so cross-profile/seed restore
-            // is impossible. Leave the completion signature unset so the next Home emission retries.
-            if (previous.isNotEmpty()) {
-                completedSignature = null
-                return RailApply(changed = false, ReleaseCalendarRailOutcome.RETAINED_AFTER_TRANSIENT_FAILURE)
-            }
-            items = build.items
-            completedSignature = null
-            return RailApply(
-                changed = items != previous,
-                outcome = ReleaseCalendarRailOutcome.PARTIAL_AFTER_TRANSIENT_FAILURE,
-            )
+            return RailApply(items != previous, outcome)
         }
     }
 
-    private data class UpcomingItem(val item: MetaItem, val date: Instant)
-    private data class RailBuild(val items: List<MetaItem>, val transientFailure: Boolean)
+    private data class RailBuild(
+        val events: List<ReleaseEvent>, val failed: Set<String>, val reference: Instant, val zone: ZoneId,
+    )
     private data class RailApply(val changed: Boolean, val outcome: ReleaseCalendarRailOutcome)
 
     private sealed interface MetaLookup {
-        data class Found(val meta: JSONObject) : MetaLookup
+        data class Found(val meta: JSONObject, val base: String) : MetaLookup
         object Missing : MetaLookup
         object TransientFailure : MetaLookup
     }
 
-    private sealed interface ItemLookup {
-        data class Found(val upcoming: UpcomingItem?) : ItemLookup
-        object TransientFailure : ItemLookup
-    }
-
     private companion object {
-        const val HORIZON_DAYS = 45L
         const val MAX_TITLES = 60
         const val MAX_CONCURRENT_FETCHES = 6
-        const val SECONDS_PER_DAY = 86_400L
     }
 }
 
@@ -453,6 +383,8 @@ internal fun withReleaseCalendarRails(
     }
 }
 
+internal fun Response.fromCalendarSource(requested: HttpUrl) = priorResponse == null && request.url == requested
+
 internal object HttpUpcomingMetaFetcher : UpcomingMetaFetcher {
     private const val TIMEOUT_MS = 12_000L
     private const val MAX_META_BYTES = 8 * 1024 * 1024
@@ -491,7 +423,7 @@ internal object HttpUpcomingMetaFetcher : UpcomingMetaFetcher {
                         response.use {
                             val body = it.body
                             when {
-                                it.code == 404 -> UpcomingMetaResponse.Success(null)
+                                !it.fromCalendarSource(url) || it.code == 404 -> UpcomingMetaResponse.Success(null)
                                 !it.isSuccessful || body == null || body.contentLength() > MAX_META_BYTES -> {
                                     UpcomingMetaResponse.TransientFailure
                                 }
@@ -530,29 +462,4 @@ internal object HttpUpcomingMetaFetcher : UpcomingMetaFetcher {
         }
         return if (buffer.size > MAX_META_BYTES) null else buffer.readByteArray()
     }
-}
-
-private fun releaseInstant(raw: String?): Instant? {
-    val value = raw?.trim().takeUnless { it.isNullOrEmpty() } ?: return null
-    return runCatching { OffsetDateTime.parse(value).toInstant() }
-        .recoverCatching { Instant.parse(value) }
-        .recoverCatching {
-            require(value.length >= 10)
-            LocalDate.parse(value.take(10)).atStartOfDay(ZoneId.systemDefault()).toInstant()
-        }
-        .getOrNull()
-}
-
-private fun dateLabel(date: Instant): String = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
-    .withZone(ZoneId.systemDefault())
-    .format(date)
-
-private fun JSONObject.optStringOrNull(key: String): String? {
-    if (!has(key) || isNull(key)) return null
-    return optString(key).ifBlank { null }
-}
-
-private fun JSONObject.optIntOrNull(key: String): Int? {
-    if (!has(key) || isNull(key)) return null
-    return optInt(key)
 }

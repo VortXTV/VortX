@@ -19,7 +19,8 @@ enum TVDetailEpisodeListFocusPolicy {
     static func destination(for direction: MoveCommandDirection,
                             fromEpisodeIndex index: Int,
                             episodeCount: Int,
-                            columns: Int = 1) -> Destination {
+                            columns: Int = 1,
+                            layoutDirection: LayoutDirection = .leftToRight) -> Destination {
         let columns = max(1, columns)
         guard rowOwnsUpEscape(at: index, columns: columns), index < episodeCount else { return .native }
         switch direction {
@@ -29,10 +30,10 @@ enum TVDetailEpisodeListFocusPolicy {
             let below = index + columns
             if below < episodeCount { return .episode(below) }
             return episodeCount > columns ? .episode(episodeCount - 1) : .native
-        case .left:
-            return index > 0 ? .episode(index - 1) : .native
-        case .right:
-            return index + 1 < min(columns, episodeCount) ? .episode(index + 1) : .native
+        case .left, .right:
+            let forward = (direction == .right) != (layoutDirection == .rightToLeft)
+            let next = index + (forward ? 1 : -1)
+            return (0..<min(columns, episodeCount)).contains(next) ? .episode(next) : .native
         @unknown default:
             return .native
         }

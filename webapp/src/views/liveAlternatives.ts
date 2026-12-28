@@ -1,3 +1,4 @@
+import { displayText } from "../lib/displayText";
 import { escapeHtml } from "../lib/dom";
 import { guideText } from "../lib/liveGuide";
 import type { LiveAlternatives, AlternativeStation } from "../lib/liveAlternatives";
@@ -35,7 +36,7 @@ export class AlternativeEditor {
 
   private render(): void {
     const from = this.from;
-    const title = from ? "Backups for " + escapeHtml(from.channel.name) : "Channel backups";
+    const title = from ? "Backups for " + escapeHtml(displayText(from.channel.name)) : "Channel backups";
     this.body.innerHTML = `<section id="live-editor" aria-labelledby="live-editor-title">
       <div class="live-guide-bar">
         <button type="button" class="chip" data-action="live-alt-back" id="live-clear">${from ? "Back to channels" : "Done"}</button>
@@ -70,7 +71,7 @@ export class AlternativeEditor {
   private draw(): void {
     const total = this.matches.length, end = Math.min(total, this.offset + PAGE);
     const items = this.matches.slice(this.offset, end).map((row, i) => {
-      const name = escapeHtml(row.channel.name), source = escapeHtml(row.source);
+      const name = escapeHtml(displayText(row.channel.name)), source = escapeHtml(row.source);
       const linked = this.selected.has(row);
       const status = this.from ? linked ? this.parents.has(row) ? "Primary" : "Backup" : "" : this.linked.has(row) ? "Linked" : "";
       const label = !this.from ? "Choose" : linked ? "Unlink" : "Link backup";
