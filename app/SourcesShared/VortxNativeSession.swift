@@ -1451,9 +1451,63 @@ enum VortxProviderLegPolicy {
         return health == .failing ? degradedStreamBudgetMs : 40_000
     }
 
-    /// Healthy providers in install order, then recently degraded providers in install order.
-    static func streamOrder(count: Int, degraded: Set<Int>) -> [Int] {
-        (0..<count).filter { !degraded.contains($0) } + (0..<count).filter { degraded.contains($0) }
+    /// A launch hint, never a filter. A catalogue-only installation can otherwise occupy
+    /// a first-window slot while the host encodes and checks its manifest. Keep ambiguous
+    /// declarations in place and still run every leg under its ordinary admission checks.
+    struct SourceLookup: Equatable, Sendable {
+        private let laterMeta: Set<Int>
+        private let laterStreams: Set<Int>
+
+        init(request: VortxResourceRequest, stream: VortxResourceRequest?, addons: [VortxResourceAddon]) {
+            var meta = Set<Int>(), streams = Set<Int>()
+            if request.type == "movie" || request.type == "series" {
+                for index in addons.indices {
+                    guard let manifest = addons[index].manifest,
+                          let resources = manifest["resources"]?.array,
+                          (1...32).contains(resources.count) else { continue }
+                    if !Self.maySupply(request, manifest, resources) { meta.insert(index) }
+                    if let stream, !Self.maySupply(stream, manifest, resources) { streams.insert(index) }
+                }
+            }
+            laterMeta = meta
+            laterStreams = streams
+        }
+
+        private static func maySupply(_ request: VortxResourceRequest, _ manifest: VortxJSON,
+                                      _ resources: [VortxJSON]) -> Bool {
+            func admits(_ raw: VortxJSON?, matching: (String) -> Bool) -> Bool {
+                guard let values = raw?.array, (1...32).contains(values.count) else { return true }
+                return values.contains { entry in
+                    guard let value = entry.stringValue, !value.isEmpty, value.utf8.count <= 64 else { return true }
+                    return matching(value)
+                }
+            }
+            for resource in resources {
+                guard let name = resource.stringValue ?? resource["name"]?.stringValue,
+                      name.utf8.count <= 32, let declaration = VortxResourceRequest.Resource(rawValue: name) else { return true }
+                guard declaration == request.resource else { continue }
+                let types = resource["types"]?.array?.isEmpty == true ? manifest["types"] : resource["types"] ?? manifest["types"]
+                if admits(types, matching: { request.type == $0 }),
+                   admits(resource["idPrefixes"] ?? manifest["idPrefixes"], matching: { request.id.hasPrefix($0) }) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func order(_ indices: [Int], resource: VortxResourceRequest.Resource) -> [Int] {
+            let later = resource == .meta ? laterMeta : laterStreams
+            guard !later.isEmpty, later.count != indices.count else { return indices }
+            return indices.filter { !later.contains($0) } + indices.filter { later.contains($0) }
+        }
+    }
+
+    /// Health is primary. Preserve installation order within each class of eligible providers.
+    static func streamOrder(count: Int, degraded: Set<Int>, lookup: SourceLookup? = nil) -> [Int] {
+        let indices = Array(0..<count)
+        let ordered = lookup?.order(indices, resource: .stream) ?? indices
+        guard !degraded.isEmpty else { return ordered }
+        return ordered.filter { !degraded.contains($0) } + ordered.filter { degraded.contains($0) }
     }
 }
 
@@ -3547,7 +3601,7 @@ actor VortxNativeSession {
         }
     }
     func loadMeta(request: VortxResourceRequest, stream: VortxResourceRequest?, addons: [VortxResourceAddon],
-                  expectedProfileID: String? = nil,
+                  focusedLookup: VortxProviderLegPolicy.SourceLookup? = nil, expectedProfileID: String? = nil,
                   onUpdate: @escaping @Sendable (VortxJSON) -> Void = { _ in }) async throws -> VortxJSON {
         guard request.resource == .meta, stream == nil || (stream?.resource == .stream && stream?.type == request.type),
               addons.count <= 128, Set(addons.map(\.id)).count == addons.count else { throw VortxNativeError.invalidResponse }
@@ -3596,7 +3650,10 @@ actor VortxNativeSession {
         let scheduledAt = Date()
         let health = addons.map { providerHealth.health($0.id, now: scheduledAt) }
         let degraded = Set(addons.indices.filter { health[$0] != .healthy })
-        let streamOrder = stream == nil ? [] : VortxProviderLegPolicy.streamOrder(count: addons.count, degraded: degraded)
+        let lookup = focusedLookup ?? VortxProviderLegPolicy.SourceLookup(request: request, stream: stream, addons: addons)
+        let metaOrder = lookup.order(Array(addons.indices), resource: .meta)
+        let streamOrder = stream == nil ? [] : VortxProviderLegPolicy.streamOrder(
+            count: addons.count, degraded: degraded, lookup: lookup)
         return try await withThrowingTaskGroup(of: (Int, Result<VortxResourceSnapshot, VortxResourceGroup.Failure>).self) { group in
             func schedule(_ offset: Int) {
                 let job = jobs[offset], bridge = workers[offset], addon = addons[job.0]
@@ -3611,7 +3668,7 @@ actor VortxNativeSession {
             let metaStride = stream == nil ? 1 : 2
             var scheduledMeta = min(VortxProviderLegPolicy.metaWindow, addons.count)
             var scheduledStreams = min(VortxProviderLegPolicy.streamWindow, streamOrder.count)
-            for index in 0..<scheduledMeta { schedule(index * metaStride) }
+            for index in 0..<scheduledMeta { schedule(metaOrder[index] * metaStride) }
             for index in 0..<scheduledStreams { schedule(streamOrder[index] * 2 + 1) }
             while let (offset, result) = try await group.next() {
                 try Task.checkCancellation()
@@ -3630,7 +3687,7 @@ actor VortxNativeSession {
                 }
                 // Refill the completed worker's own window before normalizing a large reply.
                 if job.1.resource == .meta, scheduledMeta < addons.count {
-                    schedule(scheduledMeta * metaStride); scheduledMeta += 1
+                    schedule(metaOrder[scheduledMeta] * metaStride); scheduledMeta += 1
                 } else if job.1.resource == .stream, scheduledStreams < streamOrder.count {
                     schedule(streamOrder[scheduledStreams] * 2 + 1); scheduledStreams += 1
                 }

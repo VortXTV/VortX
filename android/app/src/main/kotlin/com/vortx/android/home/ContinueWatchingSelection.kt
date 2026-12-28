@@ -152,7 +152,7 @@ internal fun continueWatchingPermitIsCurrent(captured: ContinueWatchingPermit?, 
         continueWatchingOwnerIsKnown(current.owner, current.profileId) && renderedOwner == current.owner
 
 internal fun continueWatchingHeroCatalogs(rows: List<Catalog>): List<Catalog> =
-    rows.filterNot { it.id == HomeRail.CONTINUE_CATALOG_ID && it.readOnly }
+    rows.filterNot { isHomeWatchRail(it.id) && it.readOnly }
 
 /** Generic metadata enrichment has no CW owner lease; use the captured CW presentation unchanged. */
 internal fun continueWatchingMayUseGenericEnrichment(item: MetaItem): Boolean = item.continueWatchingPermit == null

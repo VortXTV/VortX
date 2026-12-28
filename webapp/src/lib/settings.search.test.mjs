@@ -280,6 +280,39 @@ test("retry controls report failed writes and stay unavailable for unreadable or
   assert.ok(button().disabled);
 });
 
+test("focus lookup is a searchable opt-in for this viewer and device only", async () => {
+  const { sourcePreferences } = await import("./sourcePreferences.ts");
+  const owner = profiles.activeProfileId();
+  const button = () => action("toggle-focus-lookup");
+  assert.equal(button()?.getAttribute("aria-checked"), "false");
+  assert.equal(button().getAttribute("aria-label"), "Look up sources on focus");
+  assert.match(button().closest(".settings-row").textContent, /installed.*add-on.*movie.*open/i);
+  assert.equal(scope('[data-action="toggle-focus-lookup"]'), "This profile on this browser");
+  apply("prefetch");
+  assert.deepEqual(visible(), ["Streams"]);
+  document.documentElement.classList.add("tv");
+  button().focus();
+  button().click();
+  assert.equal(document.activeElement, button());
+  assert.equal(button().getAttribute("aria-checked"), "true");
+  assert.ok(sourcePreferences().lookUpOnFocus);
+  assert.equal(getSettings().lookUpOnFocus, undefined);
+  const old = button();
+  const guest = profiles.addProfile("Other", "moon").id;
+  handleSettingsClick(old);
+  renderSettings(host);
+  assert.equal(button().getAttribute("aria-checked"), "false");
+  profiles.setActiveProfile(owner);
+  renderSettings(host);
+  assert.equal(button().getAttribute("aria-checked"), "true");
+  button().click();
+  assert.equal(button().getAttribute("aria-checked"), "false");
+  profiles.deleteProfile(guest);
+  profiles.blockNativeProfiles("fixture");
+  renderSettings(host);
+  assert.ok(button().disabled);
+});
+
 test("uncertain or stale profile selection cannot reveal or edit the owner’s source checks", async () => {
   const { sourcePreferences, sourcePreferenceEditor } = await import("./sourcePreferences.ts");
   const owner = profiles.activeProfileId();
@@ -865,4 +898,109 @@ test("a restricted viewer cannot lift spoiler covers or permit a preview host", 
   renderSettings(host);
   assert.equal(action("preview-permission"), null);
   assert.equal(action("toggle-spoiler-safe")?.disabled, true);
+});
+
+test("player control search opens a local editor with live order, safe defaults and storage feedback", () => {
+  const key = "vortx.web.player.actions.v1";
+  const before = values.get("vortx.web.settings.v1");
+  values.set(key, JSON.stringify({ bar: ["subtitles", "subtitles", "__proto__", "<img>", 5, "speed"], more: ["speed", "cast"] }));
+  const write = localStorage.setItem;
+  try {
+    apply("player toolbar reorder");
+    assert.deepEqual(visible(), ["Playback"]);
+    get("[data-settings-go]").click();
+    assert.equal(document.activeElement, row('[data-action="player-controls"]'));
+    assert.equal(scope('[data-action="player-controls"]'), "This browser");
+    action("player-controls").click();
+    const editor = get("[data-player-editor]");
+    const op = (name, control) => editor.querySelector('[data-organize="' + name + '"]' + (control ? '[data-control="' + control + '"]' : ""));
+    assert.ok(editor.contains(document.activeElement));
+    assert.equal(editor.querySelector("img"), null);
+    assert.equal(editor.querySelectorAll('[data-organize="hide"][data-control="subtitles"]').length, 1);
+    assert.ok(op("hide", "pip"), "unseen options get stock placement");
+    assert.ok(op("show", "cast"));
+    op("up", "speed").click();
+    assert.match(editor.querySelector("[data-bar-preview]").textContent, /Speed.*Subtitles/);
+    assert.equal(document.activeElement.dataset.control, "speed");
+    assert.equal(JSON.parse(values.get(key)).bar[0], "speed");
+    op("hide", "speed").click();
+    assert.equal(document.activeElement, op("show", "speed"));
+    localStorage.setItem = () => { throw Error("full"); };
+    op("show", "speed").click();
+    assert.match(editor.querySelector('[role="status"]').textContent, /could not save/i);
+    assert.ok(op("show", "speed"));
+    localStorage.setItem = write;
+    op("reset").click();
+    assert.equal(values.has(key), false);
+    assert.ok(op("show", "speed"));
+    op("done").click();
+    assert.equal(document.activeElement, action("player-controls"));
+    assert.equal(editor.hidden, true);
+    assert.equal(search().value, "player toolbar reorder");
+    assert.equal(values.get("vortx.web.settings.v1"), before);
+  } finally { localStorage.setItem = write; values.delete(key); }
+});
+
+test("kids and unavailable profiles cannot edit this device's player controls or use a stale editor", () => {
+  const key = "vortx.web.player.actions.v1";
+  values.delete(key);
+  action("player-controls").click();
+  const stale = get('[data-organize="hide"][data-control="subtitles"]');
+  assert.ok(stale);
+  try {
+    profiles.setNativeProfiles("fixture", [
+      { id: "child", name: "Child", look: {}, binding: "two", restricted: false, kids: true },
+    ]);
+    stale.click();
+    assert.equal(values.has(key), false);
+    renderSettings(host);
+    assert.ok(action("player-controls").disabled);
+    action("player-controls").click();
+    assert.ok(get("[data-player-editor]").hidden);
+    profiles.blockNativeProfiles("fixture");
+    renderSettings(host);
+    assert.ok(action("player-controls").disabled);
+  } finally { profiles.setNativeProfiles("", null); values.delete(key); }
+});
+
+test("held Enter in a browser cannot toggle focus permission twice", () => {
+  const button = action("toggle-focus-lookup");
+  const event = keydown("Enter", { repeat: true });
+  button.focus();
+  button.dispatchEvent(event);
+  assert.equal(event.defaultPrevented, true);
+});
+
+test("held OK cannot restore a withdrawn focus permission on TV", async () => {
+  globalThis.location = { search: "?tv=1" };
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  const { initTvPlatform } = await import("./tvnav.ts");
+  initTvPlatform();
+  const toggle = () => action("toggle-focus-lookup");
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  toggle().click();
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+  toggle().focus();
+  document.activeElement.dispatchEvent(keydown("Enter"));
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  document.activeElement.dispatchEvent(keydown("Enter", { repeat: true }));
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+});
+
+test("held Back dismisses only the Settings controls editor on TV", async () => {
+  globalThis.location = { search: "?tv=1", hash: "#/settings" };
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  const { initTvPlatform } = await import("./tvnav.ts");
+  initTvPlatform();
+  host.id = "main";
+  action("player-controls").click();
+  const editor = get("[data-player-editor]");
+  assert.equal(editor.hidden, false);
+  document.activeElement.dispatchEvent(keydown("GoBack"));
+  assert.equal(editor.hidden, true);
+  assert.equal(location.hash, "#/settings");
+  document.activeElement.dispatchEvent(keydown("GoBack", { repeat: true }));
+  assert.equal(location.hash, "#/settings");
 });

@@ -216,3 +216,19 @@
 #bingecat-selector ~ #search-grid > p {
   grid-column: 1 / -1;
 }
+
+#home-watch-options .layout-line {
+  margin-block: var(--space-xs);
+}
+#home-watch-options p + .layout-line {
+  margin-block-start: var(--space-sm);
+}
+#home-viewing {
+  display: flex;
+  flex-direction: column;
+  gap: 1.75rem;
+  min-width: 0;
+}
+.home-watched:not(:focus):not(:hover) .poster-art {
+  opacity: 0.45;
+}

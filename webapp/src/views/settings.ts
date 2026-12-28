@@ -67,6 +67,8 @@ import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../l
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
 import { connectedControllerFamily } from "../lib/controllerInput";
 import { markFocus, restoreFocus } from "../lib/focusKeep";
+import { isDesktop } from "../lib/desktop";
+import { wirePlayerEditors } from "../lib/playerActions";
 import { wireSettingsSearch } from "./settingsSearch";
 import { playbackSample } from "../lib/playbackSample";
 import { captionEditor, captionRows, sample } from "../lib/captionStyle";
@@ -262,6 +264,9 @@ export function renderSettings(target: HTMLElement): void {
       .forEach(button => { button.disabled = true; });
   }
   wireSettings(target);
+  const actionViewer = unavailable || active.kids ? null : viewerLocal("player-actions");
+  wirePlayerEditors(target, isDesktop(), () => !!actionViewer && actionViewer.id === active.id &&
+    actionViewer.binding === active.nativeBinding && actionViewer.current());
   wireMarkControls(target, markEditor, look);
   checkTheme = wireThemeControls(target, active);
   closeHistory = wireHistoryPanel(target, active.id, active.nativeBinding);
@@ -493,6 +498,11 @@ function playbackSection(
       "Autoplay TMDB trailers with the word 'Teaser' in the title. Add a TMDB key in Metadata. If none match, the artwork stays visible. The Trailer button still plays the full trailer.") +
     trailerLanguageRow(player.trailerLanguage) +
     playerTimeRows(player) +
+    row("Player controls",
+      '<button type="button" class="chip" data-action="player-controls" aria-expanded="false">Customize</button>' +
+      '<button type="button" class="chip" data-action="native-player-controls" aria-expanded="false" hidden>Native player</button>',
+      "Choose which actions appear on the player and move the rest to More.") +
+    '<div class="pa-editor" data-player-editor hidden></div>' +
     row("Video playback test",
       '<button type="button" class="chip" data-action="playback-sample" aria-describedby="playback-sample-status">Test video</button>' +
       '<button type="button" class="chip" data-action="restart-sample" hidden>Restart</button>',
@@ -637,6 +647,8 @@ function streamsSection(s: Settings): string {
   const patternsFollowAccount = currentSession() !== null;
   const body =
     row("Quality preset", presetSeg, preset === null ? "Custom" : undefined) +
+    row("Look up sources on focus", toggle("toggle-focus-lookup", !!sourceEditor?.values.lookUpOnFocus, !sourceEditor),
+      "Pausing on a movie can ask an installed metadata add-on for movie details. Source requests start when you open it. Nothing plays automatically.") +
     row("Use add-on ranking order", toggle("toggle-addon-order", s.useAddonOrder)) +
     reorderList(s.sourceOrder) +
     row("Safety filter", safety) +
@@ -1046,11 +1058,13 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ keywordsAreRegex: !getSettings().keywordsAreRegex });
     case "toggle-unknown-quality":
       return commit({ hideUnknownResolution: !getSettings().hideUnknownResolution });
+    case "toggle-focus-lookup":
     case "toggle-unknown-size":
     case "toggle-unknown-audio":
     case "toggle-auto-quality":
       if (sourceEditor && host?.contains(hit.node)) {
-        sourceEditor.toggle(hit.action === "toggle-unknown-size" ? "hideUnknownSize" :
+        sourceEditor.toggle(hit.action === "toggle-focus-lookup" ? "lookUpOnFocus" :
+          hit.action === "toggle-unknown-size" ? "hideUnknownSize" :
           hit.action === "toggle-unknown-audio" ? "hideUnknownAudio" : "guardAutoQuality");
         rerender();
       }
@@ -1252,6 +1266,11 @@ function downloadBackup(): void {
 
 /** Attach change listeners for the native <select> controls (languages) + the text inputs (keys/filters). */
 function wireSettings(target: HTMLElement): void {
+  target.querySelectorAll<HTMLElement>('button[role="switch"]').forEach(button => {
+    button.addEventListener("keydown", event => {
+      if (event.key === "Enter" && event.repeat) event.preventDefault();
+    });
+  });
   target.querySelectorAll<HTMLInputElement>("input[data-colour]").forEach(input =>
     input.addEventListener("change", () => changeTint(input, input.dataset.colour, input.value)));
   target.querySelectorAll<HTMLSelectElement>("select[data-select]").forEach((sel) => {

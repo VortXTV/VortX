@@ -12,6 +12,7 @@ internal data class HomeLayout(
     val order: List<String> = emptyList(),
     val pinned: Set<String> = emptySet(),
     val hidden: Set<String> = emptySet(),
+    val watch: HomeWatchOptions = HomeWatchOptions(),
 ) {
     data class Folder(val id: String, val name: String, val members: List<String>)
     data class Section<T>(val id: String, val folder: Folder?, val rows: List<T>)
@@ -142,7 +143,8 @@ internal data class HomeLayout(
             groups.put(JSONObject().put("id", folder.id).put("name", folder.name).put("rows", JSONArray(folder.members)))
         }
         return JSONObject().put("version", 1).put("folders", groups).put("order", JSONArray(order))
-            .put("pinned", JSONArray(pinned.toList())).put("hidden", JSONArray(hidden.toList())).toString()
+            .put("pinned", JSONArray(pinned.toList())).put("hidden", JSONArray(hidden.toList()))
+            .apply { if (watch != HomeWatchOptions()) put("watch", watch.encode()) }.toString()
     }
 
     companion object {
@@ -195,7 +197,8 @@ internal data class HomeLayout(
                     val item = folders.getJSONObject(index)
                     Folder(item.get("id") as String, item.get("name") as String, item.getJSONArray("rows").strings())
                 }, value.getJSONArray("order").strings(), value.getJSONArray("pinned").strings().toSet(),
-                    value.getJSONArray("hidden").strings().toSet()).validatedOr(HomeLayout())
+                    value.getJSONArray("hidden").strings().toSet(),
+                    HomeWatchOptions.decode(value.optJSONObject("watch"))).validatedOr(HomeLayout())
             } catch (_: Exception) { HomeLayout() }
         }
     }

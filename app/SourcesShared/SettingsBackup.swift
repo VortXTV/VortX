@@ -127,6 +127,7 @@ enum SettingsBackup {
         "vortx.player.timeLabelMode",
         "vortx.player.showClock",
         "vortx.player.holdSpeed",
+        "vortx.player.actionLayout", // Toolbar space and the available actions vary by device.
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
@@ -162,6 +163,7 @@ enum SettingsBackup {
         "vortx.streams.localBadgePack.v1.", // Exported only by the badge editor, without its owner or profile key.
         // Local folder names and source choices belong to one viewer on this installation.
         "vortx.local.homeLayout.v1.",
+        "vortx.streams.focusLookup.v1.",
         // Never move an install identity, legacy unclaimed collection or private
         // account partition through generic settings. Only verified account
         // settlement may restore a server grant.

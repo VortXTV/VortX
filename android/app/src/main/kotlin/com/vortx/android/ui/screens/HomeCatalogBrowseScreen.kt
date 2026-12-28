@@ -14,7 +14,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.home.isHomeContinue
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.HomeWatchSurface
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.ErrorState
@@ -44,20 +46,27 @@ fun HomeCatalogSnapshotBrowseScreen(
         when (val current = state) {
             is UiState.Loading -> ShimmerGrid()
             is UiState.Error -> ErrorState(current.message, onRetry = viewModel::load)
-            is UiState.Success -> {
-                val catalog = current.data.firstOrNull { it.id == target.id }
+            is UiState.Success -> HomeWatchSurface(viewModel, current.data) { displayed ->
+                val catalog = displayed.firstOrNull { it.id == target.id }
                 if (catalog == null) {
                     ErrorState("${target.title} is no longer available.")
                 } else {
                     catalog.statusMessage?.let { Text(it, style = VortXTheme.type.label, modifier = Modifier.padding(VortXTheme.spacing.edge)) }
                     PosterGrid(catalog.items, { item ->
                         when {
-                            catalog.id != "continue" -> onItem(item)
+                            !isHomeContinue(catalog.id) -> onItem(item)
                             !viewModel.isContinueWatchingTapCurrent(item) -> Unit
                             catalog.readOnly -> onItem(item)
                             else -> viewModel.localContinueWatchingResume(item)?.let(onLocalResume)
                         }
-                    }, emptyHint = catalog.statusMessage ?: "This catalog has no titles right now.", showMenu = !catalog.readOnly)
+                    }, emptyHint = catalog.statusMessage ?: "This catalog has no titles right now.", showMenu = !catalog.readOnly,
+                        homeCatalog = catalog,
+                        footer = if (catalog.hasNextPage) {
+                            {
+                                Chip(catalog.pagePrompt?.label ?: "Load more", selected = false,
+                                    onClick = { viewModel.loadNextPage(catalog) }, enabled = !catalog.pageLoading)
+                            }
+                        } else null)
                 }
             }
         }

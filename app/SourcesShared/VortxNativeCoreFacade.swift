@@ -458,6 +458,17 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
     }
 
+    /// Query the existing board plan without dispatching or changing its cursor.
+    func canLoadHomeWatchPage(index: Int, generation: String) -> Bool {
+        lock.withLock {
+            guard !closed, resourceRegistryValid, pendingProfileTransitions == 0,
+                  let rows = values["board"]?["catalogs"]?.array, rows.indices.contains(index),
+                  let pages = rows[index].array, pages.last?["pageGeneration"] == .string(generation)
+            else { return false }
+            return nextCatalogPage(pages) != nil
+        }
+    }
+
     enum CatalogPageAdmission: Equatable {
         case started(itemCount: Int, pageCount: Int)
         case busy, exhausted, rejected
@@ -717,6 +728,20 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
     }
 
+    /// Only the positions of declared resources leave this read. A change of
+    /// account, profile or installed registry retires the caller's receipt.
+    func lookupInstalledSources(request: VortxResourceRequest, stream: VortxResourceRequest,
+                                expected: AcceptedNavigationReceipt) -> VortxProviderLegPolicy.SourceLookup? {
+        let installed = lock.withLock { () -> [VortxResourceAddon]? in
+            guard acceptedNavigationIsCurrent(expected), pendingOwnerTransitions == 0,
+                  (1...128).contains(registry.count) else { return nil }
+            return registry
+        }
+        guard let installed else { return nil }
+        let plan = VortxProviderLegPolicy.SourceLookup(request: request, stream: stream, addons: installed)
+        return acceptedNavigationIsCurrent(expected) ? plan : nil
+    }
+
     /// One admitted metadata selection, not a terminal/ready or persistence receipt.
     /// Its ticket is the existing resource-producing-task identity. An owner/registry
     /// ABA, different facade, explicit Unload/Load, rebind or close retires it.
@@ -731,8 +756,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// cannot authorize a native mutation, watched edit, token/auth or checkpoint.
     /// Check and insertion are in the SAME F transaction; the composed lock drains
     /// changed callbacks only after this method's outermost unlock. Call without B.
-    func dispatchMetadata(_ action: VortxJSON,
-                          expected: AcceptedNavigationReceipt) -> MetadataSelectionReceipt? {
+    func dispatchMetadata(_ action: VortxJSON, expected: AcceptedNavigationReceipt,
+                          focusedLookup: VortxProviderLegPolicy.SourceLookup? = nil) -> MetadataSelectionReceipt? {
         lock.lock(); defer { lock.unlock() }
         guard acceptedNavigationIsCurrent(expected) else { return nil }
         guard pendingOwnerTransitions == 0 else {
@@ -744,7 +769,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         guard name == "Unload"
             || (name == "Load" && string(action["args"]?["model"]) == "MetaDetails") else { return nil }
         guard let data = try? JSONEncoder().encode(action),
-              dispatch(data: data, field: "meta_details"),
+              dispatchLocked(data: data, field: "meta_details", focusedLookup: focusedLookup),
               acceptedNavigationIsCurrent(expected), let ticket = generations["meta_details"] else { return nil }
         return .init(navigation: expected, facade: ObjectIdentifier(self), ticket: ticket,
                      selection: values["meta_details"]?["selected"])
@@ -752,12 +777,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
 
     func dispatchMetadata(_ action: VortxJSON, expected: AcceptedNavigationReceipt,
         admissionFence: VortxNativeMetadataAdmissionFence,
-        original: VortxNativeMetadataAdmissionFence.Stamp) -> MetadataSelectionReceipt? {
+        original: VortxNativeMetadataAdmissionFence.Stamp,
+        focusedLookup: VortxProviderLegPolicy.SourceLookup? = nil) -> MetadataSelectionReceipt? {
         lock.lock(); defer { lock.unlock() }
         // F -> witness, never F -> Bridge/request locks. Recursive inner unlocks
         // cannot drain; the witness releases before this outer F drains callouts.
         return admissionFence.withCurrent(original) {
-            dispatchMetadata(action, expected: expected)
+            dispatchMetadata(action, expected: expected, focusedLookup: focusedLookup)
         } ?? nil
     }
 
@@ -1944,6 +1970,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
 
     func dispatch(data: Data, field: String?) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        return dispatchLocked(data: data, field: field, focusedLookup: nil)
+    }
+
+    private func dispatchLocked(data: Data, field: String?, focusedLookup: VortxProviderLegPolicy.SourceLookup?) -> Bool {
         guard !closed else { return false }
         guard let action = try? JSONDecoder().decode(VortxJSON.self, from: data),
               let name = string(action["action"]) else { return fail("invalid_action") }
@@ -2131,7 +2161,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
             return enqueue(field, initial: project(loading)) { [self] publish in
                 _ = try await session.loadMeta(request: request, stream: stream, addons: addons,
-                    expectedProfileID: profile, onUpdate: { value in publish(project(value)) })
+                    focusedLookup: focusedLookup, expectedProfileID: profile, onUpdate: { value in publish(project(value)) })
                 return [:] // The final provider already published the settled frame.
             }
         }

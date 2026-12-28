@@ -80,7 +80,7 @@ object CatalogLayoutPolicy {
     }
 
     fun isAddonCatalog(row: Catalog): Boolean =
-        row.id != HomeRail.CONTINUE_CATALOG_ID && HomeRail.forCatalog(row) == HomeRail.ADDON_CATALOGS
+        !isHomeWatchRail(row.id) && HomeRail.forCatalog(row) == HomeRail.ADDON_CATALOGS
 
     private fun ranks(order: List<String>): Map<String, Int> {
         val ranks = HashMap<String, Int>(order.size)
@@ -96,7 +96,7 @@ data class CatalogLayout(val hidden: Set<String> = emptySet(), val order: List<S
 
 /** Local folder order and visibility are applied only to the profile's existing add-on slots. */
 internal fun HomeLayout.applyHomeLayout(rows: List<Catalog>): List<Catalog> {
-    if (this == HomeLayout()) return rows
+    if (folders.isEmpty() && order.isEmpty() && pinned.isEmpty() && hidden.isEmpty()) return rows
     val arranged = sections(rows.filter(CatalogLayoutPolicy::isAddonCatalog)) { HomeLayout.rowKey(it.id) }.flatMap { it.rows }
     var next = 0
     return rows.mapNotNull { row -> if (CatalogLayoutPolicy.isAddonCatalog(row)) arranged.getOrNull(next++) else row }

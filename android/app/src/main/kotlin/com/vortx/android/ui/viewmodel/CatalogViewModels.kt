@@ -294,7 +294,11 @@ class HomeViewModel internal constructor(
     private val releaseOwnerTracker = ReleaseCalendarOwnerTracker(currentReleaseBoundary())
     private val pendingContinueWatchingDismissals = linkedSetOf<ContinueWatchingDismissal>()
     private val continueWatchingRollbacks = mutableMapOf<ContinueWatchingDismissal, ContinueWatchingRollback>()
-    private var renderedOwner: ContinueWatchingOwner? = null
+    private val publishedOwner = MutableStateFlow<ContinueWatchingOwner?>(null)
+    internal val homeWatchOwner = publishedOwner.asStateFlow()
+    private var renderedOwner: ContinueWatchingOwner?
+        get() = publishedOwner.value
+        set(value) { publishedOwner.value = value }
     private var lastHomeSurprise: Pair<ContinueWatchingOwner, String>? = null
     private var latestAuthoritativeRows: List<Catalog>? = null
     // For You: rows from the profile's interests and smart collections pinned to Home (Apple parity).
@@ -785,6 +789,14 @@ class HomeViewModel internal constructor(
                 token, continueWatchingPermitToken) && acceptedContinueWatchingPermit == captured
         }
     }
+
+    /** Only retire an existing observation here. Native admission runs on the repository's IO collector. */
+    internal fun homeWatchOwnerCurrent(owner: ContinueWatchingOwner, generation: Long): Boolean =
+        publishedOwner.value === owner && _contentOwnerGeneration.value == generation &&
+            continueWatchingOwnerIsKnown(owner, owner.profileId)
+
+    internal fun homeWatchCurrent(rows: List<Catalog>, owner: ContinueWatchingOwner, generation: Long): Boolean =
+        (_state.value as? UiState.Success)?.data === rows && homeWatchOwnerCurrent(owner, generation)
 
     /** A collected row list may still belong to the previous viewer during an account or profile change. */
     internal fun ownsAmbientRows(rows: List<Catalog>, profileId: String): Boolean {

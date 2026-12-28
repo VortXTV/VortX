@@ -92,7 +92,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     hidden.clear();
     if (restore && !document.hidden && controls.allowed()) {
       controls.show();
-      invoker?.focus({ preventScroll: true });
+      const target = invoker?.closest("[hidden]") ? host.querySelector<HTMLElement>("[data-player-more]") : invoker;
+      target?.focus({ preventScroll: true });
     }
     invoker = null;
     return true;

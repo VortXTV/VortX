@@ -884,6 +884,7 @@ class ProfileStore private constructor(context: Context) {
                 com.vortx.android.downloads.ServerDownloads.owner(it, profile.id))
         }
         com.vortx.android.player.forgetSavedSoundPreset(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        com.vortx.android.player.forgetPlayerControls(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
         // The removed profile's saved source, per-series subtitle choices and remembered source list chips must not
         // outlive it. The settings file refuses edits while an account Restore holds it; they then stay unreadable
         // to every other owner.

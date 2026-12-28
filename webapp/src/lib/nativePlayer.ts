@@ -1,5 +1,7 @@
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountPlayerBrowser } from "./playerBrowseView";
+import { mountActionBar } from "./playerActions";
+import { viewerLocal } from "./viewerLocal";
 import { infoKey, openInfo } from "./playbackInfo";
 import { nativeInfo } from "./nativePlaybackInfo";
 import { el, escapeHtml } from "./dom";
@@ -80,10 +82,11 @@ let wiredHost: HTMLElement | null = null;
 let gamepadHandler: ((event: ControllerInputEvent) => boolean) | null = null;
 let browser: ReturnType<typeof mountPlayerBrowser> | undefined;
 let info: ReturnType<typeof openInfo> | undefined;
+let controlsMenu: ReturnType<typeof nativeControlsMenu> | undefined;
 
 export function dismissNativeBrowser() {
   if (info) { info.dismiss(); return true; }
-  return browser?.dismiss() ?? false;
+  return controlsMenu?.dismiss() || (browser?.dismiss() ?? false);
 }
 
 /** A different handler for every started file, even when the same overlay is reused. */
@@ -113,11 +116,67 @@ function render(host: HTMLElement, title: string, hasNextEpisode: boolean, canBr
       <span style="${TIME_TEXT_STYLE}"><span data-native-position>0:00</span> /</span>
       <button type="button" data-native-action="time-label" title="${escapeHtml(TIME_LABEL_COPY.LABEL_HINT)}">0:00</button>
       <button type="button" data-native-action="info" hidden aria-keyshortcuts="I" title="Playback info (I)">Playback info</button>
+      <button type="button" data-native-action="more" data-player-more aria-expanded="false" aria-haspopup="menu" hidden>More</button>
       <span data-native-clock role="timer" aria-live="off" style="${TIME_TEXT_STYLE}" hidden></span>
     </div>
     ${canBrowse ? `<button type="button" class="pb-sources-btn" id="pl-sources" aria-haspopup="dialog">Sources</button>
       <button type="button" class="pb-opener" id="pl-browse" aria-label="Browse episodes and related titles" aria-haspopup="dialog">⌃</button>` : ""}
+    <div class="pl-menu pa-native" role="menu" aria-label="More player controls" hidden>
+      <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-player-edit>Customize player controls</button>
+      <div data-player-secondary></div>
+    </div>
     <p class="player-error" data-native-status></p>`;
+}
+
+function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
+  const menu = host.querySelector<HTMLElement>(".pa-native")!;
+  const current = () => canControl() && !document.hidden && !info && !browser?.panel();
+  const active = () => !menu.hidden || !actions.panel.hidden;
+  const close = (restore = true) => {
+    if (!active()) return;
+    menu.hidden = actions.panel.hidden = true;
+    actions.more.setAttribute("aria-expanded", "false");
+    if (restore && current()) {
+      actions.more.focus();
+      revealChrome(host);
+    }
+  };
+  const viewer = viewerLocal("player-actions");
+  const actions = mountActionBar(host, menu, { native: true, current, close, canEdit: () => !!viewer?.current() });
+  actions.more.hidden = false;
+  actions.more.addEventListener("click", () => {
+    if (!current()) return;
+    if (active()) return close();
+    menu.hidden = false;
+    actions.more.setAttribute("aria-expanded", "true");
+    revealChrome(host);
+    (menu.querySelector<HTMLButtonElement>("button:not([disabled])") ?? actions.more).focus();
+  });
+  function dismiss() {
+    if (!active()) return false;
+    if (!actions.dismissEditor()) close();
+    return true;
+  }
+  const navigate = (direction: number, repeat: boolean, wrap = false) => {
+    const root = menu.hidden ? actions.panel : menu;
+    const items = Array.from(root.querySelectorAll<HTMLButtonElement>("button:not([disabled])")).filter(item => !item.closest("[hidden]"));
+    const i = items.findIndex(button => button === document.activeElement);
+    if (i < 0) items[0]?.focus();
+    else if (direction) items[wrap ? (i + direction + items.length) % items.length : i + direction]?.focus();
+    else if (!repeat) items[i].click();
+  };
+  const key = (e: KeyboardEvent) => {
+    if (!active() || e.altKey || e.ctrlKey || e.metaKey) return false;
+    if (actions.key(e)) return true;
+    if (["Escape", "GoBack", "Backspace"].includes(e.key)) {
+      if (!e.repeat) dismiss();
+    } else if (["Enter", "Select", " "].includes(e.key)) navigate(0, e.repeat);
+    else if (e.key === "Tab") navigate(e.shiftKey ? -1 : 1, false, true);
+    else if (/^Arrow(Up|Left|Down|Right)$/.test(e.key)) navigate(["ArrowLeft", "ArrowUp"].includes(e.key) ? -1 : 1, e.repeat);
+    else return false;
+    return true;
+  };
+  return { active, close, dismiss, key, navigate, more: actions.more };
 }
 
 function setStatus(host: HTMLElement, text: string): void {
@@ -196,7 +255,7 @@ function revealChrome(host: HTMLElement): void {
   if (!autoHide || paused || status) return;
   const mounted = captureMount(host);
   hideTimer = setTimeout(() => {
-    if (!mounted() || browser?.panel() || info) return;
+    if (!mounted() || browser?.panel() || info || controlsMenu?.active()) return;
     hideTimer = null;
     setChromeHidden(host, true);
   }, HIDE_AFTER_MS);
@@ -217,6 +276,8 @@ function stopMonitoring(): void {
 }
 
 function teardown(): void {
+  controlsMenu?.close(false);
+  controlsMenu = undefined;
   info?.dismiss(false);
   browser?.dispose();
   browser = undefined;
@@ -288,6 +349,8 @@ function isNativeControlTarget(target: EventTarget | null): boolean {
 function wireBackOnly(host: HTMLElement, ownsPlayback?: () => boolean): void {
   const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
   if (infoButton) infoButton.hidden = true;
+  const more = host.querySelector<HTMLElement>("[data-player-more]");
+  if (more) more.hidden = true;
   const mounted = captureMount(host);
   wiredHost = host;
   host.onclick = (event) => {
@@ -361,12 +424,17 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
   };
   keyHandler = (event: KeyboardEvent) => {
     if (!mounted() || event.defaultPrevented || editingKey(event)) return;
-    if (info?.key(event) || (!info && browser?.key(event))) {
+    if (event.repeat && (event.key === "Escape" || event.code === "Escape")) {
       event.preventDefault();
       event.stopImmediatePropagation();
       return;
     }
-    if (info || browser?.panel()) return;
+    if (controlsMenu?.key(event) || info?.key(event) || (!info && browser?.key(event))) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (info || browser?.panel() || controlsMenu?.active()) return;
     const isEscape = event.key === "Escape" || event.code === "Escape";
     revealChrome(host);
     if (modified(event)) return;
@@ -450,6 +518,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const advanceTo = (start: (current: () => boolean) => void) => {
     if (!canAdvance()) return;
     requestedNext = true;
+    controlsMenu?.close(false);
     info?.dismiss(false);
     start(current);
   };
@@ -475,11 +544,13 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const showInfo = () => {
     if (!canControl() || browser?.panel() || document.hidden) return;
     if (info) return info.dismiss();
+    controlsMenu?.close(false);
     revealChrome(host);
     info = openInfo(host, nativeInfo(), restore => {
       info = undefined;
       if (restore && ownsControls()) {
-        host.querySelector<HTMLElement>('[data-native-action="info"]')?.focus({ preventScroll: true });
+        const invoker = host.querySelector<HTMLElement>('[data-native-action="info"]');
+        (invoker?.closest("[hidden]") ? controlsMenu?.more : invoker)?.focus({ preventScroll: true });
         revealChrome(host);
       }
     });
@@ -513,12 +584,13 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   playbackCurrent = captureNativePlayback();
   const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
   if (infoButton) infoButton.hidden = false;
+  controlsMenu = nativeControlsMenu(host, canControl);
   const browse = options.browse;
   if (browse) browser = mountPlayerBrowser(host, {
     ...browse,
     play: video => advanceTo(alive => browse.play(video, alive)),
   }, {
-    allowed: () => !info && canControl(), seconds: () => transferTime ?? initialTime, show: () => revealChrome(host),
+    allowed: () => !info && !controlsMenu?.active() && canControl(), seconds: () => transferTime ?? initialTime, show: () => revealChrome(host),
   });
   setStatus(host, "");
   autoHide = true;
@@ -528,16 +600,21 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (!canControl() || document.hidden || isTypingTarget(document.activeElement)) return false;
     if (info) return info.gamepad(action, repeat);
     if (browser?.panel()) return browser.gamepad({ action, repeat });
+    const move = action === "moveLeft" || action === "moveUp" ? -1 : action === "moveRight" || action === "moveDown" ? 1 : 0;
+    if (controlsMenu?.active()) {
+      if (!move && action !== "select") return false;
+      controlsMenu.navigate(move, repeat);
+      return true;
+    }
     if (!repeat && action === "info") { showInfo(); return true; }
     if (!repeat && action === "sources" && browser) return browser.open("sources", true);
     if (!repeat && action === "moveDown" && browser &&
         host.querySelector(".native-transport")?.contains(document.activeElement)) return browser.open("titles", true);
-    const move = action === "moveLeft" || action === "moveUp" ? -1 : action === "moveRight" || action === "moveDown" ? 1 : 0;
     const seek = action === "seekBack" || action === "seekForward";
     if (repeat && !move && !seek) return false;
     if (move || action === "select") {
-      const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>("button[data-native-action]"))
-        .filter(button => !button.disabled && !button.closest("[hidden]"));
+      const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>("button[data-native-action], .native-transport #pl-sources"))
+        .filter(button => !button.disabled && !button.closest("[hidden], [inert]"));
       const pause = buttons.find(button => button.dataset.nativeAction === "pause");
       if (!pause) return false;
       const hidden = host.querySelector<HTMLElement>(".native-transport")?.style.opacity === "0";
@@ -563,6 +640,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (retired || mine !== session) return false;
     if (current() && (requestedNext || options.canControl?.() !== false)) return true;
     retired = true;
+    controlsMenu?.close(false);
     info?.dismiss(false);
     stopMonitoring();
     return false;

@@ -1,3 +1,4 @@
+import { bindPosterOwner } from "../lib/posterOwner";
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
 import { acceptsCatalog, catalogPages, distinctTitles, fetchSearchPage, searchableRefs, supportsResource, type CatalogRef } from "../lib/addon";
@@ -261,6 +262,7 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
     grid,
   };
   paging = p;
+  bindPosterOwner(grid, current);
   // The typed query has already selected and ordered these exact catalogues. Reuse the
   // same first pages for suggestions. Hiding the panel must leave the grid running.
   const pages = p.refs.map(ref => ref.read(p.current, p.controller.signal));

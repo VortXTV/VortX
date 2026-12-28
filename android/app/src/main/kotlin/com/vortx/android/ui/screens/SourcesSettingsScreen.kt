@@ -154,6 +154,10 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 title = "Source order",
                 footer = "Sources opens in Add-on order. Choose Best on a title to see VortX’s ranking with these priorities.",
             ) {
+                com.vortx.android.ui.components.MovieFocusSwitch { checked, change ->
+                    ToggleRow(stringResource(R.string.source_movie_focus), stringResource(R.string.source_movie_focus_detail),
+                        checked, change)
+                }
                 ToggleRow(
                     label = "Use add-on order",
                     detail = "Use the order your add-ons return for automatic playback.",

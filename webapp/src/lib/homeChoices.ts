@@ -4,7 +4,14 @@ import { canonicalJSONHashSync, newProfileEditEventID } from "./nativeProfileEve
 import { homeProfile, libraryText } from "./store";
 import { canDisplaySavedPosters, sessionOwner } from "./vault";
 
+export interface HomeWatchOptions {
+  visibility: "show" | "dim" | "hide";
+  split: boolean;
+  recent: boolean;
+}
+
 export interface HomeChoices {
+  watch?: HomeWatchOptions;
   featured: string[];
   dismissed: string[];
   tasteEnabled?: boolean;

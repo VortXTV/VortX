@@ -1,5 +1,6 @@
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountPlayerBrowser } from "./playerBrowseView";
+import { mountActionBar, type Shortcut } from "./playerActions";
 import { infoKey, openInfo } from "./playbackInfo";
 import { observeHlsInfo, webInfoReader } from "./webPlaybackInfo";
 import type Hls from "hls.js";
@@ -280,7 +281,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-top">
         <button class="pl-icon pl-back" data-action="close-player" aria-label="Back" aria-keyshortcuts="Escape" title="Back (Escape)">${icon("chevron-left") || "‹"}<span>Back</span></button>
         <div class="pl-title" id="pl-title"></div>
-        ${ctx.browse ? '<button type="button" id="pl-sources" class="pb-sources-btn" aria-haspopup="dialog">Sources</button>' : ""}
+        ${ctx.browse && !ctx.live ? '<button type="button" id="pl-sources" class="pb-sources-btn" aria-haspopup="dialog">Sources</button>' : ""}
         ${ctx.liveChannel ? `
           <button type="button" class="pl-icon pl-channel" id="pl-channel-previous" hidden>CH−</button>
           <button type="button" class="pl-icon pl-channel" id="pl-channel-next" hidden>CH+</button>
@@ -329,7 +330,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
           <span class="pl-clock" id="pl-clock" role="timer" aria-live="off" style="font-variant-numeric:tabular-nums;font-size:0.85rem;padding:0 0.5rem;white-space:nowrap" hidden></span>
           <button class="pl-icon" id="pl-subs-btn" aria-label="Subtitles" aria-haspopup="true" aria-keyshortcuts="C T" title="Subtitles (C toggles preferred track; T opens menu)">${icon("subtitles") || "CC"}</button>
           <button class="pl-icon" id="pl-snap" aria-label="Save frame">${icon("camera") || "▣"}</button>
-          <button class="pl-icon" id="pl-settings-btn" aria-label="Playback settings" aria-haspopup="true" aria-keyshortcuts="I" title="Playback settings (I; Escape closes menus)">${icon("settings") || "⚙"}</button>
+          <button class="pl-icon" id="pl-settings-btn" data-player-more aria-label="Playback settings and more" aria-haspopup="menu" aria-expanded="false" aria-keyshortcuts="I" title="Playback settings and more (I; Escape closes menus)">${icon("settings") || "⚙"}</button>
           <button class="pl-icon" id="pl-cast" aria-label="Cast" hidden disabled>${icon("cast") || "▶"}</button>
           <button class="pl-icon" id="pl-pip" aria-label="Picture in picture" aria-keyshortcuts="P" title="Picture in picture (P)">${icon("pip") || "⧉"}</button>
           <button class="pl-icon" id="pl-fs" aria-label="Fullscreen" aria-keyshortcuts="F" title="Fullscreen (F)">${icon("fullscreen") || "⤢"}</button>
@@ -337,7 +338,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         ${ctx.browse ? '<button type="button" class="pb-opener" id="pl-browse" aria-label="Browse episodes and related titles" aria-haspopup="dialog">⌃</button>' : ""}
       </div>
 
-      <div class="pl-menu" id="pl-menu-settings" role="menu" hidden></div>
+      <div class="pl-menu" id="pl-menu-settings" role="menu" aria-label="Playback settings and more" hidden>
+        <button type="button" class="pl-menu-item" role="menuitem" data-action="player-info">Playback info</button>
+        <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-player-edit>Customize player controls</button>
+        <div data-player-secondary></div>
+        <div id="pl-menu-choices"></div>
+      </div>
       <div class="pl-menu" id="pl-menu-subs" role="menu" hidden></div>
       <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>
       <div class="pl-timing-notice" id="pl-timing-notice" role="status" aria-live="polite" hidden></div>
@@ -889,20 +895,27 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const moments = ctx.momentSource && !ctx.live ? savedMoments(video, ctx.momentSource) : null;
   let shownMoments: ReturnType<NonNullable<typeof moments>> = null;
   let momentNotice = "";
+  const subtitleInvoker = () => settingsMenu.contains($("pl-subs-btn")) ? actions.more : $("pl-subs-btn")!;
   const closeMenus = () => {
+    const restore = openMenu === "subs" && subtitleInvoker() === actions.more;
     info?.dismiss(false);
     settingsMenu.hidden = true;
+    actions.panel.hidden = true;
+    actions.more.setAttribute("aria-expanded", "false");
     settingsMenu.querySelector(".pl-moments")?.remove();
     shownMoments = null;
     momentNotice = "";
     subsMenu.hidden = true;
+    const wasOpen = openMenu !== null;
     openMenu = null;
     timing.menuClosed();
+    if (restore) actions.more.focus();
+    if (wasOpen) show();
   };
-  const showInfo = () => {
+  const showInfo = (from?: HTMLElement) => {
     if (document.hidden || !ownsVideo() || stillWatching.isPrompting() || timing.earOpen() ||
         previewTime !== null || pinch || holdFrom || browser?.panel()) return;
-    const invoker = openMenu === "settings" ? $("pl-settings-btn") : stage;
+    const invoker = from ?? (openMenu === "settings" ? $("pl-settings-btn") : stage);
     closeMenus();
     openMenu = "info";
     show();
@@ -916,7 +929,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         invoker?.focus({ preventScroll: true });
         show();
       }
-    });
+    }, document.documentElement.classList.contains("tv") ? () => actions.more.click() : undefined);
     const current = info;
     const refresh = () => {
       if (info !== current) return;
@@ -967,7 +980,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       (ctx.canSeek?.() ?? true) && video.isConnected !== false ? liveDVR(video, hls, programme, now) : undefined;
   const buildSettingsMenu = () => {
     const focused = focusedItem(settingsMenu);
-    const sections = ['<button type="button" class="pl-menu-item" role="menuitem" data-action="player-info">Playback info</button>'];
+    const sections: string[] = [];
     const source = !sourceRetired && ctx.sourcePresentation?.();
     if (source) {
       sections.push(`<div class="pl-source-details"><div class="pl-menu-h">Reported source</div>
@@ -1045,7 +1058,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // Sleep timer: pause playback after the chosen delay.
     const sleepRows = SLEEPS.map((s) => ({ label: s.label, value: String(s.mins), active: sleepMins === s.mins }));
     sections.push(`<div class="pl-menu-h">Sleep Timer</div>${menuItems(sleepRows, "player-sleep")}`);
-    settingsMenu.innerHTML = sections.join("");
+    $("pl-menu-choices")!.innerHTML = sections.join("");
     if (focused?.action === "player-speed" && ((focused.value === "faster" && rate >= 2) ||
       (focused.value === "slower" && rate <= 0.5))) focused.value = String(rate);
     // A profile change disables every speed button. Keep focus in the menu on a safe, selected item.
@@ -1170,7 +1183,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (openMenu === "subs") buildSubsMenu();
     },
     closeMenus: () => closeMenus(),
-    restoreFocus: () => $("pl-subs-btn")?.focus(),
+    restoreFocus: () => subtitleInvoker().focus(),
   });
   const trackChanged = () => {
     if (disposed || (!repair && openMenu !== "subs")) return;
@@ -1188,29 +1201,39 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   window.addEventListener?.("vortx:addons-changed", trackChanged);
   video.textTracks?.addEventListener?.("change", trackChanged);
   video.textTracks?.addEventListener?.("removetrack", trackChanged);
-  $("pl-settings-btn")!.addEventListener("click", () => {
+  const openSettings = (shortcut?: Shortcut) => {
     endHold();
-    const show = openMenu !== "settings";
     timing.closeEar();
     closeMenus();
-    if (show) {
-      syncSpeed();
-      buildSettingsMenu();
-      settingsMenu.hidden = false;
-      openMenu = "settings";
+    syncSpeed();
+    buildSettingsMenu();
+    settingsMenu.hidden = false;
+    openMenu = "settings";
+    actions.more.setAttribute("aria-expanded", "true");
+    show();
+    if (shortcut || document.documentElement.classList.contains("tv")) {
+      const target = shortcut ? `[data-action="player-${shortcut}"]:not([disabled])` : '[data-action="player-info"]';
+      (settingsMenu.querySelector<HTMLElement>(target + '[role="menuitemradio"][aria-checked="true"]') ??
+        settingsMenu.querySelector<HTMLElement>(target) ?? settingsMenu.querySelector<HTMLElement>("[data-player-edit]"))?.focus();
     }
+  };
+  $("pl-settings-btn")!.addEventListener("click", () => {
+    if (openMenu === "settings") closeMenus();
+    else openSettings();
   });
   $("pl-subs-btn")!.addEventListener("click", () => {
     endHold();
-    const show = openMenu !== "subs";
+    const opening = openMenu !== "subs";
     timing.closeEar();
     closeMenus();
-    if (show) {
+    if (opening) {
       captions.refresh();
       renderer.refresh();
       buildSubsMenu();
       subsMenu.hidden = false;
       openMenu = "subs";
+      show();
+      if (subtitleInvoker() === actions.more) subsMenu.querySelector<HTMLElement>("button:not([disabled])")?.focus();
     }
   });
 
@@ -1226,7 +1249,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!menu || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return false;
     if (e.target instanceof HTMLElement && typeof e.target.matches === "function" && e.target.matches("input[type=range]")) return false;
     const direction = e.key === "ArrowDown" ? 1 : -1;
-    const items = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled])"));
+    const items = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled])")).filter(item => !item.closest("[hidden]"));
     if (items.length === 0) return false;
     const at = items.findIndex((item) => item === document.activeElement);
     const next = at < 0 ? (direction > 0 ? 0 : items.length - 1) : at + direction;
@@ -1254,7 +1277,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (cancelSeek()) return true;
     if (timing.escape()) return true;
     if (!openMenu) return dismissUpcoming("back") || cancelCountdown();
+    if (actions.dismissEditor()) return true;
+    const restore = openMenu === "settings" && settingsMenu.contains(document.activeElement);
     closeMenus();
+    if (restore) actions.more.focus();
     return true;
   };
 
@@ -1264,7 +1290,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
     if (e.defaultPrevented || editingKey(e)) return;
-    if (info?.key(e) || (!info && browser?.key(e))) {
+    if ((!stillWatching.isPrompting() && actions.key(e)) || info?.key(e) || (!info && browser?.key(e))) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
@@ -1276,6 +1302,29 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!openMenu && !stillWatching.isPrompting() && !timing.earOpen() &&
         (infoKey(e) || (tvOK && e.target === stage))) {
       if (!e.repeat) showInfo();
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    // On a focused toolbar button the media keys already yield. Keep Down for the episode drawer.
+    if (!openMenu && !stillWatching.isPrompting() && !timing.earOpen() && e.target instanceof HTMLElement &&
+        e.target.matches(".pl-bar button") && document.documentElement.classList.contains("tv") &&
+        !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && (tvOK || e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      const hidden = stage.classList.contains("pl-hidden");
+      show();
+      const buttons = Array.from(stage.querySelectorAll<HTMLButtonElement>(".pl-bar button:not([disabled])"))
+        .filter(button => !button.closest("[hidden]"));
+      const index = buttons.findIndex(button => button === e.target);
+      if (hidden || index < 0) actions.more.focus();
+      else if (!tvOK) buttons[index + (e.key === "ArrowRight" ? 1 : -1)]?.focus();
+      else if (!e.repeat) buttons[index].click();
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (tvOK && openMenu && e.target instanceof HTMLElement && e.target.matches("button") &&
+        (settingsMenu.contains(e.target) || subsMenu.contains(e.target))) {
+      if (!e.repeat && !e.target.closest("[hidden]") && !e.target.hasAttribute("disabled")) e.target.click();
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
@@ -1595,6 +1644,23 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const rate = video.playbackRate;
     return Number.isFinite(rate) ? rate + "×" : "Unknown";
   };
+  const actionViewer = viewerLocal("player-actions");
+  const actions = mountActionBar(stage, settingsMenu, {
+    native: false,
+    canEdit: () => !!actionViewer?.current(),
+    current: () => ownsVideo() && !document.hidden && !stillWatching.isPrompting() && !browser?.panel() && !info && !timing.earOpen(),
+    close: closeMenus,
+    eligible: key => {
+      if (key === "speed") return speedCurrent() && onDemand();
+      if (key === "audio") return !!ctx.audioMenu?.().tracks.length;
+      if (key === "quality") return (hls?.levels?.length ?? 0) > 1;
+      return true;
+    },
+    shortcut: key => {
+      if (key === "info") showInfo(stage.querySelector<HTMLElement>('[data-quick="info"]')!);
+      else openSettings(key);
+    },
+  });
   const unavailable = "That speed is unavailable.";
   let speedNote = "";
   let speedReady = false;
@@ -1608,6 +1674,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const syncSpeed = (starting = false) => {
     if (disposed) return;
+    actions.refresh();
     const ready = onDemand() && speedCurrent();
     touchSeek.hidden = !ready;
     if (ready === speedReady && !(starting && ready && heldRate === null)) return;
@@ -1904,7 +1971,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const onWheel = (e: WheelEvent) => {
     if (info || e.ctrlKey || e.metaKey) return;
     const target = e.target as Node | null;
-    if (target && (settingsMenu.contains(target) || subsMenu.contains(target) || earBar.contains(target))) return;
+    if (target && (settingsMenu.contains(target) || actions.panel.contains(target) || subsMenu.contains(target) || earBar.contains(target))) return;
     const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
     if (e.shiftKey) {
       const delta = (e.deltaY !== 0 ? e.deltaY : e.deltaX) * scale;
@@ -2112,6 +2179,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (stillDialog && !stillDialog.hidden) return stillDialog;
     if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]')) return null;
     if (info) return info.panel;
+    if (!actions.panel.hidden) return actions.panel;
     if (timing.earOpen()) return earBar;
     if (browser?.panel()) return browser.panel();
     return openMenu === "subs" ? subsMenu : openMenu === "settings" ? settingsMenu : stage;

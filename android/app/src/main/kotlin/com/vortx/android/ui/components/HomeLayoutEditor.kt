@@ -17,6 +17,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -82,6 +84,25 @@ internal fun rememberHomeLayout(): HomeLayoutAccess? {
     }
 }
 
+private class HomeLayoutDialogState {
+    data class Opening(
+        val tv: Boolean, val onAddons: (() -> Unit)?, val onImport: (() -> Unit)?,
+        val existing: CatalogLayoutEditorState?, val onItem: ((MetaItem) -> Unit)?,
+    )
+    var opening by mutableStateOf<Opening?>(null)
+    var returning by mutableStateOf(false)
+}
+
+private val LocalHomeLayoutDialog = compositionLocalOf<HomeLayoutDialogState?> { null }
+
+/** A layout edit can replace the entire Home board. Keep the dialog and its focus with the same viewer. */
+@Composable
+internal fun HomeLayoutDialogHost(access: HomeLayoutAccess?, content: @Composable () -> Unit) {
+    val state = remember(access?.owner) { access?.let { HomeLayoutDialogState() } }
+    CompositionLocalProvider(LocalHomeLayoutDialog provides state, content = content)
+    if (access != null && state != null) HomeLayoutDialog(access, state)
+}
+
 @Composable
 internal fun HomeLayoutButton(
     tv: Boolean,
@@ -91,21 +112,27 @@ internal fun HomeLayoutButton(
     existing: CatalogLayoutEditorState? = null,
     onItem: ((MetaItem) -> Unit)? = null,
 ) {
-    val access = rememberHomeLayout() ?: return
-    var open by remember(access.owner) { mutableStateOf(false) }
+    val host = LocalHomeLayoutDialog.current
+    val standalone = if (host == null) rememberHomeLayout() ?: return else null
+    val state = host ?: remember(standalone?.owner) { HomeLayoutDialogState() }
     val label = stringResource(R.string.home_layout_edit)
     val trigger = remember { FocusRequester() }
-    var returning by remember(access.owner) { mutableStateOf(false) }
-    if (tv) TvFilterChip(label, false, { open = true }, modifier.focusRequester(trigger))
-    else Chip(label, false, { open = true }, modifier)
-    LaunchedEffect(returning) {
-        if (tv && returning) {
+    fun open() { state.opening = HomeLayoutDialogState.Opening(tv, onAddons, onImport, existing, onItem) }
+    if (tv) TvFilterChip(label, false, ::open, modifier.focusRequester(trigger))
+    else Chip(label, false, ::open, modifier)
+    LaunchedEffect(state, state.returning) {
+        if (tv && state.returning) {
             withFrameNanos { }
             trigger.focusIfAttached()
-            returning = false
+            state.returning = false
         }
     }
-    if (!open) return
+    if (standalone != null) HomeLayoutDialog(standalone, state)
+}
+
+@Composable
+private fun HomeLayoutDialog(access: HomeLayoutAccess, state: HomeLayoutDialogState) {
+    val (tv, onAddons, onImport, existing, onItem) = state.opening ?: return
     if (tv) TvAmbientBlocker()
     val editor = existing ?: rememberCatalogLayoutEditorState() ?: return
     val repository = (LocalContext.current.applicationContext as? VortXApplication)?.catalogRepository as? NativeCatalogRepository
@@ -114,7 +141,7 @@ internal fun HomeLayoutButton(
     val queries = remember(access, inventory) { inventory?.queries.orEmpty().filter { access.visible(it.localId) } }
     val grouped = remember(browseRows) { browseRows.mapTo(linkedSetOf()) { it.localId } }
     var browsing by remember(access, inventory) { mutableStateOf<Boolean?>(null) }
-    fun close() { open = false; returning = true }
+    fun close() { state.opening = null; state.returning = tv }
     fun back() { if (browsing != null) browsing = null else close() }
     Dialog(onDismissRequest = ::back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val search = browsing
@@ -211,13 +238,16 @@ internal fun HomeLayoutEditor(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.home_layout_edit), Modifier.weight(1f).semantics { heading() },
                 style = VortXTheme.type.sectionTitle)
-            XperienceAction(stringResource(R.string.home_layout_done), tv, modifier = Modifier.focusRequester(done), onClick = onClose)
+            XperienceAction(stringResource(R.string.home_layout_done), tv, modifier = Modifier.testTag("layout-done").focusRequester(done), onClick = onClose)
         }
         if (failed) Text(stringResource(R.string.home_layout_error), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         LazyColumn(Modifier.weight(1f).testTag("layout-list"), state = list, verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item(key = "layout-header") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(stringResource(R.string.home_layout_intro), style = VortXTheme.type.body)
+                    HomeWatchControls(tv, layout.watch) { options ->
+                        failed = !onSave(layout.copy(watch = options))
+                    }
                     if (entries.any { it.hidden }) Text(stringResource(R.string.home_layout_base_hidden), style = VortXTheme.type.label)
                     val brand = stringResource(R.string.home_layout_bingecat)
                     if (bingeCat.isNotEmpty()) {

@@ -57,6 +57,9 @@ import com.vortx.android.home.TRAKT_WATCHLIST_CATALOG_ID
 import com.vortx.android.home.UPCOMING_EPISODES_CATALOG_ID
 import com.vortx.android.home.UPCOMING_MOVIES_CATALOG_ID
 import com.vortx.android.home.HomeRail
+import com.vortx.android.home.HOME_RECENT_ID
+import com.vortx.android.home.isHomeContinue
+import com.vortx.android.ui.components.HomeWatchSurface
 import com.vortx.android.ui.home.PhoneHeroPolicy
 import com.vortx.android.ui.home.PhoneHeroRequest
 import com.vortx.android.ui.HomeRowItem
@@ -103,6 +106,7 @@ fun HomeScreen(
     onDiscover: (() -> Unit)? = null,
     onBrowseCatalog: ((Catalog) -> Unit)? = null,
     onCatalogItem: ((MetaItem) -> Unit)? = null,
+    opensQuickView: Boolean = false,
     onQuickView: ((MetaItem) -> Unit)? = null,
     onImportedCollections: (() -> Unit)? = null,
     onAddons: (() -> Unit)? = null,
@@ -135,11 +139,11 @@ fun HomeScreen(
             HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
             ErrorState(s.message, onRetry = viewModel::load, modifier = Modifier.weight(1f))
         }
-        is UiState.Success ->
+        is UiState.Success -> HomeWatchSurface(viewModel, s.data) { displayed ->
             // Belt-and-braces: the ViewModel never publishes an empty Success today, but if that
             // contract ever regresses, render the composed empty state -- a bare black Home screen
             // (a symptom seen on device) must be unrepresentable here.
-            if (s.data.isEmpty()) {
+            if (displayed.isEmpty()) {
                 Column(modifier.fillMaxSize()) {
                     HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
                     EmptyState("No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
@@ -147,25 +151,29 @@ fun HomeScreen(
                 }
             } else {
                 TraktHomeBadges(viewModel, s.data) {
-                    HomeContent(
-                        s.data,
-                        collections,
-                        hubOrder,
-                        hubHidden,
-                        onItem,
-                        onDirectResume,
-                        onDiscover,
-                        onBrowseCatalog,
-                        onCatalogItem,
-                        onQuickView,
-                        onImportedCollections,
-                        onAddons,
-                        lastStreamStore,
-                        viewModel,
-                        modifier,
-                    )
+                    com.vortx.android.ui.components.MovieFocusHome(viewModel, s.data, modifier,
+                        usesQuickView = opensQuickView) { homeModifier ->
+                        HomeContent(
+                            displayed,
+                            collections,
+                            hubOrder,
+                            hubHidden,
+                            onItem,
+                            onDirectResume,
+                            onDiscover,
+                            onBrowseCatalog,
+                            onCatalogItem,
+                            onQuickView,
+                            onImportedCollections,
+                            onAddons,
+                            lastStreamStore,
+                            viewModel,
+                            homeModifier,
+                        )
+                    }
                 }
             }
+        }
     }
 }
 
@@ -199,7 +207,7 @@ private fun HomeContent(
         ?.let { target -> downloadRecords.singleOrNull(target::matches)?.id }
     // WHY audit R01: direct resume belongs only to the first Continue Watching hero, never ordinary cards.
     // An up-next hero names a finished episode: it opens Detail on the next one, never replays the old link.
-    val heroCanDirectResume = heroCatalog?.id == "continue" && !heroCatalog.readOnly && initialHero != null &&
+    val heroCanDirectResume = heroCatalog != null && isHomeContinue(heroCatalog.id) && !heroCatalog.readOnly && initialHero != null &&
         initialHero.preferredEpisode?.upNext != true && (renderedHeroDownload != null || savedStream?.let {
         it.mediaId == initialHero.id && it.mediaType == initialHero.type && it.positionMs > 0L &&
             !it.url.startsWith("file:", ignoreCase = true)
@@ -345,8 +353,7 @@ private fun HomeContent(
                 is HomeRowItem.CatalogRow -> {
                     val catalog = row.catalog
                     // The leading Continue Watching rail carries the editorial kicker, like tvOS.
-                    val eyebrow = when (catalog.id) {
-                        "continue" -> "Pick up where you left off"
+                    val eyebrow = if (isHomeContinue(catalog.id)) "Pick up where you left off" else when (catalog.id) {
                         TOP_PICKS_CATALOG_ID -> "Based on what you watch"
                         UPCOMING_EPISODES_CATALOG_ID, UPCOMING_MOVIES_CATALOG_ID -> "Coming soon"
                         TRAKT_WATCHLIST_CATALOG_ID -> "From Trakt"
@@ -359,9 +366,10 @@ private fun HomeContent(
                         // Watching keeps its established direct-detail/resume behavior and long-press menu.
                         onItem = { item ->
                             when {
-                                catalog.id == "continue" && !viewModel.isContinueWatchingTapCurrent(item) -> Unit
-                                catalog.id == "continue" && catalog.readOnly -> onItem(item)
-                                catalog.id == "continue" -> viewModel.localContinueWatchingResume(item)?.let(onDirectResume)
+                                isHomeContinue(catalog.id) && !viewModel.isContinueWatchingTapCurrent(item) -> Unit
+                                isHomeContinue(catalog.id) && catalog.readOnly -> onItem(item)
+                                isHomeContinue(catalog.id) -> viewModel.localContinueWatchingResume(item)?.let(onDirectResume)
+                                catalog.id == HOME_RECENT_ID -> onItem(item)
                                 onCatalogItem != null -> onCatalogItem(item)
                                 else -> onItem(item)
                             }

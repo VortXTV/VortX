@@ -1,3 +1,4 @@
+import { bindPosterOwner, capturePosterViewer } from "../lib/posterOwner";
 import {
   browserLibraryItems, continueWatching, hasNativeAccountProjection, nativeLibraryItems,
   nativeWatchlistItems, profileLocalKey,
@@ -101,6 +102,8 @@ export function renderLibrary(host: HTMLElement): void {
   }).join("");
   const note = native ? `<p>Account Watchlist changes sync automatically and stay queued offline. Save keeps a separate browser-local bookmark; native Account Library membership is managed in VortX.</p>` : "";
   host.innerHTML = `<div class="board">${sections}${note}${mdblistSectionHtml()}</div>`;
+  const board = host.querySelector?.<HTMLElement>(".board");
+  if (board) bindPosterOwner(board, capturePosterViewer());
   for (const mount of bind) mount();
   mountMdblistLists(host);
 }

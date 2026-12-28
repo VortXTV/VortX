@@ -3,9 +3,13 @@ import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, catalogPages, supportsResource, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { hashFor } from "../lib/router";
+import { isSchedule } from "../lib/series";
 import { icon } from "../lib/icons";
-import { continueWatching, hiddenRailCount, isRailHidden, libraryText, retirePosterSaves, savedPosterItems } from "../lib/store";
+import { type CWEntry, hiddenRailCount, isRailHidden, libraryText, retirePosterSaves, savedPosterItems } from "../lib/store";
 import { catalogLayout } from "./catalogLayout";
+import { bindPosterOwner } from "../lib/posterOwner";
+import { openHomeChoices } from "../lib/homeChoices";
+import { bindHomeWatch } from "./homeWatch";
 import { isBingeCat } from "../lib/homeLayout";
 import { dashboardShell } from "./catalogDashboard";
 import { personaliseBoard } from "./homePersonalisation";
@@ -65,7 +69,9 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
     <button class="board-unhide" id="home-taste" type="button" hidden>Use my history and Library for Top Picks</button>
     <button class="board-unhide" id="home-restore-picks" type="button" hidden>Restore dismissed picks</button>
     <button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
-  host.innerHTML = `<div class="board">${tools}${layout?.editable ? dashboardShell() : ""}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? continueWatchingRail() : ""}${topPicksPlaceholder()}<div id="home-catalogs">${refs.length ? rails : emptyBoard()}</div></div>`;
+  host.innerHTML = `<div class="board">${tools}${layout?.editable ? dashboardShell() : ""}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? '<div id="home-viewing" hidden></div>' : ""}${topPicksPlaceholder()}<div id="home-catalogs">${refs.length ? rails : emptyBoard()}</div></div>`;
+  const board = host.querySelector?.<HTMLElement>(".board");
+  if (board) bindPosterOwner(board, order.current);
   return { ...order, layout };
 }
 
@@ -77,24 +83,29 @@ function topPicksPlaceholder(): string {
     </section>`;
 }
 
-/** A "Continue Watching" rail of in-progress titles, shown at the top of Home. Empty when nothing is
- *  in progress. Cards reuse posterCard and link to Detail (where re-playing resumes from the saved spot). */
-function continueWatchingRail(): string {
-  const cw = continueWatching();
-  if (!cw.length) return "";
-  return `
-    <section class="rail-section" aria-labelledby="rail-cw">
-      <h2 class="rail-title" id="rail-cw">Continue Watching</h2>
-      <div class="rail" role="list">${cw
-        .map((item) =>
-          removableCard(
-            item,
-            "cw",
-            "Remove from Continue Watching",
-            item.duration > 0 ? item.position / item.duration : undefined,
-          ),
-        )
-        .join("")}</div>
+/** Partition the existing, already deduplicated rail without changing its actions or order. */
+export function viewingRails(rows: CWEntry[], split: boolean, recent: MetaItem[]): string {
+  function rail(items: CWEntry[], id: string, suffix = "") {
+    return items.length ? `
+      <section class="rail-section" aria-labelledby="${id}">
+        <h2 class="rail-title" id="${id}">Continue Watching${suffix}</h2>
+        <div class="rail" role="list">${items.map(item => removableCard(item, "cw", "Remove from Continue Watching",
+          item.duration > 0 ? item.position / item.duration : undefined)).join("")}</div>
+      </section>` : "";
+  }
+  const watching = split
+    ? rail(rows.filter(row => row.type === "movie"), "rail-cw-movies", " · Movies") +
+      rail(rows.filter(row => row.type === "series"), "rail-cw-series", " · Series") +
+      rail(rows.filter(row => row.type !== "movie" && row.type !== "series"), "rail-cw-other", " · Other")
+    : rail(rows, "rail-cw");
+  if (!recent.length) return watching;
+  return watching + `
+    <section class="rail-section" data-local-history aria-labelledby="rail-recent">
+      <div class="rail-head">
+        <h2 class="rail-title" id="rail-recent">Recently Watched</h2>
+        <button type="button" class="rail-hide" id="home-hide-recent" aria-label="Hide Recently Watched" title="Hide this row">×</button>
+      </div>
+      <div class="rail" role="list">${recent.map(item => posterCard(item)).join("")}</div>
     </section>`;
 }
 
@@ -142,13 +153,22 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
     }
   };
   if (!current()) { retire(); return; }
-  const board = personaliseBoard(metadata, refs, current, posterCard, pool => mountFeatured(pool, current, () => order.bound), retire);
+  const viewer = order.bound ? openHomeChoices() : null;
+  const repaint = new Map<number, () => void>();
+  const watch = bindHomeWatch(viewer, current, viewingRails, () => {
+    repaint.forEach(refresh => refresh());
+    board.refreshWatch();
+    layout?.refreshPreview();
+  });
+  const board = personaliseBoard(metadata, refs, current, posterCard, pool => mountFeatured(pool, current, () => order.bound),
+    retire, viewer, watch);
   // Retire this board's queued and active rails immediately. Detail may still share its metadata.
   const readers = new Map<number, AbortController>();
   const offered = new Map<number, MetaItem[]>();
   const layout = order.layout?.bind(current, railTitle, (i, hide, changed) => {
     if (changed) {
       readers.get(i)?.abort();
+      repaint.delete(i);
       offered.delete(i);
       board.omit(i);
       const body = document.getElementById("rail-body-" + i);
@@ -165,9 +185,10 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         void fill(refs[i], i);
       }
     }
-  }, retire);
+  }, retire, watch.reset);
   releaseBoard = () => {
     readers.forEach(reader => reader.abort());
+    watch.dispose();
     layout?.dispose();
     board.dispose();
   };
@@ -184,6 +205,20 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
       !order.layout?.hidden.has(i) && !isRailHidden(railKey(ref));
     const pending: MetaItem[] = [];
     let painted = false;
+    let lastVisible: HTMLElement | undefined;
+    const section = body.closest(".rail-section");
+    function visibility() {
+      const empty = !lastVisible && !pending.length && pages.done;
+      section?.classList.toggle("rail-empty", empty);
+      section?.classList.toggle("home-filtered", empty && painted);
+      layout?.rendered(i);
+    }
+    repaint.set(i, () => {
+      if (!painted) return;
+      lastVisible = undefined;
+      for (const card of body.querySelectorAll<HTMLElement>("a.poster")) if (watch.decorate(card)) lastVisible = card;
+      visibility();
+    });
     let failure: HTMLElement | undefined;
     async function advance(pressed?: HTMLButtonElement) {
       if (!mounted() || !body || (pressed && pressed.parentNode !== body)) return;
@@ -204,18 +239,25 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
       failure = undefined;
       const items = pending.splice(0, 30);
       const html = items.map(item => posterCard(item)).join("");
-      if (!painted) {
-        body.innerHTML = html;
-        painted = !!html;
-        if (focused && painted) body.querySelector<HTMLElement>("a.poster")?.focus();
-      } else if (html) {
+      let firstVisible: HTMLElement | undefined;
+      if (!painted) body.innerHTML = "";
+      if (html) {
         const batch = document.createElement("div");
         batch.innerHTML = html;
-        const cards = Array.from(batch.children);
-        cards.forEach(card => body.appendChild(card));
-        if (focused) (cards[0] as HTMLElement)?.focus();
+        const shown: MetaItem[] = [];
+        Array.from(batch.children).forEach((node, index) => {
+          const card = node as HTMLElement;
+          if (watch.decorate(card)) {
+            firstVisible ??= card;
+            lastVisible = card;
+            shown.push(items[index]);
+          }
+          body.appendChild(card);
+        });
+        painted = true;
+        if (focused) firstVisible?.focus();
+        board.rendered(i, shown);
       }
-      if (html) board.rendered(i, items);
       if (!painted) board.omit(i);
       if (pending.length || !pages.done) {
         const button = document.createElement("button");
@@ -231,14 +273,11 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
         button.textContent = pages.failed ? "Retry" : "Load more";
         button.addEventListener("click", () => void advance(button));
         body.appendChild(button);
-        if (focused && !html) button.focus();
-      } else if (!painted) {
-        body.closest(".rail-section")?.classList.add("rail-empty");
-      } else if (focused && !html) {
-        const cards = body.querySelectorAll<HTMLElement>("a.poster");
-        cards[cards.length - 1]?.focus();
+        if (focused && !firstVisible) button.focus();
+      } else if (focused && !firstVisible) {
+        (lastVisible ?? document.getElementById("edit-catalogs"))?.focus();
       }
-      layout?.rendered(i);
+      visibility();
     }
     await advance();
   }
@@ -491,6 +530,7 @@ export function initSavedPosters(): void {
 export function posterCard(item: MetaItem, progress?: number, current = false, watched = false): string {
   const name = escapeHtml(item.name ?? "");
   const art = httpUrl(item.poster);
+  const movie = item.type === "movie" && !isSchedule(item) ? " data-focus-movie" : "";
   const href = hashFor({ name: "detail", type: item.type, id: item.id });
   const inner = art
     ? `<img class="poster-art" loading="lazy" referrerpolicy="no-referrer" src="${escapeHtml(art)}" alt="${name}" />`
@@ -500,7 +540,7 @@ export function posterCard(item: MetaItem, progress?: number, current = false, w
       ? `<span class="cw-progress" aria-hidden="true"><span style="width:${Math.min(100, Math.round(progress * 100))}%"></span></span>`
       : "";
   return `
-    <a class="poster" role="listitem"${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" title="${name}">
+    <a class="poster" role="listitem"${movie}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" title="${name}">
       ${inner}${bar}
       <span class="poster-saved" role="img" aria-label="Saved in Library"${savedHrefs.has(href) ? "" : " hidden"}>${icon("bookmarkFill")}</span>
       <span class="poster-name">${watched ? '<span role="img" aria-label="Watched">✓</span> ' : ""}${name}</span>

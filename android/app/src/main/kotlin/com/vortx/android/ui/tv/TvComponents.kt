@@ -61,7 +61,12 @@ import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.preferredArtworkCandidates
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.home.HOME_RECENT_ID
+import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.HomeHistoryArt
+import com.vortx.android.ui.components.LocalHomeWatch
+import com.vortx.android.ui.components.canOpen
 import com.vortx.android.model.StreamSource
 import com.vortx.android.metadata.PosterArtwork
 import com.vortx.android.ui.components.PosterArt
@@ -109,7 +114,9 @@ fun TvPosterCard(
     onDetails: (() -> Unit)? = null,
     onRemoveFromContinueWatching: (() -> Unit)? = null,
     showTraktHistory: Boolean = false,
+    homeCatalog: Catalog? = null,
 ) {
+    val watch = LocalHomeWatch.current
     val colors = VortXTheme.colors
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     val layout = TvPosterLayoutPolicy.layout(posterStyle)
@@ -138,7 +145,7 @@ fun TvPosterCard(
             )
         }
         Surface(
-            onClick = onClick,
+            onClick = { if (watch.canOpen(homeCatalog)) onClick() },
             onLongClick = if (menu != PosterCardMenu.NONE) ({ menuOpen = true }) else null,
             modifier = Modifier
                 .fillMaxWidth()
@@ -165,9 +172,10 @@ fun TvPosterCard(
                 ),
             ),
         ) {
-            TvPosterArt(item = item, landscape = posterStyle.landscape)
+            if (homeCatalog?.id == HOME_RECENT_ID) HomeHistoryArt(item)
+            else TvPosterArt(item = item, landscape = posterStyle.landscape)
             if (showTraktHistory) TraktWatchedBadge(item)
-            if (item.watched) {
+            if (item.watched || homeCatalog != null && watch?.board?.dimmed(homeCatalog, item) == true) {
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
                 Icon(
                     imageVector = VortXIcons.checkmarkCircle,

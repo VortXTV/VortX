@@ -10,6 +10,7 @@ const aliases: Record<string, string> = {
   "Appearance": "theme",
   "Streams": "stream filters",
   "source-move": "source order priority reorder ranking orden de fuentes ordre des sources",
+  "toggle-focus-lookup": "focus prefetch preload hover movie details add-on metadata",
   "toggle-addon-order": "addon add-on order",
   "toggle-auto-quality": "automatic playback quality autoplay SD cam",
   "toggle-unknown-size": "missing unknown file size",
@@ -27,6 +28,7 @@ const aliases: Record<string, string> = {
   "set-skip": "seek jump seconds",
   "preview-permission": "scrub thumbnails storyboard trickplay seek webvtt",
   "toggle-spoiler-safe": "hide unwatched episode thumbnails titles spoilers",
+  "player-controls": "player buttons toolbar order reorder layout customize customise hide show more audio subtitles speed sleep timer",
   "playback-sample": "diagnostic sample local clip troubleshoot H.264",
   "set-time-label": "remaining duration ends at",
   "set-hold-speed": "playback speed",
@@ -48,7 +50,7 @@ const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "au
 const localProfile = new Set([
   "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
   "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
-  "toggle-auto-intros", "toggle-auto-recaps",
+  "toggle-auto-intros", "toggle-auto-recaps", "toggle-focus-lookup",
 ]);
 const shared = new Set([
   "mdblist", "tmdb", "source-move", "toggle-addon-order", "set-safety", "hide", "require", "toggle-keyword-patterns",

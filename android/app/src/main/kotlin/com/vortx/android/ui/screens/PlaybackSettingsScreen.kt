@@ -61,6 +61,8 @@ import com.vortx.android.player.PlayerTimeLabel
 import com.vortx.android.player.PlayerTimeLabelSettings
 import com.vortx.android.player.PlayerVolumeSettings
 import com.vortx.android.player.SeekStepSetting
+import com.vortx.android.player.PlayerControlEditor
+import com.vortx.android.player.rememberPlayerControlStore
 import com.vortx.android.player.PlayerInputSettings
 import com.vortx.android.player.PlayerSeekSteps
 import com.vortx.android.player.StillWatchingSettings
@@ -79,6 +81,7 @@ import com.vortx.android.trickplay.PreviewSharing
 import com.vortx.android.ui.tv.TvActivity
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.prefs.AppLanguage
+import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 import kotlin.math.roundToInt
@@ -199,6 +202,10 @@ fun PlaybackSettingsScreen(
         trackPrefs = next
         trackStore.save(next)
     }
+
+    val controlStore = rememberPlayerControlStore(captions.viewer)
+    var editingControls by remember(controlStore) { mutableStateOf(false) }
+    if (editingControls) PlayerControlEditor(tv, controlStore) { editingControls = false }
 
     if (editingCaptions && captions.available) {
         CaptionEditor(
@@ -322,6 +329,13 @@ fun PlaybackSettingsScreen(
                 title = "Player controls",
                 footer = stringResource(R.string.seek_controls_detail),
             ) {
+                if (controlStore.editable) GlassButton(onClick = { editingControls = true },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = VortXTheme.spacing.sm)) {
+                    Column(Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.player_controls_edit), style = VortXTheme.type.body)
+                        Text(stringResource(R.string.player_controls_detail), style = VortXTheme.type.label)
+                    }
+                }
                 ToggleRow(
                     label = stringResource(R.string.player_auto_retry),
                     detail = stringResource(R.string.player_auto_retry_detail),

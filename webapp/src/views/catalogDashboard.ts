@@ -10,6 +10,20 @@ export function dashboardShell(): string {
       <button class="board-unhide" type="button" id="catalog-reset">Reset layout</button>
       <button class="board-unhide" type="button" id="catalog-done">Done</button>
     </header>
+    <section id="home-watch-options" class="layout-preview" aria-labelledby="home-watch-label" hidden>
+      <h3 id="home-watch-label">Watched on Home</h3>
+      <div class="layout-line" role="group" aria-labelledby="home-watch-label" aria-describedby="home-watch-help">
+        <button type="button" class="board-unhide" id="home-watch-show">Show</button>
+        <button type="button" class="board-unhide" id="home-watch-dim">Dim</button>
+        <button type="button" class="board-unhide" id="home-watch-hide">Hide</button>
+      </div>
+      <p id="home-watch-help">Applies to finished titles in catalogues and Top Picks. Watching an episode keeps the series visible.</p>
+      <div class="layout-line">
+        <button type="button" class="board-unhide" id="home-cw-split">Split Continue Watching by type</button>
+        <button type="button" class="board-unhide" id="home-watch-recent" aria-describedby="home-recent-help">Show Recently Watched</button>
+      </div>
+      <p id="home-recent-help">Uses confirmed profile history and completions recorded in this session. File imports stay in Watch history.</p>
+    </section>
     <section class="layout-preview" aria-label="Home preview">
       <h3>View on Home</h3>
       <div id="catalog-preview"></div>

@@ -233,6 +233,18 @@ enum StreamRanking {
         } ?? rows.map(score)
     }
 
+    /// Initialise the same immutable parsers used for a first result. There is
+    /// no sample stream, provider data, preference or score in this preparation.
+    static func prepareSourcePatterns() async {
+        guard !Task.isCancelled else { return }
+        _ = diagnosticPattern
+        _ = heightPattern
+        _ = resolutionMeasurements
+        guard !Task.isCancelled else { return }
+        _ = gradePatterns
+        _ = negatedRange
+    }
+
     private static func regex(_ pattern: String) -> NSRegularExpression? {
         regexCache.value(for: pattern) { try? NSRegularExpression(pattern: pattern) }
     }

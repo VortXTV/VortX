@@ -2003,3 +2003,27 @@ test("remote drawer seating keeps an unwatched episode covered until an intentio
   assert.ok(third.querySelector(".pb-concealed"));
   assert.deepEqual(f.requests, ["tt9:1:1"]);
 });
+
+test("the native gamepad follows reordered Sources and Down still opens the episode drawer", async () => {
+  const key = "vortx.web.player.native-actions.v1";
+  const f = await setup();
+  localStorage.setItem(key, JSON.stringify({ bar: ["info", "sources"], more: [] }));
+  try {
+    await press();
+    const handle = native.nativeGamepadTarget();
+    const sources = f.player.querySelector(".native-transport #pl-sources");
+    assert.ok(sources);
+    f.player.querySelector('[data-native-action="info"]').focus();
+    assert.equal(handle({ action: "moveRight" }), true);
+    assert.equal(document.activeElement.id, "pl-sources");
+    assert.equal(handle({ action: "select" }), true);
+    assert.ok(f.player.querySelector(".pb-sources"));
+    assert.equal(native.dismissNativeBrowser(), true);
+    assert.equal(document.activeElement, sources);
+    assert.equal(handle({ action: "moveDown" }), true);
+    assert.ok(f.player.querySelector(".pb-episode"));
+    assert.equal(native.dismissNativeBrowser(), true);
+    assert.equal(document.activeElement.id, "pl-browse");
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+  } finally { localStorage.removeItem(key); }
+});

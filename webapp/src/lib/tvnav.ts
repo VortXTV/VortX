@@ -234,6 +234,8 @@ function back(canExit = true): boolean {
     navigate({ name: "home" });
     return true;
   }
+  const controls = el("main")?.querySelector<HTMLElement>('[data-player-editor]:not([hidden]) [data-organize="done"]');
+  if (controls) { controls.click(); return true; }
   const badges = el("main")?.querySelector<HTMLElement>('[data-badge-editor]:not([hidden])');
   const dismiss = badges?.querySelector<HTMLElement>('[data-badge-op="cancel"]:not([hidden])') ??
     badges?.querySelector<HTMLElement>('[data-badge-op="done"]');
@@ -289,8 +291,8 @@ function onKeydown(e: KeyboardEvent): void {
   ) {
     e.preventDefault();
     e.stopPropagation();
-    // A held key dismisses only one player surface or guide selection.
-    if (!e.repeat || (!isPlayerOpen() && parseRoute().name !== "live")) back();
+    // A held Back dismisses only one layer, even if the first press changed the route.
+    if (!e.repeat) back();
     return;
   }
 
@@ -315,13 +317,8 @@ function onKeydown(e: KeyboardEvent): void {
       if (editing) return; // native submit / on-screen keyboard
       e.preventDefault();
       e.stopPropagation();
-      // TV capture clicks before the list can cancel a held OK. A redraw or Back to top can move focus.
-      if (e.repeat) {
-        const action = (document.activeElement as HTMLElement | null)?.dataset?.action;
-        if (action?.startsWith("live-")) return;
-        if (el("source-badge-chooser") || document.activeElement?.closest(".source-results, #catalog-dashboard, [data-badge-preferences]") ||
-            action === "toggle-sources" || action === "show-filtered" || action === "play-stream") return;
-      }
+      // OK activates once per press. A redraw can move focus or restore it to a switch.
+      if (e.repeat) return;
       (document.activeElement as HTMLElement | null)?.click();
       return;
     default:

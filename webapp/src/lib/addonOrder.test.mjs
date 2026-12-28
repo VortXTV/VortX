@@ -118,6 +118,516 @@ beforeEach(() => {
 });
 afterEach(() => { closeDetail(); });
 
+// The same poster, admission and Detail code serves web, the desktop shell and packaged TVs.
+async function focusedMovie(t, { enabled = true, frozen = true, tv = false } = {}) {
+  const { bindFocusLookup } = await import("./focusLookup.ts");
+  const { sourcePreferences, sourcePreferenceEditor } = await import("./sourcePreferences.ts");
+  const { CINEMETA_URL } = await import("./addon.ts");
+  const { posterCard } = await import("../views/board.ts");
+  const { parseRoute } = await import("./router.ts");
+  const first = { transportUrl: CINEMETA_URL, manifest: { id: "meta", name: "Movie details", resources: ["meta"] } };
+  const providers = [first, A, B];
+  allow(providers);
+  const film = { id: "tt1234567", type: "movie", name: "Selected movie" };
+  const list = document.body.appendChild(document.createElement("main"));
+  list.innerHTML = '<div class="board">' + [film, { ...film, id: "tt7654321" }, { ...film, type: "series" },
+    { ...film, id: "tmdb:123" }].map(item => posterCard(item)).join("") + '</div>';
+  const cards = list.querySelectorAll("a.poster");
+  const prior = { hash: location.hash, fetch, hidden: document.hidden, hasFocus: document.hasFocus,
+    hit: document.elementFromPoint, connection: navigator.connection, getBattery: navigator.getBattery };
+  document.hasFocus = () => true;
+  document.hidden = false;
+  const link = navigator.connection = new EventTarget();
+  location.hash = "#/";
+  if (tv) document.documentElement.classList.add("tv");
+  if (frozen) {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100_000 });
+    t.mock.method(performance, "now", () => Date.now());
+  }
+  const calls = [], meta = Promise.withResolvers(), slow = Promise.withResolvers();
+  const toggle = () => sourcePreferenceEditor().toggle("lookUpOnFocus");
+  if (!!sourcePreferences().lookUpOnFocus !== enabled) toggle();
+  globalThis.episodePlays = [];
+  globalThis.fetch = async (url, options) => {
+    const { hostname, pathname } = new URL(url);
+    calls.push({ pathname, options });
+    if (pathname.includes("/meta/")) return (await meta.promise).clone();
+    assert.match(pathname, /\/stream\/movie\/tt\d+\.json$/);
+    if (hostname === "bravo.invalid") await slow.promise;
+    return Response.json({ streams: [direct(hostname)] });
+  };
+  const scope = bindFocusLookup(() => providers);
+  t.after(() => {
+    scope.dispose();
+    closeDetail();
+    slow.resolve();
+    meta.resolve(Response.json({ meta: film }));
+    globalThis.fetch = prior.fetch;
+    list.remove();
+    document.hidden = prior.hidden;
+    document.hasFocus = prior.hasFocus;
+    document.elementFromPoint = prior.hit;
+    navigator.connection = prior.connection;
+    navigator.getBattery = prior.getBattery;
+    location.hash = prior.hash;
+    if (tv) document.documentElement.classList.remove("tv");
+    for (const key of [...saved.keys()]) if (key.startsWith("vortx.source-checks.")) saved.delete(key);
+  });
+  function point(i = 0, type = "mouse") {
+    document.elementFromPoint = () => cards[i];
+    cards[i].dispatchEvent(new FakeEvent("pointermove", { bubbles: true, pointerType:type, isTrusted:true, movementX:2 }));
+  }
+  function focus(i = 0, key = true) {
+    document.elementFromPoint = () => cards[i];
+    if (key) document.dispatchEvent(keydown(tv ? "ArrowRight" : "Tab", { isTrusted: true }));
+    cards[i].focus();
+    cards[i].dispatchEvent(new FakeEvent("focusin", { bubbles: true, isTrusted: true }));
+  }
+  function open(i = 0, remote = false) {
+    if (remote) cards[i].dispatchEvent(keydown("Enter", { isTrusted: true }));
+    cards[i].dispatchEvent(new FakeEvent("click", { bubbles:true, isTrusted: !remote, button:0 }));
+    location.hash = cards[i].getAttribute("href");
+    const route = parseRoute();
+    const handoff = scope.take(route);
+    return openDetail(host, providers, route.type, route.id, null, undefined, handoff);
+  }
+  async function pass(ms) { t.mock.timers.tick(ms); await tick(); }
+  return { meta, slow, cards, calls, first, link, providers, scope, toggle, pass, point, focus, open,
+    ready: () => meta.resolve(Response.json({ meta: film })), paths: () => calls.map(c => c.pathname) };
+}
+
+for (const tv of [false, true]) test("focus lookup transfers one in-flight read to explicit Detail and holds rows until validated, TV " + tv, async t => {
+  const f = await focusedMovie(t, { tv });
+  f.focus(0, false);
+  await f.pass(2000);
+  assert.equal(f.calls.length, 0, "automatic focus is idle");
+  if (tv) f.focus(); else f.point();
+  await f.pass(799);
+  assert.equal(f.calls.length, 0);
+  await f.pass(1);
+  assert.deepEqual(f.paths(), ["/meta/movie/tt1234567.json"]);
+  const { signal, cache, credentials, redirect, referrerPolicy } = f.calls[0].options;
+  assert.deepEqual([cache, credentials, redirect, referrerPolicy], ["no-store", "omit", "error", "no-referrer"]);
+  const opening = f.open(0, tv);
+  f.cards[0].dispatchEvent(new FakeEvent("focusout", { bubbles:true }));
+  window.dispatchEvent(new Event("blur"));
+  await tick();
+  assert.equal(signal.aborted, false);
+  assert.deepEqual(f.paths(), ["/meta/movie/tt1234567.json", "/secret-Alpha/stream/movie/tt1234567.json",
+    "/secret-Bravo/stream/movie/tt1234567.json"]);
+  assert.equal(find('[data-action="play-best"]'), null, "held until title admission");
+  f.ready(); await opening; await tick();
+  assert.ok(find('[data-action="play-best"]'), "first release survives handoff ahead of the slow peer");
+  assert.match(host.textContent, /Still finding/);
+  assert.equal(episodePlays.length, 0);
+  f.slow.resolve(); await tick();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.deepEqual(host.querySelectorAll('[data-action="play-stream"]').map(row => row.dataset.base), [A.transportUrl, B.transportUrl]);
+  await handleDetailClick(find('[data-action="refresh-sources"]')); await tick();
+  assert.deepEqual(f.calls.slice(3).map(c => c.options.cache), ["reload", "reload"]);
+  assert.equal(episodePlays.length, 0);
+});
+
+test("focus lookup reuses a ready response once and only for the exact movie and viewer", async t => {
+  const f = await focusedMovie(t);
+  f.ready(); f.point();
+  await f.pass(900);
+  assert.equal(f.calls.length, 1);
+  f.slow.resolve();
+  await f.open(); await tick();
+  assert.equal(f.calls.length, 3);
+  assert.ok(find('[data-action="play-best"]'));
+  closeDetail();
+  await f.open(); await tick();
+  assert.equal(f.calls.length, 6);
+  assert.equal(episodePlays.length, 0);
+});
+
+test("focus lookup is idle when disabled and a normal open retains its request sequence", async t => {
+  const f = await focusedMovie(t, { enabled:false });
+  f.focus(); f.point(); await f.pass(1000);
+  assert.equal(f.calls.length, 0);
+  const opening = f.open();
+  assert.deepEqual(f.paths(), ["/meta/movie/tt1234567.json"]);
+  f.slow.resolve(); f.ready(); await opening; await tick();
+  assert.equal(f.calls.length, 3);
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+for (const why of ["move", "hidden", "metered", "lost viewer", "scroll", "settings", "disabled", "provider", "expired"]) {
+  test("focus lookup retires a held read on " + why, async t => {
+    const f = await focusedMovie(t);
+    f.point(); await f.pass(800);
+    assert.equal(f.calls.length, 1);
+    if (why === "move") f.point(1);
+    if (why === "hidden") { document.hidden = true; document.dispatchEvent(new FakeEvent("visibilitychange")); }
+    if (why === "metered") { f.link.saveData = true; f.link.dispatchEvent(new Event("change")); }
+    if (why === "lost viewer") {
+      saved.set(selected,"two"); window.dispatchEvent(new Event("vortx:profile-changed")); saved.set(selected,"one");
+    }
+    if (why === "scroll") document.dispatchEvent(new FakeEvent("scroll"));
+    if (why === "settings") {
+      const { updateSettings, getSettings } = await import("./settings.ts");
+      const old = getSettings().instantOnly;
+      updateSettings({ instantOnly: !old });
+      t.after(() => updateSettings({ instantOnly: old }));
+    }
+    if (why === "disabled") f.toggle();
+    if (why === "provider") window.dispatchEvent(new Event("vortx:addons-changed"));
+    if (why === "expired") await f.pass(20_000);
+    assert.equal(f.calls[0].options.signal.aborted, true);
+    f.ready(); await tick();
+    assert.equal(f.calls.length, 1);
+    assert.equal(episodePlays.length, 0);
+  });
+}
+
+for (const why of ["fast moves", "series", "ambiguous", "touch swipe", "cellular", "save data", "battery",
+  "private", "disabled stream", "kids", "different poster", "obscured", "stale grant", "scroll", "unfocused"]) {
+  test("focus lookup skips " + why, async t => {
+    const f = await focusedMovie(t);
+    if (why === "cellular") f.link.type = "cellular";
+    if (why === "save data") f.link.saveData = true;
+    if (why === "battery") navigator.getBattery = async () => ({ charging:false, level:0.05 });
+    if (why === "private") f.first.transportUrl = A.transportUrl;
+    if (why === "disabled stream") allow([]);
+    if (why === "kids") saved.set(rosterKey, JSON.stringify([{ ...roster[0], kids:true }]));
+    if (why === "unfocused") document.hasFocus = () => false;
+    f.point(why === "series" ? 2 : why === "ambiguous" ? 3 : 0, why === "touch swipe" ? "touch" : "mouse");
+    if (why === "obscured") document.elementFromPoint = () => host;
+    if (why === "different poster") f.cards[0].setAttribute("href", "#/detail/movie/tt2222222");
+    if (why === "stale grant") saved.set(selected, "two");
+    if (why === "scroll") document.dispatchEvent(new FakeEvent("scroll"));
+    if (why === "fast moves") { await f.pass(600); f.point(1); await f.pass(600); f.point(2); }
+    await f.pass(1400);
+    assert.equal(f.calls.length, 0);
+  });
+}
+
+test("focus lookup closes in-flight title and sources together when leaving Detail", async t => {
+  const f = await focusedMovie(t);
+  f.focus(); await f.pass(810);
+  const opening = f.open();
+  assert.equal(f.calls.length, 3);
+  closeDetail();
+  assert.ok(f.calls.every(c => c.options.signal.aborted));
+  f.ready(); f.slow.resolve();
+  await opening; await tick();
+  assert.equal(f.calls.length, 3);
+  assert.equal(find('[data-action="play-best"]'), null);
+});
+
+test("focus lookup follows a deliberate long-press menu and its Open action, never a swipe", async t => {
+  const f = await focusedMovie(t);
+  const { initCardMenu } = await import("./cardmenu.ts");
+  const prior = [window.setTimeout, window.clearTimeout, dom.FakeElement.prototype.append];
+  window.setTimeout = setTimeout;
+  window.clearTimeout = clearTimeout;
+  dom.FakeElement.prototype.append = function (...nodes) { nodes.forEach(node => this.appendChild(node)); };
+  t.after(() => {
+    [window.setTimeout, window.clearTimeout, dom.FakeElement.prototype.append] = prior;
+    document.querySelector(".ctx-menu")?.remove();
+  });
+  initCardMenu(f.scope.hold);
+  const touch = (target = f.cards[0], count = 1) => target.dispatchEvent(new FakeEvent("touchstart", {
+    isTrusted:true, bubbles:true, touches:Array.from({ length:count }, () => ({ clientX:20, clientY:10 })),
+  }));
+  document.elementFromPoint = () => document.querySelector(".ctx-menu")?.children[0] ?? f.cards[0];
+  f.ready();
+  const cancelled = [];
+  for (const [event, delay] of [["touchmove", 90], ["touchcancel", 90], ["pointercancel", 90], ["second", 90],
+    ["touchcancel", 460], ["second", 460], ["scroll", 90], ["blur", 90], ["visibilitychange", 90]]) {
+    const before = f.calls.length;
+    touch(); await f.pass(delay);
+    if (event === "second") touch(document.querySelector(".ctx-menu")?.children[0] ?? f.cards[1], 2);
+    else if (event === "blur") window.dispatchEvent(new Event("blur"));
+    else f.cards[0].dispatchEvent(new FakeEvent(event, { bubbles:true }));
+    await f.pass(500); await f.pass(810);
+    if (f.calls.length > before) cancelled.push(event + " at " + delay);
+    f.cards[0].dispatchEvent(new FakeEvent("touchend", { bubbles:true }));
+    document.dispatchEvent(keydown("Escape", { isTrusted:true }));
+    await f.pass(31_000);
+  }
+  assert.deepEqual(cancelled, [], "cancelled gestures cannot start a lookup");
+  assert.equal(f.calls.length, 0);
+  touch(); await f.pass(460);
+  const button = document.querySelector(".ctx-menu").children[0];
+  document.elementFromPoint = () => button;
+  await f.pass(790);
+  assert.equal(f.calls.length, 0);
+  await f.pass(10);
+  assert.deepEqual(f.paths(), ["/meta/movie/tt1234567.json"]);
+  button.dispatchEvent(new FakeEvent("touchstart", { bubbles:true, isTrusted:true, touches:[{}] }));
+  button.dispatchEvent(new FakeEvent("click", { bubbles:true, isTrusted:true }));
+  location.hash = "#" + location.hash;
+  document.elementFromPoint = () => f.cards[0];
+  const route = { name:"detail", type:"movie", id:"tt1234567" };
+  const offer = f.scope.take(route);
+  assert.ok(offer);
+  f.slow.resolve(); f.ready();
+  await openDetail(host, f.providers, "movie", route.id, null, undefined, offer); await tick();
+  assert.equal(f.calls.length, 3);
+  assert.ok(find('[data-action="play-best"]'));
+
+  closeDetail();
+  location.hash = "#/";
+  const click = node => node.dispatchEvent(new FakeEvent("click", { bubbles:true, isTrusted:true }));
+  const menuAt = async () => {
+    touch(); await f.pass(460);
+    const menu = document.querySelector(".ctx-menu");
+    assert.ok(menu?.isConnected);
+    return menu;
+  };
+  const savedCard = await menuAt();
+  const [open, save] = savedCard.children;
+  saved.set(selected, "two");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  click(save);
+  click(open);
+  assert.equal(store.inLibrary(route.id), false, "a held button cannot edit a successor profile");
+  assert.equal(location.hash, "#/", "a detached Open action is inert");
+  assert.equal(savedCard.isConnected, false);
+  saved.set(selected, "one");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  for (const event of ["vortx:addons-changed", "vortx:profile-changed", "hashchange", "pagehide"]) {
+    const menu = await menuAt();
+    const action = menu.children[1];
+    window.dispatchEvent(new Event(event));
+    assert.equal(menu.isConnected, false, event);
+    click(action);
+    assert.equal(store.inLibrary(route.id), false, event);
+  }
+  const stale = (await menuAt()).children[0];
+  const replacement = await menuAt();
+  click(stale);
+  assert.equal(replacement.isConnected, true, "an obsolete click cannot close a new menu");
+  assert.equal(location.hash, "#/");
+  click(replacement.children[1]);
+  assert.equal(store.inLibrary(route.id), true, "the current menu can still save");
+  assert.ok(store.removeFromLibrary(route.id));
+  const unannounced = (await menuAt()).children[0];
+  saved.set(selected, "two");
+  click(unannounced);
+  assert.equal(location.hash, "#/", "storage may change before its event");
+  saved.set(selected, "one");
+  const reused = (await menuAt()).children[0];
+  f.cards[0].setAttribute("href", "#/detail/movie/tt99");
+  click(reused);
+  assert.equal(location.hash, "#/", "the original card identity must still match");
+});
+
+for (const tv of [false, true]) test("recently watched cards stay local on dwell, TV " + tv, async t => {
+  const f = await focusedMovie(t, { tv });
+  const { viewingRails } = await import("../views/board.ts");
+  const list = document.body.appendChild(document.createElement("main"));
+  t.after(() => list.remove());
+  list.innerHTML = viewingRails([], true, [{ id: "tt1234567", type: "movie", name: "Watched" }]);
+  const card = list.querySelector("a.poster");
+  assert.equal(card.getAttribute("href"), "#/detail/movie/tt1234567");
+  document.elementFromPoint = () => card;
+  if (tv) {
+    document.dispatchEvent(keydown("ArrowDown", { isTrusted: true }));
+    card.focus();
+    card.dispatchEvent(new FakeEvent("focusin", { bubbles: true, isTrusted: true }));
+  } else {
+    card.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, pointerType: "mouse", isTrusted: true, movementX: 2 }));
+  }
+  await f.pass(801);
+  assert.deepEqual(f.paths(), []);
+});
+
+test("focus lookup bypasses a stale wall clock, an expired result and a changed installation", async t => {
+  const f = await focusedMovie(t);
+  f.ready(); f.slow.resolve(); f.focus();
+  await f.pass(810);
+  assert.equal(f.calls.length, 1);
+  t.mock.timers.setTime(99_000);
+  await f.open(); await tick();
+  assert.equal(f.calls.length, 4);
+  closeDetail(); location.hash = "#/";
+  t.mock.timers.setTime(105_000);
+  f.focus(); await f.pass(810); await f.pass(15_000);
+  await f.open(); await tick();
+  assert.equal(f.calls.length, 8);
+  closeDetail(); location.hash = "#/";
+  f.focus(); await f.pass(810);
+  f.providers.splice(1, 1);
+  await f.open(); await tick();
+  assert.equal(f.calls.length, 11);
+  assert.deepEqual(f.paths().slice(-2), ["/meta/movie/tt1234567.json", "/secret-Bravo/stream/movie/tt1234567.json"]);
+});
+
+test("focus lookup aborts pending work at a profile change after activation", async t => {
+  const f = await focusedMovie(t);
+  f.focus(); await f.pass(810);
+  const opening = f.open();
+  assert.equal(f.calls.length, 3);
+  saved.set(selected,"two");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.ok(f.calls.every(c => c.options.signal.aborted));
+  saved.set(selected,"one");
+  f.ready(); f.slow.resolve();
+  await opening; await tick();
+  assert.equal(f.calls.length, 3);
+  assert.equal(find('[data-action="play-best"]'), null);
+});
+
+test("focus lookup caps total starts and retires the previous reader before the next one", async t => {
+  const f = await focusedMovie(t);
+  for (let i = 0; i < 6; i++) {
+    f.point(i % 2);
+    await f.pass(2100);
+    assert.ok(f.calls.filter(c => !c.options.signal.aborted).length <= 1);
+  }
+  assert.equal(f.calls.length, 4);
+  f.ready(); await tick(); // The synthetic transport deliberately ignores abort until released.
+  await f.pass(30_000);
+  assert.equal(f.calls.length, 4, "no idle retry");
+  f.point(); await f.pass(810);
+  assert.equal(f.calls.length, 5);
+});
+
+for (const why of ["oversized", "declared oversized", "mismatch", "redirect", "partial", "unavailable"]) {
+  test("focus lookup discards a " + why + " title response and still admits a normal open", async t => {
+    const f = await focusedMovie(t);
+    const real = globalThis.fetch;
+    let count = 0;
+    globalThis.fetch = async (url, options) => {
+      if (!count++) {
+        const meta = { id:"tt1234567", type:"movie", name:"Wrong title" };
+        if (why === "oversized") meta.description = "x".repeat(256 * 1024);
+        if (why === "mismatch") meta.id = "tt9999999";
+        if (why === "unavailable") return new Response(null, { status:503 });
+        const response = Response.json({ meta }, { status:why === "partial" ? 206 : 200 });
+        if (why === "redirect") Object.defineProperty(response, "redirected", { value:true });
+        if (why === "declared oversized") response.headers.set("content-length", "262145");
+        return response;
+      }
+      return real(url, options);
+    };
+    f.focus(); await f.pass(810);
+    assert.equal(count, 1);
+    f.ready(); f.slow.resolve();
+    await f.open(); await tick();
+    assert.equal(count, 4);
+    assert.doesNotMatch(host.textContent, /Wrong title/);
+    assert.ok(find('[data-action="play-best"]'));
+  });
+}
+
+test("focus lookup respects conditional backups and still waits for metadata to choose the primary", async t => {
+  const f = await focusedMovie(t);
+  const { addonOrder } = await import("./addonOrder.ts");
+  assert.ok(addonOrder(f.providers, "stream").backups.save([B], 1));
+  f.focus(); await f.pass(810);
+  const opening = f.open();
+  assert.equal(f.calls.length, 1);
+  f.ready(); await opening; await tick();
+  assert.deepEqual(f.paths(), ["/meta/movie/tt1234567.json", "/secret-Alpha/stream/movie/tt1234567.json"]);
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+test("focus lookup skips scheduled cards, a retired surface and a blocked public installation", async t => {
+  const f = await focusedMovie(t);
+  const { posterCard } = await import("../views/board.ts");
+  f.cards[0].parentNode.innerHTML = posterCard({ type: "movie", id:"tt1234567", name:"Live", behaviorHints:{ isLive:true } });
+  const card = document.querySelector("a.poster");
+  document.elementFromPoint = () => card;
+  card.dispatchEvent(new FakeEvent("pointermove", { bubbles:true, pointerType:"mouse", isTrusted:true }));
+  await f.pass(900);
+  assert.equal(f.calls.length, 0, "no live or scheduled item");
+  card.parentNode.innerHTML = posterCard({ type:"movie", id:"tt1234567", name:"Movie" });
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  const old = document.querySelector("a.poster");
+  document.elementFromPoint = () => old;
+  old.dispatchEvent(new FakeEvent("pointermove", { bubbles:true, pointerType:"mouse", isTrusted:true }));
+  await f.pass(900);
+  assert.equal(f.calls.length, 0, "wait for the new viewer's own render");
+  f.scope.take({ name:"home" });
+  f.first.manifest.behaviorHints = { configurationRequired:true };
+  old.dispatchEvent(new FakeEvent("pointermove", { bubbles:true, pointerType:"mouse", isTrusted:true }));
+  await f.pass(900);
+  assert.equal(f.calls.length, 0);
+});
+
+for (const [name, userAgent, touch, connection, allowed] of [
+  ["Android tablet", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, undefined, false],
+  ["iPad desktop mode", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 5, undefined, false],
+  ["tablet in TV layout", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "unknown", false],
+  ["Android tablet on Wi-Fi", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "wifi", true],
+  ["iPad on Ethernet", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 5, "ethernet", true],
+  ["Mac desktop", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 0, undefined, true],
+  ["Tizen TV", "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0)", 0, undefined, true],
+  ["webOS TV", "Mozilla/5.0 (Web0S; Linux/SmartTV)", 0, undefined, true],
+]) test("focus lookup checks the available network on " + name, async t => {
+  const f = await focusedMovie(t, { tv:name.includes("TV") });
+  for (const [key, value] of Object.entries({ userAgent, maxTouchPoints:touch, userAgentData:{ mobile:false } })) {
+    const prior = Object.getOwnPropertyDescriptor(navigator, key);
+    Object.defineProperty(navigator, key, { value, configurable:true });
+    t.after(() => { if (prior) Object.defineProperty(navigator, key, prior); else delete navigator[key]; });
+  }
+  f.link.type = connection;
+  f.focus(); await f.pass(900);
+  assert.equal(f.calls.length, Number(allowed));
+});
+
+test("focus lookup permission cannot return with a deleted secondary ID", async t => {
+  const { canonicalJSONHashSync } = await import("./nativeProfileEvents.ts");
+  const { sourcePreferences } = await import("./sourcePreferences.ts");
+  const rosterBefore = profiles.profiles().map(profile => ({ ...profile }));
+  t.after(() => profiles.mergeSyncedProfiles(rosterBefore));
+  saved.set(selected, "two");
+  const f = await focusedMovie(t);
+  assert.equal(sourcePreferences().lookUpOnFocus, true);
+  const permission = (account, id, binding) => "vortx.source-checks." +
+    canonicalJSONHashSync([account, id, binding], "source-checks-v1");
+  const neighbours = [permission(null, "one", null), permission("different", "two", null), permission(null, "two", "other")];
+  for (const key of neighbours) saved.set(key, "other profile");
+  saved.set(selected, "one");
+  profiles.deleteProfile("two");
+  assert.equal(saved.has(permission(null, "two", null)), false);
+  for (const key of neighbours) assert.equal(saved.get(key), "other profile");
+  assert.ok(profiles.mergeSyncedProfiles([{ id:"one", name:"Owner", main:true }, { id:"two", name:"Restored viewer" }]));
+  saved.set(selected, "two");
+  f.point(); await f.pass(810);
+  assert.equal(!!sourcePreferences().lookUpOnFocus, false);
+  assert.deepEqual(f.calls, []);
+});
+
+test("focus lookup waits for the TV rail to finish bringing the selected poster on screen", async t => {
+  const f = await focusedMovie(t, { tv:true });
+  f.focus();
+  document.elementFromPoint = () => host;
+  document.dispatchEvent(new FakeEvent("scroll"));
+  await f.pass(250);
+  document.elementFromPoint = () => f.cards[0];
+  document.dispatchEvent(new FakeEvent("scroll"));
+  await f.pass(790);
+  assert.equal(f.calls.length, 0, "wait after the last movement");
+  await f.pass(10);
+  assert.equal(f.calls.length, 1);
+  document.elementFromPoint = () => host;
+  document.dispatchEvent(new FakeEvent("scroll"));
+  assert.equal(f.calls[0].options.signal.aborted, true);
+});
+
+test("focus lookup never queues behind all four occupied foreground readers", async t => {
+  const f = await focusedMovie(t);
+  const { fetchStreams } = await import("./addon.ts");
+  const held = Promise.withResolvers();
+  const reads = [];
+  globalThis.fetch = async url => {
+    reads.push(new URL(url).pathname);
+    await held.promise;
+    return Response.json({ streams: [] });
+  };
+  const read = fetchStreams([A,B,C,make("Fourth")], "movie", "tt999", { current:() => true, foreground:true });
+  assert.equal(reads.length, 4);
+  f.focus(); await f.pass(850);
+  held.resolve(); await read; await tick();
+  assert.equal(reads.length, 4, "a busy browse surface must not accumulate speculative work");
+});
+
 test("BingeCat search uses an installed search-only catalogue without forwarding to the default provider or recent history", async () => {
   const b = make("BingeCat");
   b.transportUrl = "https://bingecat.com/stremio/opaque/manifest.json";
@@ -605,7 +1115,12 @@ test("native disabled providers never reach controls or search, and profile bind
       addonOrderByProfile:{one:entries.map(e=>e.identity)},libraryByProfile:{},watchlistByProfile:{}});
   }
   try {
+    const { CINEMETA_URL } = await import("./addon.ts");
+    project("binding-a", { settings:{ disabledAddons:[CINEMETA_URL] } });
+    assert.ok(store.installedUrls().includes(CINEMETA_URL), "the default catalogue stays pinned");
+    assert.equal(store.allowsFocusMetadata(), false, "a disabled default cannot receive optional focus reads");
     project("binding-a");show();
+    assert.equal(store.allowsFocusMetadata(), true);
     assert.deepEqual(names(),["Alpha","Charlie"]);
     pick("search");move(1);
     renderSearchShell(host,"sample");await loadSearch(base,"sample",false);
@@ -3829,11 +4344,14 @@ async function openingAtBoot(t, route) {
     return source.slice(from, to);
   };
   const declarations = part("let addons: Addon[]", "const APP_SHELL =") +
+    part("  focusLookup = bindFocusLookup(", "  initCardMenu(") +
     part("function setDetailVisible(", "/** Wire the search box:");
   const endOfStart = part("  const generation = ++addonReloadGeneration;\n  const initialAddons", "\n}\n\nvoid start();");
   const noop = () => {}, loads = [], renders = [];
   let notify, playing = false;
+  const { bindFocusLookup } = await import("./focusLookup.ts");
   const env = {
+    bindFocusLookup(read) { const lookup = bindFocusLookup(read); t.after(lookup.dispose); return lookup; },
     el: () => host, closeDetail,
     disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
     markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, liveChannelLookup: noop,
@@ -4440,3 +4958,154 @@ test("film recommendations exclude guide films and collapse provider aliases", a
   const rail = find("#rail-more").closest(".detail-rail");
   assert.deepEqual(rail.querySelectorAll(".poster").map(node => node.getAttribute("title")), ["Elsewhere"]);
 });
+
+test("an outgoing Continue Watching card stays private before the profile notification arrives", async t => {
+  const f = await focusedMovie(t, { enabled: false });
+  const { openHomeChoices } = await import("./homeChoices.ts");
+  const { sourcePreferenceEditor, sourcePreferences } = await import("./sourcePreferences.ts");
+  const { viewingRails } = await import("../views/board.ts");
+  const { bindHomeWatch } = await import("../views/homeWatch.ts");
+  saved.set(selected, "two");
+  sourcePreferenceEditor().toggle("lookUpOnFocus");
+  assert.ok(sourcePreferences().lookUpOnFocus);
+  saved.set(selected, "one");
+  const view = openHomeChoices();
+  assert.ok(view);
+  saved.set("vortx.web.cw.v1", JSON.stringify([{
+    id: "tt1234567", name: "A", type: "movie", resumeId: "tt1234567", updatedAt: 1, position: 45, duration: 90,
+  }]));
+  saved.set(installed + ".two", saved.get(installed));
+  host.innerHTML = '<div id="home-viewing"></div>';
+  const watch = bindHomeWatch(view, () => true, viewingRails, () => {});
+  t.after(() => {
+    watch.dispose();
+    saved.delete("vortx.web.cw.v1");
+    saved.delete(installed + ".two");
+    saved.set(selected, "one");
+  });
+  const card = host.querySelector("a.poster");
+  assert.equal(card.getAttribute("href"), "#/detail/movie/tt1234567");
+  assert.ok(!sourcePreferences().lookUpOnFocus);
+  saved.set(selected, "two");
+  assert.ok(sourcePreferences().lookUpOnFocus);
+  assert.ok(!view.current());
+  document.elementFromPoint = () => card;
+  card.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, pointerType: "mouse", isTrusted: true, movementX: 2 }));
+  await f.pass(810);
+  assert.deepEqual(f.paths(), []);
+});
+
+let menuRegistered = false;
+
+async function mountCardMenu(t) {
+  const proto = dom.FakeElement.prototype;
+  const append = proto.append;
+  proto.append = function (...nodes) { nodes.forEach(node => this.appendChild(node)); };
+  t.after(() => {
+    proto.append = append;
+    saved.set(selected, "one");
+    saved.delete("vortx.web.library.v1");
+    saved.delete("vortx.web.library.v1.two");
+  });
+  if (!menuRegistered) {
+    const { initCardMenu } = await import("./cardmenu.ts");
+    initCardMenu();
+    menuRegistered = true;
+  }
+}
+
+function menuSave(card) {
+  card.dispatchEvent(new FakeEvent("contextmenu", { bubbles: true, isTrusted: true, clientX: 5, clientY: 5 }));
+  const menu = document.querySelector(".ctx-menu");
+  menu?.children[1].dispatchEvent(new FakeEvent("click", { bubbles: true, isTrusted: true }));
+}
+
+for (const surface of ["library", "discover", "search"]) {
+  test("an outgoing " + surface + " card cannot leak a movie through hover, click or menu", async t => {
+    const f = await focusedMovie(t, { enabled: false });
+    const { sourcePreferenceEditor, sourcePreferences } = await import("./sourcePreferences.ts");
+    const { renderLibrary } = await import("../views/library.ts");
+    await mountCardMenu(t);
+    t.after(() => { disposeDiscover(); disposeSearch(); });
+    saved.set(selected, "two");
+    sourcePreferenceEditor().toggle("lookUpOnFocus");
+    assert.ok(sourcePreferences().lookUpOnFocus);
+    saved.set(selected, "one");
+    assert.ok(!sourcePreferences().lookUpOnFocus);
+    const film = { type: "movie", id: "tt1234567", name: "Previous viewer" };
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = async (url, opt) => new URL(url).pathname.includes("/catalog/")
+      ? Response.json({ metas: [film] }) : previousFetch(url, opt);
+    if (surface === "library") {
+      location.hash = "#/library";
+      assert.equal(store.toggleLibrary(film), true);
+      renderLibrary(host);
+    } else if (surface === "discover") {
+      location.hash = "#/discover/movie";
+      renderDiscoverShell(host, f.providers, "movie");
+      await loadDiscover(f.providers, "movie");
+    } else {
+      location.hash = "#/search/probe";
+      renderSearchShell(host, "probe");
+      await loadSearch(f.providers, "probe", false);
+    }
+    const card = host.querySelector("a.poster");
+    assert.equal(card?.getAttribute("href"), "#/detail/movie/tt1234567");
+    assert.deepEqual(f.paths(), []);
+    saved.set(selected, "two");
+    assert.ok(sourcePreferences().lookUpOnFocus);
+    assert.equal(store.inLibrary(film.id), false);
+    document.elementFromPoint = () => card;
+    card.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, pointerType: "mouse", isTrusted: true, movementX: 2 }));
+    await f.pass(810);
+    menuSave(card);
+    const click = new FakeEvent("click", { bubbles: true, isTrusted: true });
+    card.dispatchEvent(click);
+    assert.deepEqual({ added: store.inLibrary(film.id), reads: f.paths().length, blocked: click.defaultPrevented },
+      { added: false, reads: 0, blocked: true });
+  });
+}
+
+test("an outgoing Library remove cannot erase another viewer's copy of a shared title", async t => {
+  const { renderLibrary } = await import("../views/library.ts");
+  const film = { type: "movie", id: "tt1234567", name: "Shared" };
+  const prior = location.hash;
+  t.after(() => {
+    location.hash = prior;
+    saved.set(selected, "one");
+    saved.delete("vortx.web.library.v1");
+    saved.delete("vortx.web.library.v1.two");
+  });
+  location.hash = "#/library";
+  saved.set(selected, "two");
+  assert.ok(store.toggleLibrary(film));
+  saved.set(selected, "one");
+  assert.ok(store.toggleLibrary(film));
+  renderLibrary(host);
+  const remove = host.querySelector(".card-remove");
+  assert.ok(remove);
+  saved.set(selected, "two");
+  const click = new FakeEvent("click", { bubbles: true });
+  remove.dispatchEvent(click);
+  assert.ok(click.defaultPrevented && click.propagationStopped);
+  assert.ok(store.inLibrary(film.id));
+});
+
+for (const stale of [true, false]) {
+  test("film guide menu checks the " + (stale ? "outgoing" : "current") + " Detail viewer", async t => {
+    await mountCardMenu(t);
+    const prior = location.hash;
+    t.after(() => { location.hash = prior; });
+    customMeta = { id: "tt0371746", type: "movie", name: "Fixture" };
+    location.hash = "#/detail/movie/" + customMeta.id;
+    await openDetail(host, base, "movie", customMeta.id, null);
+    await tick();
+    const card = host.querySelector(".film-order a.poster");
+    assert.ok(card);
+    const id = card.getAttribute("href").split("/").pop();
+    if (stale) saved.set(selected, "two");
+    assert.equal(store.inLibrary(id), false);
+    menuSave(card);
+    assert.equal(store.inLibrary(id), !stale);
+  });
+}

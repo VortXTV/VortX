@@ -4,7 +4,7 @@ import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from ".
 
 // These options never enter shared settings, profile looks or backups.
 const defaults = { hideUnknownSize: false, hideUnknownAudio: false, guardAutoQuality: false };
-export type SourcePreferences = typeof defaults;
+export type SourcePreferences = typeof defaults & { lookUpOnFocus?: boolean };
 
 let generation = 0;
 let observedSlot: string | undefined;
@@ -42,7 +42,7 @@ function readCurrent(editor: boolean, owns?: () => boolean) {
       generation++;
     }
     const values = { hideUnknownSize: saved.hideUnknownSize === true, hideUnknownAudio: saved.hideUnknownAudio === true,
-      guardAutoQuality: saved.guardAutoQuality === true };
+      guardAutoQuality: saved.guardAutoQuality === true, ...(saved.lookUpOnFocus === true ? { lookUpOnFocus: true } : {}) };
     return { key, raw, values, revision, generation, id: profile.id };
   } catch { return null; }
 }
@@ -89,12 +89,14 @@ export function sourcePreferenceEditor() {
   const { id, current } = snapshot;
   return {
     id,
-    get values() { return current()?.values ?? defaults; },
+    get values(): SourcePreferences { return current()?.values ?? defaults; },
     toggle(field: keyof SourcePreferences): void {
       const now = current(true);
       if (!now) return;
       try {
-        localStorage.setItem(now.key, JSON.stringify({ ...now.values, [field]: !now.values[field] }));
+        const values: SourcePreferences = now.values;
+        localStorage.setItem(now.key, JSON.stringify({ ...values, [field]: !values[field] }));
+        window.dispatchEvent(new Event("vortx:source-checks-changed"));
       } catch { /* The next render reads back only persisted choices. */ }
     },
   };

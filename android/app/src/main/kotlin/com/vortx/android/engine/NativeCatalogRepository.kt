@@ -1,5 +1,7 @@
 package com.vortx.android.engine
 
+import com.vortx.android.home.HomeWatchHistory
+import com.vortx.android.home.HomeWatchOptions
 import com.vortx.android.iptv.LiveStationSelection
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuidePolicy
@@ -420,15 +422,20 @@ internal class NativeCatalogRepository(
         val downloadOnly: Boolean,
         val partyLookup: Boolean = false,
         val station: LiveStationSelection? = null,
+        focus: FocusedMovieLookup? = null,
     ) : SourcePreparation {
         val addons: List<VortxResourceAddon>
         val pinOrigins: Map<String, SourcePinOrigin>
+        val focusedDescription: FocusedMovieLookup?
         init {
             val descriptors = addonDescriptors(session, read)
-            val enabled = registry(read, descriptors)
+            val preparedList = focus?.restore(session, read, id, descriptors)
+            focusedDescription = focus?.takeIf { preparedList != null && it.hasDescriptionRead }
+            val enabled = preparedList?.addons ?: registry(read, descriptors)
             addons = station?.providers(enabled, owner(read.owner), type, id) { it.transportUrl }
                 ?.also { check(it.isNotEmpty()) { "Station unavailable" } } ?: enabled
-            pinOrigins = SourcePinOrigin.installed(read.owner.profileID, descriptors)
+            pinOrigins = preparedList?.pins ?: SourcePinOrigin.installed(read.owner.profileID, descriptors)
+            if (preparedList != null) DiagnosticsLog.probe("sources") { "movie focus reused=installed" }
         }
         fun stationCurrent() = station?.current(owner(read.owner), type, id) != false
         // Debugger-only aggregate for this accepted source request. Never used to select a source.
@@ -1147,6 +1154,45 @@ internal class NativeCatalogRepository(
         }.distinctUntilChanged().flowOn(Dispatchers.IO)
     }
 
+    internal class HomeWatchAdmission(val history: HomeWatchHistory, val current: () -> Boolean)
+
+    /** Native snapshots and installed-file checks stay on IO. Compose can only retire this exact result. */
+    internal fun homeWatchUpdates(
+        expected: ContinueWatchingOwner, options: HomeWatchOptions, admits: (Any, String) -> Boolean,
+    ): Flow<HomeWatchAdmission?> = kotlinx.coroutines.flow.channelFlow {
+        sessionChanges.collectLatest {
+            val mounted = runCatching { session() }.getOrNull()
+            if (mounted == null || !admits(mounted, expected.profileId)) {
+                send(null)
+                return@collectLatest
+            }
+            mounted.updates.collectLatest { revision ->
+                val admitted = try {
+                    check(admits(mounted, expected.profileId))
+                    val read = mounted.read()
+                    val native = read.owner
+                    check(owner(native) == expected && !parental(read))
+                    val history = if (!options.needsHistory) HomeWatchHistory() else {
+                        val removals = read.state.optJSONObject("nativeSync")?.optJSONObject("libraries")
+                            ?.optJSONObject(expected.profileId)?.optJSONObject("records")
+                        HomeWatchHistory.from(playback(read, mounted), options.recent) { kind, id ->
+                            removals?.optJSONObject("$kind:$id")?.optLong("removedAt", 0L) ?: 0L
+                        }
+                    }
+                    check(session() === mounted && mounted.acceptsSourceOwner(native))
+                    HomeWatchAdmission(history) {
+                        mounted.sourceGenerationMatches(native) && admits(mounted, expected.profileId)
+                    }.takeIf { it.current() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                if (mounted.updates.value == revision) send(admitted)
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
     private fun cw(read: VortxNativeRead): List<MetaItem> {
         val saved = savedItems(read)
         return visibleLocal(playback(read).getJSONArray("continueWatching").objects().map { item ->
@@ -1561,6 +1607,7 @@ internal class NativeCatalogRepository(
 
     internal suspend fun liveMeta(type: MediaType, id: String, station: LiveStationSelection?,
                                   opening: SeriesOpening? = null): Result<MetaDetail> {
+        focusedMovie.getAndSet(null)?.retire()
         opening?.proof?.set(null)
         val started = TimeSource.Monotonic.markNow()
         val mount = PlaybackOwnerEpoch.capture()
@@ -1718,6 +1765,30 @@ internal class NativeCatalogRepository(
         groups
     }
 
+    private val focusedMovie = java.util.concurrent.atomic.AtomicReference<FocusedMovieLookup?>()
+    // Focus must never open a credential store or ask a pool/indexer for configuration. When
+    // either is installed, only a prior explicit lookup may tell us it had no participant.
+    @Volatile private var independentMovieOwner: VortxNativeOwner? = null
+
+    internal fun focusMovie(id: String, expected: ContinueWatchingOwner, clock: TimeSource = TimeSource.Monotonic,
+                            allowDescription: Boolean = true, allowed: () -> Boolean) = FocusedMovieLookup(id, clock, allowed, focusedMovie) {
+        val session = session()
+        val (read, descriptors, update) = session.withCurrentRead { read ->
+            if (owner(read.owner) != expected || parental(read) || sessionProvider() !== session)
+                return@withCurrentRead null
+            Triple(read, addonDescriptors(session, read), session.updates.value)
+        } ?: return@FocusedMovieLookup null
+        // Hashing, manifest parsing and pin derivation must not hold the Session monitor.
+        if (descriptors.size !in 1..48) return@FocusedMovieLookup null
+        val enabled = registry(read, descriptors)
+        val plan = MovieInstallationPlan.prepare(read, descriptors, enabled) ?: return@FocusedMovieLookup null
+        val independent = nzbSourceAggregator == null && sourceIndexSource == null || independentMovieOwner == read.owner
+        val leg = if (!independent || !allowDescription || !ordinarySeriesOwner(read)) null else movieDescriptionAddon(enabled)?.let { addon ->
+            NativeProviderLeg(VortxResourceRequest(VortxResourceRequest.Resource.META, "movie", id), addon)
+        }
+        FocusedMovieLookup.Target(session, read.owner, update, plan, leg) { sessionProvider() === session }
+    }
+
     internal class MoviePreview(val title: String, val allowed: () -> Boolean,
                                 val allowPartial: () -> Boolean = { true }, val publish: (MovieCard) -> Unit)
 
@@ -1764,7 +1835,7 @@ internal class NativeCatalogRepository(
             session.withCurrentRead { read ->
                 if (read.owner.profileID != profileId || parental(read) || sessionProvider() !== session) null
                 else SourceContext(session, read, MediaType.MOVIE, id, null, null, "streams",
-                    prepared = false, downloadOnly = false)
+                    prepared = false, downloadOnly = false, focus = focusedMovie.get())
             }
         }.getOrNull() ?: return null
         // Checking an authenticated checkpoint may read the installed file. Keep that and
@@ -1836,6 +1907,7 @@ internal class NativeCatalogRepository(
     }
 
     override fun streamUpdates(type: MediaType, id: String, episodeId: String?, rememberedQuality: String?, wantedAddon: String?, forceRefresh: Boolean): Flow<StreamLoadUpdate> = flow {
+        focusedMovie.getAndSet(null)?.retire()
         // Every native load starts a new provider slot. A manual refresh has no inherited automatic
         // preference. Remembered quality stays in ranking and cannot itself authorise a pool wait.
         sourceUpdates(sourceContext(type, id, episodeId, null, prepared = false),
@@ -1997,6 +2069,17 @@ internal class NativeCatalogRepository(
         val metaRequest = VortxResourceRequest(VortxResourceRequest.Resource.META, type.id, id)
         val foregroundMovie = type == MediaType.MOVIE && episodeId == null && context.station == null &&
             !context.prepared && !context.downloadOnly && !context.partyLookup && !parental(read)
+        if (foregroundMovie) independentMovieOwner = read.owner.takeIf { indexerScope == null && context.isPoolRetired() }
+        // Pool and configured indexer admission require their own fresh metadata. A focus
+        // response is eligible only for the initial ordinary movie batch, never a refresh.
+        val focused = if (movieDetail == null) null else focusedMovie.getAndSet(null)?.let { pending ->
+            val addon = if (context.focusedDescription === pending && foregroundMovie && indexerScope == null &&
+                context.isPoolRetired() && ordinarySeriesOwner(read)) {
+                runCatching { movieDescriptionAddon(addons) }.getOrNull()
+            } else null
+            if (addon != null && pending.matches(session, read.owner, id, addon)) pending
+            else { pending.retire(); null }
+        }
         val preferredVideo = if (foregroundMovie) synchronized(this@NativeCatalogRepository) {
             detailCache[type to id]?.takeIf { it.first == read.owner }?.second?.movieVideoId
         } else null
@@ -2369,16 +2452,19 @@ internal class NativeCatalogRepository(
             }
             val providers = launch {
                 check(context.stationCurrent()) { "Station changed" }
-                session.loadProviders(slot, read.owner, legs, issueInitialReceipt = linked != null, background = context.prepared) { update, ticket ->
-                    synchronized(this@NativeCatalogRepository) {
-                        check(!context.closed) { "Native source consumer closed" }
-                        context.ticket = ticket
+                try {
+                    session.loadProviders(slot, read.owner, legs, issueInitialReceipt = linked != null,
+                        background = context.prepared, focused = focused) { update, ticket ->
+                        synchronized(this@NativeCatalogRepository) {
+                            check(!context.closed) { "Native source consumer closed" }
+                            context.ticket = ticket
+                        }
+                        val accepted = CompletableDeferred<Unit>()
+                        events.send(StreamEvent.Providers(update, ticket, accepted))
+                        // Backpressure prevents provider receipts from outrunning this coordinator.
+                        accepted.await()
                     }
-                    val accepted = CompletableDeferred<Unit>()
-                    events.send(StreamEvent.Providers(update, ticket, accepted))
-                    // Backpressure prevents provider receipts from outrunning this coordinator.
-                    accepted.await()
-                }
+                } finally { focused?.retire() }
                 events.send(StreamEvent.ProvidersFinished)
             }
             try {

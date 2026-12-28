@@ -447,6 +447,8 @@ struct SettingsBackupSecretsTests {
               patternKeys.allSatisfy { restored?[$0] == nil } && restored?["stremiox.accentColor"] as? String == "green")
         check("Pattern exceptions and consent never travel in backup files",
               SettingsBackup.fileDomain(privateTerms, badgeOwnerPrefix: nil).isEmpty)
+        check("Focus lookup is an opt-in for one viewer on this device",
+              !SettingsBackup.isSyncable("vortx.streams.focusLookup.v1.viewer"))
         check("T4.1 queueOrder excluded", !SettingsBackup.isSyncable("vortx.downloads.queueOrder"))
         check("T4.2 maxConcurrent excluded", !SettingsBackup.isSyncable("vortx.downloads.maxConcurrent"))
         check("T4.3 autoDeleteWatched STILL SYNCS (guards against over-filtering)",

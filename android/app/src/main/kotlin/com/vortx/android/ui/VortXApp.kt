@@ -542,7 +542,12 @@ fun VortXApp(
         var showPreviouslyWatched by remember { mutableStateOf(false) }
         var catalogBrowseTarget by remember { mutableStateOf<HomeCatalogTarget?>(null) }
         var catalogBrowseIsClientRail by remember { mutableStateOf(false) }
-        var quickViewItem by remember { mutableStateOf<MetaItem?>(null) }
+        var quickViewItem by remember {
+            mutableStateOf<Pair<MetaItem, com.vortx.android.ui.components.MovieFocusInterest?>?>(null)
+        }
+        fun presentQuickView(item: MetaItem) {
+            quickViewItem = item to com.vortx.android.ui.components.MovieFocusInterest.capture(appContext)
+        }
         var quickWatchIdentity by remember { mutableStateOf<QuickWatchRequest?>(null) }
         // Nested under Downloads: the queue manager (reorder / concurrency / storage). Checked BEFORE the
         // showDownloads overlay so it renders on top, and cleared on Back to reveal Downloads underneath.
@@ -632,7 +637,7 @@ fun VortXApp(
         val onCinemaItem: (MetaItem) -> Unit = cinemaItem@{ item ->
             if (fileRecoveryPausedNow()) return@cinemaItem
             if (com.vortx.android.ui.components.cinemaCardOpensQuickView(item, cinemaQuickView)) {
-                quickViewItem = item
+                presentQuickView(item)
             } else {
                 onItem(item)
             }
@@ -2093,23 +2098,26 @@ fun VortXApp(
             return@VortXTheme
         }
 
-        quickViewItem?.let { item ->
+        quickViewItem?.let { (item, quickViewInterest) ->
             BackHandler { quickViewItem = null }
             androidx.compose.ui.window.Dialog(
                 onDismissRequest = { quickViewItem = null },
                 properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
             ) {
+            val focus = com.vortx.android.ui.components.rememberMovieFocus(item, quickView = quickViewInterest)
             CinemaQuickViewScreen(
                 item = item,
                 watchlistStore = com.vortx.android.library.WatchlistStore.shared(appContext),
                 onClose = { quickViewItem = null },
                 onWatch = {
+                    focus?.open()
                     quickWatchIdentity = QuickWatchRequest(item.type, item.id, detailGeneration + 1, captureProviderGesture())
                     quickViewItem = null
                     catalogBrowseTarget = null
                     onItem(item)
                 },
                 onDetails = {
+                    focus?.open()
                     quickViewItem = null
                     catalogBrowseTarget = null
                     onItem(item)
@@ -2126,8 +2134,8 @@ fun VortXApp(
         catalogBrowseTarget?.let { target ->
             BackHandler { catalogBrowseTarget = null }
             val onBrowseItem: (MetaItem) -> Unit = { item ->
-                if (target.id != "continue" && com.vortx.android.ui.components.cinemaCardOpensQuickView(item, cinemaQuickView)) {
-                    quickViewItem = item
+                if (!com.vortx.android.home.isHomeWatchRail(target.id) && com.vortx.android.ui.components.cinemaCardOpensQuickView(item, cinemaQuickView)) {
+                    presentQuickView(item)
                 } else {
                     catalogBrowseTarget = null
                     onItem(item)
@@ -2545,11 +2553,13 @@ fun VortXApp(
                                 }
                             },
                             onBrowseCatalog = { catalog ->
-                                catalogBrowseIsClientRail = catalog.engineIndex == null
+                                catalogBrowseIsClientRail = catalog.engineIndex == null ||
+                                    com.vortx.android.ui.components.useHomeWatchSnapshot(appContext)
                                 catalogBrowseTarget = HomeCatalogTarget(catalog.id, catalog.title)
                             },
                             onCatalogItem = onCinemaItem,
-                            onQuickView = { item -> quickViewItem = item },
+                            opensQuickView = cinemaQuickView,
+                            onQuickView = { item -> presentQuickView(item) },
                             onImportedCollections = openImportedCollections,
                             onAddons = { showAddons = true },
                         )

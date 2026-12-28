@@ -51,7 +51,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
   if (refs.length > 512 || new Set(keys).size !== keys.length) return fallback;
 
   function bind(current: () => boolean, title: (ref: CatalogRef) => string, visibility: (index: number, hide: boolean, changed: boolean) => void,
-    retire: () => void) {
+    retire: () => void, resetWatch: () => void) {
     const edit = document.getElementById("edit-catalogs")!, dashboard = document.getElementById("catalog-dashboard")!;
     const list = document.getElementById("catalog-list")!, home = document.getElementById("home-catalogs")!;
     const status = document.getElementById("catalog-status")!, binge = document.getElementById("catalog-bingecat")!;
@@ -180,6 +180,15 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     function showEmptyState(panel: HTMLElement) {
       const message = panel.querySelector<HTMLElement>(".folder-empty")!;
       message.hidden = !!panel.querySelector(".rail-section:not([hidden]):not(.rail-empty)");
+      const folder = panel.closest<HTMLElement>(".home-folder");
+      if (!folder) return;
+      folder.hidden = !panel.querySelector(".rail-section:not([hidden])") ||
+        (!message.hidden && !!panel.querySelector(".home-filtered:not([hidden])"));
+      if (folder.hidden && !panel.hidden) {
+        opened = undefined;
+        panel.hidden = true;
+        folder.querySelector("[data-home-folder]")?.setAttribute("aria-expanded", "false");
+      }
     }
 
     function paintHome() {
@@ -231,7 +240,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
           button.setAttribute("aria-expanded", String(open));
           if (open) {
             const first = shown.find(i => !rows[i]!.classList.contains("rail-empty"));
-            (first !== undefined && rows[first]!.querySelector<HTMLElement>("a.poster, .catalog-more") || button).focus();
+            (first !== undefined && rows[first]!.querySelector<HTMLElement>("a.poster:not([hidden]), .catalog-more") || button).focus();
           } else button.focus();
         });
         home.appendChild(section);
@@ -266,7 +275,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
           if (opener) {
             if (opener.getAttribute("aria-expanded") === "true") opener.focus();
             else opener.click();
-          } else (section?.querySelector<HTMLElement>("a.poster, .catalog-more") ?? edit).focus();
+          } else (section?.querySelector<HTMLElement>("a.poster:not([hidden]), .catalog-more") ?? edit).focus();
         });
         preview.appendChild(button);
       }
@@ -409,7 +418,7 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     });
     document.getElementById("catalog-done")!.addEventListener("click", () => edit.click());
     document.getElementById("catalog-reset")!.addEventListener("click", () => {
-      if (editing) commit(blankLayout(), received ? "Synced Home layout restored." : "Home layout reset.", "catalog-reset");
+      if (editing && commit(blankLayout(), received ? "Synced Home layout restored." : "Home layout reset.", "catalog-reset")) resetWatch();
     });
     document.getElementById("folder-add")!.addEventListener("click", () => {
       if (!editing || !active()) return;
@@ -436,11 +445,12 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     const origin = returning ? home.querySelector<HTMLElement>('[data-home-folder][aria-expanded="true"]') : null;
     origin?.focus();
     return {
+      refreshPreview() { if (editing) previewOrder(roots()); },
       rendered(i: number) {
         const panel = rows[i]?.closest<HTMLElement>(".home-folder-rows");
         if (panel) showEmptyState(panel);
         if (!returning || !origin || document.activeElement !== origin || returning.row !== keys[i] || !active()) return;
-        const cards = rows[i]?.querySelectorAll<HTMLElement>("a.poster") ?? [];
+        const cards = rows[i]?.querySelectorAll<HTMLElement>("a.poster:not([hidden])") ?? [];
         Array.from(cards).find(card => card.getAttribute("href") === returning.href)?.focus();
       },
       dispose() {

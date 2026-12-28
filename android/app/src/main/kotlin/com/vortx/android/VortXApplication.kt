@@ -636,16 +636,16 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     private fun captureNativeSourceIndexAuthorization(session: VortxNativeSession,
         owner: com.vortx.android.engine.VortxNativeOwner): com.vortx.android.singularity.SourceIndexAuthorization? = runCatching {
         val manager = syncManager ?: return@runCatching null
-        session.owned(owner) {
-            val account = nativeAccounts.accountFor(session) ?: return@owned null
+        session.withSourceOwner(owner) {
+            val account = nativeAccounts.accountFor(session) ?: return@withSourceOwner null
             if (manager.sessionOwnerSnapshot() != account ||
-                com.vortx.android.integrations.NativeProviderVault.scope(account) != owner.scope.accountID) return@owned null
-            val admission = manager.captureLocalLibraryMutationAdmission() ?: return@owned null
+                com.vortx.android.integrations.NativeProviderVault.scope(account) != owner.scope.accountID) return@withSourceOwner null
+            val admission = manager.captureLocalLibraryMutationAdmission() ?: return@withSourceOwner null
             com.vortx.android.singularity.SourceIndexLifecycle.issue(
                 isCurrent = {
                     runCatching {
                         // Existing lock order: Session -> captured authenticated account -> mounted lifecycle.
-                        session.owned(owner) {
+                        session.sourceIndexAllowed(owner) {
                             admission {
                                 syncManager === manager && manager.sessionOwnerSnapshot() == account &&
                                     nativeAccounts.withMountedSession(session, account) {

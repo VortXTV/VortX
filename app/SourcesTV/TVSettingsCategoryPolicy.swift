@@ -110,14 +110,15 @@ enum SettingsSearchSection: CaseIterable, Hashable {
                                "xperience", "nuvio", "collections.json", "import collections"]
         case .stremioMirror: return ["mirror", "two-way sync", "add-ons", "library", "continue watching"]
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
-                                "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
+                                "customize player controls", "customise player controls", "player controls", "toolbar",
+                                "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews",
                                 "trickplay", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
                                 "trailer language", "default volume",
                                 "auto-add watched", "play in", "external player", "still watching", "idle"]
         case .downloads: return ["downloads", "auto-delete", "delete watched", "offline", "storage", "reclaim space"]
         case .notifications: return ["new episode alerts", "episode", "notification"]
-        case .streams: return ["quality preset", "smart source selection", "add-on ranking", "source type",
+        case .streams: return ["look up sources on focus", "quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
                                "compact source rows", "remember filters", "pinned sources", "resolution"]
         case .community: return ["contribute", "anonymized data", "singularity", "privacy"]

@@ -1444,3 +1444,269 @@ test("Play, the picture button and gamepad can resume a failed source without re
     assert.equal(ui.video.paused, false, "an ordinary resume still plays the original video");
   } finally { ui.dispose(); }
 });
+
+const actionKey = "vortx.web.player.actions.v1";
+const arrange = (root, op, key) => root.querySelector('[data-organize="' + op + '"]' + (key ? '[data-control="' + key + '"]' : ""));
+
+test("the player edits real toolbar buttons, keeps More and transport, and restores the stock layout", () => {
+  store.delete(actionKey);
+  const ui = mount();
+  try {
+    const find = selector => ui.host.querySelector(selector);
+    const bar = find(".pl-bar");
+    const stock = bar.querySelectorAll("button").map(button => button.id);
+    const subtitles = find("#pl-subs-btn");
+    const more = find("[data-player-more]");
+    assert.equal(more, find("#pl-settings-btn"), "the existing gear remains the entry point");
+    more.click();
+    find("[data-player-edit]").click();
+    const editor = find("[data-player-editor]");
+    assert.equal(editor.hidden, false);
+    assert.ok(editor.contains(document.activeElement));
+    arrange(editor, "show", "sleep").click();
+    arrange(editor, "up", "sleep").click();
+    assert.equal(document.activeElement.dataset.control, "sleep");
+    assert.ok(bar.querySelector('[data-quick="sleep"]'));
+    arrange(editor, "hide", "subtitles").click();
+    assert.equal(bar.contains(subtitles), false);
+    assert.ok(bar.contains(more));
+    assert.ok(bar.contains(find("#pl-play")));
+    assert.ok(find("#pl-seek"));
+    assert.ok(find(".pl-back"));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(document.activeElement, find("[data-player-edit]"));
+    assert.ok(find("#pl-menu-settings").contains(subtitles));
+    subtitles.click();
+    assert.equal(find("#pl-menu-subs").hidden, false);
+    assert.ok(find("#pl-menu-subs").contains(document.activeElement));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(document.activeElement, more);
+    more.click();
+    subtitles.click();
+    const off = find('[data-action="player-subtitle"][data-value="-1"]');
+    off.focus();
+    off.click();
+    assert.equal(document.activeElement.id, "pl-settings-btn", "a selection cannot leave focus on a hidden track");
+    bar.querySelector('[data-quick="sleep"]').click();
+    assert.equal(document.activeElement.dataset.action, "player-sleep");
+    find('[data-action="player-sleep"][data-value="15"]').click();
+    fire(15 * 60_000);
+    assert.equal(ui.video.paused, true);
+    assert.equal(ui.video.currentTime, 600);
+    find("[data-player-edit]").click();
+    arrange(editor, "reset").click();
+    assert.equal(store.has(actionKey), false);
+    assert.deepEqual(bar.querySelectorAll("button").map(button => button.id), stock);
+    assert.equal(find("#pl-subs-btn"), subtitles, "reset keeps the wired control");
+  } finally { ui.dispose(); store.delete(actionKey); }
+});
+
+test("all optional actions can live in More without exposing unsupported controls or losing gamepad input", () => {
+  store.set(actionKey, JSON.stringify({ bar: [], more: ["sources", "subtitles", "frame", "cast", "pip"] }));
+  const ui = mount({ context: { live: true } });
+  try {
+    const find = selector => ui.host.querySelector(selector);
+    const menu = find("#pl-menu-settings");
+    assert.equal(find(".pl-bar").contains(find("#pl-subs-btn")), false);
+    assert.equal(padPress(ui, "info"), true);
+    assert.equal(document.activeElement.dataset.action, "player-info");
+    padPress(ui, "moveDown");
+    assert.equal(document.activeElement, find("[data-player-edit]"));
+    padPress(ui, "select");
+    const editor = find("[data-player-editor]");
+    assert.equal(ui.controller.gamepadTarget(), editor);
+    assert.equal(arrange(editor, "show", "speed"), null);
+    assert.equal(arrange(editor, "show", "audio"), null);
+    assert.equal(arrange(editor, "show", "sources"), null);
+    assert.equal(arrange(editor, "show", "pip"), null);
+    assert.equal(arrange(editor, "show", "frame"), null);
+    assert.equal(arrange(editor, "show", "cast"), null);
+    assert.equal(padPress(ui, "playPause"), false);
+    arrange(editor, "show", "subtitles").focus();
+    padPress(ui, "select");
+    assert.equal(find(".pl-bar").contains(find("#pl-subs-btn")), true);
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(ui.controller.gamepadTarget(), menu);
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(ui.video.paused, false);
+    assert.equal(ui.video.currentTime, 600);
+  } finally { ui.dispose(); store.delete(actionKey); }
+});
+
+test("remote OK still opens info and leads to More, keyboard edits respect held OK and stale sessions", () => {
+  store.delete(actionKey);
+  document.documentElement.classList.add("tv");
+  let current = true;
+  const ui = mount({ context: { canSeek: () => current } });
+  try {
+    const key = (name, init) => document.activeElement.dispatchEvent(keydown(name, init));
+    key("Enter");
+    const info = ui.host.querySelector(".pl-info");
+    assert.ok(info?.contains(document.activeElement));
+    key("ArrowRight");
+    assert.equal(document.activeElement.textContent, "More");
+    key("Select");
+    const menu = ui.host.querySelector("#pl-menu-settings");
+    assert.ok(menu.contains(document.activeElement));
+    key("ArrowDown");
+    key("Select");
+    const editor = ui.host.querySelector("[data-player-editor]");
+    assert.ok(editor.contains(document.activeElement));
+    key("ArrowDown");
+    assert.equal(document.activeElement.dataset.control, "subtitles");
+    key("Enter", { repeat: true });
+    assert.equal(store.has(actionKey), false);
+    key("Enter");
+    assert.equal(document.activeElement.dataset.organize, "show");
+    assert.ok(menu.contains(ui.host.querySelector("#pl-subs-btn")));
+    key("Escape");
+    assert.equal(editor.hidden, true);
+    assert.equal(document.activeElement, ui.host.querySelector("[data-player-edit]"));
+    key("Select");
+    const old = arrange(editor, "show", "subtitles");
+    const saved = store.get(actionKey);
+    current = false;
+    old.click();
+    assert.equal(store.get(actionKey), saved);
+    assert.equal(ui.video.paused, false);
+    assert.equal(ui.video.currentTime, 600);
+  } finally { ui.dispose(); store.delete(actionKey); document.documentElement.classList.remove("tv"); }
+});
+
+test("pinned shortcuts follow media eligibility, recheck the owner and use the original audio and speed actions", () => {
+  store.set(actionKey, JSON.stringify({ bar: ["speed", "audio", "aspect", "quality", "speed", "invalid"], more: ["audio"] }));
+  let chosen = 0, allowed = true;
+  const ui = mount({ context: { canSeek: () => allowed, audioMenu: () => ({
+    reason: "", tracks: [{ label: "English", active: true, choose() { chosen++; } }],
+  }) } });
+  try {
+    const quick = name => ui.host.querySelector('[data-quick="' + name + '"]');
+    assert.equal(ui.host.querySelectorAll('[data-quick="speed"]').length, 1);
+    assert.equal(quick("quality")?.hidden ?? true, true);
+    assert.equal(quick("invalid"), null);
+    assert.equal(quick("audio").hidden, false);
+    quick("audio").click();
+    assert.equal(document.activeElement.dataset.action, "player-audio");
+    document.activeElement.click();
+    assert.equal(chosen, 1);
+    ui.controller.dismissSurface();
+    quick("speed").click();
+    assert.equal(document.activeElement.dataset.action, "player-speed");
+    ui.host.querySelector('[data-action="player-speed"][data-value="1.5"]').click();
+    assert.equal(ui.video.playbackRate, 1.5);
+    ui.controller.dismissSurface();
+    ui.video.duration = Infinity;
+    ui.video.dispatchEvent(new Event("durationchange"));
+    assert.equal(quick("speed")?.hidden ?? true, true);
+    allowed = false;
+    quick("audio").click();
+    assert.equal(ui.host.querySelector("#pl-menu-settings").hidden, true);
+    assert.equal(chosen, 1);
+  } finally { ui.dispose(); store.delete(actionKey); }
+});
+
+test("scrolling the editor leaves media alone and dismissing the menu resumes auto-hide", () => {
+  const ui = mount();
+  try {
+    const more = ui.host.querySelector("[data-player-more]");
+    more.click();
+    ui.host.querySelector("[data-player-edit]").click();
+    const editor = ui.host.querySelector("[data-player-editor]");
+    for (const shiftKey of [true, false]) {
+      const wheel = ui.wheel({ target: editor, shiftKey, deltaY: 160 });
+      assert.equal(wheel.defaultPrevented, false);
+    }
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.volume, 0.5);
+    assert.equal(pending(3000).length, 0, "editing holds the controls on screen");
+    arrange(editor, "done").click();
+    more.click();
+    fire(3000);
+    assert.equal(ui.hidden(), true);
+  } finally { ui.dispose(); }
+});
+
+test("TV can reach a pinned action on the visible bar, Sources returns to More and Down still opens titles", () => {
+  store.set(actionKey, JSON.stringify({ bar: ["sleep"], more: ["sources", "subtitles", "frame", "cast", "pip"] }));
+  document.documentElement.classList.add("tv");
+  dom.FakeElement.prototype.append = function (...nodes) {
+    for (const node of nodes) this.appendChild(node);
+  };
+  const ui = mount({ context: { browse: {
+    item: { type: "series", id: "tt0000001", name: "Series" }, current: () => true,
+    metadataKey: () => "", episodes: () => [], related: async () => [], sources: () => [],
+  } } });
+  try {
+    const key = name => document.activeElement.dispatchEvent(keydown(name));
+    const more = ui.host.querySelector("[data-player-more]");
+    const sources = ui.host.querySelector("#pl-sources");
+    more.click();
+    assert.ok(ui.host.querySelector("#pl-menu-settings").contains(sources));
+    sources.click();
+    assert.ok(ui.host.querySelector(".pb-sources"));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(document.activeElement, more);
+    key("ArrowLeft");
+    assert.equal(document.activeElement.dataset.quick, "sleep");
+    key("Select");
+    assert.equal(document.activeElement.dataset.action, "player-sleep");
+    key("Escape");
+    assert.ok(ui.host.querySelector(".pl-bar").contains(document.activeElement));
+    key("ArrowDown");
+    assert.ok(ui.host.querySelector(".pb-titles"));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(document.activeElement, ui.host.querySelector("#pl-browse"));
+    assert.equal(ui.video.volume, 0.5);
+    assert.equal(ui.video.currentTime, 600);
+  } finally {
+    ui.dispose(); store.delete(actionKey); document.documentElement.classList.remove("tv");
+    delete dom.FakeElement.prototype.append;
+  }
+});
+
+test("a switched or kids viewer keeps playback and More but cannot change the device layout", () => {
+  const roster = "vortx.web.profiles.v1";
+  const saved = store.get(roster);
+  store.delete(actionKey);
+  const ui = mount();
+  try {
+    ui.host.querySelector("#pl-settings-btn").click();
+    ui.host.querySelector("[data-player-edit]").click();
+    const button = arrange(ui.host, "hide", "subtitles");
+    store.set(roster, JSON.stringify([{ id: "viewer", name: "Viewer", look: {}, kids: true }]));
+    button.click();
+    assert.equal(store.has(actionKey), false);
+    ui.dispose();
+    const child = mount();
+    try {
+      child.host.querySelector("#pl-settings-btn").click();
+      const edit = child.host.querySelector("[data-player-edit]");
+      assert.ok(edit.disabled);
+      edit.click();
+      assert.ok(child.host.querySelector("[data-player-editor]").hidden);
+      assert.equal(child.controller.dismissSurface(), true);
+      child.host.querySelector("#pl-subs-btn").click();
+      assert.equal(child.host.querySelector("#pl-menu-subs").hidden, false);
+    } finally { child.dispose(); }
+  } finally {
+    if (ui.host.isConnected) ui.dispose();
+    store.set(roster, saved); store.delete(actionKey);
+  }
+});
+
+test("the Speed shortcut focuses the current rate even when Remember is checked", () => {
+  store.set(actionKey, JSON.stringify({ bar: ["speed"], more: [] }));
+  const ui = mount();
+  try {
+    const speed = ui.host.querySelector('[data-quick="speed"]');
+    const options = ui.host.querySelector("#pl-menu-settings");
+    speed.click();
+    options.querySelector('[data-action="player-speed"][data-value="remember"]').click();
+    assert.equal(options.querySelector('[data-value="remember"]').getAttribute("aria-checked"), "true");
+    ui.controller.dismissSurface();
+    speed.click();
+    assert.equal(document.activeElement.dataset.value, "1");
+    assert.equal(document.activeElement.getAttribute("role"), "menuitemradio");
+    options.querySelector('[data-action="player-speed"][data-value="reset"]').click();
+  } finally { ui.dispose(); store.delete(actionKey); }
+});

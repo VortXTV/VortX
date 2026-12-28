@@ -42,6 +42,8 @@ import com.vortx.android.profile.AdmittedPickerRoster
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.metadata.LocalizedMetadataStore
 import com.vortx.android.metadata.PosterArtwork
+import com.vortx.android.home.HOME_RECENT_ID
+import com.vortx.android.home.isHomeContinue
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.prefs.PosterStylePreferences
@@ -180,16 +182,12 @@ fun RailHeader(title: String, eyebrow: String? = null, modifier: Modifier = Modi
     }
 }
 
-/// The Continue Watching rail's stable id (the repository's `homeSnapshot` contract: id =
-/// "continue" is the CW rail, everything else is an add-on catalog row).
-private const val CONTINUE_WATCHING_ROW_ID = "continue"
-
 internal fun showEmptyCatalogContinuation(catalog: Catalog, nativeMode: Boolean = true): Boolean =
     nativeMode && catalog.hasNextPage && (catalog.items.isEmpty() || catalog.pagePrompt != null)
 
 internal fun posterMenuFor(catalog: Catalog): PosterCardMenu = when {
     catalog.readOnly -> PosterCardMenu.NONE
-    catalog.id == CONTINUE_WATCHING_ROW_ID -> PosterCardMenu.CONTINUE_WATCHING
+    isHomeContinue(catalog.id) -> PosterCardMenu.CONTINUE_WATCHING
     else -> PosterCardMenu.CATALOG
 }
 
@@ -210,6 +208,7 @@ fun PosterRail(
     // = 168dp compact / 224dp regular), read live so a change re-lays out the rail. Also enqueue this page
     // of ids for a localized-metadata resolve (item 9), a cheap no-op for English / when the feature is off.
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
+    val watch = LocalHomeWatch.current
     LaunchedEffect(catalog.items) {
         if (!catalog.readOnly) {
             val ids = catalog.items.mapNotNull { if (it.serverTitleOnly) null else it.id }
@@ -239,7 +238,7 @@ fun PosterRail(
         // regular tablets use the Apple-aligned regular ladder. Catalog and Continue Watching share a width
         // when they share an orientation; CW additionally carries its landscape, progress and action semantics.
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val cardKind = if (catalog.id == CONTINUE_WATCHING_ROW_ID) {
+            val cardKind = if (isHomeContinue(catalog.id)) {
                 PosterViewportGeometryPolicy.CardKind.CONTINUE_WATCHING
             } else {
                 PosterViewportGeometryPolicy.CardKind.CATALOG
@@ -262,15 +261,16 @@ fun PosterRail(
                         }
                     }
                     val menu = posterMenuFor(catalog)
-                    val continueWatching = catalog.id == CONTINUE_WATCHING_ROW_ID
+                    val continueWatching = isHomeContinue(catalog.id)
+                    val movieFocus = rememberMovieFocus(item, inCatalog = !continueWatching && !catalog.readOnly)
                     PosterCard(
                         title = item.name,
                         subtitle = item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item),
-                        onClick = { onItem(item) },
+                        onClick = { if (watch.canOpen(catalog)) { movieFocus?.open(); onItem(item) } },
                         // Continue Watching items carry a watched fraction; the card draws its accent
                         // progress track for them (null on plain catalog items = no track).
                         progress = item.progress,
-                        watched = item.watched,
+                        watched = item.watched || watch?.board?.dimmed(catalog, item) == true,
                         menuItem = item.takeIf { menu != PosterCardMenu.NONE },
                         menu = menu,
                         onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onItem(item) }) else null,
@@ -279,7 +279,8 @@ fun PosterRail(
                         ) ({ onRemoveFromContinueWatching(item) }) else null,
                         onQuickView = onQuickView?.let { quickView -> { quickView(item) } },
                         art = {
-                            if (item.serverTitleOnly) DefaultPosterArt(item.name)
+                            if (catalog.id == HOME_RECENT_ID) HomeHistoryArt(item)
+                            else if (item.serverTitleOnly) DefaultPosterArt(item.name)
                             else if (continueWatching) CinemaLandscapeArt(item)
                             else PosterArt(item.poster, item.name, id = item.id, type = item.type.id,
                                 fallbackUrl = item.background, fallbackIMDb = item.imdbRating)
@@ -290,7 +291,7 @@ fun PosterRail(
                         reserveLabelSpace = continueWatching,
                         // The policy width is the artwork/card width. Keep the inter-card rhythm in the
                         // LazyRow arrangement so the measured card never loses pixels to an end inset.
-                        modifier = Modifier.width(geometry.cardWidth.dp),
+                        modifier = Modifier.width(geometry.cardWidth.dp).then(movieFocus?.modifier ?: Modifier),
                     )
                 }
             }

@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { createFakeDom } from "./fixtures/fakeDom.mjs";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -66,8 +67,16 @@ test("a disposed board cannot paint a replacement board or seed its hero", async
   assert.equal(newBody.innerHTML, ""); assert.equal(hero.innerHTML, ""); assert.equal(intervals.size, 0);
 });
 
-test("a newer board load owns reused rail nodes even when the older request completes last", async () => {
-  nodes.clear(); const body = node(); nodes.set("rail-body-0", body); const first = deferred(); let reads = 0;
+test("a newer board load owns reused rail nodes even when the older request completes last", async t => {
+  nodes.clear();
+  const original = globalThis.document;
+  t.after(() => { globalThis.document = original; });
+  const { document: board } = createFakeDom();
+  globalThis.document = board;
+  const body = board.body.appendChild(board.createElement("section"));
+  body.id = "rail-body-0";
+  const first = deferred();
+  let reads = 0;
   globalThis.fetch = async () => { reads++; return reads === 1 ? first.promise : new Response(JSON.stringify({ metas: [media("new board")] }), { status: 200 }); };
   const old = loadBoard([addon]); await loadBoard([addon]);
   first.resolve(new Response(JSON.stringify({ metas: [media("old board")] }), { status: 200 })); await old;

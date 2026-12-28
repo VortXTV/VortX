@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.home.HomeWatchOptions
 import com.vortx.android.data.SearchPageAction
 import com.vortx.android.data.SearchPageSnapshot
 import com.vortx.android.debrid.DebridOwnerScope
@@ -760,6 +761,62 @@ class VortxNativeSessionTest {
             assertFalse(admitted.current())
             assertTrue(write.isFailure)
             assertEquals(0, output.size())
+        }
+    }
+
+    @Test fun homeWatchUpdatesReadOnlyTheAdmittedMountAndRejectLateProfileResults() = runBlocking {
+        val runtime = Runtime()
+        val transport = Transport().apply { observeRequest = { fail("Home history must not load resources") } }
+        val movie = JSONObject().put("type", "movie").put("metaId", "one").put("name", "A film")
+            .put("updatedAt", 15).put("watched", true).put("durationMs", 100).put("offsetMs", 0)
+        runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+            .put("history", JSONArray().put(movie)).put("continueWatching", JSONArray())
+        open(runtime, transport = transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val original = repo.continueWatchingOwner()
+            val writes = runtime.dispatched
+            val options = HomeWatchOptions(recent = true)
+            val initialReads = runtime.playbackReads
+            assertNull(repo.homeWatchUpdates(original, options) { _, _ -> false }.first())
+            assertEquals(initialReads, runtime.playbackReads)
+            val caller = Thread.currentThread()
+            var admittedOn: Thread? = null
+            val split = repo.homeWatchUpdates(original, HomeWatchOptions(split = true)) { mount, profile ->
+                admittedOn = Thread.currentThread()
+                mount === session && profile == "owner"
+            }.first()
+            assertNotSame(caller, admittedOn)
+            assertTrue(requireNotNull(split).history.recent.isEmpty())
+            assertEquals(initialReads, runtime.playbackReads)
+            val updates = repo.homeWatchUpdates(original, options) { mount, profile -> mount === session && profile == "owner" }
+            val accepted = requireNotNull(updates.first())
+            assertEquals(listOf("one"), accepted.history.recent.map { it.id })
+            val stateReads = runtime.stateReads
+            val before = runtime.playbackReads
+            repeat(100) { assertTrue(accepted.current() && split.current()) }
+            assertEquals(stateReads, runtime.stateReads)
+            assertEquals(before, runtime.playbackReads)
+            assertEquals(writes, runtime.dispatched)
+            val revoked = repo.homeWatchUpdates(original, options) { _, _ -> runtime.playbackReads == before }
+            assertNull(revoked.first())
+            assertEquals(writes, runtime.dispatched)
+            session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")))
+            assertFalse(accepted.current())
+            session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "owner")))
+            assertFalse(accepted.current())
+            assertFalse(split.current())
+            assertNull(updates.first())
+        }
+        for (kids in listOf(true, false)) {
+            catalogFixture(transport, runtime = runtime) { state ->
+                val policy = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner").getJSONObject("parental")
+                if (kids) policy.put("kids", true) else policy.put("maturityCeiling", 12)
+            }.use { session ->
+                val repo = NativeCatalogRepository { session }
+                val before = runtime.playbackReads
+                assertNull(repo.homeWatchUpdates(repo.continueWatchingOwner(), HomeWatchOptions(recent = true)) { _, _ -> true }.first())
+                assertEquals(before, runtime.playbackReads)
+            }
         }
     }
 

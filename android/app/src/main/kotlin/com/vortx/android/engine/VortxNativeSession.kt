@@ -1207,6 +1207,11 @@ internal class VortxNativeSession private constructor(
         return action()
     }
 
+    /** A source lookup already admitted its entire presentation once. Keep the normal
+     * Session → account → mount lock order and reject a callback that retires its own owner. */
+    internal fun sourceIndexAllowed(owner: VortxNativeOwner, predicate: () -> Boolean): Boolean =
+        withSourceOwner(owner) { predicate() && acceptsSourceOwner(owner) }
+
     @Synchronized internal fun playbackOwner(): VortxNativeOwner {
         val owner = admittedOwner
         if (owner != null && acceptsSourceOwner(owner)) return owner
@@ -2290,11 +2295,43 @@ internal class VortxNativeSession private constructor(
         } finally { finish(name, slot, revoke = !completed) }
     }
 
+    /** A single background metadata leg. No completed receipt, registry edit, source context or
+     * binding exists until the ordinary foreground batch takes and budgets the bridge response. */
+    internal suspend fun focusedMovieRead(owner: VortxNativeOwner, leg: NativeProviderLeg,
+            current: () -> Boolean, started: () -> Unit): VortxResourceSnapshot {
+        require(leg.request.resource == VortxResourceRequest.Resource.META && leg.request.type == "movie" &&
+            leg.request.extra.isEmpty() && movieDescriptionAddon(listOf(leg.addon)) != null)
+        val name = "focused-movie"
+        var reply: VortxResourceSnapshot? = null
+        providerScope { batch ->
+            val slot = synchronized(this) {
+                check(batch.isActive && current())
+                begin(name, owner, batch)
+            }
+            try {
+                providerAdmission.run(leg.request.resource, background = true) { permit ->
+                    val bridge = bridge(name, slot)
+                    try {
+                        check(current())
+                        started()
+                        reply = bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", leg.request,
+                            listOf(leg.addon), budgetMs = nativeProviderBudgetMs(leg.request.resource),
+                            maxResponseBytes = MOVIE_FOCUS_BYTES, permit = permit).also {
+                            check(current() && this@VortxNativeSession.current(name, slot) && bridge.accepts(it))
+                        }
+                    } finally { retire(slot, bridge) }
+                }
+            } finally { finish(name, slot, revoke = true) }
+        }
+        return checkNotNull(reply)
+    }
+
     /** Source/metadata fanout has one publication lease, but one fresh native budget per provider. */
     suspend fun loadProviders(name: String, owner: VortxNativeOwner, legs: List<NativeProviderLeg>,
                               remainingPeerMs: (() -> Long?)? = null,
                               issueInitialReceipt: Boolean = false,
                               background: Boolean = false,
+                              focused: FocusedMovieLookup? = null,
                               onUpdate: suspend (NativeProviderUpdate, UUID) -> Unit) = providerScope { batch ->
         val slot = begin(name, owner, batch)
         val decision = if (remainingPeerMs != null) Mutex() else null
@@ -2312,7 +2349,14 @@ internal class VortxNativeSession private constructor(
                 }
                 onUpdate(NativeProviderUpdate(emptyList(), 0, legs.size), slot.ticket)
             }
-            collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, load = { leg ->
+            collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, load = load@{ leg ->
+                if (focused != null && leg.request.resource == VortxResourceRequest.Resource.META) {
+                    val response = focused.take(this, owner, leg)
+                    if (response != null) {
+                        check(current(name, slot)) { "Native request superseded" }
+                        return@load response
+                    }
+                }
                 providerAdmission.run(leg.request.resource, background) { permit ->
                     // Once a usable description arrives, only the already active peer
                     // can improve it. Do not start a queued read during its grace period.

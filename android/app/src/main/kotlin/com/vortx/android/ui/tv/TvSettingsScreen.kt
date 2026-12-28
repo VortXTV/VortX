@@ -109,6 +109,8 @@ import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.MatchFrameRateSetting
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
+import com.vortx.android.player.PlayerControlEditor
+import com.vortx.android.player.rememberPlayerControlStore
 import com.vortx.android.player.PerformanceMode
 import com.vortx.android.player.PlayerTimeChrome
 import com.vortx.android.player.PlayerTimeLabel
@@ -541,7 +543,13 @@ fun TvSettingsScreen(
     // A section renders when the search field is blank, or when the query matches any of the section's terms
     // (its title plus the labels a viewer might type). Case-insensitive substring; trimmed. Keeps the couch
     // search dumb-simple and never hides a section the query names.
+    val controlStore = rememberPlayerControlStore(captions.viewer)
+    var editingControls by remember(controlStore) { mutableStateOf(false) }
+    if (editingControls) PlayerControlEditor(tv = true, store = controlStore) { editingControls = false }
+    val controlEditorLabel = stringResource(R.string.player_controls_edit)
+    val controlSearchTerms = stringResource(R.string.player_controls_search)
     val autoRetryLabel = stringResource(R.string.player_auto_retry)
+    val sourceFocusLabel = stringResource(R.string.source_movie_focus)
     val trimmedQuery = settingsQuery.trim()
     fun show(vararg terms: String): Boolean =
         trimmedQuery.isEmpty() || terms.any { it.contains(trimmedQuery, ignoreCase = true) }
@@ -782,6 +790,7 @@ fun TvSettingsScreen(
 
             if (show(
                     "playback", "player", "still watching", "seek", "volume", "default volume",
+                    controlEditorLabel, controlSearchTerms, "customize player controls", "reorder player controls",
                     autoRetryLabel, "auto retry", "auto-retry", "automatic retry", "failed stream",
                     "gamepad", "game controller", "skip forward", "skip back", "chapter",
                     "audio description", "hearing", "sdh", "forced", "track priorities", "subtitle language",
@@ -794,6 +803,11 @@ fun TvSettingsScreen(
                         label = "All playback settings",
                         detail = "Still watching, seek step, default volume, subtitles, and more.",
                         onClick = { route = TvSettingsRoute.PLAYBACK },
+                    )
+                    if (controlStore.editable) TvSettingsNavigationRow(
+                        label = controlEditorLabel,
+                        detail = stringResource(R.string.player_controls_detail),
+                        onClick = { editingControls = true },
                     )
                     TvToggleRow(
                         label = autoRetryLabel,
@@ -921,10 +935,13 @@ fun TvSettingsScreen(
             if (show(
                     "source selection", "sources", "source ranking", "quality preset", "size cap",
                     "min quality", "max quality", "add-on order", "regex", "stated quality", "direct links",
-                    "remember filters", "filters",
+                    "remember filters", "filters", sourceFocusLabel, "focus", "look up", "quick view",
                 )
             ) item {
                 TvSettingsSection("Sources") {
+                    com.vortx.android.ui.components.MovieFocusSwitch { checked, change ->
+                        TvToggleRow(sourceFocusLabel, stringResource(R.string.source_movie_focus_detail), checked) { change(!checked) }
+                    }
                     TvSettingsNavigationRow(
                         label = "Source ranking",
                         detail = "Quality preset, type priority, size cap, min/max quality, add-on order, regex.",

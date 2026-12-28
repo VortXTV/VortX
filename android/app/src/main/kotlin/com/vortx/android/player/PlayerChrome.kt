@@ -47,7 +47,6 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AspectRatio
-import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BrightnessMedium
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
@@ -69,8 +68,6 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.Subtitles
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -387,6 +384,7 @@ internal fun PlayerChrome(
     isTvPlayer: Boolean = false,
     keyboardEpisodeShortcutsAvailable: Boolean = false,
     gamepadHints: List<Pair<String, String>>? = null,
+    controlStore: PlayerControlStore = rememberPlayerControlStore(captionSettings.viewer),
     modifier: Modifier = Modifier,
 ) {
     var openSheet by controlSheet
@@ -408,17 +406,41 @@ internal fun PlayerChrome(
     }
     val progressScope = rememberCoroutineScope()
     val sourcesTitle = stringResource(R.string.player_sources)
-    val sourcesDescription = stringResource(R.string.player_sources_action_description)
     val qualityTitle = stringResource(R.string.player_quality)
     val switchingSource = stringResource(R.string.player_switching_source)
     val switchFailed = stringResource(R.string.player_source_switch_failed)
     // The player opens above a previously focused detail screen. Explicitly park the TV remote on the
     // Back affordance rather than depending on Compose focus search to discover this newly composed layer.
     val tvChromeFocus = remember { FocusRequester() }
-    val tvSourcesFocus = remember { FocusRequester() }
-    val tvAudioFocus = remember { FocusRequester() }
-    val tvSubtitleFocus = remember { FocusRequester() }
+    val shortcutFocus = remember { PlayerShortcut.entries.associateWith { FocusRequester() } }
+    // Keep quality ranking lazy. Only a prepared menu or an explicit opening of More may read it.
+    fun available(action: PlayerShortcut): Boolean = when (action) {
+        PlayerShortcut.QUALITY -> (openSheet == ControlSheet.MORE || qualityOptions?.isInitialized() == true) &&
+            qualityChoices.size > 1
+        PlayerShortcut.EPISODES -> episodeChoices.size > 1 || failedEpisode != null || episodeSwitchPending ||
+            browseHost?.vm?.routeType == com.vortx.android.model.MediaType.SERIES
+        PlayerShortcut.CHAPTERS -> chapters.isNotEmpty()
+        PlayerShortcut.SHARE -> PlayerHandoff.canRouteExternally(playable)
+        else -> true
+    }
+    val layout by key(controlStore) { controlStore.layout.collectAsState() }
+    val header = layout.toolbar(::available)
+    fun activate(action: PlayerShortcut, open: (ControlSheet) -> Unit) {
+        controlStore.layout.value.activate(action, openSheet, ::available, {
+            episodeControlSheet(browseHost != null, episodeSwitchPending, failedEpisode)
+        }, open)
+    }
     val tvMoreFocus = remember { FocusRequester() }
+    // Capture this before the old button detaches and reports focus loss. A new button alone
+    // must never pull the remote away from the transport, More or a different shortcut.
+    var focusedShortcut by remember { mutableStateOf<PlayerShortcut?>(null) }
+    val lostShortcut = focusedShortcut?.let { it !in header } == true
+    LaunchedEffect(header, isTvPlayer, controlsVisible, openSheet) {
+        if (lostShortcut && isTvPlayer && controlsVisible && openSheet == ControlSheet.NONE) {
+            withFrameNanos { }
+            tvMoreFocus.requestFocus()
+        }
+    }
     val tvPartyFocus = remember { FocusRequester() }.takeIf { partyButton != null }
     val tvTransportFocus = remember { FocusRequester() }
     // A sheet returns to the control that opened it. This must be per-open rather than a sticky boolean:
@@ -434,7 +456,10 @@ internal fun PlayerChrome(
             val focusTarget = focusReturnTarget ?: tvChromeFocus
             focusReturnTarget = null
             withFrameNanos { }
-            runCatching { focusTarget.requestFocus() }
+            // A title change can retire the invoking Episodes or Chapters button while its sheet is open.
+            if (!runCatching { focusTarget.requestFocus() }.getOrDefault(false)) {
+                runCatching { tvMoreFocus.requestFocus() }.getOrNull()
+            }
         }
     }
     val chaptersTitle = stringResource(R.string.player_chapters)
@@ -540,7 +565,7 @@ internal fun PlayerChrome(
                         Modifier
                             .focusRequester(tvChromeFocus)
                             .focusProperties {
-                                right = tvSourcesFocus
+                                right = header.firstOrNull()?.let(shortcutFocus::getValue) ?: tvMoreFocus
                                 down = tvTransportFocus
                             }
                     } else {
@@ -567,58 +592,37 @@ internal fun PlayerChrome(
                 )
                 // The time of day, when the viewer turned the clock on (PlayerTimeChrome.kt). Not a focus stop.
                 PlayerClock()
-                // Keep the frequent source / track controls reachable in one remote move. Everything else
-                // lives behind More so the title does not collapse into an unclickable icon strip on narrow
-                // landscape phones or TV overscan layouts.
-                ChromeIcon(
-                    Icons.Filled.Tune,
-                    sourcesDescription,
-                    modifier = tvHeaderControlModifier(
-                        isTvPlayer = isTvPlayer,
-                        requester = tvSourcesFocus,
-                        left = tvChromeFocus,
-                        right = tvAudioFocus,
-                        down = tvTransportFocus,
-                    ),
-                ) {
-                    onInteraction()
-                    openSheetFromControl(ControlSheet.SOURCES, tvSourcesFocus)
-                }
-                ChromeIcon(
-                    Icons.Filled.Audiotrack,
-                    "Audio and output settings",
-                    modifier = tvHeaderControlModifier(
-                        isTvPlayer = isTvPlayer,
-                        requester = tvAudioFocus,
-                        left = tvSourcesFocus,
-                        right = tvSubtitleFocus,
-                        down = tvTransportFocus,
-                    ),
-                ) {
-                    onInteraction()
-                    openSheetFromControl(ControlSheet.AUDIO, tvAudioFocus)
-                }
-                ChromeIcon(
-                    Icons.Filled.Subtitles,
-                    "Subtitles",
-                    modifier = tvHeaderControlModifier(
-                        isTvPlayer = isTvPlayer,
-                        requester = tvSubtitleFocus,
-                        left = tvAudioFocus,
-                        right = tvMoreFocus,
-                        down = tvTransportFocus,
-                    ),
-                ) {
-                    onInteraction()
-                    openSheetFromControl(ControlSheet.SUBTITLE, tvSubtitleFocus)
+                header.forEachIndexed { index, action ->
+                    key(action) {
+                        val requester = shortcutFocus.getValue(action)
+                        ChromeIcon(
+                            action.icon,
+                            stringResource(action.description(isTvPlayer)),
+                            modifier = tvHeaderControlModifier(
+                                isTvPlayer = isTvPlayer,
+                                requester = requester,
+                                left = header.getOrNull(index - 1)?.let(shortcutFocus::getValue) ?: tvChromeFocus,
+                                right = header.getOrNull(index + 1)?.let(shortcutFocus::getValue) ?: tvMoreFocus,
+                                down = tvTransportFocus,
+                            ).onFocusChanged {
+                                if (it.isFocused) focusedShortcut = action
+                                else if (focusedShortcut == action) focusedShortcut = null
+                            },
+                        ) {
+                            activate(action) { target ->
+                                onInteraction()
+                                openSheetFromControl(target, requester)
+                            }
+                        }
+                    }
                 }
                 ChromeIcon(
                     Icons.Filled.MoreHoriz,
-                    "More player controls",
+                    stringResource(R.string.player_controls_more),
                     modifier = tvHeaderControlModifier(
                         isTvPlayer = isTvPlayer,
                         requester = tvMoreFocus,
-                        left = tvSubtitleFocus,
+                        left = header.lastOrNull()?.let(shortcutFocus::getValue) ?: tvChromeFocus,
                         right = tvPartyFocus,
                         down = tvPartyFocus ?: tvTransportFocus,
                     ),
@@ -906,7 +910,7 @@ internal fun PlayerChrome(
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
             ControlSheet.VIDEO -> ControlSelectionSheet(
-                title = "Aspect Ratio",
+                title = stringResource(R.string.player_controls_aspect),
                 options = VIDEO_SCALE_MODES.map { (mode, label, detail) ->
                     SheetOption(
                         label = label,
@@ -1203,7 +1207,7 @@ internal fun PlayerChrome(
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
             ControlSheet.SPEED -> ControlSelectionSheet(
-                title = "Playback speed",
+                title = stringResource(R.string.player_controls_speed),
                 options = SPEED_PRESETS.map { preset ->
                     SheetOption(
                         label = if (preset == 1.0f) "Normal" else "${trimSpeed(preset)}x",
@@ -1301,16 +1305,7 @@ internal fun PlayerChrome(
                 }
             }
             ControlSheet.MORE -> {
-                val overflowPlacement = playerChromeActionPlacement(
-                    hasQualityChoices = qualityChoices.size > 1,
-                    hasEpisodes = episodeChoices.size > 1 || failedEpisode != null || episodeSwitchPending ||
-                        browseHost?.vm?.routeType == com.vortx.android.model.MediaType.SERIES,
-                    hasChapters = chapters.isNotEmpty(),
-                    canShare = PlayerHandoff.canRouteExternally(playable),
-                    hasPip = onEnterPip != null,
-                    hasLock = onLock != null,
-                    hasCastSlot = castButton != null,
-                )
+                val overflow = layout.more(::available)
                 val progressOffer = jellyfinProgress?.takeIf { it.available() }
                 val textOffer = jellyfinText?.takeIf { it.available() }
                 val conversion = jellyfinVideo?.current()
@@ -1367,60 +1362,39 @@ internal fun PlayerChrome(
                                 show()
                             }))
                     }
-                    if (PlayerChromeOverflowAction.QUALITY in overflowPlacement.overflow) {
-                        add(SheetOption(qualityTitle, false, showChevron = true,
-                            detail = playerCount(R.plurals.player_quality_count, qualityChoices.size), onPick = {
-                                openMoreSubsheet(ControlSheet.QUALITY)
-                            }, dismissOnPick = false))
-                    }
-                    if (PlayerChromeOverflowAction.EPISODES in overflowPlacement.overflow) {
-                        add(SheetOption(stringResource(R.string.player_episodes), false, showChevron = true,
-                            detail = playerCount(R.plurals.player_episode_count, episodeChoices.size), onPick = {
-                                openMoreSubsheet(episodeControlSheet(browseHost != null, episodeSwitchPending, failedEpisode))
-                            }, dismissOnPick = false))
-                    }
-                    add(
-                        SheetOption(
-                            label = if (isTvPlayer) "Volume" else "Volume and brightness",
+                    for (action in overflow) {
+                        val detail = when (action) {
+                            PlayerShortcut.QUALITY -> playerCount(R.plurals.player_quality_count, qualityChoices.size)
+                            PlayerShortcut.EPISODES -> playerCount(R.plurals.player_episode_count, episodeChoices.size)
+                            PlayerShortcut.VOLUME -> if (playerMuted || playerVolume <= 0.0) "Muted" else "${playerVolume.roundToInt()}%"
+                            PlayerShortcut.INFO -> liveEngineLabel
+                            PlayerShortcut.SPEED -> "${trimSpeed(speed)}x"
+                            PlayerShortcut.CHAPTERS -> playerCount(R.plurals.player_chapter_count, chapters.size)
+                            PlayerShortcut.ASPECT -> videoScaleModeLabel(scaleMode)
+                            else -> ""
+                        }
+                        add(SheetOption(
+                            label = stringResource(action.label(isTvPlayer)),
                             selected = false,
-                            detail = if (playerMuted || playerVolume <= 0.0) "Muted" else "${playerVolume.roundToInt()}%",
-                            onPick = { openMoreSubsheet(ControlSheet.VOLUME) },
+                            detail = detail,
+                            showChevron = action != PlayerShortcut.VOLUME && action != PlayerShortcut.SPEED &&
+                                action != PlayerShortcut.ASPECT,
+                            onPick = { activate(action, ::openMoreSubsheet) },
                             dismissOnPick = false,
-                        ),
-                    )
-                    add(SheetOption(stringResource(R.string.playback_info_title), false, showChevron = true,
-                        detail = liveEngineLabel, dismissOnPick = false, onPick = { openMoreSubsheet(ControlSheet.INFO) }))
-                    add(SheetOption("Playback speed", false, detail = "${trimSpeed(speed)}x", onPick = {
-                        openMoreSubsheet(ControlSheet.SPEED)
-                    }, dismissOnPick = false))
-                    if (PlayerChromeOverflowAction.CHAPTERS in overflowPlacement.overflow) {
-                        add(SheetOption(chaptersTitle, false, showChevron = true,
-                            detail = playerCount(R.plurals.player_chapter_count, chapters.size), onPick = {
-                                openMoreSubsheet(ControlSheet.CHAPTERS)
-                            }, dismissOnPick = false))
+                        ))
                     }
-                    add(SheetOption("Aspect ratio", false, detail = videoScaleModeLabel(scaleMode), onPick = {
-                        openMoreSubsheet(ControlSheet.VIDEO)
-                    }, dismissOnPick = false))
-                    if (PlayerChromeOverflowAction.SHARE in overflowPlacement.overflow) {
-                        add(SheetOption("Share or open in another app", false, detail = "›", onPick = {
-                            openMoreSubsheet(ControlSheet.SHARE)
-                        }, dismissOnPick = false))
-                    }
-                    onEnterPip?.takeIf { PlayerChromeOverflowAction.PIP in overflowPlacement.overflow }?.let { pip ->
-                        add(SheetOption("Picture in picture", false, onPick = { pip() }))
-                    }
-                    onLock?.takeIf { PlayerChromeOverflowAction.LOCK in overflowPlacement.overflow }?.let { lock ->
-                        add(SheetOption("Lock player controls", false, onPick = { lock() }))
-                    }
-                    add(SheetOption("Player settings", false, detail = "›", onPick = {
+                    onEnterPip?.let { pip -> add(SheetOption("Picture in picture", false, onPick = pip)) }
+                    onLock?.let { lock -> add(SheetOption("Lock player controls", false, onPick = lock)) }
+                    add(SheetOption(stringResource(R.string.player_controls_settings), false, detail = "›", onPick = {
                         openMoreSubsheet(ControlSheet.PLAYER_SETTINGS)
                     }, dismissOnPick = false))
+                    if (controlStore.editable) add(SheetOption(stringResource(R.string.player_controls_edit), false, showChevron = true,
+                        dismissOnPick = false, onPick = { openMoreSubsheet(ControlSheet.EDIT_CONTROLS) }))
                 }
                 // Never turn a held Queue/Volume press into a progress read as the first frame arrives.
-                androidx.compose.runtime.key(progressOffer, textOffer) {
+                androidx.compose.runtime.key(progressOffer, textOffer, overflow) {
                     ControlSelectionSheet(
-                        title = "More player controls",
+                        title = stringResource(R.string.player_controls_more),
                         options = moreOptions,
                         emberAccent = emberAccent,
                         accessory = castButton,
@@ -1428,8 +1402,12 @@ internal fun PlayerChrome(
                     )
                 }
             }
+            ControlSheet.EDIT_CONTROLS -> PlayerControlEditor(isTvPlayer, controlStore, ::available) {
+                onInteraction()
+                openSheet = ControlSheet.NONE
+            }
             ControlSheet.PLAYER_SETTINGS -> ControlSelectionSheet(
-                title = "Player Settings",
+                title = stringResource(R.string.player_controls_settings),
                 options = buildList {
                     if (gamepadHints != null) {
                         add(SheetOption(context.getString(R.string.pad_hints), false, detail = "›",
@@ -1927,6 +1905,7 @@ internal enum class ControlSheet {
     SPEED,
     CHAPTERS,
     MORE,
+    EDIT_CONTROLS,
     JELLYFIN_PROGRESS,
     JELLYFIN_TEXT,
     JELLYFIN_VIDEO,
@@ -1944,56 +1923,6 @@ internal enum class ControlSheet {
     SUBTITLE_LANGUAGE,
     SHARE_QR,
 }
-
-/**
- * The compact chrome contract deliberately does not vary with available width: the same four controls
- * fit a narrow landscape phone and an overscanned TV, and every optional control remains in [overflow].
- */
-internal enum class PlayerChromeHeaderAction { SOURCES, AUDIO, SUBTITLES, MORE }
-
-internal enum class PlayerChromeOverflowAction {
-    QUALITY,
-    EPISODES,
-    VOLUME,
-    SPEED,
-    CHAPTERS,
-    ASPECT_RATIO,
-    SHARE,
-    PIP,
-    LOCK,
-    SETTINGS,
-    CAST,
-}
-
-internal data class PlayerChromeActionPlacement(
-    val header: List<PlayerChromeHeaderAction>,
-    val overflow: List<PlayerChromeOverflowAction>,
-)
-
-internal fun playerChromeActionPlacement(
-    hasQualityChoices: Boolean,
-    hasEpisodes: Boolean,
-    hasChapters: Boolean,
-    canShare: Boolean,
-    hasPip: Boolean,
-    hasLock: Boolean,
-    hasCastSlot: Boolean,
-): PlayerChromeActionPlacement = PlayerChromeActionPlacement(
-    header = PlayerChromeHeaderAction.entries,
-    overflow = buildList {
-        if (hasQualityChoices) add(PlayerChromeOverflowAction.QUALITY)
-        if (hasEpisodes) add(PlayerChromeOverflowAction.EPISODES)
-        add(PlayerChromeOverflowAction.VOLUME)
-        add(PlayerChromeOverflowAction.SPEED)
-        if (hasChapters) add(PlayerChromeOverflowAction.CHAPTERS)
-        add(PlayerChromeOverflowAction.ASPECT_RATIO)
-        if (canShare) add(PlayerChromeOverflowAction.SHARE)
-        if (hasPip) add(PlayerChromeOverflowAction.PIP)
-        if (hasLock) add(PlayerChromeOverflowAction.LOCK)
-        add(PlayerChromeOverflowAction.SETTINGS)
-        if (hasCastSlot) add(PlayerChromeOverflowAction.CAST)
-    },
-)
 
 internal fun videoScaleModeLabel(mode: VideoScaleMode): String = when (mode) {
     VideoScaleMode.FIT -> "Fit"

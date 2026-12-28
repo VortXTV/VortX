@@ -1282,8 +1282,10 @@ struct TVPlayerView: View {
     }
 
     /// Which on-screen control is currently highlighted (driven by remote left/right, not SwiftUI focus).
-    private enum Control: Hashable { case close, watchParty, partyChat, timeLabel, scrub, restart, back, play, fwd, audio, subs, aspect, playback, prev, next, episodes, chapters, sources, quality, settings, skipEdit }
-    private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, subtitleImport, secondarySubtitles, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem }
+    private enum Control: String, Hashable { case close, watchParty, partyChat, timeLabel, scrub, restart, back, play, fwd, audio, subs, aspect, playback, prev, next, episodes, chapters, sources, quality, settings, skipEdit, sleep }
+    private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, subtitleImport, secondarySubtitles, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem, customizeControls, editControl }
+    @AppStorage(PlayerActionLayout.key) private var playerActionLayout = PlayerActionLayout()
+    @State private var editingControl: PlayerBarAction = .subs
     @State private var queueSelectedEntryID: UUID?
     @State private var selected: Control = .play
     @State private var lastButton: Control = .play     // remembered button-row spot, so up-then-down returns to it
@@ -3761,6 +3763,8 @@ struct TVPlayerView: View {
                 case .quality where loadFailed: openPanel(.sources, preferredAccessibilityID: "sources.quality")
                 case .engine:           openPanel(.playerSettings)
                 case .sleep:            openPanel(.playerSettings)
+                case .editControl:      returnToActionEditor(editingControl)
+                case .customizeControls: openPanel(.playerSettings, preferredAccessibilityID: "player.customize")
                 case .queueItem:        openPanel(.queue)
                 case .queue:            openPanel(.playerSettings)
                 default:                closePanel()
@@ -3870,32 +3874,51 @@ struct TVPlayerView: View {
         return secs
     }
 
-    /// The bottom transport row in remote left/right order. `.close` (top bar) and `.scrub` (the seek
-    /// bar) are separate rows above this one; up/down moves between the three.
-    private var buttonRow: [Control] {
-        // Remote left/right order mirrors the on-screen left→right layout (controlBar): the left
-        // settings cluster (gear, party, aspect, speed, sources, quality), then the centre transport, then
-        // the right track cluster (audio, subs, chat, skip, episodes, chapters). Keeping this in step with the
-        // visual order is what makes d-pad focus land where the eye expects.
+    private struct ActionGroups {
+        let leading: [Control]
+        let transport: [Control]
+        let trailing: [Control]
+        let more: [Control]
+        var row: [Control] { leading + transport + trailing }
+    }
+
+    /// The same eligible actions and order drive drawing, D-pad navigation and VoiceOver.
+    private var actionGroups: ActionGroups {
         let episodeControls = episodeControlAvailability
         var c: [Control] = [.settings]
         if canOpenWatchParty { c.append(.watchParty) }
         c.append(contentsOf: [.aspect, .playback])
         if canOpenSources { c.append(.sources) }
         if hasQualityOptions { c.append(.quality) }
-        c.append(.restart)
-        c.append(.back)
-        if episodeControls.previous { c.append(.prev) }
-        c.append(.play)
-        if episodeControls.next { c.append(.next) }
-        c.append(.fwd)
+        let left = Set(c)
+        var transport: [Control] = [.restart, .back]
+        if episodeControls.previous { transport.append(.prev) }
+        transport.append(.play)
+        if episodeControls.next { transport.append(.next) }
+        transport.append(.fwd)
         if !audioTracks.isEmpty { c.append(.audio) }
         c.append(.subs)
         if playerChatTicket != nil { c.append(.partyChat) }
         if canEditSkip { c.append(.skipEdit) }
         if isEpisodePlaybackContext { c.append(.episodes) }
         if hasChapters { c.append(.chapters) }
-        return c
+        c.append(.sleep)
+        let eligible = Set(c)
+        func available(_ actions: [PlayerBarAction]) -> [Control] {
+            actions.compactMap { Control(rawValue: $0.rawValue) }.filter(eligible.contains)
+        }
+        let toolbar = available(playerActionLayout.toolbar)
+        // Keep the stock split for each video's inventory, even when an action moves across the transport.
+        let split = toolbar.filter(left.contains).count
+        return ActionGroups(leading: [.settings] + toolbar.prefix(split), transport: transport,
+                            trailing: Array(toolbar.dropFirst(split)), more: available(playerActionLayout.more))
+    }
+
+    private var buttonRow: [Control] { actionGroups.row }
+
+    private func restoreActionFocus(_ row: [Control]) {
+        if ![.close, .timeLabel, .scrub].contains(selected), !row.contains(selected) { selected = .play }
+        if !row.contains(lastButton) { lastButton = .play }
     }
 
     /// Left/right seeks on the scrubber and moves between controls on the current row. Left
@@ -3978,6 +4001,7 @@ struct TVPlayerView: View {
         case .sources:  openPanel(.sources)
         case .quality:  openPanel(.quality)
         case .settings: openPanel(.playerSettings)
+        case .sleep: openPanel(.sleep)
         case .skipEdit: openSkipEditor()
         }
     }
@@ -4151,7 +4175,7 @@ struct TVPlayerView: View {
     }
 
     private var controlBarContents: some View {
-        let episodeControls = episodeControlAvailability
+        let controls = actionGroups
         return VStack(spacing: 0) {
             HStack(alignment: .top, spacing: Theme.Space.lg) {
                 ctrlButton(.close, "chevron.left")
@@ -4186,35 +4210,14 @@ struct TVPlayerView: View {
                 }
                 ZStack {
                     HStack(spacing: Theme.Space.md) {
-                        ctrlButton(.restart, "arrow.counterclockwise")
-                        ctrlButton(.back, "gobackward.\(seekStep)")
-                        if episodeControls.previous { ctrlButton(.prev, "backward.end.fill") }
-                        ctrlButton(.play, isPaused ? "play.fill" : "pause.fill", big: true)
-                        if episodeControls.next { ctrlButton(.next, "forward.end.fill") }
-                        ctrlButton(.fwd, "goforward.\(seekStep)")
+                        ForEach(controls.transport, id: \.self) { actionButton($0) }
                     }
-                    // Left cluster: the gear plus the "how it plays" controls (aspect, speed, source and
-                    // quality switching). Grouping them here unclutters the right side, which was
-                    // crowding the centre transport so the skip and audio buttons overlapped.
                     HStack(spacing: Theme.Space.md) {
-                        ctrlButton(.settings, "gearshape.fill")
-                        if canOpenWatchParty { ctrlButton(.watchParty, "person.2.fill") }
-                        ctrlButton(.aspect, "aspectratio")
-                        ctrlButton(.playback, "speedometer")
-                        if canOpenSources { ctrlButton(.sources, "rectangle.2.swap") }
-                        if hasQualityOptions { ctrlButton(.quality, "4k.tv") }
+                        ForEach(controls.leading, id: \.self) { actionButton($0) }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    // Right cluster: the "what plays" controls - audio/subtitle tracks and navigation.
                     HStack(spacing: Theme.Space.md) {
-                        if !audioTracks.isEmpty { ctrlButton(.audio, "waveform") }
-                        ctrlButton(.subs, "captions.bubble")
-                        if playerChatTicket != nil {
-                            ctrlButton(.partyChat, partyLobby.chatExpanded ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
-                        }
-                        if canEditSkip { ctrlButton(.skipEdit, "checkmark.bubble") }
-                        if isEpisodePlaybackContext { ctrlButton(.episodes, "list.bullet") }
-                        if hasChapters { ctrlButton(.chapters, "list.bullet.below.rectangle") }
+                        ForEach(controls.trailing, id: \.self) { actionButton($0) }
                     }
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 }
@@ -4227,6 +4230,37 @@ struct TVPlayerView: View {
             }
             .onPreferenceChange(CaptionTransportHeight.self) { captionTransportHeight = $0 }
             .background(VortXPlayerBackdrop(platform: .television))
+        }
+        .onChange(of: controls.row, initial: true) { _, row in restoreActionFocus(row) }
+    }
+
+    @ViewBuilder private func actionButton(_ control: Control) -> some View {
+        switch control {
+        case .restart: ctrlButton(.restart, "arrow.counterclockwise")
+        case .back: ctrlButton(.back, "gobackward.\(seekStep)")
+        case .prev: ctrlButton(.prev, "backward.end.fill")
+        case .play: ctrlButton(.play, isPaused ? "play.fill" : "pause.fill", big: true)
+        case .next: ctrlButton(.next, "forward.end.fill")
+        case .fwd: ctrlButton(.fwd, "goforward.\(seekStep)")
+        case .settings: ctrlButton(.settings, "gearshape.fill")
+        case .watchParty:
+            if canOpenWatchParty { ctrlButton(.watchParty, "person.2.fill") }
+        case .aspect: ctrlButton(.aspect, "aspectratio")
+        case .playback: ctrlButton(.playback, "speedometer")
+        case .sources:
+            if canOpenSources { ctrlButton(.sources, "rectangle.2.swap") }
+        case .quality: ctrlButton(.quality, "4k.tv")
+        case .audio: ctrlButton(.audio, "waveform")
+        case .subs: ctrlButton(.subs, "captions.bubble")
+        case .partyChat:
+            if playerChatTicket != nil {
+                ctrlButton(.partyChat, partyLobby.chatExpanded ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
+            }
+        case .skipEdit: ctrlButton(.skipEdit, "checkmark.bubble")
+        case .episodes: ctrlButton(.episodes, "list.bullet")
+        case .chapters: ctrlButton(.chapters, "list.bullet.below.rectangle")
+        case .sleep: ctrlButton(.sleep, sleepAtEpisodeEnd || sleepMinutes != nil ? "moon.zzz.fill" : "moon.zzz")
+        case .close, .timeLabel, .scrub: EmptyView()
         }
     }
 
@@ -4718,6 +4752,8 @@ struct TVPlayerView: View {
                 })
             }
             return rows
+        case .customizeControls: return actionEditorRows()
+        case .editControl: return editControlRows()
         case .playerSettings:
             return playerSettingsRows()
         case .engine:
@@ -5547,6 +5583,8 @@ struct TVPlayerView: View {
         rows.append(OptionRow(accessibilityID: "playback.info",
                               label: showStats ? String(localized: "Hide playback info") : String(localized: "Playback info"),
                               isSelected: showStats) { togglePlaybackInfo() })
+        let more = actionGroups.more
+        rows.append(contentsOf: moreControlRows(more))
         if isEpisodePlaybackContext {
             rows.append(OptionRow(label: "Episode list & refresh  ›") { openPanel(.episodes) })
         }
@@ -5570,7 +5608,7 @@ struct TVPlayerView: View {
         }
         if !isTrailer {
             rows.append(OptionRow(label: "Playback queue", detail: "\(PlaybackTitleQueue.shared.count)  ›") { openPanel(.queue) })
-            if canOpenWatchParty {
+            if canOpenWatchParty, !more.contains(.watchParty) {
                 rows.append(OptionRow(label: "Watch Party", detail: "›") { openWatchPartyPanel() })
             }
         }
@@ -5670,12 +5708,10 @@ struct TVPlayerView: View {
                 openPanel(.engine)
             })
         }
-        // Sleep timer (parity with iOS/Mac): drill-in mirrors the "Player engine" row above. The detail
-        // reflects the current arm state so the viewer sees it without opening the sub-panel.
-        rows.append(OptionRow(label: "Sleep", isHeader: true))
-        let sleepDetail = sleepAtEpisodeEnd ? "End of episode  ·  ›"
-            : sleepMinutes.map { "\($0) min  ·  ›" } ?? "Off  ·  ›"
-        rows.append(OptionRow(label: "Sleep timer", detail: sleepDetail) { openPanel(.sleep) })
+        if more == [.sleep] {
+            rows.append(OptionRow(label: "Sleep", isHeader: true))
+            rows.append(sleepControlRow)
+        }
         rows.append(OptionRow(label: String(localized: "Keyboard shortcuts"), isHeader: true))
         rows.append(OptionRow(label: String(localized: "Space or K: play/pause · J/L: seek · C: subtitles"), isHeader: true))
         rows.append(OptionRow(label: String(localized: "P/N: previous/next episode · S: skip · Esc: back"), isHeader: true))
@@ -5689,6 +5725,90 @@ struct TVPlayerView: View {
             })
         }
         return rows
+    }
+
+    private var sleepControlRow: OptionRow {
+        let load = coordinator.player?.activeLoadToken
+        let detail = sleepAtEpisodeEnd ? "End of episode  ·  ›"
+            : sleepMinutes.map { "\($0) min  ·  ›" } ?? "Off  ·  ›"
+        return OptionRow(accessibilityID: "player.more.sleep", label: PlayerBarAction.sleep.title, detail: detail) {
+            guard showOptions, panelKind == .playerSettings, load == coordinator.player?.activeLoadToken,
+                  playerActionLayout.more.contains(.sleep) else { return }
+            openPanel(.sleep)
+        }
+    }
+
+    private func moreControlRows(_ controls: [Control]) -> [OptionRow] {
+        var rows = [OptionRow]()
+        if PlayerActionSettings.canEdit {
+            rows.append(OptionRow(accessibilityID: "player.customize", label: String(localized: "Customize player controls"), detail: "›") {
+                guard PlayerActionSettings.canEdit else { return }
+                openPanel(.customizeControls)
+            })
+        }
+        // Keep the stock timer's position until there is a custom group to show.
+        guard !controls.isEmpty, controls != [.sleep] else { return rows }
+        rows.append(OptionRow(label: String(localized: "More controls"), isHeader: true))
+        let load = coordinator.player?.activeLoadToken
+        let chat = playerChatTicket
+        for control in controls {
+            if control == .sleep { rows.append(sleepControlRow); continue }
+            rows.append(OptionRow(accessibilityID: "player.more." + control.rawValue,
+                                  label: controlAccessibilityLabel(control), detail: "›") {
+                guard showOptions, panelKind == .playerSettings, load == coordinator.player?.activeLoadToken,
+                      actionGroups.more.contains(control) else { return }
+                if control == .partyChat, chat != playerChatTicket { return }
+                if control == .episodes || control == .partyChat { closePanel() }
+                activate(control)
+            })
+        }
+        return rows
+    }
+
+    private func actionEditorRows() -> [OptionRow] {
+        guard PlayerActionSettings.canEdit else { return [] }
+        var rows = [OptionRow(label: String(localized: "Changes apply on this device. Only controls available for the current video appear."),
+                              isHeader: true, isStatus: true)]
+        for toolbar in [true, false] {
+            let group = toolbar ? playerActionLayout.toolbar : playerActionLayout.more
+            let heading = toolbar ? String(localized: "On toolbar") : String(localized: "More controls")
+            rows.append(OptionRow(label: heading, isHeader: true))
+            if toolbar && group.isEmpty {
+                rows.append(OptionRow(label: String(localized: "Only essential controls"), isHeader: true, isStatus: true))
+            }
+            for action in group {
+                rows.append(OptionRow(accessibilityID: "player.edit." + action.rawValue, label: action.title, detail: "›") {
+                    guard PlayerActionSettings.canEdit else { return }
+                    editingControl = action
+                    openPanel(.editControl)
+                })
+            }
+        }
+        rows.append(OptionRow(accessibilityID: "player.reset", label: String(localized: "Reset player controls")) {
+            guard showOptions, panelKind == .customizeControls, PlayerActionSettings.canEdit else { return }
+            playerActionLayout.reset()
+        })
+        return rows
+    }
+
+    private func returnToActionEditor(_ action: PlayerBarAction) {
+        openPanel(.customizeControls, preferredAccessibilityID: "player.edit." + action.rawValue)
+    }
+
+    private func editControlRows() -> [OptionRow] {
+        guard PlayerActionSettings.canEdit else { return [] }
+        let action = editingControl
+        let onBar = playerActionLayout.toolbar.contains(action)
+        let toggle = onBar ? String(localized: "Move to More") : String(localized: "Show on toolbar")
+        func row(_ edit: PlayerActionLayout.Edit, _ id: String, _ title: String) -> OptionRow {
+            OptionRow(accessibilityID: "player.move." + id, label: title, isEnabled: playerActionLayout.canEdit(action, edit)) {
+                guard PlayerActionSettings.canEdit, editingControl == action, panelKind == .editControl else { return }
+                playerActionLayout.edit(action, edit)
+                returnToActionEditor(action)
+            }
+        }
+        return [row(.toggle, "toggle", toggle), row(.earlier, "earlier", String(localized: "Move up")),
+                row(.later, "later", String(localized: "Move down"))]
     }
 
     /// The Player Engine picker rows (P3, #76): flip libmpv <-> AVPlayer mid-title. The AVPlayer row appears
@@ -6781,6 +6901,8 @@ struct TVPlayerView: View {
         case .sources:          return "Sources"
         case .sourceAudio:      return "Audio"
         case .quality:          return "Quality"
+        case .customizeControls: return String(localized: "Customize player controls")
+        case .editControl:      return editingControl.title
         case .playerSettings:   return "Player Settings"
         case .engine:           return "Player Engine"
         case .sleep:            return "Sleep Timer"
@@ -16752,6 +16874,7 @@ struct TVPlayerView: View {
         case .sources: return "sources"
         case .quality: return "quality"
         case .settings: return "settings"
+        case .sleep: return "sleep"
         case .skipEdit: return "skip-editor"
         }
     }
@@ -16778,6 +16901,7 @@ struct TVPlayerView: View {
         case .sources: return PlayerTimeChrome.control("Sources")
         case .quality: return PlayerTimeChrome.control("Quality")
         case .settings: return PlayerTimeChrome.control("Player settings")
+        case .sleep: return PlayerBarAction.sleep.title
         case .skipEdit: return PlayerTimeChrome.control("Edit skip segment")
         }
     }

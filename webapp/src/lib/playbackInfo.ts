@@ -34,7 +34,7 @@ export function infoKey(e: KeyboardEvent) {
 }
 
 /** One panel per opening. An old sample can only update the now detached panel that asked for it. */
-export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore: boolean) => void) {
+export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore: boolean) => void, more?: () => void) {
   const panel = document.createElement("section");
   panel.className = "pl-menu pl-info";
   panel.setAttribute("aria-label", "Playback info");
@@ -42,6 +42,14 @@ export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore
     '<div class="pl-info-body" aria-live="off"></div>';
   const close = panel.querySelector("button")!;
   const body = panel.querySelector<HTMLElement>(".pl-info-body")!;
+  // TV OK opens this panel from the picture. Keep that shortcut and offer a route to the full menu.
+  const options = more ? document.createElement("button") : null;
+  if (options) {
+    options.type = "button";
+    options.textContent = "More";
+    options.setAttribute("aria-label", "More player controls");
+    panel.querySelector("header")!.appendChild(options);
+  }
   let open = true;
   const dismiss = (restore = true) => {
     if (!open) return;
@@ -56,7 +64,11 @@ export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore
     if (e.metaKey || e.ctrlKey || e.altKey) return false;
     if (e.key === "Tab") { dismiss(); return false; }
     if (e.shiftKey) return false;
-    if (["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(e.key)) {
+    if (options && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      (e.key === "ArrowRight" ? options : close).focus();
+    } else if (options && document.activeElement === options && ["Enter", "Select", " "].includes(e.key)) {
+      if (!e.repeat) options.click();
+    } else if (["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(e.key)) {
       scroll(e.key.endsWith("Up") ? -1 : 1);
     } else if (infoKey(e) || ["Enter", "Select", " ", "Escape", "GoBack", "Backspace"].includes(e.key)) {
       if (!e.repeat) dismiss();
@@ -100,6 +112,11 @@ export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore
   update(initial);
   host.appendChild(panel);
   close.addEventListener("click", () => dismiss());
+  options?.addEventListener("click", () => {
+    if (!open) return;
+    dismiss(false);
+    more?.();
+  });
   document.addEventListener("visibilitychange", visibility);
   close.focus({ preventScroll: true });
   return { panel, dismiss, key, gamepad, update };

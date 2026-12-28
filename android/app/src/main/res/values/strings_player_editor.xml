@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_controls_edit">Customise player controls</string>
+    <string name="player_controls_detail">Choose and arrange up to three shortcuts for this profile on this device.</string>
+    <string name="player_controls_hint">Use the arrows to change the order. Other controls stay in More. Some shortcuts appear only on supported videos.</string>
+    <string name="player_controls_full">Adding a shortcut replaces %1$s.</string>
+    <string name="player_controls_toolbar">Toolbar</string>
+    <string name="player_controls_more">More player controls</string>
+    <string name="player_controls_preview">Toolbar preview. %1$s</string>
+    <string name="player_controls_add">Add %1$s to the toolbar</string>
+    <string name="player_controls_replace">Add %1$s in place of %2$s</string>
+    <string name="player_controls_remove">Move %1$s to More</string>
+    <string name="player_controls_remove_sleep">Move Sleep Timer to Player settings</string>
+    <string name="player_controls_earlier">Move %1$s earlier</string>
+    <string name="player_controls_later">Move %1$s later</string>
+    <string name="player_controls_unavailable">Unavailable for this video</string>
+    <string name="player_controls_reset">Reset</string>
+    <string name="player_controls_done">Done</string>
+    <string name="player_controls_audio">Audio and output settings</string>
+    <string name="player_controls_subtitles">Subtitles</string>
+    <string name="player_controls_levels">Volume and brightness</string>
+    <string name="player_controls_speed">Playback speed</string>
+    <string name="player_controls_aspect">Aspect ratio</string>
+    <string name="player_controls_share">Share or open in another app</string>
+    <string name="player_controls_settings">Player settings</string>
+    <string name="player_controls_search">Toolbar, buttons, shortcut order, playback speed, sleep timer, more controls</string>
+</resources>

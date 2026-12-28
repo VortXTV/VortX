@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_controls_edit">Настроить кнопки плеера</string>
+    <string name="player_controls_detail">Выберите до трёх кнопок для этого профиля на устройстве и задайте их порядок.</string>
+    <string name="player_controls_hint">Меняйте порядок стрелками. Остальные кнопки останутся в меню «Ещё». Некоторые действия доступны не для всех видео.</string>
+    <string name="player_controls_full">Новая кнопка заменит «%1$s».</string>
+    <string name="player_controls_toolbar">Панель</string>
+    <string name="player_controls_more">Ещё в плеере</string>
+    <string name="player_controls_preview">Предпросмотр панели. %1$s</string>
+    <string name="player_controls_add">Добавить «%1$s» на панель</string>
+    <string name="player_controls_replace">Добавить «%1$s» вместо «%2$s»</string>
+    <string name="player_controls_remove">Переместить «%1$s» в меню «Ещё»</string>
+    <string name="player_controls_remove_sleep">Вернуть таймер сна в настройки плеера</string>
+    <string name="player_controls_earlier">Переместить «%1$s» выше</string>
+    <string name="player_controls_later">Переместить «%1$s» ниже</string>
+    <string name="player_controls_unavailable">Недоступно для этого видео</string>
+    <string name="player_controls_reset">Сбросить</string>
+    <string name="player_controls_done">Готово</string>
+    <string name="player_controls_audio">Звук и настройки вывода</string>
+    <string name="player_controls_subtitles">Субтитры</string>
+    <string name="player_controls_levels">Громкость и яркость</string>
+    <string name="player_controls_speed">Скорость воспроизведения</string>
+    <string name="player_controls_aspect">Соотношение сторон</string>
+    <string name="player_controls_share">Поделиться или открыть в другом приложении</string>
+    <string name="player_controls_settings">Настройки плеера</string>
+    <string name="player_controls_search">Панель, кнопки, порядок кнопок, скорость воспроизведения, таймер сна, ещё</string>
+</resources>

@@ -90,7 +90,7 @@ internal object HomeCatalogLayoutPolicy {
     fun presentation(catalog: Catalog, layout: HomeCatalogLayout): HomeCatalogPresentation =
         if (
             layout == HomeCatalogLayout.WALL &&
-            catalog.id != HomeRail.CONTINUE_CATALOG_ID &&
+            !isHomeWatchRail(catalog.id) &&
             HomeRail.forCatalog(catalog) == HomeRail.ADDON_CATALOGS
         ) {
             HomeCatalogPresentation.WALL

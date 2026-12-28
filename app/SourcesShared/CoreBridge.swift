@@ -183,6 +183,7 @@ final class CoreBridge: ObservableObject {
     // ProfileStore publishes before the account generation is admitted. The same history can
     // arrive during that gap and never change again. Wake only Home after publication.
     @MainActor let homeProfilePublished = PassthroughSubject<PlaybackMutationTarget, Never>()
+    @MainActor let homeHistoryPublished = PassthroughSubject<PlaybackMutationTarget, Never>()
     private var nativeFacade: VortxNativeCoreFacade? { nativeFacadeLock.withLock { nativeFacadeStorage } }
     #if os(macOS)
     @MainActor
@@ -1103,6 +1104,12 @@ final class CoreBridge: ObservableObject {
             acceptedNavigationOwnerIsCurrent(target.navigation)
                 && target.navigation.owner.facade.acceptedNavigationIsCurrent(target.receipt)
         }
+    }
+    @MainActor func lookupInstalledSources(_ target: FocusedSourceLookup.Target,
+                                           navigation: NativeAcceptedNavigationTarget) -> VortxProviderLegPolicy.SourceLookup? {
+        guard nativeAcceptedNavigationTargetIsCurrent(navigation) else { return nil }
+        return navigation.navigation.owner.facade.lookupInstalledSources(request: target.request,
+            stream: target.stream, expected: navigation.receipt)
     }
     @MainActor func websiteAddonStatus(for profileID: UUID, target: NativeAcceptedNavigationTarget) async
         -> VortxNativeWebsiteAddonEdits.Status? {
@@ -3476,6 +3483,13 @@ final class CoreBridge: ObservableObject {
         dispatch(action: ["action": "CatalogsWithExtra",
                           "args": ["action": "LoadRange", "args": ["start": 0, "end": boardRowsLoaded]]],
                  field: "board")
+    }
+
+    /// A filtered Home row might have no remaining poster to carry its horizontal page trigger.
+    @MainActor func canLoadHomeWatchPage(_ row: CoreBoardRow) -> Bool {
+        guard let generation = row.pageGeneration, !row.pageFailed,
+              !boardRowExhausted.contains(row.engineIndex), !enginePublicationBlocked else { return false }
+        return nativeFacade?.canLoadHomeWatchPage(index: row.engineIndex, generation: generation) == true
     }
 
     /// Keep the settled page receipt when another row is busy. A refresh, owner change or
@@ -6657,6 +6671,14 @@ final class CoreBridge: ObservableObject {
               receipt.sourceID == event.sourceID else { return }
         admitNativeLegacyChange(legacyFields: legacyFields, receipt: receipt,
             origin: origin, recordsCoarseEvent: true)
+        // History can change without changing a filtered Library or the resume queue.
+        // Wake the optional Home reader without widening the public presentation packet.
+        guard receipt.fields.contains("native_history") || receipt.fields.contains("native_playback"),
+              nativeCallbackOriginIsCurrent(origin), origin.producer.acceptsChange(receipt) else { return }
+        let target = captureNativePlaybackTarget()
+        guard case .native(let binding?) = target, binding.profileID.uuidString == receipt.profileID,
+              binding.accountGeneration == receipt.accountGeneration, binding.credential == origin.credential else { return }
+        homeHistoryPublished.send(target)
     }
 
     /// An explicit HOST receipt is distinct from a source callback. Initial native
@@ -8744,8 +8766,11 @@ extension CoreBridge {
         // NO B or M held across F dispatch/drain; F -> W insertion remains actual
         // committed admission. Synchronous notification may retire this intent.
         let name = intent.host.action["action"] == .string("Load") ? "Load MetaDetails" : "Unload"
+        let focusedLookup = SourceFocus.shared.take(action: intent.host.action,
+            fresh: intent.refresh != nil || refindRequest != nil)
         guard let selection = intent.owner.facade.dispatchMetadata(intent.host.action,
-            expected: intent.owner.navigation, admissionFence: nativeMetadataAdmissionFence, original: original) else {
+            expected: intent.owner.navigation, admissionFence: nativeMetadataAdmissionFence, original: original,
+            focusedLookup: focusedLookup) else {
             let failure = intent.owner.facade.lastFailure ?? "unbound"
             NSLog("[CoreBridge] native action rejected: %@", failure)
             VXProbe.log("engine", "refused \(name) -> meta_details reason=\(failure)")

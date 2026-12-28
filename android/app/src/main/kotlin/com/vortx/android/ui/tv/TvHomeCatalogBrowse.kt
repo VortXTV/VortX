@@ -80,7 +80,7 @@ internal fun TvHomeCatalogBrowse(
                         onRemoveFromContinueWatching = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onRemoveFromContinueWatching(item) }) else null,
                     )
                 } else {
-                    TvPosterCard(item, onClick = { onItem(item) }, onFocused = {}, width = null, menu = menu)
+                    TvPosterCard(item, onClick = { onItem(item) }, onFocused = {}, width = null, menu = menu, homeCatalog = catalog)
                 }
             }
         }

@@ -157,6 +157,7 @@ private struct HomeCatalogueEditor: View {
                 if let message {
                     Text(message).font(Theme.Typography.label).foregroundStyle(Theme.Palette.warn)
                 }
+                watchOptions
                 xperience
                 bingeCat
                 catalogueSection
@@ -194,6 +195,50 @@ private struct HomeCatalogueEditor: View {
             Button("Save") { saveName() }
             Button("Cancel", role: .cancel) { name = "" }
         } message: { Text("Choose a unique name up to 80 characters.") }
+    }
+
+    private var watchOptions: some View {
+        let options = layout.watching
+        return VStack(alignment: .leading, spacing: Theme.Space.md) {
+            Text("Watched on Home").sectionTitleStyle()
+            Text("Show keeps the usual badges. Dim fades finished titles further. Hide removes them from suggestions and catalogues. In-progress titles stay visible.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+                ForEach(HomeWatchOptions.Visibility.allCases, id: \.self) { choice in
+                    let selected = options.visibility == choice
+                    Button {
+                        if !selected { update { $0.watching.visibility = choice } }
+                    } label: {
+                        switch choice {
+                        case .show: Label("Show", systemImage: "eye")
+                        case .dim: Label("Dim", systemImage: "circle.lefthalf.filled")
+                        case .hide: Label("Hide", systemImage: "eye.slash")
+                        }
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: selected))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            watchToggle("Split Continue Watching", enabled: options.split) {
+                update { $0.watching.split.toggle() }
+            }
+            Text("Show movies first, then series. Other playable items keep their own row.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            watchToggle("Recently Watched", enabled: options.recent) {
+                update { $0.watching.recent.toggle() }
+            }
+            Text("Show the last 20 movies and series with finished plays from this profile’s local history.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        }
+        .padding(Theme.Space.md).vortxSettingsCard()
+    }
+
+    private func watchToggle(_ label: LocalizedStringKey, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(label, systemImage: enabled ? "checkmark.circle.fill" : "circle")
+        }
+        .buttonStyle(ChipButtonStyle(selected: enabled))
+        .accessibilityValue(enabled ? Text("On") : Text("Off"))
     }
 
     private var xperience: some View {

@@ -64,6 +64,10 @@ import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Catalog
+import com.vortx.android.home.HOME_RECENT_ID
+import com.vortx.android.ui.components.HomeHistoryArt
+import com.vortx.android.ui.components.LocalHomeWatch
+import com.vortx.android.ui.components.canOpen
 import com.vortx.android.model.DiscoverFilters
 import com.vortx.android.model.DiscoverResult
 import com.vortx.android.model.LibraryFilters
@@ -901,7 +905,9 @@ internal fun PosterGrid(
     header: (@Composable () -> Unit)? = null,
     /** Search keeps wide artwork, facts and synopsis together instead of reusing a catalog tile. */
     cinemaSearch: Boolean = false,
+    homeCatalog: Catalog? = null,
 ) {
+    val watch = LocalHomeWatch.current
     if (items.isEmpty() && header == null && footer == null) {
         EmptyState(emptyHint, modifier)
         return
@@ -927,7 +933,7 @@ internal fun PosterGrid(
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
     ) {
         if (header != null) item(span = { GridItemSpan(maxLineSpan) }) { header() }
-        if (items.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { EmptyState(emptyHint) }
+        if (items.isEmpty() && homeCatalog?.hasNextPage != true) item(span = { GridItemSpan(maxLineSpan) }) { EmptyState(emptyHint) }
         sections.forEach { section ->
             section.kind?.let { kind ->
                 item(key = searchResultSectionHeaderKey(kind), span = { GridItemSpan(maxLineSpan) }) {
@@ -943,16 +949,17 @@ internal fun PosterGrid(
                     PosterCard(
                         title = item.name,
                         subtitle = cinemaCardFacts(item),
-                        onClick = { onItem(item) },
+                        onClick = { if (watch.canOpen(homeCatalog)) onItem(item) },
                         progress = item.progress,
-                        watched = item.watched,
+                        watched = item.watched || homeCatalog != null && watch?.board?.dimmed(homeCatalog, item) == true,
                         menuItem = if (showMenu) item else null,
                         cinema = true,
                         landscape = true.takeIf { cinemaSearch },
                         showLabels = true.takeIf { cinemaSearch },
                         description = item.description.takeIf { cinemaSearch },
                         art = {
-                            if (item.serverTitleOnly) com.vortx.android.ui.components.DefaultPosterArt(item.name)
+                            if (homeCatalog?.id == HOME_RECENT_ID) HomeHistoryArt(item)
+                            else if (item.serverTitleOnly) com.vortx.android.ui.components.DefaultPosterArt(item.name)
                             else if (cinemaSearch) CinemaLandscapeArt(item)
                             else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
                         },

@@ -1,3 +1,4 @@
+import { bindPosterOwner } from "../lib/posterOwner";
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, catalogPages, type CatalogRef } from "../lib/addon";
@@ -144,6 +145,7 @@ async function loadSelectedCatalog(): Promise<void> {
       document.getElementById("discover-grid") === grid && order.current(),
   };
   cat = state;
+  bindPosterOwner(grid, order.current);
   grid.innerHTML = gridSkeleton();
   if (wrap) wrap.innerHTML = "";
   await loadMoreDiscover();

@@ -168,6 +168,18 @@ export function installedUrls(): string[] {
   return urls.includes(CINEMETA_URL) ? urls : [CINEMETA_URL, ...urls];
 }
 
+/** The default catalogue is pinned for ordinary navigation, even when the profile has
+ *  disabled it. Optional requests must still honour that explicit choice. */
+export function allowsFocusMetadata(): boolean {
+  if (nativeBlockedScope) return false;
+  if (!nativeProjection) return true;
+  const profile = nativeProfile();
+  if (!profile || profile.pending || profile.locked || profile.kids) return false;
+  const disabled = profile.settings.disabledAddons;
+  return Array.isArray(disabled) && disabled.every(url => typeof url === "string" &&
+    nativeAddonIdentity(url) !== nativeAddonIdentity(CINEMETA_URL));
+}
+
 const addonIdentity = nativeAddonIdentity;
 function rememberNativeAddonEdit(url: string, added: boolean): void {
   const profile = nativeProfile();
@@ -454,6 +466,10 @@ export function homeProfile(accountId?: string) {
       const received = accountId ? receivedSaves.get(slot) : undefined;
       return rows.filter(({ type, id }) => browserSaves.get(JSON.stringify([slot, id])) === type ||
         received?.has(JSON.stringify([type, id])));
+    },
+    confirmedHistory() {
+      try { return openWatchHistory(target.id, target.binding)?.confirmed() ?? null; }
+      catch { return null; }
     },
     history(): CWEntry[] {
       const known = homeProgress.get(key(CW_KEY));
@@ -1056,14 +1072,15 @@ function titleRemovalKeys(seed: ContinueWatchingIdentity, entries: CWEntry[]): S
 }
 
 /** Remove a title from Continue Watching (every played-id entry that shares this display id). */
-export function clearProgress(id: string): void {
+export function clearProgress(id: string, type?: string): void {
   const target = mediaTarget();
   if (!target) return;
   const { key, scope, binding } = target;
   const entries = rawCW(target);
   const rows = foldContinueWatching(entries, cwIdentity);
-  const visible = rows.find((entry) => entry.id === id) ??
-    rows.find((entry) => entry.id.trim().toLowerCase() === id.trim().toLowerCase());
+  const visible = type === undefined
+    ? rows.find(entry => entry.id === id) ?? rows.find(entry => entry.id.trim().toLowerCase() === id.trim().toLowerCase())
+    : rows.find(entry => entry.type === type && entry.id === id);
   if (!visible) return;
   const removalKeys = titleRemovalKeys(cwIdentity(visible), entries);
   if (mediaTarget()?.key(CW_KEY) !== key(CW_KEY)) return;

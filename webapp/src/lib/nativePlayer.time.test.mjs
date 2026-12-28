@@ -48,6 +48,7 @@ const dom = createFakeDom({ Base: globalThis.HTMLElement });
 globalThis.document = dom.document;
 dom.document.documentElement.style = { setProperty() {}, removeProperty() {} };
 const store = new Map();
+globalThis.sessionStorage = { getItem: () => null };
 globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
   setItem: (k, v) => store.set(k, String(v)),
@@ -412,5 +413,112 @@ test("a confirmed desktop end clears just the played episode", async () => {
     assert.equal(cwPosition("tt44444:1:2"), 0);
     assert.equal(cwResumeId(item.id), "tt44444:1:5");
     assert.equal(cwPosition("tt44444:1:5"), 50);
+  });
+});
+
+test("native More edits only supported actions and keeps Info, Back and transport reachable", async () => {
+  const key = "vortx.web.player.native-actions.v1";
+  store.delete(key);
+  try {
+    await withTimers(async ({ fire }) => {
+      const ui = await open(() => true);
+      const find = selector => ui.host.querySelector(selector);
+      const more = find("[data-player-more]");
+      assert.ok(more && !more.hidden);
+      more.click();
+      find("[data-player-edit]").click();
+      const editor = find("[data-player-editor]");
+      assert.ok(editor.contains(document.activeElement));
+      assert.equal(editor.querySelector('[data-control="speed"]'), null);
+      const info = find('[data-native-action="info"]');
+      editor.querySelector('[data-organize="hide"][data-control="info"]').click();
+      assert.equal(find(".native-transport").contains(info), false);
+      fire(3000);
+      assert.equal(ui.shown(), true);
+      document.activeElement.dispatchEvent(keydown("Escape"));
+      assert.equal(document.activeElement, find("[data-player-edit]"));
+      assert.ok(find(".pl-menu").contains(info));
+      ui.press(info);
+      assert.ok(find(".pl-info"));
+      document.activeElement.dispatchEvent(keydown("Escape"));
+      assert.equal(document.activeElement, more);
+      assert.ok(find(".native-transport").contains(find('[data-native-action="pause"]')));
+      await ui.close();
+      const again = await open(() => true);
+      const bar = again.host.querySelector(".native-transport");
+      assert.equal(bar.querySelector('[data-native-action="info"]'), null);
+      const pad = (await import("./nativePlayer.ts")).nativeGamepadTarget();
+      const press = action => pad({ action, repeat: false, multiplier: 1 });
+      const button = again.host.querySelector("[data-player-more]");
+      button.focus();
+      press("select");
+      press("select");
+      assert.ok(again.host.querySelector("[data-player-editor]").contains(document.activeElement));
+      again.host.querySelector('[data-organize="reset"]').focus();
+      press("select");
+      assert.ok(bar.querySelector('[data-native-action="info"]'));
+      assert.equal(store.has(key), false);
+      await again.close();
+    });
+  } finally { store.delete(key); }
+});
+
+test("native controls stop editing when the profile becomes restricted", async () => {
+  const roster = "vortx.web.profiles.v1", key = "vortx.web.player.native-actions.v1";
+  const before = store.get(roster);
+  store.delete(key);
+  try {
+    await withTimers(async () => {
+      const ui = await open(() => true);
+      ui.host.querySelector("[data-player-more]").click();
+      ui.host.querySelector("[data-player-edit]").click();
+      const hide = ui.host.querySelector('[data-organize="hide"][data-control="info"]');
+      assert.ok(hide);
+      store.set(roster, JSON.stringify([{ id: "owner", name: "Owner", restricted: true }]));
+      hide.click();
+      assert.equal(store.has(key), false);
+      await ui.close();
+      const blocked = await open(() => true);
+      blocked.host.querySelector("[data-player-more]").click();
+      assert.ok(blocked.host.querySelector("[data-player-edit]").disabled);
+      await blocked.close();
+    });
+  } finally { store.set(roster, before); store.delete(key); }
+});
+
+test("held Escape dismisses desktop More without stopping playback via the global fallback", async () => {
+  const { nativeGamepadTarget } = await import("./nativePlayer.ts");
+  const { readFileSync } = await import("node:fs");
+  const { stripTypeScriptTypes } = await import("node:module");
+  const { editingKey } = await import("./playerSeek.ts");
+  const source = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  const start = source.indexOf("function wireGlobalClicks()");
+  const body = source.slice(start, source.indexOf("/** Dismiss the branded splash", start));
+  let escape;
+  const capture = { body: { addEventListener() {} }, addEventListener(name, listener) { if (name === "keydown") escape = listener; } };
+  const active = () => !!nativeGamepadTarget() && !!bridge.progress;
+  Function("document", "isPlayerOpen", "editingKey", "closePlayer", "el", stripTypeScriptTypes(body) + "\nwireGlobalClicks();")(
+    capture, active, editingKey, closeNative, () => null);
+  assert.equal(typeof escape, "function");
+  await withTimers(async () => {
+    const ui = await open(() => true);
+    document.addEventListener("keydown", escape);
+    try {
+      const more = ui.host.querySelector("[data-player-more]");
+      more.focus();
+      more.click();
+      const menu = ui.host.querySelector(".pa-native");
+      assert.equal(menu.hidden, false);
+      more.dispatchEvent(keydown("Escape"));
+      assert.ok(menu.hidden);
+      assert.equal(document.activeElement, more);
+      assert.ok(active());
+      more.dispatchEvent(keydown("Escape", { repeat: true }));
+      await flush();
+      assert.ok(active());
+    } finally {
+      document.removeEventListener("keydown", escape);
+      await ui.close();
+    }
   });
 });

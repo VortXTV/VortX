@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -48,6 +49,8 @@ import com.vortx.android.home.HomeCatalogLayout
 import com.vortx.android.home.HomeCatalogLayoutPolicy
 import com.vortx.android.home.HomeCatalogPresentation
 import com.vortx.android.home.HomeRail
+import com.vortx.android.home.isHomeContinue
+import com.vortx.android.ui.components.HomeWatchSurface
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.party.WatchPartyRoom
@@ -151,8 +154,8 @@ fun TvHomeScreen(
             HomeLayoutButton(true, onAddons, onImportedCollections, Modifier.padding(TvDimens.edge), onItem = onItem)
             TvError(s.message, onRetry = viewModel::load, modifier = Modifier.weight(1f))
         }
-        is UiState.Success ->
-            if (s.data.isEmpty()) {
+        is UiState.Success -> HomeWatchSurface(viewModel, s.data) { displayed ->
+            if (displayed.isEmpty()) {
                 Column(modifier.fillMaxSize()) {
                     HomeLayoutButton(true, onAddons, onImportedCollections, Modifier.padding(TvDimens.edge), onItem = onItem)
                     TvError("No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
@@ -160,35 +163,38 @@ fun TvHomeScreen(
                 }
             } else {
                 TraktHomeBadges(viewModel, s.data) {
-                    TvHomeContent(
-                        catalogs = s.data,
-                        contentOwnerGeneration = contentOwnerGeneration,
-                        catalogLayout = catalogLayout,
-                        collections = collections,
-                        collectionsHubOrder = hubOrder,
-                        collectionsHubHidden = hubHidden,
-                        onCollection = viewModel::openCollection,
-                        onRetryCollections = viewModel::retryCollectionsHub,
-                        onImportedCollections = onImportedCollections,
-                        onAddons = onAddons,
-                        importedReturnSignal = importedReturnSignal,
-                        onItem = { item ->
-                            if (item.continueWatchingPermit == null || viewModel.isContinueWatchingTapCurrent(item)) onItem(item)
-                        },
-                        onLocalResume = { item -> viewModel.localContinueWatchingResume(item)?.let(onLocalResume) },
-                        onRemoveFromContinueWatching = viewModel::removeFromContinueWatching,
-                        captureContinueWatchingAdmission = viewModel::captureContinueWatchingAdmission,
-                        onLoadRowPage = viewModel::loadNextPage,
-                        onLoadMoreRows = viewModel::loadMoreRows,
-                        reselectSignal = reselectSignal,
-                        modifier = modifier,
-                        forYouShowInvite = forYouUi.showInvite,
-                        onTuneForYou = { openInterests(false) },
-                        onSurprise = { viewModel.pickHomeSurprise()?.let { onItem(it); true } ?: false },
-                        partyRoom = partyRoom,
-                    )
+                    com.vortx.android.ui.components.MovieFocusHome(viewModel, s.data, modifier) { homeModifier ->
+                        TvHomeContent(
+                            catalogs = displayed,
+                            contentOwnerGeneration = contentOwnerGeneration,
+                            catalogLayout = catalogLayout,
+                            collections = collections,
+                            collectionsHubOrder = hubOrder,
+                            collectionsHubHidden = hubHidden,
+                            onCollection = viewModel::openCollection,
+                            onRetryCollections = viewModel::retryCollectionsHub,
+                            onImportedCollections = onImportedCollections,
+                            onAddons = onAddons,
+                            importedReturnSignal = importedReturnSignal,
+                            onItem = { item ->
+                                if (item.continueWatchingPermit == null || viewModel.isContinueWatchingTapCurrent(item)) onItem(item)
+                            },
+                            onLocalResume = { item -> viewModel.localContinueWatchingResume(item)?.let(onLocalResume) },
+                            onRemoveFromContinueWatching = viewModel::removeFromContinueWatching,
+                            captureContinueWatchingAdmission = viewModel::captureContinueWatchingAdmission,
+                            onLoadRowPage = viewModel::loadNextPage,
+                            onLoadMoreRows = viewModel::loadMoreRows,
+                            reselectSignal = reselectSignal,
+                            modifier = homeModifier,
+                            forYouShowInvite = forYouUi.showInvite,
+                            onTuneForYou = { openInterests(false) },
+                            onSurprise = { viewModel.pickHomeSurprise()?.let { onItem(it); true } ?: false },
+                            partyRoom = partyRoom,
+                        )
+                    }
                 }
             }
+        }
     }
 }
 
@@ -198,6 +204,7 @@ internal fun TvHomeQuickActions(
     onAddons: (() -> Unit)? = null,
     onImportedCollections: (() -> Unit)? = null,
     onItem: ((MetaItem) -> Unit)? = null,
+    onLayoutFocused: () -> Unit = {},
     onSurprise: () -> Boolean,
 ) {
     com.vortx.android.ui.randompick.HomeSurpriseControl(
@@ -206,7 +213,8 @@ internal fun TvHomeQuickActions(
         modifier = Modifier.padding(horizontal = TvDimens.edge),
         tvAction = {
             if (partyRoom != null) TvWatchPartyAction(partyRoom)
-            HomeLayoutButton(true, onAddons, onImportedCollections, onItem = onItem)
+            HomeLayoutButton(true, onAddons, onImportedCollections,
+                Modifier.onFocusChanged { if (it.isFocused) onLayoutFocused() }, onItem = onItem)
         },
     )
 }
@@ -378,7 +386,8 @@ private fun TvHomeContent(
         TvAmbientHero(enrichedHeroItem, modifier = Modifier.fillMaxWidth().height(heroHeight),
             trailerVisible = browseCatalogId == null)
         // Outside the lazy rail list: existing row indices and D-pad focus recovery stay unchanged.
-        TvHomeQuickActions(partyRoom, onAddons, onImportedCollections, onItem, onSurprise)
+        TvHomeQuickActions(partyRoom, onAddons, onImportedCollections, onItem,
+            onLayoutFocused = { hasReceivedFocus = true }, onSurprise = onSurprise)
         if (catalogLayout == HomeCatalogLayout.WALL) {
             TvCatalogWall(
                 rows = rows,
@@ -567,6 +576,8 @@ private fun TvCatalogRow(
                         firstCardFocus != null && i == 0 -> firstCardFocus
                         else -> null
                     }
+                    val movieFocus = com.vortx.android.ui.components.rememberMovieFocus(item,
+                        inCatalog = !usesContinueWatchingCard && !catalog.readOnly)
                     if (usesContinueWatchingCard) {
                         TvCinemaCard(
                             item = item,
@@ -580,8 +591,10 @@ private fun TvCatalogRow(
                         )
                     } else TvPosterCard(
                         item = item,
+                        homeCatalog = catalog,
+                        modifier = movieFocus?.modifier ?: Modifier,
                         showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
-                        onClick = { onClickItem(item) },
+                        onClick = { movieFocus?.open(); onClickItem(item) },
                         onFocused = {
                             onFocused(item)
                             if (menu == PosterCardMenu.CONTINUE_WATCHING) focusedCwItem = item
@@ -704,10 +717,15 @@ private fun TvCatalogWall(
                         }
                         val ownsFirstFocus = firstAction == (catalog.id to tvHomeItemKey(item))
                         val menu = posterMenuFor(catalog)
+                        val movieFocus = com.vortx.android.ui.components.rememberMovieFocus(item,
+                            inCatalog = !tvIsContinueWatchingCatalog(catalog) && !catalog.readOnly)
                         TvPosterCard(
                             item = item,
+                            homeCatalog = catalog,
+                            modifier = movieFocus?.modifier ?: Modifier,
                             showTraktHistory = !tvIsContinueWatchingCatalog(catalog),
                             onClick = {
+                                movieFocus?.open()
                                 if (tvUsesLocalContinueWatchingResume(catalog)) onLocalResume(item) else onItem(item)
                             },
                             onFocused = { onFocused(catalog.id, item) },
@@ -735,7 +753,7 @@ private fun TvCatalogHeader(
     onSeeAll: (() -> Unit)? = null,
     seeAllFocus: FocusRequester? = null,
 ) {
-    val eyebrow = if (catalog.id == HomeRail.CONTINUE_CATALOG_ID) {
+    val eyebrow = if (isHomeContinue(catalog.id)) {
         "Pick up where you left off"
     } else when (HomeRail.forCatalog(catalog)) {
         HomeRail.TOP_PICKS -> "Based on what you watch"
@@ -783,10 +801,10 @@ internal fun tvHomeCatalogs(catalogs: List<Catalog>): List<Catalog> =
     normalizeHomeCatalogs(catalogs)
 
 private fun tvUsesLocalContinueWatchingResume(catalog: Catalog): Boolean =
-    catalog.id == HomeRail.CONTINUE_CATALOG_ID && !catalog.readOnly
+    isHomeContinue(catalog.id) && !catalog.readOnly
 
 internal fun tvIsContinueWatchingCatalog(catalog: Catalog): Boolean =
-    catalog.id == HomeRail.CONTINUE_CATALOG_ID || HomeRail.forCatalog(catalog) == HomeRail.TRAKT_CONTINUE_WATCHING
+    isHomeContinue(catalog.id) || HomeRail.forCatalog(catalog) == HomeRail.TRAKT_CONTINUE_WATCHING
 
 /**
  * A content identity is type plus id: a movie and series may legitimately share an external id, while

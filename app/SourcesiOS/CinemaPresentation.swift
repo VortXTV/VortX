@@ -76,6 +76,8 @@ struct CinemaQuickView: View {
     let onWatch: () -> Void
     let onDetails: () -> Void
     var onClose: (() -> Void)? = nil
+    @State private var sourceFocusTicket: UUID?
+    @Environment(\.scenePhase) private var sourceFocusPhase
     @State private var sheetDetent: PresentationDetent = .large
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -157,6 +159,17 @@ struct CinemaQuickView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Quick view for \(item.name)")
         .onAppear(perform: refreshWatchlist)
+        #if !CINEMA_UI_SMOKE_RENDERER
+        .task(id: [item.type, item.id]) {
+            SourceFocus.shared.leave(sourceFocusTicket)
+            guard item.permitsFocusLookup, sourceFocusPhase == .active, !Task.isCancelled else { return }
+            sourceFocusTicket = SourceFocus.shared.begin(.preview, type: item.type, id: item.id)
+        }
+        .onValueChange(of: sourceFocusPhase) { phase in
+            if phase != .active { SourceFocus.shared.leave(sourceFocusTicket) }
+        }
+        .onDisappear { SourceFocus.shared.leave(sourceFocusTicket) }
+        #endif
         .task(id: item.type + ":" + item.id) { await loadMissingSynopsis() }
         .task(id: ratingRequest) { await loadPreviewArtwork() }
         .task(id: ratingRequest) { await loadPreviewCredits() }
@@ -187,7 +200,16 @@ struct CinemaQuickView: View {
         if let onClose { onClose() } else { dismiss() }
     }
 
+    private func adoptSourceFocus() {
+        #if !CINEMA_UI_SMOKE_RENDERER
+        if item.permitsFocusLookup, sourceFocusTicket != nil {
+            SourceFocus.shared.adopt(type: item.type, id: item.id)
+        }
+        #endif
+    }
+
     private func openDetails() {
+        adoptSourceFocus()
         close()
         onDetails()
     }
@@ -298,6 +320,7 @@ struct CinemaQuickView: View {
 
     private var watchButton: some View {
         Button {
+            adoptSourceFocus()
             close()
             onWatch()
         } label: {

@@ -2,7 +2,7 @@ import type { Addon, MetaItem } from "../lib/types";
 import { fetchTopPicks, recommendationKey, type CatalogRef, type TopPick } from "../lib/addon";
 import { captureMetadataScope } from "../lib/addonOrder";
 import { escapeHtml, httpUrl } from "../lib/dom";
-import { catalogKey, featuredPool, openHomeChoices, pickKey, type HomeChoices } from "../lib/homeChoices";
+import { catalogKey, featuredPool, type openHomeChoices, pickKey, type HomeChoices } from "../lib/homeChoices";
 import { hashFor } from "../lib/router";
 import { libraryText } from "../lib/store";
 import { onSessionAuthority } from "../lib/vault";
@@ -25,8 +25,8 @@ function sources(profile: Profile): Map<string, { item: MetaItem; origin: string
 export function personaliseBoard(
   addons: Addon[], refs: CatalogRef[], currentBoard: () => boolean,
   poster: (item: MetaItem) => string, feature: (pool: MetaItem[]) => void, retire: () => void,
+  viewer: Viewer | null, watch: { hidden(item: MetaItem): boolean; decorate(card: HTMLElement): boolean },
 ) {
-  const viewer = openHomeChoices();
   let metadata = new AbortController();
   const taste = document.getElementById("home-taste");
   const current = () => currentBoard() && viewer?.current();
@@ -47,8 +47,15 @@ export function personaliseBoard(
   function paintFeatured(): void {
     if (!currentBoard() || hero?.contains?.(document.activeElement)) return;
     const selected = selection();
-    const ordered = selected.flatMap(key => available.has(key) ? [available.get(key)!] : []);
-    const pool = ordered.length ? featuredPool(ordered) : available.values().next().value ?? [];
+    const visible = (items: MetaItem[]) => items.filter(item => !watch.hidden(item));
+    const ordered = selected.map(key => visible(available.get(key) ?? [])).filter(items => items.length);
+    let pool = featuredPool(ordered);
+    if (!pool.length) {
+      for (const items of available.values()) {
+        pool = visible(items);
+        if (pool.length) break;
+      }
+    }
     if (pool.length === shown.length && pool.every((item, i) => item === shown[i])) return;
     shown = pool;
     feature(pool);
@@ -99,7 +106,7 @@ export function personaliseBoard(
       if (index < 0 || index !== catalogs.lastIndexOf(key)) continue;
       const body = document.getElementById("rail-body-" + index);
       const links = new Set<string>();
-      for (const card of body?.querySelectorAll("a.poster") ?? []) links.add(card.getAttribute("href") ?? "");
+      for (const card of body?.querySelectorAll("a.poster:not([hidden])") ?? []) links.add(card.getAttribute("href") ?? "");
       mountedPins.set(key, links);
     }
     return [...mountedPins.values()];
@@ -124,7 +131,7 @@ export function personaliseBoard(
     for (const { item, seed } of results) {
       const source = live.get(recommendationKey(seed));
       if (!source || source.item.type !== seed.type || !libraryText(item.id)) continue;
-      if (live.has(recommendationKey(item))) continue;
+      if (live.has(recommendationKey(item)) || watch.hidden(item)) continue;
       if (pins.length && (item.type === "movie" || item.type === "series") &&
           /^tt[0-9]{7,10}$/.test(item.id) && /[1-9]/.test(item.id)) {
         const href = hashFor({ name: "detail", type: item.type, id: item.id });
@@ -138,6 +145,7 @@ export function personaliseBoard(
       if (cards.length === 18) break;
     }
     picks.innerHTML = cards.join("");
+    for (const card of picks.querySelectorAll<HTMLElement>("a.poster")) watch.decorate(card);
     section.hidden = !cards.length;
     if (index >= 0) {
       const next = Array.from(picks.querySelectorAll<HTMLElement>("a, button"));
@@ -221,7 +229,8 @@ export function personaliseBoard(
       retire();
     } else if (viewer && key === viewer.key) {
       const grant = viewer.choices.tasteGrant;
-      if (!current() || !viewer.reload()) { retire(); return; }
+      const watch = JSON.stringify(viewer.choices.watch);
+      if (!current() || !viewer.reload() || JSON.stringify(viewer.choices.watch) !== watch) { retire(); return; }
       controls();
       paintFeatured();
       if (grant !== viewer.choices.tasteGrant) refreshPicks();
@@ -236,6 +245,11 @@ export function personaliseBoard(
   window.addEventListener("vortx:progress-removed", check);
   return {
     omit,
+    refreshWatch() {
+      paintFeatured();
+      mountedPins.clear();
+      if (results.length) paintPicks();
+    },
     rendered(i: number, batch: MetaItem[]) {
       const key = catalogs[i];
       if (!results.length || !selection().includes(key) || !current()) return;

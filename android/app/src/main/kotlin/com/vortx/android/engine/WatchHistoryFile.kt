@@ -42,7 +42,11 @@ internal object WatchHistoryFile {
         id.split(':').none { it.isEmpty() || it in reserved } &&
         id.substringBefore(':').lowercase() !in schemes
 
-    private fun validTitle(value: String): Boolean {
+    fun validUnit(type: String, metaId: String, videoId: String): Boolean =
+        validId(metaId) && validId(videoId) && (videoId == metaId ||
+            (type == "series" && videoId.startsWith("$metaId:") && coordinates.matches(videoId.substring(metaId.length + 1))))
+
+    fun validTitle(value: String): Boolean {
         if (value.isBlank() || value.toByteArray().size > 1024 || '\u0000' in value || "://" in value) return false
         val text = value.trimStart()
         val colon = text.indexOf(':')
@@ -53,9 +57,7 @@ internal object WatchHistoryFile {
 
     private fun Entry.checked(now: Long): Entry {
         require(type == "movie" || type == "series")
-        require(validId(metaId) && validId(videoId))
-        require(videoId == metaId || (type == "series" && videoId.startsWith("$metaId:") &&
-            coordinates.matches(videoId.substring(metaId.length + 1))))
+        require(validUnit(type, metaId, videoId))
         require(validTitle(title) && watchedAt in 1..(now + 86400L))
         require(durationMs in 0..MAX_MS && offsetMs in 0..MAX_MS && (durationMs == 0L || offsetMs <= durationMs))
         require(timesWatched in 0..1_000_000 && (watched || offsetMs > 0))

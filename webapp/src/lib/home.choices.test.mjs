@@ -1453,3 +1453,451 @@ test("Xperience applies an advertised genre to every page, exports it and refuse
   assert.doesNotMatch(f.requests[0], /genre=/);
   assert.match(f.el("rail-body-0").textContent, /one/);
 });
+
+async function watchedHome() {
+  const f = await setup(["one"]);
+  const { Locks } = await import("./auth-adoption.fixtures.mjs");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { locks: new Locks() } });
+  const history = f.store.openWatchHistory("owner");
+  await history.record(true);
+  const end = (id, seconds, episode, title = id) => history.complete({
+    type: episode ? "series" : "movie", metaId: id, videoId: episode ? id + ":1:" + episode : id, title,
+    watchedAt: new Date(Date.now() - seconds * 1000).toISOString(), watched: true,
+    offsetMs: 0, durationMs: 100000, timesWatched: 1,
+  }, () => true);
+  return { ...f, history, end };
+}
+const visiblePosters = parent => parent.querySelectorAll("a.poster:not([hidden])").map(a => a.getAttribute("title"));
+const viewingTitle = (f, id) => f.el(id)?.closest(".rail-section");
+
+test("Watched on Home preserves exact cards and current plays through folder moves, modes and reset", async () => {
+  const f = await watchedHome();
+  await f.end("tt100", 45);
+  await f.end("tt200", 40, 1);
+  await f.end("tt300", 35);
+  f.store.recordProgress(item("tt300"), 10, 100);
+  f.replies.set("one", { metas: [
+    item("tt100", "Finished"), { ...item("tt100", "Same ID"), type: "series" },
+    { ...item("tt200", "Another episode"), type: "series" }, item("tt300", "Rewatch"), item("tt400", "New"),
+  ] });
+  const before = f.local.writes.length;
+  await f.load();
+  const row = f.el("rail-body-0"), card = row.querySelector("a.poster");
+  const resume = viewingTitle(f, "rail-cw").querySelector("a.poster");
+  const original = ["Finished", "Same ID", "Another episode", "Rewatch", "New"];
+  assert.deepEqual(visiblePosters(row), original);
+  assert.equal(f.local.writes.length, before, "reading Home made no edit");
+  editHome(f);
+  assert.equal(f.el("home-watch-show")?.getAttribute("aria-pressed"), "true");
+  f.el("folder-new").value = "Films";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  f.el("home-watch-dim").focus();
+  f.el("home-watch-dim").click();
+  assert.equal(document.activeElement, f.el("home-watch-dim"));
+  assert.ok(viewingTitle(f, "rail-cw").querySelector("a.poster") === resume, "dimming preserves the mounted Continue Watching rail");
+  assert.equal(row.querySelectorAll(".home-watched").length, 1);
+  assert.ok(card.querySelector('[aria-label="Watched"]'));
+  assert.ok(card.querySelector(".poster-saved"));
+  assert.deepEqual(visiblePosters(row), original);
+  assert.doesNotMatch(f.board.posterCard(item("tt100")), /home-watched|aria-label="Watched"/,
+    "shared Search, Library and Detail posters stay untouched");
+  f.el("home-watch-hide").click();
+  assert.deepEqual(visiblePosters(row), original.slice(1));
+  assert.equal(row.closest(".home-folder-rows"), f.el("home-folder-rows-0"));
+  editHome(f);
+  f.el("home-folder-0").click();
+  assert.equal(document.activeElement.getAttribute("title"), "Same ID");
+  editHome(f);
+  f.el("home-watch-show").click();
+  assert.equal(row.querySelector("a.poster"), card);
+  assert.equal(card.querySelector('[aria-label="Watched"]'), null);
+  f.el("home-watch-hide").click();
+  f.el("catalog-reset").click();
+  assert.deepEqual(visiblePosters(row), original);
+  assert.equal(f.el("home-watch-show").getAttribute("aria-pressed"), "true");
+  assert.equal(f.requests.length, 1);
+});
+
+test("Split Continue Watching uses the same folded order, links, remove controls and progress, including other types", async () => {
+  const f = await setup([]);
+  const play = (id, type, updatedAt, resumeId = id) =>
+    ({ ...item(id), type, updatedAt, resumeId, position: 25, duration: 100 });
+  f.local.values.set("vortx.web.cw.v1", JSON.stringify([play("m1", "movie", 1), play("m2", "movie", 2),
+    play("s1", "series", 3, "s1:1:1"), play("s2", "series", 4, "s2:1:1"),
+    play("s1", "series", 5, "s1:1:2"), play("extra", "channel", 6)]));
+  await f.load();
+  const combined = ["extra", "s1", "s2", "m2", "m1"];
+  assert.deepEqual(visiblePosters(viewingTitle(f, "rail-cw")), combined);
+  editHome(f);
+  assert.ok(f.el("home-cw-split"));
+  f.el("home-cw-split").click();
+  assert.equal(f.el("rail-cw"), null);
+  const rows = () => document.body.querySelectorAll(".rail-title").filter(node => node.id.startsWith("rail-cw"));
+  assert.deepEqual(rows().map(node => node.textContent),
+    ["Continue Watching · Movies", "Continue Watching · Series", "Continue Watching · Other"]);
+  assert.deepEqual(rows().map(node => visiblePosters(node.closest(".rail-section"))), [["m2", "m1"], ["s1", "s2"], ["extra"]]);
+  const series = viewingTitle(f, "rail-cw-series");
+  assert.equal(series.querySelector("a.poster").getAttribute("href"), "#/detail/series/s1");
+  assert.equal(series.querySelector(".cw-progress span").getAttribute("style"), "width:25%");
+  assert.equal(series.querySelector('[data-kind="cw"]').dataset.id, "s1");
+  f.store.clearProgress("extra");
+  assert.equal(f.el("rail-cw-other"), null);
+  await f.load();
+  assert.equal(f.el("rail-cw-other"), null);
+  assert.equal(f.el("home-cw-split").getAttribute("aria-pressed"), "true");
+  editHome(f);
+  f.el("home-cw-split").click();
+  assert.deepEqual(visiblePosters(viewingTitle(f, "rail-cw")), combined.slice(1));
+  assert.equal(f.requests.length, 0);
+});
+
+test("Recently Watched is opt-in, completion-only and read-only, with a row hide action and no seed traffic", async () => {
+  const f = await watchedHome();
+  const { historyFile } = await import("./watchHistoryFile.ts");
+  const imported = { type: "movie", metaId: "tt901", videoId: "tt901", title: "Import", watchedAt: "2025-01-01T00:00:00Z",
+    watched: true, offsetMs: 0, durationMs: 100000, timesWatched: 1 };
+  await f.history.preview(new TextEncoder().encode(historyFile([imported], "json"))).confirm();
+  await f.end("tt100", 100, 1, "Old episode");
+  await f.end("tt200", 50, undefined, "<Film>");
+  await f.end("tt100", 25, 2, "Recent episode");
+  f.store.recordProgress(item("tt300"), 96, 100);
+  f.store.recordProgress(item("tt400"), 75, 100);
+  const before = new Map(f.local.values);
+  await f.load();
+  assert.equal(f.el("rail-recent"), null);
+  editHome(f);
+  assert.ok(f.el("home-watch-recent"));
+  f.el("home-watch-recent").click();
+  f.el("home-watch-hide").click();
+  const recent = viewingTitle(f, "rail-recent");
+  assert.deepEqual(visiblePosters(recent), ["Recent episode", "<Film>"]);
+  assert.equal(recent.querySelector("film"), null);
+  assert.equal(recent.querySelector("img"), null, "no artwork traffic for local plays");
+  assert.equal(recent.querySelector("a.poster").getAttribute("href"), "#/detail/series/tt100");
+  assert.equal(recent.querySelector('[data-action="remove-saved"]'), null);
+  assert.equal(f.requests.length, 1);
+  assert.ok(f.requests.every(url => url.includes("/catalog/")));
+  for (const [key, value] of before) assert.equal(f.local.values.get(key), value);
+  const changes = [...f.local.values].filter(([key]) => !before.has(key));
+  assert.equal(changes.length, 1);
+  assert.doesNotMatch(JSON.stringify(changes), /tt100|tt200|tt400|Film|episode|https:/);
+  editHome(f);
+  recent.querySelector(".rail-hide").click();
+  assert.equal(f.el("rail-recent"), null);
+  assert.equal(document.activeElement, f.el("edit-catalogs"));
+  assert.equal(f.history.read().entries.length, 5);
+});
+
+test("Watched visibility keeps raw pagination and folder focus through an entirely hidden page and a terminal empty result", async () => {
+  const f = await watchedHome();
+  await f.end("tt100", 60);
+  f.addons[0].manifest.catalogs[0].extraSupported.push("skip");
+  f.replies.set("one", { metas: [item("tt100")] });
+  await f.load();
+  editHome(f);
+  f.el("folder-new").value = "Movies";
+  f.el("folder-add").click();
+  f.el("catalog-folder-0").click();
+  f.el("catalog-into-0").click();
+  assert.ok(f.el("home-watch-hide"));
+  f.el("home-watch-hide").click();
+  editHome(f);
+  f.el("home-folder-0").click();
+  const row = f.el("rail-body-0");
+  assert.deepEqual(visiblePosters(row), []);
+  const more = row.querySelector(".catalog-more");
+  assert.equal(document.activeElement, more);
+  assert.equal(f.requests.length, 1, "a hidden page does not trigger another request");
+  f.replies.set("one", { metas: [item("tt200")] });
+  more.click(); await flush();
+  assert.match(f.requests[1], /skip=1/);
+  assert.deepEqual(visiblePosters(row), ["tt200"]);
+  assert.equal(document.activeElement.getAttribute("title"), "tt200");
+  f.replies.set("one", { metas: [item("tt100")] });
+  await f.load();
+  f.el("home-folder-0").click();
+  f.replies.set("one", { metas: [] });
+  f.el("rail-body-0").querySelector(".catalog-more").click(); await flush();
+  assert.ok(rowSection(f, 0).classList.contains("rail-empty"));
+  assert.ok(f.el("home-folder-0").closest(".home-folder").hidden);
+  assert.equal(f.el("home-folder-0").getAttribute("aria-expanded"), "false", "Back must not target an invisible opener");
+  assert.equal(document.activeElement, f.el("edit-catalogs"));
+  editHome(f);
+  f.el("home-watch-show").click();
+  assert.equal(f.el("home-folder-0").closest(".home-folder").hidden, false);
+  assert.deepEqual(visiblePosters(f.el("rail-body-0")), ["tt100"]);
+});
+
+test("Home watch options fail closed on a stale editor, denied write, profile switch and late reply", async () => {
+  const f = await watchedHome();
+  await f.end("tt100", 60);
+  f.replies.set("one", { metas: [item("tt100")] });
+  await f.load();
+  editHome(f);
+  assert.ok(f.el("home-watch-hide"));
+  f.local.fault = (op, key) => { if (op === "before-set" && key.startsWith("vortx.web.home.")) throw Error("full"); };
+  f.el("home-watch-hide").click();
+  assert.match(f.el("catalog-status").textContent, /could not save/i);
+  assert.deepEqual(visiblePosters(f.el("rail-body-0")), ["tt100"]);
+  f.local.fault = undefined;
+  f.el("home-watch-recent").click();
+  f.el("home-watch-hide").click();
+  assert.ok(f.el("rail-recent"));
+  const held = deferred();
+  f.replies.set("one", held.promise);
+  const late = f.load();
+  editHome(f);
+  const stale = f.el("home-cw-split");
+  const writes = f.local.writes.length;
+  f.local.values.set("vortx.web.profiles.v1", JSON.stringify([...roster, { id: "child", name: "Child", kids: true }]));
+  f.local.values.set(active, "child");
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: active }));
+  assert.equal(f.el("rail-recent"), null);
+  stale.click();
+  assert.equal(f.local.writes.length, writes);
+  held.resolve({ metas: [item("tt100")] });
+  await late;
+  f.replies.set("one", { metas: [item("tt100")] });
+  await f.load();
+  assert.equal(f.el("home-cw-split"), null);
+  assert.deepEqual(visiblePosters(f.el("rail-body-0")), ["tt100"]);
+  f.local.values.set(active, "other");
+  await f.load();
+  assert.equal(f.el("home-watch-show").getAttribute("aria-pressed"), "true");
+  assert.equal(f.el("rail-recent"), null);
+  assert.equal(f.local.writes.length, writes);
+});
+
+test("Top Picks filters finished titles without another recommendation read or a new history seed", async () => {
+  const f = await watchedHome();
+  await f.end("tt100", 20);
+  f.store.toggleLibrary(item("seed"));
+  f.replies.set("seed", { meta: { ...item("seed"), genres: ["Comedy"] } });
+  f.replies.set("Comedy", { metas: [item("tt100"), item("tt500")] });
+  await f.load(); f.enable(); await flush();
+  assert.deepEqual(f.picks(), ["tt100", "tt500"]);
+  const reads = [...f.requests];
+  editHome(f);
+  assert.ok(f.el("home-watch-hide"));
+  f.el("home-watch-hide").click();
+  assert.deepEqual(f.picks(), ["tt500"]);
+  f.el("home-watch-dim").click();
+  assert.ok(f.el("top-picks-body").querySelector(".home-watched"));
+  f.el("home-watch-show").click();
+  assert.deepEqual(f.picks(), ["tt100", "tt500"]);
+  assert.deepEqual(f.requests, reads);
+});
+
+test("Home reads accepted account completions once, respects later partials, resets and malformed identities", async () => {
+  const f = await setup([]);
+  const { readFileSync } = await import("node:fs");
+  const doc = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url), "utf8")).cases[0].document;
+  const native = doc.nativeSync;
+  const profiles = await import("./profiles.ts?auth-fixture=home" + realm);
+  const { projectNativeSync } = await import("./nativeSyncProjection.ts?auth-fixture=home" + realm);
+  seedOwned(session(native.scope.slice("account.".length)));
+  storageEvent();
+  const log = {}, contexts = {};
+  for (let i = 0; i < 1000; i++) {
+    const id = "tt" + i;
+    log[id] = { watched_at: 1700000000 + i };
+    contexts[id] = { type: "movie", name: "Film " + i, metaId: id, durationMs: 90000 };
+  }
+  log.tt999.reset_at = 1710000000;
+  log.tt998.resume_at = 1710000000;
+  log.tt998.resume_ms = 5000;
+  contexts.tt997.type = undefined;
+  contexts.tt996.name = "https://invalid.test/sensitive";
+  contexts.tt995.type = "series";
+  for (let episode = 1; episode <= 3; episode++) {
+    const unit = "tt995:1:" + episode;
+    log[unit] = { watched_at: 1700001000 + episode };
+    contexts[unit] = { ...contexts.tt995, videoId: unit };
+  }
+  native.watches[native.ownerProfileId] = { log, contexts };
+  const view = projectNativeSync(doc);
+  f.store.setNativeAccountProjection(view);
+  profiles.setNativeProfiles(view.scope, view.profiles.map(row => ({ ...row, look: {}, restricted: row.pending || row.locked || row.kids })));
+  await f.load();
+  editHome(f);
+  assert.ok(f.el("home-watch-recent"));
+  f.el("home-watch-recent").click();
+  const titles = visiblePosters(viewingTitle(f, "rail-recent"));
+  const expected = first => Array.from({ length: 20 }, (_, i) => "Film " + (first - i));
+  assert.deepEqual(titles, expected(995), "take 20 after collapsing episodes and excluding active or invalid titles");
+  log.tt995.reset_at = 1710000000;
+  f.store.setNativeAccountProjection(projectNativeSync(doc));
+  assert.deepEqual(visiblePosters(viewingTitle(f, "rail-recent")), expected(994), "an accepted reset retires the title and backfills the rail");
+  assert.equal(f.requests.length, 0);
+});
+
+test("the real split-rail remove action addresses the exact type and rejects a stale profile before the storage event", async () => {
+  const f = await setup([]);
+  const play = (type, updatedAt) => ({ id: "same", name: type, type, resumeId: type === "series" ? "same:1:2" : "same",
+    updatedAt, position: 20, duration: 100 });
+  const both = JSON.stringify([play("movie", 3), play("series", 2)]);
+  f.local.values.set("vortx.web.cw.v1", both);
+  f.local.values.set("vortx.web.cw.v1.other", both);
+  await f.load();
+  editHome(f);
+  f.el("home-cw-split").click();
+  editHome(f);
+  const { readFileSync } = await import("node:fs");
+  const { stripTypeScriptTypes } = await import("node:module");
+  const source = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  const body = source.slice(source.indexOf("function wireGlobalClicks()"), source.indexOf("/** Dismiss the branded splash"));
+  Function("document", "actionOf", "clearProgress", stripTypeScriptTypes(body) + "\nwireGlobalClicks();")(
+    document, node => ({ action: node.dataset.action, node }), f.store.clearProgress);
+  const remove = viewingTitle(f, "rail-cw-series").querySelector(".card-remove");
+  remove.focus(); remove.click();
+  assert.deepEqual(f.store.continueWatching().map(row => row.type), ["movie"]);
+  assert.equal(f.el("rail-cw-series"), null);
+  assert.equal(document.activeElement, viewingTitle(f, "rail-cw-movies").querySelector("a.poster"),
+    "a held OK cannot be redirected to a second delete");
+  const stale = viewingTitle(f, "rail-cw-movies").querySelector(".card-remove");
+  const writes = f.local.writes.length;
+  f.local.values.set(active, "other");
+  stale.click();
+  assert.equal(f.local.writes.length, writes);
+  assert.equal(f.local.values.get("vortx.web.cw.v1.other"), both);
+});
+
+test("a hidden finished title is not promoted to the Home spotlight or restored by an arriving row", async () => {
+  const f = await watchedHome();
+  await f.end("tt100", 60);
+  f.replies.set("one", { metas: [item("tt100"), item("tt200")] });
+  await f.load();
+  assert.equal(f.hero(), "tt100");
+  editHome(f);
+  f.el("home-watch-hide").click();
+  assert.equal(f.hero(), "tt200");
+  assert.equal(f.requests.length, 1);
+  await f.load();
+  assert.equal(f.hero(), "tt200");
+  editHome(f);
+  f.el("home-watch-show").click();
+  assert.equal(f.hero(), "tt100");
+  assert.equal(f.requests.length, 2);
+});
+
+test("an active provider alias protects a replay without granting an alias permission to hide a title", async () => {
+  const f = await watchedHome();
+  await f.end("tt1234567", 45);
+  await f.end("tt7654321", 40);
+  f.store.recordProgress(item("imdb:tt1234567"), 10, 100);
+  f.replies.set("one", { metas: [item("tt1234567"), item("imdb:tt7654321")] });
+  await f.load();
+  editHome(f);
+  f.el("home-watch-hide").click();
+  assert.deepEqual(visiblePosters(f.el("rail-body-0")), ["tt1234567", "imdb:tt7654321"]);
+});
+
+test("catalogue paging reuses one watched index and a revoked recording removes its evidence immediately", async () => {
+  const f = await watchedHome();
+  await f.end("tt100", 60);
+  f.replies.set("one", { metas: [item("tt100"), ...Array.from({ length: 300 }, (_, i) => item("film" + i))] });
+  let reads = 0;
+  f.local.fault = (op, key) => { if (op === "get" && key.startsWith("vortx.history.")) reads++; };
+  await f.load();
+  assert.equal(reads, 0, "default display does not touch Watch history");
+  editHome(f);
+  f.el("home-watch-hide").click();
+  assert.equal(reads, 1, "one recording consent check per active snapshot");
+  const writes = f.local.writes.length;
+  const row = f.el("rail-body-0");
+  for (let i = 0; i < 10; i++) row.querySelector(".catalog-more").click();
+  assert.equal(visiblePosters(row).length, 300);
+  assert.equal(reads, 1);
+  assert.equal(f.local.writes.length, writes);
+  assert.equal(f.requests.length, 1);
+  const key = [...f.local.values.keys()].find(key => key.startsWith("vortx.history.") && key.endsWith(".record"));
+  f.local.values.delete(key);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+  assert.equal(visiblePosters(row)[0], "tt100");
+  assert.equal(f.local.writes.length, writes);
+});
+
+for (const gesture of ["contextmenu", "touchstart"]) {
+  test("an outgoing Recent card rejects " + gesture + " before the profile notification arrives", async t => {
+    const f = await watchedHome();
+    await f.end("tt212", 25, undefined, "Prior title");
+    await f.load();
+    editHome(f);
+    f.el("home-watch-recent").click();
+    editHome(f);
+    const card = viewingTitle(f, "rail-recent").querySelector("a.poster");
+    const prior = globalThis.location;
+    globalThis.location = { hash: "#/" };
+    const { initCardMenu } = await import("./cardmenu.ts?auth-fixture=home" + realm);
+    const proto = Object.getPrototypeOf(card);
+    const append = proto.append;
+    proto.append = function(...nodes) { nodes.forEach(node => this.appendChild(node)); };
+    t.after(() => { proto.append = append; globalThis.location = prior; });
+    initCardMenu();
+    assert.equal(f.store.inLibrary("tt212"), false);
+    f.local.values.set(active, "other");
+    const ordinary = new FakeEvent("click", { bubbles: true, isTrusted: true });
+    card.dispatchEvent(ordinary);
+    assert.ok(ordinary.defaultPrevented);
+    card.dispatchEvent(new FakeEvent(gesture, {
+      bubbles: true, isTrusted: true, clientX: 5, clientY: 5, touches: [{ clientX: 5, clientY: 5 }],
+    }));
+    const menu = document.body.querySelector(".ctx-menu");
+    menu?.children[1].click();
+    assert.equal(f.store.inLibrary("tt212"), false);
+    assert.equal(menu, null);
+  });
+}
+
+test("a local Kids viewer opens its own Library titles without background lookup", async () => {
+  const f = await setup(["one"]);
+  f.local.values.set(active, "other");
+  f.local.values.set("vortx.web.profiles.v1", JSON.stringify([roster[0], { ...roster[1], kids: true }]));
+  const query = "?auth-fixture=home" + realm;
+  const { renderLibrary } = await import("../views/library.ts" + query);
+  const { sourcePreferences } = await import("./sourcePreferences.ts" + query);
+  const { selectedStorageProfile } = await import("./profiles.ts" + query);
+  assert.equal(selectedStorageProfile()?.kids, true);
+  assert.equal(f.store.toggleLibrary(item("tt1234567")), true);
+  renderLibrary(document.body);
+  const card = document.body.querySelector("a.poster");
+  assert.equal(card?.getAttribute("href"), "#/detail/movie/tt1234567");
+  for (const action of [card, document.body.querySelector(".card-remove")]) {
+    const click = new FakeEvent("click", { bubbles: true, isTrusted: true });
+    action.dispatchEvent(click);
+    assert.ok(!click.defaultPrevented && !click.propagationStopped);
+  }
+  assert.equal(Boolean(sourcePreferences().lookUpOnFocus), false);
+});
+
+test("an outgoing Kids profile cannot open or save a public Home card for the next viewer", async t => {
+  const f = await setup(["one"]);
+  f.local.values.set(active, "other");
+  f.local.values.set("vortx.web.profiles.v1", JSON.stringify([roster[0], { ...roster[1], kids: true }]));
+  const prior = globalThis.location;
+  globalThis.location = { hash: "#/" };
+  t.after(() => { globalThis.location = prior; });
+  f.replies.set("one", { metas: [item("tt1234567")] });
+  await f.load();
+  const card = f.el("rail-body-0").querySelector("a.poster");
+  assert.ok(card);
+  const { initCardMenu } = await import("./cardmenu.ts?auth-fixture=home" + realm);
+  const proto = Object.getPrototypeOf(card);
+  const append = proto.append;
+  proto.append = function (...nodes) { nodes.forEach(node => this.appendChild(node)); };
+  t.after(() => { proto.append = append; });
+  initCardMenu();
+  const press = () => {
+    const click = new FakeEvent("click", { bubbles: true, isTrusted: true });
+    card.dispatchEvent(click);
+    return click.defaultPrevented;
+  };
+  assert.equal(press(), false);
+  f.local.values.set(active, "owner");
+  const blocked = press();
+  card.dispatchEvent(new FakeEvent("contextmenu", { bubbles: true, isTrusted: true, clientX: 5, clientY: 5 }));
+  document.body.querySelector(".ctx-menu")?.children[1].click();
+  assert.deepEqual([blocked, f.store.inLibrary("tt1234567")], [true, false]);
+});

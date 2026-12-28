@@ -46,6 +46,37 @@ class HomeContinueWatchingDismissTest {
     private val ownerB = owner("profile-b", revision = 2L)
 
     @Test
+    fun homeWatchGuardsUseExactPublishedRowsAndGenerationWithoutRereadingTheOwner() = runTest {
+        val fixture = fixture(ownerA, rows(one))
+        runCurrent()
+        val vm = fixture.viewModel
+        val original = vm.successRows()
+        val owner = requireNotNull(vm.homeWatchOwner.value)
+        val generation = vm.contentOwnerGeneration.value
+        val reads = fixture.repo.ownerReads
+        repeat(100) { assertTrue(vm.homeWatchCurrent(original, owner, generation)) }
+        assertFalse(vm.homeWatchCurrent(original.toMutableList(), owner, generation))
+        assertFalse(vm.homeWatchCurrent(original, owner, generation + 1))
+        assertEquals(reads, fixture.repo.ownerReads)
+
+        fixture.repo.emit(HomeSnapshot(ownerA, rows(one, two)), makeCurrent = true)
+        runCurrent()
+        assertTrue(vm.homeWatchOwnerCurrent(owner, generation))
+        assertFalse(vm.homeWatchCurrent(original, owner, generation))
+        assertTrue(vm.homeWatchCurrent(vm.successRows(), owner, generation))
+        fixture.repo.emit(HomeSnapshot(ownerB, rows(one)), makeCurrent = true)
+        runCurrent()
+        assertFalse(vm.homeWatchCurrent(original, owner, generation))
+        fixture.repo.emit(HomeSnapshot(ownerA.copy(revision = 3), rows(one)), makeCurrent = true)
+        runCurrent()
+        assertFalse(vm.homeWatchCurrent(original, owner, generation))
+        assertFalse(vm.homeWatchOwnerCurrent(owner, generation))
+        assertTrue(vm.homeWatchCurrent(vm.successRows(), requireNotNull(vm.homeWatchOwner.value),
+            vm.contentOwnerGeneration.value))
+        fixture.close()
+    }
+
+    @Test
     fun `late old-owner emission cannot replace a newer owner snapshot`() = runTest {
         val fixture = fixture(ownerA, rows(one, two))
         runCurrent()
@@ -401,7 +432,11 @@ class HomeContinueWatchingDismissTest {
             Result.success(ContinueWatchingSnapshot(currentOwner, emptyList()))
         }
 
-        override fun continueWatchingOwner(): ContinueWatchingOwner = currentOwner
+        var ownerReads = 0
+        override fun continueWatchingOwner(): ContinueWatchingOwner {
+            ownerReads++
+            return currentOwner
+        }
 
         override fun homeUpdates(): Flow<HomeUpdate> = flow {
             collectionDispatcher = currentCoroutineContext()[ContinuationInterceptor]

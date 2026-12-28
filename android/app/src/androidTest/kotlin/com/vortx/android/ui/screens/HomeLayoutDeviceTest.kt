@@ -1,6 +1,12 @@
 package com.vortx.android.ui.screens
 
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.input.key.Key
@@ -10,6 +16,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
@@ -19,12 +26,21 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.vortx.android.data.PreviewCatalogRepository
+import com.vortx.android.home.CatalogLayout
+import com.vortx.android.home.CatalogLayoutStore
+import com.vortx.android.home.HomeLayoutAccess
+import com.vortx.android.home.HomeLayoutStore
 import com.vortx.android.home.CatalogLayoutEditor
 import com.vortx.android.home.HomeLayout
+import com.vortx.android.home.HomeWatchedVisibility
 import com.vortx.android.engine.BingeCatPage
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.components.BingeCatBrowser
+import com.vortx.android.ui.components.CatalogLayoutEditorState
+import com.vortx.android.ui.components.HomeLayoutButton
+import com.vortx.android.ui.components.HomeLayoutDialogHost
 import com.vortx.android.ui.components.HomeLayoutEditor
 import com.vortx.android.ui.theme.VortXTheme
 import org.junit.Assert.*
@@ -48,6 +64,93 @@ class HomeLayoutDeviceTest {
                     onAddons = {}, onImport = {}, onClose = {})
             }
         }
+    }
+
+    @Test fun touchCanChangeAndResetWatchOptionsWithoutErasingFolders() {
+        saved.value = HomeLayout().group(HomeLayout.bingeCat, "Weekend", listOf(row.localId))
+        editor(false)
+        for (tag in listOf("watch-hide", "watch-split", "watch-recent")) {
+            compose.onNodeWithTag(tag).performScrollTo().performClick()
+            compose.waitForIdle()
+        }
+        compose.runOnIdle {
+            assertEquals(HomeWatchedVisibility.HIDE, saved.value.watch.watched)
+            assertTrue(saved.value.watch.split && saved.value.watch.recent)
+        }
+        compose.onNodeWithTag("watch-reset").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(HomeLayout().watch, saved.value.watch)
+            assertEquals("Weekend", saved.value.folders.single().name)
+        }
+    }
+
+    @Test fun tvRemoteKeepsFocusOnTheActivatedWatchOption() {
+        editor(true)
+        compose.runOnIdle { assertTrue(inputMode.requestInputMode(InputMode.Keyboard)) }
+        val dim = compose.onNodeWithTag("watch-dim")
+        dim.performScrollTo().performSemanticsAction(SemanticsActions.RequestFocus)
+        compose.waitForIdle()
+        dim.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(HomeWatchedVisibility.DIM, saved.value.watch.watched) }
+        dim.assertIsFocused()
+    }
+
+    @Test fun hostedEditorSurvivesWatchAdmissionAndRetiresWithItsViewer() {
+        val viewer = mutableStateOf(HomeLayoutStore.Owner("account", "parent", Any(), Any()))
+        val store = HomeLayoutStore({ viewer.value }, { null }) { _, _ -> }
+        val showTrigger = mutableStateOf(true)
+        compose.setContent {
+            inputMode = LocalInputModeManager.current
+            val context = LocalContext.current
+            val editor = remember {
+                val prefs = context.getSharedPreferences("home-dialog-test", 0)
+                CatalogLayoutEditorState(CatalogLayoutStore(prefs, prefs) {},
+                    PreviewCatalogRepository(0), mutableStateOf(CatalogLayout()))
+            }
+            LaunchedEffect(editor) { editor.load() }
+            val revision = store.revision.collectAsState().value
+            val access = remember(viewer.value, revision) { HomeLayoutAccess(store, viewer.value, revision) }
+            VortXTheme {
+                HomeLayoutDialogHost(access) {
+                    // Admission can temporarily remove the entire rail, including its trigger.
+                    if (showTrigger.value && revision == 0L) {
+                        HomeLayoutButton(true, null, null, Modifier.testTag("open-layout"), existing = editor)
+                    } else if (showTrigger.value && revision >= 2L) {
+                        HomeLayoutButton(true, null, null, Modifier.testTag("replaced-layout"), existing = editor)
+                    }
+                }
+            }
+        }
+        compose.runOnIdle { assertTrue(inputMode.requestInputMode(InputMode.Keyboard)) }
+        compose.onNodeWithTag("open-layout").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("watch-dim").fetchSemanticsNodes().isNotEmpty() }
+        val dim = compose.onNodeWithTag("watch-dim")
+        dim.performScrollTo().performSemanticsAction(SemanticsActions.RequestFocus)
+        compose.waitForIdle()
+        dim.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        compose.waitForIdle()
+        dim.assertIsFocused()
+        compose.onNodeWithTag("watch-split").performScrollTo().performClick()
+        compose.runOnIdle {
+            val options = store.read(viewer.value).watch
+            assertEquals(HomeWatchedVisibility.DIM, options.watched)
+            assertTrue(options.split)
+            showTrigger.value = false
+        }
+        compose.onNodeWithTag("watch-hide").performScrollTo().performClick()
+        compose.onNodeWithTag("layout-done").performClick()
+        compose.onNodeWithTag("layout-list").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(HomeWatchedVisibility.HIDE, store.read(viewer.value).watch.watched)
+            showTrigger.value = true
+        }
+        compose.waitForIdle()
+        val trigger = compose.onNodeWithTag("replaced-layout")
+        trigger.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        compose.onNodeWithTag("layout-list").assertExists()
+        compose.runOnIdle { viewer.value = viewer.value.copy(access = Any()) }
+        compose.onNodeWithTag("layout-list").assertDoesNotExist()
     }
 
     @Test fun phoneCreateRenameRemovePreservesCatalogue() {

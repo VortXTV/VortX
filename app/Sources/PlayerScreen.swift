@@ -828,6 +828,9 @@ private struct PlayerChapterInventoryOwner: Equatable {
 }
 
 private struct PlayerTransportToolbar: View {
+    let layout: PlayerActionLayout
+    let activateMenu: (PlayerBarAction) -> Void
+    let customize: () -> Void
     let speed: PlayerControlButton
     let subtitles: PlayerControlButton
     let audio: PlayerControlButton?
@@ -841,7 +844,28 @@ private struct PlayerTransportToolbar: View {
     let grab: PlayerControlButton
     let sleep: PlayerControlButton
 
-    #if os(iOS)
+    func button(for action: PlayerBarAction) -> PlayerControlButton? {
+        switch action {
+        case .watchParty: watchParty
+        case .partyChat: partyChat
+        case .subs: subtitles
+        case .audio: audio
+        case .playback: speed
+        case .sources: sources
+        case .episodes: episodes
+        case .quality: quality
+        case .chapters: chapters
+        case .aspect: aspect
+        case .grab: grab
+        case .sleep: sleep
+        case .skipEdit: nil
+        }
+    }
+
+    func available(_ actions: [PlayerBarAction]) -> [PlayerBarAction] {
+        actions.filter { button(for: $0) != nil }
+    }
+
     // Size the row against the actual video pane, which can shrink when chat opens.
     // Reserve a whole slot for More only if an action would otherwise be clipped.
     static func inlineCount(width: CGFloat, count: Int) -> Int {
@@ -858,15 +882,24 @@ private struct PlayerTransportToolbar: View {
         return min(16, max(6, (width - 44 * CGFloat(slots)) / CGFloat(slots - 1)))
     }
 
-    private var touchButtons: [PlayerControlButton] {
-        [watchParty, partyChat, subtitles, audio, speed, sources, episodes, quality, chapters].compactMap { $0 }
-    }
-    #endif
-
     var body: some View {
         #if os(iOS)
+        let controls = available(layout.toolbar)
+        if !controls.isEmpty { touchRow(controls) }
+        #else
+        let more = available(layout.more)
+        HStack(spacing: 0) {
+            desktopRow
+            if !more.isEmpty {
+                desktopMore(more)
+            }
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private func touchRow(_ controls: [PlayerBarAction]) -> some View {
         GeometryReader { bounds in
-            let controls = touchButtons
             let inline = Self.inlineCount(width: bounds.size.width, count: controls.count)
             let slots = inline + (inline < controls.count ? 1 : 0)
             let split = (slots + 1) / 2
@@ -878,7 +911,7 @@ private struct PlayerTransportToolbar: View {
                     } else if index > 0 {
                         Color.clear.frame(width: gap).allowsHitTesting(false)
                     }
-                    controls[index]
+                    button(for: controls[index])
                 }
                 if inline < controls.count {
                     if inline == split {
@@ -887,8 +920,10 @@ private struct PlayerTransportToolbar: View {
                         Color.clear.frame(width: gap).allowsHitTesting(false)
                     }
                     Menu {
-                        ForEach(controls.dropFirst(inline), id: \.icon) { button in
-                            Button(action: button.action) { Label(button.title, systemImage: button.icon) }
+                        ForEach(controls.dropFirst(inline), id: \.self) { action in
+                            if let button = button(for: action) {
+                                Button { activateMenu(action) } label: { Label(button.title, systemImage: button.icon) }
+                            }
                         }
                     } label: {
                         Image(systemName: "square.grid.2x2")
@@ -905,7 +940,9 @@ private struct PlayerTransportToolbar: View {
             .frame(maxWidth: .infinity)
         }
         .frame(height: 44)
-        #else
+    }
+    #else
+    private var desktopRow: some View {
         ViewThatFits(in: .horizontal) {
             desktopButtons
             ScrollView(.horizontal, showsIndicators: false) {
@@ -914,30 +951,39 @@ private struct PlayerTransportToolbar: View {
             .accessibilityLabel(PlayerTimeChrome.control("Playback controls"))
             .accessibilityHint(PlayerTimeChrome.control("Scroll for more playback controls"))
         }
-        #endif
     }
 
-    #if !os(iOS)
     private var desktopButtons: some View {
-        HStack(spacing: 0) {
-            if let watchParty { watchParty; Spacer() }
-            if let partyChat { partyChat; Spacer() }
-            speed
-            Spacer()
-            subtitles
-            if let audio { Spacer(); audio }
-            Spacer()
-            aspect
-            if let quality { Spacer(); quality }
-            if let sources { Spacer(); sources }
-            if let episodes { Spacer(); episodes }
-            if let chapters { Spacer(); chapters }
-            Spacer()
-            grab
-            Spacer()
-            sleep
+        let actions = available(layout.toolbar)
+        return HStack(spacing: 0) {
+            ForEach(actions, id: \.self) { action in
+                if action != actions.first { Spacer() }
+                button(for: action)
+            }
         }
         .padding(.horizontal, 8)
+    }
+
+    private func desktopMore(_ actions: [PlayerBarAction]) -> some View {
+        Menu {
+            ForEach(actions, id: \.self) { action in
+                if let button = button(for: action) {
+                    Button { activateMenu(action) } label: { Label(button.title, systemImage: button.icon) }
+                }
+            }
+            if PlayerActionSettings.canEdit {
+                Divider()
+                Button("Customize player controls", action: customize)
+            }
+        } label: {
+            Label("More", systemImage: "ellipsis.circle")
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .playerControlSurface(in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .accessibilityLabel(PlayerTimeChrome.control("More playback controls"))
     }
     #endif
 }
@@ -2494,7 +2540,7 @@ struct PlayerScreen: View {
 
     private enum Panel: Identifiable, Equatable {
         case speed, subtitles, subtitleSettings, secondarySubtitles, subtitleLanguage(code: String, label: String), audio, audioSettings, video, sources, sourceAudio, episodes, info, playerSettings, sleep, quality, chapters, engine
-        case queue, queueItem(UUID)
+        case queue, queueItem(UUID), customizeControls
         var id: Int {
             switch self {
             case .speed: 0; case .subtitles: 1; case .subtitleSettings: 2; case .audio: 3
@@ -2502,7 +2548,7 @@ struct PlayerScreen: View {
             case .playerSettings: 8; case .sleep: 9; case .episodes: 10; case .quality: 11
             case .chapters: 12; case .engine: 13; case .secondarySubtitles: 14
             case .subtitleLanguage: 15; case .sourceAudio: 16
-            case .queue: 17; case .queueItem: 18
+            case .queue: 17; case .queueItem: 18; case .customizeControls: 19
             }
         }
         var title: String {
@@ -2516,6 +2562,7 @@ struct PlayerScreen: View {
             case .sleep: "Sleep Timer"; case .episodes: "Episodes"; case .quality: "Quality"
             case .chapters: "Chapters"; case .engine: "Player Engine"
             case .queue, .queueItem: "Playback Queue"
+            case .customizeControls: String(localized: "Customize player controls")
             }
         }
         /// These panels can lead to a file picker before a replacement stream is ready.
@@ -2658,6 +2705,7 @@ struct PlayerScreen: View {
     @State private var speed = 1.0
     /// The press and hold under way, if any: the speed it plays at and the speed to put back (PlayerHoldSpeed).
     @State private var holdSpeedPress: PlayerHoldSpeed?
+    @AppStorage(PlayerActionLayout.key) private var playerActionLayout = PlayerActionLayout()
     /// Settings > Playback, kept on this device: the hold speed and the clock under the top bar. The label mode
     /// is read by the label's own leaf (PlayerCyclingTimeLabel), so a change redraws only the label.
     @AppStorage(PlayerTimeLabelCore.Keys.holdSpeed) private var storedHoldSpeed = PlayerTimeLabelCore.defaultHoldSpeed
@@ -12382,12 +12430,20 @@ struct PlayerScreen: View {
             actions.append(PlayerTouchOptionAction(id: "restart", title: PlayerTimeChrome.control("Restart from beginning"),
                 icon: "arrow.counterclockwise", action: restartFromBeginning))
         }
-        actions.append(PlayerTouchOptionAction(id: "aspect", title: PlayerTimeChrome.control("Aspect ratio · Fit / Fill / Stretch"),
-            icon: "aspectratio") { openPanel(.video) })
-        actions.append(PlayerTouchOptionAction(id: "sleep", title: sleepArmed ? sleepLabel : PlayerTimeChrome.control("Sleep timer"),
-            icon: "moon.zzz") { openPanel(.sleep) })
-        actions.append(PlayerTouchOptionAction(id: "grab", title: PlayerTimeChrome.control("Grab frame"),
-            icon: "camera.viewfinder") { grabFrame() })
+        let toolbar = bottomTransportToolbar
+        for action in playerActionLayout.more {
+            guard let button = toolbar.button(for: action) else { continue }
+            let title: String
+            switch action {
+            case .aspect: title = PlayerTimeChrome.control("Aspect ratio · Fit / Fill / Stretch")
+            case .sleep: title = sleepArmed ? sleepLabel : PlayerTimeChrome.control("Sleep timer")
+            case .grab: title = PlayerTimeChrome.control("Grab frame")
+            default: title = button.title
+            }
+            actions.append(PlayerTouchOptionAction(id: action.rawValue, title: title, icon: button.icon) {
+                toolbar.activateMenu(action)
+            })
+        }
         if let meta = curMeta, SkipEditPolicy.canEdit(isLiveContent: isLive, contentId: meta.libraryId) {
             actions.append(PlayerTouchOptionAction(id: "editor",
                 title: showSkipDBEdit ? PlayerTimeChrome.control("Close skip editor") : PlayerTimeChrome.control("Edit skip segments"),
@@ -12401,6 +12457,10 @@ struct PlayerScreen: View {
             icon: "info.circle") { openPanel(.info) })
         actions.append(PlayerTouchOptionAction(id: "settings", title: PlayerTimeChrome.control("Player settings"),
             icon: "gearshape") { openPanel(.playerSettings) })
+        if PlayerActionSettings.canEdit {
+            actions.append(PlayerTouchOptionAction(id: "customize", title: String(localized: "Customize player controls"),
+                icon: "slider.horizontal.3", action: toolbar.customize))
+        }
         actions.append(PlayerTouchOptionAction(id: "external", title: PlayerTimeChrome.control("Play in another app"),
             icon: "arrow.up.forward.app") {
                 hideTask?.cancel(); hideTask = nil
@@ -12965,7 +13025,20 @@ struct PlayerScreen: View {
         // Capture current playback and account ownership only once per toolbar update.
         let partyAvailable = currentWatchPartyContext != nil
         let chatTicket = playerChatTicket(eligible: partyAvailable)
+        let load = coordinator.player?.activeLoadToken
+        let layout = playerActionLayout
         return PlayerTransportToolbar(
+            layout: layout,
+            activateMenu: { action in
+                // Menus can outlive a title, a chat grant, or a track list. Recheck availability at selection.
+                guard load == coordinator.player?.activeLoadToken, layout == playerActionLayout else { return }
+                if action == .partyChat, chatTicket != playerChatTicket(eligible: currentWatchPartyContext != nil) { return }
+                self.bottomTransportToolbar.button(for: action)?.action()
+            },
+            customize: {
+                guard PlayerActionSettings.canEdit else { return }
+                openPanel(.customizeControls)
+            },
             speed: controlButton("speedometer", speed == 1.0 ? PlayerTimeChrome.control("Speed") : speedLabel(speed), active: speed != 1.0) { openPanel(.speed) },
             subtitles: controlButton("captions.bubble", PlayerTimeChrome.control("Subtitles")) { openPanel(.subtitles) },
             audio: audioTracks.isEmpty ? nil : controlButton("waveform", PlayerTimeChrome.control("Audio")) { openPanel(.audio) },
@@ -15444,7 +15517,9 @@ struct PlayerScreen: View {
                 } else {
                     ScrollView {
                         VStack(spacing: 0) {
-                            if p == .info {
+                            if p == .customizeControls {
+                                PlayerActionEditor(layout: $playerActionLayout).padding()
+                            } else if p == .info {
                                 PlaybackInfoReadout(sample: $playbackInfoSample, sourceRows: {
                                     PlaybackInfo.sourceRows(title: curTitle, stream: curSourceStream,
                                         groups: mountedSourceEvidence, url: curURL, installation: mountedInstallation,
@@ -15963,6 +16038,8 @@ struct PlayerScreen: View {
             return sourceRows()
         case .sourceAudio:
             return audioLanguageFilterRows()
+        case .customizeControls:
+            return []
         case .info:
             return [] // The visible readout owns its updates independently of cached menu rows.
         case .chapters:
@@ -15979,6 +16056,12 @@ struct PlayerScreen: View {
         case .playerSettings:
             var rows: [Row] = []
             rows.append(Row(label: String(localized: "Playback info"), detail: "›") { openPanel(.info) })
+            if PlayerActionSettings.canEdit {
+                rows.append(Row(label: String(localized: "Customize player controls"), detail: "›") {
+                    guard PlayerActionSettings.canEdit else { return }
+                    openPanel(.customizeControls)
+                })
+            }
             if isEpisodePlaybackContext {
                 rows.append(Row(label: "Episode list & refresh  ›") { openPanel(.episodes) })
             }

@@ -1,5 +1,5 @@
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
-import type { ViewerHistory } from "./nativeSyncProjection";
+import type { HistoryPlayback, ViewerHistory } from "./nativeSyncProjection";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 import { historyEntry, historyFile, historyIdentityGuard, newerHistory, readHistoryFile, type HistoryEntry } from "./watchHistoryFile";
 
@@ -11,9 +11,9 @@ const slot = (id: string, binding?: string) =>
 const recording = ".record";
 let generation = 0;
 // An import is not a play. Retain only ends the recording viewer confirmed in this session.
-let recent: { key: string; epoch: number; revision: number; ends: Map<string, number> } | undefined;
+let recent: { key: string; epoch: number; revision: number; ends: Map<string, HistoryPlayback> } | undefined;
 
-export function confirmedMovieIds(source: ViewerHistory, ends?: ReadonlyMap<string, number>): Set<string> {
+export function confirmedMovieIds(source: ViewerHistory): Set<string> {
   const films = new Set<string>();
   const gone = (id: string, title?: string) => source.retired.get(source.canonical?.(id, title) ?? id) ?? 0;
   for (const row of source.entries) {
@@ -21,7 +21,6 @@ export function confirmedMovieIds(source: ViewerHistory, ends?: ReadonlyMap<stri
       films.add(row.metaId);
     }
   }
-  ends?.forEach((at, id) => { if (at > gone(id)) films.add(id); });
   return films;
 }
 if (typeof window !== "undefined") {
@@ -161,16 +160,19 @@ export function historyArchive(
     localStorage.setItem(key, text);
     if (raw() !== text) unavailable();
   }
+  // The portable file can include imports. Only the current viewer's accepted,
+  // recorded ends and the received projection can establish actual playback.
+  function confirmed(): ViewerHistory {
+    guard();
+    const source = snapshot(true) ?? unavailable();
+    const ends = recent?.key === key && recent.epoch === epoch && recent.revision === revision && enabled()
+      ? recent?.ends : undefined;
+    guard();
+    return ends ? { ...source, entries: [...source.entries, ...ends.values()] } : source;
+  }
   return {
-    current, enabled,
-    watchedMovies() {
-      guard();
-      const source = snapshot(true) ?? unavailable();
-      const visible = recent?.key === key && recent.epoch === epoch && recent.revision === revision && enabled();
-      const ids = confirmedMovieIds(source, visible ? recent?.ends : undefined);
-      guard();
-      return ids;
-    },
+    current, enabled, confirmed,
+    watchedMovies: () => confirmedMovieIds(confirmed()),
     read() {
       const { all, skipped } = plan();
       const entries = [...all.values()].sort((a, b) => b.watchedAt.localeCompare(a.watchedAt) || a.videoId.localeCompare(b.videoId));
@@ -208,12 +210,16 @@ export function historyArchive(
         const next = plan([], historyEntry(entry));
         if (next.accepted.size && enabled() && admitted()) {
           save(next);
-          if (entry.type === "movie" && entry.watched && current() && admitted()) {
+          if (entry.watched && current() && admitted()) {
             if (recent?.key !== key || recent.epoch !== epoch || recent.revision !== revision) {
               recent = { key, revision, epoch, ends: new Map() };
             }
+            const { type, metaId, videoId, title } = entry;
+            const unit = JSON.stringify([type, videoId]);
+            recent.ends.delete(unit);
             if (recent.ends.size >= 256) recent.ends.delete(recent.ends.keys().next().value!);
-            recent.ends.set(entry.metaId, Math.floor(Date.parse(entry.watchedAt) / 1000));
+            recent.ends.set(unit, { type, metaId, videoId, title, watched: true,
+              at: Math.floor(Date.parse(entry.watchedAt) / 1000), offsetMs: 0, durationMs: 0, timesWatched: 1 });
           }
         }
       });

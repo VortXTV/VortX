@@ -503,7 +503,7 @@ func testDeviceLocalKeysMirrorMatchesRealSource() {
         "vortx.ambient.enabled", "vortx.ambient.delayMinutes",
         "vortx.ambient.genericArt", "vortx.mdblist.shownLists",
         "vortx.player.timeLabelMode", "vortx.player.showClock",
-        "vortx.player.holdSpeed",
+        "vortx.player.holdSpeed", "vortx.player.actionLayout",
     ], "deviceLocalKeys mirror matches the real source")
     // The actual invariant: none of the synced toggles is device-local.
     for t in ExternalSyncToggleSync.toggles {

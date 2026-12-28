@@ -655,8 +655,24 @@ private struct AddonMetaResponse: Decodable {
 struct FocusReporter: View {
     @Environment(\.isFocused) private var isFocused
     let onFocus: () -> Void
+    var lookup: (() -> UUID?)? = nil
+    @Environment(\.sourceFocusVisible) private var visible
+    @State private var ticket: UUID?
     var body: some View {
-        Color.clear.onChange(of: isFocused) { if isFocused { onFocus() } }
+        Color.clear
+            .onChange(of: isFocused) {
+                if isFocused {
+                    onFocus()
+                    if visible { ticket = lookup?() }
+                } else { leave() }
+            }
+            .onChange(of: visible) { if !visible { leave() } }
+            .onDisappear(perform: leave)
+    }
+
+    private func leave() {
+        SourceFocus.shared.leave(ticket)
+        ticket = nil
     }
 }
 
@@ -954,6 +970,19 @@ struct LandscapeArt: View {
     }
 }
 
+private struct PosterSourcePressStyle: ButtonStyle {
+    let type: String
+    let id: String
+    let videoID: String?
+
+    func makeBody(configuration: Configuration) -> some View {
+        CardFocusStyle().makeBody(configuration: configuration)
+            .onChange(of: configuration.isPressed) { _, pressed in
+                if pressed { SourceFocus.shared.adopt(type: type, id: id, videoID: videoID) }
+            }
+    }
+}
+
 /// The focusable poster + title used in every rail and grid. Navigates to the detail page; crafted
 /// focus (scale + ember glow + lift) comes from `CardFocusStyle`. Optional progress stripe for
 /// in-progress titles.
@@ -973,6 +1002,7 @@ struct PosterCard: View {
     /// category grids (via the shared per-profile `WatchedIndex` set). The default keeps every
     /// other card pixel-identical.
     var isWatched: Bool = false
+    var dimHomeArtwork = false
     /// Explicit PORTRAIT card width, for callers that lay cards into FIXED grid cells (TVCategoryBrowse's
     /// 4-across grid) and need the card to EXACTLY fill its cell. nil = the self-sizing rails/surfaces, which
     /// honor the user's Poster Style width preset (#105). A fixed-cell caller MUST pass its cell width or the
@@ -988,6 +1018,7 @@ struct PosterCard: View {
     /// fetch, or persist artwork based on private playback history.
     var privateArtwork = false
     var serverTitleOnly = false
+    var focusedVideoID: String? = nil
     var onFocus: (() -> Void)? = nil   // browse pages report focus to drive the hero backdrop
     var directPlay: (() -> Void)? = nil   // Continue Watching: resume the same link straight into the player
     var onDetails: (() -> Void)? = nil    // Continue Watching: open the full detail page from the long-press menu
@@ -1028,14 +1059,20 @@ struct PosterCard: View {
 
     @ViewBuilder private var cardLink: some View {
         if let directPlay {
-            Button(action: directPlay) { cardLabel }
+            Button {
+                if !privateArtwork { SourceFocus.shared.adopt(type: type, id: id, videoID: focusedVideoID) }
+                directPlay()
+            } label: { cardLabel }
                 .buttonStyle(CardFocusStyle())
         } else if let onDetails {
-            Button(action: onDetails) { cardLabel }
+            Button {
+                if !privateArtwork { SourceFocus.shared.adopt(type: type, id: id, videoID: focusedVideoID) }
+                onDetails()
+            } label: { cardLabel }
                 .buttonStyle(CardFocusStyle())
         } else {
             NavigationLink { DetailView(type: type, id: id) } label: { cardLabel }
-                .buttonStyle(CardFocusStyle())
+                .buttonStyle(PosterSourcePressStyle(type: type, id: id, videoID: focusedVideoID))
         }
     }
 
@@ -1093,6 +1130,7 @@ struct PosterCard: View {
                         }
                     }
                     .opacity(isWatched ? 0.55 : 1)
+                    .opacity(dimHomeArtwork ? 0.62 : 1)
                 if !catalogPrefs.hidePosterLabels {
                     Text(displayTitle)
                         .font(.system(size: 18, weight: .medium))
@@ -1105,7 +1143,15 @@ struct PosterCard: View {
             // Read the card as one element so VoiceOver says the title and the resume
             // timecode together, not a stray "1:03" after the title.
             .accessibilityElement(children: .combine)
-            .background { if let onFocus { FocusReporter(onFocus: onFocus) } }
+            .background {
+                if let onFocus {
+                    FocusReporter(onFocus: onFocus, lookup: {
+                        guard !privateArtwork, !serverTitleOnly else { return nil }
+                        return SourceFocus.shared.begin(.navigation, type: type, id: id, videoID: focusedVideoID)
+                    })
+                    .id([type, id, focusedVideoID ?? ""])
+                }
+            }
             // Pin the focus/long-press interaction region to the card's RESTING rect. Without this,
             // tvOS builds the context-menu preview from the focused card's scaled-up, shadow-offset
             // frame (see CardFocusStyle), which bleeds into the next rail and makes a long-press snap

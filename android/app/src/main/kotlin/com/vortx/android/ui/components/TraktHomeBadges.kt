@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.vortx.android.home.HOME_RECENT_ID
 import com.vortx.android.integrations.ScrobbleService
 import com.vortx.android.integrations.TraktAuth
 import com.vortx.android.integrations.TraktHistoryImport
@@ -42,8 +43,11 @@ internal fun TraktHomeBadges(viewModel: HomeViewModel, rows: List<Catalog>, cont
     CompositionLocalProvider(LocalTraktHistory provides historyForViewer(viewModel, rows), content = content)
 }
 
+internal fun hasHomeBadgeTargets(rows: List<Catalog>) = rows.any { it.id != HOME_RECENT_ID }
+
 @Composable
 private fun historyForViewer(viewModel: HomeViewModel, rows: List<Catalog>): TraktHistoryImport.Snapshot? {
+    if (!hasHomeBadgeTargets(LocalHomeWatch.current?.board?.rows ?: rows)) return null
     val revision = ScrobbleService.toggleChanges.collectAsState().value
     val key = ScrobbleService.KEY_TRAKT_IMPORT_WATCHED
     if (!ScrobbleService.isToggleOn(key, false)) return null

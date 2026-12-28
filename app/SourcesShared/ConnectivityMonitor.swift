@@ -45,6 +45,14 @@ final class ConnectivityMonitor: ObservableObject {
     /// a fresh online callback cannot authorize the switch while the banner settles.
     var hasConfirmedOfflinePath: Bool { launchOffline != nil && isOffline && lastRawOffline }
 
+    /// Sample the existing path directly. A delayed banner must never opt the viewer
+    /// into extra work during a handover or before the first confirmed path.
+    var permitsSourceFocus: Bool {
+        let path = monitor.currentPath
+        return firstVerdictSeen && !lastRawOffline && path.status == .satisfied &&
+            !path.isExpensive && !path.isConstrained && !path.usesInterfaceType(.cellular)
+    }
+
     /// Fires on the main thread when the debounced state transitions from offline to online.
     let didBecomeOnline = PassthroughSubject<Void, Never>()
 

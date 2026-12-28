@@ -1,6 +1,26 @@
 import CryptoKit
 import Foundation
 
+struct HomeWatchOptions: Codable, Equatable, Sendable {
+    enum Visibility: String, Codable, CaseIterable, Sendable { case show, dim, hide }
+    var visibility: Visibility = .show
+    var split = false
+    var recent = false
+    var requiresHistory: Bool { visibility != .show || recent }
+    var allowsAutomaticCatalogueBatches: Bool { visibility != .hide }
+}
+
+extension HomeWatchOptions {
+    // An unsupported display choice must not invalidate a viewer's existing folders and order.
+    init(from decoder: Decoder) throws {
+        self.init()
+        guard let values = try? decoder.container(keyedBy: CodingKeys.self) else { return }
+        visibility = (try? values.decode(Visibility.self, forKey: .visibility)) ?? .show
+        split = (try? values.decode(Bool.self, forKey: .split)) ?? false
+        recent = (try? values.decode(Bool.self, forKey: .recent)) ?? false
+    }
+}
+
 /// This overlay never becomes part of the account's catalogue order, a backup or an export.
 /// A source key includes the configured instance, but only its digest enters this document.
 struct HomeCatalogueLayout: Codable, Equatable {
@@ -21,6 +41,12 @@ struct HomeCatalogueLayout: Codable, Equatable {
     var pins: [String: Bool] = [:]
     var visibility: [String: Bool] = [:]
     private var bingeCatFolder: String?
+    // Absent in earlier layouts. Returning to defaults leaves the original document unchanged.
+    private var homeWatching: HomeWatchOptions?
+    var watching: HomeWatchOptions {
+        get { homeWatching ?? .init() }
+        set { homeWatching = newValue == .init() ? nil : newValue }
+    }
 
     private static func digest(_ value: String) -> String {
         Data(SHA256.hash(data: Data(value.utf8))).base64EncodedString()

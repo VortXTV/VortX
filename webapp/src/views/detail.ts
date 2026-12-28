@@ -1,5 +1,7 @@
+import { bindPosterOwner } from "../lib/posterOwner";
 import { hasArchive, archiveNotice } from "../lib/archiveSource";
 import type { LiveChannelLookup } from "../lib/liveGuide";
+import type { FocusedMovie } from "../lib/focusLookup";
 import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
@@ -109,6 +111,7 @@ interface DetailLookup extends StreamLookup {
   advance: () => void;
   desktopReady: () => void;
   showArrivals: () => void;
+  admit?: () => void;
 }
 
 interface DetailState {
@@ -118,6 +121,7 @@ interface DetailState {
   id: string;
   meta: MetaItem | null;
   groups: StreamGroup[]; // streams for the current movie / open episode
+  postersCurrent?: () => boolean;
   listingCurrent?: () => boolean;
   desktopRefreshAfterTrailer?: boolean;
   backups?: BackupSearch;
@@ -201,7 +205,7 @@ function retireBadges(): void {
   badgeSizes = undefined;
 }
 
-/** Open the Detail surface for a title. Loads meta first (so the page paints), then streams. A VortX link in the
+/** Open the Detail surface for a title. Only a validated title can publish sources. A VortX link in the
  *  route (`link`, read from the address by default) opens its episode with Play ready and offers its time on Play;
  *  it never starts playback. It is the same open as any other, for the same profile. */
 export async function openDetail(
@@ -211,6 +215,7 @@ export async function openDetail(
   id: string,
   link: DetailLink | null = detailLinkOf(parseRoute(), type, id),
   liveChannel?: LiveChannelLookup,
+  focused?: FocusedMovie,
 ): Promise<void> {
   dismissBadges?.();
   dismissBadges = null;
@@ -289,13 +294,32 @@ export async function openDetail(
       transports.every((url, index) => installed[index].transportUrl === url && allowed.has(url));
   };
   let remaining: Addon[] = [];
+  openedState.postersCurrent = sameOwner;
   const grant = captureMetadataScope();
   const metadataCurrent = () => current() && (!grant || grant());
-  const meta = await fetchMeta(addons, type, id, {
+  const detail = () => fetchMeta(installed, type, id, {
     current, owner: grant, signal: openedState.metadata.signal, remaining: list => { remaining = list; },
   });
+  // Only a deliberate poster activation can transfer this read. IMDb movies cannot be
+  // retargeted by movieVideoID. Keep conditional backups on the ordinary metadata-first path.
+  const offer = focused && !link && !liveChannel && !station && type === "movie" && focused.id === id &&
+    focused.installed === installed && metadataCurrent() && focused.current() ? focused : undefined;
+  if (offer) openedState.metadata.signal.addEventListener("abort", offer.cancel, { once: true });
+  else focused?.cancel();
+  const early = offer && !offer.order.backups?.selected.size
+    ? openedState.loading = findStreams(openedState, type, id, null,
+      () => current() && (!!openedState.meta || offer.current()), undefined, false, offer.order) : undefined;
+  if (early) offer?.signal.addEventListener("abort", early.cancel, { once: true });
+  let meta = offer ? await offer.title : null;
+  if (offer) {
+    openedState.metadata.signal.removeEventListener("abort", offer.cancel);
+    if (early) offer.signal.removeEventListener("abort", early.cancel);
+    if (!offer.current()) meta = null;
+  }
+  if (!meta && metadataCurrent()) meta = await detail();
   if (state !== openedState || hostEl !== host || host.isConnected === false) return;
   if (!meta || !metadataCurrent()) {
+    cancelLookups(openedState);
     host.innerHTML = `<div class="detail"><div class="detail-loading">Could not load this title.</div></div>`;
     return;
   }
@@ -313,7 +337,8 @@ export async function openDetail(
   if (link) landLink(state, state.meta, link, series);
   // A movie loads its streams immediately; a series waits until an episode is opened (a link may have opened one).
   const sourceId = state.openEpisode?.id ?? (series ? null : id);
-  if (sourceId !== null) void loadStreams(type, sourceId);
+  if (sourceId !== null) void loadStreams(type, sourceId, undefined, undefined, false,
+    early && offer?.current() && early.current() ? early : undefined);
   void loadRatings(meta); // IMDb/RT/TMDB, only when an MDBList key is set; repaints when it lands
   if (!kids && grant) {
     state.similarCurrent = metadataCurrent;
@@ -626,8 +651,8 @@ function cancelLookups(owner: DetailState | null): void {
  *  Next has a stricter shortcut. Only the watched installation can supply its release, and
  *  only after the player actually asks to advance. A configured backup policy still runs in full. */
 function findStreams(owner: DetailState, type: string, id: string, episode: Video | null,
-  current: () => boolean, watched?: () => WatchedSource | null, refind = false): DetailLookup {
-  const order = addonOrder(addons, "stream");
+  current: () => boolean, watched?: () => WatchedSource | null, refind = false,
+  order = addonOrder(addons, "stream")): DetailLookup {
   const controller = new AbortController();
   const live = !!owner.liveChannel || (!!episode && owner.liveEpisodes.has(episode));
   // An installation returns one complete group. Only it can supply a matching release.
@@ -705,7 +730,9 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
     for (const group of arrivals.splice(0)) preview(group, false);
   };
   let drawQueued = false;
+  const held: StreamGroup[] = [];
   const onGroup = (group: StreamGroup, pending: number) => {
+    if (!owner.meta) { if (pending) held.push(group); return; }
     // The last reply of a complete search already has a final, ordered result to publish.
     if (!pending && (watched || !order.backups?.selected.size)) {
       arrivals.length = 0;
@@ -752,16 +779,17 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
     if (waitingTorrent) preview(waitingTorrent);
     if (waitingWatch && waitingWatch !== waitingTorrent) preview(waitingWatch);
   };
-  return Object.assign(request, { cancel: () => controller.abort(), advance, desktopReady, showArrivals, watchedReply });
+  const admit = () => { for (const group of held.splice(0)) onGroup(group, 1); };
+  return Object.assign(request, { cancel: () => controller.abort(), advance, desktopReady, showArrivals, watchedReply, admit });
 }
 
 /** Fetch streams for a movie or episode id; only the newest request may repaint the surface. */
 async function loadStreams(type: string, id: string, current: () => boolean = () => true,
-  watched?: () => WatchedSource | null, refind = false): Promise<boolean> {
+  watched?: () => WatchedSource | null, refind = false, early?: DetailLookup): Promise<boolean> {
   if (!state || (isSeries(type) && !state.openEpisode) || (state.episodeChoice && !state.episodeChoice.current())) return false;
   const owner = state;
   const token = ++streamReqToken;
-  owner.loading?.cancel();
+  if (owner.loading !== early) owner.loading?.cancel();
   state.streamsLoading = true;
   state.sourcePage = new SourcePage();
   state.groups = [];
@@ -773,8 +801,9 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   const episode = owner.openEpisode;
   const active = () => state === owner && token === streamReqToken && owner.openEpisode === episode &&
     current() && !!owner.sourcesCurrent?.() && (!owner.episodeChoice || owner.episodeChoice.current());
-  const request = owner.loading = findStreams(owner, type, id, episode, active, watched, refind);
+  const request = owner.loading = early ?? findStreams(owner, type, id, episode, active, watched, refind);
   render();
+  early?.admit?.();
   const groups = await request.promise;
   if (state !== owner || token !== streamReqToken || owner.loading !== request ||
       (owner.episodeChoice && !owner.episodeChoice.current())) return false;
@@ -1277,6 +1306,8 @@ function render(focus?: DetailState["renderedFocus"]): void {
   document.title = `${state.meta.name} · VortX`;
   if (isSeries(state.type)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
+  const surface = hostEl.querySelector<HTMLElement>(".detail");
+  if (surface && state.postersCurrent) bindPosterOwner(surface, state.postersCurrent);
   const poster = filmLink ? Array.from(hostEl.querySelectorAll<HTMLElement>(".film-order .poster"))
     .find(link => link.getAttribute("href") === filmLink) : undefined;
   const here = poster ?? hostEl.querySelector<HTMLElement>(".film-order .poster[aria-current]");

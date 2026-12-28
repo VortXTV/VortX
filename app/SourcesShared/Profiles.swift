@@ -674,6 +674,7 @@ final class ProfileStore: ObservableObject {
                 #endif
             }
             SourceBadgeChoice.store(nil, profile: badgeKey)
+            UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + badgeKey)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + badgeKey)
             LocalThemeFile.remove(viewerKey: badgeKey)
             nativeProfileError = nil; return true
@@ -2013,6 +2014,7 @@ final class ProfileStore: ObservableObject {
         let prefix = Self.sourceBadgeOwnerPrefix
         SourceBadgeChoice.removeDeleted(deleted, prefix: prefix)
         for id in deleted {
+            UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + prefix + id)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)
             LocalThemeFile.remove(viewerKey: prefix + id)
         }

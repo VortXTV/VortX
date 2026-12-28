@@ -15,8 +15,15 @@ import SwiftUI
     let editorClosed = PassthroughSubject<Owner, Never>()
     private var cached: (key: String, layout: HomeCatalogueLayout)?
     private var publication: AnyCancellable?
+    private var historyPublication: AnyCancellable?
+    @Published private(set) var watchRevision: UInt64 = 0
 
     private init() {
+        historyPublication = CoreBridge.shared.homeHistoryPublished.sink { [weak self] target in
+            guard let self, let cached = self.cached, cached.layout.watching.requiresHistory,
+                  let owner = self.owner, owner.key == cached.key, owner.target == target else { return }
+            self.watchRevision &+= 1
+        }
         // ProfileStore publishes in willSet, before the acknowledged viewer becomes readable.
         publication = CoreBridge.shared.homeProfilePublished.receive(on: DispatchQueue.main)
             .sink { [weak self] target in
@@ -72,8 +79,16 @@ import SwiftUI
     }
 
     func save(_ layout: HomeCatalogueLayout, for original: Owner) -> Bool {
+        guard owner == original else { return false }
+        var previous = self.layout
+        let watchChanged = previous.watching != layout.watching
+        previous.watching = layout.watching
         guard layout.persist(in: .standard, key: original.key, current: { owner == original }) else { return false }
         cached = (original.key, layout)
+        // A retained card must stay retired after toggling off and on, even if playback
+        // changed while the reader was off. Keep the open folder and Top Shelf intact.
+        if watchChanged { watchRevision &+= 1 }
+        if previous == layout { return true }
         position = nil
         revision = UUID()
         CoreBridge.shared.refreshHomeCatalogueDemand()
@@ -189,6 +204,8 @@ struct HomeCatalogueRows<Content: View>: View {
                 .buttonStyle(ChipButtonStyle())
                 .padding(.horizontal, Theme.Space.screenInset)
                 .onAppear {
+                    // Raw catalogue counts can overstate the visible page after hiding finished cards.
+                    guard store.layout.watching.allowsAutomaticCatalogueBatches else { return }
                     if folder == nil ? demand.autoAdvance : demand.autoAdvanceChildren { advance() }
                 }
         }

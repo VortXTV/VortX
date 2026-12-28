@@ -265,7 +265,7 @@ struct PortableWatchHistory: Sendable {
         (48...57).contains(c) || (65...90).contains(c) || (97...122).contains(c)
     }
 
-    private static func validID(_ id: String) -> Bool {
+    static func validID(_ id: String) -> Bool {
         guard id.utf8.count <= 256, let first = id.utf8.first, letterOrDigit(first),
               id.utf8.allSatisfy({ letterOrDigit($0) || [45, 46, 58, 95].contains($0) }) else { return false }
         let parts = id.split(separator: ":", omittingEmptySubsequences: false)
@@ -289,11 +289,11 @@ struct PortableWatchHistory: Sendable {
         !text.isEmpty && text.utf8.allSatisfy { (48...57).contains($0) }
     }
 
-    private static func validUnit(_ row: Entry) -> Bool {
-        guard row.type == "movie" || row.type == "series", validID(row.metaId), validID(row.videoId) else { return false }
-        if row.videoId == row.metaId { return true }
-        guard row.type == "series", row.videoId.hasPrefix(row.metaId + ":") else { return false }
-        let suffix = row.videoId.dropFirst(row.metaId.count + 1).split(separator: ":", omittingEmptySubsequences: false)
+    static func validUnit(type: String, metaID: String, videoID: String) -> Bool {
+        guard type == "movie" || type == "series", validID(metaID), validID(videoID) else { return false }
+        if videoID == metaID { return true }
+        guard type == "series", videoID.hasPrefix(metaID + ":") else { return false }
+        let suffix = videoID.dropFirst(metaID.count + 1).split(separator: ":", omittingEmptySubsequences: false)
         return (1...2).contains(suffix.count) && suffix.allSatisfy { decimal($0) }
     }
 
@@ -319,7 +319,7 @@ struct PortableWatchHistory: Sendable {
         var kinds: [String: String] = [:]
         var skipped = 0
         for row in rows {
-            guard validUnit(row), validTitle(row.title),
+            guard validUnit(type: row.type, metaID: row.metaId, videoID: row.videoId), validTitle(row.title),
                   (0...31_536_000_000).contains(row.durationMs), (0...31_536_000_000).contains(row.offsetMs),
                   row.durationMs == 0 || row.offsetMs <= row.durationMs, row.watched || row.offsetMs > 0,
                   (0...1_000_000).contains(row.timesWatched),

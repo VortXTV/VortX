@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="source_movie_focus">Look up sources on focus</string>
+    <string name="source_movie_focus_detail">Pause on a Home movie or open Quick view to prepare your add-on order. On unmetered Wi-Fi or Ethernet, VortX may ask an installed add-on for movie details. Stream requests wait until you open the movie.</string>
+</resources>

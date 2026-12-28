@@ -14,6 +14,7 @@ import { close as closePlayer, isPlayerOpen } from "./lib/player";
 import { isDesktop, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
 import { icon } from "./lib/icons";
 import { initCardMenu } from "./lib/cardmenu";
+import { bindFocusLookup } from "./lib/focusLookup";
 import { disposeFeatured, initSavedPosters, loadBoard, renderBoardShell } from "./views/board";
 import {
   discoverTypes,
@@ -46,6 +47,7 @@ import { setReleaseAccount, setReleaseScope } from "./lib/usenetReleaseMemory";
 // engine, no streaming server, so it is direct/debrid/HLS-first by design (see README).
 
 let addons: Addon[] = [];
+let focusLookup: ReturnType<typeof bindFocusLookup>;
 let addonReloadGeneration = 0;
 // The first current manifest load owns the initial route, even if it came from a sync reload.
 let startRouting: (() => void) | undefined;
@@ -127,6 +129,7 @@ function pageTitle(route: Route): string {
 
 /** Render a route. Async surfaces paint a shell synchronously, then stream content in. */
 async function renderRoute(route: Route): Promise<void> {
+  const focused = focusLookup.take(route);
   disposeLogin(); disposeApprove(); disposeSettingsHistory();
   // A route change (e.g. browser back/forward) while the player overlay is open means the user navigated
   // away from playback, so tear the player down: otherwise it stays on top of the new route, the video
@@ -198,7 +201,7 @@ async function renderRoute(route: Route): Promise<void> {
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
-      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id));
+      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused);
       return;
     }
   }
@@ -242,7 +245,7 @@ function wireGlobalClicks(): void {
         if (hit.node.dataset.kind === "watchlist") {
           const item = nativeWatchlistItems().find((row) => row.id === id && row.type === hit.node.dataset.type);
           if (!item || !setAccountWatchlist(item, false)) return;
-        } else if (hit.node.dataset.kind === "cw") clearProgress(id);
+        } else if (hit.node.dataset.kind === "cw") clearProgress(id, hit.node.dataset.type);
         else if (!removeFromLibrary(id)) return;
         hit.node.closest(".card-wrap")?.remove();
       }
@@ -315,7 +318,7 @@ function wireGlobalClicks(): void {
 
   // Escape closes the player, then the detail overlay.
   document.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape" || ev.defaultPrevented) return;
+    if (ev.key !== "Escape" || ev.defaultPrevented || ev.repeat) return;
     if (isPlayerOpen()) {
       if (editingKey(ev)) return;
       closePlayer();
@@ -371,7 +374,8 @@ async function start(): Promise<void> {
   app.innerHTML = APP_SHELL;
   wireGlobalClicks();
   initSavedPosters();
-  initCardMenu(); // right-click / long-press context menu on poster cards
+  focusLookup = bindFocusLookup(() => addons);
+  initCardMenu(focusLookup.hold); // right-click / long-press context menu on poster cards
   initTvPlatform(); // D-pad + OK + BACK remote input on webOS/Tizen; no-op in the browser
   initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on
 

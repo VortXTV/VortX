@@ -37,6 +37,7 @@ export const DEFAULT_STREAM_ADDONS: string[] = [
 ];
 
 const REQUEST_TIMEOUT_MS = 12_000;
+const FOCUS_BYTES = 256 * 1024;
 
 // Reserve up to 32 MiB of in-flight catalogue and stream bodies across the page. A waiting
 // request keeps its original deadline and must still belong to the view when a slot opens.
@@ -54,6 +55,7 @@ function providerIssue(error: unknown): string {
 
 interface ResourceRead {
   privateCatalog?: boolean;
+  focusedTitle?: boolean;
   refind?: boolean;
   foreground?: boolean;
   signal?: AbortSignal;
@@ -106,7 +108,7 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
     if (!response.ok) throw new ProviderError(`HTTP ${response.status}`);
     if (response.status === 206 || response.headers.has("content-range")) throw new ProviderError("Incomplete response");
     if (!response.body?.getReader) throw new ProviderError("Invalid response");
-    const bytes = await readCappedBytes(response, RESOURCE_BYTES, controller.signal);
+    const bytes = await readCappedBytes(response, read?.focusedTitle ? FOCUS_BYTES : RESOURCE_BYTES, controller.signal);
     if (!bytes) throw new ProviderError("Response too large");
     check();
     let result: T;
@@ -567,6 +569,7 @@ interface MetadataRead {
 }
 /** Only an open detail page may retain the remaining candidates for a later viewer action. */
 interface DetailRequest extends MetadataRead {
+  focused?: boolean;
   current(): boolean;
   remaining?(addons: Addon[]): void;
 }
@@ -597,12 +600,18 @@ function startMetadata(key: string, url: string, owner: MetadataRead["owner"]): 
 
 /** Only the pending response text is shared. Each consumer parses its own tree, validates the
  *  title and walks its own remaining providers. No response, failure or address is persisted. */
-async function readMetadata(addon: Addon, url: string, type: string, id: string, request?: MetadataRead) {
+async function readMetadata(addon: Addon, url: string, type: string, id: string, request?: DetailRequest) {
   if (!request) return fetchJson<MetaResponse>(url);
   const { transportUrl, manifest } = addon;
   const key = JSON.stringify([transportUrl, manifest.id, manifest.version, type, id, globalThis.navigator?.languages]);
   const pending = request.owner && metadataFlights.get(key);
   if (pending && !pending.owner?.(transportUrl)) pending.controller.abort();
+  // Focus gets one small, no-store metadata document. A read already in progress for this viewer
+  // can supply it instead. Never queue speculative work behind foreground readers.
+  if (request.focused && (!pending || pending.controller.signal.aborted)) {
+    if (!availableReaders || transportUrl !== CINEMETA_URL || !request.owner?.(transportUrl)) return null;
+    return resourceJson<MetaResponse>(url, request.current, { signal: request.signal, privateCatalog: true, focusedTitle: true });
+  }
   const flight = pending && !pending.controller.signal.aborted ? pending : startMetadata(key, url, request.owner);
   const { signal } = request;
   const text = await new Promise<string | null>(resolve => {
@@ -622,6 +631,7 @@ async function readMetadata(addon: Addon, url: string, type: string, id: string,
     if (signal?.aborted) cancel();
     else signal?.addEventListener("abort", cancel, { once: true });
   });
+  if (request.focused && text && (text.length > FOCUS_BYTES || new TextEncoder().encode(text).length > FOCUS_BYTES)) return null;
   return text === null ? null : JSON.parse(text) as MetaResponse;
 }
 

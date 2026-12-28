@@ -1,6 +1,7 @@
 package com.vortx.android.ui
 
 import com.vortx.android.home.HomeRail
+import com.vortx.android.home.isHomeWatchRail
 import com.vortx.android.home.HomeLayout
 import com.vortx.android.home.CatalogLayoutPolicy
 import com.vortx.android.model.Catalog
@@ -34,7 +35,7 @@ internal fun collectionsHubSlot(catalogs: List<Catalog>, order: List<HomeRail>):
     if (hubRank < 0) return catalogs.size
     var index = 0
     for (catalog in catalogs) {
-        if (catalog.id == HomeRail.CONTINUE_CATALOG_ID) {
+        if (isHomeWatchRail(catalog.id)) {
             index++
             continue
         }
@@ -70,7 +71,7 @@ internal fun homeRowsWithForYou(rows: List<HomeRowItem>, order: List<HomeRail>, 
     var slot = 0
     for (row in rows) {
         val before = when (row) {
-            is HomeRowItem.CatalogRow -> row.catalog.id == HomeRail.CONTINUE_CATALOG_ID ||
+            is HomeRowItem.CatalogRow -> isHomeWatchRail(row.catalog.id) ||
                 order.indexOf(HomeRail.forCatalog(row.catalog)) in 0 until rank
             HomeRowItem.HubRow -> order.indexOf(HomeRail.COLLECTIONS_HUB) in 0 until rank
             else -> false

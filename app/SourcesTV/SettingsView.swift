@@ -767,6 +767,12 @@ struct SettingsView: View {
             choiceRow(String(localized: "Play in"), externalPlayerChoices, selection: $defaultExternalPlayer)
             Text("Direct and debrid streams open in your chosen player automatically. Torrents and the built-in player are unaffected.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if PlayerActionSettings.canEdit {
+                NavigationLink { PlayerActionSettings() } label: {
+                    Label("Customize player controls", systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(ChipButtonStyle(selected: false))
+            }
             NavigationLink { SeekBarStylePicker() } label: {
                 Label("Seek bar style", systemImage: "slider.horizontal.below.rectangle")
             }
@@ -1379,6 +1385,7 @@ struct SettingsView: View {
             // this section.
             SourceFilterChipsView(prefs: sourcePrefs)
                 .focusSection()
+            FocusedSourceSetting()
             Toggle(isOn: $sourcePrefs.useAddonOrder) {
                 Text("Use add-on ranking order")
                     .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)

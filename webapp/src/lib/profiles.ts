@@ -368,6 +368,10 @@ function forgetLocalPlayback(id: string): void {
     const home = canonicalJSONHashSync([session?.account.id ?? null, id, null], "home-viewer-v1");
     if (!owns()) return;
     try { localStorage.removeItem("vortx.web.catalog-layout.v1." + home); } catch { /* Playback cleanup can still proceed. */ }
+    // An imported secondary with this ID must opt back into optional title lookups.
+    const checks = canonicalJSONHashSync([session?.account.id ?? null, id, null], "source-checks-v1");
+    if (!owns()) return;
+    try { localStorage.removeItem("vortx.source-checks." + checks); } catch { /* Keep clearing other profile data. */ }
     // Mirror viewerLocal with the non-owner slot from captionStyleProfile.
     const slot = [session?.account.id ?? null, id, null, `captions.${id}`];
     const skipKey = "vortx.web.auto-skip-kinds." + canonicalJSONHashSync(slot, "auto-skip-kinds-v1");

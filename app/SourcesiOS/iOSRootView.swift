@@ -1356,6 +1356,7 @@ struct iOSHomeView: View {
     @ObservedObject private var collectionsHub = CollectionsHubModel.shared   // Collections hub (shared singleton)
     @ObservedObject private var imported = ImportedCatalogs.shared   // user-imported list catalogs, rendered as Home rows
     @ObservedObject private var homeLayout = HomeCatalogueStore.shared
+    @State private var homeWatchSnapshot: HomeWatchSnapshot?
     private var catalogueVisibility: HomeCatalogueVisibility {
         .init(revision: homeLayout.revision, owner: homeLayout.owner?.id, expanded: homeLayout.window.expanded,
               railHidden: railPrefs.isHidden(.addonCatalogs), hidden: homeCatalogPrefs.hidden)
@@ -1483,7 +1484,7 @@ struct iOSHomeView: View {
                 return RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster,
                                 progress: selection.displayProgress[$0.id] ?? $0.progress,
                                 cwVideoId: $0.state.videoId, cwUpNext: $0.isUpNext, caption: selection.captions[$0.id],
-                                resumeSeconds: $0.resumeSeconds)
+                                resumeSeconds: $0.resumeSeconds, permitsFocusLookup: false)
             }
             return cinemaHistoryRailItem($0, catalog: residentCatalog, residentMeta: core.metaDetails?.meta)
         }
@@ -1537,7 +1538,17 @@ struct iOSHomeView: View {
     private var macRails: [(title: String, ids: [String])] {
         var rails: [(String, [String])] = []
         // Continue Watching is pinned first (not part of HomeRailPreferences), matching the render order.
-        if !continueWatchingItems.isEmpty { rails.append((String(localized: "Continue Watching"), continueWatchingItems.map(\.id))) }
+        let watchHistory = homeWatchSnapshot?.presentation(for: continueWatchingSnapshot) ?? .init()
+        for group in HomeContinueSection.sections(items: continueWatchingItems, split: homeLayout.layout.watching.split) {
+            rails.append((group.title, group.items.map(\.id)))
+        }
+        if !watchHistory.recent.isEmpty {
+            rails.append((String(localized: "Recently Watched"), watchHistory.recent.map(\.homeFocusID)))
+        }
+        func add<Card: HomeWatchCard>(_ title: String, _ items: [Card]) {
+            let ids = watchHistory.visible(items).map(\.id)
+            if !ids.isEmpty { rails.append((title, ids)) }
+        }
         // Walk the SAME arranged, non-hidden order the body renders so keyboard traversal matches the screen.
         // Only the keyboard-navigable card rails contribute (the hub/upcoming/etc. rails were never in this
         // nav model); the rest are skipped, exactly as before, just now honoring order + hidden.
@@ -1545,18 +1556,21 @@ struct iOSHomeView: View {
         for section in railPrefs.arrange(HomeRail.iOSDefaultOrder) where !railPrefs.isHidden(section) {
             switch section {
             case .forYou:
-                if forYouEnabled { for row in forYouRows.interestRows { rails.append((row.title, row.items.map(\.id))) } }
+                if forYouEnabled { for row in forYouRows.interestRows { add(row.title, row.items) } }
             case .smartCollections:
                 for row in forYouRows.collectionRows { rails.append((row.title, row.items.map(\.id))) }
             case .topPicks:
-                if !suggestions.top.isEmpty { rails.append((String(localized: "Top Picks for you"), suggestions.top.map(\.id))) }
+                add(String(localized: "Top Picks for you"), suggestions.top)
             case .becauseYouWatched:
-                if let rail = suggestions.watched { rails.append((rail.title, rail.items.map(\.id))) }
+                if let rail = suggestions.watched { add(rail.title, rail.items) }
             case .addonCatalogs:
-                for row in visibleHomeRows where !row.items.isEmpty { rails.append((row.title, row.items.map(\.id))) }
+                for row in visibleHomeRows where !row.items.isEmpty {
+                    if LiveTypes.contains(row.type) { rails.append((row.title, row.items.map(\.id))) }
+                    else { add(row.title, row.items) }
+                }
             case .editorialCollections:
                 if showCuratedRails {
-                    for c in curated.collections where !c.items.isEmpty { rails.append((c.title, c.items.map(\.id))) }
+                    for c in curated.collections { add(c.title, c.items) }
                 }
             default: break
             }
@@ -1588,6 +1602,23 @@ struct iOSHomeView: View {
         @unknown default: break
         }
         macFocus = .card(rail: rails[r].title, item: rails[r].ids[i])
+    }
+
+    /// Splitting the resume queue changes rail titles, and Hide may retire the focused card.
+    /// Preserve the item when it still has a visible target. Never take focus from the tab bar.
+    private func restoreWatchingFocus() {
+        if case .tab = macFocus { return }
+        let rails = macRails
+        if case let .card(rail, item) = macFocus {
+            if rails.contains(where: { $0.title == rail && $0.ids.contains(item) }) { return }
+            if let next = rails.first(where: { $0.ids.contains(item) }) {
+                macFocus = .card(rail: next.title, item: item)
+                return
+            }
+        }
+        if let first = rails.first, let id = first.ids.first {
+            macFocus = .card(rail: first.title, item: id)
+        } else { macFocus = nil }
     }
 
     /// Changes whenever the Home rails gain/lose content, so focus-seeding can retry once rails hydrate.
@@ -1706,6 +1737,7 @@ struct iOSHomeView: View {
     private var homeNavigation: some View {
         let renderedContinueWatching = continueWatchingRenderSnapshot
         let renderedNextEpisodes = continueWatchingSnapshot.nextEpisodes.filter(TraktNextEpisodeHomeRow.permitsOpening)
+        let watchHistory = homeWatchSnapshot?.presentation(for: continueWatchingSnapshot) ?? .init()
         NavigationStack(path: pathBinding) {
             // The hero is the first scrolling element (an ambient billboard header), not a
             // behind-the-scroll backdrop: that keeps its Play / Trailer buttons + the tappable poster
@@ -1756,16 +1788,17 @@ struct iOSHomeView: View {
                         HomeCatalogueEditorLink()
                     }
                     .padding(.horizontal, Theme.Space.md)
-                    if !renderedContinueWatching.items.isEmpty {
+                    ForEach(HomeContinueSection.sections(items: renderedContinueWatching.items,
+                                                          split: homeLayout.layout.watching.split)) { group in
                         // Continue Watching is PINNED first (not part of HomeRailPreferences): it is a resume
                         // queue stepped through in recency order, not a browse surface. A CW card tap resumes
                         // the exact last-played stream straight into the player (#11), falling back to opening
                         // detail when no remembered link fits. Long-press offers "Remove from Continue Watching".
-                        homeRail(PosterRail(title: String(localized: "Continue Watching"),
+                        homeRail(PosterRail(title: group.title,
                                             eyebrow: renderedContinueWatching.provenance.source.isPrivate
                                                 ? "From \(renderedContinueWatching.provenance.source.label)"
                                                 : String(localized: "Pick up where you left off"),
-                                            items: renderedContinueWatching.items,
+                                            items: group.items,
                                             onTap: {
                                                 handleContinueWatchingTap(
                                                     $0,
@@ -1797,17 +1830,20 @@ struct iOSHomeView: View {
                         guard TraktNextEpisodeHomeRow.permitsOpening(offer) else { return }
                         path.append(TraktNextEpisodeHomeRoute(offer: offer))
                     }
+                    if let snapshot = homeWatchSnapshot, !watchHistory.recent.isEmpty {
+                        recentlyWatchedRail(watchHistory.recent, snapshot: snapshot)
+                    }
                     // Every other Home section renders in the user's arranged order, minus the hidden ones
                     // (HomeRailPreferences). Default order + nothing hidden == today's Home exactly, so this is
                     // a no-op until the user customizes via the "Customize Home" editor.
                     ForEach(railPrefs.arrange(HomeRail.iOSDefaultOrder)) { section in
                         if !railPrefs.isHidden(section) {
-                            homeSection(section)
+                            homeSection(section, watchHistory: watchHistory)
                         }
                     }
                     // Use the profile-aware CW source so an overlay profile WITH history never reads as
                     // empty, and one with none still shows the empty state honestly.
-                    if core.boardRows.isEmpty && renderedContinueWatching.items.isEmpty && renderedNextEpisodes.isEmpty && core.homeCatalogueDemand == nil {
+                    if core.boardRows.isEmpty && renderedContinueWatching.items.isEmpty && renderedNextEpisodes.isEmpty && watchHistory.recent.isEmpty && core.homeCatalogueDemand == nil {
                         emptyState
                     }
                 }
@@ -1816,6 +1852,7 @@ struct iOSHomeView: View {
             // A scroll gesture quiets the ambient hero rotation (resumes after inactivity), the
             // billboard never yanks the page while the user is browsing (#53).
             .scrollDismissesHeroRotation(model: hero)
+            .homeWatchReading(isActive && !playbackGate.playerActive ? homeLayout.watchRequest : nil, into: $homeWatchSnapshot)
             .task(id: isActive && scenePhase == .active && continueWatchingSource == "trakt") {
                 guard isActive, scenePhase == .active, continueWatchingSource == "trakt" else { return }
                 HomeContinueWatchingSelection.refreshVisibleTraktNextEpisodes(core: core, profiles: profiles)
@@ -1838,7 +1875,11 @@ struct iOSHomeView: View {
             // keys, so onMoveCommand attached to the stack never fired (the "Mac arrow-key nav dead" report).
             // On plain SwiftUI/macOS, .focusable() + .focusSection() join the Tab loop but do NOT bind arrows
             // to focus movement (unlike tvOS). advanceMacFocus walks the rails and sets macFocus.
-            .onMoveCommand { advanceMacFocus($0) }
+            .environment(\.sourceFocusVisible, isActive && scenePhase == .active && path.isEmpty && player == nil)
+            .onMoveCommand {
+                SourceFocus.shared.directionMoved()
+                advanceMacFocus($0)
+            }
             // Escape steps focus up a level: drop the focused card so the keyboard browse returns to a
             // neutral state (the bottom tab strip is its own focus space, reachable via Tab / arrows).
             .onExitCommand { macFocus = nil }
@@ -1861,6 +1902,8 @@ struct iOSHomeView: View {
             // and again when the rails first hydrate (boardRows / CW arrive async after onAppear).
             .onAppear { seedMacFocusIfNeeded() }
             .onValueChange(of: macRailSeedKey) { _ in seedMacFocusIfNeeded() }
+            .onValueChange(of: homeWatchSnapshot?.request) { _ in if isActive { restoreWatchingFocus() } }
+            .onValueChange(of: homeLayout.layout.watching.split) { _ in if isActive { restoreWatchingFocus() } }
             #endif
             .background(homeAmbientCanvas.ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Home"), isActive: isActive, showsPhoneParty: false)
@@ -2265,16 +2308,30 @@ struct iOSHomeView: View {
         resumeHoardTask = nil
     }
 
+    private func recentlyWatchedRail(_ entries: [HomeWatchHistory.Recent], snapshot: HomeWatchSnapshot) -> some View {
+        let title = String(localized: "Recently Watched")
+        let items = entries.map {
+            RailItem(id: $0.id, type: $0.type, name: $0.name, poster: nil, progress: 0, recentFocusID: $0.homeFocusID)
+        }
+        return homeRail(PosterRail(title: title, items: items, onTap: { item in
+            guard let route = snapshot.detail(for: item) else { return }
+            continueWatchingRequestID = nil
+            resumeHoardTask?.cancel()
+            resumeHoardTask = nil
+            homeSurpriseRoute = route
+        }, accessibilityProvenance: title, serverRow: true))
+    }
+
     /// Keep the recommendation adapter separate from the large Home section switch so native Mac and
     /// phone builds do not have to solve its nested optional/map/view-builder types in that expression.
     @ViewBuilder
-    private var becauseYouWatchedHomeRail: some View {
+    private func becauseYouWatchedHomeRail(_ watchHistory: HomeWatchHistory) -> some View {
         if let rail = homeSuggestions.watched {
-            let items: [RailItem] = rail.items.map {
-                RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0)
+            let items = watchHistory.visible(rail.items)
+            if !items.isEmpty {
+                homeRail(PosterRail(title: rail.title, items: items.map(forYouRailItem),
+                                    onTap: handleTap, showWatchedBadges: true), dimming: watchHistory)
             }
-            homeRail(PosterRail(title: rail.title, items: items,
-                                onTap: handleTap, showWatchedBadges: true))
         }
     }
 
@@ -2283,10 +2340,10 @@ struct iOSHomeView: View {
     /// pinned separately (above), so it has no case here. The internal gates (empty checks, `showCollectionsHub`,
     /// `showCuratedRails`, pagination) all still apply, so a hidden-off section is byte-identical to today.
     @ViewBuilder
-    private func homeSection(_ section: HomeRail) -> some View {
+    private func homeSection(_ section: HomeRail, watchHistory: HomeWatchHistory) -> some View {
         switch section {
         case .forYou:
-            forYouHomeRails
+            forYouHomeRails(watchHistory)
         case .smartCollections:
             smartCollectionHomeRails
         case .collectionsHub:
@@ -2297,9 +2354,9 @@ struct iOSHomeView: View {
                 iOSCollectionsHub(model: collectionsHub)
             }
         case .topPicks:
-            topPicksHomeRail
+            topPicksHomeRail(watchHistory)
         case .becauseYouWatched:
-            becauseYouWatchedHomeRail
+            becauseYouWatchedHomeRail(watchHistory)
         case .traktWatchlist:
             traktWatchlistHomeRail
         case .simklWatchlist:
@@ -2311,11 +2368,11 @@ struct iOSHomeView: View {
         case .upcomingMovies:
             upcomingMoviesHomeRail
         case .addonCatalogs:
-            addonCatalogHomeRails
+            addonCatalogHomeRails(watchHistory)
         case .editorialCollections:
-            editorialCollectionHomeRails
+            editorialCollectionHomeRails(watchHistory)
         case .importedLists:
-            importedListHomeRails
+            importedListHomeRails(watchHistory)
         }
     }
 
@@ -2324,13 +2381,14 @@ struct iOSHomeView: View {
     /// Rows built from the profile's stated interests, each labelled with its reason. Never on a kids
     /// profile, and never before this profile's saved choices are known on this device.
     @ViewBuilder
-    private var forYouHomeRails: some View {
+    private func forYouHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
         if forYouEnabled {
-            if !forYouRows.interestRows.isEmpty {
+            let rows = watchHistory.interestRows(forYouRows.interestRows)
+            if !rows.isEmpty {
                 iOSForYouHeader(onTune: { tuneInterests() })
-                ForEach(forYouRows.interestRows) { row in
+                ForEach(rows) { row in
                     homeRail(PosterRail(title: row.title, eyebrow: row.eyebrow, items: row.items.map(forYouRailItem),
-                                        onTap: handleTap, showWatchedBadges: true))
+                                        onTap: handleTap, showWatchedBadges: true), dimming: watchHistory)
                 }
             } else if forYou.interests?.isEmpty ?? true {
                 iOSForYouInvite(onTune: { tuneInterests() })
@@ -2418,10 +2476,10 @@ struct iOSHomeView: View {
     }
 
     @ViewBuilder
-    private var topPicksHomeRail: some View {
+    private func topPicksHomeRail(_ watchHistory: HomeWatchHistory) -> some View {
         // Local recommendations seeded from this profile's recent watch history (#0.3.9). Hidden when
         // there's no TMDB key, no history to seed from, or no results.
-        let picks = homeSuggestions.top
+        let picks = watchHistory.visible(homeSuggestions.top)
         if !picks.isEmpty {
             homeRail(PosterRail(title: String(localized: "Top Picks for you"),
                                 eyebrow: String(localized: "Based on what you watch"),
@@ -2429,7 +2487,7 @@ struct iOSHomeView: View {
                                     RailItem(id: $0.id, type: $0.type, name: $0.name,
                                              poster: $0.poster, progress: 0)
                                 },
-                                onTap: handleTap, showWatchedBadges: true))
+                                onTap: handleTap, showWatchedBadges: true), dimming: watchHistory)
         }
     }
 
@@ -2475,7 +2533,7 @@ struct iOSHomeView: View {
             homeRail(PosterRail(title: rail.title,
                                 items: rail.items.map {
                                     RailItem(id: $0.id, type: $0.type, name: $0.name,
-                                             poster: $0.poster, progress: 0)
+                                             poster: $0.poster, progress: 0, permitsFocusLookup: false)
                                 },
                                 onTap: handleTap, serverRow: true))
         }
@@ -2513,11 +2571,13 @@ struct iOSHomeView: View {
     }
 
     @ViewBuilder
-    private var addonCatalogHomeRails: some View {
+    private func addonCatalogHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
         HomeCatalogueRows(presentation: cataloguePresentation) { row in
-            if !row.items.isEmpty {
+            let history = LiveTypes.contains(row.type) ? HomeWatchHistory() : watchHistory
+            let cards = history.visible(row.items)
+            if !cards.isEmpty {
                 homeRail(PosterRail(title: row.title,
-                                    items: row.items.map {
+                                    items: cards.map {
                                         RailItem(id: $0.id, type: $0.type, name: $0.name,
                                                  poster: $0.poster, progress: 0,
                                                  background: $0.background, description: $0.description,
@@ -2530,12 +2590,16 @@ struct iOSHomeView: View {
                                                                              engineIndex: row.engineIndex))
                                     },
                                     showWatchedBadges: true,
-                                    onReachEnd: { core.loadBoardRowNextPage(row) }))
+                                    onReachEnd: { core.loadBoardRowNextPage(row) }), dimming: history)
                     .onAppear {
                         if !cataloguePresentation.customised, row.id == core.boardRows.last?.id {
                             core.loadBoardNextPage()
                         }
                     }
+            }
+            if history.needsPageControl(row.items) {
+                HomeWatchPageControl(row: row, lastBoardRow: cards.isEmpty && !cataloguePresentation.customised
+                    && row.id == core.boardRows.last?.id, owner: homeLayout.owner)
             }
             if row.pageFailed {
                 Button { core.loadBoardRowNextPage(row, retry: true) } label: {
@@ -2553,33 +2617,33 @@ struct iOSHomeView: View {
     }
 
     @ViewBuilder
-    private var editorialCollectionHomeRails: some View {
+    private func editorialCollectionHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
         // Editorial collections (B3, Nuvio-style): hand-curated Cinemeta-backed rails below the add-on
         // rows. Each fails soft (an empty collection is dropped). Gated on the existing showCuratedRails.
         if showCuratedRails {
             ForEach(curated.collections) { collection in
-                homeRail(PosterRail(title: collection.title,
-                                    items: collection.items.map {
-                                        RailItem(id: $0.id, type: $0.type, name: $0.name,
-                                                 poster: $0.poster, progress: 0)
-                                    },
-                                    onTap: handleTap, showWatchedBadges: true))
+                let items = watchHistory.visible(collection.items)
+                if !items.isEmpty {
+                    homeRail(PosterRail(title: collection.title, items: items.map(forYouRailItem),
+                                        onTap: handleTap, showWatchedBadges: true), dimming: watchHistory)
+                }
             }
         }
     }
 
     @ViewBuilder
-    private var importedListHomeRails: some View {
+    private func importedListHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
         // Imported lists (Integrations -> Import a list): each public Letterboxd / MDBList / Trakt list
         // paints as its own Home row. Items are engine-safe ids, so a tap routes through the engine.
         ForEach(imported.catalogs) { catalog in
-            if !catalog.isEmpty {
+            let items = watchHistory.visible(catalog.items)
+            if !items.isEmpty {
                 homeRail(PosterRail(title: catalog.title,
-                                    items: catalog.items.map {
+                                    items: items.map {
                                         RailItem(id: $0.id, type: $0.type, name: $0.name,
                                                  poster: $0.poster, progress: 0)
                                     },
-                                    onTap: handleTap, showWatchedBadges: true))
+                                    onTap: handleTap, showWatchedBadges: true), dimming: watchHistory)
             }
         }
     }
@@ -2588,8 +2652,15 @@ struct iOSHomeView: View {
     /// (`.focusable()` + native traversal). On iOS this is a transparent pass-through, so iPhone / iPad
     /// rails are byte-for-byte unchanged. Returns the (possibly reconfigured) `PosterRail` directly so
     /// the `@ViewBuilder` parents see a plain View, not a `()` from a mutating statement.
-    private func homeRail(_ rail: PosterRail) -> PosterRail {
+    private func homeRail(_ rail: PosterRail, dimming history: HomeWatchHistory? = nil) -> PosterRail {
         var configured = rail
+        if let history, history.dimsArtwork {
+            configured.items = rail.items.map { item in
+                var card = item
+                card.dimHomeArtwork = history.dims(item)
+                return card
+            }
+        }
         if rail.upcomingCalendar == nil { configured.onWatch = watchFromQuickView }
         #if os(macOS)
         configured.macFocus = $macFocus
@@ -5434,6 +5505,11 @@ struct RailItem: Identifiable {
     /// The saved resume position in seconds, so a Continue Watching card can show the "1:03" resume
     /// timecode badge. Nil on every non-CW rail, so their cards are byte-for-byte unchanged.
     var resumeSeconds: Double? = nil
+    /// Private history and media server rows stay excluded when a preview leaves its rail.
+    var permitsFocusLookup = true
+
+    var dimHomeArtwork = false
+    var recentFocusID: String? = nil
 
     var offlineDownloadTarget: DownloadedContinueWatchingTarget? {
         DownloadedContinueWatchingTarget(libraryID: id, type: type, cardVideoID: cwVideoId,
@@ -6608,6 +6684,51 @@ struct iOSGroupHeader: View {
     }
 }
 
+#if os(macOS)
+private struct MacPosterSourceLookup: ViewModifier {
+    let item: RailItem
+    let focused: Bool
+    let eligible: Bool
+    @State private var ticket: UUID?
+    @State private var pointerEntered = false
+    @Environment(\.sourceFocusVisible) private var visible
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: focused) { _, active in
+                if active { begin(.navigation) } else { leave() }
+            }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    // A scroll can move a new card under a stationary pointer.
+                    if !pointerEntered, NSApp.currentEvent?.type == .mouseMoved {
+                        pointerEntered = true
+                        begin(.pointer)
+                    }
+                case .ended:
+                    if pointerEntered { leave() }
+                    pointerEntered = false
+                }
+            }
+            .onChange(of: visible && eligible) { _, active in if !active { leave() } }
+            .onChange(of: item.cwVideoId) { _, _ in leave() }
+            .onDisappear(perform: leave)
+    }
+
+    private func begin(_ interest: SourceFocus.Interest) {
+        guard visible, eligible else { return }
+        if let next = SourceFocus.shared.begin(interest, type: item.type, id: item.id, videoID: item.cwVideoId) {
+            ticket = next
+        }
+    }
+    private func leave() {
+        SourceFocus.shared.leave(ticket)
+        ticket = nil
+    }
+}
+#endif
+
 private struct PosterRailBody: View {
     let title: String
     /// An optional dim uppercase kicker above the shelf title (the redesign mockup's "Pick up where you left
@@ -6731,6 +6852,11 @@ private struct PosterRailBody: View {
             // generic preview. Catalog and Library cards can use the quick view, which routes back to
             // this exact `onTap` closure for the existing detail path.
             let isUpcoming = upcomingCalendar != nil
+            #if os(macOS)
+            if !isUpcoming && accessibilityProvenance == nil && !serverRow && !item.cwUpNext {
+                SourceFocus.shared.adopt(type: item.type, id: item.id, videoID: item.cwVideoId)
+            }
+            #endif
             if !isUpcoming && shouldPresentQuickView(for: item) {
                 if let quickViewPresenter {
                     quickViewPresenter.present(item, onWatch: {
@@ -6754,6 +6880,7 @@ private struct PosterRailBody: View {
                     PosterCardiOS(id: item.id, type: item.type, name: item.name, poster: item.poster, fallbackArt: item.background, caption: item.caption, imdbRating: item.imdbRating,
                                   releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds, menu: menu,
                                   isWatched: showWatchedBadges && watchedIDs.contains(item.id),
+                                  dimHomeArtwork: item.dimHomeArtwork,
                                   onDetails: onDetails.map { od in { od(item) } },
                                   privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly)
                 }
@@ -6773,7 +6900,7 @@ private struct PosterRailBody: View {
 
         #if os(macOS)
         if let macFocus {
-            let target = MacBrowseFocus.card(rail: title, item: item.id)
+            let target = MacBrowseFocus.card(rail: title, item: item.recentFocusID ?? item.id)
             // Compare the shared focus once while constructing the cell, then give this poster a plain value.
             // The ring and scroll observer no longer subscribe every realized poster to the shared binding.
             let isFocused = macFocus.wrappedValue == target
@@ -6781,6 +6908,8 @@ private struct PosterRailBody: View {
                 .focusable()
                 .focused(macFocus, equals: target)
                 .macCardFocus(isFocused)
+                .modifier(MacPosterSourceLookup(item: item, focused: isFocused,
+                    eligible: accessibilityProvenance == nil && !serverRow && upcomingCalendar == nil && !item.cwUpNext))
                 // Only the old and new focused cells receive a changed Bool as focus walks the row.
                 .onValueChange(of: isFocused) { focused in
                     if focused { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(item.catalogIdentity, anchor: .center) } }
@@ -6794,7 +6923,7 @@ private struct PosterRailBody: View {
     }
 
     private func shouldPresentQuickView(for item: RailItem) -> Bool {
-        quickViewEnabled && menu != .continueWatching && item.cwVideoId == nil && item.resumeSeconds == nil
+        quickViewEnabled && item.recentFocusID == nil && menu != .continueWatching && item.cwVideoId == nil && item.resumeSeconds == nil
     }
 
     /// Arrows matter only when a pointer is present and the row actually overflows a page.
@@ -6834,7 +6963,7 @@ private struct PosterRailBody: View {
 struct PosterRail: View {
     let title: String
     var eyebrow: String? = nil
-    let items: [RailItem]
+    var items: [RailItem]
     let onTap: (RailItem) -> Void
     var onWatch: ((RailItem) -> Void)? = nil
     var onSeeAll: (() -> Void)? = nil
@@ -7199,6 +7328,7 @@ private struct CinemaPosterCardBody: View {
     /// tvOS treatment. Data-bearing catalog callers (Home rails + browse grids) pass it from the shared
     /// per-profile `WatchedIndex` set; the default keeps every other card pixel-identical.
     var isWatched: Bool = false
+    var dimHomeArtwork = false
     /// Per-card "open details" action, wired into the Continue Watching menu's Details item.
     var onDetails: (() -> Void)? = nil
     /// Account-private remote rows may reuse only already-warm local art. They must not enrich, resolve,
@@ -7342,6 +7472,7 @@ private struct CinemaPosterCardBody: View {
                         }
                     }
                     .opacity(isWatched ? 0.55 : 1)   // mirror tvOS: a watched poster (and its badges) reads at 55%
+                    .opacity(dimHomeArtwork ? 0.62 : 1)
                 if !isWatched, progress > 0.01 {
                     // A rounded progress track inset from the card edges (a capsule, not a square-cornered
                     // bar flush to the rounded poster) so it reads as an intentional part of the card.
@@ -7411,6 +7542,7 @@ struct PosterCardiOS: View {
     var resumeSeconds: Double? = nil
     var menu: iOSPosterMenu = .none
     var isWatched: Bool = false
+    var dimHomeArtwork = false
     var onDetails: (() -> Void)? = nil
     var privateArtwork = false
     var serverTitleOnly = false
@@ -7422,7 +7554,8 @@ struct PosterCardiOS: View {
         CinemaPosterCardBody(
             id: id, type: type, name: name, poster: poster, fallbackArt: fallbackArt, caption: caption,
             imdbRating: imdbRating, releaseInfo: releaseInfo, progress: progress, resumeSeconds: resumeSeconds,
-            menu: menu, isWatched: isWatched, onDetails: onDetails, privateArtwork: privateArtwork,
+            menu: menu, isWatched: isWatched, dimHomeArtwork: dimHomeArtwork,
+            onDetails: onDetails, privateArtwork: privateArtwork,
             serverTitleOnly: serverTitleOnly,
             presentation: .init(
                 landscape: catalogPrefs.landscapeCards, width: catalogPrefs.posterWidth,

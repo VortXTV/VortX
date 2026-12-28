@@ -6,7 +6,7 @@
     <string name="home_layout_base_hidden">Catalogues hidden by your synced profile stay hidden. You can show them in Customize Home.</string>
     <string name="home_layout_done">Done</string>
     <string name="home_layout_reset">Reset layout</string>
-    <string name="home_layout_reset_detail">Remove local folders, pins and visibility changes? Your installed catalogues and saved collections stay intact.</string>
+    <string name="home_layout_reset_detail">Reset local watching options and remove folders, pins and visibility changes? Your installed catalogues and saved collections stay intact.</string>
     <string name="home_layout_error">This change could not be saved. Reopen Home layout and try again.</string>
     <string name="home_layout_hidden">Hidden</string>
     <string name="home_layout_pinned">Pinned</string>

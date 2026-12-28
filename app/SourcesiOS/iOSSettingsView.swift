@@ -972,6 +972,9 @@ struct iOSSettingsView: View {
                 Text("Both").tag("both")
             }
             PushLink("Skip database key") { SkipKeysView() }
+            if PlayerActionSettings.canEdit {
+                PushLink("Customize player controls") { PlayerActionSettings() }
+            }
             PushLink("Seek bar style") { SeekBarStylePicker() }
             PushLink("Your preview server") { HostedPreviewSettings() }
             Toggle("Community scrub previews", isOn: $communityTrickplay)
@@ -1353,6 +1356,7 @@ struct iOSSettingsView: View {
             // direct-singleton pattern the rest of this section uses.
             SourceFilterChipsView(prefs: sourcePrefs)
                 .listRowInsets(settingsRowInsets)
+            FocusedSourceSetting()
             Toggle("Use add-on ranking order", isOn: $sourcePrefs.useAddonOrder)
                 .tint(Theme.Palette.accent)
 
@@ -2528,7 +2532,8 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
                                "xperience", "nuvio", "collections.json", "import collections"]
         case .stremioMirror: return ["mirror", "two-way sync", "add-ons", "library", "continue watching"]
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
-                                "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
+                                "customize player controls", "customise player controls", "player controls", "toolbar",
+                                "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",
                                 "trickplay", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
                                 "trailer language", "default volume",
@@ -2543,7 +2548,7 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
             return terms
             #endif
         case .notifications: return ["new episode alerts", "episode", "notification"]
-        case .streams: return ["quality preset", "smart source selection", "add-on ranking", "source type",
+        case .streams: return ["look up sources on focus", "quick view", "quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
                                "badge style", "plain", "tinted", "badge colours",
                                "compact source rows", "remember filters", "pinned sources", "resolution"]

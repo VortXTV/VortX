@@ -31,7 +31,7 @@ function page() {
     subscribe: noop, onSessionAuthority: handler => { authority = handler; },
     activeScope: () => "", setReleaseScope: noop, setReleaseAccount: noop,
     normalizeApproveEntry: noop, adoptWatchPath: noop, initLocalTheme: noop, dismissSplash: noop,
-    wireGlobalClicks: noop, initSavedPosters: noop, initCardMenu: noop, initTvPlatform: noop,
+    wireGlobalClicks: noop, initSavedPosters: noop, bindFocusLookup: () => ({}), initCardMenu: noop, initTvPlatform: noop,
     initControllerInput: noop, ensureValidSession: async () => {}, startAccountSync: noop,
     observeLiveStorage: fn => { liveChange = fn; }, reloadAddonsAndRender: preserve => reloads.push(preserve),
     loadInstalledAddons: async () => [], isPlayerOpen: () => false,

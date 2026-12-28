@@ -294,9 +294,13 @@ test("real Add-ons route reuses the reviewed response without fetching its manif
     markActiveNav: none, pageTitle: none, document: {}, setDetailVisible: none, mainHost: () => host,
     parseRoute: () => ({ name: "addons" }), renderAddons, wireAddons, loadInstalledAddons };
   const state = main.slice(main.indexOf("let addons: Addon[]"), main.indexOf("const APP_SHELL ="));
+  const take = t.mock.fn(() => undefined);
   const entry = Function(...Object.keys(deps),
-    stripTypeScriptTypes(state + routes, { mode: "strip" }) + ";return {renderRoute, read: () => addons};")(...Object.values(deps));
+    stripTypeScriptTypes(state + routes, { mode: "strip" }) +
+    ";return {renderRoute, read: () => addons, bind: lookup => { focusLookup = lookup; }};")(...Object.values(deps));
+  entry.bind({ take });
   await entry.renderRoute(deps.parseRoute());
+  assert.deepEqual(take.mock.calls[0].arguments, [{ name: "addons" }]);
   click(host, "load"); await turn(); click(host, "review"); click(host, "install");
   await turn();
   assert.equal(communityRequests, 1, "reload and automatic health must use the admitted manifest");
