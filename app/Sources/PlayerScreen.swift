@@ -14061,6 +14061,7 @@ struct PlayerScreen: View {
             // Let the system dismiss native sheets, and leave the still-watching decision to its buttons.
             guard !stillWatchingPrompt else { return false }
             if isRepeat { return true }
+            if panel == .episodes, playerBrowser?.policy.clearEpisodeNavigation(focusEpisode: false) == true { return true }
             if panel != nil { close() }
             else if touchOptionsVisible { touchOptionsVisible = false }
             else if skipEditActive { toggleSkipDBEditor() }
@@ -16614,8 +16615,10 @@ struct PlayerScreen: View {
         let current = episodeIndex.flatMap { inventory.indices.contains($0) ? inventory[$0].id : nil } ?? meta.videoId
         func episode(_ ref: PlayerEpisodeRef) -> PlayerBrowsePolicy.Episode? {
             guard let number = ref.episode else { return nil }
+            let prefix = "S\(ref.season ?? 1)E\(number) · "
+            let title = ref.label.hasPrefix(prefix) ? String(ref.label.dropFirst(prefix.count)) : ref.label
             return .init(id: ref.id, season: ref.season ?? 1, number: number, thumbnail: ref.thumbnail,
-                         overview: ref.overview, released: ReleaseAgenda.automaticEpisodeDate(ref.released))
+                         overview: ref.overview, released: ReleaseAgenda.automaticEpisodeDate(ref.released), title: title)
         }
         let ordered = inventory.compactMap(episode)
         let rows = authoritativeSeriesEpisodes.map {

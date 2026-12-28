@@ -10,9 +10,10 @@ struct PlayerBrowsePolicy {
         let thumbnail: String?
         let overview: String?
         let released: Date?
+        var title: String? = nil
     }
 
-    enum Row: String, Hashable { case episodes, seasons, collection, related }
+    enum Row: String, Hashable { case episodes, navigator, seasons, collection, related }
 
     struct Cell: Hashable {
         let row: Row
@@ -20,7 +21,14 @@ struct PlayerBrowsePolicy {
         var key: String { "browse.\(row.rawValue).\(index)" }
     }
 
-    let episodes: [Episode]
+    private let ordered: [Episode]
+    private(set) var episodes: [Episode]
+    private let sectionsBySeason: [Int: [EpisodeNavigator.Section]]
+    private(set) var navigation = EpisodeNavigator()
+    private(set) var navigationRevision = 0
+    private(set) var episodeSearchID: UUID?
+    var sections: [EpisodeNavigator.Section] { activeSeason.flatMap { sectionsBySeason[$0] } ?? [] }
+    var canNavigate: Bool { ordered.count > 1 }
     let id = UUID()
     let seasons: [Int]
     let current: String
@@ -44,13 +52,19 @@ struct PlayerBrowsePolicy {
         var repeated = Set<String>()
         for episode in ordered where !ids.insert(episode.id).inserted { repeated.insert(episode.id) }
         let rows = ordered.filter { !$0.id.isEmpty && !repeated.contains($0.id) && $0.season >= 0 && $0.number >= 0 }
+        self.ordered = rows
         episodes = rows
         var first = [Int: Int]()
         var numbers = [Int]()
-        for (index, episode) in rows.enumerated() where first[episode.season] == nil {
-            first[episode.season] = index
-            numbers.append(episode.season)
+        var episodesBySeason = [Int: [Int]]()
+        for (index, episode) in rows.enumerated() {
+            if rows.count > 100 { episodesBySeason[episode.season, default: []].append(episode.number) }
+            if first[episode.season] == nil {
+                first[episode.season] = index
+                numbers.append(episode.season)
+            }
         }
+        sectionsBySeason = episodesBySeason.mapValues(EpisodeNavigator.sections)
         starts = first
         seasons = numbers
         let index = rows.firstIndex { $0.id == current }
@@ -127,7 +141,7 @@ struct PlayerBrowsePolicy {
             let old = originals[row.id]
             return Episode(id: row.id, season: row.season, number: row.number,
                            thumbnail: newer.thumbnail ?? old?.thumbnail, overview: newer.overview ?? old?.overview,
-                           released: newer.released ?? old?.released)
+                           released: newer.released ?? old?.released, title: newer.title ?? old?.title ?? row.title)
         }
     }
 
@@ -152,17 +166,73 @@ struct PlayerBrowsePolicy {
     }
 
     mutating func focus(_ cell: Cell?, seed: Bool = false) {
+        if let cell, cell.row == .episodes, !episodes.indices.contains(cell.index) { return }
+        if let cell, cell.row == .seasons, !seasons.indices.contains(cell.index) { return }
         if !seed { navigated = true }
-        if let cell, cell.row == .episodes, episodes.indices.contains(cell.index) {
-            activeSeason = episodes[cell.index].season
+        if let cell, cell.row == .episodes {
+            if !navigation.filtered { activeSeason = episodes[cell.index].season }
             episodeStart = cell.index
         }
         focus = cell
     }
 
+    mutating func beginEpisodeSearch() -> UUID {
+        let id = UUID()
+        episodeSearchID = id
+        focus(Cell(row: .navigator, index: 0))
+        return id
+    }
+
+    mutating func updateEpisodeSearch(_ words: String, editor: UUID) {
+        guard editor == episodeSearchID else { return }
+        var next = navigation
+        next.search(words)
+        navigateEpisodes(next, focusEpisode: false)
+    }
+
+    mutating func endEpisodeSearch(_ editor: UUID) {
+        if episodeSearchID == editor { episodeSearchID = nil }
+    }
+
+    mutating func navigateEpisodes(_ next: EpisodeNavigator, focusEpisode: Bool) {
+        guard let season = activeSeason, next != navigation || (focusEpisode && next.section != nil) else { return }
+        let protect = self.protect, current = self.current, watched = self.watched
+        // A transient focus reveal never becomes searchable metadata. Keep the selected season
+        // while showing an address in a different season, so typing cannot start a score request.
+        episodes = next.present(ordered, season: season, coordinate: { ($0.season, $0.number) }) { row in
+            guard !protect || row.id == current || watched.contains(row.id) else { return nil }
+            return .init(title: row.title, overview: row.overview, rating: nil)
+        }
+        navigation = next
+        navigationRevision &+= 1
+        episodeStart = next.filtered ? episodes.indices.first : start(in: season)
+        if episodeSearchID != nil {
+            focus(Cell(row: .navigator, index: 0))
+        } else if focusEpisode, let episodeStart {
+            focus(Cell(row: .episodes, index: episodeStart))
+        } else {
+            focus(nil)
+        }
+    }
+
+    @discardableResult
+    mutating func clearEpisodeNavigation(focusEpisode: Bool) -> Bool {
+        guard navigation.filtered || episodeSearchID != nil else { return false }
+        episodeSearchID = nil
+        navigateEpisodes(EpisodeNavigator(), focusEpisode: focusEpisode)
+        return true
+    }
+
+    private func start(in season: Int) -> Int? {
+        anchor.flatMap { ordered[$0].season == season ? $0 : nil } ?? starts[season]
+    }
+
     mutating func jump(to season: Int, focusEpisode: Bool) {
-        guard let first = starts[season] else { return }
-        let target = anchor.flatMap { episodes[$0].season == season ? $0 : nil } ?? first
+        guard let target = start(in: season) else { return }
+        episodeSearchID = nil
+        navigation = EpisodeNavigator()
+        navigationRevision &+= 1
+        episodes = ordered
         seasonJump += 1
         activeSeason = season
         episodeStart = target
@@ -173,6 +243,12 @@ struct PlayerBrowsePolicy {
     /// refresh inserts earlier episodes or another season.
     mutating func restoreRemoteSelection(from previous: Self) -> Bool {
         guard previous.navigated else { return true }
+        if previous.navigation.filtered || previous.episodeSearchID != nil || previous.focus?.row == .navigator {
+            guard let season = previous.activeSeason, starts[season] != nil else { return false }
+            jump(to: season, focusEpisode: false)
+            episodeSearchID = previous.episodeSearchID
+            navigateEpisodes(previous.navigation, focusEpisode: false)
+        }
         guard let cell = previous.focus else { focus(nil); return true }
         switch cell.row {
         case .episodes:
@@ -181,6 +257,9 @@ struct PlayerBrowsePolicy {
                 $0.id == old.id && $0.season == old.season && $0.number == old.number
             }) else { return false }
             focus(Cell(row: .episodes, index: index))
+        case .navigator:
+            guard canNavigate, cell.index == 0 || sections == previous.sections else { return false }
+            focus(cell)
         case .seasons:
             guard seasons.count > 1, let index = seasons.firstIndex(of: previous.seasons[cell.index]) else { return false }
             focus(Cell(row: .seasons, index: index))

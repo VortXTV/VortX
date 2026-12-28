@@ -1,0 +1,97 @@
+package com.vortx.android.ui.components
+
+import com.vortx.android.model.Episode
+import com.vortx.android.ratings.EpisodeScores
+import java.text.Normalizer
+import java.util.Locale
+
+internal enum class EpisodeOrder { ASCENDING, DESCENDING, RATING }
+
+/** The input remains the owner's list. These projections are only for browsing. */
+internal class EpisodeNavigation(
+    val all: List<Episode>,
+    val season: Int,
+    private val protect: Boolean = false,
+    private val watched: Set<String> = emptySet(),
+    private val revealed: Set<String> = emptySet(),
+    private val scores: Map<Int, EpisodeScores> = emptyMap(),
+) {
+    val natural = all.filter { it.season == season }.sortedBy { it.episode }
+    val canRate = scores.isNotEmpty() && natural.any { score(it) != null }
+
+    fun visible(episode: Episode) = !protect || episode.id in watched || episode.id in revealed
+
+    fun score(episode: Episode): EpisodeScores? {
+        if (episode.season != season || !visible(episode)) return null
+        return scores[episode.episode]?.takeIf { row ->
+            row.headline?.let { it.isFinite() && it > 0 && it <= 10 } == true
+        }
+    }
+
+    fun ordered(order: EpisodeOrder): List<Episode> = when (order) {
+        EpisodeOrder.ASCENDING -> natural
+        EpisodeOrder.DESCENDING -> natural.sortedByDescending { it.episode }
+        EpisodeOrder.RATING -> if (canRate) natural.sortedByDescending { score(it)?.headline } else natural
+    }
+}
+
+internal data class EpisodeRange(val first: Int, val last: Int, val target: Episode)
+
+/** Construct only when the finder opens. Hidden metadata never enters the text index. */
+internal class EpisodeFinderIndex(navigation: EpisodeNavigation) {
+    private val counts = navigation.all.groupingBy { it.id }.eachCount()
+    private fun unique(row: Episode) = row.id.isNotBlank() && counts[row.id] == 1
+    private val all = navigation.all.filter(::unique)
+    private val season = navigation.natural.filter(::unique)
+    private val searchable = season.filter(navigation::visible).associate { row ->
+        row.id to (fold(row.title) + "\n" + fold(row.overview.orEmpty()))
+    }
+    val ranges: List<EpisodeRange> = if (season.size <= 100) emptyList() else {
+        val end = season.last().episode.toLong()
+        season.asSequence().filter { it.hasExplicitEpisode && it.episode > 0 }
+            .distinctBy { (it.episode - 1) / 100 }
+            .map { row ->
+                val start = (row.episode - 1) / 100 * 100 + 1
+                EpisodeRange(start, minOf(start + 99L, end).toInt(), row)
+            }.toList()
+    }
+
+    fun find(query: String): List<Episode> {
+        val text = fold(query.trim())
+        if (text.isEmpty()) return season
+        val address = standard.matchEntire(text) ?: compact.matchEntire(text)
+        if (address != null) {
+            val s = address.groupValues[1].toIntOrNull() ?: return emptyList()
+            val e = address.groupValues[2].toIntOrNull() ?: return emptyList()
+            return all.filter { it.hasExplicitSeason && it.hasExplicitEpisode && it.season == s && it.episode == e }
+        }
+        if (text.startsWith('#')) {
+            val e = text.drop(1).trim().toIntOrNull()?.takeIf { it >= 0 } ?: return emptyList()
+            return season.filter { it.hasExplicitEpisode && it.episode == e }
+        }
+        val number = text.toIntOrNull()?.takeIf { it >= 0 }
+        val matches = season.filter {
+            (number != null && it.hasExplicitEpisode && (it.episode == number || text in it.episode.toString())) ||
+                searchable[it.id]?.contains(text) == true
+        }
+        return if (number == null) matches else matches.sortedByDescending { it.hasExplicitEpisode && it.episode == number }
+    }
+
+    private companion object {
+        val standard = Regex("""s\s*([0-9]+)\s*e\s*([0-9]+)""")
+        val compact = Regex("""([0-9]+)\s*x\s*([0-9]+)""")
+        val marks = Regex("""\p{M}+""")
+        fun fold(value: String) = Normalizer.normalize(value.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+            .replace(marks, "")
+    }
+}
+
+/** A retained click from an old dialog must not navigate a new visit, even after switching back. */
+internal class EpisodeVisit(
+    private val viewer: Any?, private val path: Any, private val title: String, private val season: Int,
+) {
+    private var mounted = true
+    fun retire() { mounted = false }
+    fun current(viewer: Any?, path: Any, title: String, season: Int) =
+        mounted && this.viewer === viewer && this.path === path && this.title == title && this.season == season
+}

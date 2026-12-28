@@ -9,7 +9,13 @@ import com.vortx.android.person.TMDBPersonClient
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.res.stringResource
+import com.vortx.android.R
 import androidx.compose.runtime.getValue
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Spacer
@@ -26,6 +32,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -64,9 +71,24 @@ import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.viewmodel.PersonViewModel
+import com.vortx.android.ui.components.EpisodeNavigation
+import com.vortx.android.ui.components.EpisodeNavigationControls
+import com.vortx.android.ui.components.EpisodeOrder
+import com.vortx.android.ui.components.EpisodeVisit
 import com.vortx.android.ui.components.episodeRailTargetIndex
 import com.vortx.android.ui.components.episodeGridPageStart
 import kotlinx.coroutines.yield
+
+internal data class TvSeasonPosterTarget(val scrollTo: Int?, val usePoster: Boolean)
+
+internal fun tvSeasonPosterTarget(seasons: List<Int>, selected: Int, visibleKeys: List<Any>): TvSeasonPosterTarget {
+    val index = seasons.indexOf(selected)
+    return when {
+        seasons.size <= 1 || index < 0 -> TvSeasonPosterTarget(null, false)
+        selected in visibleKeys -> TvSeasonPosterTarget(null, true)
+        else -> TvSeasonPosterTarget(index, false)
+    }
+}
 
 /// The 10-foot season picker + episode browser for the TV Detail page, the couch analogue of the phone
 /// `DetailScreen`'s `SeasonSelector` + `EpisodeRow` list and the mirror of Apple `app/SourcesTV/DetailView`.
@@ -82,8 +104,11 @@ import kotlinx.coroutines.yield
 /// overlay-profile-via-local-overlay split is enforced by the engine repository; this UI
 /// never touches history directly, so an overlay profile can never mutate the account library from the couch.
 @Composable
-fun TvSeasonEpisodeSection(
+internal fun TvSeasonEpisodeSection(
     detail: MetaDetail,
+    visit: EpisodeVisit,
+    visitCurrent: () -> Boolean,
+    onJumpEpisode: (Episode) -> Unit,
     spoilerSafe: Boolean,
     revealedEpisodeIds: Set<String>,
     onRevealEpisode: (String) -> Unit,
@@ -102,27 +127,54 @@ fun TvSeasonEpisodeSection(
         detail.videos.map { it.season }.distinct().sorted()
     }
     val activeSeason = selectedSeason ?: seasons.firstOrNull() ?: detail.videos.firstOrNull()?.season ?: 1
-    val episodes = remember(detail.videos, activeSeason) {
-        detail.videos.filter { it.season == activeSeason }.sortedBy { it.episode }
+    val episodeScores by key(detail.id, activeSeason) {
+        produceState<Map<Int, EpisodeScores>>(emptyMap()) {
+            value = VortXRatingsClient.episodes(detail.id, activeSeason) ?: emptyMap()
+        }
     }
-    val seasonFocus = remember(activeSeason) { FocusRequester() }
-    val episodeFocusRequesters = remember(episodes.map { it.id }) {
-        episodes.map { FocusRequester() }
+    val navigation = remember(visit, detail.videos, spoilerSafe, detail.watchedVideoIds, revealedEpisodeIds, episodeScores) {
+        EpisodeNavigation(detail.videos, activeSeason, spoilerSafe, detail.watchedVideoIds, revealedEpisodeIds, episodeScores)
     }
+    var order by remember(visit) { mutableStateOf(EpisodeOrder.ASCENDING) }
+    val visibleOrder = if (order == EpisodeOrder.RATING && !navigation.canRate) EpisodeOrder.ASCENDING else order
+    val episodes = remember(navigation, visibleOrder) { navigation.ordered(visibleOrder) }
+    val posterFocus = remember(visit) { FocusRequester() }
+    val seasonActionFocus = remember(visit) { FocusRequester() }
+    val posterRow = rememberLazyListState()
+    val posterTarget by remember(posterRow, seasons, activeSeason) {
+        derivedStateOf {
+            tvSeasonPosterTarget(seasons, activeSeason, posterRow.layoutInfo.visibleItemsInfo.map { it.key })
+        }
+    }
+    // An address jump can skip dozens of unmounted posters. Only the jump moves the strip.
+    // If the viewer later scrolls it away, Up must still have a mounted destination.
+    LaunchedEffect(visit, seasons, focusRestoreRevision) {
+        posterTarget.scrollTo?.let { posterRow.scrollToItem(it) }
+    }
+    val seasonFocus = if (posterTarget.usePoster) posterFocus else seasonActionFocus
+    val episodeFocusRequesters = remember(visit) { List(TV_EPISODE_PAGE) { FocusRequester() } }
     val seasonPosters by produceState(emptyMap<Int, String>(), detail.id) {
         value = runCatching { TMDBPersonClient.seasonPosters(detail.id) }.getOrDefault(emptyMap())
     }
     // The season as a grid, one page of rows at a time: the page holding the current episode first, and
     // Previous / Next step a page. Only one page of cards is ever built, so a long season stays light.
-    var pageStart by remember(activeSeason) { mutableIntStateOf(0) }
-    LaunchedEffect(focusRestoreEpisodeId, focusRestoreRevision, selectedEpisodeId, episodes) {
-        val index = episodeRailTargetIndex(episodes.map { it.id }, focusRestoreEpisodeId ?: selectedEpisodeId)
-            ?: episodeRailTargetIndex(episodes.map { it.id }, selectedEpisodeId) ?: return@LaunchedEffect
-        pageStart = episodeGridPageStart(index, TV_EPISODE_PAGE)
-        yield()
-        runCatching { episodeFocusRequesters[index].requestFocus() }
+    var pageStart by remember(visit) { mutableIntStateOf(0) }
+    var orderTarget by remember(visit, focusRestoreEpisodeId, focusRestoreRevision, selectedEpisodeId) {
+        mutableStateOf<String?>(null)
     }
-    val page = episodes.drop(pageStart).take(TV_EPISODE_PAGE)
+    LaunchedEffect(visit, orderTarget, focusRestoreEpisodeId, focusRestoreRevision, selectedEpisodeId, episodes) {
+        val ids = episodes.map { it.id }
+        val index = episodeRailTargetIndex(ids, orderTarget ?: focusRestoreEpisodeId ?: selectedEpisodeId)
+            ?: episodeRailTargetIndex(ids, selectedEpisodeId) ?: return@LaunchedEffect
+        pageStart = episodeGridPageStart(index, TV_EPISODE_PAGE)
+        withFrameNanos { }
+        yield()
+        if (index in pageStart until pageStart + TV_EPISODE_PAGE) {
+            runCatching { episodeFocusRequesters[index - pageStart].requestFocus() }
+        }
+    }
+    val start = pageStart.coerceAtMost(episodeGridPageStart(episodes.lastIndex, TV_EPISODE_PAGE))
+    val page = episodes.subList(start, minOf(start + TV_EPISODE_PAGE, episodes.size))
     val seasonAllWatched = episodes.isNotEmpty() && episodes.all { it.id in detail.watchedVideoIds }
 
     Column(
@@ -139,6 +191,7 @@ fun TvSeasonEpisodeSection(
 
         if (seasons.size > 1) {
             LazyRow(
+                state = posterRow,
                 contentPadding = PaddingValues(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.xs),
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
             ) {
@@ -151,7 +204,7 @@ fun TvSeasonEpisodeSection(
                         selected = season == activeSeason,
                         complete = inSeason.isNotEmpty() && inSeason.all { it.id in detail.watchedVideoIds },
                         onClick = { onSelectSeason(season) },
-                        modifier = if (season == activeSeason) Modifier.focusRequester(seasonFocus) else Modifier,
+                        modifier = if (season == activeSeason) Modifier.focusRequester(posterFocus) else Modifier,
                     )
                 }
             }
@@ -167,36 +220,40 @@ fun TvSeasonEpisodeSection(
                     label = if (seasonAllWatched) "Mark season unwatched" else "Mark season watched",
                     selected = false,
                     onClick = { onMarkSeasonWatched(activeSeason, !seasonAllWatched) },
-                    modifier = if (seasons.size <= 1) Modifier.focusRequester(seasonFocus) else Modifier,
+                    modifier = Modifier.focusRequester(seasonActionFocus),
                 )
-                episodes.firstNotNullOfOrNull { downloadedEpisode(downloads, it) }?.let { record ->
+                navigation.natural.firstNotNullOfOrNull { downloadedEpisode(downloads, it) }?.let { record ->
                     TvFilterChip("Play Downloaded Season", false, onClick = { playDownloaded(record) })
                 }
             }
         }
 
+        EpisodeNavigationControls(
+            navigation, visit, visibleOrder, tv = true, isCurrent = visitCurrent,
+            onOrder = { choice ->
+                order = choice
+                orderTarget = navigation.ordered(choice).firstOrNull()?.id
+            },
+            onJump = onJumpEpisode,
+            modifier = Modifier.padding(horizontal = TvDimens.edge),
+        )
         if (episodes.size > TV_EPISODE_PAGE) {
             Row(
                 modifier = Modifier.padding(horizontal = TvDimens.edge),
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TvFilterChip("Previous episodes", false, enabled = pageStart > 0, onClick = {
-                    pageStart = (pageStart - TV_EPISODE_PAGE).coerceAtLeast(0)
+                TvFilterChip("Previous episodes", false, enabled = start > 0, onClick = {
+                    pageStart = (start - TV_EPISODE_PAGE).coerceAtLeast(0)
                 })
-                TvFilterChip("Next episodes", false, enabled = pageStart + TV_EPISODE_PAGE < episodes.size, onClick = {
-                    pageStart += TV_EPISODE_PAGE
+                TvFilterChip("Next episodes", false, enabled = start + TV_EPISODE_PAGE < episodes.size, onClick = {
+                    pageStart = start + TV_EPISODE_PAGE
                 })
                 Text(
-                    text = "Episodes ${pageStart + 1}–${pageStart + page.size} of ${episodes.size}",
+                    text = "Episodes ${start + 1}–${start + page.size} of ${episodes.size}",
                     style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                 )
             }
-        }
-        // Per-episode scores (IMDb, TMDB, Trakt) for the season on screen, from the VortX ratings service.
-        val episodeScores by produceState<Map<Int, EpisodeScores>>(emptyMap(), detail.id, activeSeason) {
-            value = emptyMap()
-            value = VortXRatingsClient.episodes(detail.id, activeSeason) ?: emptyMap()
         }
         Column(
             modifier = Modifier.padding(horizontal = TvDimens.edge),
@@ -204,13 +261,14 @@ fun TvSeasonEpisodeSection(
         ) {
             page.chunked(TV_EPISODE_COLUMNS).forEachIndexed { rowIndex, row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md)) {
-                    row.forEach { episode ->
-                        val index = pageStart + page.indexOf(episode)
+                    row.forEachIndexed { column, episode ->
+                        val index = rowIndex * TV_EPISODE_COLUMNS + column
                         val watched = episode.id in detail.watchedVideoIds
                         val preview = TvEpisodePreview(episode, spoilerSafe, watched, episode.id in revealedEpisodeIds)
                         TvEpisodeCard(
                             episode = preview.visible,
                             veiled = preview.veiled,
+                            titleHidden = preview.titleHidden,
                             watched = watched,
                             isCurrent = episode.id == selectedEpisodeId,
                             onSelect = { preview.select(onRevealEpisode, onSelectEpisode) },
@@ -221,7 +279,7 @@ fun TvSeasonEpisodeSection(
                             // keep native grid navigation.
                             upFocusRequester = if (rowIndex == 0) seasonFocus else FocusRequester.Default,
                             modifier = Modifier.weight(1f),
-                            scores = episodeScores[episode.episode]?.ratings,
+                            scores = navigation.score(episode)?.ratings,
                         )
                     }
                     repeat(TV_EPISODE_COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
@@ -322,7 +380,8 @@ private fun TvSeasonPosterTile(
 
 // Remove both fields before the card can request an image or expose a summary to TalkBack.
 internal class TvEpisodePreview(episode: Episode, spoilerSafe: Boolean, watched: Boolean, revealed: Boolean) {
-    val veiled = spoilerVeiled(spoilerSafe, watched, revealed) &&
+    val titleHidden = spoilerVeiled(spoilerSafe, watched, revealed)
+    val veiled = titleHidden &&
         (!episode.thumbnail.isNullOrBlank() || !episode.overview.isNullOrBlank())
     val visible = if (veiled) episode.copy(thumbnail = null, overview = null) else episode
 
@@ -340,6 +399,7 @@ internal class TvEpisodePreview(episode: Episode, spoilerSafe: Boolean, watched:
 private fun TvEpisodeCard(
     episode: Episode,
     veiled: Boolean,
+    titleHidden: Boolean,
     watched: Boolean,
     isCurrent: Boolean,
     onSelect: () -> Unit,
@@ -441,7 +501,7 @@ private fun TvEpisodeCard(
                         style = VortXTheme.type.label.copy(color = colors.textPrimary),
                     )
                     Text(
-                        text = episode.title,
+                        text = if (titleHidden) stringResource(R.string.episode_find_hidden) else episode.title,
                         style = VortXTheme.type.body.copy(fontWeight = FontWeight.SemiBold),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

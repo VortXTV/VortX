@@ -222,3 +222,36 @@ test("controller Back cancels badge edits and then closes preferences before lea
   assert.equal(browser.controllerNavigate("back"), true);
   assert.deepEqual(state.calls, ["navigate:home"]);
 });
+
+test("a TV search clears before leaving Detail and a held OK cannot open the newly focused episode", async () => {
+  const { keydown } = await import("./fixtures/fakeDom.mjs");
+  reset({ route: "detail" });
+  const detail = document.getElementById("detail-host");
+  detail.classList.add("active");
+  detail.innerHTML = '<div class="episodes-section"><input class="episode-query" type="text"><button class="episode-clear">Clear</button><button class="episode" data-action="open-episode">S1E9</button></div>';
+  const field = detail.querySelector("input"), clear = detail.querySelector(".episode-clear");
+  const row = detail.querySelector(".episode");
+  row.addEventListener("click", () => state.calls.push("play"));
+  clear.addEventListener("click", () => { clear.hidden = true; field.value = ""; field.focus(); });
+  globalThis.window.webOS = {};
+  try {
+    const tv = await import("./tvnav.ts?tv=1");
+    tv.initTvPlatform();
+    field.value = "9";
+    field.focus();
+    const composing = keydown("ArrowDown", { isComposing: true });
+    field.dispatchEvent(composing);
+    assert.equal(composing.defaultPrevented, false);
+    assert.equal(document.activeElement, field);
+    row.focus();
+    row.dispatchEvent(keydown("Enter", { repeat: true }));
+    assert.deepEqual(state.calls, []);
+    row.dispatchEvent(keydown("Unidentified", { keyCode: 461 }));
+    assert.equal(document.activeElement, field);
+    assert.equal(field.value, "");
+    field.dispatchEvent(keydown("Unidentified", { keyCode: 461, repeat: true }));
+    assert.deepEqual(state.calls, []);
+    field.dispatchEvent(keydown("Unidentified", { keyCode: 10009 }));
+    assert.deepEqual(state.calls, ["navigate:home"]);
+  } finally { delete globalThis.window.webOS; }
+});

@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,7 +42,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.ui.components.EpisodeFinderDialog
+import com.vortx.android.ui.components.admits
+import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.catalog.AddonSimilarClient
 import com.vortx.android.catalog.CollectionClient
 import com.vortx.android.catalog.FilmWatchOrders
@@ -289,9 +295,11 @@ internal fun PlayerBrowserSheet(
     }
     val order = saved?.takeIf { it.current() }
     val visible = remember(extras, order, detail.poster) { order?.overlay(extras, detail.poster) ?: extras }
-    PlayerBrowseDrawer(
-        detail, index, visible, posters, key, protect, tv, accent, ::current, onEpisode, onTitle, dismiss, order,
-    )
+    androidx.compose.runtime.key(original, owner, detail.id, playable) {
+        PlayerBrowseDrawer(
+            detail, index, visible, posters, key, protect, tv, accent, ::current, onEpisode, onTitle, dismiss, order,
+        )
+    }
 }
 
 @Composable
@@ -315,14 +323,18 @@ internal fun PlayerBrowseDrawer(
     val latestTitle by rememberUpdatedState(onTitle)
     val latestEpisode by rememberUpdatedState(onEpisode)
     val active by rememberUpdatedState(current)
-    val rows = remember(index, extras) {
-        PlayerBrowseRows(index, extras.collection?.parts.orEmpty(), extras.related, extras.collection?.currentPartId)
+    val rows = remember(index, extras, tv) {
+        PlayerBrowseRows(index, extras.collection?.parts.orEmpty(), extras.related, extras.collection?.currentPartId,
+            includeFinder = tv)
     }
-    var deliberate by remember { mutableStateOf<BrowseFocus?>(null) }
+    val path = remember(detail.id, index.current) { Any() }
+    var deliberate by remember(path) { mutableStateOf<BrowseFocus?>(null) }
     val focus = deliberate?.takeIf(rows::contains) ?: if (tv) rows.initial() else null
-    var lastEpisode by remember { mutableStateOf<String?>(null) }
+    var lastEpisode by remember(path) { mutableStateOf<String?>(null) }
     val activeId = lastEpisode?.takeIf(index.byId::containsKey) ?: index.episodes.getOrNull(index.anchor)?.id
     val season = index.byId[activeId]?.season
+    val visit = rememberEpisodeVisit(path, detail.id, season ?: -1)
+    var findIn by remember(visit) { mutableStateOf<Int?>(null) }
     val ratings = remember(key) { mutableStateMapOf<Int, Map<Int, EpisodeScores>>() }
     LaunchedEffect(key, season) {
         if (key != null && season != null && season !in ratings) {
@@ -342,20 +354,34 @@ internal fun PlayerBrowseDrawer(
         if (next?.row == BrowseRow.EPISODES) lastEpisode = next.id
         deliberate = next
     }
+    fun showFinder() {
+        if (season == null || !active() || pendingTitle != null || index.episodes.size <= 1 ||
+            !visit.admits(path, detail.id, season)) return
+        // A touch drag can leave the previously focused season entirely off screen.
+        val visible = episodeScroll.layoutInfo.visibleItemsInfo
+        findIn = if (tv || visible.any { it.key == activeId }) season
+            else visible.firstOrNull { it.offset >= 0 }?.let { index.episodes.getOrNull(it.index)?.season } ?: season
+    }
+    fun jumpTo(episode: Episode) {
+        if (season == null || !active() || pendingTitle != null || !visit.admits(path, detail.id, season)) return
+        val i = index.episodes.indexOfFirst { it.id == episode.id }
+        if (i < 0 || index.episodes[i] !== episode) return
+        lastEpisode = episode.id
+        focusOn(if (tv) BrowseFocus(BrowseRow.EPISODES, episode.id) else null)
+        vertical.requestScrollToItem(0)
+        episodeScroll.requestScrollToItem(i)
+    }
     fun pick(card: BrowseFocus) {
-        if (!active() || !rows.contains(card) || pendingTitle != null) return
+        if (!active() || !rows.contains(card) || pendingTitle != null || findIn != null) return
         when (card.row) {
             BrowseRow.SEASONS -> {
                 val i = index.seasonStart(card.id.toIntOrNull() ?: return)
                 val episode = index.episodes.getOrNull(i) ?: return
-                lastEpisode = episode.id
-                focusOn(if (tv) BrowseFocus(BrowseRow.EPISODES, episode.id) else null)
-                scope.launch {
-                    vertical.scrollToItem(0)
-                    episodeScroll.scrollToItem(i)
-                }
+                jumpTo(episode)
             }
+            BrowseRow.FINDER -> showFinder()
             BrowseRow.EPISODES -> {
+                if (!visit.admits(path, detail.id, season ?: -1)) return
                 val episode = index.byId[card.id] ?: return
                 if (index.concealed(card.id, detail.watchedVideoIds, protect, focus)) {
                     focusOn(card)
@@ -396,7 +422,14 @@ internal fun PlayerBrowseDrawer(
     }
     if (missing && detail.type != MediaType.MOVIE) return
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        LaunchedEffect(tv) { if (tv) remote.requestFocus() }
+        val finderSeason = findIn
+        if (finderSeason != null) {
+            val navigation = remember(index, finderSeason, detail.watchedVideoIds, protect) {
+                index.navigation(finderSeason, detail.watchedVideoIds, protect)
+            }
+            EpisodeFinderDialog(navigation, tv, onJump = ::jumpTo, dismiss = { findIn = null })
+        }
+        LaunchedEffect(tv, finderSeason) { if (tv && finderSeason == null) remote.requestFocus() }
         LaunchedEffect(focus?.row, rows.rows) {
             if (tv && focus != null) {
                 val i = rows.rows.indexOf(focus.row)
@@ -407,8 +440,16 @@ internal fun PlayerBrowseDrawer(
             if (!tv && (vertical.isScrollInProgress || episodeScroll.isScrollInProgress)) focusOn(null)
         }
         Box(Modifier.fillMaxSize().focusRequester(remote).onPreviewKeyEvent { event ->
-            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-            if (event.key == Key.Escape) { dismiss(); return@onPreviewKeyEvent true }
+            if (event.type != KeyEventType.KeyDown || findIn != null) return@onPreviewKeyEvent false
+            if (event.key == Key.Search && event.nativeKeyEvent.hasNoModifiers() && index.episodes.size > 1) {
+                if (event.nativeKeyEvent.repeatCount == 0) showFinder()
+                return@onPreviewKeyEvent true
+            }
+            if (event.key == Key.Escape) {
+                // A held key can follow focus back from the nested episode finder.
+                if (event.nativeKeyEvent.repeatCount == 0) dismiss()
+                return@onPreviewKeyEvent true
+            }
             if (!tv) return@onPreviewKeyEvent false
             val keyEvent = event.nativeKeyEvent
             if (!keyEvent.hasNoModifiers()) return@onPreviewKeyEvent false
@@ -445,10 +486,27 @@ internal fun PlayerBrowseDrawer(
                 if (pendingTitle != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = accent)
                 LazyColumn(state = vertical, contentPadding = PaddingValues(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                    items(rows.rows, key = { it.name }) { row ->
+                    items(rows.rows, key = { it.name }) rowItem@{ row ->
                         val ids = rows.ids(row)
-                        val horizontal = if (row == BrowseRow.EPISODES) episodeScroll else rememberLazyListState()
                         val chosen = focus?.takeIf { it.row == row }
+                        val heading = when (row) {
+                            BrowseRow.EPISODES -> "Episodes"
+                            BrowseRow.SEASONS -> "Seasons"
+                            BrowseRow.FINDER -> {
+                                TextButton(
+                                    onClick = { pick(BrowseFocus(row, ids.first())) },
+                                    modifier = Modifier.padding(start = 18.dp).focusProperties { canFocus = false }
+                                        .then(if (chosen != null) Modifier.border(2.dp, Color.White, RoundedCornerShape(8.dp)) else Modifier),
+                                ) {
+                                    Icon(Icons.Default.Search, null, tint = Color.White)
+                                    Text(stringResource(R.string.episode_find), Modifier.padding(start = 8.dp), color = Color.White)
+                                }
+                                return@rowItem
+                            }
+                            BrowseRow.COLLECTION -> extras.collectionHeading
+                            BrowseRow.RELATED -> "More like this"
+                        }
+                        val horizontal = if (row == BrowseRow.EPISODES) episodeScroll else rememberLazyListState()
                         val anchor = index.anchor
                         LaunchedEffect(chosen, anchor, ids) {
                             val i = if (tv && chosen != null) ids.indexOf(chosen.id)
@@ -462,14 +520,16 @@ internal fun PlayerBrowseDrawer(
                                 if (!inView) horizontal.scrollToItem(i)
                             }
                         }
-                        val heading = when (row) {
-                            BrowseRow.EPISODES -> "Episodes"
-                            BrowseRow.SEASONS -> "Seasons"
-                            BrowseRow.COLLECTION -> extras.collectionHeading
-                            BrowseRow.RELATED -> "More like this"
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(heading, Modifier.padding(start = 18.dp, bottom = 8.dp), color = Color.White,
+                                fontSize = if (tv) 18.sp else 16.sp, fontWeight = FontWeight.SemiBold)
+                            if (!tv && row == BrowseRow.EPISODES && ids.size > 1) {
+                                TextButton(onClick = ::showFinder, modifier = Modifier.padding(start = 8.dp)) {
+                                    Icon(Icons.Default.Search, null, tint = Color.White)
+                                    Text(stringResource(R.string.episode_find), Modifier.padding(start = 6.dp), color = Color.White)
+                                }
+                            }
                         }
-                        Text(heading, Modifier.padding(start = 18.dp, bottom = 8.dp), color = Color.White,
-                            fontSize = if (tv) 18.sp else 16.sp, fontWeight = FontWeight.SemiBold)
                         // Keep the previous card outside the viewport when Next is at the leading edge.
                         LazyRow(modifier = Modifier.padding(start = 18.dp), state = horizontal,
                             contentPadding = PaddingValues(end = 18.dp),
@@ -477,13 +537,13 @@ internal fun PlayerBrowseDrawer(
                             items(ids, key = { it }) { id ->
                                 val cell = BrowseFocus(row, id)
                                 val ep = if (row == BrowseRow.EPISODES) index.byId[id] else null
-                                val hidden = ep != null && index.concealed(id, detail.watchedVideoIds, protect, focus)
+                                val hidden = ep != null && index.concealed(id, detail.watchedVideoIds, protect, focus.takeIf { finderSeason == null })
                                 val item = when (row) {
                                     BrowseRow.COLLECTION -> extras.collection?.parts?.firstOrNull { it.id == id }
                                     BrowseRow.RELATED -> extras.related.firstOrNull { it.id == id }
                                     else -> null
                                 }
-                                val score = ep?.let { ratings[it.season]?.get(it.episode)?.headline }
+                                val score = ep?.takeUnless { hidden }?.let { ratings[it.season]?.get(it.episode)?.headline }
                                     ?.takeIf { it.isFinite() && it > 0 && it <= 10 }
                                 val art = when {
                                     ep != null -> if (hidden) detail.poster else ep.thumbnail ?: detail.poster

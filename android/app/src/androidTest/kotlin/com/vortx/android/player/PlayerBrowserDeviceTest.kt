@@ -149,6 +149,56 @@ class PlayerBrowserDeviceTest {
         compose.runOnIdle { assertTrue(closing); assertNull(played) }
     }
 
+    @Test fun finderJumpsWithoutPlayingOrExposingHiddenTextOnTouch() {
+        mount()
+        compose.onNodeWithText("Find episode").assertIsDisplayed().performClick()
+        val field = compose.onNode(hasSetTextAction())
+        field.performTextInput("twist")
+        compose.waitUntil(5000) {
+            compose.onAllNodesWithText("No matching episodes", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("Clear episode search").performClick()
+        field.performTextInput("S03E008")
+        val target = compose.onNodeWithText("S3 E8 · Preview hidden")
+        target.assertIsDisplayed().performClick()
+        compose.onNodeWithText("S3 E8").assertIsDisplayed()
+        compose.onNodeWithText("Preview 28 has five words…").assertDoesNotExist()
+        compose.runOnIdle { assertNull(played); assertFalse(closing) }
+        compose.onNodeWithText("S3 E8").performClick()
+        compose.onNodeWithText("Preview 28 has five words…").assertIsDisplayed()
+        compose.onNodeWithText("S3 E8").performClick()
+        compose.runOnIdle { assertEquals("item-28", played) }
+    }
+
+    @Test fun remoteFinderEscapeRestoresTheDrawerAndAStalePickCannotPlay() {
+        mount(tv = true)
+        press(Key.DirectionDown)
+        press(Key.DirectionDown)
+        compose.onNodeWithText("Find episode").assertIsDisplayed()
+        press(Key.DirectionCenter)
+        compose.onNode(hasSetTextAction()).performKeyInput { pressKey(Key.Escape) }
+        compose.onNode(hasSetTextAction()).assertDoesNotExist()
+        compose.runOnIdle { assertNull(played); assertFalse(closing) }
+        press(Key.DirectionCenter)
+        compose.onNode(hasSetTextAction()).performTextInput("#8")
+        compose.waitUntil(5000) {
+            compose.onAllNodesWithText("S2 E8 · Preview hidden").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.runOnIdle { admitted = false }
+        compose.onNodeWithText("S2 E8 · Preview hidden").performClick()
+        compose.runOnIdle { assertNull(played); assertFalse(closing) }
+    }
+
+    @Test fun draggingAfterRevealDoesNotRevealTheNewLeadingEpisode() {
+        mount()
+        compose.onNodeWithText("S2 E1").performClick()
+        compose.onNodeWithText("Preview 11 has five words…").assertIsDisplayed()
+        compose.onNodeWithText("S2 E1").performTouchInput { swipeLeft() }
+        compose.waitForIdle()
+        compose.onAllNodesWithText("has five words", substring = true).assertCountEquals(0)
+        compose.runOnIdle { assertNull(played) }
+    }
+
     @Test fun staleOwnerCannotPlayOrOpenRelatedTitle() {
         mount(tv = true)
         admitted = false
@@ -156,6 +206,8 @@ class PlayerBrowserDeviceTest {
         assertNull(played)
         press(Key.DirectionDown)
         press(Key.DirectionDown)
+        press(Key.DirectionDown)
+        compose.onNodeWithText(similar.name).assertIsDisplayed()
         press(Key.DirectionCenter)
         compose.runOnIdle { assertNull(opened); assertFalse(closing) }
     }

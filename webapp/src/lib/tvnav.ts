@@ -231,6 +231,8 @@ function back(canExit = true): boolean {
   if (previewBack) { previewBack.click(); return true; }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
+    const clear = detail.querySelector<HTMLButtonElement>(".episode-clear:not([hidden])");
+    if (clear) { clear.click(); return true; }
     navigate({ name: "home" });
     return true;
   }
@@ -279,6 +281,7 @@ function exitApp(): void {
 function onKeydown(e: KeyboardEvent): void {
   if (!active) return;
   const editing = isTextInput(document.activeElement);
+  if (editing && document.activeElement?.classList.contains("episode-query") && (e.isComposing || e.keyCode === 229)) return;
 
   // BACK first, on every surface (including over the player).
   if (

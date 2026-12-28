@@ -2295,7 +2295,12 @@ struct CoreSeasonedEpisodes: View {
     // `videos`; episodes additionally on `season`.
     @State private var seasons: [Int] = []
     @State private var episodes: [CoreVideo] = []
-    @State private var newestFirst = false
+    @State private var selectedEpisodes: [CoreVideo] = []
+    @State private var episodeNavigation = EpisodeNavigator()
+    @State private var episodeNavigationLifetime = UUID()
+    @State private var finderFocusRequest = 0
+    @State private var episodeSections: [EpisodeNavigator.Section] = []
+    @State private var canRankEpisodes = false
     @State private var lastFocusedEpisode: String?
     @FocusState private var orderFocused: Bool
     @State private var episodeIDs: [String] = []
@@ -2303,7 +2308,7 @@ struct CoreSeasonedEpisodes: View {
     /// TMDB season poster art for the season selector, keyed by season number (0 = Specials).
     @State private var seasonPosters: [Int: String] = [:]
     /// TMDB ratings for the season on screen (episode number to rating) and its Top rated episodes.
-    private struct EpisodeRatingsState: Equatable { var season: Int? = nil; var byEpisode: [Int: EpisodeScores] = [:]; var top: Set<Int> = [] }
+    private struct EpisodeRatingsState: Equatable { var title: String? = nil; var season: Int? = nil; var byEpisode: [Int: EpisodeScores] = [:]; var top: Set<Int> = [] }
     @State private var episodeRatings = EpisodeRatingsState()
     /// The episode grid's column count; the first row owns the Up escape to the season posters.
     static let episodeColumns = 4
@@ -2420,42 +2425,87 @@ struct CoreSeasonedEpisodes: View {
     }
 
     private func reverseEpisodeOrder() {
+        setEpisodeOrder(episodeNavigation.order == .ascending ? .descending : .ascending)
+    }
+
+    private func setEpisodeOrder(_ order: EpisodeNavigator.Order) {
         noteEpisodeInteraction()
-        newestFirst.toggle()
-        episodes.reverse()
+        episodeNavigation.order = order
+        refreshEpisodePage()
         if let id = lastFocusedEpisode, episodes.lazy.filter({ $0.id == id }).prefix(2).count == 1 {
             requestEpisodeFocus(id)
         }
     }
 
     private func recomputeEpisodes() {
-        let ordered = playbackEpisodes.filter { ($0.season ?? 0) == season }
-        episodeIDs = ordered.map(\.id)
-        episodes = newestFirst ? Array(ordered.reversed()) : ordered
+        selectedEpisodes = playbackEpisodes.filter { ($0.season ?? 0) == season }
+        episodeIDs = selectedEpisodes.map(\.id)
         if let id = lastFocusedEpisode, !episodeIDs.contains(id) { lastFocusedEpisode = nil }
         let now = Date()
-        eligibleEpisodeIDs = Set(episodes.filter {
+        eligibleEpisodeIDs = Set(selectedEpisodes.filter {
             TVEpisodeInitialPositionPolicy.isEligible(releasedDate: $0.releasedDate, released: $0.released, asOf: now)
         }.map(\.id))
+        refreshEpisodePage()
+    }
+
+    private func refreshEpisodePage() {
+        let page = EpisodeDetailPage(navigation: episodeNavigation, selected: selectedEpisodes, available: videos,
+            season: season, spoilerSafe: spoilerSafe, watched: watched, ratings: episodeRatings.byEpisode,
+            ratingSeason: episodeRatings.season, ratingTitle: episodeRatings.title, title: meta.id)
+        episodes = page.episodes
+        episodeSections = page.sections
+        canRankEpisodes = page.canRank
+        if !page.canRank, episodeNavigation.order == .rating { episodeNavigation.order = .ascending }
+    }
+
+    private func retireEpisodeNavigation() {
+        episodeNavigationLifetime = UUID()
+        episodeNavigation = EpisodeNavigator()
+        pendingFocusEpisode = nil
+    }
+
+    private var episodeFinder: some View {
+        let owner = episodeScope, shown = season, lifetime = episodeNavigationLifetime
+        func current() -> Bool {
+            owner == episodeScope && shown == season && lifetime == episodeNavigationLifetime && presenter.request == nil
+        }
+        return EpisodeNavigationControls(navigation: episodeNavigation, sections: episodeSections,
+                                         focusRequest: finderFocusRequest, begin: { if current() { noteEpisodeInteraction() } }) { next in
+            guard current(), next != episodeNavigation else { return }
+            noteEpisodeInteraction()
+            episodeNavigation = next
+            refreshEpisodePage()
+        }
+        .id(lifetime)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             HStack {
                 RailHeader(eyebrow: "\(episodes.count) episode\(episodes.count == 1 ? "" : "s")", title: "Episodes")
-                if episodes.count > 1 {
+                if videos.count > 1 || episodeNavigation.filtered {
                     Spacer()
-                    Button(action: reverseEpisodeOrder) {
-                        Label(newestFirst ? "Newest first" : "Oldest first",
-                              systemImage: newestFirst ? "arrow.down" : "arrow.up")
+                    episodeFinder
+                    if selectedEpisodes.count > 1 {
+                        let descending = episodeNavigation.order == .descending
+                        Button(action: reverseEpisodeOrder) {
+                            Label(descending ? "Newest first" : "Oldest first",
+                                  systemImage: descending ? "arrow.down" : "arrow.up")
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: episodeNavigation.order != .rating))
+                        .accessibilityHint(episodeNavigation.order == .ascending ? "Show newest episodes first" : "Show oldest episodes first")
+                        .focused($orderFocused)
+                        if canRankEpisodes {
+                            Button { setEpisodeOrder(.rating) } label: {
+                                Label("Highest rated", systemImage: "star.fill")
+                            }
+                            .buttonStyle(ChipButtonStyle(selected: episodeNavigation.order == .rating))
+                        }
                     }
-                    .buttonStyle(ChipButtonStyle())
-                    .accessibilityHint(newestFirst ? "Show oldest episodes first" : "Show newest episodes first")
-                    .focused($orderFocused)
-                    .padding(.trailing, Theme.Space.screenEdge)
                 }
             }
             // A single season poster is at the opposite edge from the order chip.
+            .padding(.trailing, Theme.Space.screenEdge)
             .focusSection()
 
             // Always render the season chips, even for a single season: they are the
@@ -2527,6 +2577,11 @@ struct CoreSeasonedEpisodes: View {
                 ProgressView("Updating watched status…").font(Theme.Typography.label)
             } else if let error = manualWatchedAction.errorMessage {
                 Text(error).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
+
+            if episodes.isEmpty && episodeNavigation.filtered {
+                Text("No matching episodes").foregroundStyle(Theme.Palette.textSecondary)
+                    .padding(.horizontal, Theme.Space.screenEdge)
             }
 
             // LAZY, not eager (FAIL-260804-09): this was a plain `VStack`, so opening a large series' detail
@@ -2601,7 +2656,7 @@ struct CoreSeasonedEpisodes: View {
             let id = meta.id, shown = season
             let scores = await TMDBClient.seasonEpisodeScores(metaID: id, season: shown)
             guard !Task.isCancelled, meta.id == id, season == shown else { return }
-            episodeRatings = EpisodeRatingsState(season: shown, byEpisode: scores,
+            episodeRatings = EpisodeRatingsState(title: id, season: shown, byEpisode: scores,
                                                  top: TMDBClient.topRatedEpisodes(scores.compactMapValues(\.headline)))
         }
         .task(id: initialPositionRequest) {
@@ -2621,6 +2676,9 @@ struct CoreSeasonedEpisodes: View {
             lastFocusedEpisode = id
             if id != pendingFocusEpisode?.videoID { noteEpisodeInteraction() }
         }
+        .onChange(of: episodeRatings) { refreshEpisodePage() }
+        .onChange(of: watched) { refreshEpisodePage() }
+        .onChange(of: spoilerSafe) { refreshEpisodePage() }
         .onChange(of: orderFocused) {
             if orderFocused { noteEpisodeInteraction() }
         }
@@ -2630,15 +2688,15 @@ struct CoreSeasonedEpisodes: View {
         .onDisappear {
             focusInteractionGeneration &+= 1
             manualWatchedAction.cancel()
-            pendingFocusEpisode = nil
+            retireEpisodeNavigation()
             initialPosition.userInteracted(scope: episodeScope, season: season)
         }
         .onChange(of: episodeScope) {
             focusInteractionGeneration &+= 1
             manualWatchedAction.cancel()
-            pendingFocusEpisode = nil
+            focusedEpisode = nil
             lastFocusedEpisode = nil
-            newestFirst = false
+            retireEpisodeNavigation()
             didApplyInitial = false
             applyPreferredSeason()
         }
@@ -2666,6 +2724,7 @@ struct CoreSeasonedEpisodes: View {
             // it is a stopgap while episodes stream in, and locking on it would shut out a not-yet-loaded
             // Continue-Watching hint before it can land.
             lastFocusedEpisode = nil
+            retireEpisodeNavigation()
             if seasonClampPending { seasonClampPending = false }
             else { didApplyInitial = true }
             recomputeEpisodes()
@@ -2682,6 +2741,10 @@ struct CoreSeasonedEpisodes: View {
     /// launched. Guarded on the player being down (never steal focus from a live player; the dismissal
     /// trigger re-points the moment it closes) and on the engine naming a known episode.
     private func reanchorGridToEngineEpisode(preferPlaybackCloseReceipt: Bool) {
+        if preferPlaybackCloseReceipt, episodeNavigation.filtered {
+            retireEpisodeNavigation()
+            refreshEpisodePage()
+        }
         let committed = preferPlaybackCloseReceipt ? presenter.playbackCloseReceipt : nil
         let attempted = preferPlaybackCloseReceipt ? presenter.playbackCloseAttempt : nil
         guard presenter.request == nil,
@@ -2777,6 +2840,7 @@ struct CoreSeasonedEpisodes: View {
     }
 
     private func episodeRow(_ v: CoreVideo) -> some View {
+        let lifetime = episodeNavigationLifetime
         let isWatched = watched.contains(v.id)
         let progress = episodeProgress(v)
         return NavigationLink {
@@ -2792,9 +2856,9 @@ struct CoreSeasonedEpisodes: View {
             // The glass episode card (2026-10-15): the still, glass chips, the frosted panel below.
             let hidden = spoilerVeiled(v, isWatched: isWatched)
             let number = v.episode ?? 0
-            let rated = episodeRatings.season == (v.season ?? season)
+            let rated = !hidden && episodeRatings.title == meta.id && episodeRatings.season == (v.season ?? season)
             GlassEpisodeCard(
-                model: .init(number: number, title: episodeTitle(v),
+                model: .init(number: number, title: hidden ? "S\(v.season ?? season) · E\(number)" : episodeTitle(v),
                              overview: hidden ? nil : v.overview,
                              spoilerHint: hidden ? String(localized: "Focus to reveal") : nil,
                              runtime: meta.runtime, aired: EpisodeAirDate.short(v.released),
@@ -2818,6 +2882,14 @@ struct CoreSeasonedEpisodes: View {
                 markEpisodeWatched(v, isWatched: isWatched)
             }
             .disabled(manualWatchedAction.isRunning)
+            if !episodeSections.isEmpty {
+                Button("Find an episode") {
+                    guard lifetime == episodeNavigationLifetime, presenter.request == nil else { return }
+                    noteEpisodeInteraction()
+                    onSeasonPickerFocus?()
+                    finderFocusRequest &+= 1
+                }
+            }
         }
     }
 

@@ -52,6 +52,7 @@ const {
   clearProgress,
   completedEpisodeIds,
   cwPosition,
+  cwProgressForEpisodes,
   cwResumeId,
   setNativeAccountProjection,
   webProgressTombstones,
@@ -80,6 +81,35 @@ const clearCW = () => {
   }
   values.set("vortx.web.activeProfile.v1", "owner");
 };
+
+test("episode progress indexes the current viewer's newest exact positions once for a long series", t => {
+  clearCW();
+  const rows = Array.from({ length: 40 }, (_, i) => entry({ resumeId: "tt0903747:5:" + (i + 1), position: i, duration: 100 }));
+  rows.push(entry({ resumeId: "imdb:tt0903747:5:16", position: 45, duration: 100, updatedAt: 300 }));
+  const raw = JSON.stringify(rows);
+  values.set("vortx.web.cw.v1", raw);
+  const parse = JSON.parse;
+  let reads = 0;
+  t.mock.method(JSON, "parse", function (text, ...args) {
+    const parsed = parse(text, ...args);
+    if (text === raw) {
+      for (const row of parsed) {
+        const id = row.resumeId;
+        Object.defineProperty(row, "resumeId", { get() { reads++; return id; } });
+      }
+    }
+    return parsed;
+  });
+  const ids = Array.from({ length: 1_200 }, (_, i) => "tt0903747:5:" + (i + 1));
+  const result = cwProgressForEpisodes(ids);
+  assert.equal(result[15], .45);
+  assert.equal(result[16], .16);
+  assert.equal(result[1_199], 0);
+  assert.ok(reads <= rows.length * 6, "history must not be scanned again for every episode");
+  setActiveProfile("overlay");
+  assert.deepEqual(cwProgressForEpisodes([ids[15]]), [0]);
+  clearCW();
+});
 
 test("player previews use only the active profile's completed episode in this series", () => {
   clearCW();

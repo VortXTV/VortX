@@ -6,7 +6,10 @@ struct CoreVideo {
     var episode: Int?
     var released: String?
     var releasedDate: Date?
+    var title: String?
+    var overview: String?
 }
+struct EpisodeScores: Equatable { var headline: Double? }
 struct FixtureDetailTarget { var id: String; var type: String }
 struct FixtureMeta { var id: String; var type: String }
 struct FixtureMetaDetails { var meta: FixtureMeta? }
@@ -147,6 +150,21 @@ struct FixtureMetaDetails { var meta: FixtureMeta? }
         grid.reverseEpisodeOrder()
         expect(grid.episodes.map(\.id) == grid.episodeIDs && grid.pendingFocusEpisode?.videoID == "ep5",
                "oldest first restores order and returns to the same video")
+        grid.episodeRatings = .init(title: "show", season: 1, byEpisode: [
+            1: EpisodeScores(headline: 7), 2: EpisodeScores(headline: 9), 13: EpisodeScores(headline: 10)])
+        grid.setEpisodeOrder(.rating)
+        expect(grid.episodes.first?.id == "ep2" && grid.episodeIDs == season.map(\.id),
+               "rating sorts the presentation without ranking a concealed episode or altering natural order")
+        grid.episodeNavigation.search("2x1")
+        grid.refreshEpisodePage()
+        expect(grid.episodes.map(\.id) == ["second"] && grid.upNextEpisodeID == "ep6",
+               "an addressed second-season result keeps its true ID and leaves Up Next unchanged")
+        let lifetime = grid.episodeNavigationLifetime
+        grid.retireEpisodeNavigation()
+        grid.refreshEpisodePage()
+        expect(grid.episodeNavigationLifetime != lifetime && grid.pendingFocusEpisode == nil
+               && grid.episodes.map(\.id) == grid.episodeIDs,
+               "leaving the title retires outstanding requests and restores the natural season")
         grid.reverseEpisodeOrder()
         grid.videos = [CoreVideo(id: "b", season: 0, episode: 0), CoreVideo(id: "a", season: 0, episode: 0)]
         grid.season = 0

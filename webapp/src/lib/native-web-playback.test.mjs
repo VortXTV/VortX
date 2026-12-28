@@ -1990,12 +1990,14 @@ test("remote drawer seating keeps an unwatched episode covered until an intentio
     if (prior === this) return;
     prior?.onblur?.();
     focus.apply(this, args);
-    this.onfocus?.();
+    this.onfocus?.({ relatedTarget: prior });
   });
   f.player.querySelector("#pl-browse").click();
   const [, next, third] = f.player.querySelectorAll(".pb-episode");
   assert.equal(document.activeElement, next);
   assert.ok(next.querySelector(".pb-concealed"));
+  next.onfocus({ relatedTarget: null });
+  assert.ok(next.querySelector(".pb-concealed"), "a delayed window focus must not reveal the seat");
   third.focus();
   assert.equal(third.querySelector(".pb-concealed"), null);
   next.focus();
@@ -2026,4 +2028,159 @@ test("the native gamepad follows reordered Sources and Down still opens the epis
     assert.equal(document.activeElement.id, "pl-browse");
     assert.deepEqual(f.requests, ["tt9:1:1"]);
   } finally { localStorage.removeItem(key); }
+});
+
+test("native episode search seats the actual Next page and never dispatches lookups from typing or a stale card", async t => {
+  const f = await setup("#/detail/series/tt9");
+  f.metadata = { id:"tt9", type:"series", name:"Show", videos: [
+    ...Array.from({ length:1211 }, (_, i) => ({
+      id:"tt9:1:" + (i+1), season:1, episode:i+1, title:"Revelation " + (i+1),
+      rating:9.8, thumbnail:"https://art.invalid/story.jpg",
+      ...(i === 1000 ? { released:"2999-12-01" } : {}),
+    })),
+    { id:"other", season:2, episode:14, title:"Autre" },
+  ] };
+  await open("#/watch/series/tt9?s=1&e=1000");
+  await press();
+  const focus = FakeElement.prototype.focus;
+  t.mock.method(FakeElement.prototype, "focus", function (...args) {
+    const prior = document.activeElement;
+    if (prior === this) return;
+    prior?.onblur?.();
+    focus.apply(this, args);
+    this.onfocus?.({ relatedTarget: prior });
+  });
+  const find = selector => f.player.querySelector(selector);
+  const cards = () => f.player.querySelectorAll(".pb-episode");
+  const filter = text => {
+    const field = find(".episode-query");
+    field.focus();
+    field.value = text;
+    field.dispatchEvent(new FakeEvent("input", { bubbles:true }));
+    return field;
+  };
+  const opener = find("#pl-browse");
+  opener.click();
+  assert.equal(cards().length, 100);
+  assert.match(document.activeElement.textContent, /S1 E1002/);
+  assert.ok(document.activeElement.querySelector(".pb-concealed"));
+  assert.doesNotMatch(document.activeElement.innerHTML, /9\.8|story.jpg/);
+  const old = document.activeElement;
+  document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  assert.equal(document.activeElement.dataset.episodePage, "10");
+  document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  assert.equal(document.activeElement, find(".episode-query"));
+  const field = filter("revelation 1002");
+  assert.equal(cards().length, 0);
+  assert.match(find(".episode-status").textContent, /no matching episodes/i);
+  field.dispatchEvent(keydown("ArrowDown"));
+  assert.ok(document.activeElement === find(".episode-clear"), "a remote can clear a search with no results");
+  document.activeElement.click();
+  assert.ok(document.activeElement === field);
+  assert.equal(field.value, "");
+  for (const key of ["n", "k", " ", "ArrowRight", "Backspace"]) {
+    const event = keydown(key);
+    field.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false, key);
+  }
+  filter("S1E1001");
+  assert.equal(cards()[0].getAttribute("aria-disabled"), "true");
+  cards()[0].onclick(); cards()[0].onclick();
+  filter("s02e014");
+  assert.equal(cards().length, 1);
+  assert.match(cards()[0].textContent, /S2 E14/);
+  old.onclick(); old.onclick();
+  assert.deepEqual(f.requests, ["tt9:1:1000"]);
+  field.dispatchEvent(keydown("Escape"));
+  assert.equal(field.value, "");
+  assert.equal(cards().length, 100);
+  assert.ok(cards().some(card => /S1 E1002/.test(card.textContent)));
+  find('[data-episode-page="0"]').click();
+  assert.match(cards()[0].textContent, /S1 E1/);
+  filter("#14");
+  assert.match(cards()[0].textContent, /S1 E14/);
+  for (const key of ["ArrowLeft", "ArrowRight"]) {
+    const edit = keydown(key);
+    field.dispatchEvent(edit);
+    assert.equal(edit.defaultPrevented, false);
+    assert.ok(document.activeElement === field);
+  }
+  field.dispatchEvent(keydown("ArrowUp"));
+  assert.ok(document.activeElement === find(".episode-clear"), "a remote can clear a matching search");
+  document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  assert.ok(document.activeElement === find(".pb-close"), "Close is reachable beyond Clear");
+  field.focus();
+  field.dispatchEvent(keydown("ArrowUp"));
+  document.activeElement.click();
+  assert.ok(document.activeElement === field);
+  assert.equal(field.value, "");
+  filter("#14");
+  field.dispatchEvent(keydown("ArrowDown"));
+  assert.equal(document.activeElement, cards()[0]);
+  assert.equal(native.dismissNativeBrowser(), true);
+  assert.equal(document.activeElement, opener);
+  assert.deepEqual(f.requests, ["tt9:1:1000"]);
+  for (const key of ["Enter", "Select", " "]) {
+    const held = keydown(key, { repeat: true });
+    document.activeElement.dispatchEvent(held);
+    assert.equal(held.defaultPrevented, true, "holding OK cannot reopen the drawer");
+  }
+  opener.click();
+  assert.equal(find(".episode-query").value, "");
+  assert.match(document.activeElement.textContent, /S1 E1002/);
+  filter("2x14");
+  const chosen = cards()[0];
+  chosen.onclick(); chosen.onclick();
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1000","other"]);
+});
+
+test("a lost native viewer retires the open search before a delayed profile notification", async () => {
+  const f = await setup();
+  await press();
+  f.player.querySelector("#pl-browse").click();
+  const field = f.player.querySelector(".episode-query"), old = f.player.querySelectorAll(".pb-episode")[2];
+  field.value = "3";
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  f.account++;
+  field.value = "1";
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.ok(!f.player.querySelector(".pb-overlay"));
+  old.onclick(); old.onclick();
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("opening Browse by pointer also seats Next and changing seasons retires the previous search", async () => {
+  const f = await setup("#/detail/series/tt9");
+  f.metadata = { id:"tt9", type:"series", name:"Show", videos: [
+    { id:"tt9:1:1", season:1, episode:1 }, { id:"tt9:1:2", season:1, episode:2 },
+    { id:"tt9:2:2", season:2, episode:2 },
+  ] };
+  await open();
+  await press();
+  f.player.querySelector("#pl-browse").dispatchEvent(new FakeEvent("click", { bubbles:true, detail:1 }));
+  const choices = () => f.player.querySelectorAll(".pb-episode");
+  assert.ok(document.activeElement === choices()[1], "the active remote target is Next");
+  assert.ok(document.activeElement.querySelector(".pb-concealed"));
+  const field = f.player.querySelector(".episode-query");
+  const input = text => {
+    field.focus();
+    field.value = text;
+    field.dispatchEvent(new FakeEvent("input", { bubbles:true }));
+  };
+  input("2");
+  assert.equal(choices().length, 1);
+  assert.match(choices()[0].textContent, /S1 E2/);
+  const old = choices()[0];
+  const season = f.player.querySelectorAll(".pb-rail")[1].querySelectorAll("button")[1];
+  season.onclick({ detail:0 });
+  assert.equal(field.value, "");
+  assert.match(document.activeElement.textContent, /S2 E2/);
+  document.activeElement.dispatchEvent(keydown("ArrowDown"));
+  assert.ok(document.activeElement === season, "return to the chosen season");
+  input("2");
+  assert.equal(choices().length, 1);
+  assert.match(choices()[0].textContent, /S2 E2/);
+  old.onclick(); old.onclick();
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
 });

@@ -965,3 +965,234 @@ test("turning spoiler-safe mode off shows episode details and keeps the same sou
     assert.deepEqual(requests, ["tt1111111:1:1"]);
   } finally { cleanUp(host); }
 });
+
+const navigationEpisodes = () => [
+  { id: "special", season: 0, episode: 14, title: "The special" },
+  ...Array.from({ length: 1243 }, (_, i) => ({
+    id: "provider-" + (i+1), season: 1, episode: i+1,
+    title: i === 13 ? "Café de la gare" : i === 113 ? "L’Île" : "Volume " + (i+1),
+    description: i === 13 ? "L'été à Lisbonne" : "A secret ending",
+    rating: i === 13 ? 8.4 : i === 113 ? 9.8 : 6,
+  })),
+  { id: "provider-special-key", season: 2, episode: 14, title: "The finale", released: "2999-12-01" },
+];
+function filterEpisodes(field, text) {
+  field.focus();
+  field.value = text;
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+}
+
+test("episode navigation pages a long season, sorts only the projection and keeps the exact source key", async () => {
+  const requests = [];
+  const host = await overlay({ streams: async id => { requests.push(id); return SOURCES; } });
+  globalThis.tvFocusSettings = { spoilerSafe: false };
+  const videos = navigationEpisodes();
+  Object.assign(globalThis.tvFocusFixture, {
+    progress: { "provider-14": .66 },
+    meta: async id => ({ id, type: "series", name: "Show", videos }),
+  });
+  try {
+    await openDetail(host, [], "series", "tt1111111"); await flush();
+    const cards = () => host.querySelectorAll(".episode");
+    const first = () => cards()[0].dataset.videoId;
+    const field = host.querySelector(".episode-query");
+    assert.equal(cards().length, 100);
+    assert.equal(first(), "provider-1");
+    assert.match(field.getAttribute("aria-label"), /episode/i);
+    const page = host.querySelector('[data-episode-page="10"]');
+    assert.match(page.textContent, /1001.+1100/);
+    page.focus(); page.click();
+    assert.equal(first(), "provider-1001");
+    assert.equal(document.activeElement.dataset.episodePage, "10");
+    host.querySelector('[data-episode-order="descending"]').click();
+    assert.equal(first(), "provider-1243");
+    host.querySelector('[data-episode-order="rating"]').click();
+    assert.equal(first(), "provider-114");
+    assert.match(cards()[0].textContent, /9\.8/);
+    assert.match(cards()[1].innerHTML, /width:66%/);
+    assert.equal(host.querySelector(".btn-primary").dataset.videoId, "provider-1");
+    assert.deepEqual(videos.slice(0, 3).map(v => v.id), ["special", "provider-1", "provider-2"]);
+    filterEpisodes(field, "14");
+    assert.equal(first(), "provider-14", "an exact jump outranks a higher-rated substring");
+    assert.ok(cards().some(card => card.dataset.videoId === "provider-114"));
+    for (const text of ["#14", "CAFE DE", "ÉTÉ À LIS", "s01e014", "1x14"]) {
+      filterEpisodes(field, text);
+      assert.equal(first(), "provider-14", text);
+      assert.equal(document.activeElement, field);
+      assert.match(cards()[0].innerHTML, /width:66%/);
+    }
+    filterEpisodes(field, "S0E14");
+    assert.equal(first(), "special");
+    filterEpisodes(field, "s02E999");
+    assert.equal(cards().length, 0);
+    assert.match(host.querySelector(".episode-status").textContent, /no matching episodes/i);
+    host.querySelector(".episode-clear").click();
+    assert.equal(field.value, "");
+    assert.equal(first(), "provider-114");
+    host.querySelector('[data-episode-order="episode"]').click();
+    assert.equal(first(), "provider-1");
+    filterEpisodes(field, "S02E014");
+    assert.equal(first(), "provider-special-key");
+    assert.equal(cards().length, 1);
+    field.dispatchEvent(keydown("Enter"));
+    assert.equal(document.activeElement, cards()[0]);
+    assert.deepEqual(requests, []);
+    await handleDetailClick(cards()[0]); await flush();
+    assert.deepEqual(requests, ["provider-special-key"]);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+    await press(host, '[data-action="close-episode"]');
+    assert.equal(host.querySelector(".episode-query").value, "");
+    assert.equal(first(), "provider-special-key");
+    filterEpisodes(field, "S1E14");
+    assert.equal(first(), "provider-special-key");
+  } finally { cleanUp(host); }
+});
+
+test("covered metadata cannot influence episode search or order, and stale navigation cannot follow a viewer or season", async () => {
+  const requests = [];
+  const host = await overlay({ streams: async id => { requests.push(id); return SOURCES; } });
+  const videos = navigationEpisodes();
+  const f = globalThis.tvFocusFixture;
+  Object.assign(f, {
+    finished: { tt1111111: ["provider-14"] },
+    meta: async id => ({ id, type: "series", name: "Show", videos }),
+  });
+  try {
+    await openDetail(host, [], "series", "tt1111111"); await flush();
+    const field = host.querySelector(".episode-query");
+    assert.ok(field);
+    const retired = host.querySelector(".episode");
+    for (const text of ["ile", "SECRET ENDING", "finale"]) {
+      filterEpisodes(field, text);
+      assert.equal(host.querySelector(".episode"), null);
+    }
+    filterEpisodes(field, "café");
+    assert.equal(host.querySelector(".episode").dataset.videoId, "provider-14");
+    field.dispatchEvent(keydown("Escape"));
+    assert.equal(field.value, "");
+    host.querySelector('[data-episode-order="rating"]').click();
+    assert.equal(host.querySelector(".episode").dataset.videoId, "provider-14");
+    assert.doesNotMatch(host.innerHTML, /L’Île|9\.8|secret ending/i);
+    await handleDetailClick(retired);
+    assert.deepEqual(requests, []);
+    filterEpisodes(field, "14");
+    await press(host, '[data-action="select-season"][data-season="2"]');
+    assert.equal(host.querySelector(".episode-query").value, "");
+    assert.equal(host.querySelector('[data-episode-order="rating"]'), null);
+    filterEpisodes(field, "nothing left");
+    assert.equal(host.querySelector(".episode").dataset.videoId, "provider-special-key");
+    const old = host.querySelector(".episode-query"), oldRow = host.querySelector(".episode");
+    await openDetail(host, [], "series", "tt2222222"); await flush();
+    filterEpisodes(old, "S1E14");
+    await handleDetailClick(oldRow);
+    assert.equal(host.querySelector(".episode-query").value, "");
+    assert.equal(host.querySelector('[data-episode-order="rating"]'), null);
+    assert.doesNotMatch(host.innerHTML, /Café|Lisbonne/);
+    const current = host.querySelector(".episode-query");
+    f.account = 2;
+    filterEpisodes(current, "S1E14");
+    assert.equal(host.querySelector(".episodes-section"), null);
+    assert.deepEqual(requests, []);
+  } finally { cleanUp(host); }
+});
+
+test("episode touch scrolling consumes the synthetic click even on visible cards", async () => {
+  const { host, first, requests } = await spoilerList(false, { spoilerSafe: false });
+  host.addEventListener("click", event => void handleDetailClick(event.target));
+  try {
+    const touch = (type, clientY) => first.dispatchEvent(new FakeEvent(type, {
+      pointerType: "touch", pointerId: 7, clientX: 14, clientY, bubbles: true, detail: 1,
+    }));
+    touch("pointerdown", 200); touch("pointermove", 60); touch("pointerup", 60); touch("click", 60);
+    await flush();
+    assert.deepEqual(requests, []);
+    touch("pointerdown", 80); touch("pointercancel", 80); touch("click", 80);
+    await flush();
+    assert.deepEqual(requests, []);
+    touch("pointerdown", 70); touch("pointerup", 70); touch("click", 70);
+    await flush();
+    assert.deepEqual(requests, ["tt1111111:1:1"]);
+  } finally { cleanUp(host); }
+});
+
+test("late title updates preserve the episode controls, search and caret without exposing the wrong card", async () => {
+  const host = await overlay();
+  const trailer = Promise.withResolvers(), similar = Promise.withResolvers();
+  Object.assign(globalThis.tvFocusFixture, {
+    trailer: trailer.promise, similar: similar.promise,
+    meta: async id => ({ id, type: "series", name: "Show", videos: navigationEpisodes() }),
+  });
+  try {
+    await openDetail(host, [], "series", "tt1111111"); await flush();
+    const order = host.querySelector('[data-episode-order="descending"]');
+    order.focus(); order.click();
+    trailer.resolve("https://video.invalid/trailer"); await flush();
+    const restored = host.querySelector('[data-episode-order="descending"]');
+    assert.ok(document.activeElement === restored, "the remote stays on Descending");
+    assert.equal(restored.getAttribute("aria-pressed"), "true");
+    const field = host.querySelector(".episode-query");
+    filterEpisodes(field, "S1E14");
+    field.selectionStart = 2; field.selectionEnd = 4;
+    const prototype = Object.getPrototypeOf(field);
+    prototype.setSelectionRange = function (start, end) { this.selectionStart = start; this.selectionEnd = end; };
+    try {
+      similar.resolve([{ id: "another", type: "series", name: "Another" }]); await flush();
+      const nextField = host.querySelector(".episode-query");
+      assert.ok(document.activeElement === nextField);
+      assert.equal(nextField.value, "S1E14");
+      assert.equal(nextField.selectionStart, 2);
+      assert.equal(nextField.selectionEnd, 4);
+      assert.equal(host.querySelector(".episode").dataset.videoId, "provider-14");
+      assert.doesNotMatch(host.innerHTML, /Café|Lisbonne/);
+    } finally { delete prototype.setSelectionRange; }
+  } finally { cleanUp(host); }
+});
+
+test("Escape clears a filtered Detail from any episode control and a held key stays in Detail", async () => {
+  const host = await overlay({ tv: false });
+  globalThis.tvFocusFixture.meta = async id => ({ id, type: "series", name: "Show", videos: navigationEpisodes() });
+  try {
+    await openDetail(host, [], "series", "tt1111111"); await flush();
+    const field = host.querySelector(".episode-query");
+    for (const selector of ["[data-episode-page]", "[data-episode-order]", ".episode-clear", ".episode", ".episode-query"]) {
+      filterEpisodes(field, "1");
+      const node = host.querySelector(selector);
+      node.focus();
+      const escape = keydown("Escape");
+      node.dispatchEvent(escape);
+      assert.equal(escape.defaultPrevented, true, selector);
+      assert.equal(field.value, "");
+      assert.ok(document.activeElement === field);
+      const held = keydown("Escape", { repeat: true });
+      field.dispatchEvent(held);
+      assert.equal(held.defaultPrevented, true);
+      const back = keydown("Escape");
+      field.dispatchEvent(back);
+      assert.equal(back.defaultPrevented, false, "a fresh press reaches Detail's Back action");
+    }
+  } finally { cleanUp(host); }
+});
+
+test("episode search leaves composing Escape to the IME and an ordinary Escape on the grid clears the filter", async () => {
+  const { host } = await spoilerList(false);
+  try {
+    const field = host.querySelector(".episode-query");
+    filterEpisodes(field, "#3");
+    const composing = keydown("Escape", { isComposing: true });
+    field.dispatchEvent(composing);
+    assert.equal(composing.propagationStopped, true);
+    assert.equal(composing.defaultPrevented, false);
+    const space = keydown(" ", { repeat: true });
+    field.dispatchEvent(space);
+    assert.equal(space.defaultPrevented, false, "held text input is not a button activation");
+    assert.equal(field.value, "#3");
+    const result = host.querySelector(".episode");
+    result.focus();
+    const escape = keydown("Escape");
+    result.dispatchEvent(escape);
+    assert.equal(escape.defaultPrevented, true);
+    assert.equal(field.value, "");
+    assert.equal(document.activeElement, field);
+    assert.equal(host.querySelectorAll(".episode").length, 3);
+  } finally { cleanUp(host); }
+});

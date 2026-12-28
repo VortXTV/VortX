@@ -1710,3 +1710,88 @@ test("the Speed shortcut focuses the current rate even when Remember is checked"
     options.querySelector('[data-action="player-speed"][data-value="reset"]').click();
   } finally { ui.dispose(); store.delete(actionKey); }
 });
+
+test("the episode drawer keeps the search field, controller and touch drags inside the current play", t => {
+  const { FakeElement } = dom;
+  FakeElement.prototype.append = function (...children) { for (const child of children) this.appendChild(child); };
+  FakeElement.prototype.replaceChildren = function (...children) { this.textContent = ""; this.append(...children); };
+  const focus = FakeElement.prototype.focus;
+  t.mock.method(FakeElement.prototype, "focus", function () {
+    const prior = document.activeElement;
+    if (prior === this) return;
+    prior?.onblur?.();
+    focus.call(this);
+    this.onfocus?.({ relatedTarget: prior });
+  });
+  const videos = Array.from({ length: 305 }, (_, i) => ({
+    id: "opaque-" + i, season: 1, episode: i + 1, title: i === 142 ? "Le marché" : "Snow",
+    overview: i === 142 ? "A city awakes" : "Hiver",
+  }));
+  let reads = 0;
+  const played = [], ui = mount({ context: { browse: {
+    item: { type: "series", name: "Show", id: "tt1111111" }, episode: videos[99],
+    episodes: () => videos, current: () => true, metadataKey: () => "", related: async () => [],
+    watched: () => { reads++; return new Set(["opaque-142"]); }, play: video => played.push(video),
+  } } });
+  const query = selector => ui.host.querySelector(selector);
+  try {
+    query("#pl-browse").click();
+    const field = query(".episode-query");
+    assert.ok(field);
+    const range = query("[data-episode-page]");
+    assert.ok(range);
+    assert.equal(ui.wheel({ target: field, deltaY: 120 }).defaultPrevented, false);
+    assert.equal(ui.wheel({ target: range, deltaY: 120, shiftKey: true }).defaultPrevented, false);
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.volume, .5);
+    assert.match(document.activeElement.textContent, /S1 E101/);
+    padPress(ui, "moveLeft");
+    assert.match(document.activeElement.textContent, /S1 E100/);
+    padPress(ui, "moveRight");
+    assert.match(document.activeElement.textContent, /S1 E101/);
+    padPress(ui, "moveUp");
+    padPress(ui, "moveUp");
+    assert.equal(document.activeElement, field);
+    assert.equal(ui.controller.gamepadTarget(), query(".pb-overlay"));
+    field.value = "marche";
+    field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    assert.equal(reads, 1);
+    assert.equal(ui.host.querySelectorAll(".pb-episode").length, 1);
+    const result = query(".pb-episode");
+    assert.match(result.textContent, /S1 E143/);
+    assert.match(result.textContent, /A city awakes/);
+    field.dispatchEvent(keydown("Enter", { isComposing: true }));
+    assert.equal(document.activeElement, field);
+    field.dispatchEvent(keydown("ArrowLeft"));
+    assert.equal(document.activeElement, field);
+    padPress(ui, "moveDown");
+    assert.equal(document.activeElement, result);
+    const touch = { target: result, pointerType: "touch" };
+    ui.pointer("pointerdown", touch);
+    ui.pointer("pointermove", { ...touch, clientX: 150 });
+    ui.pointer("pointerup", { ...touch, clientX: 150 });
+    const drag = new FakeEvent("click", { bubbles: true, detail: 1 });
+    if (result.dispatchEvent(drag)) result.onclick(drag);
+    assert.deepEqual(played, []);
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.paused, false);
+    assert.equal(ui.controller.dismissSurface(), true);
+    result.onclick();
+    assert.deepEqual(played, []);
+    assert.equal(document.activeElement, query("#pl-browse"));
+    for (const key of ["Enter", "Select", " "]) {
+      const held = keydown(key, { repeat: true });
+      document.activeElement.dispatchEvent(held);
+      assert.equal(held.defaultPrevented, true, "holding OK cannot reopen the drawer");
+    }
+    query("#pl-browse").click();
+    assert.equal(query(".episode-query").value, "");
+    window.dispatchEvent(new Event("vortx:profile-changed"));
+    assert.equal(query(".pb-overlay"), null);
+    assert.equal(played.length, 0);
+  } finally {
+    ui.dispose();
+    delete FakeElement.prototype.append;
+    delete FakeElement.prototype.replaceChildren;
+  }
+});

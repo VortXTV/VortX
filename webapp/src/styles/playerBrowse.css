@@ -197,3 +197,65 @@ html.tv .pb-overlay button:focus { outline: 3px solid var(--accent-bright); outl
   .pb-header { padding-block: .25rem; }
   .pb-strip { --episode-width: clamp(9.5rem, 24vw, 12rem); }
 }
+
+/* The same compact, native text field sits above Detail cards and the in-player strip. */
+.episode-nav { min-width: 0; }
+.episodes-section .episode-nav { margin-block-end: .75rem; }
+.episode-tools, .episode-order, .episode-ranges {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
+}
+.episode-tools { flex-wrap: wrap; }
+.episode-nav [hidden], .episode-ranges:empty { display: none; }
+.episode-nav .episode-query {
+  flex: 1 1 13rem;
+  min-width: 0;
+  max-width: 24rem;
+  min-height: 44px;
+  font-family: inherit;
+  font-size: max(1rem, 16px);
+  -webkit-user-select: text;
+  user-select: text;
+}
+.episode-nav .chip {
+  flex-shrink: 0;
+  min-height: 44px;
+  font-size: .9rem;
+  padding-inline: .85rem;
+  white-space: nowrap;
+}
+.episode-nav .chip:not(.selected), .episode-nav .episode-query { background: var(--glass-source); }
+.episode-order, .episode-ranges {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  padding: 6px;
+  margin: -6px;
+  scroll-padding-inline: 6px;
+}
+.episode-ranges { margin-block-start: .2rem; font-variant-numeric: tabular-nums; }
+.episode-status { color: var(--muted); font-size: .88rem; overflow-wrap: anywhere; }
+.pb-panel .episode-nav { margin-bottom: .65rem; }
+.pb-panel .episode-nav + .pb-rail h3 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  margin: 0;
+}
+.pb-panel .episode-nav + .pb-rail .pb-strip:empty { display: none; }
+.pb-panel .episode-query { scroll-margin: 0; }
+.pb-panel:has(.episode-nav) { max-height: min(86%, max(26rem, 58vh)); }
+@media (max-width: 540px) {
+  .episode-tools { gap: .35rem .5rem; }
+  .episode-nav .episode-query { flex-basis: 10rem; }
+  .episode-nav .chip { font-size: .85rem; padding-inline: .6rem; }
+}
+
+@media (max-height: 420px) {
+  .pb-panel .episode-nav + .pb-rail .pb-strip { --episode-width: clamp(8rem, 22vw, 9.5rem); }
+  .pb-panel .episode-nav + .pb-rail .pb-caption { height: 1.3em; -webkit-line-clamp: 1; }
+}

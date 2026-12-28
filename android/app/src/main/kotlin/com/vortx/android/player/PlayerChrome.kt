@@ -164,8 +164,13 @@ import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.integrations.NativeProviderAccess
 import com.vortx.android.integrations.ResumeDecision
 import com.vortx.android.integrations.TraktAuth
+import com.vortx.android.ui.components.EpisodeFinderDialog
+import com.vortx.android.ui.components.EpisodeNavigation
+import com.vortx.android.ui.components.admits
+import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.ui.components.personalViewer
 import com.vortx.android.ui.components.qrBitmap
+import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.theme.GlassIcon
 import com.vortx.android.ui.theme.LocalGlassOpaque
 import com.vortx.android.ui.theme.VortXGlass
@@ -877,38 +882,62 @@ internal fun PlayerChrome(
                     )
                 }
             }
-            ControlSheet.EPISODES -> ControlSelectionSheet(
-                title = stringResource(R.string.player_episodes),
-                options = buildList {
-                    if (sourceSwitching) {
-                        add(SheetOption(stringResource(R.string.player_episode_switching), false, enabled = false, isStatus = true))
-                    } else if (sourceSwitchError != null) {
-                        add(SheetOption(stringResource(R.string.player_episode_failed), false, enabled = false, isStatus = true, isFailure = true))
-                    }
-                    failedEpisode?.let { failed ->
-                        add(SheetOption(stringResource(R.string.player_episode_retry, failed.season, failed.episode), false,
-                            spokenLabel = stringResource(R.string.player_episode_retry_spoken, failed.season, failed.episode),
-                            detail = failed.title, dismissOnPick = false, onPick = onRetryEpisode))
-                    }
-                    episodeChoices.forEach { choice ->
-                        add(
-                            SheetOption(
-                                label = stringResource(R.string.player_episode_label,
-                                    choice.episode.season, choice.episode.episode, choice.episode.title),
-                                spokenLabel = stringResource(R.string.player_episode_spoken,
-                                    choice.episode.season, choice.episode.episode, choice.episode.title),
-                                selected = choice.selected,
-                                enabled = playerReplacementChoiceEnabled(choice.selected),
-                                isChoice = true,
-                                dismissOnPick = false,
-                                onPick = { onSwitchEpisode(choice.episode) },
-                            ),
+            ControlSheet.EPISODES -> {
+                // Retry and restricted sessions have only the host's current-season choices.
+                val path = remember(playable, episodeChoices) { Any() }
+                val season = playable.mediaRef?.season ?: -1
+                val visit = rememberEpisodeVisit(path, playable.title, season)
+                val navigation = remember(visit, episodeChoices) {
+                    EpisodeNavigation(episodeChoices.map { it.episode }, season,
+                        protect = HomeDiscoverPreferences(context).spoilerSafe,
+                        revealed = setOfNotNull(episodeChoices.singleOrNull { it.selected }?.episode?.id))
+                }
+                var finding by remember(visit) { mutableStateOf(false) }
+                var target by remember(visit) { mutableStateOf<EpisodeMenuTarget?>(null) }
+                val hidden = stringResource(R.string.episode_find_hidden)
+                if (finding) EpisodeFinderDialog(navigation, isTvPlayer, onJump = { episode ->
+                    if (visit.admits(path, playable.title, season)) target = EpisodeMenuTarget(episode.id)
+                }, dismiss = { finding = false })
+                ControlSelectionSheet(
+                    title = stringResource(R.string.player_episodes),
+                    options = buildList {
+                        if (sourceSwitching) {
+                            add(SheetOption(stringResource(R.string.player_episode_switching), false, enabled = false, isStatus = true))
+                        } else if (sourceSwitchError != null) {
+                            add(SheetOption(stringResource(R.string.player_episode_failed), false, enabled = false, isStatus = true, isFailure = true))
+                        }
+                        failedEpisode?.let { failed ->
+                            add(SheetOption(stringResource(R.string.player_episode_retry, failed.season, failed.episode), false,
+                                spokenLabel = stringResource(R.string.player_episode_retry_spoken, failed.season, failed.episode),
+                                detail = if (navigation.visible(failed)) failed.title else hidden,
+                                dismissOnPick = false, onPick = onRetryEpisode))
+                        }
+                        if (episodeChoices.size > 1) {
+                            add(SheetOption(stringResource(R.string.episode_find), false, showChevron = true,
+                                dismissOnPick = false, onPick = { if (visit.admits(path, playable.title, season)) finding = true }))
+                        }
+                    },
+                    episodeMenu = EpisodeMenu(episodeChoices, target) { choice ->
+                        val visible = navigation.visible(choice.episode)
+                        SheetOption(
+                            label = if (visible) stringResource(R.string.player_episode_label,
+                                choice.episode.season, choice.episode.episode, choice.episode.title)
+                                else stringResource(R.string.player_episode_label, choice.episode.season, choice.episode.episode, hidden),
+                            spokenLabel = stringResource(R.string.player_episode_spoken, choice.episode.season,
+                                choice.episode.episode, if (visible) choice.episode.title else hidden),
+                            selected = choice.selected,
+                            enabled = playerReplacementChoiceEnabled(choice.selected),
+                            isChoice = true,
+                            dismissOnPick = false,
+                            onPick = {
+                                if (!finding && visit.admits(path, playable.title, season)) onSwitchEpisode(choice.episode)
+                            },
                         )
-                    }
-                },
-                emberAccent = emberAccent,
-                onDismiss = { openSheet = ControlSheet.NONE },
-            )
+                    },
+                    emberAccent = emberAccent,
+                    onDismiss = { openSheet = ControlSheet.NONE },
+                )
+            }
             ControlSheet.VIDEO -> ControlSelectionSheet(
                 title = stringResource(R.string.player_controls_aspect),
                 options = VIDEO_SCALE_MODES.map { (mode, label, detail) ->
@@ -1959,6 +1988,15 @@ private fun PlayerAdjustment.option(): SheetOption {
         dismissOnPick = false, onPick = toggle)
 }
 
+// Each explicit jump has its own lifetime, including a repeat after manually scrolling away.
+private class EpisodeMenuTarget(val id: String)
+
+private class EpisodeMenu(
+    val choices: List<PlayerEpisodeChoice>,
+    val target: EpisodeMenuTarget?,
+    val option: @Composable (PlayerEpisodeChoice) -> SheetOption,
+)
+
 private data class SheetOption(
     val label: String,
     val selected: Boolean,
@@ -2702,22 +2740,35 @@ private fun ControlSelectionSheet(
     options: List<SheetOption>,
     emberAccent: Color,
     accessory: (@Composable () -> Unit)? = null,
+    episodeMenu: EpisodeMenu? = null,
     onDismiss: () -> Unit,
 ) {
     val isTvPlayer = LocalPlayerChromeIsTv.current
     // The active overlay owns Remote Back/Escape. Letting it fall through would exit the player instead
     // of closing the topmost sheet and restoring the compact chrome's expected focus target.
     BackHandler { onDismiss() }
-    val firstEnabledIndex = options.indexOfFirst(SheetOption::enabled)
+    val firstHeader = options.indexOfFirst(SheetOption::enabled)
+    val firstEnabledIndex = episodeMenu?.let {
+        remember(it.choices, it.target, options.size, firstHeader) {
+            episodeMenuFocusIndex(it.choices, it.target?.id, options.size, firstHeader)
+        }
+    } ?: firstHeader
     val styledSources = options.any { it.releaseText != null }
+    val lazyOptions = styledSources || episodeMenu != null
+    val episodeScroll = if (episodeMenu != null) rememberLazyListState() else null
     val sheetShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
     val errorBacking = if (options.any { it.isFailure }) {
         Modifier.background(VortXGlass.scrimColor.copy(alpha = .86f), sheetShape)
     } else Modifier
     val firstOptionFocus = remember(title) { FocusRequester() }
-    LaunchedEffect(title, firstEnabledIndex, options.size) {
-        withFrameNanos { }
-        runCatching { firstOptionFocus.requestFocus() }
+    key(episodeMenu?.target) {
+        LaunchedEffect(title, firstEnabledIndex, options.size) {
+            if (episodeMenu?.target != null && firstEnabledIndex >= options.size) {
+                episodeScroll?.scrollToItem(firstEnabledIndex - options.size)
+            }
+            withFrameNanos { }
+            runCatching { firstOptionFocus.requestFocus() }
+        }
     }
     Box(
         modifier = Modifier
@@ -2731,7 +2782,7 @@ private fun ControlSelectionSheet(
                 .align(Alignment.BottomCenter)
                 .heightIn(max = 560.dp)
                 .then(errorBacking)
-                .then(if (styledSources) Modifier else Modifier.verticalScroll(rememberScrollState()))
+                .then(if (lazyOptions) Modifier else Modifier.verticalScroll(rememberScrollState()))
                 .vortxPlayerPanel(sheetShape)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
@@ -2744,7 +2795,7 @@ private fun ControlSelectionSheet(
         ) {
             val raisedText = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow)
             Text(text = title, style = raisedText, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(bottom = 4.dp))
-            if (options.isEmpty()) {
+            if (options.isEmpty() && episodeMenu?.choices.isNullOrEmpty()) {
                 Text(text = "None available", style = raisedText, color = Color.White, fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
             }
             val optionRow: @Composable (Int, SheetOption) -> Unit = { index, option ->
@@ -2795,6 +2846,8 @@ private fun ControlSelectionSheet(
                                     option.onPick()
                                     if (option.dismissOnPick) onDismiss()
                                 }
+                            } else if (episodeMenu != null && index == firstEnabledIndex && option.selected) {
+                                Modifier.focusable()
                             } else {
                                 Modifier
                             },
@@ -2860,7 +2913,16 @@ private fun ControlSelectionSheet(
                     }
                 }
             }
-            if (styledSources) {
+            if (episodeMenu != null && episodeScroll != null) {
+                // A long season must never scroll the retry and find actions out of reach.
+                options.forEachIndexed { index, option -> optionRow(index, option) }
+                LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = episodeScroll,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    itemsIndexed(episodeMenu.choices) { index, choice ->
+                        optionRow(options.size + index, episodeMenu.option(choice))
+                    }
+                }
+            } else if (styledSources) {
                 // Only mounted entries read their optional badges. Each pick still owns its
                 // original source directly, including before another row has ever been composed.
                 LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false),

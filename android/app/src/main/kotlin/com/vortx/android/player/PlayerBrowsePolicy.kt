@@ -6,10 +6,24 @@ import com.vortx.android.model.MediaRef
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.EpisodeNavigation
 import java.text.BreakIterator
 import java.util.Locale
 
-internal enum class BrowseRow { EPISODES, SEASONS, COLLECTION, RELATED }
+internal enum class BrowseRow { EPISODES, SEASONS, FINDER, COLLECTION, RELATED }
+
+/** The fallback picker keeps its status and retry rows ahead of a lazily composed season. */
+internal fun episodeMenuFocusIndex(
+    choices: List<PlayerEpisodeChoice>, target: String?, headers: Int, firstHeader: Int,
+): Int {
+    if (target != null) {
+        val jump = choices.indexOfFirst { it.episode.id == target }
+        if (jump >= 0) return headers + jump
+    }
+    if (firstHeader >= 0) return firstHeader
+    val first = choices.indexOfFirst { !it.selected }
+    return if (first < 0) -1 else headers + first
+}
 
 internal data class BrowseFocus(val row: BrowseRow, val id: String)
 
@@ -20,6 +34,10 @@ internal data class PlayerBrowseIndex(
 ) {
     val seasons = episodes.map { it.season }.distinct()
     val byId = episodes.associateBy { it.id }
+
+    // A transitory focus reveal never makes an unwatched synopsis searchable.
+    fun navigation(season: Int, watched: Set<String>, protect: Boolean) =
+        EpisodeNavigation(episodes, season, protect, watched, setOfNotNull(current))
 
     fun seasonStart(season: Int): Int =
         if (episodes.getOrNull(anchor)?.season == season) anchor else episodes.indexOfFirst { it.season == season }
@@ -57,10 +75,12 @@ internal class PlayerBrowseRows(
     collection: List<MetaItem>,
     related: List<MetaItem>,
     currentPartId: String? = null,
+    includeFinder: Boolean = false,
 ) {
     private val keys = buildMap<BrowseRow, List<String>> {
         if (index.episodes.isNotEmpty()) put(BrowseRow.EPISODES, index.episodes.map { it.id })
         if (index.seasons.size > 1) put(BrowseRow.SEASONS, index.seasons.map(Int::toString))
+        if (includeFinder && index.episodes.size > 1) put(BrowseRow.FINDER, listOf("find"))
         if (collection.isNotEmpty()) put(BrowseRow.COLLECTION, collection.map { it.id })
         if (related.isNotEmpty()) put(BrowseRow.RELATED, related.map { it.id })
     }

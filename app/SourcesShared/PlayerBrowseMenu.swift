@@ -68,7 +68,7 @@ extension PlayerBrowsePolicy.Episode {
     init?(_ video: CoreVideo) {
         guard let number = video.episode else { return nil }
         self.init(id: video.id, season: video.season ?? 1, number: number, thumbnail: video.thumbnail,
-                  overview: video.overview, released: ReleaseAgenda.automaticEpisodeDate(video.released))
+                  overview: video.overview, released: ReleaseAgenda.automaticEpisodeDate(video.released), title: video.title)
     }
 }
 
@@ -162,12 +162,18 @@ struct PlayerBrowseMenu {
     }
 
     var counts: [(Row, Int)] {
-        [(.episodes, policy.episodes.count), (.seasons, policy.seasons.count > 1 ? policy.seasons.count : 0),
+        [(.episodes, policy.episodes.count), (.navigator, navigatorCount),
+         (.seasons, policy.seasons.count > 1 ? policy.seasons.count : 0),
          (.collection, collection.count), (.related, similar.count)]
     }
 
+    // One remote row, after the episode rail. Position zero always reopens the system keyboard.
+    private var firstSection: Int { policy.navigation.filtered ? 2 : 1 }
+    var navigatorCount: Int { remote && policy.canNavigate ? firstSection + policy.sections.count : 0 }
+
     mutating func restoreRemoteSelection(from previous: Self) -> Bool {
-        guard remote, previous.remote, previous.meta == meta,
+        guard remote, previous.remote, isCurrent,
+              previous.matches(meta, episode: episodeGeneration, source: sourceGeneration),
               policy.restoreRemoteSelection(from: previous.policy) else { return false }
         if !previous.loading || !previous.collection.isEmpty {
             guard previous.savedOrderProof?.revalidate() != false else { return false }
@@ -210,7 +216,19 @@ struct PlayerBrowseMenu {
         switch cell.row {
         case .episodes:
             let episode = policy.episodes[cell.index]
-            return "S\(episode.season) E\(episode.number)"
+            let coordinate = "S\(episode.season) E\(episode.number)"
+            if policy.navigation.filtered, !policy.concealed(cell.index), let title = episode.title, !title.isEmpty {
+                return coordinate + " · " + title
+            }
+            return coordinate
+        case .navigator:
+            if cell.index == 0 {
+                let action = String(localized: "Search episodes")
+                let words = policy.navigation.text
+                return words.isEmpty ? action : action + " · " + words
+            }
+            if cell.index < firstSection { return String(localized: "Show all episodes") }
+            return policy.sections[cell.index - firstSection].label
         case .seasons: return "Season \(policy.seasons[cell.index])"
         case .collection, .related: return title(cell)?.name ?? ""
         }
@@ -222,7 +240,7 @@ struct PlayerBrowseMenu {
     }
 
     func score(_ cell: Cell) -> String? {
-        guard cell.row == .episodes, contains(cell) else { return nil }
+        guard cell.row == .episodes, contains(cell), !policy.concealed(cell.index) else { return nil }
         let item = policy.episodes[cell.index]
         guard let rating = ratings[item.season]?[item.number], rating.isFinite, rating > 0, rating <= 10 else { return nil }
         return String(format: "%.1f", rating)
@@ -235,6 +253,10 @@ struct PlayerBrowseMenu {
 
     func spoken(_ cell: Cell) -> String {
         var text = [label(cell)]
+        if cell.row == .navigator {
+            if cell.index == 0 && policy.episodes.isEmpty { text.append(String(localized: "No matching episodes")) }
+            if cell.index >= firstSection { text.insert(String(localized: "Episode range"), at: 0) }
+        }
         if filmWatched(cell) { text.append("Watched") }
         if let score = score(cell) { text.append("\(score) out of 10") }
         if cell.row == .episodes, contains(cell) {
@@ -254,7 +276,7 @@ struct PlayerBrowseMenu {
         }
     }
 
-    func accessibilityID(_ cell: Cell) -> String { "\(cell.key).\(id)" }
+    func accessibilityID(_ cell: Cell) -> String { "\(cell.key).\(id).\(policy.navigationRevision)" }
 
     mutating func installCollection(_ result: TMDBClient.CollectionChronology?, saved: PlayerSavedOrder?,
                                     guide: FilmWatchOrders.Match?) {
@@ -319,6 +341,17 @@ struct PlayerBrowseMenu {
     mutating func pick(_ cell: Cell) -> Pick? {
         guard contains(cell), isCurrent else { return nil }
         switch cell.row {
+        case .navigator:
+            if cell.index == 0 {
+                _ = policy.beginEpisodeSearch()
+            } else if cell.index < firstSection {
+                policy.clearEpisodeNavigation(focusEpisode: true)
+            } else {
+                var next = policy.navigation
+                next.jump(to: policy.sections[cell.index - firstSection])
+                policy.navigateEpisodes(next, focusEpisode: true)
+            }
+            return nil
         case .seasons:
             policy.jump(to: policy.seasons[cell.index], focusEpisode: remote)
             return nil

@@ -597,7 +597,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   revealChrome(host);
 
   if (options.canControl) gamepadHandler = ({ action, repeat, multiplier }) => {
-    if (!canControl() || document.hidden || isTypingTarget(document.activeElement)) return false;
+    if (!canControl() || document.hidden || (isTypingTarget(document.activeElement) &&
+        !browser?.panel()?.contains(document.activeElement))) return false;
     if (info) return info.gamepad(action, repeat);
     if (browser?.panel()) return browser.gamepad({ action, repeat });
     const move = action === "moveLeft" || action === "moveUp" ? -1 : action === "moveRight" || action === "moveDown" ? 1 : 0;

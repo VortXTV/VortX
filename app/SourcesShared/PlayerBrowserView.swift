@@ -62,8 +62,17 @@ struct PlayerBrowserView: View {
         VStack(alignment: .leading, spacing: 0) {
             #if !os(tvOS)
             HStack {
-                Text(verbatim: snapshot.meta.name).font(.headline).lineLimit(1)
-                Spacer()
+                if snapshot.policy.canNavigate {
+                    if width > 650 {
+                        Text(verbatim: snapshot.meta.name).font(.headline).lineLimit(1)
+                        Spacer()
+                    }
+                    episodeFinder(snapshot)
+                        .frame(maxWidth: 540)
+                } else {
+                    Text(verbatim: snapshot.meta.name).font(.headline).lineLimit(1)
+                    Spacer()
+                }
                 Button(action: close) {
                     Image(systemName: "chevron.down").frame(width: 44, height: 44).contentShape(Rectangle())
                 }
@@ -77,7 +86,14 @@ struct PlayerBrowserView: View {
                     VStack(alignment: .leading, spacing: snapshot.remote ? 28 : 20) {
                         if !snapshot.policy.episodes.isEmpty {
                             rail(.episodes, "Episodes", snapshot.policy.episodes.count, snapshot, viewport: width)
+                        } else if snapshot.policy.navigation.filtered {
+                            Text("No matching episodes").padding(.horizontal, inset(snapshot)).id(Row.episodes)
                         }
+                        #if os(tvOS)
+                        if snapshot.navigatorCount > 0 {
+                            rail(.navigator, String(localized: "Find an episode"), snapshot.navigatorCount, snapshot)
+                        }
+                        #endif
                         if snapshot.policy.seasons.count > 1 {
                             rail(.seasons, "Seasons", snapshot.policy.seasons.count, snapshot)
                         }
@@ -115,22 +131,38 @@ struct PlayerBrowserView: View {
                 .onValueChange(of: snapshot.policy.focus?.row) { row in
                     guard let row, snapshot.remote || row == .episodes && keyboardIsActive else { return }
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                        vertical.scrollTo(row, anchor: .top)
+                        vertical.scrollTo(row, anchor: row == .navigator ? .bottom : .top)
                     }
                 }
-                .onValueChange(of: snapshot.policy.seasonJump) { _ in
+                .onValueChange(of: snapshot.policy.navigationRevision) { _ in
                     vertical.scrollTo(Row.episodes, anchor: .top)
-                    #if !os(tvOS)
+                }
+                #if !os(tvOS)
+                .onValueChange(of: snapshot.policy.seasonJump) { _ in
                     if let index = snapshot.policy.episodeStart {
                         let target = Cell(row: .episodes, index: index)
                         if keyboard != nil { keyboard = target }
                         if assistive != nil { assistive = target }
                     }
-                    #endif
                 }
+                #endif
             }
         }
     }
+
+    #if !os(tvOS)
+    private func episodeFinder(_ snapshot: PlayerBrowseMenu) -> some View {
+        EpisodeNavigationControls(navigation: snapshot.policy.navigation, sections: snapshot.policy.sections,
+                                  begin: { focus(nil, in: snapshot) }) { next in
+            guard menu?.id == snapshot.id, menu?.isCurrent == true,
+                  menu?.policy.seasonJump == snapshot.policy.seasonJump,
+                  menu?.policy.activeSeason == snapshot.policy.activeSeason else { return }
+            keyboard = nil
+            assistive = nil
+            menu?.policy.navigateEpisodes(next, focusEpisode: false)
+        }
+    }
+    #endif
 
     private var keyboardIsActive: Bool {
         #if os(tvOS)
@@ -181,7 +213,7 @@ struct PlayerBrowserView: View {
                         horizontal.scrollTo(position)
                     }
                 }
-                .onValueChange(of: snapshot.policy.seasonJump) { _ in
+                .onValueChange(of: snapshot.policy.navigationRevision) { _ in
                     guard row == .episodes, let first else { return }
                     horizontal.scrollTo(Cell(row: .episodes, index: first), anchor: .leading)
                 }
@@ -193,9 +225,23 @@ struct PlayerBrowserView: View {
     @ViewBuilder private func card(_ cell: Cell, _ snapshot: PlayerBrowseMenu) -> some View {
         let tile = PlayerBrowseTile(snapshot: snapshot, cell: cell)
         #if os(tvOS)
-        tile.accessibilityHidden(true) // The player's single remote catcher supplies the accessible buttons.
+        if cell.row == .navigator {
+            let selected = snapshot.policy.focus == cell
+            Text(verbatim: snapshot.label(cell))
+                .font(.callout.weight(.semibold)).lineLimit(1)
+                .foregroundStyle(selected ? Color.black : Color.white)
+                .padding(.horizontal, 24)
+                .frame(minWidth: 144, maxWidth: 590, minHeight: 66)
+                .background(selected ? Color.white : Color.white.opacity(0.16), in: Capsule())
+                .accessibilityHidden(true)
+        } else {
+            tile.accessibilityHidden(true) // The player's single remote catcher supplies the accessible buttons.
+        }
         #else
-        Button { activate(snapshot.id, cell) } label: { tile.contentShape(Rectangle()) }
+        Button {
+            guard menu?.policy.navigationRevision == snapshot.policy.navigationRevision else { return }
+            activate(snapshot.id, cell)
+        } label: { tile.contentShape(Rectangle()) }
             .buttonStyle(.plain)
             .focused($keyboard, equals: cell)
             .accessibilityFocused($assistive, equals: cell)
@@ -213,7 +259,8 @@ struct PlayerBrowserView: View {
     }
 
     private func focus(_ cell: Cell?, in snapshot: PlayerBrowseMenu) {
-        guard menu?.id == snapshot.id, menu?.policy.focus != cell else { return }
+        guard menu?.id == snapshot.id, menu?.policy.navigationRevision == snapshot.policy.navigationRevision,
+              menu?.policy.focus != cell else { return }
         menu?.policy.focus(cell)
     }
 

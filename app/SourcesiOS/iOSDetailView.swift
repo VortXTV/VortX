@@ -1001,7 +1001,11 @@ struct iOSDetailView: View {
                 if hasLongEpisodeList && showEpisodeScrollToTop {
                     Button {
                         withAnimation(reduceMotion ? nil : Theme.Motion.state) {
-                            proxy.scrollTo(Self.episodesTopAnchor, anchor: .top)
+                            if wideDetailLayout, seasonStripHeight > 0 {
+                                proxy.scrollTo(Self.seasonStripAnchor, anchor: .top)
+                            } else {
+                                proxy.scrollTo(Self.episodesTopAnchor, anchor: .top)
+                            }
                         }
                     } label: {
                         Image(systemName: "arrow.up")
@@ -4748,13 +4752,15 @@ struct iOSDetailView: View {
     /// TMDB season poster art for the season selector, keyed by season number.
     @State private var seasonPosters: [Int: String] = [:]
     /// TMDB ratings for the season on screen (episode number to rating), and its Top rated episodes.
-    struct EpisodeRatings: Equatable { var season: Int? = nil; var byEpisode: [Int: EpisodeScores] = [:]; var top: Set<Int> = [] }
+    struct EpisodeRatings: Equatable { var title: String? = nil; var season: Int? = nil; var byEpisode: [Int: EpisodeScores] = [:]; var top: Set<Int> = [] }
     @State private var episodeRatings = EpisodeRatings()
+    @State private var episodeNavigation = EpisodeNavigator()
+    @State private var episodeNavigationLifetime = UUID()
     @State private var episodeRailInitialPosition = EpisodeRailInitialPositionPolicy()
     @StateObject private var manualWatchedAction = ProfileMutationPresentation()
 
     private var episodeRailScope: String {
-        "\(String(describing: profiles.activeID)):\(account.credentialBoundaryGeneration):\(metaRequestID)"
+        "\(String(describing: profiles.activeID)):\(account.credentialBoundaryGeneration):\(effectiveType):\(metaRequestID)"
     }
 
     private var episodeRailHistoryReady: Bool {
@@ -4806,11 +4812,45 @@ struct iOSDetailView: View {
         }
     }
 
+    private func retireEpisodeNavigation() {
+        episodeNavigationLifetime = UUID()
+        episodeNavigation = EpisodeNavigator()
+        revealedEpisodeIds = []
+    }
+
+    private func episodeFinder(_ page: EpisodeDetailPage) -> some View {
+        let owner = episodeRailScope, shown = season, lifetime = episodeNavigationLifetime
+        func current() -> Bool {
+            owner == episodeRailScope && shown == season && lifetime == episodeNavigationLifetime && !episodeSectionSuspended
+        }
+        func begin() {
+            guard current() else { return }
+            episodeRailInitialPosition.userInteracted(scope: owner, season: shown)
+            didApplySeason = true
+        }
+        return EpisodeNavigationControls(navigation: episodeNavigation, sections: page.sections,
+                                         showSort: true, canRank: page.canRank, begin: begin) { next in
+            guard current(), next != episodeNavigation else { return }
+            begin()
+            episodeRailFirstVisible = 0
+            episodeNavigation = next
+        }
+        .id(lifetime)
+        .onValueChange(of: page.canRank) { available in
+            if !available, episodeNavigation.order == .rating { episodeNavigation.order = .ascending }
+        }
+    }
+
     @ViewBuilder private func episodeList(viewportWidth: CGFloat, pageProxy: ScrollViewProxy) -> some View {
         if let videos = meta?.videos, !videos.isEmpty {
             let seasons = Array(Set(videos.compactMap { $0.season })).sorted()
             let watched = watchedSet
-            let visibleEpisodes = episodes(videos)
+            let selected = episodes(videos)
+            let page = EpisodeDetailPage(navigation: episodeNavigation, selected: selected, available: videos,
+                season: season, spoilerSafe: spoilerSafe, watched: watched, revealed: revealedEpisodeIds,
+                ratings: episodeRatings.byEpisode, ratingSeason: episodeRatings.season,
+                ratingTitle: episodeRatings.title, title: metaRequestID)
+            let visibleEpisodes = page.episodes
             let focusRequest = EpisodeRailFocusRequest(scope: episodeRailScope, season: season,
                 ids: visibleEpisodes.map(\.id), watched: localWatchedSet, ready: episodeRailHistoryReady,
                 preferred: episodeListTarget(videos)?.id)
@@ -4882,8 +4922,14 @@ struct iOSDetailView: View {
                     }
                     .accessibilityHidden(true)
 
+                if videos.count > 1 || episodeNavigation.filtered {
+                    episodeFinder(page)
+                }
+
                 // Mac / iPad: the whole season as a grid of the same cards, read top to bottom with the page.
-                if wideDetailLayout {
+                if visibleEpisodes.isEmpty && episodeNavigation.filtered {
+                    Text("No matching episodes").foregroundStyle(Theme.Palette.textSecondary)
+                } else if wideDetailLayout {
                     AnyView(episodeGrid(visibleEpisodes, watched: watched, viewportWidth: viewportWidth, facts: cardFacts))
                         // The grid's counterpart of the rail's opening scroll: the page opens on the episode the
                         // viewer is on (Naruto opened on episode 1 on Mac). Same one-shot claim per season, so a
@@ -4948,6 +4994,9 @@ struct iOSDetailView: View {
                             // Season 1 when Season 2 was picked (the one-shot initial position is already spent
                             // for a season visited before, so nothing re-positioned it).
                             .id("episode-rail-\(season)")
+                            .onValueChange(of: episodeNavigation) { _ in
+                                if let first = visibleEpisodes.first { railProxy.scrollTo(first.id, anchor: .leading) }
+                            }
                             HStack(spacing: Theme.Space.sm) {
                                 episodePageButton(forward: false, count: visibleEpisodes.count, pageSize: pageSize) {
                                     pageEpisodes(forward: false, episodes: visibleEpisodes, pageSize: pageSize, proxy: railProxy)
@@ -4996,7 +5045,7 @@ struct iOSDetailView: View {
                 let shown = season
                 let scores = await TMDBClient.seasonEpisodeScores(metaID: id, season: shown)
                 guard !Task.isCancelled, meta?.id == id, season == shown else { return }
-                episodeRatings = EpisodeRatings(season: shown, byEpisode: scores,
+                episodeRatings = EpisodeRatings(title: id, season: shown, byEpisode: scores,
                                                 top: TMDBClient.topRatedEpisodes(scores.compactMapValues(\.headline)))
             }
             // Initial season = the season you were LAST watching (Continue Watching), else first-unwatched,
@@ -5017,9 +5066,15 @@ struct iOSDetailView: View {
             .onValueChange(of: season) { _ in
                 didApplySeason = true
                 episodeRailFirstVisible = 0   // the fresh season rail starts at its first episode
+                retireEpisodeNavigation()
             }
-            .onDisappear { manualWatchedAction.cancel() }
-            .onValueChange(of: episodeRailScope) { _ in manualWatchedAction.cancel() }
+            .onDisappear { manualWatchedAction.cancel(); retireEpisodeNavigation() }
+            .onValueChange(of: episodeRailScope) { _ in
+                manualWatchedAction.cancel()
+                retireEpisodeNavigation()
+                didApplySeason = false
+                applyEpisodeSeason(seasons)
+            }
         } else if let meta, effectiveType == "series", !LiveTypes.contains(type) {
             SupplementalEpisodeChoices(meta: meta, core: core) { choice in
                 autoPlayConsumed = true
@@ -5329,9 +5384,10 @@ struct iOSDetailView: View {
     private func episodeRowLabel(_ v: CoreVideo, isWatched: Bool, progress: Double,
                                  cardWidth: CGFloat, facts: EpisodeCardRenderFacts<CoreVideo>) -> some View {
         let hidden = spoilerVeiled(v, isWatched: isWatched)
+        let rated = !hidden && episodeRatings.title == metaRequestID && episodeRatings.season == (v.season ?? season)
         let model = GlassEpisodeCard.Model(
             number: v.episodeNumber,
-            title: v.episodeTitle,
+            title: hidden ? episodeCoordinate(v) : v.episodeTitle,
             overview: hidden ? nil : v.overview,
             spoilerHint: hidden ? String(localized: "Tap to reveal") : nil,
             runtime: [episodeRuntimeLabel(v), episodeQualityLabel(v)].compactMap { $0 }.joined(separator: " · "),
@@ -5340,8 +5396,8 @@ struct iOSDetailView: View {
             isUpNext: facts.isUpNext(v.id),
             progress: progress,
             remaining: episodeRemainingLabel(v, progress: progress),
-            scores: episodeRatings.season == (v.season ?? season) ? episodeRatings.byEpisode[v.episodeNumber]?.ratings : nil,
-            topRated: episodeRatings.season == (v.season ?? season) && episodeRatings.top.contains(v.episodeNumber))
+            scores: rated ? episodeRatings.byEpisode[v.episodeNumber]?.ratings : nil,
+            topRated: rated && episodeRatings.top.contains(v.episodeNumber))
         return GlassEpisodeCard(
             model: model,
             width: cardWidth,

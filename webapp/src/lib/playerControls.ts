@@ -1969,7 +1969,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return Math.abs(next) >= WHEEL_STEP_PX ? { total: 0, step: next < 0 ? 1 : -1 } : { total: next, step: 0 };
   };
   const onWheel = (e: WheelEvent) => {
-    if (info || e.ctrlKey || e.metaKey) return;
+    if (info || browser?.panel() || e.ctrlKey || e.metaKey) return;
     const target = e.target as Node | null;
     if (target && (settingsMenu.contains(target) || actions.panel.contains(target) || subsMenu.contains(target) || earBar.contains(target))) return;
     const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
@@ -2177,7 +2177,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (disposed || !stage.isConnected || video.isConnected === false || document.hidden ||
         previewTime !== null || scrubPointer !== null || holdFrom || pinch || heldRate !== null) return null;
     if (stillDialog && !stillDialog.hidden) return stillDialog;
-    if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]')) return null;
+    if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]') &&
+        !browser?.panel()?.contains(document.activeElement)) return null;
     if (info) return info.panel;
     if (!actions.panel.hidden) return actions.panel;
     if (timing.earOpen()) return earBar;

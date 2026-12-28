@@ -166,6 +166,12 @@ import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_PHONE_LIMIT
 import com.vortx.android.ui.components.SeriesSubtitleDetailControl
 import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.rememberTitleLanguageChips
+import com.vortx.android.ui.components.EpisodeNavigation
+import com.vortx.android.ui.components.EpisodeNavigationControls
+import com.vortx.android.ui.components.EpisodeOrder
+import com.vortx.android.ui.components.admits
+import com.vortx.android.ui.components.beginEpisodeBrowse
+import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.ui.components.episodeRailTargetIndex
 import com.vortx.android.ui.components.episodeRailPageIndex
 import com.vortx.android.ui.components.cinemaCardFacts
@@ -341,8 +347,10 @@ fun DetailScreen(
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val episodeFocusRequesters = remember { mutableStateMapOf<String, FocusRequester>() }
-    var restoreEpisodeFocusId by remember(title) { mutableStateOf<String?>(null) }
+    val episodeTitleId = (metaState as? UiState.Success)?.data?.id
+    val episodeViewer = ProfileStore.sharedOrNull()?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
+    val episodeFocusRequesters = remember(viewModel, episodeViewer, episodeTitleId) { mutableStateMapOf<String, FocusRequester>() }
+    var restoreEpisodeFocusId by remember(viewModel, episodeViewer, episodeTitleId) { mutableStateOf<String?>(null) }
 
     // WARM-THE-PICK-ON-DETAIL-OPEN. Once the source groups for the current title/episode are in memory,
     // warm the connection to the ranked direct winner (header + seek index) so a tap-to-play starts faster.
@@ -577,7 +585,9 @@ fun DetailScreen(
     // Spoiler-safe mode + the session-only reveal set (DET spoiler-safe). The first tap on a veiled episode
     // reveals it here (read-only against watched state, never a watch write).
     val spoilerSafe = discoverPrefs.spoilerSafe
-    var revealedEpisodeIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var revealedEpisodeIds by remember(viewModel, episodeViewer, viewer?.id, episodeTitleId, spoilerSafe) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
     LaunchedEffect(castImdbId, castType, showFinancials) {
         financials = null
         movieCollection = null
@@ -729,6 +739,7 @@ fun DetailScreen(
     }
     LaunchedEffect(episodeBrowseAnchor, currentDetail?.id, railItemIndex) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
+        if (viewModel.episodeBrowseAnchor.value?.revision != anchor.revision) return@LaunchedEffect
         if (currentDetail?.videos?.any { it.id == anchor.videoId } != true) return@LaunchedEffect
         if (anchor.showSources) {
             if (selectedEpisodeId == anchor.videoId) {
@@ -759,11 +770,54 @@ fun DetailScreen(
     // Per-episode scores (IMDb, TMDB, Trakt) for the season on screen, from the VortX ratings service.
     val seriesForScores = (metaState as? UiState.Success)?.data?.takeIf { it.type == MediaType.SERIES }
     val seasonForScores = selectedSeason ?: seriesForScores?.videos?.firstOrNull()?.season
-    val episodeScores by produceState<Map<Int, EpisodeScores>>(emptyMap(), seriesForScores?.id, seasonForScores) {
-        value = emptyMap()
-        val id = seriesForScores?.id ?: return@produceState
-        val season = seasonForScores ?: return@produceState
-        value = VortXRatingsClient.episodes(id, season) ?: emptyMap()
+    val episodeScores by key(seriesForScores?.id, seasonForScores) {
+        produceState<Map<Int, EpisodeScores>>(emptyMap()) {
+            val id = seriesForScores?.id ?: return@produceState
+            val season = seasonForScores ?: return@produceState
+            value = VortXRatingsClient.episodes(id, season) ?: emptyMap()
+        }
+    }
+    val episodeVisit = rememberEpisodeVisit(viewModel, seriesForScores?.id.orEmpty(), seasonForScores ?: -1)
+    val navigation = remember(episodeVisit, seriesForScores?.videos, seriesForScores?.watchedVideoIds,
+        spoilerSafe, revealedEpisodeIds, episodeScores) {
+        EpisodeNavigation(seriesForScores?.videos.orEmpty(), seasonForScores ?: -1, spoilerSafe,
+            seriesForScores?.watchedVideoIds.orEmpty(), revealedEpisodeIds, episodeScores)
+    }
+    var order by remember(episodeVisit) { mutableStateOf(EpisodeOrder.ASCENDING) }
+    val visibleOrder = if (order == EpisodeOrder.RATING && !navigation.canRate) EpisodeOrder.ASCENDING else order
+    val episodes = remember(navigation, visibleOrder) { navigation.ordered(visibleOrder) }
+    val seasonDownload = remember(navigation.natural, downloads) {
+        navigation.natural.firstNotNullOfOrNull { downloadedEpisode(downloads, it) }
+    }
+    fun episodeVisitCurrent(): Boolean {
+        val shown = (viewModel.meta.value as? UiState.Success)?.data ?: return false
+        val season = viewModel.selectedSeason.value ?: shown.videos.firstOrNull()?.season ?: return false
+        return shown === seriesForScores && episodeVisit.admits(viewModel, shown.id, season) && viewModel.isRouteAdmissionCurrent()
+    }
+    // A jump only positions the cards. The existing, separate card press still owns source selection.
+    var jump by remember(viewModel, episodeViewer, seriesForScores?.id) { mutableStateOf<Episode?>(null) }
+    var jumpRevision by remember(viewModel, episodeViewer, seriesForScores?.id) { mutableStateOf(0) }
+    val firstEpisodeRow = railItemIndex + unlistedDownloads.size +
+        (if (seriesForScores?.supplementalEpisodes?.isNotEmpty() == true) 1 else 0) +
+        (if (seasonDownload != null && onPlayDownloaded != null) 1 else 0)
+    LaunchedEffect(jumpRevision, episodeVisit, firstEpisodeRow, wideDetail, episodeColumns) {
+        val target = jump ?: return@LaunchedEffect
+        if (viewModel.selectedSeason.value?.let { it != target.season } == true) {
+            jump = null
+            return@LaunchedEffect
+        }
+        if (navigation.season != target.season) return@LaunchedEffect
+        val index = episodes.indexOfFirst { it.id == target.id }
+        jump = null
+        if (index >= 0 && episodeVisitCurrent()) {
+            detailListState.scrollToItem(firstEpisodeRow + if (wideDetail) index / episodeColumns else 0)
+            if (wideDetail) {
+                androidx.compose.runtime.withFrameNanos { }
+                if (episodeVisitCurrent()) {
+                    episodeFocusRequesters[target.id]?.let { runCatching { it.requestFocus() }.getOrDefault(false) }
+                }
+            }
+        }
     }
     Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
         if (onPlayDownloaded != null && downloads.isNotEmpty() && downloadDetail == null &&
@@ -1040,12 +1094,25 @@ fun DetailScreen(
                             onMarkSeasonWatched = viewModel::setSeasonWatched,
                             onMarkSeriesWatched = viewModel::setWatched,
                         )
+                        EpisodeNavigationControls(
+                            navigation, episodeVisit, visibleOrder, tv = false,
+                            isCurrent = ::episodeVisitCurrent,
+                            onOrder = { choice ->
+                                order = choice
+                                restoreEpisodeFocusId = navigation.ordered(choice).firstOrNull()?.id
+                            },
+                            onJump = { target ->
+                                if (episodeVisitCurrent() && viewModel.beginEpisodeBrowse(beginDetailInteraction)) {
+                                    if (target.season != navigation.season) viewModel.selectSeason(target.season)
+                                    restoreEpisodeFocusId = target.id
+                                    jump = target
+                                    jumpRevision++
+                                }
+                            },
+                            modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                        )
                     }
-                    val episodes = m.data.videos
-                        .filter { it.season == (selectedSeason ?: m.data.videos.first().season) }
-                        .sortedBy { it.episode }
-                    val seasonForEpisodes = selectedSeason ?: m.data.videos.first().season
-                    val seasonDownload = episodes.firstNotNullOfOrNull { downloadedEpisode(downloads, it) }
+                    val seasonForEpisodes = navigation.season
                     if (seasonDownload != null && onPlayDownloaded != null) {
                         item(key = "downloaded-season-$seasonForEpisodes") {
                             Chip(
@@ -1060,8 +1127,11 @@ fun DetailScreen(
                     // One episode card, shared by the phone rail and the tablet grid.
                     val episodeCard: @Composable (Episode, Modifier) -> Unit = { episode, cardModifier ->
                         val episodeFocus = remember(episode.id) { FocusRequester() }
-                        LaunchedEffect(episode.id, episodeFocus) {
+                        DisposableEffect(episode.id, episodeFocus, episodeFocusRequesters) {
                             episodeFocusRequesters[episode.id] = episodeFocus
+                            onDispose {
+                                if (episodeFocusRequesters[episode.id] === episodeFocus) episodeFocusRequesters.remove(episode.id)
+                            }
                         }
                         val currentForSources = episode.id == selectedEpisodeId
                         val watched = episode.id in m.data.watchedVideoIds
@@ -1070,12 +1140,13 @@ fun DetailScreen(
                         val veiled = spoilerVeiled(spoilerSafe, watched, episode.id in revealedEpisodeIds)
                         CinemaEpisodeCard(
                             code = if (episode.season > 0) "S${episode.season} · E${episode.episode}" else "Episode ${episode.episode}",
-                            title = episode.title,
+                            title = if (veiled) stringResource(R.string.episode_find_hidden) else episode.title,
                             overview = if (veiled) "Tap to reveal" else episode.overview,
                             airDate = episode.released?.take(10),
                             watched = watched,
                             progress = episodeProgress(episode, m.data),
                             onClick = {
+                                if (!episodeVisitCurrent()) return@CinemaEpisodeCard
                                 restoreEpisodeFocusId = episode.id
                                 if (veiled) {
                                     revealedEpisodeIds = revealedEpisodeIds + episode.id
@@ -1095,7 +1166,7 @@ fun DetailScreen(
                                     ?.let(StreamRanking::tiers)?.filter { it != "Others" }?.joinToString(" / ")
                             } else null,
                             focusRequester = episodeFocus,
-                            scores = episodeScores[episode.episode]?.ratings?.takeIf { episode.season == seasonForScores },
+                            scores = navigation.score(episode)?.ratings,
                             thumb = { EpisodeThumb(episode, veiled = veiled, fallbackUrls = listOf(m.data.background, m.data.poster)) },
                             modifier = cardModifier.then(
                                 if (currentForSources) {
@@ -1123,7 +1194,7 @@ fun DetailScreen(
                         // The phone/touch episode surface is intentionally a cinematic rail, not a long
                         // flat list. Selection and source routing remain the existing per-episode owner.
                         val episodeRowState = rememberLazyListState()
-                        LaunchedEffect(episodes, selectedEpisodeId, restoreEpisodeFocusId) {
+                        LaunchedEffect(episodes, selectedEpisodeId, restoreEpisodeFocusId, jumpRevision) {
                             val index = episodeRailTargetIndex(episodes.map { it.id }, restoreEpisodeFocusId ?: selectedEpisodeId)
                                 ?: episodeRailTargetIndex(episodes.map { it.id }, selectedEpisodeId)
                             if (index != null) {
@@ -2393,15 +2464,14 @@ private fun SeasonMenu(
 
 /// [EpisodeRow]'s `thumb` slot for a real episode: a Coil [AsyncImage] of the video's thumbnail, falling
 /// back to the default placeholder -- the same slot-fill pattern as [com.vortx.android.ui.components.PosterArt].
-/// When [veiled] (DET spoiler-safe: an unwatched, not-yet-revealed episode) the art is blurred and an
-/// eye-slash overlay marks it as hidden (blur is a no-op below API 31, so it degrades gracefully).
+/// While veiled, only series artwork can mount. Older devices may not support blur.
 @Composable
 private fun EpisodeThumb(episode: Episode, veiled: Boolean = false, fallbackUrls: List<String?> = emptyList()) {
     Box(modifier = Modifier.fillMaxSize()) {
         val artModifier = if (veiled) Modifier.fillMaxSize().blur(14.dp) else Modifier.fillMaxSize()
         FallbackArtwork(
-            urls = listOf(episode.thumbnail) + fallbackUrls,
-            contentDescription = episode.title,
+            urls = if (veiled) fallbackUrls else listOf(episode.thumbnail) + fallbackUrls,
+            contentDescription = episode.title.takeUnless { veiled },
             modifier = artModifier,
             placeholder = { DefaultEpisodeThumb() },
         )

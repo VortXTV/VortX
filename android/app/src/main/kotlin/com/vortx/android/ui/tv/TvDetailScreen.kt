@@ -72,6 +72,9 @@ import com.vortx.android.ratings.MdbListRatings
 import com.vortx.android.ratings.RatingPresentation
 import com.vortx.android.ratings.RatingsFormat
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.components.admits
+import com.vortx.android.ui.components.beginEpisodeBrowse
+import com.vortx.android.ui.components.rememberEpisodeVisit
 import com.vortx.android.ui.components.FilmOrderRail
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
@@ -422,8 +425,9 @@ private fun TvDetailContent(
     val pickerState = rememberSourcePicker(viewModel, detail, selectedEpisodeId, streamsState)
     val randomEpisodePick by viewModel.randomEpisodePickState.collectAsStateWithLifecycle()
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
-    var focusRestoreEpisodeId by remember(detail.id) { mutableStateOf<String?>(null) }
-    var focusRestoreRevision by remember(detail.id) { mutableStateOf(0) }
+    val episodeViewer = ProfileStore.sharedOrNull()?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
+    var focusRestoreEpisodeId by remember(viewModel, episodeViewer, detail.id) { mutableStateOf<String?>(null) }
+    var focusRestoreRevision by remember(viewModel, episodeViewer, detail.id) { mutableStateOf(0) }
     LaunchedEffect(episodeBrowseAnchor) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
         if (viewModel.episodeBrowseAnchor.value?.revision != anchor.revision) return@LaunchedEffect
@@ -967,18 +971,32 @@ private fun TvDetailContent(
             if (detail.type == MediaType.SERIES && detail.videos.isNotEmpty()) {
                 val spoilerSafe = discoverPrefs.spoilerSafe
                 val profileId = ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value?.id
-                var revealed by remember(viewModel, profileId, detail.id, spoilerSafe) {
-                    mutableStateOf(emptySet<String>())
+                var revealed by key(episodeViewer) {
+                    remember(viewModel, profileId, detail.id, spoilerSafe) { mutableStateOf(emptySet<String>()) }
                 }
+                val firstSeason = remember(detail.videos) { detail.videos.minOf { it.season } }
+                val visit = rememberEpisodeVisit(viewModel, detail.id, selectedSeason ?: firstSeason)
+                fun visitCurrent() = visit.admits(viewModel, detail.id, viewModel.selectedSeason.value ?: firstSeason) &&
+                    (viewModel.meta.value as? UiState.Success)?.data === detail && viewModel.isRouteAdmissionCurrent()
                 SeriesSubtitleDetailControl(
                     viewModel, detail, tv = true, manual = onQueueInteraction,
                     modifier = Modifier.padding(horizontal = TvDimens.edge),
                 )
                 TvSeasonEpisodeSection(
                     detail = detail,
+                    visit = visit,
+                    visitCurrent = ::visitCurrent,
+                    onJumpEpisode = { target ->
+                        if (visitCurrent() && viewModel.beginEpisodeBrowse(onQueueInteraction)) {
+                            if (target.season != selectedSeason) viewModel.selectSeason(target.season)
+                            focusRestoreEpisodeId = target.id
+                            focusRestoreRevision++
+                        }
+                    },
                     spoilerSafe = spoilerSafe,
                     revealedEpisodeIds = revealed,
                     onRevealEpisode = { episodeId ->
+                        if (!visitCurrent()) return@TvSeasonEpisodeSection
                         val previous = viewModel.episodeBrowseAnchor.value?.revision
                         if (onQueueInteraction()) {
                             // Cancelling queued playback can ask to refocus the old episode.
@@ -996,7 +1014,7 @@ private fun TvDetailContent(
                     focusRestoreRevision = focusRestoreRevision,
                     onSelectSeason = { season -> if (onQueueInteraction()) viewModel.selectSeason(season) },
                     onSelectEpisode = { episodeId ->
-                        if (onQueueInteraction()) {
+                        if (visitCurrent() && onQueueInteraction()) {
                             focusRestoreEpisodeId = episodeId
                             focusRestoreRevision++
                             viewModel.selectEpisode(episodeId)

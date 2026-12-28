@@ -6,7 +6,7 @@ import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
 import { filmOrder } from "../lib/filmOrder";
-import { relatedTitles, type PlayerBrowse } from "../lib/playerBrowse";
+import { rating, relatedTitles, type PlayerBrowse } from "../lib/playerBrowse";
 import { streamSubtitleChoices } from "../lib/streamSubtitles";
 import { fetchMeta, fetchSimilar, type RecommendationRead, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
 import { posterCard } from "./board";
@@ -57,6 +57,7 @@ import { defaultSeason, episodeHasAired, episodesForSeason, isSchedule, isSeries
 import { actionOf, escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { previewTarget } from "../lib/hostedPreview";
+import { episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "../lib/episodeNavigation";
 import { bindEpisodeCovers } from "./episodeCovers";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
 import { usenetRecovery } from "../lib/usenetRecovery";
@@ -155,6 +156,7 @@ interface DetailState {
   pickerOpen: boolean;
   pickerTier: string | null;
   selectedSeason: number | null;
+  episodeNavigation?: EpisodeNavigation;
   openEpisode: Video | null;
   liveEpisodes: WeakSet<Video>;
   incompleteEpisodes?: boolean;
@@ -972,6 +974,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   dismissBadges = null;
   retireBadges();
   owner.sourcesCurrent = undefined;
+  owner.episodeNavigation = undefined;
   hostEl?.querySelector(".episodes-section")?.remove();
   removePageStatus();
   if (owner.backups || hostEl?.querySelector('[data-action="toggle-sources"]')) {
@@ -1070,6 +1073,8 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   // Menu actions bubble through the same body listener, even if the menu
   // has already redrawn and detached the button.
   if (!hit || hit.action.startsWith("player-")) return false;
+  if ((hit.action === "open-episode" || hit.action === "select-season") &&
+      hit.node.matches?.(".episode, .btn-primary, .chip") && !hostEl?.contains(hit.node)) return true;
   if (hit.action === "confirm-torrent-file" || hit.action === "choose-movie-file") {
     if (hostEl?.contains(hit.node)) await state.torrentCheck?.confirm?.(hit.node.dataset.file);
     return true;
@@ -1422,7 +1427,9 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
   const bg = httpUrl(meta.background) || httpUrl(meta.poster);
   const extra = `${hasTrailer(meta) ? trailerButton() : ""}${libraryButton(meta)}${shareButton()}`;
   const owner = state;
-  const covers = new Map<string, () => string>();
+  const active = document.activeElement;
+  const before = owner.episodeNavigation && active instanceof HTMLElement && host.contains(active) &&
+    active.closest(".episode-nav") ? active : null;
   const choice = state.episodeChoice;
   const find = choice && (choice.pending || choice.remaining.length)
     ? `<button class="btn-primary" data-action="find-episodes" aria-disabled="${!!choice.pending}">
@@ -1436,10 +1443,10 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${creditsRow(meta)}
      ${seasonSelector(seasons)}
-     ${videos.length ? episodeList(meta.id, videos, state.selectedSeason, covers) : ""}
+     ${videos.length ? '<div class="episodes-section"><div class="episode-nav"></div><div class="episodes"></div></div>' : ""}
      ${moreLikeThis()}`,
   );
-  bindEpisodeCovers(host, covers, () => state === owner && !!owner.sourcesCurrent?.());
+  if (videos.length) mountEpisodes(host, owner, videos, state.selectedSeason, before);
 }
 
 function canShowOrder(meta: MetaItem): boolean {
@@ -2211,26 +2218,63 @@ function seriesPrimaryEpisode(videos: Video[]): { video: Video; label: string } 
   return { video: first, label: `Play S${first.season ?? 0}E${first.episode ?? 0}` };
 }
 
-function episodeList(series: string, videos: Video[], season: number, covers: Map<string, () => string>): string {
-  const episodes = episodesForSeason(videos, season);
-  const eyebrow = `${episodes.length} episode${episodes.length === 1 ? "" : "s"}`;
-  if (!episodes.length) {
-    return `<div class="episodes-section"><span class="episodes-eyebrow">${eyebrow}</span></div>`;
-  }
+function mountEpisodes(host: HTMLElement, owner: DetailState, videos: Video[], season: number, before: HTMLElement | null) {
+  const root = host.querySelector<HTMLElement>(".episode-nav");
+  const list = host.querySelector<HTMLElement>(".episodes");
+  if (!root || !list) return;
+  const nav = owner.episodeNavigation ??= { query: "", page: 0, order: "episode" };
+  const episodes = sortedVideos(videos);
   const ids = episodes.map(v => v.id);
-  const progress = cwProgressForEpisodes(ids);
-  const seen = getSettings().spoilerSafe !== false || activeProfile().kids ? completedEpisodeIds(series, ids) : null;
-  const rows = episodes.map((v, i) => {
-    const conceal = !!seen && !seen.has(v.id);
-    if (conceal) covers.set(v.id, () => episodeContent(v, progress[i], false));
-    return `<button class="episode" data-action="open-episode" data-video-id="${escapeHtml(v.id)}">
-      ${episodeContent(v, progress[i], conceal)}
-    </button>`;
-  }).join("");
-  return `<div class="episodes-section">
-      <span class="episodes-eyebrow">${eyebrow}</span>
-      <div class="episodes">${rows}</div>
-    </div>`;
+  // A full address may point outside the selected season. Keep progress tied to identity through every sort.
+  const positions = new Map<string, number>();
+  cwProgressForEpisodes(ids).forEach((value, i) => { if (value > 0) positions.set(ids[i], value); });
+  const protectedView = () => getSettings().spoilerSafe !== false || !!activeProfile().kids;
+  const seen = protectedView() ? completedEpisodeIds(owner.meta!.id, ids) : null;
+  const readable = (v: Video) => !seen || seen.has(v.id);
+  const current = () => {
+    if (state !== owner || nav !== owner.episodeNavigation || owner.selectedSeason !== season ||
+        !host.contains(root) || !sourcesCurrent(owner) || (owner.episodeChoice && !owner.episodeChoice.current())) return false;
+    if (!!seen !== protectedView()) { render(); return false; }
+    return true;
+  };
+  const initial = episodePage(episodes, season, nav, readable);
+  if (!initial.canRate && nav.order === "rating") nav.order = "episode";
+  const sort = episodes.filter(v => (v.season ?? 0) === season).length < 2 ? false : initial.canRate ? "rating" : "episode";
+  const tools = videos.length > 1 ? mountEpisodeTools(root, nav, sort, current,
+    () => draw(episodePage(episodes, season, nav, readable)), () => list.querySelector<HTMLElement>(".episode") ?? undefined) : null;
+  const draw = (page: ReturnType<typeof episodePage>) => {
+    tools?.paint(page, season);
+    const covers = new Map<string, () => string>();
+    list.innerHTML = page.items.map(v => {
+      const conceal = !readable(v), position = positions.get(v.id) ?? 0;
+      if (conceal) covers.set(v.id, () => episodeContent(v, position, false));
+      return `<button class="episode" data-action="open-episode" data-video-id="${escapeHtml(v.id)}">
+        ${episodeContent(v, position, conceal)}
+      </button>`;
+    }).join("");
+    bindEpisodeCovers(host, covers, current);
+  };
+  if (!tools) root.innerHTML = '<span class="episodes-eyebrow">1 episode</span>';
+  list.closest<HTMLElement>(".episodes-section")?.addEventListener("keydown", event => {
+    if (event.target !== tools?.field) blockHeldActivation(event);
+    if (event.key !== "Escape" || (!nav.query && !event.repeat) || event.altKey || event.ctrlKey || event.metaKey ||
+        event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) tools?.clear.click();
+  });
+  guardEpisodeScroll(list);
+  draw(initial);
+  if (!tools || !before || isPlayerOpen()) return;
+  if (before.classList.contains("episode-query")) {
+    const { selectionStart, selectionEnd } = before as HTMLInputElement;
+    tools.field.focus({ preventScroll: true });
+    if (selectionStart != null && selectionEnd != null) tools.field.setSelectionRange(selectionStart, selectionEnd);
+  } else {
+    const same = Array.from(root.querySelectorAll("button")).find(button => !button.hidden &&
+      button.dataset.episodeOrder === before.dataset.episodeOrder && button.dataset.episodePage === before.dataset.episodePage);
+    same?.focus({ preventScroll: true });
+  }
 }
 
 function episodeContent(v: Video, prog: number, conceal: boolean): string {
@@ -2243,7 +2287,8 @@ function episodeContent(v: Video, prog: number, conceal: boolean): string {
     : thumb ? `<img class="episode-thumb" loading="lazy" referrerpolicy="no-referrer" src="${escapeHtml(thumb)}" alt="" />`
     : `<span class="episode-thumb episode-thumb-empty" aria-hidden="true">${icon("play")}</span>`;
   const date = v.released && v.released.length >= 10 ? v.released.slice(0, 10) : "";
-  const meta = [code, date].filter(Boolean).join(" · ");
+  const score = !conceal && rating(v.rating);
+  const meta = [code, date, score && "★ " + score].filter(Boolean).join(" · ");
   const overview = !conceal && (v.overview || v.description);
   const overviewHtml = overview ? `<span class="episode-overview">${escapeHtml(overview)}</span>` : "";
   // A watched-progress track for an episode that has been started (keyed by the episode video id).
@@ -3396,6 +3441,7 @@ function selectSeason(node: HTMLElement): boolean {
   if (!state) return true;
   const raw = node.dataset.season;
   if (raw === undefined) return true;
+  state.episodeNavigation = undefined;
   state.selectedSeason = Number(raw);
   render();
   return true;
@@ -3408,6 +3454,8 @@ async function openEpisode(node: HTMLElement): Promise<boolean> {
   const episode = state.meta.videos?.find((v) => v.id === videoId);
   if (!episode) return true;
   cancelLookups(state);
+  state.episodeNavigation = undefined;
+  state.selectedSeason = episode.season ?? 0;
   state.openEpisode = episode;
   state.sourceListMode = null;
   state.sourceFilter = null;

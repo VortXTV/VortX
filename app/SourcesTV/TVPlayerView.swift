@@ -1384,6 +1384,7 @@ struct TVPlayerView: View {
                 onAccessibilityActivate: remoteAccessibilityActivate,
                 onAccessibilityAdjust: remoteAccessibilityAdjust,
                 onAccessibilityEscape: { handlePress(.menu) },
+                episodeSearch: episodeSearchEntry,
                 textEntry: timingLinePicker == nil ? nil : lineSearchEntry,
                 onTextEntryChange: { lineSearchTyped($0) },
                 onTextEntryEnd: { lineSearchEnded($0) }
@@ -3732,7 +3733,8 @@ struct TVPlayerView: View {
             guard menu.matches(curMeta, episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
                   mayBrowsePlayer else { closePlayerBrowser(); return }
             switch type {
-            case .menu: closePlayerBrowser()
+            case .menu:
+                if playerBrowser?.policy.clearEpisodeNavigation(focusEpisode: true) != true { closePlayerBrowser() }
             case .select:
                 if let cell = menu.policy.focus { activatePlayerCard(menu.id, cell) }
             case .playPause: toggle()
@@ -7142,6 +7144,19 @@ struct TVPlayerView: View {
         showOptions = true
         scheduleHide()
         return true
+    }
+
+    private var episodeSearchEntry: RemoteCatcher.EpisodeSearch? {
+        guard showOptions, panelKind == .episodes, let snapshot = playerBrowser,
+              let editor = snapshot.policy.episodeSearchID else { return nil }
+        let entry = RemoteCatcher.TextEntry(id: editor, text: snapshot.policy.navigation.text,
+                                            prompt: String(localized: "Find an episode"))
+        return .init(entry: entry, change: { words in
+            guard playerBrowser?.id == snapshot.id, !browserExpired else { return }
+            playerBrowser?.policy.updateEpisodeSearch(words, editor: editor)
+        }, end: { id in
+            playerBrowser?.policy.endEpisodeSearch(id)
+        })
     }
 
     private func closePlayerBrowser() {
@@ -17178,6 +17193,12 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
     var onAccessibilityActivate: (String) -> Void
     var onAccessibilityAdjust: (String, Int) -> Void
     var onAccessibilityEscape: () -> Void
+    struct EpisodeSearch {
+        let entry: TextEntry
+        let change: (String) -> Void
+        let end: (UUID) -> Void
+    }
+    var episodeSearch: EpisodeSearch?
     /// A line the viewer types on the system keyboard over the player; nil when none is wanted.
     var textEntry: TextEntry? = nil
     var onTextEntryChange: (String) -> Void = { _ in }
@@ -17212,9 +17233,15 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
         vc.onAccessibilityActivate = onAccessibilityActivate
         vc.onAccessibilityAdjust = onAccessibilityAdjust
         vc.onAccessibilityEscape = onAccessibilityEscape
-        vc.onTextEntryChange = onTextEntryChange
-        vc.onTextEntryEnd = onTextEntryEnd
-        vc.updateTextEntry(textEntry)
+        if let episodeSearch, textEntry == nil {
+            vc.onTextEntryChange = episodeSearch.change
+            vc.onTextEntryEnd = episodeSearch.end
+            vc.updateTextEntry(episodeSearch.entry)
+        } else {
+            vc.onTextEntryChange = onTextEntryChange
+            vc.onTextEntryEnd = onTextEntryEnd
+            vc.updateTextEntry(textEntry)
+        }
         vc.updateAccessibility(
             items: accessibilityItems,
             focusedID: accessibilityFocusedID,

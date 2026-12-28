@@ -1,5 +1,6 @@
 import { browseCatalog, browseIndex, episodePreview, rating, relatedTitles, sourceLines,
   type BrowseSource, type PlayerBrowse, type SeasonExtras } from "./playerBrowse";
+import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "./episodeNavigation";
 import { episodeHasAired } from "./series";
 import { getSettings } from "./settings";
 import { STYLE } from "./sourceBadgeSettings";
@@ -74,10 +75,11 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   let pane: HTMLElement | null = null;
   let cancel: AbortController | undefined;
   let invoker: HTMLButtonElement | null = null;
-  let rows: HTMLButtonElement[][] = [];
+  let rows: HTMLElement[][] = [];
+  let stepEpisodes: ((card: HTMLElement, delta: number) => boolean) | undefined;
   let target: HTMLButtonElement | null = null;
   let preview: ((reveal: boolean) => void) | undefined;
-  const remembered = new Map<HTMLButtonElement[], HTMLButtonElement>();
+  const remembered = new Map<HTMLElement[], HTMLElement>();
   const hidden = new Set<HTMLElement>();
   const dismiss = (restore = true) => {
     if (!pane) return false;
@@ -87,6 +89,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     preview = undefined;
     target = null;
     rows = [];
+    stepEpisodes = undefined;
     remembered.clear();
     for (const child of hidden) child.inert = false;
     hidden.clear();
@@ -129,7 +132,13 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     host.append(shell);
     cancel = new AbortController();
     const signal = cancel.signal;
-    const current = () => pane === shell && !signal.aborted && permitted();
+    const current = () => {
+      if (pane !== shell || signal.aborted) return false;
+      if (permitted()) return true;
+      // Admission can change before the corresponding profile or installation event arrives.
+      retire();
+      return false;
+    };
     const reveal = (card: HTMLButtonElement | null, draw?: (show: boolean) => void) => {
       if (target === card) return;
       preview?.(false);
@@ -137,7 +146,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       preview = draw;
       draw?.(true);
     };
-    const focus = (card?: HTMLButtonElement) => {
+    const focus = (card?: HTMLElement) => {
       if (!card) return;
       card.focus({ preventScroll: true });
       card.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -197,12 +206,22 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     const catalog = browseCatalog(model, signal);
     const { episodes, seasons, anchor } = browseIndex(model.episodes(), model.episode);
     if (episodes.length) {
+      const searchRow: HTMLElement[] = [], rangeRow: HTMLElement[] = [];
+      const nav: EpisodeNavigation = { query: "", page: Math.floor(anchor / EPISODES_PER_PAGE), order: "episode" };
+      let home = anchor, season = episodes[anchor].season!;
+      const toolsRoot = element("div", "episode-nav");
+      if (episodes.length > 1) {
+        panel.append(toolsRoot);
+        rows.push(searchRow, rangeRow);
+      }
       const { rail, buttons } = row("Episodes");
+      guardEpisodeScroll(rail);
       const seen = model.watched(episodes);
-      let seating = true;
+      const readable = (ep: typeof episodes[number]) => model.spoilerSafe === false || ep === model.episode || seen.has(ep.id);
+      let seating = true, stepping = false;
       const cache = new Map<number, SeasonExtras>();
       let load = 0;
-      const render: (() => void)[] = [];
+      const render = new Map<typeof episodes[number], () => void>();
       const schedule = (season: number) => {
         window.clearTimeout(load);
         if (cache.has(season)) return;
@@ -211,36 +230,64 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           const details = await catalog.season(season);
           if (!current()) return;
           cache.set(season, details);
-          episodes.forEach((ep, i) => { if (ep.season === season) render[i](); });
+          render.forEach((refresh, ep) => { if (ep.season === season) refresh(); });
         }, 180);
       };
       signal.addEventListener("abort", () => window.clearTimeout(load), { once: true });
-      episodes.forEach(ep => {
+      const tools = episodes.length > 1 ? mountEpisodeTools(toolsRoot, nav, false, current, change => {
+        if (!nav.query.trim()) {
+          if (change === "page") {
+            home = nav.page * EPISODES_PER_PAGE;
+            season = episodes[home].season!;
+          } else nav.page = Math.floor(home / EPISODES_PER_PAGE);
+        }
+        drawPage(nav.query.trim() ? 0 : home % EPISODES_PER_PAGE);
+      }, () => buttons[0]) : null;
+      // Player key capture yields to native editing. Route only navigation and dismissal back into the drawer.
+      tools?.field.addEventListener("keydown", event => {
+        if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+        if (["ArrowUp", "ArrowDown", "Tab", "Escape", "GoBack"].includes(event.key) && current() && key(event)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      });
+      function addEpisode(ep: typeof episodes[number]) {
         const code = "S" + ep.season + " E" + ep.episode;
         const card = button("pb-card pb-episode");
+        const mounted = () => rail.contains(card) && current();
         const box = element("span", "pb-art");
         const caption = element("span", "pb-caption");
+        const title = element("strong", "", code);
         const aired = episodeHasAired(ep);
-        const conceal = model.spoilerSafe !== false && ep !== model.episode && !seen.has(ep.id);
+        const conceal = !readable(ep);
         if (ep === model.episode) card.setAttribute("aria-current", "true");
         if (!aired) card.setAttribute("aria-disabled", "true");
-        card.append(box, element("strong", "", code), caption);
+        card.append(box, title, caption);
         const draw = (show: boolean) => {
-          const extra = cache.get(ep.season!);
           box.replaceChildren();
           box.classList.toggle("pb-concealed", !show);
-          if (show) image(box, ep.thumbnail || extra?.images.get(ep.episode!), card === target);
-          const score = rating(ep.rating) || extra?.ratings.get(ep.episode!);
-          if (score) box.append(element("span", "pb-score", "★ " + score));
+          if (show) {
+            const extra = cache.get(ep.season!);
+            image(box, ep.thumbnail || extra?.images.get(ep.episode!), card === target);
+            const score = rating(ep.rating) || extra?.ratings.get(ep.episode!);
+            if (score) box.append(element("span", "pb-score", "★ " + score));
+          }
+          const name = show && (ep.title || ep.name);
+          title.textContent = name ? code + " · " + name : code;
           caption.textContent = !aired ? "Upcoming" : show ? episodePreview(ep.overview || ep.description) : "";
         };
         const refresh = () => draw(!conceal || card === target);
-        render.push(refresh);
+        render.set(ep, refresh);
         refresh();
         const choose = () => {
-          if (!current()) return;
+          if (!mounted()) return;
           reveal(card, visible => draw(!conceal || visible));
           remembered.set(buttons, card);
+          if (!nav.query.trim() && season !== ep.season) {
+            home = episodes.indexOf(ep);
+            season = ep.season!;
+            tools?.label(season);
+          }
           schedule(ep.season!);
         };
         // Keep hover, keyboard and assistive focus on one real button. On touch
@@ -253,7 +300,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         // focused card here would remove the artwork underneath the second tap.
         card.onmousedown = event => { if (document.activeElement === card) event.preventDefault(); };
         card.onpointermove = e => {
-          if (e.pointerType !== "mouse" || target === card || !current()) return;
+          if (e.pointerType !== "mouse" || target === card || !mounted()) return;
           hovered = true;
           if (document.activeElement === card) choose();
           else card.focus({ preventScroll: true });
@@ -261,13 +308,18 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         card.onpointerleave = e => {
           if (e.pointerType === "mouse" && hovered && document.activeElement === card) card.blur();
         };
-        card.onfocus = () => { if (!seating) choose(); };
+        card.onfocus = event => {
+          // A window can report the initial focus well after opening. Only an intentional move
+          // within the drawer, including a step over a page boundary, lifts the cover.
+          if (!seating && (hovered || stepping ||
+              (event.relatedTarget instanceof HTMLElement && shell.contains(event.relatedTarget)))) choose();
+        };
         card.onblur = () => {
           firstTouch = hovered = false;
           if (target === card) reveal(null);
         };
         card.onclick = () => {
-          if (!current()) return;
+          if (!mounted()) return;
           const revealOnly = conceal && (firstTouch || target !== card);
           firstTouch = false;
           if (revealOnly) {
@@ -281,18 +333,55 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         };
         buttons.push(card);
         rail.append(card);
-      });
-      const jump = (i: number, revealNow: boolean) => {
+      }
+      function drawPage(index: number, focusNow = false) {
         reveal(null);
-        const card = buttons[i];
-        remembered.set(buttons, card);
-        rail.scrollLeft = card.offsetLeft - buttons[0].offsetLeft;
+        render.clear();
+        remembered.delete(buttons);
+        buttons.length = 0;
+        rail.replaceChildren();
+        const page = episodePage(episodes, season, nav, readable, true);
+        if (tools) {
+          tools.paint(page, season);
+          searchRow.length = rangeRow.length = 0;
+          searchRow.push(tools.field);
+          if (!tools.clear.hidden) searchRow.push(tools.clear);
+          remembered.set(searchRow, tools.field);
+          remembered.delete(rangeRow);
+          rangeRow.push(...tools.ranges.querySelectorAll("button"));
+          const selected = rangeRow.find(control => control.getAttribute("aria-pressed") === "true");
+          if (selected) remembered.set(rangeRow, selected);
+        }
+        page.items.forEach(addEpisode);
+        const card = buttons[index] ?? buttons[0];
+        if (card) {
+          remembered.set(buttons, card);
+          rail.scrollLeft = card.offsetLeft - buttons[0].offsetLeft;
+          if (focusNow) {
+            stepping = !seating;
+            focus(card);
+            stepping = false;
+          }
+        }
+        stepEpisodes = (from, delta) => {
+          const next = page.page + delta;
+          if (!buttons.includes(from as HTMLButtonElement) || !current() || next < 0 || next >= page.pages) return false;
+          nav.page = next;
+          drawPage(delta < 0 ? EPISODES_PER_PAGE - 1 : 0, true);
+          return true;
+        };
+      }
+      const jump = (i: number, focusNow: boolean) => {
+        home = i;
+        season = episodes[i].season!;
+        nav.query = "";
+        nav.page = Math.floor(i / EPISODES_PER_PAGE);
+        drawPage(i % EPISODES_PER_PAGE, focusNow);
         rail.scrollIntoView({ block: "nearest" });
-        if (revealNow) focus(card);
-        schedule(episodes[i].season!);
+        schedule(season);
       };
       // Seating the remote on Next is automatic and must leave its artwork covered.
-      jump(anchor, remote);
+      jump(anchor, true);
       seating = false;
       if (seasons.length > 1) {
         const list = row("Seasons");
@@ -305,7 +394,9 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           card.append(box, element("strong", "", season === 0 ? "Specials" : "Season " + season));
           if (season === episodes[anchor].season) remembered.set(list.buttons, card);
           card.onclick = event => {
-            if (current()) jump(episodes.findIndex(ep => ep.season === season), !event.detail);
+            if (!current()) return;
+            remembered.set(list.buttons, card);
+            jump(episodes.findIndex(ep => ep.season === season), !event.detail);
           };
           list.rail.append(card);
           list.buttons.push(card);
@@ -384,28 +475,41 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   function move(direction: string) {
     if (!pane) return false;
     const close = pane.querySelector<HTMLButtonElement>(".pb-close")!;
-    const selected = document.activeElement as HTMLButtonElement;
-    const r = rows.findIndex(row => row.includes(selected));
-    const col = rows[r]?.indexOf(selected) ?? -1;
+    const selected = document.activeElement as HTMLElement;
+    const available = rows.filter(row => row.length);
+    const r = available.findIndex(row => row.includes(selected));
+    const col = available[r]?.indexOf(selected) ?? -1;
     const sources = pane.classList.contains("pb-sources");
     const horizontal = direction === "Left" || direction === "Right";
     const delta = direction === "Right" || direction === "Down" ? 1 : -1;
-    if (r >= 0) remembered.set(rows[r], selected);
-    const row = rows[r < 0 ? 0 : r + delta];
-    let next: HTMLButtonElement | undefined;
-    if (r < 0 && delta > 0 && row) next = remembered.get(row) || row[0];
-    else if (r >= 0 && (horizontal || sources)) next = rows[r][col + delta];
+    if (r >= 0) remembered.set(available[r], selected);
+    const row = available[r < 0 ? 0 : r + delta];
+    let next: HTMLElement | undefined;
+    // Keep Left and Right for the caret. Reach Clear with Up, or Down when there is no result.
+    if (r >= 0 && selected.classList.contains("episode-query") &&
+        (direction === "Up" || direction === "Down" && !pane.querySelector(".pb-episode"))) next = available[r][1];
+    else if (r < 0 && delta > 0 && row) next = remembered.get(row) || row[0];
+    else if (r >= 0 && (horizontal || sources)) {
+      next = available[r][col + delta];
+      if (!next && horizontal && stepEpisodes?.(selected, delta)) return true;
+    }
     else if (r >= 0 && row) next = remembered.get(row) || row[0];
     if (next) {
       next.focus({ preventScroll: true });
       next.scrollIntoView({ block: "nearest", inline: "nearest" });
-    } else if (direction === "Up") dismiss();
+    } else if (direction === "Up" && (selected?.classList.contains("episode-query") ||
+        selected?.classList.contains("episode-clear"))) close.focus();
+    else if (direction === "Up") dismiss();
     else if (r < 0) close.focus();
     return true;
   }
 
   function key(event: KeyboardEvent) {
     if (!pane) {
+      // Close restores focus before the remote is released. Block a second activation of its launcher.
+      if (event.repeat && ["Enter", "Select", " "].includes(event.key) &&
+          event.target instanceof HTMLElement && host.contains(event.target) &&
+          (event.target === opener || event.target === sources || event.target.hasAttribute("data-player-more"))) return true;
       if (event.key !== "ArrowDown" || event.repeat || !(event.target instanceof HTMLElement) ||
           !host.contains(event.target) || !event.target.closest(".pl-bar button, .native-transport button, #pl-browse") ||
           event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
@@ -418,8 +522,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     }
     if (/^Arrow(Up|Down|Left|Right)$/.test(event.key)) return move(event.key.slice(5));
     if (event.key === "Tab") {
-      const all = Array.from(pane.querySelectorAll<HTMLButtonElement>("button"));
-      const current = all.indexOf(document.activeElement as HTMLButtonElement);
+      const all = Array.from(pane.querySelectorAll<HTMLElement>("button, input")).filter(node => !node.closest("[hidden]"));
+      const current = all.indexOf(document.activeElement as HTMLElement);
       all[(current + (event.shiftKey ? -1 : 1) + all.length) % all.length]?.focus();
       return true;
     }

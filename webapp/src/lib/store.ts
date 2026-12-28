@@ -864,13 +864,24 @@ export function cwPosition(resumeId: string): number {
   );
 }
 
-/** Read once per season render. Keep exact episode ids and the most recent matching position. */
+/** Index this viewer's newest positions once. Provider aliases can depend on the stored media type. */
 export function cwProgressForEpisodes(resumeIds: readonly string[]): number[] {
   const entries = rawCW();
+  const types = new Set<string>();
+  const newest = new Map<string, number>();
+  entries.forEach((entry, index) => {
+    const key = canonicalPlaybackIdentity(entry.resumeId, entry.type);
+    if (!key || newest.has(key)) return;
+    types.add(entry.type);
+    newest.set(key, index);
+  });
   return resumeIds.map((id) => {
-    const e = entries.find(
-      (entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) === canonicalPlaybackIdentity(id, entry.type),
-    );
+    let index = entries.length;
+    for (const type of types) {
+      const key = canonicalPlaybackIdentity(id, type);
+      if (key) index = Math.min(index, newest.get(key) ?? index);
+    }
+    const e = entries[index];
     return e && e.duration > 0 ? Math.min(1, e.position / e.duration) : 0;
   });
 }
