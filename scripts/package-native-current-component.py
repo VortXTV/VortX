@@ -25,7 +25,7 @@ import zipfile
 CHUNK, MIB = 1024 * 1024, 1024 * 1024
 GIT = Path("/usr/bin/git")  # Do not execute a producer-controlled/PATH-selected command.
 PROFILE = "original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate"
-PROFILE_MANIFEST_SHA256 = "8e9d11364f13b6ebb47bf87d96cbc34e33bda89dba3ef9b8c0266e81d6a1f38d"
+PROFILE_MANIFEST_SHA256 = "bae7a7c1c4affcc0a8ab6a4f38987a6b1236b2c190eb8e747d82991bb61e9800"
 NATIVE_UPGRADES_PROFILE = "native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8"
 SHADERC_WRAPPER_VERSION = "2026.1.0"
 SHADERC_REMOTE_URL = "https://github.com/mpvkit/libshaderc-build/releases/download/2026.1.0/Libshaderc_combined.xcframework.zip"
@@ -1010,14 +1010,39 @@ def crypto_finish_index(entries, nanoseconds=False):
 
 
 
+# A source may be checked against multiple targets. Keep only successful IDs and
+# SHA-256 keys for this process, never archive contents or a path-based verdict.
+_git_blob_ids = {}
+
+
+def git_object_id(kind, body):
+    if kind not in ('blob', 'tree', 'commit'):
+        raise ValueError('Unexpected Git object type')
+    if kind == 'blob':
+        body = bytes(body)
+        key = hashlib.sha256(body).digest()
+        if key in _git_blob_ids:
+            return _git_blob_ids[key]
+    result = subprocess.run(
+        [str(GIT), 'hash-object', '--no-filters', '-t', kind, '--stdin'],
+        cwd='/', input=body, capture_output=True, timeout=20,
+        env={'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+             'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C'})
+    if result.returncode or re.fullmatch(rb'[0-9a-f]{40}\n', result.stdout) is None:
+        raise ValueError('Cannot verify raw Git object identity')
+    oid = result.stdout[:-1].decode('ascii')
+    if kind == 'blob' and len(_git_blob_ids) < 4096:
+        _git_blob_ids[key] = oid
+    return oid
+
+
 def freetype_source_row(member, incoming, name):
     need(name in FREETYPE_GIT_FILES and 0 <= member.size <= CRYPTO_MAX_MEMBER, 'FreeType declared source Git blob')
     data = incoming.read(CRYPTO_MAX_MEMBER + 1)
     wanted_mode, wanted_oid = FREETYPE_GIT_FILES[name]
     mode = 493 if member.mode & 73 else 420
     need(len(data) == member.size and mode == wanted_mode, 'FreeType source Git length/executable mode')
-    object_body = b'blob ' + str(len(data)).encode('ascii') + bytes([0]) + data
-    need(hashlib.sha1(object_body, usedforsecurity=False).hexdigest() == wanted_oid, 'FreeType source official Git blob identity')
+    need(git_object_id('blob', data) == wanted_oid, 'FreeType source official Git blob identity')
     return {'kind': 'file', 'mode': mode, 'mtimeNs': crypto_archive_mtime_ns(member), 'bytes': len(data), 'sha256': sha(data)}
 
 
@@ -1778,7 +1803,7 @@ def _lp_role_index(mapping, role):
 def _lp_check_body(body, row, mode):
     _lp_need(type(body) is bytes and type(mode) is int and mode == (0o755 if row['gitMode'] == '100755' else 0o644)
              and len(body) == row['bytes'] and _lp_sha(body) == row['sha256']
-             and hashlib.sha1(b'blob ' + str(len(body)).encode() + b'\0' + body, usedforsecurity=False).hexdigest() == row['gitObject'], 'raw body bytes/mode/Git blob differ')
+             and git_object_id('blob', body) == row['gitObject'], 'raw body bytes/mode/Git blob differ')
 
 
 def _lp_full_view_proof(body):
@@ -1971,7 +1996,7 @@ def _pp_tree(mapping):
             rows.append((name.encode() + (b'/' if directory else b''),
                          mode.encode() + b' ' + name.encode() + b'\0' + bytes.fromhex(oid)))
         body = b''.join(item for _, item in sorted(rows))
-        return hashlib.sha1(b'tree ' + str(len(body)).encode() + b'\0' + body, usedforsecurity=False).hexdigest()
+        return git_object_id('tree', body)
     return encode(root)
 
 
@@ -2060,7 +2085,7 @@ def _pp_witness(value):
         _pp_need(type(encoded) is str and len(encoded) <= 90 * 1024**2, 'bounded original derivative encoding')
         body = base64.b64decode(encoded, validate=True); row = mapping[name]
         _pp_need(len(body) == row['originalBytes'] and _pp_sha(body) == row['originalSHA256']
-                 and hashlib.sha1(b'blob ' + str(len(body)).encode() + b'\0' + body, usedforsecurity=False).hexdigest() == row['gitBlobID'], 'original derivative raw Git body')
+                 and git_object_id('blob', body) == row['gitBlobID'], 'original derivative raw Git body')
     return proof, mapping, expected
 
 
@@ -2068,7 +2093,7 @@ def _pp_body(body, row, witness, name):
     _pp_need(len(body) == row['materializedBytes'] and _pp_sha(body) == row['materializedSHA256'], 'every archived materialized body')
     original = base64.b64decode(witness['originalDerivativesBase64'][name], validate=True) if row['derivative'] else body
     _pp_need(len(original) == row['originalBytes'] and _pp_sha(original) == row['originalSHA256']
-             and hashlib.sha1(b'blob ' + str(len(original)).encode() + b'\0' + original, usedforsecurity=False).hexdigest() == row['gitBlobID'], 'every original raw Git blob correspondence')
+             and git_object_id('blob', original) == row['gitBlobID'], 'every original raw Git blob correspondence')
     if row['derivative']:
         proof = _pp_json(witness['proofUTF8'].encode()); declarations = proof['declaredDerivatives']
         _pp_need(type(declarations) is list and len(declarations) == 2, 'both maintained VideoToolbox substitutions')
@@ -3636,7 +3661,7 @@ def freetype_configuration(generated, installed, commands, work, platform, arch,
     if functional != FREETYPE_OPTION_TOKENS:
         raise ValueError('FreeType source-default feature contract differs; systemzlib only enabled integration')
     config = installed['include/freetype2/freetype/config/ftconfig.h']
-    if hashlib.sha1(b'blob ' + str(len(config)).encode() + b'\0' + config, usedforsecurity=False).hexdigest() != FREETYPE_GIT_FILES['include/freetype/config/ftconfig.h'][1]:
+    if git_object_id('blob', config) != FREETYPE_GIT_FILES['include/freetype/config/ftconfig.h'][1]:
         raise ValueError('FreeType mmapdisabled config header differs from source')
     build = work / 'dist/libfreetype' / platform / 'scratch' / arch
     source = work / 'dist/libfreetype-2.15.0-37515cf5'
@@ -4576,7 +4601,7 @@ def dovi_builds_receipt(body, zip_bodies, vendor_tar, native_archive, native_gro
             if not member.name.startswith(root): continue
             rel=member.name[len(root):]; dv_need(rel in expected and rel not in actual and member.isfile(),'exact dovi native source members')
             with source.extractfile(member) as stream: raw=stream.read(64*1024**2+1)
-            pin=expected[rel]; oid=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw, usedforsecurity=False).hexdigest()
+            pin=expected[rel]; oid=git_object_id('blob', raw)
             dv_need(len(raw)==pin['size'] and oid==pin['sha'] and member.mode==0o644,'official native source blob/mode')
             actual[rel]=raw; source_rows.append({'path':rel,'bytes':len(raw),'sha256':dv_hash(raw),'gitBlobSHA1':oid})
     dv_need(set(actual)==set(expected),'all209 genuine source bodies')

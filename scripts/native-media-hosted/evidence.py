@@ -24,6 +24,32 @@ import zipfile
 import unicodedata
 
 
+# A source may be checked against multiple targets. Keep only successful IDs and
+# SHA-256 keys for this process, never archive contents or a path-based verdict.
+_git_blob_ids = {}
+
+
+def git_object_id(kind, body):
+    if kind not in ('blob', 'tree', 'commit'):
+        raise ValueError('Unexpected Git object type')
+    if kind == 'blob':
+        body = bytes(body)
+        key = hashlib.sha256(body).digest()
+        if key in _git_blob_ids:
+            return _git_blob_ids[key]
+    result = subprocess.run(
+        ['/usr/bin/git', 'hash-object', '--no-filters', '-t', kind, '--stdin'],
+        cwd='/', input=body, capture_output=True, timeout=20,
+        env={'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+             'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C'})
+    if result.returncode or re.fullmatch(rb'[0-9a-f]{40}\n', result.stdout) is None:
+        raise ValueError('Cannot verify raw Git object identity')
+    oid = result.stdout[:-1].decode('ascii')
+    if kind == 'blob' and len(_git_blob_ids) < 4096:
+        _git_blob_ids[key] = oid
+    return oid
+
+
 def digest(path):
     h = hashlib.sha256()
     with path.open('rb') as stream:
@@ -547,7 +573,7 @@ def _freetype_source_row(member, stream, name):
         raise ValueError('FreeType undeclared/oversized source Git blob')
     data = stream.read(CRYPTO_MAX_MEMBER + 1)
     mode = 0o755 if member.mode & 0o111 else 0o644
-    if len(data) != member.size or mode != wanted[0] or hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest() != wanted[1]:
+    if len(data) != member.size or mode != wanted[0] or git_object_id('blob', data) != wanted[1]:
         raise ValueError('FreeType source bytes/executable mode differ from official Git membership')
     return {'kind': 'file', 'mode': mode, 'mtimeNs': _crypto_archive_mtime_ns(member), 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
 
@@ -2376,7 +2402,7 @@ def _freetype_configuration(generated, installed, commands, work, platform, arch
     if functional != FREETYPE_OPTION_TOKENS:
         raise ValueError('FreeType source-default feature contract differs; systemzlib only enabled integration')
     config = installed['include/freetype2/freetype/config/ftconfig.h']
-    if hashlib.sha1(b'blob ' + str(len(config)).encode() + b'\0' + config).hexdigest() != FREETYPE_GIT_FILES['include/freetype/config/ftconfig.h'][1]:
+    if git_object_id('blob', config) != FREETYPE_GIT_FILES['include/freetype/config/ftconfig.h'][1]:
         raise ValueError('FreeType mmapdisabled config header differs from source')
     build = work / 'dist/libfreetype' / platform / 'scratch' / arch
     source = work / 'dist/libfreetype-2.15.0-37515cf5'
@@ -3417,7 +3443,7 @@ def _dovi_observe(work):
     source_files=[]
     for item in mapping['blobs']:
         path=work/'dist'/DOVI_SOURCE_ROOT/item['path']; raw=path.read_bytes()
-        oid=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+        oid=git_object_id('blob', raw)
         dv_need(path.is_file() and not path.is_symlink() and len(raw)==item['size'] and oid==item['sha'] and not path.stat().st_mode&0o111,'actual official source file')
         source_files.append({'path':item['path'],'bytes':len(raw),'sha256':dv_hash(raw),'gitBlobSHA1':oid})
     policy=dict(policy,inputsSHA256=dv_hash(pins_body)); rows=[]
@@ -4225,7 +4251,7 @@ def _lp_role_index(mapping, role):
 def _lp_check_body(body, row, mode):
     _lp_need(type(body) is bytes and type(mode) is int and mode == (0o755 if row['gitMode'] == '100755' else 0o644)
              and len(body) == row['bytes'] and _lp_sha(body) == row['sha256']
-             and hashlib.sha1(b'blob ' + str(len(body)).encode() + b'\0' + body).hexdigest() == row['gitObject'], 'raw body bytes/mode/Git blob differ')
+             and git_object_id('blob', body) == row['gitObject'], 'raw body bytes/mode/Git blob differ')
 
 
 def _lp_full_view_proof(body):
@@ -4375,7 +4401,7 @@ def _pp_tree(mapping):
             rows.append((name.encode() + (b'/' if directory else b''),
                          mode.encode() + b' ' + name.encode() + b'\0' + bytes.fromhex(oid)))
         body = b''.join(item for _, item in sorted(rows))
-        return hashlib.sha1(b'tree ' + str(len(body)).encode() + b'\0' + body).hexdigest()
+        return git_object_id('tree', body)
     return encode(root)
 
 
@@ -4464,7 +4490,7 @@ def _pp_witness(value):
         _pp_need(type(encoded) is str and len(encoded) <= 90 * 1024**2, 'bounded original derivative encoding')
         body = base64.b64decode(encoded, validate=True); row = mapping[name]
         _pp_need(len(body) == row['originalBytes'] and _pp_sha(body) == row['originalSHA256']
-                 and hashlib.sha1(b'blob ' + str(len(body)).encode() + b'\0' + body).hexdigest() == row['gitBlobID'], 'original derivative raw Git body')
+                 and git_object_id('blob', body) == row['gitBlobID'], 'original derivative raw Git body')
     return proof, mapping, expected
 
 
@@ -4472,7 +4498,7 @@ def _pp_body(body, row, witness, name):
     _pp_need(len(body) == row['materializedBytes'] and _pp_sha(body) == row['materializedSHA256'], 'every archived materialized body')
     original = base64.b64decode(witness['originalDerivativesBase64'][name], validate=True) if row['derivative'] else body
     _pp_need(len(original) == row['originalBytes'] and _pp_sha(original) == row['originalSHA256']
-             and hashlib.sha1(b'blob ' + str(len(original)).encode() + b'\0' + original).hexdigest() == row['gitBlobID'], 'every original raw Git blob correspondence')
+             and git_object_id('blob', original) == row['gitBlobID'], 'every original raw Git blob correspondence')
     if row['derivative']:
         proof = _pp_json(witness['proofUTF8'].encode()); declarations = proof['declaredDerivatives']
         _pp_need(type(declarations) is list and len(declarations) == 2, 'both maintained VideoToolbox substitutions')
@@ -4899,12 +4925,12 @@ def _local_git_identity(role, expected):
             or _local_source_git(root,'rev-parse','HEAD').decode().strip() != spec['commit']):
         raise ValueError('local provider branch or full HEAD differs')
     commit = _local_source_git(root,'cat-file','commit',spec['commit'])
-    if hashlib.sha1(b'commit '+str(len(commit)).encode()+bytes([0])+commit).hexdigest() != spec['commit']:
+    if git_object_id('commit', commit) != spec['commit']:
         raise ValueError('local provider raw commit object identity differs')
     tree = _local_source_git(root,'rev-parse','HEAD^{tree}').decode().strip()
     wanted_tree = 'b2183f7cc3d62918ad43b346835a2dab7d2ad875' if role == 'dovi' else expected['tree']
     tree_body = _local_source_git(root,'cat-file','tree',tree)
-    if tree != wanted_tree or hashlib.sha1(b'tree '+str(len(tree_body)).encode()+bytes([0])+tree_body).hexdigest() != tree:
+    if tree != wanted_tree or git_object_id('tree', tree_body) != tree:
         raise ValueError('local provider actual tree object identity differs')
     index = _local_source_git(root,'ls-files','--stage','-z')
     diff = _local_source_git(root,'diff','--no-ext-diff','--no-textconv','--binary')
@@ -4940,7 +4966,7 @@ def _local_dovi_bodies(root, mapping, git_provider):
     for name in sorted(expected):
         pin = expected[name]
         body,mode = _local_source_read(root/name,64*1024**2)
-        oid = hashlib.sha1(b'blob '+str(len(body)).encode()+bytes([0])+body).hexdigest()
+        oid = git_object_id('blob', body)
         total += len(body)
         if mode != 0o644 or len(body) != pin['size'] or oid != pin['sha'] or total > 64*1024**2:
             raise ValueError('local Dovi body/mode differs from its exact official Git blob')
@@ -5111,7 +5137,7 @@ def _lp_git_role(role, pin, mapping, registry):
              and _local_source_git(root, 'rev-parse', 'HEAD^{tree}').decode().strip() == spec['tree'], 'LP exact source commit/tree')
     for kind, oid in (('commit', spec['commit']), ('tree', spec['tree'])):
         body = _local_source_git(root, 'cat-file', kind, oid)
-        _lp_need(hashlib.sha1(kind.encode() + b' ' + str(len(body)).encode() + b'\0' + body).hexdigest() == oid, 'LP raw commit/tree Git object')
+        _lp_need(git_object_id(kind, body) == oid, 'LP raw commit/tree Git object')
     index = _local_source_git(root, 'ls-files', '--stage', '-z')
     _lp_need(index == _lp_role_index(mapping, role) and _lp_sha(index) == pin['indexSHA256']
              and not _local_source_git(root, 'diff', '--cached', '--name-only').strip()

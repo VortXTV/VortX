@@ -31,6 +31,43 @@ ACQUIRE_SPEC.loader.exec_module(ACQUIRE)
 
 
 class NativeMediaProducer(unittest.TestCase):
+    def test_git_object_ids_use_raw_bytes_in_both_readers(self):
+        spec = importlib.util.spec_from_file_location(
+            "native_pinned_reader", ROOT / "scripts/package-native-current-component.py")
+        consumer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(consumer)
+        # Git object types are part of their identity. No checkout, filters, index or writes.
+        tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        commit = (f"tree {tree}\nauthor Reader <r@example.org> 0 +0000\n"
+                  "committer Reader <r@example.org> 0 +0000\n\nfixture\n").encode()
+        for reader in (MODULE, consumer):
+            with self.subTest(reader=reader.__name__), patch.dict(os.environ, {
+                "GIT_DIR": "/nonexistent/git-dir", "GIT_DEFAULT_HASH": "sha256", "PATH": "/nonexistent"
+            }):
+                identify = reader.git_object_id
+                self.assertEqual(identify('blob', b'test\0binary\xff\n'), '8ab063620a4e0021dbfe812d7cf62f83efddf56e')
+                self.assertEqual(identify('tree', b''), tree)
+                self.assertEqual(identify('commit', commit), '9621aa98fbce62a414c3d95348dbbdca9b5e32b9')
+                self.assertNotEqual(identify('blob', b''), tree)
+                with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+                    value = bytearray(b'archive member')
+                    first = identify('blob', value)
+                    self.assertEqual(first, identify('blob', bytes(value)))
+                    value[-1] += 1
+                    self.assertNotEqual(first, identify('blob', value))
+                    self.assertEqual(run.call_count, 2)
+                self.assertTrue(all(len(key) == 32 for key in reader._git_blob_ids))
+                with self.assertRaises(ValueError):
+                    identify('--help', b'')
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"1234\n")):
+                    with self.assertRaises(ValueError):
+                        identify('blob', b'missing digest')
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"0" * 40 + b"\n")):
+                    with self.assertRaises(ValueError):
+                        identify('blob', b'failed read')
+                self.assertNotIn(hashlib.sha256(b'failed read').digest(), reader._git_blob_ids)
+                self.assertNotIn(hashlib.sha256(b'missing digest').digest(), reader._git_blob_ids)
+
     def test_apple_subtitle_readonly_copyback_policy(self):
         apple = (ROOT / 'scripts/build-mpvkit-dvfel.sh').read_text()
         signature = 'run_with_subtitle_sources_readonly() (\n'
@@ -1378,8 +1415,10 @@ for name in names:
                                   'after': 'fixture-mobile-afterimage'}]}
 
         def blob_id(body):
-            raw = b'blob ' + str(len(body)).encode('ascii') + b'\0' + body
-            return hashlib.sha1(raw, usedforsecurity=False).hexdigest()
+            return subprocess.check_output(
+                ['/usr/bin/git', 'hash-object', '--no-filters', '--stdin'], input=body, timeout=20,
+                cwd='/', env={'PATH': '/usr/bin:/bin', 'GIT_CONFIG_GLOBAL': os.devnull,
+                              'GIT_CONFIG_NOSYSTEM': '1'}).decode('ascii').strip()
 
         # Keep the real filename/mode inventory. Only the bytes and their fixture
         # digests change, so both source readers must still match every member.
