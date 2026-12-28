@@ -35,7 +35,7 @@ class PreshowTest {
             assertNull(PreshowSettings.read(input).plan(movie, detail))
         }
         for (bits in 0..15) {
-            val item = PreshowSettings(bits and 1 > 0, bits and 2 > 0, bits and 4 > 0, bits and 8 > 0)
+            val item = PreshowSettings((bits and 1) > 0, (bits and 2) > 0, (bits and 4) > 0, (bits and 8) > 0)
             assertEquals(item, PreshowSettings.read(item.encode()))
         }
         assertNull(enabled.copy(ratings = false, facts = false).plan(movie, detail))

@@ -14,6 +14,7 @@ import com.vortx.android.xperience.XperienceAddonBinding
 import com.vortx.android.xperience.XperienceImportNamespace
 import java.io.ByteArrayInputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -41,16 +42,16 @@ internal object XperienceCollectionsCallerSourceControls {
         fun drain() { var turns = 0; while (work.isNotEmpty()) { check(++turns < 10_000) { "Controlled queue did not settle" }; work.removeFirst().run() } }
     }
     private class Fixture : NativeXperienceProfileGateway, Catalog, AutoCloseable {
-        class Target(override val accountId: String = "controlled", override val profileId: String = "a") : NativeXperienceProfileGateway.Target { var live = true }
-        class Snapshot(override val target: Target, fields: Map<String, ByteArray>) : NativeXperienceProfileGateway.Snapshot {
+        class TestTarget(override val accountId: String = "controlled", override val profileId: String = "a") : NativeXperienceProfileGateway.Target { var live = true }
+        class TestSnapshot(override val target: TestTarget, fields: Map<String, ByteArray>) : NativeXperienceProfileGateway.Snapshot {
             private val original = fields.mapValues { it.value.copyOf() }
             override fun registers() = original.mapValues { it.value.copyOf() }
         }
         class Stage(val epoch: Long) : Catalog.OpeningStage { var live = true; override fun close() { live = false } }
-        class Lease(val snapshot: NativeXperienceProfileGateway.Snapshot, val saved: XperienceImportNamespace.Saved?, val epoch: Long) : Catalog.Lease {
+        class TestLease(val snapshot: NativeXperienceProfileGateway.Snapshot, val saved: XperienceImportNamespace.Saved?, val epoch: Long) : Catalog.Lease {
             var live = true; var rawLive = true; override fun close() { live = false }
         }
-        class Selection(val lease: Lease) : Catalog.Selection { var live = true; override fun close() { live = false } }
+        class TestSelection(val lease: TestLease) : Catalog.Selection { var live = true; override fun close() { live = false } }
         val queue = Queue(); val parent = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val signals = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
         override val invalidations = signals
@@ -66,7 +67,7 @@ internal object XperienceCollectionsCallerSourceControls {
         val originalDocument = XperienceCollections.parse(bytes())
         val sourceKey = XperienceAddonBinding.key(originalDocument.collections.single().folders.single().sources.single())
         val fields = linkedMapOf(XperienceImportNamespace.field(namespace) to event(XperienceImportNamespace.append(originalDocument, "Saved", namespace, mapOf(sourceKey to defaultBinding)).value()))
-        val leases = mutableListOf<Lease>()
+        val leases = mutableListOf<TestLease>()
         val vm = XperienceCollectionsViewModel(this, this, parent, queue, queue)
         override fun callerEpoch() = epoch
         override fun observeMetadataInvalidation(listener: () -> Unit): AutoCloseable { listeners += listener; return AutoCloseable { listeners.remove(listener) } }
@@ -76,9 +77,9 @@ internal object XperienceCollectionsCallerSourceControls {
             return if (original.live && original.epoch == epoch) captureXperienceProfile() else Result.failure(IllegalStateException("stale stage"))
         }
         override fun discard(snapshot: NativeXperienceProfileGateway.Snapshot) { retireXperienceTarget(snapshot.target) }
-        override fun captureXperienceProfile(): Result<NativeXperienceProfileGateway.Snapshot> = Result.success(Snapshot(Target(), fields))
-        override fun xperienceSnapshot(target: NativeXperienceProfileGateway.Target): Result<NativeXperienceProfileGateway.Snapshot> = Result.success(Snapshot(target as Target, fields))
-        override fun xperienceTargetIsCurrent(target: NativeXperienceProfileGateway.Target) = (target as Target).live
+        override fun captureXperienceProfile(): Result<NativeXperienceProfileGateway.Snapshot> = Result.success(TestSnapshot(TestTarget(), fields))
+        override fun xperienceSnapshot(target: NativeXperienceProfileGateway.Target): Result<NativeXperienceProfileGateway.Snapshot> = Result.success(TestSnapshot(target as TestTarget, fields))
+        override fun xperienceTargetIsCurrent(target: NativeXperienceProfileGateway.Target) = (target as TestTarget).live
         override fun publishXperienceIfCurrent(snapshot: NativeXperienceProfileGateway.Snapshot, publication: () -> Unit): Boolean {
             nativeChecks++
             if (!xperienceTargetIsCurrent(snapshot.target)) return false
@@ -87,7 +88,7 @@ internal object XperienceCollectionsCallerSourceControls {
             finally { before.values.forEach { it.fill(0) } }
             publication(); return true
         }
-        override fun retireXperienceTarget(target: NativeXperienceProfileGateway.Target) { (target as Target).live = false }
+        override fun retireXperienceTarget(target: NativeXperienceProfileGateway.Target) { (target as TestTarget).live = false }
         override suspend fun writeXperience(target: NativeXperienceProfileGateway.Target, edit: XperienceImportNamespace.Edit): Result<NativeXperienceProfileGateway.Snapshot> {
             check(xperienceTargetIsCurrent(target)); check(edit.baselineMatches(fields[edit.field])); writes++
             fields[edit.field] = event(edit.value(), writes + 1)
@@ -99,11 +100,11 @@ internal object XperienceCollectionsCallerSourceControls {
         }
         override fun capture(snapshot: NativeXperienceProfileGateway.Snapshot, saved: XperienceImportNamespace.Saved?): Result<Catalog.Lease> {
             check(publishXperienceIfCurrent(snapshot) {})
-            return Result.success(Lease(snapshot, saved, epoch).also { leases += it })
+            return Result.success(TestLease(snapshot, saved, epoch).also { leases += it })
         }
-        override fun locallyCurrent(lease: Catalog.Lease) = (lease as Lease).let { it.live && it.rawLive && it.epoch == epoch }
-        override fun isCurrent(lease: Catalog.Lease) = locallyCurrent(lease) && publishXperienceIfCurrent((lease as Lease).snapshot) {}
-        override fun publish(lease: Catalog.Lease, publication: () -> Unit) = locallyCurrent(lease) && publishXperienceIfCurrent((lease as Lease).snapshot, publication)
+        override fun locallyCurrent(lease: Catalog.Lease) = (lease as TestLease).let { it.live && it.rawLive && it.epoch == epoch }
+        override fun isCurrent(lease: Catalog.Lease) = locallyCurrent(lease) && publishXperienceIfCurrent((lease as TestLease).snapshot) {}
+        override fun publish(lease: Catalog.Lease, publication: () -> Unit) = locallyCurrent(lease) && publishXperienceIfCurrent((lease as TestLease).snapshot, publication)
         override fun preview(lease: Catalog.Lease, document: XperienceCollections.Document, label: String,
             existing: Map<String, XperienceImportNamespace.Binding>, choices: Map<String, Catalog.Choice?>,
             allowDefaults: Boolean): Result<Catalog.Preview> {
@@ -124,15 +125,15 @@ internal object XperienceCollectionsCallerSourceControls {
             return Result.success(XperienceHomeLayout(listOf(folder), emptySet(), 0))
         }
         override fun select(lease: Catalog.Lease, collectionId: String, folderId: String, sourceIndex: Int): Result<Catalog.Selection> {
-            check(isCurrent(lease)); checkNotNull((lease as Lease).saved).document.collections.single { it.id == collectionId }
+            check(isCurrent(lease)); checkNotNull((lease as TestLease).saved).document.collections.single { it.id == collectionId }
                 .folders.single { it.id == folderId }.sources[sourceIndex]
-            return Result.success(Selection(lease))
+            return Result.success(TestSelection(lease))
         }
         override suspend fun load(selection: Catalog.Selection, consumer: XperienceCatalogConsumerID, skip: Int?): Result<Catalog.Outcome> {
             loads++
             val wait = barrier
             if (wait != null) { if (ignoreCancellation) withContext(NonCancellable) { wait.await() } else wait.await() }
-            val selected = selection as Selection
+            val selected = selection as TestSelection
             if (!selected.live || !isCurrent(selected.lease)) return Result.failure(IllegalStateException("old selection"))
             return Result.success(nextStatus?.let { Catalog.Outcome.Unresolved(it) } ?: Catalog.Outcome.Loaded(Catalog.Page(
                 (1..itemCount).map { MetaItem("tt$it", MediaType.MOVIE, "Controlled $it") }, maxOf(5, itemCount), (skip ?: 0) + maxOf(5, itemCount), skip == null)))
@@ -187,11 +188,17 @@ internal object XperienceCollectionsCallerSourceControls {
         Fixture().use { f ->
             f.ready()
             val first = checkNotNull(f.vm.beginFileImport(f.vm.route)); val second = checkNotNull(f.vm.beginFileImport(f.vm.route))
-            var opens = 0; var closes = 0
-            f.vm.fileResult(first) { opens++; error("retired opener called") }; f.vm.cancelFileImport(first)
-            f.vm.fileResult(second) { opens++; object : ByteArrayInputStream(bytes()) { override fun close() { closes++; super.close() } } }
-            f.vm.fileResult(second) { opens++; error("duplicate opener called") }
-            f.queue.drain(); check(opens == 1 && closes >= 1)
+            val opens = AtomicInteger()
+            val closes = AtomicInteger()
+            f.vm.fileResult(first) { opens.incrementAndGet(); error("retired opener called") }; f.vm.cancelFileImport(first)
+            f.vm.fileResult(second) {
+                opens.incrementAndGet()
+                object : ByteArrayInputStream(bytes()) {
+                    override fun close() { closes.incrementAndGet(); super.close() }
+                }
+            }
+            f.vm.fileResult(second) { opens.incrementAndGet(); error("duplicate opener called") }
+            f.queue.drain(); check(opens.get() == 1 && closes.get() >= 1)
             val current = checkNotNull(f.vm.state.value.preview)
             f.vm.fileResult(first, null); check(f.vm.state.value.preview === current)
             val large = checkNotNull(f.vm.beginFileImport(f.vm.route))
@@ -302,11 +309,11 @@ internal object XperienceCollectionsCallerSourceControls {
                 f.vm.browse(f.vm.route, f.vm.state.value.records.single().handle)
                 f.queue.drain()
                 var owner = HomeLayoutStore.Owner("controlled", "a", Any(), Any())
-                var saves = 0
+                val saves = AtomicInteger()
                 val parent = HomeLayout.folderKey("hidden-parent")
                 val previous = if (mode == "hiddenParent") HomeLayout().group(parent, "Hidden", listOf(row)).toggleHidden(parent)
                     else HomeLayout()
-                val store = HomeLayoutStore({ owner }, { previous.encode() }) { _, _ -> saves++ }
+                val store = HomeLayoutStore({ owner }, { previous.encode() }) { _, _ -> saves.incrementAndGet() }
                 val access = HomeLayoutAccess(store, owner, 0L, if (mode == "hidden") setOf(row) else emptySet())
                 val original = checkNotNull(f.vm.state.value.browser)
                 f.vm.applyHomeLayout(original, access)
@@ -321,15 +328,15 @@ internal object XperienceCollectionsCallerSourceControls {
                 check(f.writes == 0 && f.loads == 0)
                 when (mode) {
                     "success" -> {
-                        check(saves == 1 && store.read(owner).folders.single().members == listOf(row))
+                        check(saves.get() == 1 && store.read(owner).folders.single().members == listOf(row))
                         check(f.vm.state.value.browser?.layoutResult?.added == 1)
                     }
-                    "newer" -> check(saves == 1 && store.read(owner).hidden == setOf(row))
+                    "newer" -> check(saves.get() == 1 && store.read(owner).hidden == setOf(row))
                     "hidden", "hiddenParent" -> {
-                        check(saves == 0 && f.vm.state.value.browser?.layoutResult?.skipped == 1)
+                        check(saves.get() == 0 && f.vm.state.value.browser?.layoutResult?.skipped == 1)
                         check(previous == store.read(owner))
                     }
-                    else -> check(saves == 0)
+                    else -> check(saves.get() == 0)
                 }
             }
         }

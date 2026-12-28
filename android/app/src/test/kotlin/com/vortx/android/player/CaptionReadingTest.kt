@@ -1,5 +1,6 @@
 package com.vortx.android.player
 
+import com.vortx.android.assertDiagnosticOmits
 import com.vortx.android.player.subtitles.TimedCue
 import com.vortx.android.profile.LayoutMemoryPreferences
 import com.vortx.android.profile.UserProfile
@@ -25,7 +26,7 @@ class CaptionReadingTest {
         assertEquals("yún [𠀀] yún", reading.pinyin)
         assertEquals(listOf("云", "𠀀"), queried)
         assertNull(reading.words["𠀀"])
-        assertFalse(reading.toString().contains("云"))
+        assertDiagnosticOmits(reading, "云")
         assertNull(reader.read("你".repeat(4097)))
     }
 

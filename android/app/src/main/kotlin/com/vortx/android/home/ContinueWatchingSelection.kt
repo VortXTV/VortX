@@ -121,8 +121,13 @@ class ContinueWatchingAdmission internal constructor(
         runCatching(acceptsCapture).getOrDefault(false)
 }
 
+// Widening Float to Double is exact. Primitive equality keeps signed zeros equal and NaN unequal.
+private fun samePlaybackPosition(first: Number?, second: Number?): Boolean =
+    if (first == null) second == null else second != null && first.toDouble() == second.toDouble()
+
 internal fun MetaItem.matchesContinueWatchingResume(other: MetaItem): Boolean =
-    matchesContinueWatchingTarget(other) && resumeSeconds == other.resumeSeconds && progress == other.progress &&
+    matchesContinueWatchingTarget(other) && samePlaybackPosition(resumeSeconds, other.resumeSeconds) &&
+        samePlaybackPosition(progress, other.progress) &&
         continueWatchingActivityAtMillis == other.continueWatchingActivityAtMillis
 
 internal fun MetaItem.matchesContinueWatchingTarget(other: MetaItem): Boolean =

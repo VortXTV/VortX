@@ -1,5 +1,6 @@
 package com.vortx.android.iptv
 
+import com.vortx.android.assertDiagnosticOmits
 import com.vortx.android.data.AddonManagementSnapshot
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.ContinueWatchingOwner
@@ -283,7 +284,7 @@ class LiveMultiviewTest {
         fun direct() = JSONObject().put("url", url)
         assertEquals(url, pick(direct())?.url)
         assertNull(pick(direct(), active = false))
-        assertFalse(pick(direct()).toString().contains("opaque"))
+        assertDiagnosticOmits(pick(direct()), "opaque")
         for (hybrid in listOf("infoHash", "fileIdx", "ytId", "externalUrl", "nzbUrl", "nzbUrls",
                 "servers", "fileMustInclude", "vortxProvider", "archive", "drm", "licenseUrl", "headers",
                 "command", "download", "proxyHeaders", "requestHeaders", "torrent", "file", "debrid")) {

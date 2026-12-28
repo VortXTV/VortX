@@ -1,5 +1,6 @@
 package com.vortx.android.integrations
 
+import com.vortx.android.assertDiagnosticOmits
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import java.io.File
@@ -105,7 +106,7 @@ class TraktCommentsTest {
         assertNull(second.body(false))
         assertTrue(second.body(true)!!.contains("SECRET"))
         assertFalse(second.body(true)!!.contains('\u202e'))
-        assertFalse(second.toString().contains("SECRET"))
+        assertDiagnosticOmits(second, "SECRET")
         assertTrue((read("""[{"id":2,"comment":"[spoiler]unfinished"}]""") as TraktCommentPage).comments.single().spoiler)
     }
 

@@ -115,7 +115,7 @@ internal fun media3TrackDisposition(type: Int, roles: Int, selection: Int) = Tra
         roles and (C.ROLE_FLAG_TRANSCRIBES_DIALOG or C.ROLE_FLAG_CAPTION) != 0,
     commentary = (roles and C.ROLE_FLAG_COMMENTARY) != 0,
     containerDefault = (selection and C.SELECTION_FLAG_DEFAULT) != 0,
-    original = if (type == C.TRACK_TYPE_AUDIO && roles and C.ROLE_FLAG_DUB != 0) false else null,
+    original = if (type == C.TRACK_TYPE_AUDIO && (roles and C.ROLE_FLAG_DUB) != 0) false else null,
 )
 
 /// Map Media3 [Tracks] to the chrome's [PlayerTrack] lists. The engine-native id is the group index

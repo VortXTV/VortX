@@ -12,6 +12,7 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -280,11 +281,11 @@ class HomeReleasesTest {
 
     @Test fun revocationDuringALargePageStopsWorkAndPublishesNothing() {
         val items = (1..100).map { title(it) }
-        var read = 0
-        val result = board(listOf(catalog(first, *items.toTypedArray())), current = { read < 2 },
-            accepts = { _, _ -> read++; true })
+        val read = AtomicInteger()
+        val result = board(listOf(catalog(first, *items.toTypedArray())), current = { read.get() < 2 },
+            accepts = { _, _ -> read.incrementAndGet(); true })
         assertTrue(result.days.isEmpty())
-        assertTrue(read <= 2)
+        assertTrue(read.get() <= 2)
     }
 
     @Test fun staleAndExcessiveSelectionsNeverDisplaceOtherSettings() {

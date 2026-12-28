@@ -7,6 +7,7 @@ import com.vortx.android.model.MetaItem
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -319,19 +320,19 @@ class LiveFixtureAgendaTest {
     }
 
     @Test fun indexingSeeksToTheDayAndStopsBeforeReadingUnboundedRows() {
-        var visits = 0
+        val visits = AtomicInteger()
         val start = 900_000
         val many = object : AbstractList<LiveGuideProgramme>() {
             override val size = 1_000_000
             override fun get(index: Int): LiveGuideProgramme {
-                visits++
+                visits.incrementAndGet()
                 return show(primary, "Tennis $index", midnight + (index - start) * 1_000L)
             }
         }
         val result = agenda(primary to LiveGuideLoader.Schedule.Loaded(many))
         assertTrue(result.limited)
         assertTrue(result.events.isNotEmpty())
-        assertTrue("visited $visits", visits < 10_000)
+        assertTrue("visited ${visits.get()}", visits.get() < 10_000)
         assertTrue(result.events.size <= 4096)
         try {
             FixtureAgenda.build(listOf(primary), mapOf(primary.stationKey to LiveGuideLoader.Schedule.Loaded(many)), date, zone) {

@@ -1,5 +1,6 @@
 package com.vortx.android.iptv
 
+import com.vortx.android.assertDiagnosticOmits
 import com.vortx.android.data.AddonManagementSnapshot
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.ContinueWatchingOwner
@@ -178,7 +179,7 @@ class LiveOnDemandTest {
         assertEquals("active", report.status)
         assertEquals(setOf("TS", "HLS"), report.formats)
         assertEquals(1_800_000_000_000L, report.expiryMillis)
-        assertFalse(report.toString().contains("secret"))
+        assertDiagnosticOmits(report, "secret")
         val bad = JSONObject("""{"max_connections":false,"active_cons":-1,"status":"https://private",
             "reservedConnections":"-2","exp_date":0,"allowed_output_formats":["token"]}""")
         assertNull(LiveProviderReport.read(bad))

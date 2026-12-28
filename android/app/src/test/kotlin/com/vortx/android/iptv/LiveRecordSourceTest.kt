@@ -1,5 +1,6 @@
 package com.vortx.android.iptv
 
+import com.vortx.android.assertDiagnosticOmits
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -37,7 +38,7 @@ class LiveRecordSourceTest {
         assertEquals(listOf(51L, 52L), first.entries.map { it.sequence })
         assertEquals(5125L, first.entries.last().durationMs)
         assertEquals("https://watch.example/live/news/52.ts", first.entries.last().url)
-        assertFalse(first.toString().contains("example"))
+        assertDiagnosticOmits(first, "example")
         assertFalse(first.entries.last().toString().contains("example"))
         assertTrue(first.after(first.entries.last())!!.isEmpty())
         val next = LiveRecordPlaylist.parse(recordRoot, recordList(52).replace("6.000", "5.125"))!!

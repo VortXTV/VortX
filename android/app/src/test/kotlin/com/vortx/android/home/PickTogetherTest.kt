@@ -8,6 +8,7 @@ import com.vortx.android.foryou.ForYouGenre.*
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -119,19 +120,22 @@ class PickTogetherTest {
     }
 
     @Test fun largeSourcesAreCappedBeforeDismissalOrRanking() {
-        var reads = 0
-        var rows = 0
-        var passed = 0
+        val reads = AtomicInteger()
+        val rows = AtomicInteger()
+        val passed = AtomicInteger()
         val huge = object : AbstractList<MetaItem>() {
             override val size = 1_000_000
             override fun get(index: Int): MetaItem {
-                reads++
-                return movie("$rows-$index", "Sci-Fi")
+                reads.incrementAndGet()
+                return movie("${rows.get()}-$index", "Sci-Fi")
             }
         }
-        val source = generateSequence { rows++; row().copy(id = "row$rows", items = huge) }
-        val pool = GroupPool.sample(source) { passed += it.size; it }
-        assertTrue(rows <= 48 && reads <= 512 && passed <= 512)
+        val source = generateSequence {
+            val rowNumber = rows.incrementAndGet()
+            row().copy(id = "row$rowNumber", items = huge)
+        }
+        val pool = GroupPool.sample(source) { passed.addAndGet(it.size); it }
+        assertTrue(rows.get() <= 48 && reads.get() <= 512 && passed.get() <= 512)
         assertEquals(512, pool.rank(List(6) { GroupVote(likes = setOf(SCIFI)) }).size)
     }
 

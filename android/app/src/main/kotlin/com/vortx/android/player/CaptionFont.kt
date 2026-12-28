@@ -109,7 +109,10 @@ internal object CaptionFont {
                 stage = temp
                 temp.writeBytes(bytes)
             }
-            visible() && settings.changeFont(true) { stage?.renameTo(target) == true }
+            visible() && settings.changeFont(true) {
+                val staged = stage ?: return@changeFont false
+                staged.renameTo(target)
+            }
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { false }
         finally { stage?.delete() }

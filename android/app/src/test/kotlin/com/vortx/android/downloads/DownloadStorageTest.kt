@@ -9,6 +9,7 @@ import java.io.File
 import java.io.InputStream
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Test
@@ -358,7 +359,7 @@ class DownloadStorageTest {
             "primary:Movies\\clips", "primary:Movies\u0000")) assertFalse(root, DownloadExport.allowedFolder(root))
     }
 
-    private class Output(
+    private class TestOutput(
         var free: Long = Long.MAX_VALUE,
         val change: (ByteArray) -> ByteArray = { it },
     ) : DownloadExport.Output {
@@ -380,12 +381,12 @@ class DownloadStorageTest {
         media.writeText("example")
         val limit = DownloadExport.MARGIN + 7
         for (free in listOf(-1L, 0L, limit - 1)) {
-            val output = Output(free)
+            val output = TestOutput(free)
             assertThrows(DownloadExport.NoSpace::class.java) { DownloadExport.copy(media, 7, output, { true }) }
             assertEquals(0, output.data.size())
         }
         assertFalse(DownloadExport.fits(Long.MAX_VALUE, Long.MAX_VALUE))
-        val output = Output(limit)
+        val output = TestOutput(limit)
         DownloadExport.copy(media, 7, output, { true })
         assertEquals("example", output.data.toString())
         assertEquals(1, output.reads)
@@ -395,19 +396,19 @@ class DownloadStorageTest {
         val original = ByteArray(540_319) { ((it * 31) % 251).toByte() }
         file.writeBytes(original)
         val size = original.size.toLong()
-        val ok = Output()
+        val ok = TestOutput()
         val progress = mutableListOf<Int>()
         DownloadExport.copy(file, size, ok, { true }) { progress += it }
         assertEquals(100, progress.last())
         assertTrue(progress.zipWithNext().all { it.first <= it.second })
         assertArrayEquals(original, ok.data.toByteArray())
-        for (bad in listOf(Output { it.copyOf(it.size - 1) }, Output { it + 0 },
-            Output { it.apply { this[130_001]++ } })) {
+        for (bad in listOf(TestOutput { it.copyOf(it.size - 1) }, TestOutput { it + 0 },
+            TestOutput { it.apply { this[130_001]++ } })) {
             assertTrue(runCatching { DownloadExport.copy(file, size, bad, { true }) }.isFailure)
             assertEquals(1, bad.reads)
         }
         for (expected in listOf(size - 1, size + 1, 0L)) {
-            assertTrue(runCatching { DownloadExport.copy(file, expected, Output(), { true }) }.isFailure)
+            assertTrue(runCatching { DownloadExport.copy(file, expected, TestOutput(), { true }) }.isFailure)
         }
         assertArrayEquals(original, file.readBytes())
     }
@@ -415,15 +416,15 @@ class DownloadStorageTest {
     @Test fun staleOwnerCancellationAndDecliningSpacePreventPublication() = fixture { _, file, _ ->
         file.writeBytes(ByteArray(2_000_000) { it.toByte() })
         for (cut in listOf(0, 25, 80)) {
-            val output = Output()
-            var progress = 0
+            val output = TestOutput()
+            val progress = AtomicInteger()
             assertTrue(runCatching {
-                DownloadExport.copy(file, file.length(), output, { progress < cut }) { progress = it }
+                DownloadExport.copy(file, file.length(), output, { progress.get() < cut }) { progress.set(it) }
             }.isFailure)
-            assertTrue(progress < 100)
+            assertTrue(progress.get() < 100)
             if (cut == 0) assertEquals(0, output.data.size())
         }
-        val shrinking = Output()
+        val shrinking = TestOutput()
         assertThrows(DownloadExport.NoSpace::class.java) {
             DownloadExport.copy(file, file.length(), shrinking, { true }) { shrinking.free = 1 }
         }

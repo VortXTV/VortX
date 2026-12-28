@@ -365,7 +365,7 @@ private fun PlaylistSettings(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
-            if (!canEdit || !viewer.canManagePlaylists()) {
+            if (viewer == null || !canEdit || !viewer.canManagePlaylists()) {
                 Text(if (viewer == null) "Open Add-ons to check your account." else stringResource(R.string.iptv_main_profile))
                 return@Column
             }
@@ -379,7 +379,7 @@ private fun PlaylistSettings(
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             )
 
-            viewer?.let { GuideSettingsEntry(it) }
+            GuideSettingsEntry(viewer)
 
             if (playlists.isNotEmpty()) {
                 InstalledSection(
@@ -390,7 +390,7 @@ private fun PlaylistSettings(
                 )
             }
 
-            val ownedCleanups = pendingCleanups.filter { it.ownerDigest != null && it.ownerDigest == viewer?.mainOwnerDigest }
+            val ownedCleanups = pendingCleanups.filter { it.ownerDigest != null && it.ownerDigest == viewer.mainOwnerDigest }
             if (pendingCleanups.any { it.ownerDigest == null }) {
                 Text(stringResource(R.string.iptv_cleanup_unverified), style = VortXTheme.type.body)
             }

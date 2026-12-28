@@ -163,7 +163,7 @@ internal fun TvAddonsScreen(
     val rendered = management
     var configureAddon by remember(viewer, rendered, locks) { mutableStateOf<InstalledAddon?>(null) }
     fun configure(addon: InstalledAddon, action: () -> Boolean) =
-        viewModel.retains(viewer) && viewer?.canEdit == true &&
+        viewer != null && viewModel.retains(viewer) && viewer.canEdit &&
             viewModel.accountReadiness.value == AddonAccountReadiness.Ready &&
             viewModel.state.value is UiState.Success &&
             viewModel.routeManagement.value === rendered &&

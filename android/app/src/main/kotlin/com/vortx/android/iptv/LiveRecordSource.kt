@@ -151,24 +151,24 @@ internal object LiveRecordMedia {
         for (at in bytes.indices step PACKET) {
             val end = at + PACKET
             val flags = byte(at + 3)
-            if (byte(at) != 0x47 || byte(at + 1) and 0x80 != 0 || flags and 0xc0 != 0 || flags and 0x30 == 0) return false
+            if (byte(at) != 0x47 || (byte(at + 1) and 0x80) != 0 || (flags and 0xc0) != 0 || (flags and 0x30) == 0) return false
             val pid = field(at + 1, 0x1f)
             if (pid == 1) return false // CAT
             var pos = at + 4
-            if (flags and 0x20 != 0) pos += 1 + byte(pos)
-            if (flags and 0x10 == 0) {
+            if ((flags and 0x20) != 0) pos += 1 + byte(pos)
+            if ((flags and 0x10) == 0) {
                 if (pos != end) return false
                 continue
             }
             if (pos >= end) return false
-            val begins = byte(at + 1) and 0x40 != 0
+            val begins = (byte(at + 1) and 0x40) != 0
             if (pid == 0 || pid == map) {
                 if (!begins || byte(pos) != 0) return false
                 pos++
                 if (pos + 12 > end || byte(pos + 6) != 0 || byte(pos + 7) != 0) return false
                 val stop = pos + 3 + field(pos + 1, 0x0f) - 4
-                if (stop > end - 4 || pos + 12 > stop || byte(pos + 1) and 0xf0 != 0xb0 ||
-                    byte(pos + 5) and 0xc1 != 0xc1 || !validSection(pos, stop + 4)) return false
+                if (stop > end - 4 || pos + 12 > stop || (byte(pos + 1) and 0xf0) != 0xb0 ||
+                    (byte(pos + 5) and 0xc1) != 0xc1 || !validSection(pos, stop + 4)) return false
                 if (pid == 0) {
                     if (byte(pos) != 0 || stop != pos + 12) return false
                     val next = field(pos + 10, 0x1f)
@@ -194,7 +194,7 @@ internal object LiveRecordMedia {
                 }
             } else if (pid in media && begins) {
                 if (pos + 9 > end || byte(pos) != 0 || byte(pos + 1) != 0 || byte(pos + 2) != 1 ||
-                    byte(pos + 6) and 0xf0 != 0x80 || pos + 9 + byte(pos + 8) > end) return false
+                    (byte(pos + 6) and 0xf0) != 0x80 || pos + 9 + byte(pos + 8) > end) return false
                 val flags = byte(pos + 7) and 0xc0
                 if (flags == 0x40 || flags == 0x80 && byte(pos + 8) < 5 || flags == 0xc0 && byte(pos + 8) < 10) return false
                 val video = when (media[pid]) { 0x01, 0x02, 0x1b, 0x24 -> true; else -> false }

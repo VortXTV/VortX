@@ -1,6 +1,8 @@
 package com.vortx.android.player.subtitles
 
+import com.vortx.android.assertDiagnosticOmits
 import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -89,7 +91,7 @@ class SeasonCaptionTest {
         assertTrue(files.approved()[second]!!.decodeToString().endsWith("\nTwo\n\n"))
         assertTrue(files.approved()[first]!!.decodeToString().endsWith("\nOne\n\n"))
         assertEquals(files, files.assign(2, episode(3)))
-        assertFalse(files.toString().contains("S02E02"))
+        assertDiagnosticOmits(files, "S02E02")
         val sami = document("S02E02.smi", "<SAMI><BODY><SYNC Start=0><P Class=EN>Hello<P Class=FR>Salut" +
             "<SYNC Start=1500><P Class=EN>&nbsp;<P Class=FR>&nbsp;</BODY></SAMI>")
         assertEquals(2, sami.tracks.size)
@@ -205,12 +207,12 @@ class SeasonCaptionTest {
         val batch = review(document("S02E01.srt"))
         val storage = store()
         val before = storage.snapshot()!!
-        var callbacks = 0
+        val callbacks = AtomicInteger()
         assertFalse(storage.save(batch, before) {
-            if (++callbacks == 2) SeasonCaptionStore.removeViewer(temp.root, "account", "profile")
+            if (callbacks.incrementAndGet() == 2) SeasonCaptionStore.removeViewer(temp.root, "account", "profile")
             true
         })
-        assertTrue(callbacks >= 2)
+        assertTrue(callbacks.get() >= 2)
         assertNull(store().snapshot()!!.active)
         assertFalse(temp.root.walkTopDown().any { it.isFile })
     }

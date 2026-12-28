@@ -393,15 +393,15 @@ class AddonsViewModel(
     )
 
     internal suspend fun editAddonSearch(snapshot: AddonManagementSnapshot, addon: InstalledAddon): AddonSearchEdit? {
-        val current = viewer.value
-        if (snapshot !== managementSnapshot || !retains(current) || snapshot.viewerToken !== current?.token) return null
+        val current = viewer.value ?: return null
+        if (snapshot !== managementSnapshot || !retains(current) || snapshot.viewerToken !== current.token) return null
         return (repo as? NativeCatalogRepository)?.editAddonSearch(snapshot, addon)?.getOrNull()
             ?.takeIf { managementSnapshot === snapshot && retains(current) }
     }
 
     internal suspend fun saveAddonSearch(edit: AddonSearchEdit, choice: AddonSearchChoice): Boolean {
-        val current = viewer.value
-        if (edit.snapshot !== managementSnapshot || !retains(current) || edit.snapshot.viewerToken !== current?.token) return false
+        val current = viewer.value ?: return false
+        if (edit.snapshot !== managementSnapshot || !retains(current) || edit.snapshot.viewerToken !== current.token) return false
         return (repo as? NativeCatalogRepository)?.saveAddonSearch(edit, choice)?.isSuccess == true
     }
 

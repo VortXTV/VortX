@@ -1,6 +1,7 @@
 package com.vortx.android.catalog
 
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -13,11 +14,11 @@ class FilmWatchOrdersTest {
 
     @Test fun matchesEveryAliasInBothOrders() {
         val guides = JSONArray(raw)
-        var count = 0
+        val count = AtomicInteger()
         repeat(guides.length()) { group ->
             val films = guides.getJSONObject(group).getJSONArray("films")
             repeat(films.length()) { i ->
-                count++
+                count.incrementAndGet()
                 val film = films.getJSONObject(i)
                 val imdb = film.getString("imdb")
                 val tmdb = film.getInt("tmdb")
@@ -29,7 +30,7 @@ class FilmWatchOrdersTest {
                 }
             }
         }
-        assertTrue(count > 100)
+        assertTrue(count.get() > 100)
     }
 
     @Test fun onlyMovieCompletionsForThisAdmittedGuideAreExposed() {

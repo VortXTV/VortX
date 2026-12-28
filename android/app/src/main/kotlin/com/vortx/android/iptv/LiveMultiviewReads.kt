@@ -47,8 +47,8 @@ internal class WallReads(
             if (bytes.size < 3 * 188 || bytes.size % 188 != 0) refused()
             for (i in bytes.indices step 188) {
                 val flags = bytes[i + 3].toInt()
-                if (bytes[i] != 0x47.toByte() || bytes[i + 1].toInt() and 0x80 != 0 ||
-                    flags and 0xc0 != 0 || flags and 0x30 == 0) refused()
+                if (bytes[i] != 0x47.toByte() || (bytes[i + 1].toInt() and 0x80) != 0 ||
+                    (flags and 0xc0) != 0 || (flags and 0x30) == 0) refused()
             }
         }
         checkOwner()

@@ -35,7 +35,7 @@ internal object DownloadFolder {
             tree.pathSegments.size == 2 && DocumentsContract.isTreeUri(tree))
         val system = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
         val provider = checkNotNull(context.packageManager.resolveContentProvider(AUTHORITY, 0))
-        require(provider.applicationInfo.flags and system != 0)
+        require((provider.applicationInfo.flags and system) != 0)
         val id = DocumentsContract.getTreeDocumentId(tree)
         require(DownloadExport.allowedFolder(id))
         return DocumentsContract.buildDocumentUriUsingTree(tree, id)

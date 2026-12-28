@@ -28,7 +28,7 @@ internal class CaptionVoiceOutput(private val context: Context) {
         val trusted = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
         val packages = services.map {
             val info = it.serviceInfo ?: return null
-            if (!info.enabled || !info.applicationInfo.enabled || info.applicationInfo.flags and trusted == 0) return null
+            if (!info.enabled || !info.applicationInfo.enabled || (info.applicationInfo.flags and trusted) == 0) return null
             info.packageName
         }.distinct()
         val configured = Settings.Secure.getString(context.contentResolver, Settings.Secure.TTS_DEFAULT_SYNTH)

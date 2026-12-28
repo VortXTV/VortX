@@ -4652,8 +4652,9 @@ fun PlayerScreen(
             canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
             browseHost?.current() == true
         val mini = rememberPlayerMini(
-            admitted = browseAllowed && (controlSheet.value == ControlSheet.BROWSE || controlSheet.value == ControlSheet.MORE) &&
-                pip.canDock() && browseHost?.current() == true,
+            admitted = browseHost != null && browseAllowed &&
+                (controlSheet.value == ControlSheet.BROWSE || controlSheet.value == ControlSheet.MORE) &&
+                pip.canDock() && browseHost.current(),
             sheet = controlSheet, engine = engine, paused = playerState.isPaused, route = { routeChangedAtMs },
             current = { pip.canDock() && ownsBrowser() }, toggle = ::userTogglePlayback,
             close = ::exitPlayer, showControls = ::showControls,

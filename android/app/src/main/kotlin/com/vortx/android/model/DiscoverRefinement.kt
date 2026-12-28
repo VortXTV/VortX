@@ -148,7 +148,8 @@ data class DiscoverFacts internal constructor(
             extraGenres != other.extraGenres || keywords != other.keywords
         return copy(
             eligibleType = eligibleType && other.eligibleType && first.name == next.name,
-            score = score.takeIf { it == other.score }, restricted = restricted || other.restricted,
+            score = score?.takeIf { other.score != null && it == other.score },
+            restricted = restricted || other.restricted,
             votes = votes.takeIf { it == other.votes }, status = status.takeIf { it == other.status },
             year = year.takeIf { it == other.year }, seasons = seasons.takeIf { it == other.seasons },
             extraGenres = extraGenres + other.extraGenres, conflictingGenres = genresDiffer,

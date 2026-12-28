@@ -76,7 +76,7 @@ private suspend fun readCaptionFont(context: Context, uri: Uri): CaptionFontPrev
                 val result = try {
                     val provider = context.packageManager.resolveContentProvider(checkNotNull(uri.authority), 0)
                     val flags = provider?.applicationInfo?.flags ?: 0
-                    if (flags and ApplicationInfo.FLAG_SYSTEM == 0 || !continuation.isActive) null else
+                    if ((flags and ApplicationInfo.FLAG_SYSTEM) == 0 || !continuation.isActive) null else
                         context.contentResolver.openFileDescriptor(uri, "r", cancel)?.use { descriptor ->
                             val length = descriptor.statSize
                             var face: Typeface? = null

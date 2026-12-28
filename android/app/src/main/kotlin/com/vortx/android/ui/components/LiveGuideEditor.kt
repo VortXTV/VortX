@@ -209,7 +209,7 @@ internal fun GuideSettingsSource(viewModel: LiveViewModel) {
 /** Settings uses only this viewer's existing Live rows. Opening it never widens the catalogue or loads a schedule. */
 @Composable
 internal fun GuideSettingsEntry(viewer: AddonViewer) {
-    val tv = LocalConfiguration.current.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION
+    val tv = (LocalConfiguration.current.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
     val publisher = remember(viewer) { viewer.repo.continueWatchingOwner() }
     val access = rememberLiveBackupAccess(publisher) ?: return
     val live = rememberLiveTVPreferences(publisher)

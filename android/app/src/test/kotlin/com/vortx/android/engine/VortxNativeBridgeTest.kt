@@ -70,8 +70,8 @@ class VortxNativeBridgeTest {
             val failure = runCatching {
                 bridge.load("owner", stream, registry(), maxResponseBytes = bytes - 1)
             }.exceptionOrNull()
-            assertTrue(failure is IllegalArgumentException)
-            assertEquals("Resource response exceeded body limit", failure?.message)
+            if (failure !is IllegalArgumentException) throw AssertionError("Expected an oversized response rejection", failure)
+            assertEquals("Resource response exceeded body limit", failure.message)
         }
     }
 

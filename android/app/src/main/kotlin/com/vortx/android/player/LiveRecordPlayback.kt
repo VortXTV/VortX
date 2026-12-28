@@ -56,7 +56,8 @@ private class LiveRecordReader(private val buffer: LiveRecordStore.Buffer) : Bas
     override fun read(target: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (left == 0L) return C.RESULT_END_OF_INPUT
-        val count = stream?.read(target, offset, minOf(length.toLong(), left).toInt()) ?: throw IOException()
+        val input = stream ?: throw IOException()
+        val count = input.read(target, offset, minOf(length.toLong(), left).toInt())
         if (count < 0) throw IOException()
         left -= count
         bytesTransferred(count)

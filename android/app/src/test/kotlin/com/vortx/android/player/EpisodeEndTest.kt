@@ -55,7 +55,7 @@ class EpisodeEndTest {
         timer.tick(1_001, false)
         assertEquals(5, timer.tick(600_000, true))
         assertEquals(5, timer.tick(900_000, true))
-        for (i in 1..4) assertEquals(5 - i, timer.tick(900_000L + i * 1_000, true))
+        for (i in 1..4) assertEquals(5 - i, timer.tick(900_000L + i * 1_000L, true))
         assertFalse(timer.claim(EndChoice.AUTO, current = true))
         assertEquals(0, timer.tick(905_000, true))
         assertTrue(timer.claim(EndChoice.AUTO, current = true))

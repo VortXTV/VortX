@@ -356,7 +356,7 @@ fun AddonsScreen(
                                 onToggle = { viewModel.toggleAddon(addon, viewer) },
                                 onRemove = { viewModel.remove(addon, viewer) },
                                 onConfigure = {
-                                    viewModel.retains(viewer) && viewer?.canEdit == true &&
+                                    viewer != null && viewModel.retains(viewer) && viewer.canEdit &&
                                         viewModel.accountReadiness.value == AddonAccountReadiness.Ready &&
                                         viewModel.state.value is UiState.Success &&
                                         viewModel.routeManagement.value === rendered &&

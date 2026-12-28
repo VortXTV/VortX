@@ -1,5 +1,6 @@
 package com.vortx.android.sources
 
+import com.vortx.android.assertDiagnosticOmits
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
@@ -139,8 +140,7 @@ class SourceShortlistTest {
         assertFalse(match.inPublication(groups(reel, direct.copy())))
         assertFalse(match.inPublication(listOf(groups.first().copy(base = "replacement"))))
         assertFalse(match.inPublication(groups(direct, direct)))
-        assertFalse(match.toString().contains("never-render"))
-        assertFalse(match.toString().contains("grant"))
+        assertDiagnosticOmits(match, "never-render", "grant")
         assertSame(reel, groups.first().streams.first())
     }
 

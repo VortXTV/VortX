@@ -8,6 +8,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 
 class EpisodeOrderStoreTest {
     @get:Rule val root = TemporaryFolder()
@@ -43,9 +44,9 @@ class EpisodeOrderStoreTest {
     @Test fun staleConcurrentOrCancelledEditsNeverOverwriteAndDeletionDoesNotResurrect() = runBlocking {
         val shelf = store()
         assertFalse(shelf.save(empty, edited) { false })
-        var calls = 0
-        assertFalse(shelf.save(empty, edited) { ++calls == 1 })
-        assertTrue(calls > 1)
+        val calls = AtomicInteger()
+        assertFalse(shelf.save(empty, edited) { calls.incrementAndGet() == 1 })
+        assertTrue(calls.get() > 1)
         assertEquals(empty, shelf.read())
         try {
             shelf.save(empty, edited) { throw CancellationException() }

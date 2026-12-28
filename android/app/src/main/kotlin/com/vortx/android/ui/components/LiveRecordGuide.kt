@@ -107,7 +107,7 @@ internal fun LiveRecordGuideButton(tv: Boolean, channel: LiveGuideChannel, show:
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             for (day in DayOfWeek.entries) {
                                 val bit = 1 shl (day.value - 1)
-                                RecordAction(tv, day.getDisplayName(TextStyle.SHORT, Locale.getDefault()), days and bit != 0) {
+                                RecordAction(tv, day.getDisplayName(TextStyle.SHORT, Locale.getDefault()), (days and bit) != 0) {
                                     days = days xor bit
                                 }
                             }

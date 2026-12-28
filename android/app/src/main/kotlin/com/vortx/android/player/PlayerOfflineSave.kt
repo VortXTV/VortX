@@ -168,7 +168,10 @@ private data class OfflineWriteProgress(val bytes: Long, val total: Long, val at
 private fun offlineWrite(previous: OfflineWriteProgress?, bytes: Long, total: Long, atMs: Long): OfflineWriteProgress {
     val speed = previous?.takeIf {
         it.total == total && bytes > it.bytes && bytes <= total && atMs > it.atMs
-    }?.let { (bytes - it.bytes) / (atMs - it.atMs).toDouble() / 1000.0 }
+    }?.let {
+        val bytesPerMs = (bytes - it.bytes) / (atMs - it.atMs).toDouble()
+        bytesPerMs / 1000.0
+    }
     return OfflineWriteProgress(bytes, total, atMs, speed)
 }
 

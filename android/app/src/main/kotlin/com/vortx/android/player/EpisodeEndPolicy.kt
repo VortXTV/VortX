@@ -31,7 +31,7 @@ internal data class EpisodeEndOptions(
         fun decode(bits: Int?): EpisodeEndOptions {
             if (bits == null) return EpisodeEndOptions()
             val safe = bits.takeIf { it in 0..63 } ?: 0
-            fun enabled(bit: Int) = safe and bit != 0
+            fun enabled(bit: Int) = (safe and bit) != 0
             return EpisodeEndOptions(enabled(1), enabled(2), enabled(4), enabled(8), enabled(16), enabled(32))
         }
     }

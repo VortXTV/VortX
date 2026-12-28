@@ -53,7 +53,7 @@ private fun singleSceneDisplay(): () -> Boolean {
             runCatching {
                 val current = view.display
                 current != null && current.isValid && current.displayId == Display.DEFAULT_DISPLAY &&
-                    current.state == Display.STATE_ON && current.flags and Display.FLAG_PRESENTATION == 0 &&
+                    current.state == Display.STATE_ON && (current.flags and Display.FLAG_PRESENTATION) == 0 &&
                     manager.displays.singleOrNull()?.displayId == current.displayId
             }.getOrDefault(false)
         }

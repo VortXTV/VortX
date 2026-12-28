@@ -69,7 +69,7 @@ private class FavouriteApps(val app: Context, val pins: TvAppPins, val scope: Co
             val info = match.activityInfo ?: return@mapNotNull null
             val owner = info.applicationInfo ?: return@mapNotNull null
             info.takeIf { TvAppPins.offered(info.id(), app.packageName, info.enabled && owner.enabled, info.exported,
-                owner.flags and ApplicationInfo.FLAG_SUSPENDED != 0, info.permission) }
+                (owner.flags and ApplicationInfo.FLAG_SUSPENDED) != 0, info.permission) }
         }.distinctBy { it.id() }
     }
 
@@ -143,7 +143,7 @@ private class FavouriteApps(val app: Context, val pins: TvAppPins, val scope: Co
 @Composable
 private fun rememberFavouriteApps(): FavouriteApps? {
     val app = LocalContext.current.applicationContext as? VortXApplication ?: return null
-    if (LocalConfiguration.current.uiMode and Configuration.UI_MODE_TYPE_MASK != Configuration.UI_MODE_TYPE_TELEVISION &&
+    if ((LocalConfiguration.current.uiMode and Configuration.UI_MODE_TYPE_MASK) != Configuration.UI_MODE_TYPE_TELEVISION &&
         !app.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)) return null
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     if (lifecycle.currentStateFlow.collectAsState().value != Lifecycle.State.RESUMED) return null

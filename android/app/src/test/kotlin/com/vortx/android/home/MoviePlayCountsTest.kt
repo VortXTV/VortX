@@ -211,7 +211,7 @@ class MoviePlayCountsTest {
         assertFalse(jump.accept(receipt))
         val rewind = attempt()
         repeat(3) { pass ->
-            for (s in 0L..49L) rewind.coverage.sample(mount, frame(s).copy(seekRevision = pass.toLong()), (pass * 50 + s) * 1000)
+            for (s in 0L..49L) rewind.coverage.sample(mount, frame(s).copy(seekRevision = pass.toLong()), (pass * 50L + s) * 1000)
         }
         assertFalse(rewind.accept(receipt))
         for (invalid in listOf<(PlayerState) -> PlayerState>({ it.copy(isPaused = true) },

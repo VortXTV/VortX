@@ -3,6 +3,7 @@ package com.vortx.android.player.subtitles
 import com.vortx.android.player.SubtitleInspection
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -153,12 +154,12 @@ class LocalCuePreviewTest {
 
     @Test fun waveformUsesOnlyTheChosenPcmWindowAndHandlesStereoSilenceAndCancellation() {
         val data = wav()
-        var total = 0
+        val total = AtomicInteger()
         fun sample(start: Long, current: () -> Boolean = { true }) =
             CueWave.read(CueWindow(start), data.size.toLong(), current) { offset, dst ->
                 val count = minOf(dst.remaining(), data.size - offset.toInt(), 512)
                 if (count <= 0) -1 else {
-                    total += count
+                    total.addAndGet(count)
                     dst.put(data, offset.toInt(), count)
                     count
                 }
@@ -167,12 +168,12 @@ class LocalCuePreviewTest {
         assertEquals(CueWave.BINS, peaks.size)
         assertEquals(CueWave.BINS / 2, peaks.indices.single { peaks[it] > 0 })
         assertEquals(1f, peaks.max(), .0001f)
-        assertTrue(total <= 65_536 + 10 * 8_000 * 4)
+        assertTrue(total.get() <= 65_536 + 10 * 8_000 * 4)
         assertTrue(requireNotNull(sample(0)).all { it == 0f })
         assertNull(sample(21_000))
-        var reads = 0
-        assertNull(sample(10_000) { ++reads < 4 })
-        assertTrue(reads >= 4)
+        val reads = AtomicInteger()
+        assertNull(sample(10_000) { reads.incrementAndGet() < 4 })
+        assertTrue(reads.get() >= 4)
         data[20] = 3 // float format, unsupported
         assertNull(sample(10_000))
         data[20] = 1

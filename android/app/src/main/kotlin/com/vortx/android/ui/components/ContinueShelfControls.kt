@@ -326,7 +326,7 @@ internal fun continueCard(item: MetaItem, tv: Boolean): ContinueCard? {
                 stringResource(R.string.cw_last_air, date.format(Instant.ofEpochMilli(air.lastAt)))
             else stringResource(R.string.cw_last_unknown)
             if (air?.next != null && air.nextAt != null && air.daysUntilNext != null) {
-                val days = air.daysUntilNext
+                val days: Long = air.daysUntilNext
                 val countdown = if (days == 0L) stringResource(R.string.cw_today)
                     else pluralStringResource(R.plurals.cw_countdown, days.toInt(), days)
                 notes += stringResource(R.string.cw_next, air.next.season, air.next.episode, countdown,

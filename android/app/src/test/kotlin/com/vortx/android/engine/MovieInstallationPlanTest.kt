@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.assertDiagnosticOmits
 import com.vortx.android.sources.SourcePinOrigin
 import org.json.JSONArray
 import org.json.JSONObject
@@ -32,7 +33,7 @@ class MovieInstallationPlanTest {
         assertEquals(enabled.map { it.id }, result.addons.map { it.id })
         assertEquals("2", JSONObject(result.addons[2].manifestJson!!).getString("version"))
         assertEquals(SourcePinOrigin.installed("owner", fresh), result.pins)
-        assertFalse(plan.toString().contains("config"))
+        assertDiagnosticOmits(plan, "config")
     }
 
     @Test fun foreignReorderedOrExcessiveInstallationsDoNotReuseTheProjection() {

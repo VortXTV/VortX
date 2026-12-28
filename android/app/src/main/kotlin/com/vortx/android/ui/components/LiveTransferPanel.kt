@@ -114,7 +114,7 @@ private fun LiveDocument(
             val data = result.data
             val uri = data?.data
             val permission = if (writing) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else Intent.FLAG_GRANT_READ_URI_PERMISSION
-            if (uri == null || data.flags and permission == 0 ||
+            if (uri == null || (data.flags and permission) == 0 ||
                 data.clipData?.let { it.itemCount != 1 || it.getItemAt(0).uri != uri } == true ||
                 !isLocalDocument(uri.scheme, uri.authority, uri.pathSegments)) return@register done(null)
             scope.launch {
