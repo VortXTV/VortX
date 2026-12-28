@@ -639,6 +639,22 @@ enum BingeSourceMemoryRaceContractTests {
         guard let token, let proof = anchor(token, installed) else {
             expect(false, "admit one exact installation"); return
         }
+        // The advance diagnostic names the check isCandidate actually failed, one reason per negative.
+        let reasons: [(CoreStream, String)] = [(different, "release"), (opaque, "redirectURL"), (expired, "redirectURL"),
+            (smaller, "resolution"), (foreign, "language"), (unlabelled, "unlabelled"), (raw, "uncached"),
+            (unknownAudio, "audioUnproven")]
+        for (row, reason) in reasons {
+            expect(proof.candidateRejection(row) == reason, "\(row.url ?? row.infoHash ?? "row") is rejected as \(reason)")
+            expect(!proof.admits(row) && proof.advanceRejection(row, cachedHashes: [], directOnly: false) == reason,
+                   "the advance reason agrees with admits for \(reason)")
+        }
+        expect(proof.candidateRejection(watched) == nil && proof.advanceRejection(watched, cachedHashes: [], directOnly: true) == nil,
+               "the watched row has no rejection reason")
+        expect(proof.candidateRejection(raw, cachedHashes: ["abcdef"]) == nil && proof.candidateRejection(raw, directOnly: true) == "torrent",
+               "a cached hash is a candidate unless only direct links may advance")
+        // Torrentio tags each torrent as its own release and omits the language for English-only files.
+        let torrentio = stream(#"{"url":"https://fixture.invalid/resolve/x/hash/null/1/Show.S01E02.2160p.WEB.mkv","name":"Torrentio\n4k","description":"Show.S01E02.2160p.WEB.mkv\n👤 9 💾 1 GB","behaviorHints":{"bingeGroup":"torrentio|hash"}}"#)
+        expect(proof.candidateRejection(torrentio) == "release", "a per-torrent release tag fails the release proof first")
         func namedFile(_ name: String) -> CoreStream {
             stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"2160p WEB-DL English","behaviorHints":{"bingeGroup":"cut","filename":"\#(name)"}}"#)
         }
