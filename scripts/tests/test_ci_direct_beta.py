@@ -1526,11 +1526,12 @@ printf 'invalid marker' > "$2"
         previous = self.assert_hosted_jni_roster(self.frozen_android_source, classes, subset)
         mutation = MODULE.MUTATION_JNI_CLASS
         current = self.assert_hosted_jni_roster(lambda path: (ROOT / path).read_text(),
-                                                {**classes, mutation: 31}, {**subset, mutation: 31})
-        self.assertEqual(tuple(sum(map(len, roster.values())) for roster in current), (129, 74))
+                                                {**classes, mutation: 32}, {**subset, mutation: 32})
+        self.assertEqual(tuple(sum(map(len, roster.values())) for roster in current), (130, 75))
         additions = {
             "direct removal honours the exact reviewed installation and keeps configured peers",
             "reorder needs the displayed revision and a complete permutation of installed rows",
+            "offlineTraktPreviewRechecksOwnerAndDoesNotReplayHistory",
             "portableHistoryCannotMakeAValidGenericAccountTooLargeToSync",
             "portableHistoryUsesOneVerifiedCheckpointAndRejectsStalePreviews",
             "portableHistoryRejectsCrossKeyTypeConflictsBeforeWritingAnyRows",
@@ -1540,6 +1541,8 @@ printf 'invalid marker' > "$2"
             "portableHistoryRoundTripsOlderPartialEpisodesOutsideTheContinueWatchingRail",
             "portableHistoryRechecksTheMountAndLocalPlaybackImmediatelyBeforeWrite",
         }
+        self.assertEqual(additions - {"direct removal honours the exact reviewed installation and keeps configured peers"},
+                         MODULE.BETA058_4_MUTATION_CASES)
         for original, updated in zip(previous, current):
             self.assertEqual(updated, {**original, mutation: original[mutation] | additions})
 
