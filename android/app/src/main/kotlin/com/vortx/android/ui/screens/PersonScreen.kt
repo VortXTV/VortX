@@ -11,6 +11,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.Dp
 import com.vortx.android.model.MediaType
 import com.vortx.android.person.PersonLifeLine
+import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.CinemaLandscapeArt
 import com.vortx.android.ui.prefs.PosterStylePreferences
@@ -154,6 +155,8 @@ fun PersonScreen(
             if (visible.isNotEmpty()) {
                 items(visible, key = { it.id }) { item ->
                     PosterCard(
+                        menuItem = item,
+                        menu = PosterCardMenu.TRAILER_ONLY,
                         title = item.name,
                         subtitle = item.year,
                         onClick = { openTitle(item) },

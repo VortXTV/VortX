@@ -480,6 +480,7 @@ private fun TvHomeContent(
         TvHomeCatalogBrowse(
             catalog = catalog,
             onBack = ::closeCatalog,
+            onDetails = onItem,
             onItem = if (catalog != null && tvUsesLocalContinueWatchingResume(catalog)) onLocalResume
                 else { item -> if (catalog != null && genres.accepts(catalog, item)) onItem(item) },
             onLoadNextPage = onLoadRowPage,
@@ -607,6 +608,7 @@ private fun TvCatalogRow(
                         TvCinemaCard(
                             item = item,
                             onClick = { onClickItem(item) },
+                            onDetails = { onItem(item) },
                             onFocused = { onFocused(item); if (isContinueWatchingRow) focusedCwItem = item },
                             focusRequester = cardFocus,
                             width = TvPosterLayoutPolicy.continueWatchingWidth(viewportWidth),

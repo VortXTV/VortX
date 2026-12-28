@@ -65,7 +65,7 @@ struct FreshPlaybackOriginPolicy<Token: Equatable> {
 
 /// A decoder EOF is not necessarily content completion: a truncated HTTP/torrent response can end cleanly
 /// after one frame. Only load-owned media telemetry is evidence here, never UI scrub/resume targets or CW
-/// persistence floors. Keep unknown-duration/live/trailer semantics unchanged and tolerate a small final tail.
+/// persistence floors. Keep live and unknown-duration semantics unchanged and tolerate a small final tail.
 struct PlaybackCompletionEvidence<Token: Equatable> {
     enum Decision: Equatable {
         case allowCompletion
@@ -126,11 +126,13 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
         // A same-source reopen can end before its duration notification arrives. Only a caller's
         // exact owned finite source receipt may provide this fallback; a current duration wins.
         let finiteFallback = knownDurationFallback.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        guard !isLive, !isTrailer, let duration = duration ?? finiteFallback else { return .allowCompletion }
+        guard !isLive, let duration = duration ?? finiteFallback else { return .allowCompletion }
         // A short source inside the usual tail can still cut off a scene. Allow only the decoder's
         // final tick margin until that scene ends, including a story with no declared end.
-        guard let position = position ?? (protectedUntil > 0 ? 0 : nil) else { return .allowCompletion }
-        let tailTolerance = position < protectedUntil ? 2 : min(30, max(2, duration * 0.01))
+        guard let position = position ?? (isTrailer || protectedUntil > 0 ? 0 : nil) else { return .allowCompletion }
+        // Only the full player uses this guard. A truncated trailer can report a clean EOF
+        // when its last buffered packet drains. Keep only the final decoder tick margin.
+        let tailTolerance = isTrailer || position < protectedUntil ? 2 : min(30, max(2, duration * 0.01))
         guard position < duration - tailTolerance else { return .allowCompletion }
         rejectedEOF = true
         return .premature(position: position, duration: duration)

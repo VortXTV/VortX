@@ -1,11 +1,96 @@
 import SwiftUI
 
-/// Only mounted, visible previews with sound can make their parent recede.
+/// The idle clock can start before sound is authorized. Keep the actual audio
+/// signal separate for consumers that need to know whether playback is audible.
+struct TrailerBackdropMovingKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        let child = nextValue()
+        value = value || child
+    }
+}
+
 struct TrailerBackdropPlayingKey: PreferenceKey {
     static let defaultValue = false
     static func reduce(value: inout Bool, nextValue: () -> Bool) {
         let child = nextValue()
         value = value || child
+    }
+}
+
+/// An opted-in preview may open its audio track while muted. Only the visible,
+/// moving hero can request sound. A failed activation is distinct from a mute.
+struct TrailerPreviewAudio {
+    enum Output: String {
+        case disabled, customMute, prepared, sessionPending, muted, noOutput, retrySidecar, sidecarRejected, ready
+    }
+
+    static func mayReveal(visible: Bool, allowed: Bool, volume: Double?, covered: Bool) -> Bool {
+        guard visible, allowed, !covered, let volume else { return false }
+        return volume.isFinite && volume > 0
+    }
+
+    static func output(muted: Bool?, volume: Double?, driver: String?, rate: Int?) -> Output {
+        guard muted == false, let volume, volume.isFinite, volume > 0 else { return .muted }
+        guard let driver, !["", "null", "pcm"].contains(driver), (rate ?? 0) > 0 else { return .noOutput }
+        return .ready
+    }
+
+    private(set) var volumeLimit = 100.0
+    private(set) var customTrack = false
+    private var customRate = false
+    private(set) var requested = false
+    private var retryPending = false
+    private var retries = 0
+    private var retriedSidecar = false
+    var permitted: Bool { volumeLimit > 0 }
+
+    init(options: [(key: String, value: String)] = []) {
+        for (key, value) in options {
+            let value = value.lowercased()
+            switch key.lowercased() {
+            case "mute" where !["no", "false", "0"].contains(value),
+                 "no-audio" where !["no", "false", "0"].contains(value),
+                 "ao" where value == "null" || value == "pcm":
+                volumeLimit = 0
+            case "volume":
+                if let level = Double(value), level.isFinite { volumeLimit = min(volumeLimit, max(0, level)) }
+            case "audio", "aid":
+                if ["no", "false", "off", "0"].contains(value) { volumeLimit = 0 }
+                if value != "auto" { customTrack = true }
+            case "audio-samplerate": customRate = true
+            default: break
+            }
+        }
+    }
+
+    func routeRate(_ rate: Double) -> Int? {
+        guard !customRate, rate.isFinite, (8000...384000).contains(rate) else { return nil }
+        return Int(rate.rounded())
+    }
+
+    mutating func requestSound(_ enabled: Bool) {
+        requested = enabled && permitted
+        retryPending = false
+        retries = 0
+    }
+
+    mutating func activationFailed() {
+        retryPending = requested
+    }
+
+    mutating func takeSidecarRetry(hasTrack: Bool) -> Bool {
+        guard requested, !customTrack, !hasTrack, !retriedSidecar else { return false }
+        retriedSidecar = true
+        return true
+    }
+
+    /// Called at most once per second from advancing video, never by a timer.
+    mutating func takeActivationRetry() -> Bool {
+        guard requested, retryPending, retries < 2 else { return false }
+        retryPending = false
+        retries += 1
+        return true
     }
 }
 
@@ -28,9 +113,18 @@ final class TrailerVideoProgress<Owner: Equatable> {
     private var owner: Owner?
     private var last: (time: Double, position: Double, count: UInt64)?
     private var baseline: (time: Double, position: Double)?
+    private var picturePosition: Double?
     private var recovered = false
     private var finished = false
     private var soundSampleAt: Double?
+
+    /// The audio sidecar can run past the last picture before an unexpected EOF.
+    /// Rewind only a continuous, visible interval on this exact load and sample.
+    func resumePosition(owner: Owner, at seconds: Double) -> Double {
+        guard self.owner == owner, last?.position == seconds, let picturePosition,
+              seconds - picturePosition >= 1 else { return seconds }
+        return picturePosition
+    }
 
     /// Probe late sidecar readiness and audio-session changes without polling on every frame.
     func shouldSampleSound(at uptime: Double) -> Bool {
@@ -57,10 +151,12 @@ final class TrailerVideoProgress<Owner: Equatable> {
         guard let last, let baseline, uptime > last.time, uptime - last.time <= 2,
               seconds > last.position, seconds - last.position <= 3 else {
             self.baseline = (uptime, seconds)
+            picturePosition = seconds
             return .waiting
         }
         if drawables != last.count {
             self.baseline = (uptime, seconds)
+            picturePosition = seconds
             return .moving
         }
         guard uptime - baseline.time >= 6, seconds - baseline.position >= 3 else { return .waiting }

@@ -36,6 +36,7 @@ import com.vortx.android.ui.theme.VortXTheme
 @Composable
 internal fun SourceSearchField(
     query: SourceSearchQuery,
+    showExplanations: Boolean,
     onChange: (SourceSearchQuery) -> Unit,
     modifier: Modifier = Modifier,
     clearIcon: Boolean = true,
@@ -55,7 +56,7 @@ internal fun SourceSearchField(
         } else null,
         label = { Text(stringResource(R.string.source_search_placeholder), maxLines = 1, overflow = TextOverflow.Ellipsis) },
         placeholder = { Text(stringResource(R.string.source_search_hint), style = VortXTheme.type.body.copy(color = colors.artworkDetail), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        supportingText = if (query.isActive) {
+        supportingText = if (showExplanations && query.isActive) {
             { Text(query.explanation, color = colors.artworkDetail) }
         } else null,
         singleLine = true,

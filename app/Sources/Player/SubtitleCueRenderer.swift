@@ -251,7 +251,7 @@ final class SubtitleCueRenderer {
                   start.isFinite, end.isFinite, start >= 0, end > start,
                   start <= maximumTimelineSeconds, end <= maximumTimelineSeconds,
                   end - start <= maximumCueDuration else { continue }
-            let cleaned = cleanASSText(fields[textIdx])
+            let cleaned = cleanText(fields[textIdx])
             guard !cleaned.isEmpty, cleaned.unicodeScalars.count <= maximumCueTextScalars else { continue }
             cues.append(SubtitleCue(start: start, end: end, text: cleaned, followsControls: false))
         }
@@ -281,17 +281,6 @@ final class SubtitleCueRenderer {
             active.append(cue)
         }
         return accepted
-    }
-
-    /// Flatten one ASS Dialogue Text field to plain display text: convert `\N` / `\n` hard breaks to newlines
-    /// and `\h` to a space, then reuse `cleanText` to strip `{\...}` override blocks, any inline tags, and HTML
-    /// entities. (`parseTimestamp` already accepts the `H:MM:SS.cc` ASS time form.)
-    nonisolated private static func cleanASSText(_ input: String) -> String {
-        var out = input
-        out = out.replacingOccurrences(of: "\\N", with: "\n")
-        out = out.replacingOccurrences(of: "\\n", with: "\n")
-        out = out.replacingOccurrences(of: "\\h", with: " ")
-        return cleanText(out)
     }
 
     // MARK: - Leaked ASS metadata repair (issue #76)
@@ -414,9 +403,7 @@ final class SubtitleCueRenderer {
     /// ASS override blocks (`{\an8}`), and HTML entities. libmpv/libass would style these; our overlay renders
     /// plain text, so we remove the tags rather than half-render them. Leaves the line breaks intact.
     nonisolated private static func cleanText(_ input: String) -> String {
-        var out = input
-        // Remove ASS/SSA override blocks: {\an8}, {\i1}, etc.
-        out = out.replacingOccurrences(of: "\\{[^}]*\\}", with: "", options: .regularExpression)
+        var out = PlainCaptionText.display(input)
         // Remove any angle-bracket tag: <i>, </i>, <b>, <font color="...">, <c.yellow>, <00:00:01.000>, etc.
         out = out.replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
         // Decode the handful of entities that show up in subtitle text.

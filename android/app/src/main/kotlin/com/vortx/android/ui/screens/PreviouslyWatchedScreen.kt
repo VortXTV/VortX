@@ -9,12 +9,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.components.ErrorState
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
@@ -56,11 +58,13 @@ fun PreviouslyWatchedScreen(
         when (val loaded = state) {
             is UiState.Loading -> ShimmerGrid()
             is UiState.Error -> ErrorState(loaded.message, onRetry = viewModel::retry)
-            is UiState.Success -> PosterGrid(
-                items = history,
-                onItem = onItem,
-                emptyHint = "Titles you watch appear here, even when they are not saved.",
-            )
+            is UiState.Success -> CompositionLocalProvider(LocalCardTrailerAdmission provides { _, owner -> owner == loaded.data.owner }) {
+                PosterGrid(
+                    items = history,
+                    onItem = onItem,
+                    emptyHint = "Titles you watch appear here, even when they are not saved.",
+                )
+            }
         }
     }
 }

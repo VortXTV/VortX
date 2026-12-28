@@ -1330,6 +1330,53 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun aCachedDetailCannotAdmitALiveOrPrivateTrailer() = runBlocking {
+        val transport = Transport()
+        val item = MetaItem("tt1234567", MediaType.SERIES, "Selected title")
+        val raw = transport.fixture.getJSONObject("meta").getJSONObject("meta").put("id", item.id)
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val owner = repo.continueWatchingOwner()
+            val token = checkNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+            for (flag in listOf("isLive", "hasScheduledVideos", "private")) {
+                raw.put(flag, true)
+                repo.meta(item.type, item.id).getOrThrow()
+                assertNotNull(repo.peekMeta(item.type, item.id))
+                assertNull(flag, repo.cardTrailerMetadata(item, owner, token))
+                raw.remove(flag)
+            }
+        }
+    }
+
+    @Test fun selectingARelatedTrailerPreservesTheVisibleDetailAndItsOwnerTicket() = runBlocking {
+        val transport = Transport()
+        val item = MetaItem("tt1234567", MediaType.SERIES, "Selected title")
+        transport.fixture.getJSONObject("meta").getJSONObject("meta").put("id", item.id)
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val owner = repo.continueWatchingOwner()
+            val token = checkNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+            val screen = session.read().owner
+            var ticket: java.util.UUID? = null
+            val visible = NativeProviderLeg(VortxResourceRequest(VortxResourceRequest.Resource.META, "series", "tt7654321"),
+                VortxResourceAddon("fixture", "https://fixture.invalid/manifest.json", "{}"))
+            session.loadProviders("meta", screen, listOf(visible)) { _, proof -> ticket = proof }
+            assertTrue(session.retainsMetaTicket(screen, checkNotNull(ticket)))
+            val requests = mutableListOf<Pair<String, String>>()
+            transport.observeRequest = { call ->
+                val request = call.getJSONObject("request")
+                requests += request.getString("resource") to request.getString("id")
+            }
+            assertNull(repo.cardTrailerMetadata(item, owner.copy(revision = owner.revision + 1), token))
+            assertTrue(requests.isEmpty())
+            assertEquals(item.id, repo.cardTrailerMetadata(item, owner, token)?.id)
+            assertEquals(listOf("meta" to item.id), requests)
+            transport.fixture.getJSONObject("meta").getJSONObject("meta").put("isLive", true)
+            assertNull(repo.cardTrailerMetadata(item, owner, token))
+            assertTrue(session.retainsMetaTicket(screen, checkNotNull(ticket)))
+        }
+    }
+
     @Test fun seriesOpeningElidesOnlyTheDuplicatePublicDescription() = runBlocking {
         suspend fun checkOpening(case: String, expectedMeta: Int) {
             val transport = Transport()

@@ -2127,8 +2127,25 @@ private struct PlayerTouchOptionsPanel: View {
     let volume: () -> AnyView
     let routePicker: () -> AnyView
     let dismiss: () -> Void
+    var activate: ((PlayerTouchOptionAction) -> Void)?
+    var returningTo: String?
+    @FocusState private var focus: String?
+    @AccessibilityFocusState private var spokenFocus: String?
 
     var body: some View {
+        ScrollViewReader { proxy in
+            content
+                .onAppear {
+                    guard let id = returningTo, actions.contains(where: { $0.id == id }) else { return }
+                    proxy.scrollTo(id, anchor: .center)
+                    focus = id
+                    spokenFocus = id
+                }
+        }
+        .accessibilityAction(.escape, dismiss)
+    }
+
+    private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -2144,13 +2161,15 @@ private struct PlayerTouchOptionsPanel: View {
                 ForEach(actions) { item in
                     Button {
                         dismiss()
-                        item.action()
+                        if let activate { activate(item) } else { item.action() }
                     } label: {
                         Label(item.title, systemImage: item.icon)
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .focused($focus, equals: item.id)
+                    .accessibilityFocused($spokenFocus, equals: item.id)
                 }
             }
             .padding(16)
@@ -2546,7 +2565,7 @@ struct PlayerScreen: View {
 
     private enum Panel: Identifiable, Equatable {
         case speed, subtitles, subtitleSettings, secondarySubtitles, subtitleLanguage(code: String, label: String), audio, audioSettings, video, sources, sourceAudio, episodes, info, playerSettings, sleep, quality, chapters, engine
-        case queue, queueItem(UUID), customizeControls, replay, liveAlternatives
+        case queue, queueItem(UUID), customizeControls, replay, liveAlternatives, touchOptions
         var id: Int {
             switch self {
             case .speed: 0; case .subtitles: 1; case .subtitleSettings: 2; case .audio: 3
@@ -2554,7 +2573,7 @@ struct PlayerScreen: View {
             case .playerSettings: 8; case .sleep: 9; case .episodes: 10; case .quality: 11
             case .chapters: 12; case .engine: 13; case .secondarySubtitles: 14
             case .subtitleLanguage: 15; case .sourceAudio: 16
-            case .queue: 17; case .queueItem: 18; case .customizeControls: 19; case .replay: 20; case .liveAlternatives: 21
+            case .queue: 17; case .queueItem: 18; case .customizeControls: 19; case .replay: 20; case .liveAlternatives: 21; case .touchOptions: 22
             }
         }
         var title: String {
@@ -2571,6 +2590,7 @@ struct PlayerScreen: View {
             case .customizeControls: String(localized: "Customize player controls")
             case .replay: String(localized: "Replay tools")
             case .liveAlternatives: String(localized: "Alternative channels")
+            case .touchOptions: String(localized: "Player options")
             }
         }
         /// These panels can lead to a file picker before a replacement stream is ready.
@@ -2588,7 +2608,7 @@ struct PlayerScreen: View {
     /// A panel row: a section header (`isHeader`, not tappable), a selectable choice (with optional
     /// right-aligned `detail`), or a drill-in. Mirrors tvOS `OptionRow`.
     private struct Row: Identifiable {
-        let id = UUID()
+        var id = UUID().uuidString
         let label: String
         var detail: String = ""
         var selected: Bool = false
@@ -2600,6 +2620,7 @@ struct PlayerScreen: View {
         var wraps: Bool = false
         var isEnabled: Bool = true
         var accessibilityHint: String = ""
+        var isSourceChoice: Bool = false
         var sourceBadges: PlayerSourceBadges?
         var apply: () -> Void = {}
     }
@@ -2769,6 +2790,14 @@ struct PlayerScreen: View {
     /// See `exitPlayerFullScreenIfNeeded` (item 6).
     @State private var macWasFullScreenAtOpen = false
     #endif
+    private typealias PanelOwner = PlayerPanelOwner<PlaybackMutationTarget, PlayerLoadToken>
+    private typealias PanelHistory = PlayerPanelHistory<Panel, PanelOwner>
+    @State private var panelHistory = PanelHistory()
+    @State private var invokingPanelRow: String?
+    @State private var returningPanelRow: String?
+    @State private var returningTouchOption: String?
+    @FocusState private var panelFocus: String?
+    @AccessibilityFocusState private var spokenPanelFocus: String?
     @State private var panel: Panel?
     @State private var panelRows: [Row] = []   // cached so a 4×/s clock tick doesn't re-rank a thousand sources
     @State private var forcedLandscape = false
@@ -2892,6 +2921,7 @@ struct PlayerScreen: View {
     /// consumes it once when the replacement mount publishes selectable tracks.
     @State private var pendingAudioReapply: PlayerRecoveryAudioChoice?
     @State private var issuedAudio: AppleTrackRecoveryPolicy.IssuedAudio<PlayerLoadToken>?
+    @State private var explicitEpisodeAudio: AppleTrackRecoveryPolicy.EpisodeMix?
     // A DV-remux switch that starts at 0 (forward-only, the resume seek is dropped) keeps the REAL resume
     // point here, so the periodic / exit progress writes refuse to REGRESS the account resume below it. Clears
     // once the playhead passes it. iOS port of TVPlayerView.suppressedResumeFloor.
@@ -2953,6 +2983,7 @@ struct PlayerScreen: View {
     @State private var nextEpisodeAttemptPolicy = PreparedEpisodeAttemptPolicy()
     @State private var showShare = false             // system share sheet
     @State private var showWatchParty = false
+    @State private var returningFromWatchParty = false
     @Environment(\.scenePhase) private var watchPartyScenePhase
     @State private var watchPartySleepHold = false
     @State private var watchPartyEnabled = WatchPartyPanelModel.betaEnabled
@@ -3354,6 +3385,7 @@ struct PlayerScreen: View {
     /// True once this foreground has already booked its one delayed loopback re-check, so a foreground can never
     /// queue more than one (no busy loop). Cleared on every foreground entry.
     @State private var foregroundMountRecheckArmed = false
+    @State private var foregroundVisit = UUID()
     @State private var foregroundMountRevalidation = ForegroundMountRevalidation<PlayerLoadToken>()
     /// How long the delayed re-check waits. `VortxNativeServer` clears `publishedPort` on background and only
     /// restarts at scenePhase `.active`, which lands AFTER `willEnterForeground`, so at revalidation time
@@ -3467,7 +3499,9 @@ struct PlayerScreen: View {
         .onAppear {
             FullscreenPlaybackGate.shared.playerDidAppear(playbackGateToken)
             if privatePlayback == nil, !isTrailer { RecentPlayback.shared.record(.begin, screen: playbackGateToken) }
-            LoopbackPlaybackAssertion.begin(for: url)
+            #if os(iOS)
+            ApplePlaybackLifecycle.shared.mount(playbackGateToken) { playbackContinuityInput }
+            #endif
         }
     }
 
@@ -3610,6 +3644,7 @@ struct PlayerScreen: View {
             VStack(spacing: Theme.Space.sm) {
                 if let ear = subtitleTiming.earTool {
                     SubtitleEarTimingBar(tool: ear, onPress: earPress, onAnswer: earAnswer, onClose: earClose)
+                        .accessibilityAction(.escape) { backFromEarTool() }
                 }
                 SubtitleTimingNoticeView(notice: subtitleTiming.notice)
             }
@@ -3636,6 +3671,9 @@ struct PlayerScreen: View {
         // The fit marks of design S4 land after a quiet check; the open subtitle list shows them.
         .onValueChange(of: subtitleTiming.fits) { _ in refreshAddonSubtitleRows() }
         // Panels and the failure screen list sources, so they follow every engine change.
+        .onValueChange(of: presentedPanelOwner) {
+            panelHistory.invalidate(unless: $0)
+        }
         .onValueChange(of: panel != nil || loadFailed) { listsSources in engineChanges.followAll(listsSources) }
         .onValueChange(of: liveAlternativeExpired) { expired in
             if expired { close() }
@@ -3675,7 +3713,9 @@ struct PlayerScreen: View {
             embeddedContributionTask?.cancel(); embeddedContributionTask = nil
             FullscreenPlaybackGate.shared.playerDidDisappear(playbackGateToken)
             if privatePlayback == nil { RecentPlayback.shared.record(.closed, screen: playbackGateToken) }
-            LoopbackPlaybackAssertion.end()
+            #if os(iOS)
+            ApplePlaybackLifecycle.shared.unmount(playbackGateToken)
+            #endif
         }
         .privatePlaybackLifetime(privatePlayback, controlsVisible: controlsVisible, close: leavePlayback)
     }
@@ -4068,8 +4108,9 @@ struct PlayerScreen: View {
             // A LOCKED player keeps them faded AND non-interactive regardless of controlsVisible; the
             // unlock chip below is the only interactive element until unlock.
             if !loadFailed {
-                PlayerLayer { controls }.opacity(controlsVisible && !isLocked ? 1 : 0)
-                    .allowsHitTesting(controlsVisible && !isLocked)
+                PlayerLayer { controls }.opacity(controlsVisible && !isLocked && playerBrowser == nil ? 1 : 0)
+                    .allowsHitTesting(controlsVisible && !isLocked && playerBrowser == nil)
+                    .accessibilityHidden(playerBrowser != nil)
             }
 
             // The lock's single escape hatch: a small top-center chip, revealed by tapping the locked
@@ -4122,9 +4163,10 @@ struct PlayerScreen: View {
             // returns to the error, and a failed Next never offers the old file.
             if loadFailed && (failedEpisodeResolutionID != nil || panel?.isSourcePicker != true && panel != .liveAlternatives) {
                 loadErrorOverlay
-            } else if panel == .episodes, playerBrowser != nil {
-                PlayerBrowserView(menu: $playerBrowser, activate: activatePlayerCard, close: closePlayerBrowser)
-                    .id(playerBrowser?.id)
+            } else if panel == .episodes, let snapshot = playerBrowser {
+                PlayerBrowserView(snapshot: snapshot, menu: $playerBrowser, activate: activatePlayerCard, close: closePlayerBrowser,
+                                  onBack: browserBack)
+                    .transition(PlayerBrowserView.transition(reduceMotion: skipReduceMotion))
                     .zIndex(45)
             } else if let panel {
                 selectionSheet(panel)
@@ -4251,8 +4293,8 @@ struct PlayerScreen: View {
             // header-free direct/debrid stream. Torrents, header-gated streams (external apps can't apply our
             // request headers), loopback URLs, and trailers (a direct trailer URL is structurally identical
             // to a debrid movie URL, so it would otherwise be hijacked) stay in the built-in player.
-            if privatePlayback == nil, downloadedPlayback == nil, !isTrailer, (headers?.isEmpty ?? true),
-               trackerResume?.isCurrent(for: curMeta) != false,
+            if privatePlayback == nil, downloadedPlayback == nil, initialEnginePreference == nil,
+               !isTrailer, (headers?.isEmpty ?? true), trackerResume?.isCurrent(for: curMeta) != false,
                let externalHandoffLoadToken = coordinator.player?.activeLoadToken {
                 let externalHandoff = ExternalPlayer.HandoffIdentity(
                     url: url,
@@ -4260,15 +4302,22 @@ struct PlayerScreen: View {
                     episodeGeneration: episodeSwitchGeneration,
                     loadToken: externalHandoffLoadToken
                 )
+                let source = sourceSwitchGeneration, route = externalRouteGeneration
+                let directSource = recordDebridRef == nil && audioSidecarURL == nil
+                    && !initialIsLive ? initialSourceStream : nil
+                let current: @MainActor @Sendable () -> Bool = {
+                    !playbackExited && source == sourceSwitchGeneration && externalRouteGeneration == route &&
+                        externalHandoff.matches(
+                            url: curURL ?? url,
+                            sessionID: playbackSessionID,
+                            episodeGeneration: episodeSwitchGeneration,
+                            loadToken: coordinator.player?.activeLoadToken
+                        )
+                }
                 ExternalPlayer.routeToDefaultIfSet(url, isTorrent: recordIsTorrent, metadata: curMeta, startSeconds: resumeSeconds,
-                                                   durationSeconds: assetSanityExpectedRuntimeSeconds()) { launched in
-                    guard !playbackExited,
-                          externalHandoff.matches(
-                              url: curURL ?? url,
-                              sessionID: playbackSessionID,
-                              episodeGeneration: episodeSwitchGeneration,
-                              loadToken: coordinator.player?.activeLoadToken
-                          ) else { return }
+                                                   durationSeconds: assetSanityExpectedRuntimeSeconds(),
+                                                   source: directSource, isCurrent: current) { launched in
+                    guard current() else { return }
                     if launched {
                         onClose()
                     } else {
@@ -4412,8 +4461,9 @@ struct PlayerScreen: View {
         // boundary (the player stays mounted; iOS may kill the half-open incoming connection). Outside an
         // advance the published episode and the loaded file agree by construction, so only a pending
         // advance needs reconciling on return to foreground. Pairs with (never replaces) the mpv seam's
-        // enterForeground, which restores video decode + play state. macOS never suspends: not wired there.
+        // enterForeground, which restores video decode. macOS never suspends: not wired there.
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            foregroundVisit = UUID()
             suspendedAt = Date()   // only read on the way back in; see revalidateMountOnForeground
             suspendedTimePos = currentTime   // ... paired with the play head, so a mount that kept playing is provable
             // A backgrounded app can be killed outright (jetsam, or the user swiping it away) with no further
@@ -4426,7 +4476,9 @@ struct PlayerScreen: View {
             let playHead = suspendedTimePos
             suspendedAt = nil
             suspendedTimePos = nil
-            foregroundMountRecheckArmed = false   // one delayed re-check per foreground, never a queue of them
+            foregroundVisit = UUID()
+            foregroundMountRecheckArmed = false
+            guard foregroundRecoveryAllowed else { return }
             reconcileAdvanceOnForeground()
             // The advance reconcile owns a straddled episode switch; this owns the mount underneath a playback
             // that never moved. They are mutually exclusive by their own guards (a re-issued advance clears
@@ -4439,7 +4491,7 @@ struct PlayerScreen: View {
                             titleVisibility: .visible) {
             ForEach(externalChooserTargets) { target in
                 let open: @MainActor (InfuseSelectedCaption?) -> Void = { caption in
-                    let route = UUID(), sendsToInfuse = target.id == "infuse"
+                    let route = UUID()
                     externalRouteGeneration = route
                     let externalHandoffURL = curURL ?? url
                     let externalHandoffSessionID = playbackSessionID
@@ -4448,6 +4500,7 @@ struct PlayerScreen: View {
                     guard let externalHandoffLoadToken = coordinator.player?.activeLoadToken,
                           viewer.stillOwnsCurrentContext(core: core), downloadedPlayback == nil,
                           externalHandoffURL.user == nil, externalHandoffURL.password == nil,
+                          !target.isVidHub || VidHubHandoff.canOffer(externalHandoffURL, source: vidHubSource),
                           SourcePlayerChoicePolicy.canHandOffExternally(url: externalHandoffURL,
                               isTorrent: curIsTorrent, isUsenet: curDebridRef?.nativeUsenetLease != nil,
                               requestHeaders: curHeaders, selectedServerURL: StremioServer.isCustom ? URL(string: StremioServer.base) : nil) else {
@@ -4462,8 +4515,9 @@ struct PlayerScreen: View {
                     )
                     let current: @MainActor @Sendable () -> Bool = {
                         !playbackExited && sourceGeneration == sourceSwitchGeneration &&
-                            (caption == nil || (sendsToInfuse && externalRouteGeneration == route
-                                && selectedInfuseCaption?.id == caption?.id)) &&
+                            externalRouteGeneration == route &&
+                            (!target.isVidHub || vidHubSource?.url == externalHandoffURL.absoluteString) &&
+                            (caption == nil || (target.acceptsPublicSubtitles && selectedInfuseCaption?.id == caption?.id)) &&
                             viewer == playbackMutationTarget && viewer.stillOwnsCurrentContext(core: core) &&
                             externalHandoff.matches(url: curURL ?? url, sessionID: playbackSessionID,
                                 episodeGeneration: episodeSwitchGeneration, loadToken: coordinator.player?.activeLoadToken)
@@ -4473,20 +4527,21 @@ struct PlayerScreen: View {
                     // into Infuse / VLC's own load error. Loopback torrents probe as alive instantly.
                     Task { @MainActor in
                         guard current() else { return }
-                        let probeSucceeded = await ExternalPlayer.probeAlive(externalHandoff.url)
+                        let probeSucceeded = target.isVidHub ? true : await ExternalPlayer.probeAlive(externalHandoff.url)
                         guard current() else { return }
                         guard probeSucceeded else { externalLinkDead = true; return }
                         let released = await caption?.release(consent: true, current: current)
                         guard current() else { return }
                         guard caption == nil || released != nil else {
-                            showEngineNotice("The public subtitle changed or expired. Choose Infuse alone to send only the video.")
+                            showEngineNotice("The public subtitle changed or expired. Choose \(target.name) alone to send only the video.")
                             return
                         }
                         // Handed off, stop local playback so the stream isn't decoded twice.
                         // An explicit zero disables Infuse return tracking without losing display metadata.
                         let historyDuration = automaticHistoryDuration(owner: externalHandoff.loadToken) ?? 0
                         ExternalPlayer.open(target, stream: externalHandoff.url, metadata: curMeta, startSeconds: currentTime,
-                                           durationSeconds: historyDuration, subtitle: released, isCurrent: current) { launched in
+                                           durationSeconds: historyDuration, source: vidHubSource,
+                                           subtitle: released, isCurrent: current) { launched in
                             guard current() else { return }
                             if launched, !isPaused {
                                 viewerPause()
@@ -4497,9 +4552,9 @@ struct PlayerScreen: View {
                     }
                 }
                 Button(target.name) { open(nil) }
-                if target.id == "infuse", infuseCaptionScope != nil {
+                if target.acceptsPublicSubtitles, infuseCaptionScope != nil {
                     if let caption = selectedInfuseCaption {
-                        Button("Send video and selected public subtitles to Infuse") { open(caption) }
+                        Button("Send video and selected public subtitles to \(target.name)") { open(caption) }
                     }
                 }
             }
@@ -4560,8 +4615,10 @@ struct PlayerScreen: View {
                     WatchPartyRoomPanel(model: watchPartyPanelModel, onClose: {
                         // A proof can arrive during the sheet animation. Cancel before dismissal starts.
                         watchPartyPanelModel.closePanel()
+                        returningFromWatchParty = false
                         showWatchParty = false
-                    }, onOpenTitle: { leavePlayback() }, onChooseSource: { openPanel(.sources) })
+                    }, onOpenTitle: { leavePlayback() }, onChooseSource: { openPanel(.sources) },
+                       onBack: watchPartyBack)
                 }
                 #if os(macOS)
                 .modifier(MacWatchPartySheet())
@@ -5139,6 +5196,9 @@ struct PlayerScreen: View {
         // A late first-frame/EOF event cannot resurrect a terminal attempt. A deliberate retry or
         // accepted replacement reopens callbacks; the existing load-token gates still fence old events.
         guard !loadFailed else { return }
+        // A trailer can continue to emit audio ticks or another EOF while its
+        // failed mount is parked. Only the admitted replacement can resume it.
+        if isTrailer, let loadToken, midPlayFailureOwner == loadToken { return }
         if isAetherEngineActive, let loadToken, loadToken == coordinator.player?.activeLoadToken {
             aetherProgressOwner = loadToken
         }
@@ -5362,6 +5422,9 @@ struct PlayerScreen: View {
                             return
                         }
                         guard commitPendingAdvanceOnFirstFrame(loadToken: event.loadToken) else { return }
+                        #if os(iOS)
+                        ApplePlaybackLifecycle.shared.episode(playbackGateToken, player: coordinator.player, load: event.loadToken)
+                        #endif
                         publishAssetSanityStartEffectsIfNeeded(
                             loadToken: event.loadToken, position: d
                         )
@@ -5724,6 +5787,7 @@ struct PlayerScreen: View {
             #if canImport(UIKit)
             // Recovery is one-shot and load/user-intent fenced, not a scrobble. An already-false echo
             // may still release deferred foreground work even if an intermediate pause was not observed.
+            if let b = data as? Bool, !b { ApplePlaybackLifecycle.shared.confirmPlaying(playbackGateToken) }
             if let b = data as? Bool, !b { resumeDeferredForegroundMountRevalidation() }
             #endif
         case "vortx-owned-subtitle-state":
@@ -6020,6 +6084,13 @@ struct PlayerScreen: View {
         }
     }
 
+    private var vidHubSource: CoreStream? {
+        guard privatePlayback == nil, downloadedPlayback == nil, !isTrailer, !curIsTorrent,
+              !effectivelyLive, audioSidecarURL == nil, curDebridRef == nil, curHeaders?.isEmpty != false,
+              !switchingEpisode, pendingAdvance == nil, !hasUncommittedIssuedMedia, !castOwnsPlayback else { return nil }
+        return curSourceStream
+    }
+
     /// The chooser's installed players: none while it is closed, one LaunchServices pass per opening.
     private var externalChooserTargets: [ExternalPlayer.Target] {
         guard privatePlayback == nil else { return [] }
@@ -6028,7 +6099,9 @@ struct PlayerScreen: View {
             return []
         }
         if let cached = externalPlayerTargets.targets { return cached }
-        let installed = ExternalPlayer.installed
+        let installed = ExternalPlayer.installed.filter {
+            !$0.isVidHub || VidHubHandoff.canOffer(curURL ?? url, source: vidHubSource)
+        }
         externalPlayerTargets.targets = installed
         return installed
     }
@@ -6038,12 +6111,15 @@ struct PlayerScreen: View {
     private var externalChooserMessage: String {
         let names = externalChooserTargets.map(\.name)
         if names.isEmpty {
-            return "Send this stream elsewhere. Install Infuse or VLC to play directly from here."
+            return "Send this stream elsewhere. Install Infuse, VidHub or VLC to play directly from here."
         }
         let message = "Send this stream to \(names.joined(separator: " or ")), or share it elsewhere."
-        if names.contains("Infuse"), let caption = selectedInfuseCaption {
-            return message + " Only the separate subtitle option shares the selected WebVTT address from "
-                + (caption.proof.url.host ?? "the public site") + " with Infuse. Infuse fetches it independently."
+        if names.contains("Infuse") || names.contains(VidHubHandoff.name), let caption = selectedInfuseCaption {
+            return message + " Only the separate subtitle option shares the selected public address from "
+                + (caption.proof.url.host ?? "the public site") + ". The other player fetches it independently."
+        }
+        if names.contains(VidHubHandoff.name), captureSubtitleChoice() != .off {
+            return message + " Only the video is shared. Local, embedded and provider subtitles stay private."
         }
         if names.contains("Infuse"), let notice = InfuseDeepLink.captionNotice(selected: captureSubtitleChoice() != .off) {
             return message + " " + notice
@@ -7150,7 +7226,7 @@ struct PlayerScreen: View {
         recoverCurrentNativeDebridLink(reason: "resume")
     }
 
-    /// A known early EOF is a source failure, not permission to mark watched or advance. Live/trailer and
+    /// A known early EOF is a source failure, including for full trailers. Live and
     /// unknown-duration semantics are left intact. Mirrors TVPlayerView's ownership-fenced path.
     private func rejectPrematureEOFIfNeeded(loadToken: PlayerLoadToken,
                                             seekEOF: SeekEOFRecoveryExhaustion? = nil) -> Bool {
@@ -7166,12 +7242,13 @@ struct PlayerScreen: View {
             if let seekEOF,
                handleExhaustedSeekEOFRecovery(seekEOF, loadToken: loadToken,
                                              resumeOverride: position) { return true }
-            DiagnosticsLog.log("player", "premature EOF rejected position=\(position) duration=\(duration); retaining episode")
+            DiagnosticsLog.log("player", "premature EOF rejected position=\(position) duration=\(duration) trailer=\(isTrailer)")
             switch terminalAction(for: loadToken, kind: .error) {
             case .handleCommitted:
                 if hasStartedPlaying {
-                    handleMidPlayFailure("Source ended before the episode finished", loadToken: loadToken,
-                        resumeOverride: position)
+                    let resume = isTrailer ? trailerVideoProgress.resumePosition(owner: loadToken, at: position) : position
+                    handleMidPlayFailure(isTrailer ? "Trailer ended early" : "Source ended before the episode finished",
+                                         loadToken: loadToken, resumeOverride: resume)
                 } else {
                     handleLoadFailure("Source ended before playback started")
                 }
@@ -7212,8 +7289,9 @@ struct PlayerScreen: View {
         loadTimeout?.cancel(); loadTimeout = nil
         recoveryDeadline?.cancel(); recoveryDeadline = nil
         reconnecting = false
-        loadErrorMsg = "This source stopped near the seek position. Choose another source or retry."
-        DiagnosticsLog.log("player", "seek recovery exhausted; retaining episode and resume intent")
+        loadErrorMsg = action == .trailerUnavailable ? "Trailer unavailable."
+            : "This source stopped near the seek position. Choose another source or retry."
+        DiagnosticsLog.log("player", "seek recovery exhausted, retaining resume intent")
         if action == .tryAlternateSource,
            hopToNextSource(reason: "seek recovery exhausted", resumeOverride: resume) { return true }
         (coordinator.player as? MPVMetalViewController)?.parkAfterExhaustedSeekEOF(exhaustion)
@@ -7656,15 +7734,33 @@ struct PlayerScreen: View {
         attachWatchPartyPlayer(room)
         guard room.owns(watchPartyOwnerGeneration) else { return }
         watchPartyPanelModel?.setChatForeground(watchPartyScenePhase == .active)
+        if let invokingPanelRow { suspendPanel(.watchParty, row: invokingPanelRow) }
+        returningFromWatchParty = panelHistory.canResume(.watchParty, owner: panelOwner)
         showWatchParty = true
     }
 
+    private var watchPartyBack: (() -> Void)? {
+        guard showWatchParty, panelHistory.canResume(.watchParty, owner: panelOwner) else { return nil }
+        return backFromWatchParty
+    }
+
+    private func backFromWatchParty() {
+        guard showWatchParty else { return }
+        watchPartyPanelModel?.closePanel()
+        showWatchParty = false
+    }
+
     private func closeWatchPartyPanel() {
+        // Swipe dismissal and Back wait for the sheet to leave before presenting a popover.
+        let restore = returningFromWatchParty
+        returningFromWatchParty = false
         watchPartyPanelModel?.closePanel()
         if watchPartyPanelModel?.connected != true { invalidateWatchPartyOwner() }
+        if restore { returnFromDialog(.watchParty) }
     }
 
     private func invalidateWatchPartyOwner() {
+        returningFromWatchParty = false
         let old = watchPartyOwnerGeneration
         watchPartyOwnerGeneration = UUID()
         if let model = watchPartyPanelModel, model.owns(old) {
@@ -8055,7 +8151,7 @@ struct PlayerScreen: View {
         guard let current = curURL, !StremioServer.isCustom, isLoopback(current),
               let stream = currentStream,
               let derived = playableURL(for: stream),
-              isLoopback(derived), derived != current,
+              isLoopback(derived), derived != current, (derived.port ?? 0) > 0,
               derived.path == current.path else { return curURL }
         // Exported, not just NSLog'd: `srcProbe` never reaches a diagnostics export, and this line is the one
         // that says the heal fired at all. No raw identifiers (G5) - the shape, never the URL.
@@ -8072,11 +8168,43 @@ struct PlayerScreen: View {
     }
 
     #if canImport(UIKit)
+    private var foregroundRecoveryAllowed: Bool {
+        guard ApplePlaybackLifecycle.shared.owns(playbackGateToken), !playbackExited, !loadFailed,
+              privatePlayback == nil, !watchPartySleepHold, !persistenceBlockedForExit,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              !ProfileStore.shared.needsPicker, ProfileStore.shared.pickerPresentation().pinChallenge == nil,
+              liveNavigation == nil || (ownsLivePresentation() && liveNavigation?.isCurrent == true),
+              downloadedPlayback == nil || downloadedPlayback?.ownsCurrentContext(core: core) == true,
+              activeNativeLease?.isClosed != true,
+              UsenetNodeClient.OperationLease.admitsMedia(curURL ?? url, lease: activeNativeLease)
+        else { return false }
+        #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+        if googleCast.state.owned || googleCast.state.connecting || googleCast.state.suspended { return false }
+        #endif
+        if let grant = curSourceStream?.communityPlaybackGrant,
+           !JSProviderPlaybackAuthority.shared.accepts(grant) { return false }
+        if let ref = curDebridRef, !InstalledDebridAccess.shared.permits(ref.installedServiceID, ref.service) { return false }
+        if let stream = curSourceStream, stream.mediaServerSelectionID != nil || stream.mediaServerPlaybackURL != nil {
+            guard ServerEditionPlayback.shared.switching(from: stream, to: stream, route: curURL ?? url,
+                target: playbackMutationTarget, explicit: true) != .refuse else { return false }
+        }
+        return !curIsTorrent || !PlaybackSettings.torrentsDisabled
+    }
+
+    private var playbackContinuityInput: ApplePlaybackLifecycle.Policy.Input? {
+        let admitted = foregroundRecoveryAllowed && hasStartedPlaying && !switchingEpisode
+            && pendingAdvance == nil && supersededAdvance == nil && !hasUncommittedIssuedMedia
+            && callbackBelongsToCommittedMedia(committedLoadToken) && !stillWatchingPrompt && !scrubbing
+        return ApplePlaybackLifecycle.input(player: coordinator.player, url: curURL ?? url,
+            authorized: admitted, playing: !isPaused, viewerPaused: playbackDeadlineClock.isPaused,
+            audible: !playerMuted && playerVolume > 0)
+    }
+
     /// FOREGROUND MOUNT REVALIDATION (diag-21). The player is deliberately NOT torn down on background, so the
     /// same engine stays mounted across a suspension - but what it is mounted ON can die underneath it: the
     /// embedded server restarts on a fresh port, and a debrid link expires. Nothing revalidated either, so the
     /// dead mount only surfaced through the stall watchdog, which then replayed the SAME dead URL verbatim and
-    /// looped. Heal it here instead, before the mpv seam's `enterForeground` play() hits a dead socket.
+    /// looped. Heal it here instead, when the app returns.
     ///
     /// This is a re-mount of the SAME source, never a failover: `sourceHops` and `exhaustedURLs` stay untouched,
     /// so it neither claims a source failed nor burns the hop budget the viewer needs for one that really did.
@@ -8085,8 +8213,8 @@ struct PlayerScreen: View {
     /// wired there (same reason the foreground reconcile is UIKit-only).
     private func revalidateMountOnForeground(suspendedFor seconds: TimeInterval,
                                              playHeadAtSuspension stamp: Double?) {
-        guard hasStartedPlaying, !loadFailed, !playbackExited, pendingAdvance == nil else { return }
-        guard let owner = coordinator.player?.activeLoadToken else { return }
+        guard foregroundRecoveryAllowed, suspendedAt == nil, hasStartedPlaying, pendingAdvance == nil,
+              let owner = coordinator.player?.activeLoadToken, owner == committedLoadToken else { return }
         guard !isPaused, !playbackDeadlineClock.isPaused else {
             foregroundMountRevalidation.deferUntilPlay(owner: owner, suspendedFor: seconds,
                                                        playHeadAtSuspension: stamp)
@@ -8099,6 +8227,11 @@ struct PlayerScreen: View {
         // a stream that was fine, and it is what made the double-recovery race routine (the in-flight
         // re-resolve the identity guard silently drops). Every signal must agree, and with no stamp nothing is
         // proven, so the unprovable case keeps the revalidation below exactly as it is (MIS-260731-03).
+        if ApplePlaybackLifecycle.shared.hostRecovery(playbackGateToken) != .none {
+            // Progress before the grant ended cannot prove the listener survived the whole trip.
+            healLoopbackMountOnForeground(allowRecheck: true)
+            return
+        }
         if let stamp, !isPaused, !buffering, !reconnecting,
            currentTime - stamp >= healthyForegroundProgressSeconds {
             DiagnosticsLog.log(
@@ -8141,24 +8274,31 @@ struct PlayerScreen: View {
     /// past the restart sees the republished port. Bounded to a single re-arm per foreground - a watcher, not
     /// a poll - and every path still returns to today's behavior when it cannot prove a better mount.
     private func healLoopbackMountOnForeground(allowRecheck: Bool) {
-        guard hasStartedPlaying, !loadFailed, !playbackExited, pendingAdvance == nil else { return }
-        guard let owner = coordinator.player?.activeLoadToken else { return }
+        guard foregroundRecoveryAllowed, suspendedAt == nil, hasStartedPlaying, pendingAdvance == nil,
+              let owner = coordinator.player?.activeLoadToken, owner == committedLoadToken else { return }
         guard !isPaused, !playbackDeadlineClock.isPaused else {
             foregroundMountRevalidation.deferUntilPlay(owner: owner, suspendedFor: 0,
                                                        playHeadAtSuspension: nil)
             return
         }
-        guard let healed = liveMountURL(), healed != curURL else {
+        let host = ApplePlaybackLifecycle.shared.hostRecovery(playbackGateToken)
+        // A proxy keeps its remote URL in the view. Reissue that exact source through the normal
+        // header path only after a different local listener has published.
+        let published = VortxNativeServer.publishedBaseURL.flatMap { URL(string: $0) }
+        guard let healed = host.replacement(current: curURL,
+            derived: host == .proxy || host == .waiting ? nil : liveMountURL(), published: published) else {
             guard allowRecheck, !foregroundMountRecheckArmed else { return }
             foregroundMountRecheckArmed = true
+            let visit = foregroundVisit
             DispatchQueue.main.asyncAfter(deadline: .now() + foregroundMountRecheckDelay) {
+                guard visit == foregroundVisit, foregroundRecoveryAllowed else { return }
                 guard coordinator.player?.activeLoadToken == owner else { return }
                 healLoopbackMountOnForeground(allowRecheck: false)
             }
             return
         }
-        DiagnosticsLog.log("player", "foreground: embedded server moved port, re-mounting the same source in place")
-        srcProbe("foreground: embedded server moved port, re-mounting the same source in place")
+        DiagnosticsLog.log("player", "foreground: embedded listener changed, re-mounting the same source in place")
+        srcProbe("foreground: embedded listener changed, re-mounting the same source in place")
         let previousURL = curURL
         curURL = healed
         prepareRawTorrentAfterLoopbackRebind(from: previousURL, to: healed)
@@ -8435,8 +8575,8 @@ struct PlayerScreen: View {
         return true
     }
 
-    /// A split trailer can advance its audio clock without drawing video. Nudge
-    /// this mount once, then use the existing trailer-only failure path.
+    /// A split trailer can advance its audio clock without drawing video. Reopen
+    /// both legs through the same bounded path as an early EOF, with one resume seek.
     private func handleTrailerVideoStall(_ event: PlayerTimePositionEvent) -> Bool {
         guard isTrailer, let mpv = coordinator.player as? MPVMetalViewController,
               let count = mpv.trailerDrawableCount(for: event.loadToken) else { return false }
@@ -8452,12 +8592,15 @@ struct PlayerScreen: View {
                                            active: active) {
         case .waiting, .moving:
             return false
-        case .recover where isSeekable:
-            DiagnosticsLog.log("player", "trailer video stalled with advancing playhead, resyncing")
-            mpv.seek(to: event.seconds)
         case .recover, .stop:
             mpv.parkAfterTerminalFailure(owner: event.loadToken)
-            _ = hopToNextSource(reason: "trailer video stalled")
+            guard isSeekable else {
+                _ = hopToNextSource(reason: "trailer video stalled")
+                return true
+            }
+            handleMidPlayFailure("Trailer video stopped", loadToken: event.loadToken,
+                                 resumeOverride: trailerVideoProgress.resumePosition(
+                                    owner: event.loadToken, at: event.seconds))
         }
         return true
     }
@@ -9881,6 +10024,11 @@ struct PlayerScreen: View {
         if incomingAudioInventory.owner != loadToken {
             incomingAudioInventoryWaitTask?.cancel(); incomingAudioInventoryWaitTask = nil
         }
+        if let pending = pendingAdvance, pendingAudioReapply == nil,
+           issuedAudio?.currentID(owner: loadToken, tracks: tracks) == nil {
+            pendingAudioReapply = explicitEpisodeAudio?.matchingChoice(
+                series: pending.meta.libraryId, desired: desired, tracks: tracks)
+        }
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
             issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks))
@@ -10015,9 +10163,9 @@ struct PlayerScreen: View {
         // Mirror tvOS (TVPlayerView.hopToNextSource): show "Trailer unavailable" and stop. Return true so
         // the caller treats the failure as handled and doesn't paint its own content-stream error.
         if isTrailer {
-            DiagnosticsLog.log("player", "trailer load failed (\(reason)); not hopping to content streams")
+            DiagnosticsLog.log("player", "trailer load failed, showing the note")
             loadErrorMsg = "Trailer unavailable."
-            srcProbe("OVERLAY SET: trailer load failed (\(reason)) -> loadFailed msg=\(loadErrorMsg)")
+            srcProbe("OVERLAY SET: trailer load failed")
             presentTerminalLoadFailure()
             return true
         }
@@ -12551,7 +12699,8 @@ struct PlayerScreen: View {
             options: PlayerTouchOptionsButton(presented: $touchOptionsVisible,
                 content: { touchOptionsPanel },
                 onVisibilityChanged: { visible in
-                    if visible { hideTask?.cancel(); hideTask = nil } else { scheduleHide() }
+                    if visible { hideTask?.cancel(); hideTask = nil }
+                    else { returningTouchOption = nil; scheduleHide() }
                 })
         )
     }
@@ -12560,7 +12709,14 @@ struct PlayerScreen: View {
         PlayerTouchOptionsPanel(actions: touchOptionsActions,
             volume: { AnyView(volumeControl) },
             routePicker: { privatePlayback == nil ? AnyView(airPlayOptions) : AnyView(EmptyView()) },
-            dismiss: { touchOptionsVisible = false })
+            dismiss: { touchOptionsVisible = false },
+            activate: { item in
+                guard panel == nil, !loadFailed, !isLocked, !playbackExited else { return }
+                panelHistory.show(.touchOptions, from: nil, invoking: nil, owner: panelOwner)
+                invokingPanelRow = item.id
+                item.action()
+                invokingPanelRow = nil
+            }, returningTo: returningTouchOption)
     }
 
 
@@ -13584,6 +13740,7 @@ struct PlayerScreen: View {
             if skipDBPreviewing { stopSkipDBPreview() }
             showSkipDBEdit = false
         } else {
+            if let invokingPanelRow { suspendPanel(.skip, row: invokingPanelRow) }
             seedSkipDBEditor()
             skipDBIntroEndMs = nil
             showSkipDBEdit = true
@@ -14152,7 +14309,14 @@ struct PlayerScreen: View {
     }
 
     private var subtitleMenuFiles: [AddonSubtitle] {
-        streamSubtitleChoices(excluding: addonSubs) + addonSubs
+        guard let owner = addonSubsOwner, let player = coordinator.player, let meta = curMeta,
+              owner.player == ObjectIdentifier(player), owner.load == player.activeLoadToken,
+              addonSubsLoadLifetime?.isCurrent != false, owner.target == playbackMutationTarget,
+              owner.target.stillOwnsCurrentContext(core: core),
+              CredentialScopeRegistry.shared.isCurrent(owner.credential),
+              LegacyWatchOwnership.applicationEpochIsCurrent(owner.applicationEpoch),
+              owner.query == .init(type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId) else { return [] }
+        return streamSubtitleChoices(excluding: addonSubs) + addonSubs
     }
 
     private func ownsStreamSubtitle(_ sub: AddonSubtitle) -> Bool {
@@ -14341,14 +14505,15 @@ struct PlayerScreen: View {
     /// X moves from Subtitles to Audio to closed, Y opens and closes Sources, Select opens and closes playback
     /// info. Never over another panel or the timing tools.
     private func controllerPanel(_ target: PlayerControllerPanel) -> Bool {
-        guard acceptsPlayerCommand(withPanel: true), !castOwnsPlayback, subtitleTiming.earTool == nil else { return false }
+        guard acceptsPlayerCommand(withPanel: true), !castOwnsPlayback, subtitleTiming.earTool == nil,
+              subtitleTiming.linePicker == nil else { return false }
         switch PlayerControllerPanels.step(for: target, showing: controllerShowing,
                                            hasAudioChoices: !audioTracks.isEmpty, hasOtherSources: hasAlternateSources) {
         case .openSubtitles: openPanel(.subtitles)
         case .openAudio: openPanel(.audio)
         case .openSources: openPanel(.sources)
         case .openInfo: openPanel(.info)
-        case .close: close()
+        case .close: stepBackPanel()
         case .none: return false
         }
         return true
@@ -14361,6 +14526,7 @@ struct PlayerScreen: View {
         case .subtitles, .subtitleSettings, .secondarySubtitles, .subtitleLanguage: return .subtitles
         case .audio, .audioSettings: return .audio
         case .sources, .sourceAudio: return .sources
+        case .quality where panelHistory.parent(of: panel, owner: panelOwner)?.page == .sources: return .sources
         case .info: return .info
         default: return .other
         }
@@ -14379,9 +14545,12 @@ struct PlayerScreen: View {
             if isRepeat { return true }
             if let notice = activeAdvisory { advisories.dismiss(notice.id); return true }
             if panel == .episodes, playerBrowser?.policy.clearEpisodeNavigation(focusEpisode: false) == true { return true }
-            if panel != nil { close() }
+            if panel != nil { stepBackPanel() }
             else if touchOptionsVisible { touchOptionsVisible = false }
-            else if skipEditActive { toggleSkipDBEditor() }
+            else if skipEditActive {
+                toggleSkipDBEditor()
+                returnFromDialog(.skip)
+            }
             else { leavePlayback() }
             return true
         }
@@ -14923,12 +15092,12 @@ struct PlayerScreen: View {
         let page = subtitleTiming.page()
         for line in page.lines { rs.append(Row(label: line.text, isStatus: true)) }
         for row in page.rows {
-            rs.append(Row(label: row.copy.text, detail: subtitleTiming.detail(for: row)) {
+            rs.append(Row(id: "timing." + row.rawValue, label: row.copy.text, detail: subtitleTiming.detail(for: row)) {
                 switch row {
                 case .line:
                     subtitleTiming.openLineTool(paused: isPaused, positionMs: subtitleTimingPositionMs)
                 case .tap:
-                    close()   // the ear bar sits over the picture, never inside the sheet (design S3)
+                    suspendPanel(.ear, row: "timing." + row.rawValue)
                     subtitleTiming.openEarTool(form: .touch)
                 default:
                     if let step = row.stepSeconds { adjustSubDelay(step) } else { subtitleTiming.perform(row) }
@@ -14964,13 +15133,18 @@ struct PlayerScreen: View {
         if subtitleTiming.finishComparison(id, apply: allowed) { viewerToggleFromWatchPartyInput() }
     }
 
-    /// A keyboard with the ear bar open: Escape closes only the bar, Left and Right choose the answer once
-    /// both marks are made. Enter is the bar's own default action.
+    private func backFromEarTool() {
+        guard subtitleTiming.earTool != nil else { return }
+        subtitleTiming.closeTool(.ear)
+        returnFromDialog(.ear)
+    }
+
+    /// Left and Right choose the answer once both marks are made. Enter is the bar's own default action.
     private func handleEarBarKey(_ action: PlayerKeyboardAction, _ isRepeat: Bool) -> Bool {
         guard let ear = subtitleTiming.earTool else { return false }
         switch action {
         case .back:
-            if !isRepeat { subtitleTiming.closeTool(.ear) }
+            if !isRepeat { backFromEarTool() }
             return true
         case .seekBackward, .seekForward:
             guard ear.awaitsAnswer else { return false }
@@ -15221,7 +15395,7 @@ struct PlayerScreen: View {
                         return
                     }
                     let request = self.mountTimedLocalSubtitle(source, subtitleKey: subtitleKey,
-                        title: sub.displayTitle, lang: sub.lang, owner: owner, load: load,
+                        title: sub.captionMenuTitle, lang: sub.lang, owner: owner, load: load,
                         player: player, attempt: attempt) { result in
                         let firstRun = self.subtitleAlignmentPresentation?.id == presentation.id
                         let mayPublish = !cancellation.isCancelled && self.ownsStreamSubtitle(sub)
@@ -15267,7 +15441,7 @@ struct PlayerScreen: View {
                 let permits: @MainActor () -> Bool = {
                     self.ownsStreamSubtitle(sub) && self.permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
                 }
-                let prepare = self.subtitleTimingPreparedMount(player: player, title: sub.displayTitle, lang: sub.lang,
+                let prepare = self.subtitleTimingPreparedMount(player: player, title: sub.captionMenuTitle, lang: sub.lang,
                                                                permits: permits)
                 let candidates: SubtitleCandidateProvider = {
                     guard !restoringForced, sub.streamSession == nil else { return [] }
@@ -15568,7 +15742,7 @@ struct PlayerScreen: View {
 
     /// The label for a pooled subtitle row: the language name plus a subtle community marker. NO add-on
     /// wording (per the framing rule) - pooled subs are just "subtitles" with a community provenance hint.
-    private func pooledLabel(_ sub: SubtitlePoolClient.PooledSubtitle) -> String { langName(sub.lang) }
+    private func pooledLabel(_ sub: SubtitlePoolClient.PooledSubtitle) -> String { langName(CaptionMenu.languageKey(sub.lang)) }
 
     /// Restore only the companion selected for this exact offline copy. A pick,
     /// including Off, made while its cues are being parsed always wins.
@@ -15840,9 +16014,22 @@ struct PlayerScreen: View {
 
     private func openPlaybackProblem() {
         guard canRecordPlaybackProblem() else { retirePlaybackProblem(); return }
-        if panel != nil { close() }
+        if let panel {
+            suspendPanel(.problem, row: panel == .info ? "info.problem" : "player.problem")
+        }
         touchOptionsVisible = false
         showPlaybackProblem = true
+    }
+
+    private var problemBack: (() -> Void)? {
+        guard showPlaybackProblem, panelHistory.canResume(.problem, owner: panelOwner) else { return nil }
+        return backFromProblem
+    }
+
+    private func backFromProblem() {
+        guard showPlaybackProblem, canRecordPlaybackProblem() else { retirePlaybackProblem(); return }
+        showPlaybackProblem = false
+        returnFromDialog(.problem)
     }
 
     private var playbackProblemHost: some View {
@@ -15850,8 +16037,9 @@ struct PlayerScreen: View {
             state: playbackProblemState, allowed: canRecordPlaybackProblem, read: playbackProblemReading,
             showControls: !isLocked && !stillWatchingPrompt && !touchOptionsVisible && panel == nil
                 && !showWatchParty && subtitleTiming.earTool == nil,
-            showEntry: !loadFailed && (!hasStartedPlaying || reconnecting || buffering),
-            topInset: !hasStartedPlaying || (controlsVisible && !loadFailed) ? 74 : 14)
+            showEntry: false, // Player settings and the failure panel already have an explicit action.
+            topInset: !hasStartedPlaying || (controlsVisible && !loadFailed) ? 74 : 14,
+            onBack: problemBack)
         .onValueChange(of: firstFrameCoverMedia) { _ in retirePlaybackProblem() }
         .onValueChange(of: playbackSessionID) { _ in retirePlaybackProblem() }
         .onValueChange(of: playbackExited || castOwnsPlayback) { if $0 { retirePlaybackProblem() } }
@@ -15871,6 +16059,15 @@ struct PlayerScreen: View {
             VortXModalShield().ignoresSafeArea().onTapGesture { close() }
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
+                    if panelHistory.parent(of: p, owner: panelOwner) != nil || subtitleTiming.linePicker != nil {
+                        Button { stepBackPanel() } label: {
+                            Image(systemName: "chevron.backward").font(.system(size: 15, weight: .bold))
+                                .frame(width: 44, height: 44)
+                                .playerControlSurface(in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Back")
+                    }
                     Text(p.title).font(.headline).foregroundStyle(.white)
                     Spacer()
                     Button { close() } label: {
@@ -15893,34 +16090,49 @@ struct PlayerScreen: View {
                         .padding()
                         .frame(maxHeight: 360)
                 } else {
-                    ScrollView {
-                        VStack(spacing: 0) {
-                            if p == .customizeControls {
-                                PlayerActionEditor(layout: $playerActionLayout).padding()
-                            } else if p == .info {
-                                if canRecordPlaybackProblem() {
-                                    Button(problemRecorder.problemTitle) { openPlaybackProblem() }
-                                        .buttonStyle(.bordered).padding(.top)
-                                }
-                                PlaybackInfoReadout(sample: $playbackInfoSample, sourceRows: {
-                                    PlaybackInfo.sourceRows(title: curTitle, stream: curSourceStream,
-                                        groups: mountedSourceEvidence, url: curURL, installation: mountedInstallation,
-                                        profile: ProfileStore.shared.activeID?.uuidString ?? "")
-                                }, currentPlayer: { playbackInfoPlayer })
-                                .padding()
-                                if playbackInfoPlayer != nil, curDebridRef?.nativeUsenetLease != nil {
-                                    UsenetMediaGapRow { selectedMissingParts }
-                                        .padding(.horizontal).padding(.bottom)
-                                        .foregroundStyle(.white)
-                                }
-                            } else if p == .replay {
-                                // Keep VoiceOver on the same command across repeated taps.
-                                ForEach(panelRows, id: \.label) { row in panelRow(row) }
-                            } else {
-                                ForEach(panelRows) { row in
-                                    panelRow(row)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                if p == .customizeControls {
+                                    PlayerActionEditor(layout: $playerActionLayout).padding()
+                                } else if p == .info {
+                                    if canRecordPlaybackProblem() {
+                                        Button(problemRecorder.problemTitle) { openPlaybackProblem() }
+                                            .buttonStyle(.bordered).padding(.top)
+                                            .id("info.problem")
+                                            .focused($panelFocus, equals: "info.problem")
+                                            .accessibilityFocused($spokenPanelFocus, equals: "info.problem")
+                                    }
+                                    PlaybackInfoReadout(sample: $playbackInfoSample, sourceRows: {
+                                        PlaybackInfo.sourceRows(title: curTitle, stream: curSourceStream,
+                                            groups: mountedSourceEvidence, url: curURL, installation: mountedInstallation,
+                                            profile: ProfileStore.shared.activeID?.uuidString ?? "")
+                                    }, currentPlayer: { playbackInfoPlayer })
+                                    .padding()
+                                    if playbackInfoPlayer != nil, curDebridRef?.nativeUsenetLease != nil {
+                                        UsenetMediaGapRow { selectedMissingParts }
+                                            .padding(.horizontal).padding(.bottom)
+                                            .foregroundStyle(.white)
+                                    }
+                                } else if p == .replay {
+                                    // Keep VoiceOver on the same command across repeated taps.
+                                    ForEach(panelRows, id: \.label) { row in panelRow(row) }
+                                } else {
+                                    ForEach(panelRows) { row in
+                                        panelRow(row)
+                                    }
                                 }
                             }
+                        }
+                        .task(id: returningPanelRow) {
+                            guard let id = returningPanelRow, p == panel else { return }
+                            returningPanelRow = nil
+                            guard id == "info.problem" && p == .info && canRecordPlaybackProblem() ||
+                                  panelRows.contains(where: { $0.id == id && $0.isEnabled && !$0.isHeader && !$0.isStatus })
+                            else { return }
+                            proxy.scrollTo(id, anchor: .center)
+                            panelFocus = id
+                            spokenPanelFocus = id
                         }
                     }
                     .frame(maxHeight: 360)
@@ -15939,6 +16151,7 @@ struct PlayerScreen: View {
             .padding()
             .tint(Theme.Palette.accent)
         }
+        .accessibilityAction(.escape) { stepBackPanel() }
         .transition(.opacity)
     }
 
@@ -15959,7 +16172,11 @@ struct PlayerScreen: View {
                 .padding(.horizontal).padding(.top, 16).padding(.bottom, 4)
         } else {
             Button {
+                guard let activated = panel, panelRows.contains(where: { $0.id == row.id && $0.isEnabled }) else { return }
+                invokingPanelRow = row.id
                 row.apply()
+                invokingPanelRow = nil
+                guard panel == activated else { return }
                 refreshSoon()
                 // A source or quality may still need a movie file. Only switchStream
                 // can close that picker on success. An early close cancels the lookup.
@@ -15969,7 +16186,9 @@ struct PlayerScreen: View {
                     panelRows = rows(for: open)
                 }
             } label: {
-                if row.wraps {
+                if row.isSourceChoice {
+                    PlayerSourceCard(name: row.label, summary: row.detail, badges: row.sourceBadges, selected: row.selected)
+                } else if row.wraps {
                     // Label over a full-width, fully-wrapping detail (a long filename / release name).
                     VStack(alignment: .leading, spacing: 3) {
                         Text(row.label).foregroundStyle(.white)
@@ -15984,16 +16203,11 @@ struct PlayerScreen: View {
                     .contentShape(Rectangle())
                 } else {
                     HStack {
-                        if let badges = row.sourceBadges, badges.showsDetails {
-                            badges.line.foregroundStyle(row.selected ? Theme.Palette.onAccent : .white)
-                                .environment(\.sourceBadgeHighlighted, row.selected)
-                        } else {
-                            Text(row.label).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white).lineLimit(1)
-                        }
+                        Text(row.label).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white).lineLimit(1)
                         Spacer()
                         if row.selected {
                             Image(systemName: "checkmark").foregroundStyle(row.selected ? Theme.Palette.onAccent : Theme.Palette.accent)
-                        } else if !row.detail.isEmpty, row.sourceBadges?.showsDetails != true {
+                        } else if !row.detail.isEmpty {
                             Text(row.detail).font(.subheadline).foregroundStyle(row.selected ? Theme.Palette.onAccent : .white.opacity(0.94)).lineLimit(1)
                         }
                     }
@@ -16005,6 +16219,9 @@ struct PlayerScreen: View {
             .disabled(!row.isEnabled)
             .opacity(row.isEnabled ? 1 : 0.6)
             .buttonStyle(.plain)
+            .accessibilityAddTraits(row.isSourceChoice && row.selected ? .isSelected : [])
+            .focused($panelFocus, equals: row.id)
+            .accessibilityFocused($spokenPanelFocus, equals: row.id)
             .accessibilityLabel(row.sourceBadges?.spoken ?? row.label)
             .accessibilityValue(row.sourceBadges?.spoken == nil ? row.detail : "")
             .accessibilityHint(row.accessibilityHint)
@@ -16156,6 +16373,7 @@ struct PlayerScreen: View {
 
     private func rows(for p: Panel) -> [Row] {
         switch p {
+        case .touchOptions: return [] // Presented by the touch header's popover.
         case .liveAlternatives: return liveAlternativeRows
         case .queue:
             return playbackQueueRows
@@ -16225,46 +16443,23 @@ struct PlayerScreen: View {
             let primaryOff = aligned == nil && (dualActive
                 ? (primaryID < 0)
                 : subtitleTracks.allSatisfy { !$0.selected || !$0.isSelectable })
-            var rs: [Row] = [Row(label: String(localized: "Subtitle Settings"), detail: "›") { openPanel(.subtitleSettings) }]
+            var rs: [Row] = [Row(id: "subtitles.settings", label: String(localized: "Subtitle Settings"), detail: "›") { openPanel(.subtitleSettings) }]
             rs.append(Row(label: String(localized: "Off"), selected: primaryOff) {
                 selectPrimarySubtitleTrack(-1)
             })
-            let siblings = availableShareCaptions
-            if !siblings.isEmpty {
-                let recommended = NetworkShareCaptionSelection.preferred(siblings, preferences: .current)
-                rs.append(Row(label: String(localized: "From this folder"), isHeader: true))
-                for choice in siblings {
-                    rs.append(Row(label: choice.label,
-                        detail: choice == recommended ? String(localized: "Recommended") : "") { selectShareCaption(choice) })
-                }
-            }
-            // External subtitles from the installed subtitle add-ons. These work on BOTH engines now: libmpv
-            // sub-adds the downloaded file; AVPlayer parses it and renders the cues over the video itself. When
-            // the opt-in "only preferred languages" toggle is on, non-preferred languages are hidden
-            // (unknown-language subs always kept so the list never empties).
-            let availableAddon = TrackSelector.keepingPreferredSubtitleLanguages(
-                subtitleMenuFiles.filter { (!addedSubURLs.contains($0.url) || isAetherEngineActive) }, language: { $0.lang })
-            // Community-pooled subtitles (P2): other users' extracted subs for this title. Same opt-in
-            // preferred-language filter as the add-on rows above.
-            let availablePooled = TrackSelector.keepingPreferredSubtitleLanguages(
-                pooledSubs.filter { (!addedPooledIDs.contains($0.id) || isAetherEngineActive) }, language: { $0.lang })
-            // Union of every language offered by ANY source, each with its total count.
-            var languageCounts: [String: Int] = [:]
-            for t in subtitleTracks { languageCounts[subtitleLanguageKey(t.lang), default: 0] += 1 }
-            for s in availableAddon { languageCounts[subtitleLanguageKey(s.lang), default: 0] += 1 }
-            for s in availablePooled { languageCounts[subtitleLanguageKey(s.lang), default: 0] += 1 }
+            let languageCounts = captionOffers.counts
             for code in languageCounts.keys.sorted(by: { langName($0) < langName($1) }) {
                 let count = languageCounts[code] ?? 0
-                let hasSelection = aligned.map { subtitleLanguageKey($0.lang) == code }
+                let hasSelection = aligned.map { CaptionMenu.languageKey($0.lang) == code }
                     ?? subtitleTracks.contains {
                         let tSel = dualActive ? $0.id == primaryID : $0.selected
-                        return $0.isSelectable && tSel && subtitleLanguageKey($0.lang) == code
+                        return $0.isSelectable && tSel && CaptionMenu.languageKey($0.lang) == code
                     }
-                rs.append(Row(label: langName(code), detail: "\(count) ›", selected: hasSelection) {
+                rs.append(Row(id: "subtitles.language." + code, label: langName(code), detail: "\(count) ›", selected: hasSelection) {
                     openPanel(.subtitleLanguage(code: code, label: langName(code)))
                 })
             }
-            if languageCounts.isEmpty && siblings.isEmpty {
+            if languageCounts.isEmpty {
                 rs.append(Row(label: String(localized: "No subtitles available"), isHeader: true))
             }
             // Both libmpv and Aether expose two genuine subtitle channels. Unsupported engines
@@ -16272,71 +16467,18 @@ struct PlayerScreen: View {
             if subtitleEngine?.supportsSecondarySubtitles == true, subtitleTracks.filter(\.isSelectable).count >= 2 {
                 let secondLabel: String = {
                     if let t = subtitleTracks.first(where: { $0.id == secondaryID }) {
-                        return String(localized: "Second subtitle") + " · " + langName(t.lang.isEmpty ? "und" : t.lang)
+                        return String(localized: "Second subtitle") + " · " + langName(CaptionMenu.languageKey(t.lang))
                     }
                     return String(localized: "Second subtitle")
                 }()
-                rs.append(Row(label: secondLabel, detail: "›") { openPanel(.secondarySubtitles) })
+                rs.append(Row(id: "subtitles.secondary", label: secondLabel, detail: "›") { openPanel(.secondarySubtitles) })
             }
             // A viewer's own file, always last (design S6). Once mounted it is the player's own track, which
             // the preferred-language filter above never hides.
             rs.append(Row(label: SubtitleTimingContract.R_ADD_FILE.text) { viewerSubtitleImporterShown = true })
             return rs
         case .subtitleLanguage(let code, _):
-            // One language's complete sub list: embedded tracks first, then add-on, then community.
-            let aligned = coordinator.player?.alignedExternalSubtitle
-            let subtitleEngine = coordinator.player
-            let secondaryID = subtitleEngine?.secondarySubtitleID ?? -1
-            let dualActive = secondaryID >= 0
-            let primaryID = subtitleEngine?.primarySubtitleID ?? -1
-            let primarySel: ((MPVTrack) -> Bool)? = dualActive ? { $0.id == primaryID } : nil
-            var rs: [Row] = []
-            let embedded = subtitleTracks.filter { subtitleLanguageKey($0.lang) == code }
-            if !embedded.isEmpty {
-                rs.append(Row(label: String(localized: "Embedded"), isHeader: true))
-                for (i, t) in embedded.enumerated() {
-                    rs.append(Row(
-                        label: t.title.isEmpty ? "Track \(i + 1)" : t.title,
-                        detail: t.unavailableReason ?? "",
-                        selected: aligned == nil && t.isSelectable && (primarySel?(t) ?? t.selected),
-                        isEnabled: t.isSelectable
-                    ) {
-                        guard t.isSelectable else { return }
-                        selectPrimarySubtitleTrack(t.id)
-                    })
-                }
-            }
-            let languageAddon = TrackSelector.keepingPreferredSubtitleLanguages(
-                subtitleMenuFiles.filter { (!addedSubURLs.contains($0.url) || isAetherEngineActive) && subtitleLanguageKey($0.lang) == code },
-                language: { $0.lang })
-            if !languageAddon.isEmpty {
-                rs.append(Row(label: String(localized: "From add-ons"), isHeader: true))
-                for sub in languageAddon.prefix(60) {
-                    let loading = subtitleLoadingURL == sub.url
-                    let source = subtitleTiming.fitBadge(SubtitleTimingCoordinator.addonKey(url: sub.url))
-                        ?? String(localized: "Add-on")
-                    rs.append(Row(label: sub.displayTitle, detail: loading ? String(localized: "Loading…") : source,
-                        selected: selectedAetherExternalSubtitle?.url == sub.url) {
-                        selectAddonSubtitle(sub)
-                    })
-                }
-            }
-            let languagePooled = TrackSelector.keepingPreferredSubtitleLanguages(
-                pooledSubs.filter { (!addedPooledIDs.contains($0.id) || isAetherEngineActive) && subtitleLanguageKey($0.lang) == code },
-                language: { $0.lang })
-            if !languagePooled.isEmpty {
-                rs.append(Row(label: String(localized: "Community"), isHeader: true))
-                for sub in languagePooled.prefix(60) {
-                    let loading = subtitleLoadingURL == sub.url.absoluteString
-                    let source = subtitleTiming.fitBadge(SubtitleTimingCoordinator.poolKey(id: String(sub.id)))
-                        ?? String(localized: "Community")
-                    rs.append(Row(label: pooledLabel(sub), detail: loading ? String(localized: "Loading…") : source,
-                        selected: selectedAetherExternalSubtitle?.url == sub.url.absoluteString) {
-                        selectPrimaryPooledSubtitle(sub)
-                    })
-                }
-            }
-            return rs
+            return captionLanguageRows(code)
         case .secondarySubtitles:
             // The supported engine renders its second channel independently. Exclude the current
             // primary and keep the original engine's selected secondary id for the checkmark.
@@ -16349,7 +16491,7 @@ struct PlayerScreen: View {
                 subtitleEngine?.setSecondarySubtitleTrack(-1)
             }]
             let secondaryOptions = subtitleTracks.filter { primaryID < 0 || $0.id != primaryID }
-            rs += groupedTrackRows(secondaryOptions, isSelected: { $0.id == secondaryID }) { id in
+            rs += groupedTrackRows(secondaryOptions.map(CaptionMenu.presentation), isSelected: { $0.id == secondaryID }) { id in
                 VXProbe.log("subs", "selected secondary subtitle track \(id)")
                 invalidateSubtitleAlignmentPresentation()
                 subtitleEngine?.setSecondarySubtitleTrack(id)
@@ -16401,12 +16543,13 @@ struct PlayerScreen: View {
                           $0.isSelectable && $0.id == id && $0.lang == row.lang && $0.title == row.title
                       }) else { return }
                 issuedAudio = .init(owner: owner, track: track)
+                explicitEpisodeAudio = .init(series: seriesStickyKey, track: track)
                 pendingAudioReapply = nil
                 pendingAutomaticAudioLanguage = nil
                 coordinator.player?.setAudioTrack(id)
                 rememberSeriesAudio(track.lang, explicit: true)
             }
-            rs.append(Row(label: String(localized: "Audio Settings"), detail: "›") { openPanel(.audioSettings) })
+            rs.append(Row(id: "audio.settings", label: String(localized: "Audio Settings"), detail: "›") { openPanel(.audioSettings) })
             return rs
         case .audioSettings:
             // AVPlayer retains system-managed delay/output. Show the explicit DSP limitation, not
@@ -16478,27 +16621,27 @@ struct PlayerScreen: View {
         case .replay: return replayRows()
         case .playerSettings:
             var rows: [Row] = []
-            rows.append(Row(label: String(localized: "Playback info"), detail: "›") { openPanel(.info) })
+            rows.append(Row(id: "player.info", label: String(localized: "Playback info"), detail: "›") { openPanel(.info) })
             if let shown = replayInput {
-                rows.append(Row(label: String(localized: "Replay tools"), detail: "›") {
+                rows.append(Row(id: "player.replay", label: String(localized: "Replay tools"), detail: "›") {
                     guard panel == .playerSettings, shown.matches(replayInput) else { return }
                     openPanel(.replay)
                 })
             }
             if canRecordPlaybackProblem() {
-                rows.append(Row(label: problemRecorder.problemTitle, detail: "›") { openPlaybackProblem() })
+                rows.append(Row(id: "player.problem", label: problemRecorder.problemTitle, detail: "›") { openPlaybackProblem() })
             }
             if PlayerActionSettings.canEdit {
-                rows.append(Row(label: String(localized: "Customize player controls"), detail: "›") {
+                rows.append(Row(id: "player.customize", label: String(localized: "Customize player controls"), detail: "›") {
                     guard PlayerActionSettings.canEdit else { return }
                     openPanel(.customizeControls)
                 })
             }
             if isEpisodePlaybackContext {
-                rows.append(Row(label: "Episode list & refresh  ›") { openPanel(.episodes) })
+                rows.append(Row(id: "player.episodes", label: "Episode list & refresh  ›") { openPanel(.episodes) })
             }
             if canChooseLiveAlternative {
-                rows.append(Row(label: String(localized: "Alternative channels"), detail: "›") { openLiveAlternatives() })
+                rows.append(Row(id: "player.live", label: String(localized: "Alternative channels"), detail: "›") { openLiveAlternatives() })
             }
             if isLive, !isTrailer, watchPartyPanelModel == nil {
                 if let offer = liveProgrammeOffer {
@@ -16508,7 +16651,7 @@ struct PlayerScreen: View {
                 }
             }
             if !isTrailer, privatePlayback == nil {
-                rows.append(Row(label: "Playback queue", detail: "\(PlaybackTitleQueue.shared.count)  ›") { openPanel(.queue) })
+                rows.append(Row(id: "player.queue", label: "Playback queue", detail: "\(PlaybackTitleQueue.shared.count)  ›") { openPanel(.queue) })
             }
             // Decoder toggle is libmpv-only: AVPlayer always decodes in hardware and setHardwareDecoding is a
             // no-op there, so hide the Hardware/Software rows when the AVFoundation engine is active (#76).
@@ -16540,7 +16683,7 @@ struct PlayerScreen: View {
             // debrid; never torrents or a yt-direct sidecar pair). Flips libmpv <-> AVPlayer mid-title.
             if canUseAVPlayerEngine || canUseAetherEngine || isAetherEngineActive {
                 let engineName = isAetherEngineActive ? "AetherEngine" : (isAVPlayerActive ? "AVPlayer" : "VortX Player")
-                rows.append(Row(label: "Player engine", detail: "\(engineName)  ›") { openPanel(.engine) })
+                rows.append(Row(id: "player.engine", label: "Player engine", detail: "\(engineName)  ›") { openPanel(.engine) })
             }
             #endif
             // Skip-segment submit (G): a discoverable overflow entry to the in-player editor, pre-filled with
@@ -16548,10 +16691,10 @@ struct PlayerScreen: View {
             // hunting the top-bar icon. Any tt####### title qualifies (keyless submit via skip.vortx.tv).
             if let m = curMeta, SkipEditPolicy.canEdit(isLiveContent: isLive, contentId: m.libraryId) {
                 rows.append(Row(label: "Contribute", isHeader: true))
-                rows.append(Row(label: showSkipDBEdit ? "Close skip editor" : "Submit skip segment",
+                rows.append(Row(id: "player.skip", label: showSkipDBEdit ? "Close skip editor" : "Submit skip segment",
                                 detail: showSkipDBEdit ? "" : "at \(timeString(currentTime))") {
                     toggleSkipDBEditor()
-                    panel = nil   // close the settings sheet so the editor bar is visible over the video
+                    if panel != nil { close() }
                 })
             }
             return rows
@@ -16638,17 +16781,57 @@ struct PlayerScreen: View {
         return Locale.current.localizedString(forLanguageCode: c)?.capitalized ?? code.uppercased()
     }
 
-    /// Canonical key for the per-language subtitle groups: lowercase, with 3-letter ISO 639-2 codes folded
-    /// to their 2-letter base (eng -> en) so embedded, add-on and community subs share one language row.
-    /// Empty / und / unknown all fold to "und" (one "Unknown" bucket), mirroring `groupedTrackRows`.
-    private func subtitleLanguageKey(_ code: String) -> String {
-        let trimmed = code.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !trimmed.isEmpty, trimmed != "und", trimmed != "unknown" else { return "und" }
-        if Locale.current.localizedString(forLanguageCode: trimmed) != nil { return trimmed }
-        if let base = Locale(identifier: trimmed).language.languageCode?.identifier, base != trimmed {
-            return base
+    private var captionOffers: CaptionOffers {
+        let community = MoatConsent.contributeAndConsume && VortXSyncManager.shared.isSignedIn
+            ? pooledSubs.filter { $0.contentKey == communityContentKey } : []
+        return CaptionOffers(player: coordinator.player, tracks: subtitleTracks, addons: subtitleMenuFiles,
+            pooled: community, folder: availableShareCaptions, addedURLs: addedSubURLs, addedPoolIDs: addedPooledIDs)
+    }
+
+    private func captionLanguageRows(_ code: String) -> [Row] {
+        guard let player = coordinator.player, let load = player.activeLoadToken,
+              let epoch = LegacyWatchOwnership.captureApplicationEpoch() else { return [] }
+        let viewer = playbackMutationTarget
+        let lifetime = player.captureSubtitleContributionLoad(for: load)
+        let current = {
+            !playbackExited && coordinator.player === player && player.activeLoadToken == load
+                && lifetime?.isCurrent != false && viewer == playbackMutationTarget
+                && viewer.stillOwnsCurrentContext(core: core) && LegacyWatchOwnership.applicationEpochIsCurrent(epoch)
         }
-        return trimmed
+        guard current() else { return [] }
+        let offers = captionOffers
+        let primary = player.secondarySubtitleID >= 0 ? player.primarySubtitleID
+            : subtitleTracks.first(where: { $0.isSelectable && $0.selected })?.id
+        let stream = currentStream
+        let release = CaptionMenu.Release(filename: stream?.behaviorHints?.filename, name: stream?.name,
+                                          description: stream?.description)
+        let preferred = NetworkShareCaptionSelection.preferred(offers.folder, preferences: .current)
+        let entries = offers.rows(language: code, primary: primary, release: release, loadingURL: subtitleLoadingURL,
+            preferred: preferred,
+            addonBadge: { sub in subtitleTiming.fitBadge(SubtitleTimingCoordinator.addonKey(url: sub.url)) },
+            poolBadge: { sub in subtitleTiming.fitBadge(SubtitleTimingCoordinator.poolKey(id: String(sub.id))) })
+        return entries.map { entry in
+            Row(label: entry.label, detail: entry.detail, selected: entry.selected,
+                isHeader: entry.header, isEnabled: entry.choice != nil) {
+                guard current(), let choice = entry.choice else { return }
+                switch choice {
+                case .track(let track):
+                    guard player.tracks(ofType: "sub").contains(where: {
+                        $0.id == track.id && $0.isSelectable && $0.lang == track.lang && $0.title == track.title
+                            && $0.isAddedSubtitle == track.isAddedSubtitle
+                    }) else { return }
+                    selectPrimarySubtitleTrack(track.id)
+                case .addon(let sub):
+                    guard subtitleMenuFiles.contains(sub) else { return }
+                    selectAddonSubtitle(sub)
+                case .community(let sub):
+                    guard captionOffers.pooled.contains(sub) else { return }
+                    selectPrimaryPooledSubtitle(sub)
+                case .folder(let choice):
+                    selectShareCaption(choice)
+                }
+            }
+        }
     }
 
     /// True while a subtitle panel is open (the language menu or one language's sub list), so async
@@ -16919,12 +17102,12 @@ struct PlayerScreen: View {
         if groups.isEmpty { return [Row(label: "Loading sources…", isHeader: true)] }
         var rs: [Row] = []
         if StreamRanking.hasResolutionOption(groups) {
-            rs.append(Row(label: "Quality", detail: "›",
+            rs.append(Row(id: "sources.quality", label: "Quality", detail: "›",
                           accessibilityHint: "Choose a quality and keep the current playback position") {
                 openPanel(.quality)
             })
         }
-        rs.append(Row(label: "Audio", detail: "›",
+        rs.append(Row(id: "sources.audio", label: "Audio", detail: "›",
                       accessibilityHint: "Filter sources by audio language") {
             openPanel(.sourceAudio)
         })
@@ -16961,11 +17144,13 @@ struct PlayerScreen: View {
                     let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
                     let notes = SourceExplanations.player(stream: stream, group: group.id,
                         meta: privatePlayback == nil ? (pendingAdvance?.meta ?? curMeta) : nil, audio: sessionAudioLanguages?.first, viewer: sourceNoteViewer)
+                    let summary = info.size.map { "\(info.tags) · \($0)" } ?? info.tags
                     let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts, stream: stream,
-                                                    summary: info.size.map { "\(info.tags) · \($0)" } ?? info.tags, sourceNotes: notes)
-                    rs.append(Row(label: "\(info.tags)   \(name)", detail: info.size ?? "",
+                                                    summary: summary, sourceNotes: notes)
+                    rs.append(Row(label: name, detail: summary,
                                   selected: selected?.id == group.id && selected?.row == stream,
-                                  accessibilityHint: "Switches at the current playback position", sourceBadges: badges) {
+                                  accessibilityHint: "Switches at the current playback position",
+                                  isSourceChoice: true, sourceBadges: badges) {
                         pickSource(stream, origin: SourceOrigin(id: group.id, addon: group.addon))
                     })
                 }
@@ -17064,21 +17249,37 @@ struct PlayerScreen: View {
             PlayerBrowsePolicy.enriched(ordered, refreshed: $0.rows.compactMap(episode), launch: episodes.compactMap(episode))
         } ?? ordered
         guard !meta.usesSeriesLifecycle || !rows.isEmpty else { return false }
-        guard let menu = PlayerBrowseMenu(meta: meta, rows: rows, current: current,
+        guard var menu = PlayerBrowseMenu(meta: meta, rows: rows, current: current,
             viewer: playbackMutationTarget, account: account, episodeGeneration: episodeSwitchGeneration,
             sourceGeneration: sourceSwitchGeneration, remote: false,
             canOpenTitles: choosePlayerTitle != nil && playbackQueueToken == nil) else { return false }
-        playerBrowser = menu
+        if refreshing, let previous = playerBrowser, !menu.restoreSelection(from: previous) { return false }
+        if !refreshing { recordPanelOpening(.episodes) }
         hideTask?.cancel(); hideTask = nil
         panelRows = []
-        panel = .episodes
+        withAnimation(PlayerBrowserView.animation(opening: true, reduceMotion: skipReduceMotion || refreshing)) {
+            playerBrowser = menu
+            panel = .episodes
+        }
         return true
+    }
+
+    private var browserBack: (() -> Void)? {
+        guard let browser = playerBrowser, panelHistory.parent(of: .episodes, owner: panelOwner) != nil else { return nil }
+        let request = browser.id
+        return {
+            guard panel == .episodes, playerBrowser?.id == request else { return }
+            _ = handlePlayerKeyboardAction(.back, false)
+        }
     }
 
     private func closePlayerBrowser() {
         guard playerBrowser != nil else { return }
-        playerBrowser = nil
-        panel = nil
+        panelHistory.reset()
+        withAnimation(PlayerBrowserView.animation(opening: false, reduceMotion: skipReduceMotion || browserExpired)) {
+            playerBrowser = nil
+            panel = nil
+        }
         scheduleHide()
     }
 
@@ -17103,7 +17304,80 @@ struct PlayerScreen: View {
         }
     }
 
-    private func openPanel(_ p: Panel) {
+    private var presentedPanelOwner: PanelOwner? {
+        panel != nil || showPlaybackProblem || showWatchParty || returningFromWatchParty || skipEditActive || subtitleTiming.earTool != nil
+            ? panelOwner : nil
+    }
+
+    private var panelOwner: PanelOwner? {
+        guard !playbackExited, !castOwnsPlayback, !isLocked, !ProfileStore.shared.needsPicker,
+              ProfileStore.shared.pickerPresentation().pinChallenge == nil,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return .init(viewer: playbackMutationTarget, session: playbackSessionID,
+                     source: sourceSwitchGeneration, episode: episodeSwitchGeneration,
+                     load: coordinator.player?.activeLoadToken, failed: loadFailed,
+                     revision: DebridKeys.shared.revision, canEdit: PlayerActionSettings.canEdit)
+    }
+
+    private func suspendPanel(_ dialog: PanelHistory.Dialog, row: String) {
+        panelHistory.suspend(dialog, from: panel ?? .touchOptions, invoking: row, owner: panelOwner)
+        refreshTask?.cancel()
+        panelRows = []
+        panel = nil
+    }
+
+    private func returnFromDialog(_ dialog: PanelHistory.Dialog) {
+        guard panel == nil, keyboardPresentationAvailable, !stillWatchingPrompt,
+              let previous = panelHistory.resume(dialog, owner: panelOwner) else { return }
+        if previous.page == .touchOptions {
+            returnToTouchOptions(previous.row)
+        } else {
+            openPanel(previous.page, returningTo: previous.row, resumingDialog: true)
+        }
+    }
+
+    private func returnToTouchOptions(_ row: String) {
+        #if os(iOS)
+        guard !loadFailed, !isLocked, !playbackExited, !castOwnsPlayback else { return }
+        returningTouchOption = row
+        hideTask?.cancel()
+        controlsVisible = true
+        touchOptionsVisible = true
+        #endif
+    }
+
+    private func recordPanelOpening(_ destination: Panel) {
+        let parent = panel ?? (invokingPanelRow == nil ? nil : Panel.touchOptions)
+        panelHistory.show(destination, from: parent, invoking: invokingPanelRow, owner: panelOwner)
+    }
+
+    private func stepBackPanel() {
+        guard let panel else { return }
+        if panel == .subtitleSettings, let picker = subtitleTiming.linePicker {
+            if let comparison = picker.comparison {
+                finishTimingComparison(comparison.id, false)
+                return
+            }
+            subtitleTiming.closeTool(.line)
+            returningPanelRow = "timing." + SubtitleTimingRow.line.rawValue
+            return
+        }
+        guard let previous = panelHistory.parent(of: panel, owner: panelOwner) else { close(); return }
+        if panel == .subtitleSettings, !subtitleTiming.ratioChoices().isEmpty {
+            subtitleTiming.perform(.ratio)
+            panelRows = rows(for: panel)
+            returningPanelRow = "timing." + SubtitleTimingRow.ratio.rawValue
+            return
+        }
+        if previous.page == .touchOptions {
+            close()
+            returnToTouchOptions(previous.row)
+        } else {
+            openPanel(previous.page, returningTo: previous.row)
+        }
+    }
+
+    private func openPanel(_ p: Panel, returningTo row: String? = nil, resumingDialog: Bool = false) {
         if privatePlayback != nil {
             switch p {
             case .sources, .sourceAudio, .quality, .episodes, .queue, .queueItem: return
@@ -17111,20 +17385,25 @@ struct PlayerScreen: View {
             }
         }
         if panel?.isSourcePicker == true, panel != p { movieFiles.cancel() }
+        if panel == .liveAlternatives, panel != p { liveAlternativePicker = nil }
+        if !resumingDialog { recordPanelOpening(p) }
+        returningPanelRow = row
         playerBrowser = nil
         hideTask?.cancel(); hideTask = nil
         refreshTracks()
         // Explicit opening retries only failed installed sources; successful (including empty) and
         // in-flight source/key receipts remain latched. Newly installed sources join independently.
-        if p == .subtitles { fetchAddonSubtitles(retryFailures: true) }
+        if p == .subtitles, row == nil { fetchAddonSubtitles(retryFailures: true) }
         panelRows = rows(for: p)
         withAnimation(reducePlayerMotion ? nil : .easeInOut(duration: 0.15)) { panel = p }
     }
     private func close() {
+        returningPanelRow = nil
+        panelHistory.reset()
         if panel == .liveAlternatives { liveAlternativePicker = nil; panelRows = [] }
         movieFiles.cancel()
-        playerBrowser = nil
         refreshTask?.cancel()   // a debounced refresh keyed to the now-closing panel must not fire (#20)
+        if playerBrowser != nil { closePlayerBrowser(); return }
         withAnimation(reducePlayerMotion ? nil : .easeInOut(duration: 0.15)) { panel = nil }
         scheduleHide()
     }
@@ -17134,6 +17413,9 @@ struct PlayerScreen: View {
     /// the cover down - so a stuck load can never trap the user with a Task still spinning. Routed from
     /// the always-present pre-start close button, the error-overlay Back, and the top-bar chevron.
     @MainActor private func leavePlayback() {
+        #if os(iOS)
+        ApplePlaybackLifecycle.shared.unmount(playbackGateToken)
+        #endif
         privatePlayback?.end()
         if downloadedPlayback != nil, playbackExited {
             guard ownsDownloadedPresentation?() == true else { return }
@@ -17578,13 +17860,15 @@ struct PlayerScreen: View {
             return .external(url: aligned.url, title: aligned.title, lang: aligned.lang)
         }
         guard let sel = primary else { return .off }
+        // A previously added file in the same language cannot identify an embedded choice.
+        guard sel.isAddedSubtitle else { return .embedded(lang: sel.lang, title: sel.title) }
         let selLang = sel.lang.lowercased()
         // A completed forced file in this series is eligible only through the exact mount above.
         if let ext = addonSubs.first(where: {
             addedSubURLs.contains($0.url) && $0.lang.lowercased() == selLang &&
                 (series == nil || !AutomaticCaptionChoice.isForced($0.releaseName, explicit: $0.forced))
         }) {
-            return .external(url: ext.url, title: ext.displayTitle, lang: ext.lang)
+            return .external(url: ext.url, title: ext.captionMenuTitle, lang: ext.lang)
         }
         if let p = pooledSubs.first(where: { addedPooledIDs.contains($0.id) && $0.lang.lowercased() == selLang }) {
             return .pooled(id: p.id)
@@ -17951,7 +18235,7 @@ struct PlayerScreen: View {
         }
         rows.append(Row(label: "Up next · \(queue.upcoming.count)", isHeader: true))
         rows += queue.upcoming.map { entry in
-            Row(label: entry.candidate.title, detail: entry.candidate.episodeLabel ?? "›") {
+            Row(id: "queue.item." + entry.id.uuidString, label: entry.candidate.title, detail: entry.candidate.episodeLabel ?? "›") {
                 openPanel(.queueItem(entry.id))
             }
         }

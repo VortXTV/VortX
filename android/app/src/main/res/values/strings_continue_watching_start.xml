@@ -1,0 +1,5 @@
+<resources>
+    <string name="continue_watching_starting">Finding a source to continue watching…</string>
+    <string name="continue_watching_resume">Resume</string>
+    <string name="continue_watching_details">Open details</string>
+</resources>

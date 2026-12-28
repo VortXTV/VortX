@@ -15,8 +15,22 @@
 // than ever showing a broken player.
 
 import { getSettings } from "./settings";
+import { isSchedule } from "./series";
+import type { MetaItem } from "./types";
 
 const TRAILER_BACKEND = "https://trailer.vortx.tv";
+
+/** Only send public title identities. An opaque add-on handle, channel or episode is not a title. */
+export function trailerTitle(item: MetaItem): boolean {
+  return !isSchedule(item) && publicTrailerID(item);
+}
+
+function publicTrailerID(item: { type: string; id: string }): boolean {
+  if ((item.type !== "movie" && item.type !== "series") || typeof item.id !== "string") return false;
+  if (/^tt(?!0+$)\d{7,10}$/.test(item.id)) return true;
+  const tmdb = /^(?:tmdb:(?:(movie|tv|series):)?)?[1-9]\d{0,9}$/.exec(item.id);
+  return !!tmdb && (!tmdb[1] || (tmdb[1] === "movie") === (item.type === "movie"));
+}
 
 /** The 2-letter subtag of a BCP-47-ish tag ("en-US" -> "en", "pt_BR" -> "pt"), or "" when empty. */
 function langSubtag(lang: string): string {
@@ -83,10 +97,10 @@ export async function resolveBackendTrailer(
   lang: string,
   signal?: AbortSignal,
 ): Promise<string | null> {
-  if (!id) return null;
+  if (!publicTrailerID({ id, type: metaType })) return null;
   const url = backendTrailerUrl(id, metaType, lang);
   try {
-    const res = await fetch(url, { method: "GET", redirect: "manual", signal });
+    const res = await fetch(url, { method: "GET", redirect: "manual", signal, credentials: "omit", referrerPolicy: "no-referrer" });
     // A 302 to googlevideo -> opaqueredirect (status 0). Some engines expose the 3xx directly; accept both.
     if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) return url;
     // A readable 2xx (unlikely for this route, but honour it) also means a trailer exists.

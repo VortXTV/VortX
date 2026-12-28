@@ -63,6 +63,15 @@ private enum AppleCWPendingStartTests {
             SeriesSourceSticky.record(seriesKey: series, addon: "Second", bingeGroup: "B", resolution: 2160)
         }
         await suspendedStart("another player presented", presenting: true, allowed: false) {}
+        await suspendedStart("ordinary resume blocked by picker", upNext: false, allowed: false) {
+            ProfileStore.pickerOwed = true
+        }
+        await suspendedStart("ordinary resume after PIN change", upNext: false, allowed: false) {
+            ProfileStore.fixture?.pin = "5678"
+        }
+        await suspendedStart("ordinary resume after Kids change", upNext: false, allowed: false) {
+            ProfileStore.fixture?.isKids = true
+        }
         await suspendedStart("ordinary resume", upNext: false, allowed: true) {
             SeriesSourceSticky.record(seriesKey: series, addon: "Second", bingeGroup: "B", resolution: 2160)
         }

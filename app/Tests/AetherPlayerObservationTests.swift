@@ -291,6 +291,9 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             engine.clock.sourceTime = 3
             engine.subtitleCues = [SubtitleCue(id: 900, startTime: 2, endTime: 4, body: .text("Embedded text"))]
             check(text == "Embedded text", "actual wrapper publishes active embedded text cue")
+            engine.subtitleCues = [SubtitleCue(id: 902, startTime: 2, endTime: 4,
+                body: .text(#"{\an8}Hello {there}{\i0}{\p1}m 0 0{\c&HFF&}l 3 4{\p0}\NNext\hline"#))]
+            check(text == "Hello {there}\nNext line", "plain text discards ASS controls and preserves literal braces")
             player.clearSubtitle()
             check(text == nil, "Off clears embedded text cue publication")
         }

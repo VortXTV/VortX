@@ -1,0 +1,131 @@
+import Foundation
+
+// Local substitutes for the three network boundaries. All trailer parsing and routing is production code.
+@MainActor enum AddonURLGuard {
+    enum Scope { case publicNetwork }
+    enum Context { case xperienceCatalog }
+    struct Response { let data: Data; let finalURL: URL }
+    static var payloads: [URL: Data] = [:]
+    static var seen: [URL] = []
+    static var allowed = true
+    static var afterRead: (() -> Void)?
+    static func fetch(_ url: URL, context: Context, timeout: TimeInterval, followRedirects: Bool,
+                      beforeSend: @MainActor @Sendable () -> Bool) async throws -> Response {
+        precondition(!followRedirects && timeout > 0 && timeout <= 8 && beforeSend())
+        seen.append(url)
+        afterRead?()
+        guard let data = payloads[url] else { throw URLError(.notConnectedToInternet) }
+        return Response(data: data, finalURL: url)
+    }
+    static func validate(_ url: URL, access: Scope) async -> String? { allowed ? nil : "Unavailable" }
+}
+
+@MainActor enum TMDBClient {
+    static var preferredTrailerLanguages: [String] = []
+    static let trailerLanguageBaseCode = "fr"
+    static var pick: (key: String?, matchedPreferred: Bool) = (nil, false)
+    static func preferredTrailerPick(metaID: String, type: String,
+                                     preferredLanguages: [String]) async -> (key: String?, matchedPreferred: Bool) { pick }
+}
+
+@MainActor enum YouTubeDirectResolver {
+    struct Resolved { let videoURL: URL; let audioURL: URL? }
+    static var pair: Resolved?
+    static var seen: [String] = []
+    static var afterRead: (() -> Void)?
+    static func resolve(videoID: String, maxHeight: Int) async -> Resolved? {
+        precondition(maxHeight == 1080)
+        seen.append(videoID)
+        afterRead?()
+        return pair
+    }
+}
+
+@main enum PosterTrailerTests {
+    @MainActor static func main() async throws {
+        let movie = PosterTrailer(type: "movie", id: "tt1234567", title: "Example")!
+        for (type, id) in [("tv", "tt1234567"), ("channel", "tt1234567"), ("movie", "tmdb:tv:2"),
+                           ("series", "tmdb:movie:2"), ("series", "tt1234567:1:2"), ("movie", "tt123/../x"),
+                           ("movie", "https://example.invalid/a"), ("series", "playlist:12345"), ("movie", "tt0000000")] {
+            precondition(PosterTrailer(type: type, id: id, title: "Example") == nil)
+        }
+        for id in ["tt1234567", "tmdb:123", "tmdb:tv:123", "kitsu:123"] {
+            precondition(PosterTrailer(type: "series", id: id, title: "Example") != nil)
+        }
+        let first = URL(string: "https://first.invalid/meta/movie/tt1234567.json")!
+        let second = URL(string: "https://second.invalid/meta/movie/tt1234567.json")!
+        let film = "https://media.invalid/trailer.mp4"
+        let yt = "Abc123abc_X"
+        let local = "Cba123abc_X"
+        func payload(_ fields: [String: Any] = [:]) throws -> Data {
+            let data: [String: Any] = ["id": "tt1234567", "type": "movie", "name": "Example"]
+            return try JSONSerialization.data(withJSONObject: ["meta": data.merging(fields) { _, v in v }])
+        }
+        let combined = try payload(["links": [["category": "Trailer", "name": "Trailer", "url": film]],
+                                    "trailerStreams": [["ytId": yt]]])
+        let fallback = try payload(["trailerStreams": [["ytId": yt]]])
+        var active = true
+        func run(_ data: Data?, secondData: Data? = nil) async -> PosterTrailer.Playback? {
+            AddonURLGuard.payloads = [:]
+            AddonURLGuard.payloads[first] = data
+            AddonURLGuard.payloads[second] = secondData
+            AddonURLGuard.seen = []
+            YouTubeDirectResolver.seen = []
+            return await movie.resolve(sources: [first, second], current: { active })
+        }
+        precondition(AddonURLGuard.seen.isEmpty && YouTubeDirectResolver.seen.isEmpty)
+        let direct = await run(combined)
+        precondition(direct?.url.absoluteString == film && direct?.audio == nil && direct?.youTubeID == yt)
+        precondition(AddonURLGuard.seen == [first] && YouTubeDirectResolver.seen.isEmpty)
+        AddonURLGuard.allowed = false
+        let worker = await run(combined)
+        precondition(worker?.url.path == "/yt/\(yt)" && worker?.url.query == "lang=fr")
+        precondition(YouTubeDirectResolver.seen == [yt])
+        let denied = await run(try payload(["trailerStreams": [["url": film]]]))
+        precondition(denied == nil)
+        AddonURLGuard.allowed = true
+        for fields: [String: Any] in [["id": "tt9999999"], ["type": "series"]] {
+            let mismatch = try payload(fields.merging(["trailerStreams": [["ytId": yt]]]) { _, n in n })
+            let result = await run(mismatch)
+            precondition(result == nil && YouTubeDirectResolver.seen.isEmpty)
+        }
+        for fields: [String: Any] in [["hasScheduledVideos": true], ["behaviorHints": ["hasScheduledVideos": true]]] {
+            let live = try payload(fields.merging(["trailerStreams": [["ytId": yt]]]) { _, n in n })
+            let result = await run(live, secondData: fallback)
+            precondition(result == nil && AddonURLGuard.seen == [first] && YouTubeDirectResolver.seen.isEmpty)
+        }
+        for fields: [String: Any] in [[:], ["trailerStreams": [["url": "http://private.invalid/a.mp4"]]],
+                                      ["trailerStreams": [["url": film, "externalUrl": film]]],
+                                      ["trailerStreams": [["ytId": "../bad"]]]] {
+            let result = await run(try payload(fields))
+            precondition(result == nil && YouTubeDirectResolver.seen.isEmpty)
+        }
+        let offline = await run(nil)
+        precondition(offline == nil)
+        let video = URL(string: "https://video.invalid/full")!
+        let audio = URL(string: "https://audio.invalid/full")!
+        YouTubeDirectResolver.pair = .init(videoURL: video, audioURL: audio)
+        TMDBClient.preferredTrailerLanguages = ["fr"]
+        TMDBClient.pick = (local, false)
+        let alternate = await run(nil, secondData: fallback)
+        precondition(alternate?.url == video && alternate?.audio == audio && alternate?.youTubeID == yt)
+        TMDBClient.pick = (local, true)
+        let localized = await run(fallback)
+        precondition(localized?.youTubeID == local && YouTubeDirectResolver.seen == [local])
+        let tmdbOnly = await run(nil)
+        precondition(tmdbOnly?.youTubeID == local)
+        active = false
+        let ignored = await run(fallback)
+        precondition(ignored == nil && AddonURLGuard.seen.isEmpty)
+        active = true
+        AddonURLGuard.afterRead = { active = false }
+        let replaced = await run(fallback)
+        precondition(replaced == nil && YouTubeDirectResolver.seen.isEmpty && AddonURLGuard.seen == [first])
+        active = true
+        AddonURLGuard.afterRead = nil
+        YouTubeDirectResolver.afterRead = { active = false }
+        let closed = await run(fallback)
+        precondition(closed == nil && YouTubeDirectResolver.seen == [local])
+        print("Poster trailer identity, direct, language, audio, fallback, failure and cancellation passed")
+    }
+}

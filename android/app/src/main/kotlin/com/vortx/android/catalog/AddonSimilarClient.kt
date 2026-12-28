@@ -129,6 +129,7 @@ object AddonSimilarClient {
                             type = resolvedType,
                             name = name,
                             poster = meta.optStringOrNull("poster"),
+                            background = meta.optStringOrNull("background").catalogueArtworkUrl(),
                             year = meta.optStringOrNull("releaseInfo")?.take(4)?.takeIf { it.length == 4 },
                         ),
                         popularity = pop,

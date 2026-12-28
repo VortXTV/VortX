@@ -20,7 +20,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -34,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.player.playerSheetBackKeys
 import com.vortx.android.R
 import com.vortx.android.model.Episode
 import com.vortx.android.profile.ProfileStore
@@ -189,13 +189,7 @@ internal fun EpisodeFinderDialog(
             Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(12.dp)
                 .widthIn(max = 580.dp).fillMaxWidth().heightIn(max = 500.dp)
                 .background(colors.surface1, VortXShapes.card).padding(12.dp)
-                .onPreviewKeyEvent {
-                    if (it.type != KeyEventType.KeyDown || it.key != Key.Escape) false
-                    else {
-                        if (it.nativeKeyEvent.repeatCount == 0) close()
-                        true
-                    }
-                },
+                .playerSheetBackKeys(navigation, ::close),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {

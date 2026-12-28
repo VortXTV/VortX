@@ -29,6 +29,7 @@ run multi-audio-policy \
 
 run subtitle-rendition-policy \
   app/Sources/Player/VortXRemuxBuffer.swift \
+  app/Sources/Player/PlainCaptionText.swift \
   app/Sources/Player/SubtitleRenditionPolicy.swift \
   app/Sources/Player/PGSOCRPolicy.swift \
   app/Tests/SubtitleRenditionPolicyTests.swift
@@ -69,6 +70,7 @@ run player-live-contract \
   app/Sources/Player/VortXHLSSeekAnchorState.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \
   app/Sources/Player/MultiAudioPolicy.swift \
+  app/Sources/Player/PlainCaptionText.swift \
   app/Sources/Player/SubtitleRenditionPolicy.swift \
   app/Tests/PlayerLiveContractTests.swift
 

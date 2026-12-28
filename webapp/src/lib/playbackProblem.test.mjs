@@ -91,6 +91,32 @@ afterEach(async () => {
   clock = copies.length = 0;
 });
 
+for (const starting of [false, true]) {
+  test("desktop Back returns from recording consent to the same More row, starting=" + starting, async () => {
+    let settle;
+    const pending = native(starting ? { start: new Promise(resolve => settle = resolve) } : {});
+    if (!starting) await pending;
+    try {
+      const more = host.querySelector("[data-player-more]");
+      more.click();
+      get("open").focus();
+      press("open");
+      assert.ok(get("dialog"));
+      assert.equal(more.getAttribute("aria-expanded"), "false");
+      send("Escape");
+      assert.equal(get("dialog"), null);
+      assert.equal(get("mark"), null);
+      assert.equal(more.getAttribute("aria-expanded"), "true");
+      assert.ok(document.activeElement === get("open"));
+      send("Escape");
+      assert.equal(more.getAttribute("aria-expanded"), "false");
+      assert.ok(document.activeElement === more);
+    } finally {
+      if (starting) { settle(true); await pending; }
+    }
+  });
+}
+
 test("recording needs consent, measures only this playback and copies only the reviewed text", async () => {
   mount();
   menu();
@@ -148,6 +174,19 @@ test("recording needs consent, measures only this playback and copies only the r
   press("discard");
   assert.ok(!get("report") && !get("mark"));
   assert.deepEqual(writes, []);
+});
+
+test("Back from recording consent restores its settings row without starting a capture", () => {
+  mount();
+  menu();
+  press("open");
+  send("Escape");
+  assert.equal(get("dialog"), null);
+  assert.equal(get("mark"), null);
+  assert.equal(host.querySelector("#pl-menu-settings").hidden, false);
+  assert.equal(document.activeElement, get("open"));
+  assert.equal(controls.dismissSurface(), true);
+  assert.equal(controls.dismissSurface(), false);
 });
 
 test("live TV can consent, mark repeatedly, stop, read and discard with the remote alone", () => {
@@ -263,10 +302,67 @@ test("bounded clock, timeline, marks and numeric values survive hostile media ev
   assert.ok(report.length < 64 * 1024);
 });
 
+for (const tv of [false, true]) {
+  test(`ordinary loading and buffering keep the recorder inside More on ${tv ? "TV" : "web"}`, () => {
+    if (tv) document.documentElement.classList.add("tv");
+    mount();
+    for (const event of ["loadstart", "waiting", "playing", "stalled", "waiting"]) {
+      video.readyState = event === "playing" ? 4 : 1;
+      emit(event);
+      assert.ok(get("open").closest("[hidden]"));
+      assert.ok(!get("dialog") && !get("mark"));
+    }
+    consent();
+    emit("waiting");
+    press("mark");
+    press("stop");
+    assert.match(get("report").textContent, /Mark 1/);
+  });
+}
+
+function nativeConsent() {
+  const more = host.querySelector("[data-player-more]");
+  assert.ok(!more.hidden);
+  more.click();
+  press("open");
+  assert.equal(more.getAttribute("aria-expanded"), "false");
+  press("start");
+}
+
+test("desktop loading and playback keep one recorder in More, with direct access on terminal failure", async () => {
+  let resolve;
+  const pending = native({ start: new Promise(done => { resolve = done; }) });
+  const opener = get("open"), more = host.querySelector("[data-player-more]");
+  assert.ok(opener.closest("[hidden]"));
+  assert.equal(opener.getAttribute("role"), "menuitem");
+  assert.ok(!more.hidden);
+  more.click();
+  press("open"); press("close");
+  assert.equal(document.activeElement, more);
+  assert.ok(opener.closest("[hidden]"));
+  resolve(true);
+  await pending;
+  assert.ok(opener.closest("[hidden]"));
+  more.click();
+  send("ArrowDown");
+  assert.equal(document.activeElement, opener);
+  send("Enter");
+  press("close");
+  assert.equal(document.activeElement, more);
+  bridge.status = { state: "failed" };
+  await fire(2000);
+  assert.equal(host.querySelectorAll("[data-problem-open]").length, 1);
+  assert.equal(get("open"), opener);
+  assert.equal(opener.getAttribute("role"), null);
+  assert.ok(more.hidden);
+  press("open"); press("close");
+  assert.equal(document.activeElement, opener);
+});
+
 test("native startup, pause, seek, bound progress, decoder and failure use the existing poll", async () => {
   let resolve;
   const pending = native({ start: new Promise(done => { resolve = done; }) });
-  press("open"); press("start");
+  nativeConsent();
   clock = 400;
   resolve(true);
   await pending;
@@ -341,7 +437,7 @@ test("browser captures known route categories and recovery, never route identifi
 
 test("desktop waits require two matching position receipts, pause and seek reset the comparison", async () => {
   await native();
-  press("open"); press("start");
+  nativeConsent();
   function report(positionMs) {
     bridge.progress({ positionMs, durationMs: 360000 }, true);
     clock += 5000;
@@ -367,11 +463,11 @@ test("desktop waits require two matching position receipts, pause and seek reset
 
 test("late desktop decoder details cannot populate a new recording", async () => {
   await native();
-  press("open"); press("start");
+  nativeConsent();
   let resolve;
   bridge.status = new Promise(done => { resolve = done; });
   const poll = fire(2000);
-  press("stop"); press("discard"); press("open"); press("start");
+  press("stop"); press("discard"); nativeConsent();
   resolve({ state: "playing", details: { "video-params": { w: 600, h: 400 }, "hwdec-current": "no" } });
   await poll;
   press("stop");
@@ -399,7 +495,7 @@ test("Stop retains position changes in a short recording and clipboard rejection
 
 test("a delayed foreground clock cannot request decoder details after the 30 minute limit", async () => {
   await native();
-  press("open"); press("start");
+  nativeConsent();
   clock = 1_800_001;
   await fire(2000);
   assert.deepEqual(bridge.requests, [false]);
@@ -410,7 +506,7 @@ test("a delayed foreground clock cannot request decoder details after the 30 min
 
 test("a report already on screen is cleared when the native owner is lost", async () => {
   await native();
-  press("open"); press("start"); press("mark"); press("stop");
+  nativeConsent(); press("mark"); press("stop");
   const report = get("report"), copy = get("copy");
   bridge.owns = false;
   await fire(2000);
@@ -439,7 +535,7 @@ test("TV OK on the picture marks once and Up from the toolbar returns to Mark", 
 
 test("legacy desktop seeks do not claim that a settled command remains pending", async () => {
   await native();
-  press("open"); press("start");
+  nativeConsent();
   host.onclick({ target: host.querySelector('[data-native-action="back10"]') });
   await Promise.resolve();
   clock = 5000;
@@ -497,7 +593,7 @@ for (const change of ["projection", "roster"]) {
 
 test("desktop transport readiness and one bound position cannot confirm progression", async () => {
   await native();
-  press("open"); press("start");
+  nativeConsent();
   clock += 5000;
   await fire(2000);
   press("mark");

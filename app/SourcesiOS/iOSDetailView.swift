@@ -642,6 +642,7 @@ struct iOSDetailView: View {
     }
     private var sourcePin: ResolvedPin? { pinStore.effectivePin(pinContext) }
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
+    @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     @AppStorage("vortx.spoilerBlur") private var spoilerBlur = true   // blur unwatched episode thumbnails to avoid spoilers
     // Spoiler-safe mode (SourcePreferences.spoilerSafeKey): veil an UNWATCHED episode's art + synopsis on the
     // episode list until the viewer reveals it. Observed via @AppStorage on the same flat key SourcePreferences
@@ -2981,7 +2982,7 @@ struct iOSDetailView: View {
                 shareChip
             }
             // #16: why the recommended source was auto-picked - the rank decision the per-row tags don't show.
-            if !preparing, movieReady, let s = displayedBest, let reason = sourceList.sourceReasons?.recommendation(s) {
+            if showSourceExplanations, !preparing, movieReady, let s = displayedBest, let reason = sourceList.sourceReasons?.recommendation(s) {
                 Text(verbatim: reason)
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
@@ -6084,10 +6085,9 @@ struct iOSDetailView: View {
                                 // orientation (landscape/portrait) and hide-labels settings as every other
                                 // rail, instead of a hardcoded portrait tile (Bug: related rail stayed portrait).
                                 PosterCardiOS(id: item.id, type: item.type, name: item.name,
-                                              poster: item.poster, progress: 0)
+                                              poster: item.poster, progress: 0, onNotInterested: { actions.hide(item) })
                             }
                             .buttonStyle(.plain)
-                            .recommendationMenu { actions.hide(item) }
                         }
                     }
                     .padding(.horizontal, Theme.Space.md)
@@ -8581,6 +8581,7 @@ private struct SourceRowContent<Content: View>: View {
 }
 
 struct iOSSourceList: View {
+    @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     @Environment(\.manualEpisodeSourceID) private var manualEpisodeSourceID
     @Environment(\.cinemaSourceJump) private var jumpToSource
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -8976,11 +8977,17 @@ struct iOSSourceList: View {
                 Capsule().strokeBorder(Theme.Palette.accent, lineWidth: sourceSearchFocused ? 2 : 0)
                     .allowsHitTesting(false)
             }
-            Text("Sources · \(count) of \(streamCount) · Every word must match the add-on, release or format.")
+            Group {
+                if showSourceExplanations {
+                    Text("Sources · \(count) of \(streamCount) · Every word must match the add-on, release or format.")
+                } else {
+                    Text("Sources · \(count) of \(streamCount)")
+                }
+            }
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if quickFilters.search.isActive {
+            if showSourceExplanations, quickFilters.search.isActive {
                 Text(verbatim: quickFilters.search.explanation)
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textSecondary)
@@ -9147,7 +9154,7 @@ struct iOSSourceList: View {
                     .buttonStyle(PrimaryActionStyle())
                     .disabled(waitingForWatch || watchPreparation != nil)
                     }
-                    if sourcesSettled, let reason = sourceReasons?.recommendation(best) {
+                    if showSourceExplanations, sourcesSettled, let reason = sourceReasons?.recommendation(best) {
                         Text(verbatim: reason)
                             .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -9539,7 +9546,8 @@ struct iOSSourceList: View {
         let addon = origin.addon
         let cached = isDebridCached(stream)
         let reason: @MainActor (Bool) -> String? = { available in
-            sourceReasons.map { reasons in
+            guard showSourceExplanations || !available else { return nil }
+            return sourceReasons.map { reasons in
                 reasons.caption(row, available: available, confirmed: cached, meta: libraryModel == nil ? nil : playbackMeta)
             }
         }
@@ -9711,15 +9719,17 @@ struct iOSSourceList: View {
                     return SourceOrigin.current(for: stream, clicked: origin, groups: libraryModel.groups) != nil
                 })
             ForEach(externalPlayerTargets) { target in
-                Button("Play in \(target.name)") {
-                    let route = handoffRoute
-                    guard allowsExternalHandoff, let current = sourceHandoff.activate(eligible, route: {
-                        handoffRouteIsCurrent(route)
-                    }) else { return }
-                    ExternalPlayer.open(target, stream: url, metadata: playbackMeta, isCurrent: current) { launched in
-                        guard !launched, current() else { return }
-                        externalPlayerErrorMessage = "Could not open \(target.name)."
-                        showExternalPlayerError = true
+                if !target.isVidHub || (liveHandoffIsCurrent == nil && VidHubHandoff.canOffer(url, source: stream)) {
+                    Button("Play in \(target.name)") {
+                        let route = handoffRoute
+                        guard allowsExternalHandoff, let current = sourceHandoff.activate(eligible, route: {
+                            handoffRouteIsCurrent(route)
+                        }) else { return }
+                        ExternalPlayer.open(target, stream: url, metadata: playbackMeta, source: stream, isCurrent: current) { launched in
+                            guard !launched, current() else { return }
+                            externalPlayerErrorMessage = "Could not open \(target.name)."
+                            showExternalPlayerError = true
+                        }
                     }
                 }
             }

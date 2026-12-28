@@ -139,6 +139,14 @@ class OfflinePlaybackIdentityTest {
     }
 
     @Test
+    fun highOffsetRequiresAnExactStillUnfinishedContinueWatchingClock() {
+        assertEquals(2_300_000L, playableDownloadResumeMs(2_300_000L, 2_400_000L, continueWatchingMs = 2_300_000L))
+        assertEquals(0L, playableDownloadResumeMs(2_300_000L, 2_400_000L, continueWatchingMs = 2_200_000L))
+        assertEquals(0L, playableDownloadResumeMs(2_400_000L, 2_400_000L, continueWatchingMs = 2_400_000L))
+        assertEquals(0L, playableDownloadResumeMs(2_300_000L, 0L, continueWatchingMs = 2_300_000L))
+    }
+
+    @Test
     fun continueWatchingMovieMatchesOnlyExactCompletedCopy() {
         val movie = movieRecord()
         val item = MetaItem(movie.contentId, MediaType.MOVIE, movie.name)

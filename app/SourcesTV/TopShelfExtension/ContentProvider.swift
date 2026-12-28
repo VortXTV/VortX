@@ -48,7 +48,8 @@ final class ContentProvider: TVTopShelfContentProvider {
     /// invokes it exactly once.
     override func loadTopShelfContent(completionHandler: @escaping ((any TVTopShelfContent)?) -> Void) {
         let result = TopShelfSnapshot.readResult()
-        let rendered = render(TopShelfSnapshot.presentation(for: result))
+        // tvOS owns refresh timing. Choose only among the validated local files.
+        let rendered = render(TopShelfSnapshot.presentation(for: result, visit: Int.random(in: 0...Int.max)))
         let output = rendered.content == nil ? "static" : "dynamic"
         // One bounded line per invocation; only closed enums and already-bounded counts. `layout` is what
         // was handed to the system, which is rows when the file asked for a spotlight its wide images can

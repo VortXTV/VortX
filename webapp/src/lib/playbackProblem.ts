@@ -6,7 +6,7 @@ import { viewerLocal, viewerStorageChanged } from "./viewerLocal";
 
 interface Controls {
   current(): boolean;
-  beforeOpen(terminal: boolean): boolean;
+  beforeOpen(terminal: boolean, from?: HTMLElement): boolean | (() => void);
   restore(): void;
 }
 type Source = { video: HTMLVideoElement; live?: boolean; failed(): boolean } | { desktop: () => PlaybackReading };
@@ -33,13 +33,14 @@ export function mountPlaybackProblem(host: HTMLElement, source: Source, controls
   let capture: ReturnType<typeof problemTimeline> | undefined;
   let report: string | undefined;
   let returnToSources: (() => void) | undefined;
+  let returnToMenu: (() => void) | undefined;
   let decoder: PlaybackReading["decoder"];
   let lastPosition: number | undefined;
   let nativeState: PlaybackReading["state"] = "Transport ready";
   const hidden = new Set<HTMLElement>();
   opener.hidden = false;
 
-  function dismiss(restore = true) {
+  function dismiss(restore = true, back = false) {
     if (!dialog) return false;
     const body = dialog.querySelector("[data-problem-report]");
     if (body) body.textContent = "";
@@ -47,14 +48,15 @@ export function mountPlaybackProblem(host: HTMLElement, source: Source, controls
     dialog = undefined;
     for (const node of hidden) node.inert = false;
     hidden.clear();
-    const leave = returnToSources;
-    returnToSources = undefined;
+    const leave = returnToSources ?? (back ? returnToMenu : undefined);
+    returnToSources = returnToMenu = undefined;
     if (restore && allowed()) {
       if (leave) leave();
       else controls.restore();
     }
     return true;
   }
+  const back = () => dismiss(true, true);
   function release() {
     if (timer) window.clearInterval(timer);
     timer = 0;
@@ -202,8 +204,10 @@ export function mountPlaybackProblem(host: HTMLElement, source: Source, controls
     catch { message = "Copy unavailable. You can still review the report here."; }
     if (panel === dialog && allowed()) panel.querySelector('[role="status"]')!.textContent = message;
   }
-  function open() {
-    if (dialog || !allowed() || !controls.beforeOpen(!!returnToSources)) return;
+  function open(event?: Event) {
+    if (dialog || !allowed()) return;
+    const parent = controls.beforeOpen(!!returnToSources, event ? opener! : undefined);
+    if (!parent) return;
     if (capture) { sample("stop"); finish(); }
     if (!allowed()) return;
     const panel = document.createElement("section");
@@ -245,6 +249,7 @@ export function mountPlaybackProblem(host: HTMLElement, source: Source, controls
       }
     }
     panel.addEventListener("keydown", localKey);
+    returnToMenu = typeof parent === "function" ? parent : undefined;
     dialog = host.appendChild(panel);
     close.focus({ preventScroll: true });
   }
@@ -279,7 +284,7 @@ export function mountPlaybackProblem(host: HTMLElement, source: Source, controls
     if (event.altKey || event.ctrlKey || event.metaKey) return false;
     const name = event.key;
     if (dialog && ["Escape", "Backspace", "GoBack"].includes(name)) {
-      if (!event.repeat) dismiss();
+      if (!event.repeat) back();
       return true;
     }
     if (dialog && name === "Tab") return navigate(event.shiftKey ? "moveLeft" : "moveRight", false);
@@ -303,7 +308,7 @@ export function mountPlaybackProblem(host: HTMLElement, source: Source, controls
   };
 
   return {
-    panel: () => dialog, dismiss, dispose, key, gamepad: navigate,
+    panel: () => dialog, dismiss, back, dispose, key, gamepad: navigate,
     sample: (progress = false) => sample(undefined, false, progress),
     mediaFailed: () => sample("error"),
     reviewFailure(leave: () => void) {

@@ -1,4 +1,5 @@
 <resources>
+    <string name="source_guide_setting">Show source explanations</string>
     <string name="source_guide_filter">Compatible video only</string>
     <string name="source_guide_show_all">Show all video formats</string>
     <string name="source_guide_empty">No reported video formats match. Choose Show all video formats to include uncertain sources.</string>

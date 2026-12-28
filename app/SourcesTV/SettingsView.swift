@@ -139,7 +139,7 @@ struct SettingsView: View {
     // Autoplay trailers (the "hero" master switch): the autoplay trailer in the featured hero /
     // detail hero. Default ON. SAME key the iOS/Mac view binds. Read by the hero + trailer paths.
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
-    @AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = false
+    @AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = true
     @AppStorage("stremiox.trailerAutoplayOrder") private var trailerAutoplayOrder = "any"
     @AppStorage("stremiox.trailerAutoplayTeasersOnly") private var trailerAutoplayTeasersOnly = false
     // Auto-add watched to Library (D8): a title is added to the Library once ~60s of it has played.
@@ -166,6 +166,7 @@ struct SettingsView: View {
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
     // Compact source rows (#117): parsed quality line instead of the raw release name. SAME key as iOS/Mac.
     @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
+    @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
     // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key iOS/Mac and Android bind.
     @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
@@ -184,6 +185,7 @@ struct SettingsView: View {
     private var settingsNavigation: some View {
         NavigationStack {
             settingsLanding
+                .background(TVTabStackAnchor(tab: 5))
                 .navigationDestination(for: TVSettingsCategory.self) { category in
                     settingsCategoryPage(category)
                 }
@@ -788,7 +790,8 @@ struct SettingsView: View {
             // highest-priority trailer language in TMDBClient.preferredTrailerLanguages. Mirrors iOS/Mac.
             choiceRow(String(localized: "Trailer language"), trailerLanguageOptions, selection: $trailerLanguage)
             choiceRow(String(localized: "Play in"), externalPlayerChoices, selection: $defaultExternalPlayer)
-            Text("Direct and debrid streams open in your chosen player automatically. Torrents and the built-in player are unaffected.")
+            Text(defaultExternalPlayer == VidHubHandoff.name ? VidHubHandoff.explanation
+                 : String(localized: "Direct and debrid streams open in your chosen player automatically. Torrents and the built-in player are unaffected."))
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             if PlayerActionSettings.canEdit {
                 NavigationLink { PlayerActionSettings() } label: {
@@ -947,6 +950,9 @@ struct SettingsView: View {
     /// cannot change while Settings is on screen, so one resolve per appearance is the same answer.
     private func refreshExternalPlayerChoices() {
         externalPlayerChoices = [("", "Built-in player")] + ExternalPlayers.menu().map { ($0.id, $0.name) }
+        if defaultExternalPlayer == VidHubHandoff.name && !externalPlayerChoices.contains(where: { $0.0 == VidHubHandoff.name }) {
+            externalPlayerChoices.append((VidHubHandoff.name, String(localized: "VidHub (unavailable)")))
+        }
     }
 
     /// Describes only the capability that is active on this MPVKit build. A stored disk-size preference is
@@ -1487,6 +1493,8 @@ struct SettingsView: View {
                       selection: Binding(get: { compactStreamLabels ? "1" : "0" }, set: { compactStreamLabels = ($0 == "1") }))
             Text("Show each source as its parsed quality line (resolution, format, size) instead of the raw release name.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            choiceRow(String(localized: "Show source explanations"), [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { showSourceExplanations ? "1" : "0" }, set: { showSourceExplanations = ($0 == "1") }))
 
             // Remember filters: device-local, per profile; turning it off forgets what was kept.
             choiceRow(String(localized: "Remember filters"), [("0", "Off"), ("1", "On")],

@@ -2,6 +2,26 @@ import Foundation
 
 /// One Sources request belongs to a single playback, including a pending episode switch.
 enum TVSourcePanelPolicy {
+    /// SwiftUI aligns the same fraction of a row and its viewport. Page oversized rows
+    /// with some overlap before the next remote press moves to an adjacent source.
+    struct Reading: Equatable, Sendable {
+        let id: String
+        let index: Int
+        let height: CGFloat
+        let viewport: CGFloat
+        private(set) var offset: CGFloat = 0
+        private var travel: CGFloat { viewport > 0 ? max(0, height - viewport) : 0 }
+        var anchor: CGFloat { travel > 0 ? offset / travel : 0.5 }
+
+        mutating func advance(_ direction: Int, for identity: String) -> Bool {
+            guard id == identity, travel > 0 else { return false }
+            let next = min(travel, max(0, offset + CGFloat(direction) * viewport * 0.8))
+            guard next != offset else { return false }
+            offset = next
+            return true
+        }
+    }
+
     enum FailureAction: String {
         case sources, episodeSources, refind, retry, leave, back
 

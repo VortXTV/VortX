@@ -9,7 +9,7 @@ class RandomProviderPlayContractTest {
     private fun source(path: String): String =
         File("src/main/kotlin/com/vortx/android/$path.kt").readText()
 
-    @Test fun onlyTheRandomPlayActionCreatesATitleGrantOnPhoneAndTv() {
+    @Test fun onlyTheRandomAndMixPlayActionsCreateRandomTitleGrants() {
         val phone = source("ui/VortXApp")
         val tv = source("ui/tv/TvApp")
         assertTrue(phone.substringAfter("val onRandomLibraryPlay:").substringBefore("pendingRandomTitlePlayRequest = request")
@@ -23,11 +23,16 @@ class RandomProviderPlayContractTest {
         assertTrue(tv.contains("randomPlay = randomPlay,"))
         assertTrue(tv.contains("libraryPlayRequest?.randomPlay == true"))
         assertTrue(tv.contains("libraryPlayRequest.sameIntent(pendingLibraryPlay)"))
-        assertTrue(tv.substringAfter("fun openAmbientResume(").substringBefore("LaunchedEffect(")
-            .contains("openLibraryPlay(item)"))
+        val ambient = tv.substringAfter("fun openAmbientResume(").substringBefore("LaunchedEffect(")
+        assertTrue(ambient.contains("openDetail(item, tryLocalResume = true)"))
+        assertFalse(ambient.contains("providerGesture"))
+        assertFalse(ambient.contains("openLibraryPlay("))
         assertTrue(tv.substringAfter("fun openQueuePlay(").substringBefore("LaunchedEffect(")
             .contains("openLibraryPlay(token.entry.item, providerGesture = gesture)"))
-        for (app in listOf(phone, tv)) assertTrue(app.split("randomPlay = true").size == 2)
+        assertTrue(tv.substringAfter("onMixPlay = mix@{ launch ->")
+            .contains("openLibraryPlay(launch.item, randomPlay = true, providerGesture = launch.gesture)"))
+        assertTrue(phone.split("randomPlay = true").size == 2)
+        assertTrue(tv.split("randomPlay = true").size == 3)
     }
 
     @Test fun theFirstRandomEpisodeWinnerMayWriteButNeverItsRetryOrFallback() {

@@ -1,7 +1,7 @@
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountVideoReplay, type ReplaySource } from "./videoReplay";
 import { mountPlayerBrowser } from "./playerBrowseView";
-import { mountActionBar, type Shortcut } from "./playerActions";
+import { mountActionBar, playerPanelBack, type Shortcut } from "./playerActions";
 import { infoKey, openInfo } from "./playbackInfo";
 import { mountPlaybackProblem } from "./playbackProblem";
 import { observeHlsInfo, webInfoReader } from "./webPlaybackInfo";
@@ -206,9 +206,8 @@ export interface PlayerController {
   /** Show a subtitle timing notice (design 5.10) in its one quiet slot for NOTICE_SECONDS. A newer notice
    *  replaces the one showing and gets its own full time. */
   timingNotice(text: string): void;
-  /** Close the innermost open player surface, as Escape does: the ear bar, else a Timing view inside the
-   *  Subtitles menu (back to its main list), else an open menu, else a running automatic skip countdown (which
-   *  it cancels). False when none was open. For a key that is not Escape, such as a TV remote's BACK. */
+  /** Go back one player surface, restoring its parent when opened from a menu. With no panel open,
+   *  cancel a pending advance or skip. False when the remote can proceed to the control bar. */
   dismissSurface(): boolean;
   /** Update the Timing group's status line, and close a timing tool opened for a subtitle no longer showing. */
   setTimingStatus(text: string): void;
@@ -733,19 +732,21 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stayBtn?.addEventListener("pointerdown", (e) => {
     if (e.isPrimary && e.button === 0 && dismissUpcoming("stay")) e.preventDefault();
   });
+  const panelOpen = () => openMenu || timing.earOpen() || browser?.panel() || problem?.panel();
+  const pressBack = () => panelOpen() ? dismissSurface() : dismissUpcoming("back");
   const stayKey = (e: KeyboardEvent) => {
     if (e.defaultPrevented || e.isComposing || e.repeat || (e.key !== " " && e.key !== "Enter")) return;
-    if (dismissUpcoming(e.currentTarget === stayBtn ? "stay" : "back")) e.preventDefault();
+    if (e.currentTarget === stayBtn ? dismissUpcoming("stay") : pressBack()) e.preventDefault();
   };
   stayBtn?.addEventListener("keydown", stayKey);
   stayBtn?.addEventListener("click", () => dismissUpcoming("stay"));
   backBtn?.addEventListener("keydown", stayKey);
   backBtn?.addEventListener("pointerdown", (e) => {
-    backConsumed = e.isPrimary && e.button === 0 && dismissUpcoming("back");
+    backConsumed = e.isPrimary && e.button === 0 && !panelOpen() && dismissUpcoming("back");
     if (backConsumed) e.preventDefault();
   });
   backBtn?.addEventListener("click", (e) => {
-    if ((backConsumed && e.detail > 0) || dismissUpcoming("back")) e.stopPropagation();
+    if ((backConsumed && e.detail > 0) || pressBack()) e.stopPropagation();
     backConsumed = false;
   });
 
@@ -920,6 +921,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (stillDialog) stillDialog.hidden = true;
     },
     leave: () => {
+      timing.closeEar();
+      closeMenus(false);
       if (stayBtn) stayBtn.hidden = true; // Stop watching always exits, even during the credits.
       host.querySelector<HTMLElement>(".pl-back")?.click();
     },
@@ -975,8 +978,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const subtitleInvoker = () => settingsMenu.contains($("pl-subs-btn")) ? actions.more : $("pl-subs-btn")!;
   const backups = $("pl-live-alternatives");
   const linked = () => ctx.live && ownsVideo() ? ctx.liveAlternatives?.() ?? [] : [];
-  const closeMenus = () => {
-    const restore = openMenu === "subs" && subtitleInvoker() === actions.more;
+  // Only the currently open surface owns a route back. A dismissal, selection or replacement drops it.
+  let menuBack: (() => void) | undefined;
+  const canReturn = () => ownsVideo() && !document.hidden && !sourceRetired && !stillWatching.isPrompting() &&
+    (!actionViewer || actionViewer.current());
+  const closeMenus = (restoreFocus = true) => {
+    const restore = restoreFocus && openMenu === "subs" && subtitleInvoker() === actions.more;
+    menuBack = undefined;
     info?.dismiss(false);
     settingsMenu.hidden = true;
     actions.panel.hidden = true;
@@ -993,24 +1001,37 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (restore) actions.more.focus();
     if (wasOpen) show();
   };
-  const showInfo = (from?: HTMLElement) => {
+  const fromMenu = (invoker: HTMLElement) => {
+    if (openMenu !== "settings" || settingsMenu.hidden || !settingsMenu.contains(invoker)) return;
+    const back = menuBack;
+    closeMenus();
+    return () => {
+      if (canReturn() && !openMenu && !browser?.panel() && !problem?.panel()) openSettings(undefined, back, invoker);
+    };
+  };
+  const showInfo = (from?: HTMLElement, focusMore = false) => {
     if (document.hidden || !ownsVideo() || stillWatching.isPrompting() || timing.earOpen() ||
         previewTime !== null || pinch || holdFrom || browser?.panel()) return;
-    const invoker = from ?? (openMenu === "settings" ? $("pl-settings-btn") : stage);
-    closeMenus();
+    const parent = from && fromMenu(from);
+    const invoker = parent ? actions.more : from ?? stage;
+    if (!parent) closeMenus();
     openMenu = "info";
     show();
     let source = hls;
     let read = webInfoReader(video, source, hlsInfo);
-    info = openInfo(stage, read(), restore => {
+    info = openInfo(stage, read(), (restore, back) => {
       window.clearTimeout(infoTimer);
       info = undefined;
       openMenu = null;
       if (restore && ownsVideo()) {
-        invoker?.focus({ preventScroll: true });
+        if (back && parent) return parent();
+        invoker.focus({ preventScroll: true });
         show();
       }
-    }, document.documentElement.classList.contains("tv") ? () => actions.more.click() : undefined);
+    }, document.documentElement.classList.contains("tv") ? parent ?? (() => {
+      if (canReturn()) openSettings(undefined, () => showInfo(from, true));
+    }) : undefined);
+    if (focusMore) info.options?.focus({ preventScroll: true });
     const current = info;
     const refresh = () => {
       if (info !== current) return;
@@ -1275,6 +1296,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (openMenu === "subs") buildSubsMenu();
     },
     closeMenus: () => closeMenus(),
+    back: () => dismissSurface(),
+    suspendMenu: () => {
+      const back = menuBack;
+      closeMenus(false);
+      return () => { if (canReturn()) openSubtitles(back, true); };
+    },
     restoreFocus: () => subtitleInvoker().focus(),
   });
   const trackChanged = () => {
@@ -1293,7 +1320,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   window.addEventListener?.("vortx:addons-changed", trackChanged);
   video.textTracks?.addEventListener?.("change", trackChanged);
   video.textTracks?.addEventListener?.("removetrack", trackChanged);
-  const openSettings = (shortcut?: Shortcut) => {
+  const openSettings = (shortcut?: Shortcut, back?: () => void, focus?: HTMLElement) => {
     endHold();
     timing.closeEar();
     closeMenus();
@@ -1301,10 +1328,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     buildSettingsMenu();
     settingsMenu.hidden = false;
     openMenu = "settings";
+    menuBack = back ?? (() => {
+      const quick = shortcut && stage.querySelector<HTMLElement>(`[data-quick="${shortcut}"]`);
+      (quick && !quick.closest("[hidden], [disabled]") ? quick : actions.more).focus();
+    });
     replay?.refresh();
     actions.more.setAttribute("aria-expanded", "true");
     show();
-    if (shortcut || document.documentElement.classList.contains("tv")) {
+    if (focus && settingsMenu.contains(focus) && !focus.closest("[hidden], [disabled]")) focus.focus();
+    else if (focus || shortcut || document.documentElement.classList.contains("tv")) {
       const target = shortcut ? `[data-action="player-${shortcut}"]:not([disabled])` : '[data-action="player-info"]';
       (settingsMenu.querySelector<HTMLElement>(target + '[role="menuitemradio"][aria-checked="true"]') ??
         settingsMenu.querySelector<HTMLElement>(target) ?? settingsMenu.querySelector<HTMLElement>("[data-player-edit]"))?.focus();
@@ -1320,24 +1352,30 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (openMenu === "settings") return closeMenus();
     if (openMenu || stillWatching.isPrompting() || timing.earOpen() || previewTime !== null || pinch || holdFrom) return;
     if (!linked().length) return renderChannels();
-    openSettings();
+    openSettings(undefined, () => (backups.hidden ? actions.more : backups).focus());
     backups.setAttribute("aria-expanded", "true");
     settingsMenu.querySelector<HTMLElement>('[data-action="player-live-alternative"]')?.focus();
   });
-  $("pl-subs-btn")!.addEventListener("click", () => {
-    endHold();
-    const opening = openMenu !== "subs";
-    timing.closeEar();
-    closeMenus();
-    if (opening) {
-      captions.refresh();
-      renderer.refresh();
-      buildSubsMenu();
-      subsMenu.hidden = false;
-      openMenu = "subs";
-      show();
-      if (subtitleInvoker() === actions.more) subsMenu.querySelector<HTMLElement>("button:not([disabled])")?.focus();
+  const openSubtitles = (back?: () => void, fromEar = false) => {
+    captions.refresh();
+    renderer.refresh();
+    buildSubsMenu();
+    subsMenu.hidden = false;
+    openMenu = "subs";
+    menuBack = back ?? (() => subtitleInvoker().focus());
+    show();
+    if (fromEar || subtitleInvoker() === actions.more) {
+      const row = fromEar && subsMenu.querySelector<HTMLElement>('[data-action="player-timing"][data-value="R_TAP"]');
+      (row || subsMenu.querySelector<HTMLElement>("button:not([disabled])"))?.focus();
     }
+  };
+  $("pl-subs-btn")!.addEventListener("click", event => {
+    endHold();
+    timing.closeEar();
+    if (openMenu === "subs") return closeMenus();
+    const parent = fromMenu(event.currentTarget as HTMLElement);
+    if (!parent) closeMenus();
+    openSubtitles(parent);
   });
 
   // Arrows inside the open surface: Up and Down through a menu's items (past the end of the line picker's list,
@@ -1361,22 +1399,20 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return true;
   };
 
-  // The innermost open surface closes first instead of the whole player: the ear bar, then a Timing view inside
-  // the Subtitles menu, then a menu, then an upcoming episode or a running automatic skip countdown.
   const browser = ctx.browse && !ctx.live ? mountPlayerBrowser(stage, ctx.browse, {
-    address: ctx.address, seconds: () => video.currentTime, show: () => show(),
+    address: ctx.address, seconds: () => video.currentTime, show: () => show(), fromMenu,
     allowed: () => !disposed && !stillWatching.isPrompting() && !timing.earOpen() &&
       !openMenu && previewTime === null && !pinch && (ctx.canSeek?.() ?? true),
   }) : undefined;
   const problem = "privatePlayback" in ctx && ctx.privatePlayback ? undefined :
     mountPlaybackProblem(stage, { video, live: ctx.live, failed: () => !!host.querySelector(".player-error") }, {
       current: ownsVideo,
-      beforeOpen: terminal => {
+      beforeOpen: (terminal, from) => {
         // A terminal error would tear down the recorder along with these surfaces.
         // Cancel transient edits without committing a pending seek or a TV selection.
         if (terminal && !stillWatching.isPrompting()) {
           browser?.dismiss(false);
-          if (timing.earOpen()) timing.escape();
+          timing.closeEar();
           endHold();
           cancelSeek();
           actions.dismissEditor();
@@ -1385,15 +1421,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         }
         if (stillWatching.isPrompting() || timing.earOpen() || browser?.panel() || info ||
             previewTime !== null || pinch || holdFrom || openMenu === "subs" || !actions.panel.hidden) return false;
+        const parent = from && fromMenu(from);
+        if (parent) return parent;
         closeMenus();
         return true;
       },
       restore: () => { actions.more.focus({ preventScroll: true }); show(); },
     });
   const dismissSurface = (): boolean => {
-    if (problem?.dismiss()) return true;
-    if (info) { info.dismiss(); return true; }
-    if (browser?.dismiss()) return true;
+    if (problem?.back()) return true;
+    if (info) { info.back(); return true; }
+    if (browser?.back()) return true;
     if (stillWatching.isPrompting()) {
       // Back offers Stop, but only an explicit choice can leave or resume playback.
       $("pl-still-stop")?.focus();
@@ -1401,13 +1439,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     if (pinch) { endHold(); return true; }
     if (cancelSeek()) return true;
+    if ((openMenu || timing.earOpen()) && !canReturn()) {
+      timing.closeEar();
+      closeMenus(false);
+      return true;
+    }
     if (timing.escape()) return true;
     if (!openMenu) return dismissUpcoming("back") || cancelCountdown() || !!ctx.dismissAdvisory?.();
     if (actions.dismissEditor()) return true;
-    const restore = openMenu === "settings" && settingsMenu.contains(document.activeElement);
-    const invoker = backups && !backups.hidden && backups.getAttribute("aria-expanded") === "true" ? backups : actions.more;
-    closeMenus();
-    if (restore) invoker.focus();
+    const back = menuBack;
+    closeMenus(false);
+    back?.();
     return true;
   };
 
@@ -1417,6 +1459,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
     if (e.defaultPrevented || editingKey(e)) return;
+    if (panelOpen() && playerPanelBack(e)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!e.repeat) dismissSurface();
+      return;
+    }
     if (problem?.key(e) || (!stillWatching.isPrompting() && actions.key(e)) || info?.key(e) || (!info && browser?.key(e))) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -1521,7 +1569,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // A keyboard or remote activation is a click with no pointer detail.
     if (action && timing.click(action, value, (e as MouseEvent).detail > 0)) return;
     if (action === "player-info") {
-      if (openMenu === "settings" && settingsMenu.contains(btn)) showInfo();
+      if (openMenu === "settings" && settingsMenu.contains(btn)) showInfo(btn);
     } else if (action === "player-live-alternative") {
       if (disposed || document.hidden || openMenu !== "settings" || !settingsMenu.contains(btn) ||
           settingsMenu.hidden || !actions.panel.hidden || stillWatching.isPrompting()) return;
@@ -2541,6 +2589,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     dispose() {
       disposed = true;
+      menuBack = undefined;
       problem?.dispose();
       info?.dismiss(false);
       hlsInfo?.dispose();

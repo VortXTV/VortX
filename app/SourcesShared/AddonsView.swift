@@ -445,7 +445,9 @@ struct AddonsView: View {
                 .padding(.vertical, usesCompactAddonLayout ? Theme.Space.md : Theme.Space.xl)
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            #if os(iOS)
+            #if os(tvOS)
+            .background(TVTabStackAnchor(tab: 3))
+            #elseif os(iOS)
             .phonePartyTitle(String(localized: "Add-ons"))
             #endif
             .task(id: core.addonsForManagement.count) { health.probe(core.addonsForManagement.map(\.transportUrl)) }

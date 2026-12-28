@@ -15,7 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
+import com.vortx.android.ui.keyedContent
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -75,7 +75,7 @@ internal fun AdvisoryControl(
     val target = remember(title, episode) {
         episode?.let { AdvisorySubject.episode(detail.id, it.id, it.season, it.episode) }
     }
-    key(viewModel, viewer, title, target, selectedEpisodeId) {
+    keyedContent(viewModel, viewer, title, target, selectedEpisodeId) {
         var open by remember { mutableStateOf(false) }
         var triggerRestore by remember { mutableStateOf(false) }
         val trigger = remember { FocusRequester() }
@@ -99,7 +99,7 @@ internal fun AdvisoryControl(
                     original != null && current() && viewer.save(original, next, ::current)
                 }
             }
-            return@key
+            return@keyedContent
         }
         LaunchedEffect(open) {
             if (triggerRestore && current()) {

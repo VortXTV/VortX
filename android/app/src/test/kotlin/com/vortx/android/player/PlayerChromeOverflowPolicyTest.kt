@@ -10,7 +10,7 @@ class PlayerChromeOverflowPolicyTest {
     @Test
     fun `the toolbar is bounded independently of width and More is outside the editable list`() {
         val chrome = source("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
-        val header = chrome.substringAfter("if (controlsVisible) Column(").substringBefore("Row(horizontalArrangement")
+        val header = chrome.substringAfter("if (showTransport) Column(", missingDelimiterValue = "").substringBefore("Row(horizontalArrangement")
         assertEquals(3, PlayerControlLayout.LIMIT)
         assertTrue("header.firstOrNull()?.let(shortcutFocus::getValue) ?: tvMoreFocus" in header)
         assertTrue("header.lastOrNull()?.let(shortcutFocus::getValue) ?: tvChromeFocus" in header)
@@ -53,12 +53,12 @@ class PlayerChromeOverflowPolicyTest {
     fun `sheet dismissal restores the actual invoking TV control without stale More focus`() {
         val chrome = source("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
 
-        assertTrue(chrome.contains("var focusReturnTarget by remember { mutableStateOf<FocusRequester?>(null) }"))
+        assertTrue(chrome.contains("var focusReturnTarget by remember(controlSheet, scrubOwner, controlStore)"))
         assertTrue(chrome.contains("fun openSheetFromControl(sheet: ControlSheet, invoker: FocusRequester)"))
         assertTrue(chrome.contains("val focusTarget = focusReturnTarget ?: tvChromeFocus"))
         assertTrue(chrome.contains("focusReturnTarget = null"))
         assertTrue(chrome.contains("fun openMoreSubsheet(sheet: ControlSheet)"))
-        assertTrue(chrome.contains("openSheetFromControl(sheet, tvMoreFocus)"))
+        assertTrue(chrome.contains("openMoreSubsheet(sheet: ControlSheet) = controlSheet.openChild(page, sheet)"))
         assertTrue("val requester = shortcutFocus.getValue(action)" in chrome)
         assertTrue("openSheetFromControl(target, requester)" in chrome)
         assertTrue("runCatching { tvMoreFocus.requestFocus() }" in chrome)
@@ -79,7 +79,7 @@ class PlayerChromeOverflowPolicyTest {
     @Test
     fun `compact header keeps spoken labels for every remote action`() {
         val chrome = source("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
-        val header = chrome.substringAfter("if (controlsVisible) Column(")
+        val header = chrome.substringAfter("if (showTransport) Column(", missingDelimiterValue = "")
             .substringBefore("Row(horizontalArrangement")
 
         assertTrue(header.contains("contentDescription = stringResource(R.string.player_close_back)"))
@@ -101,8 +101,12 @@ class PlayerChromeOverflowPolicyTest {
         val volume = chrome.substringAfter("private fun VolumeSheet(")
             .substringBefore("private fun PlayerErrorOverlay(")
 
-        assertTrue(selection.contains("BackHandler { onDismiss() }"))
-        assertTrue(volume.contains("BackHandler { onDismiss() }"))
+        assertTrue(chrome.contains("BackHandler(enabled = openSheet != ControlSheet.NONE) { stepBack() }"))
+        assertTrue(selection.contains("it.enabled && it.opens == restore"))
+        assertTrue(selection.contains("if (option.dismissOnPick) onDismiss()"))
+        assertTrue(chrome.substringAfter("ControlSheet.VOLUME -> VolumeSheet(")
+            .substringBefore("ControlSheet.SUBTITLE ->").contains("onDismiss = stepBack"))
+        assertTrue(volume.contains("onClick = onDismiss"))
         assertTrue(selection.contains(".heightIn(min = 48.dp)"))
     }
 
@@ -150,6 +154,30 @@ class PlayerChromeOverflowPolicyTest {
         assertTrue(screen.contains("clearWindowBrightness(activity)"))
         assertFalse(sheet.contains("setStreamVolume"))
         assertFalse(sheet.contains("Settings.System"))
+    }
+
+    @Test
+    fun `host dialogs retain More and use the current Back handler before falling through to playback`() {
+        val chrome = source("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
+        val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
+        val more = chrome.substringAfter("ControlSheet.MORE ->").substringBefore("ControlSheet.REPLAY ->")
+        val queue = more.substringAfter("onShowQueue?.let").substringBefore("replay?.menu")
+        val backup = more.substringAfter("if (playable.isLive && onLiveBackup != null)").substringBefore("liveChannels.forEach")
+        for (dialog in listOf(queue, backup)) {
+            assertTrue("dismissOnPick = false" in dialog)
+            assertFalse("ControlSheet.NONE" in dialog)
+        }
+        assertTrue("remember(playbackSessionKey) { PlayerSheetState() }" in screen)
+        assertTrue("controlSheet.value == ControlSheet.SKIP_EDITOR" in screen)
+        assertTrue("onCancel = { controlSheet.back(skipPage) }" in screen)
+        assertTrue("controlSheet.page === skipPage" in screen)
+        assertTrue("LocalInputModeManager.current.inputMode == InputMode.Keyboard" in chrome)
+        assertTrue("playerSheetBackKeys" in screen)
+        assertTrue("onBack = stepBack" in chrome)
+        val back = chrome.substringAfter("controlSheet.back(page)").substringBefore("BackHandler(")
+        for (cancel in listOf("jellyfinVideo?.dismiss()", "jellyfinText?.dismiss()", "jellyfinProgress?.dismiss()",
+            "subtitleTimingTools.onLineClose()", "subtitleTimingTools.onEarClose()")) assertTrue(cancel, cancel in back)
+        assertTrue("SubtitleTimingRow.R_TAP -> ControlSheet.SUBTITLE_EAR" in chrome)
     }
 
     private fun source(relative: String): String {

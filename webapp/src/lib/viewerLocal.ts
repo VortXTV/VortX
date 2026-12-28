@@ -1,5 +1,5 @@
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
-import { localRecommendationSlot } from "./profiles";
+import { activeProfile, localRecommendationSlot } from "./profiles";
 import { captionStyleProfile } from "./store";
 import { seriesLocalKey } from "./profiles";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
@@ -26,7 +26,7 @@ function observe(identity: string | null) {
 
 /** Device-only preferences share one positive profile selection, including the account projection's
  *  binding and storage slot. Keep the original caption digest intact, with a distinct domain for each preference. */
-export function viewerLocal(namespace: "episode-choices" | "home.hidden" | "episode-alerts" | "caption-style" | "playback-rate" | "source-starts" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "player-actions" | "settings-order" | "advisories") {
+export function viewerLocal(namespace: "episode-choices" | "home.hidden" | "episode-alerts" | "caption-style" | "playback-rate" | "source-starts" | "source-marks" | "saved-moments" | "playback-sample" | "playback-choices" | "bad-source-auto-retry" | "auto-skip-kinds" | "theme-colours" | "source-badges" | "player-actions" | "settings-order" | "advisories" | "player-posters") {
   const { session, revision, mode } = sessionOwner();
   if (mode === "blocked") { observe(null); return null; }
   const accountId = session?.account.id;
@@ -50,17 +50,40 @@ export function viewerLocal(namespace: "episode-choices" | "home.hidden" | "epis
   if (!profile) return null;
   const generation = profileGeneration;
   if (namespace === "episode-choices" && session && !session.dataKey?.length) return null;
-  const choice = namespace === "playback-choices" || namespace === "advisories";
+  const choice = namespace === "playback-choices" || namespace === "advisories" || namespace === "player-posters";
   const slot = choice ? localRecommendationSlot(profile.id) : undefined;
   if (slot === null) return null;
   const hash = canonicalJSONHashSync([accountId ?? null, profile.id, profile.binding ?? null, profile.slot], namespace + "-v1");
   return {
     id: profile.id, binding: profile.binding, slot,
     key: namespace === "episode-choices" ? seriesLocalKey(namespace, session, profile.id, profile.binding) :
-      choice && profile.binding ? slot + (namespace === "advisories" ? ".advisories" : ".choices") : "vortx.web." + namespace + "." + hash,
+      choice && profile.binding ? slot + (namespace === "advisories" ? ".advisories" : namespace === "player-posters" ? ".posters" : ".choices") : "vortx.web." + namespace + "." + hash,
     current() {
       return generation === profileGeneration && !!selection() && (!choice || localRecommendationSlot(profile.id) === slot) &&
         generation === profileGeneration;
     },
   };
+}
+
+/** A device override for this viewer. Auto follows the native preference without editing it. */
+export function playerPosterSetting() {
+  const viewer = viewerLocal("player-posters");
+  if (!viewer) return null;
+  const profile = activeProfile();
+  if (viewer.id !== profile.id || viewer.binding !== profile.nativeBinding) return null;
+  try {
+    const raw = localStorage.getItem(viewer.key);
+    if (!viewer.current()) return null;
+    const value = raw === "landscape" || raw === "portrait" ? raw : "auto";
+    const landscape = value === "landscape" || value === "auto" && !!viewer.binding && profile.nativeLandscapeCards === true;
+    return { value, landscape, save(next?: string) {
+      try {
+        if (!viewer.current() || localStorage.getItem(viewer.key) !== raw || !viewer.current()) return false;
+        if (next === "auto") localStorage.removeItem(viewer.key);
+        else if (next === "landscape" || next === "portrait") localStorage.setItem(viewer.key, next);
+        else return false;
+        return localStorage.getItem(viewer.key) === (next === "auto" ? null : next) && viewer.current();
+      } catch { return false; }
+    } };
+  } catch { return null; }
 }

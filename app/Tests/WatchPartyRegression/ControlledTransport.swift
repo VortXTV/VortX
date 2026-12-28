@@ -171,7 +171,8 @@ final class ControlledHTTP {
     var handoffResponse: Data?
     private(set) var handoffReads = 0
     var availabilityStatus = 200
-    var availabilityResponse = #"{"enabled":true,"build":307,"protocol":1}"#
+    static let requestedBuild = ProcessInfo.processInfo.environment["PARTY_TEST_APP_BUILD"] ?? "missing"
+    var availabilityResponse = #"{"enabled":true,"build":\#(requestedBuild),"protocol":1}"#
     var onAvailability: (@MainActor () -> Void)?
     private var queued: [Reply] = []
     var retainNextRequestAfterCancellation = false
@@ -185,7 +186,7 @@ final class ControlledHTTP {
 
     func send(_ request: URLRequest, hosts: Set<String>, limit: Int) async throws -> AuthenticatedHTTPResponse {
         // Inspect only; do not retain/log a bearer-bearing request or URL.
-        boundaryValid = boundaryValid && request.value(forHTTPHeaderField: "X-VortX-Party-Build") == "307"
+        boundaryValid = boundaryValid && request.value(forHTTPHeaderField: "X-VortX-Party-Build") == Self.requestedBuild
         if request.url?.path == "/v1/watch-parties-beta2/availability" {
             availabilityRequests += 1
             boundaryValid = boundaryValid && request.url?.scheme == "https" &&

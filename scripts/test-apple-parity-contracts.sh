@@ -78,9 +78,15 @@ swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/Tests/BecauseYouWatchedCredentialBoundaryContractTests.swift -o "$build_dir/watch-credentials"
 "$build_dir/watch-credentials" "$repo_root"
 swiftc -strict-concurrency=complete -warnings-as-errors \
+  app/Sources/Player/PlainCaptionText.swift \
   app/Sources/Player/AVNativeSubtitleOverlayBridge.swift \
   app/Tests/AVNativeSubtitleOverlayBridgeTests.swift -o "$build_dir/native-subtitle-bridge"
 "$build_dir/native-subtitle-bridge"
+swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -D VORTX_AETHER_ENGINE \
+  app/Sources/Player/MPVTrack.swift app/Sources/Player/AudioLanguagePolicy.swift \
+  app/SourcesShared/SourcePresentationPolicy.swift app/Sources/Player/CaptionMenu.swift \
+  app/Sources/Player/CaptionOffers.swift app/Tests/CaptionMenuTests.swift -o "$build_dir/caption-menu"
+"$build_dir/caption-menu"
 swiftc -strict-concurrency=complete -warnings-as-errors \
   app/Sources/Player/AVEmbeddedSubtitleBackground.swift \
   app/Tests/AVEmbeddedSubtitleBackgroundTests.swift -o "$build_dir/native-subtitle-background"
@@ -90,6 +96,7 @@ swiftc -strict-concurrency=complete -warnings-as-errors \
   app/Sources/Player/VortXHostedResponse.swift \
   app/Sources/Player/PlayerStallPolicy.swift app/Sources/Player/VortXHLSSeekAnchorState.swift \
   app/Sources/Player/AudioLanguagePolicy.swift app/Sources/Player/MultiAudioPolicy.swift \
+  app/Sources/Player/PlainCaptionText.swift \
   app/Sources/Player/SubtitleRenditionPolicy.swift app/Tests/PlayerLiveContractTests.swift \
   -o "$build_dir/player-live"
 "$build_dir/player-live"

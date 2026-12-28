@@ -4,6 +4,7 @@
 //     -o /tmp/subtitle-rendition-policy-test \
 //     app/Sources/Player/VortXRemuxBuffer.swift \
 //     app/Sources/Player/PGSOCRPolicy.swift \
+//     app/Sources/Player/PlainCaptionText.swift \
 //     app/Sources/Player/SubtitleRenditionPolicy.swift \
 //     app/Tests/SubtitleRenditionPolicyTests.swift && /tmp/subtitle-rendition-policy-test
 //
@@ -431,6 +432,13 @@ check("ass: a payload with too few fields is shown rather than dropped",
       Policy.plainText(payload: data("just text"), format: .ass) == "just text")
 check("ass: an override-only payload yields nothing",
       Policy.plainText(payload: data("0,0,Default,,0,0,0,,{\\pos(1,2)}"), format: .ass) == nil)
+check("PiP: generated WebVTT keeps literal braces and excludes ASS drawing commands",
+      Policy.plainText(payload: data(#"0,0,Default,,0,0,0,,{\an8}Look {here}{\p1}m 0 0{\c&HFF&}l 10 10{\p0}\NNow"#),
+                       format: .ass) == "Look {here}\nNow")
+check("PiP: vector-only graphics are not exposed as text",
+      Policy.plainText(payload: data(#"0,0,Default,,0,0,0,,{\pos(0,20)\p1}m 1 1 l 2 2"#), format: .ass) == nil)
+check("PiP: ordinary braces in WebVTT are preserved",
+      Policy.plainText(payload: data("say {one} or {two}"), format: .webVTT) == "say {one} or {two}")
 
 check("tx3g: the length prefix is honoured",
       Policy.plainText(payload: tx3g("Hi"), format: .movText) == "Hi")

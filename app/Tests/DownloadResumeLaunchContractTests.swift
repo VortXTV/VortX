@@ -109,7 +109,7 @@ import Foundation
             .components(separatedBy: "private func resumeSource")[0]
         precondition(tvResume.range(of: "url.isFileURL {")!.lowerBound < tvResume.range(of: "CWResume.resolvedURL")!.lowerBound)
         precondition(tvResume.contains("presenter.presentDownloaded(candidate, core: core, displayedResume: item.resumeSeconds"))
-        precondition(tvResume.contains("onUnavailable: { openDetails(item) }, stillCurrent: {"))
+        precondition(tvResume.contains("onUnavailable: { resolveResume(item) }, stillCurrent: {"))
         precondition(tvResume.contains("continueWatchingRequestID == requestID"))
         precondition(tvResume.contains("candidate.ownsCurrentContext(core: core)"))
         let tvOffline = tvResume.components(separatedBy: "private func resumeOfflineDownload(")[1]

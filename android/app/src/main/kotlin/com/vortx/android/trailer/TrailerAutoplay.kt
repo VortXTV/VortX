@@ -46,7 +46,7 @@ internal data class TrailerAutoplay(
     }
 }
 
-private val trailerKey = Regex("[A-Za-z0-9_-]{11}")
+internal val trailerKey = Regex("[A-Za-z0-9_-]{11}")
 private val teaserName = Regex("""(?:^|[^\p{L}\p{N}])teaser(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
 private val promotion = Regex(
     """\b(?:shorts?|vertical|reels?|social|tiktok|promo(?:tion(?:al)?)?|tickets?|book\s+now|now\s+playing|(?:tv\s*)?spot|commercial|advert(?:isement)?)\b|9\s*[:x/]\s*16""",
@@ -68,7 +68,8 @@ private fun published(value: String?): Instant? {
 }
 
 internal fun MetaItem.mayAutoplayTrailer(): Boolean =
-    !serverTitleOnly && continueWatchingMayUseGenericEnrichment(this)
+    !serverTitleOnly && !inferredEditorialType && continueWatchingUnavailableMessage == null &&
+        continueWatchingAdmission == null && continueWatchingMayUseGenericEnrichment(this)
 
 /**
  * The ordinary TV path uses the existing trailer verbatim. Filtered choices need the catalogue's
@@ -89,7 +90,7 @@ internal suspend fun autoplayTrailerId(
         else -> return null
     }
     if (options.order == TrailerAutoplayOrder.ANY && !options.teasersOnly) {
-        val existing = item.trailerYouTubeId?.takeIf { it.isNotBlank() }
+        val existing = item.trailerYouTubeId?.takeIf(trailerKey::matches)
         if (existing != null || !discoverMissing) return existing
     }
     val id = item.id

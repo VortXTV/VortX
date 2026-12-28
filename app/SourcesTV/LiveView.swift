@@ -71,6 +71,7 @@ struct LiveView: View {
                     .ignoresSafeArea()   // absolute top-left, clear of the hero title below
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(TVTabStackAnchor(tab: 6))
             .navigationDestination(item: $opened) { choice in LiveChannelPage(choice: choice) }
         }
         .liveTVProfileBinding()

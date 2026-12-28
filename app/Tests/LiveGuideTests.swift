@@ -308,6 +308,29 @@ enum LiveGuideTests {
               sizes.map { $0.height(tv: true) } == [76, 104, 146] &&
               LiveGuideDensity.storageKey.hasPrefix("vortx.live."))
         var timeline = LiveGuideTimeline(now: base, hours: 2)
+        let afternoon = base.addingTimeInterval(7 * 3600 + 23 * 60)
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let fixed = LiveGuideTimeline(now: afternoon, hours: 2)
+        let gb = fixed.marker(at: afternoon, locale: Locale(identifier: "en_GB"), timeZone: utc)
+        let us = fixed.marker(at: afternoon, locale: Locale(identifier: "en_US"), timeZone: utc)
+        check("the guide clock shares the line's instant and respects 12/24-hour locales",
+              gb?.label == "15:23" && us?.label.hasPrefix("3:23") == true && us?.label.hasSuffix("PM") == true &&
+              gb?.minutes == us?.minutes && gb?.minutes == 23)
+        check("the clock and line share the same start-inclusive, end-exclusive interval",
+              fixed.marker(at: fixed.window.lowerBound)?.minutes == 0 &&
+              fixed.marker(at: fixed.window.lowerBound.addingTimeInterval(-1)) == nil &&
+              fixed.marker(at: fixed.window.upperBound) == nil)
+        check("the last guide row can clear the viewport edge at every text size",
+              sizes.allSatisfy { $0.bottomInset(tv: true, textScale: 1.5) >= $0.height(tv: true) * 0.75 &&
+                  $0.bottomInset(tv: false, textScale: 1) > 0 })
+        let size = LiveGuideDensity.standard
+        let margin = size.bottomInset(tv: false, textScale: 1)
+        check("the final station clears a floating tab bar and party row even when a push loses safe area",
+              size.bottomInset(tv: false, textScale: 1, compactInset: 112, safeArea: 34) == margin + 78 &&
+              size.bottomInset(tv: false, textScale: 1, compactInset: 112, safeArea: 0) == margin + 112)
+        check("a retained or larger system safe area is not reserved a second time",
+              size.bottomInset(tv: false, textScale: 1, compactInset: 112, safeArea: 112) == margin &&
+              size.bottomInset(tv: false, textScale: 1, compactInset: 50, safeArea: 90) == margin)
         timeline.shift(halfHours: 3)
         let page = timeline.window
         let tomorrow = base.addingTimeInterval(24 * 3600 + 60)

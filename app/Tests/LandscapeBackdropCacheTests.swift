@@ -42,6 +42,11 @@ func run() async -> Int {
     let seriesLogo = await LandscapeBackdropCache.logo(id: "same-raw-id", type: "series")
     await state.record(movieLogo == "logo:movie:same-raw-id" && seriesLogo == "logo:series:same-raw-id", "positive cache retains both typed results")
 
+    let cached = await LandscapeBackdropCache.shared.cachedBackdrop(id: "same-raw-id", type: "series")
+    let absent = await LandscapeBackdropCache.shared.cachedBackdrop(id: "saved-only", type: "movie")
+    let requests = await TMDBClient.recorder.count(id: "saved-only", type: "movie")
+    await state.record(cached == pair.1 && absent == nil && requests == 0,
+                       "saved orders can use clean art without new per-title metadata requests")
     async let one = LandscapeBackdropCache.backdrop(id: "coalesce", type: "movie")
     async let two = LandscapeBackdropCache.logo(id: "coalesce", type: "movie")
     _ = await (one, two)

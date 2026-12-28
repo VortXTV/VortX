@@ -125,7 +125,7 @@ enum SettingsSearchSection: CaseIterable, Hashable {
         case .notifications: return ["new episode alerts", "episode", "notification", "reminder", "quiet hours", "daily limit"]
         case .streams: return ["look up sources on focus", "quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
-                               "compact source rows", "remember filters", "pinned sources", "resolution"]
+                               "compact source rows", "show source explanations", "remember filters", "pinned sources", "resolution"]
         case .community: return ["contribute", "anonymized data", "singularity", "privacy"]
         case .server: return ["server", "configure server", "restart", "embedded", "node",
                               "external engine", "use a mac", "mac as engine", "engine host",

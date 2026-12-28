@@ -161,9 +161,9 @@ def verify_player_entries(sources):
         raise RuntimeError("the actions must scroll with the full-height Apple TV rails")
     actions = home[unique(home, b"private struct TVHomeActions: View {"):].split(b"\n}\n", 1)[0]
     order = [unique(actions, s) for s in (
-        b"HStack(", b"HomeSurpriseButton(", b"if isActive, lobby.eligible, let activation",
+        b"HStack(", b"if isActive, lobby.eligible, let activation",
         b"Button { activation.wrappedValue = UUID() }", b'Label("Watch Party", systemImage: "person.2.fill")',
-        b".focusSection()")]
+        b"HomeCatalogueEditorLink()", b"HomeSurpriseButton(", b".focusSection()")]
     if order != sorted(order) or any(view in home for view in (
             b"WatchPartyEntry(", b"WatchPartyShellBar(", b"WatchPartyShellStatus(", b"WatchPartyBrowseStatus(")):
         raise RuntimeError("Apple TV Home needs adjacent actions above the rows and a single shell presentation")

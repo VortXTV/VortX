@@ -162,15 +162,18 @@ enum CurationImportProjection {
                     }
                     .buttonStyle(RowFocusStyle())
                     .accessibilityLabel(entry.item.name)
+                    .posterTitleMenu(type: entry.item.type, id: entry.item.id, title: entry.item.name)
                     #else
                     Button { onOpen(entry.item) } label: { tile(entry.item) }
                         .buttonStyle(RowFocusStyle())
                         .accessibilityLabel(entry.item.name)
+                        .posterTitleMenu(type: entry.item.type, id: entry.item.id, title: entry.item.name)
                     #endif
                 }
             }
             .padding(.vertical, Theme.Space.sm)
         }
+        .posterTrailerWhile { lifetime.isActive }
     }
 
     private func tile(_ item: MetaPreview) -> some View {
@@ -299,6 +302,7 @@ enum CurationImportProjection {
             #endif
         }
         .environmentObject(theme)
+        .disablePosterTrailers()
     }
     private func beginEdit(_ existing: SmartCollection?) {
         guard ticket.isCurrent else { return }

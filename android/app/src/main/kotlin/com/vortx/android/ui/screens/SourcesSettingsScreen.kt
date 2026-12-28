@@ -192,6 +192,12 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     onCheckedChange = { value -> mutate { compactStreamLabels = value } },
                 )
                 ToggleRow(
+                    label = stringResource(R.string.source_guide_setting),
+                    detail = null,
+                    checked = ui.showSourceExplanations,
+                    onCheckedChange = { value -> mutate { showSourceExplanations = value } },
+                )
+                ToggleRow(
                     label = stringResource(R.string.source_remember_filters_title),
                     detail = stringResource(R.string.source_remember_filters_detail),
                     checked = rememberFilters,
@@ -359,6 +365,7 @@ internal data class SourcesPrefsUi(
     val maxFileSizeGB: Double,
     val titleMatchThreshold: Int,
     val compactStreamLabels: Boolean,
+    val showSourceExplanations: Boolean,
 )
 
 private fun readPrefs(store: SourcePreferencesStore) = SourcesPrefsUi(
@@ -382,6 +389,7 @@ private fun readPrefs(store: SourcePreferencesStore) = SourcesPrefsUi(
     maxFileSizeGB = store.maxFileSizeGB,
     titleMatchThreshold = store.titleMatchThreshold,
     compactStreamLabels = store.compactStreamLabels,
+    showSourceExplanations = store.showSourceExplanations,
 )
 
 // ---------------------------------------------------------------------------------------------------

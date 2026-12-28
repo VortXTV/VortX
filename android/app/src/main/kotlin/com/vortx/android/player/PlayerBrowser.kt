@@ -1,13 +1,25 @@
 package com.vortx.android.player
 
+import android.content.Context
+import android.content.SharedPreferences
+import android.view.WindowManager
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -22,30 +34,35 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.AsyncImage
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.ui.components.EpisodeFinderDialog
-import com.vortx.android.ui.components.RecommendationAction
+import com.vortx.android.ui.components.ArtworkOverFallback
+import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.RecommendationEdits
 import com.vortx.android.ui.components.RecommendationUndo
 import com.vortx.android.ui.components.rememberDetailRecommendations
@@ -57,6 +74,7 @@ import com.vortx.android.catalog.FilmWatchOrders
 import com.vortx.android.catalog.SimilarClient
 import com.vortx.android.catalog.collection
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.home.HiddenRecommendation
 import com.vortx.android.model.*
 import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.playlists.SavedMovieList
@@ -66,6 +84,13 @@ import com.vortx.android.ratings.EpisodeScores
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
+import com.vortx.android.ui.prefs.PosterStylePreferences
+import com.vortx.android.ui.theme.GlassIcon
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.VortXMotion
+import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.rememberGlassOpaque
+import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.resolveRelatedDetailTitle
 import kotlinx.coroutines.CancellationException
@@ -128,17 +153,22 @@ internal class PlayerSavedOrder(
     val current: () -> Boolean,
     val certify: suspend () -> Boolean,
 ) {
-    fun overlay(fallback: PlayerBrowseTitles, poster: String?): PlayerBrowseTitles {
+    fun overlay(fallback: PlayerBrowseTitles, poster: String?, background: String? = null): PlayerBrowseTitles {
         if (!current()) return fallback
         val art = (fallback.collection?.parts.orEmpty() + fallback.related).mapNotNull { card ->
             val id = PlayerBrowseText.catalog(card.id, card.type) ?: return@mapNotNull null
-            card.poster?.let { id to it }
+            id to card
         }.toMap()
         val hidden = mutableSetOf<String>()
         val cards = movies.parts.map { card ->
             val id = requireNotNull(PlayerBrowseText.catalog(card.id, card.type))
             hidden.add(id)
-            card.copy(poster = art[id] ?: poster?.takeIf { card.id == movies.currentPartId })
+            val match = art[id]
+            val playing = card.id == movies.currentPartId
+            card.copy(
+                poster = match?.poster ?: poster?.takeIf { playing },
+                background = match?.background ?: background?.takeIf { playing },
+            )
         }
         return fallback.copy(collection = movies.copy(parts = cards),
             related = PlayerBrowseText.related(fallback.related, hidden))
@@ -217,6 +247,19 @@ internal suspend fun publishPlayerBrowseTitles(
     if (current()) publish(PlayerBrowseTitles(collection, items, false, excluded))
 }
 
+private fun SharedPreferences.browseLandscape() = getBoolean(PosterStylePreferences.LANDSCAPE_KEY, false)
+
+/** Sync and Restore also write the same flat setting, without going through the settings screen. */
+internal fun observeBrowseLandscape(prefs: SharedPreferences, publish: (Boolean) -> Unit): () -> Unit {
+    var active = true
+    val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (active && (key == null || key == PosterStylePreferences.LANDSCAPE_KEY)) publish(prefs.browseLandscape())
+    }
+    prefs.registerOnSharedPreferenceChangeListener(listener)
+    publish(prefs.browseLandscape())
+    return { active = false; prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+}
+
 @Composable
 internal fun PlayerBrowserSheet(
     host: PlayerBrowseHost,
@@ -225,6 +268,7 @@ internal fun PlayerBrowserSheet(
     accent: Color,
     onEpisode: (Episode) -> Unit,
     onTitle: (MetaItem) -> Unit,
+    onBack: () -> Unit,
     dismiss: () -> Unit,
 ) {
     val original = remember { host.vm }
@@ -299,15 +343,42 @@ internal fun PlayerBrowserSheet(
     }
     val order = saved?.takeIf { it.current() }
     val recommendations = rememberDetailRecommendations(original)?.takeIf { it.snapshot.owner.native == owner }
-    val visible = remember(extras, order, detail.poster, recommendations) {
-        val ordered = order?.overlay(extras, detail.poster) ?: extras
+    val settings = remember(context) {
+        context.applicationContext.getSharedPreferences(HomeDiscoverPreferences.PREFS_FILE, Context.MODE_PRIVATE)
+    }
+    var landscape by remember(settings) { mutableStateOf(settings.browseLandscape()) }
+    DisposableEffect(settings) { onDispose(observeBrowseLandscape(settings) { landscape = it }) }
+    val visible = remember(extras, order, detail.poster, detail.background, recommendations) {
+        val ordered = order?.overlay(extras, detail.poster, detail.background) ?: extras
         ordered.copy(related = recommendations?.snapshot?.related(ordered.related).orEmpty())
     }
     androidx.compose.runtime.key(original, owner, detail.id, playable) {
         PlayerBrowseDrawer(
             detail, index, visible, posters, key, protect, tv, accent, ::current, onEpisode, onTitle, dismiss, order,
-            recommendations,
+            recommendations, landscape = landscape, onBack = { if (current()) onBack() else dismiss() },
         )
+    }
+}
+
+internal fun browsePanelColor(opaque: Boolean, tint: Color, surface: Color): Color =
+    VortXGlass.control(opaque, surface, tint, alpha = 0.25f)
+
+private suspend fun LazyListState.reveal(index: Int, reduced: Boolean, alignStart: Boolean = false) {
+    if (index < 0) return
+    val view = layoutInfo
+    // Horizontal cells share a width. Use the adjacent measured cell when the next one is just offscreen.
+    val item = view.visibleItemsInfo.firstOrNull { it.index == index }
+        ?: if (!alignStart && view.orientation == Orientation.Horizontal)
+            view.visibleItemsInfo.firstOrNull { kotlin.math.abs(it.index - index) == 1 } else null
+    if (item == null) {
+        if (reduced) scrollToItem(index) else animateScrollToItem(index)
+        return
+    }
+    val neighbor = (index - item.index) * (item.size + view.mainAxisItemSpacing)
+    val delta = if (alignStart) item.offset else browseScrollDelta(item.offset, item.size, view.viewportEndOffset, neighbor)
+    if (delta != 0) {
+        if (reduced) scrollBy(delta.toFloat())
+        else animateScrollBy(delta.toFloat(), VortXMotion.state())
     }
 }
 
@@ -327,12 +398,20 @@ internal fun PlayerBrowseDrawer(
     dismiss: () -> Unit,
     order: PlayerSavedOrder? = null,
     recommendations: RecommendationEdits? = null,
+    landscape: Boolean = false,
+    onBack: () -> Unit = dismiss,
 ) {
     val latestOrder by rememberUpdatedState(order)
     val latestDismiss by rememberUpdatedState(dismiss)
     val latestTitle by rememberUpdatedState(onTitle)
     val latestEpisode by rememberUpdatedState(onEpisode)
     val active by rememberUpdatedState(current)
+    val latestIndex by rememberUpdatedState(index)
+    val latestExtras by rememberUpdatedState(extras)
+    val reduced = VortXTheme.reducedMotion
+    val panel = browsePanelColor(rememberGlassOpaque(), accent, VortXTheme.colors.surface1)
+    val progress = remember { Animatable(if (reduced) 1f else 0f) }
+    var afterExit by remember { mutableStateOf<(() -> Unit)?>(null) }
     val rows = remember(index, extras, tv) {
         PlayerBrowseRows(index, extras.collection?.parts.orEmpty(), extras.related, extras.collection?.currentPartId,
             includeFinder = tv)
@@ -359,13 +438,32 @@ internal fun PlayerBrowseDrawer(
     var pendingTitle by remember(detail.id, order) { mutableStateOf<Job?>(null) }
     val episodeScroll = rememberLazyListState(initialFirstVisibleItemIndex = index.anchor)
     val vertical = rememberLazyListState()
+    val remembered = remember(path) { mutableMapOf<BrowseRow, String>() }
+    val episodeFade = remember { Animatable(1f) }
+    var jump by remember(path) { mutableStateOf<String?>(null) }
+    var menu by remember(path, recommendations) { mutableStateOf<MetaItem?>(null) }
+    var held by remember(path, recommendations) { mutableStateOf<BrowsePress?>(null) }
+    val timeout = LocalViewConfiguration.current.longPressTimeoutMillis
+    fun close(action: () -> Unit = { latestDismiss() }) {
+        if (afterExit != null) return
+        pendingTitle?.cancel()
+        held = null
+        menu = null
+        afterExit = action
+    }
     fun focusOn(next: BrowseFocus?) {
-        if (next != deliberate) pendingTitle?.cancel()
+        if (afterExit != null) return
+        if (next != deliberate) {
+            pendingTitle?.cancel()
+            held = null
+            jump = null
+        }
+        if (next != null) remembered[next.row] = next.id
         if (next?.row == BrowseRow.EPISODES) lastEpisode = next.id
         deliberate = next
     }
     fun showFinder() {
-        if (season == null || !active() || pendingTitle != null || index.episodes.size <= 1 ||
+        if (afterExit != null || season == null || !active() || pendingTitle != null || index.episodes.size <= 1 ||
             !visit.admits(path, detail.id, season)) return
         // A touch drag can leave the previously focused season entirely off screen.
         val visible = episodeScroll.layoutInfo.visibleItemsInfo
@@ -373,16 +471,16 @@ internal fun PlayerBrowseDrawer(
             else visible.firstOrNull { it.offset >= 0 }?.let { index.episodes.getOrNull(it.index)?.season } ?: season
     }
     fun jumpTo(episode: Episode) {
-        if (season == null || !active() || pendingTitle != null || !visit.admits(path, detail.id, season)) return
+        if (afterExit != null || season == null || !active() || pendingTitle != null || !visit.admits(path, detail.id, season)) return
         val i = index.episodes.indexOfFirst { it.id == episode.id }
         if (i < 0 || index.episodes[i] !== episode) return
         lastEpisode = episode.id
         focusOn(if (tv) BrowseFocus(BrowseRow.EPISODES, episode.id) else null)
-        vertical.requestScrollToItem(0)
-        episodeScroll.requestScrollToItem(i)
+        jump = episode.id
     }
     fun pick(card: BrowseFocus) {
-        if (!active() || !rows.contains(card) || pendingTitle != null || findIn != null) return
+        if (afterExit != null || menu != null || jump != null || !active() || !rows.contains(card) ||
+            pendingTitle != null || findIn != null) return
         when (card.row) {
             BrowseRow.SEASONS -> {
                 val i = index.seasonStart(card.id.toIntOrNull() ?: return)
@@ -398,15 +496,18 @@ internal fun PlayerBrowseDrawer(
                     return
                 }
                 if (!episode.mayAutoAdvance()) return
-                if (card.id != index.current) latestEpisode(episode)
-                latestDismiss()
+                close {
+                    if (card.id != index.current && active() && latestIndex.byId[card.id] === episode &&
+                        visit.admits(path, detail.id, season ?: -1)) latestEpisode(episode)
+                    latestDismiss()
+                }
             }
             BrowseRow.COLLECTION, BrowseRow.RELATED -> {
                 if (latestOrder !== order || order?.current?.invoke() == false) return
                 val group = extras.collection
                 val items = if (card.row == BrowseRow.COLLECTION) group?.parts.orEmpty() else extras.related
                 val title = items.firstOrNull { it.id == card.id } ?: return
-                if (title.id == group?.currentPartId) { latestDismiss(); return }
+                if (title.id == group?.currentPartId) { close(); return }
                 scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     pendingTitle = currentCoroutineContext().job
                     try {
@@ -415,7 +516,14 @@ internal fun PlayerBrowseDrawer(
                             title
                         } else resolveRelatedDetailTitle(title)
                         ensureActive()
-                        if (active() && latestOrder === order && order?.current?.invoke() != false) latestTitle(item)
+                        pendingTitle = null
+                        if (active() && latestOrder === order && order?.current?.invoke() != false) close {
+                            val available = if (card.row == BrowseRow.COLLECTION)
+                                latestExtras.collection?.parts.orEmpty() else latestExtras.related
+                            if (active() && latestOrder === order && order?.current?.invoke() != false &&
+                                available.any { it.id == title.id && it.type == title.type }) latestTitle(item)
+                            else latestDismiss()
+                        }
                     } finally {
                         pendingTitle = null
                     }
@@ -423,13 +531,20 @@ internal fun PlayerBrowseDrawer(
             }
         }
     }
-    var hideFocused by remember(path, focus) { mutableStateOf(false) }
-    val related = if (recommendations != null && focus?.row == BrowseRow.RELATED)
-        extras.related.firstOrNull { it.id == focus.id } else null
+    val editableTitles = remember(recommendations, extras.related) {
+        if (recommendations == null) emptyList() else extras.related.filter { HiddenRecommendation.from(it) != null }
+    }
+    val related = if (focus?.row == BrowseRow.RELATED) editableTitles.firstOrNull { it.id == focus.id } else null
+    fun options(item: MetaItem) {
+        held = null
+        if (afterExit == null && active() && recommendations?.current() == true && pendingTitle == null &&
+            findIn == null && latestExtras.related.any { it === item }) menu = item
+    }
     fun hideRelated(item: MetaItem) {
-        if (!active() || recommendations?.current() != true || pendingTitle != null || findIn != null ||
-            extras.related.none { it === item }) return
-        hideFocused = false
+        if (menu !== item) return
+        menu = null
+        if (afterExit != null || !active() || recommendations?.current() != true || pendingTitle != null ||
+            findIn != null || latestExtras.related.none { it === item }) return
         if (focus?.row == BrowseRow.RELATED && focus.id == item.id) focusOn(rows.afterHidingRelated(focus))
         recommendations.hide(item)
     }
@@ -441,7 +556,23 @@ internal fun PlayerBrowseDrawer(
         }
     }
     if (missing && detail.type != MediaType.MOVIE) return
-    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    val latestBack by rememberUpdatedState(onBack)
+    fun back() = close { latestBack() }
+    Dialog(onDismissRequest = { back() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        // The panel supplies the only tint. A platform scrim would also dim the uncovered video.
+        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        DisposableEffect(window) {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            window?.setWindowAnimations(0)
+            onDispose { }
+        }
+        LaunchedEffect(afterExit, reduced) {
+            val finish = afterExit
+            val target = if (finish == null) 1f else 0f
+            if (reduced) progress.snapTo(target)
+            else progress.animateTo(target, if (finish == null) VortXMotion.hero() else VortXMotion.state())
+            finish?.invoke()
+        }
         RecommendationUndo(recommendations)
         val finderSeason = findIn
         if (finderSeason != null) {
@@ -450,155 +581,205 @@ internal fun PlayerBrowseDrawer(
             }
             EpisodeFinderDialog(navigation, tv, onJump = ::jumpTo, dismiss = { findIn = null })
         }
-        LaunchedEffect(tv, finderSeason) { if (tv && finderSeason == null) remote.requestFocus() }
-        LaunchedEffect(focus?.row, rows.rows) {
-            if (tv && focus != null) {
-                val i = rows.rows.indexOf(focus.row)
-                if (i >= 0) vertical.scrollToItem(i)
+        LaunchedEffect(tv, finderSeason, menu, recommendations?.change) {
+            if (tv && finderSeason == null && menu == null && recommendations?.change == null) remote.requestFocus()
+        }
+        LaunchedEffect(held, timeout) {
+            val press = held ?: return@LaunchedEffect
+            kotlinx.coroutines.delay(timeout)
+            if (held === press && latestExtras.related.any { it === press.item }) options(press.item)
+        }
+        LaunchedEffect(menu, extras.related) {
+            if (menu != null && extras.related.none { it === menu }) menu = null
+        }
+        LaunchedEffect(focus?.row, rows.rows, jump, landscape, reduced) {
+            if (jump == null && tv && focus != null) vertical.reveal(rows.rows.indexOf(focus.row), reduced)
+        }
+        val episodeFocus = focus?.takeIf { tv && it.row == BrowseRow.EPISODES }?.id
+        LaunchedEffect(episodeFocus, jump, index, reduced) {
+            val destination = jump
+            val id = destination ?: episodeFocus
+            val i = if (id != null) index.episodes.indexOfFirst { it.id == id }
+                else if (lastEpisode == null && deliberate == null) index.anchor else -1
+            // One visit owns both axes. A no-op horizontal move must not cancel a vertical return.
+            coroutineScope {
+                if (destination != null) launch { vertical.reveal(0, reduced, alignStart = true) }
+                if (i >= 0 && index.episodes.isNotEmpty()) launch {
+                    if (destination != null && !reduced && episodeScroll.layoutInfo.visibleItemsInfo.none { it.index == i }) {
+                        // A distant season can be hundreds of cells away. Change it under a short fade.
+                        episodeFade.animateTo(0f, tween(90))
+                        episodeScroll.scrollToItem(i)
+                    } else episodeScroll.reveal(i, reduced, alignStart = destination != null)
+                }
             }
+            if (episodeFade.value != 1f) episodeFade.animateTo(1f, VortXMotion.stateAware(reduced))
+            if (jump == destination) jump = null
         }
         LaunchedEffect(vertical.isScrollInProgress, episodeScroll.isScrollInProgress) {
             if (!tv && (vertical.isScrollInProgress || episodeScroll.isScrollInProgress)) focusOn(null)
         }
-        Box(Modifier.fillMaxSize().focusRequester(remote).onPreviewKeyEvent { event ->
-            if (event.type != KeyEventType.KeyDown || findIn != null) return@onPreviewKeyEvent false
-            if (event.key == Key.Search && event.nativeKeyEvent.hasNoModifiers() && index.episodes.size > 1) {
-                if (event.nativeKeyEvent.repeatCount == 0) showFinder()
+        Box(Modifier.fillMaxSize().focusRequester(remote)
+            .playerSheetBackKeys(path.takeIf { findIn == null && menu == null }, ::back)
+            .onPreviewKeyEvent { event ->
+            if (afterExit != null) return@onPreviewKeyEvent true
+            if (findIn != null || menu != null) return@onPreviewKeyEvent false
+            val native = event.nativeKeyEvent
+            val activate = event.key.isBrowseActivation()
+            if (tv && activate && event.type == KeyEventType.KeyUp) {
+                val press = held
+                held = null
+                when (press?.release(related, native.keyCode, native.eventTime, timeout, native.isCanceled)) {
+                    BrowseActivation.OPEN -> focus?.let(::pick)
+                    BrowseActivation.OPTIONS -> related?.let(::options)
+                    null -> Unit
+                }
                 return@onPreviewKeyEvent true
             }
-            if (event.key == Key.Escape) {
-                // A held key can follow focus back from the nested episode finder.
-                if (event.nativeKeyEvent.repeatCount == 0) dismiss()
+            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            if (related != null && event.key == Key.F10 && event.isShiftPressed) {
+                if (native.repeatCount == 0) options(related)
                 return@onPreviewKeyEvent true
             }
-            if (!tv) return@onPreviewKeyEvent false
-            val keyEvent = event.nativeKeyEvent
-            if (!keyEvent.hasNoModifiers()) return@onPreviewKeyEvent false
+            if (event.key == Key.Search && native.hasNoModifiers() && index.episodes.size > 1) {
+                if (native.repeatCount == 0) showFinder()
+                return@onPreviewKeyEvent true
+            }
+            if (!tv || !native.hasNoModifiers()) return@onPreviewKeyEvent false
+            if (activate) {
+                if (native.repeatCount == 0 && focus != null) {
+                    if (related != null) held = BrowsePress(related, native.keyCode, native.eventTime)
+                    else pick(focus)
+                }
+                return@onPreviewKeyEvent true
+            }
             when (event.key) {
                 Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight -> {
                     val x = when (event.key) { Key.DirectionLeft -> -1; Key.DirectionRight -> 1; else -> 0 }
                     val y = when (event.key) { Key.DirectionUp -> -1; Key.DirectionDown -> 1; else -> 0 }
-                    if (related != null && (y > 0 || y < 0 && hideFocused)) {
-                        hideFocused = y > 0
-                        return@onPreviewKeyEvent true
-                    }
-                    val next = rows.move(focus, x, y, activeId)
-                    if (next == null && y < 0) dismiss() else if (next != null) focusOn(next)
-                    true
-                }
-                Key.Enter, Key.NumPadEnter, Key.DirectionCenter, Key.ButtonA -> {
-                    if (keyEvent.repeatCount == 0 && focus != null) {
-                        if (hideFocused && related != null) hideRelated(related) else pick(focus)
-                    }
+                    val next = rows.move(focus, x, y, activeId, remembered)
+                    if (next == null && y < 0) back() else if (next != null) focusOn(next)
                     true
                 }
                 else -> false
             }
         }.focusable(tv)) {
             Box(Modifier.matchParentSize().focusProperties { canFocus = false }.clickable(
-                interactionSource = null, indication = null, onClickLabel = "Close browsing", onClick = dismiss,
+                interactionSource = null, indication = null, onClickLabel = "Close browsing", onClick = { close() },
             ))
             Column(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(if (tv) 0.74f else 0.78f)
-                    .background(Brush.verticalGradient(listOf(Color(0xE6111111), Color(0xFC050505))))
+                    .graphicsLayer {
+                        alpha = progress.value
+                        translationY = size.height * .16f * (1f - progress.value)
+                    }
+                    .vortxGlass(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+                        fill = panel, shadow = VortXGlass.Shadow.flat)
                     .windowInsetsPadding(WindowInsets.safeDrawing),
             ) {
                 if (!tv) Row(
                     Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(detail.name, Modifier.weight(1f), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    IconButton(onClick = dismiss) { Icon(Icons.Default.ExpandMore, "Close browsing", tint = Color.White) }
+                    Text(detail.name, Modifier.weight(1f), color = Color.White, style = browseInk,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    IconButton(onClick = { close() }) { GlassIcon(Icons.Default.ExpandMore, "Close browsing") }
                 }
-                if (pendingTitle != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = accent)
+                Box(Modifier.fillMaxWidth().height(4.dp)) {
+                    if (pendingTitle != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = accent)
+                }
                 LazyColumn(state = vertical, contentPadding = PaddingValues(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)) {
                     items(rows.rows, key = { it.name }) rowItem@{ row ->
                         val ids = rows.ids(row)
                         val chosen = focus?.takeIf { it.row == row }
                         val heading = when (row) {
-                            BrowseRow.EPISODES -> "Episodes"
+                            BrowseRow.EPISODES -> stringResource(R.string.player_episodes)
                             BrowseRow.SEASONS -> "Seasons"
                             BrowseRow.FINDER -> {
+                                val ring by animateFloatAsState(if (chosen != null) 1f else 0f,
+                                    VortXMotion.stateAware(reduced), label = "finder focus")
                                 TextButton(
                                     onClick = { pick(BrowseFocus(row, ids.first())) },
                                     modifier = Modifier.padding(start = 18.dp).focusProperties { canFocus = false }
-                                        .then(if (chosen != null) Modifier.border(2.dp, Color.White, RoundedCornerShape(8.dp)) else Modifier),
+                                        .border(2.dp, Color.White.copy(alpha = ring), RoundedCornerShape(8.dp)),
                                 ) {
-                                    Icon(Icons.Default.Search, null, tint = Color.White)
-                                    Text(stringResource(R.string.episode_find), Modifier.padding(start = 8.dp), color = Color.White)
+                                    GlassIcon(Icons.Default.Search, null)
+                                    Text(stringResource(R.string.episode_find), Modifier.padding(start = 8.dp),
+                                        color = Color.White, style = browseInk)
                                 }
                                 return@rowItem
                             }
                             BrowseRow.COLLECTION -> extras.collectionHeading
                             BrowseRow.RELATED -> "More like this"
                         }
-                        val horizontal = if (row == BrowseRow.EPISODES) episodeScroll else rememberLazyListState()
-                        val anchor = index.anchor
-                        LaunchedEffect(chosen, anchor, ids) {
-                            val i = if (tv && chosen != null) ids.indexOf(chosen.id)
-                                else if (row == BrowseRow.EPISODES && deliberate == null && lastEpisode == null) anchor
-                                else if (row == BrowseRow.COLLECTION && deliberate == null) rows.collectionAnchor else -1
-                            if (i >= 0) {
-                                val view = horizontal.layoutInfo
-                                val inView = view.visibleItemsInfo.any {
-                                    it.index == i && it.offset >= 0 && it.offset + it.size <= view.viewportEndOffset
-                                }
-                                if (!inView) horizontal.scrollToItem(i)
+                        val horizontal = if (row == BrowseRow.EPISODES) episodeScroll else rememberLazyListState(
+                            initialFirstVisibleItemIndex = when (row) {
+                                BrowseRow.COLLECTION -> rows.collectionAnchor
+                                BrowseRow.SEASONS -> ids.indexOf(season?.toString()).coerceAtLeast(0)
+                                else -> 0
+                            },
+                        )
+                        LaunchedEffect(chosen, ids, landscape, reduced) {
+                            if (tv && chosen != null && row != BrowseRow.EPISODES) {
+                                horizontal.reveal(ids.indexOf(chosen.id), reduced)
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(heading, Modifier.padding(start = 18.dp, bottom = 8.dp), color = Color.White,
+                            Text(heading, Modifier.padding(start = 18.dp, bottom = 8.dp), color = Color.White, style = browseInk,
                                 fontSize = if (tv) 18.sp else 16.sp, fontWeight = FontWeight.SemiBold)
                             if (!tv && row == BrowseRow.EPISODES && ids.size > 1) {
                                 TextButton(onClick = ::showFinder, modifier = Modifier.padding(start = 8.dp)) {
-                                    Icon(Icons.Default.Search, null, tint = Color.White)
-                                    Text(stringResource(R.string.episode_find), Modifier.padding(start = 6.dp), color = Color.White)
+                                    GlassIcon(Icons.Default.Search, null)
+                                    Text(stringResource(R.string.episode_find), Modifier.padding(start = 6.dp),
+                                        color = Color.White, style = browseInk)
                                 }
                             }
                         }
-                        // Keep the previous card outside the viewport when Next is at the leading edge.
-                        LazyRow(modifier = Modifier.padding(start = 18.dp), state = horizontal,
-                            contentPadding = PaddingValues(end = 18.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(ids, key = { it }) { id ->
-                                val cell = BrowseFocus(row, id)
-                                val ep = if (row == BrowseRow.EPISODES) index.byId[id] else null
-                                val hidden = ep != null && index.concealed(id, detail.watchedVideoIds, protect, focus.takeIf { finderSeason == null })
-                                val item = when (row) {
-                                    BrowseRow.COLLECTION -> extras.collection?.parts?.firstOrNull { it.id == id }
-                                    BrowseRow.RELATED -> extras.related.firstOrNull { it.id == id }
-                                    else -> null
-                                }
-                                val score = ep?.takeUnless { hidden }?.let { ratings[it.season]?.get(it.episode)?.headline }
-                                    ?.takeIf { it.isFinite() && it > 0 && it <= 10 }
-                                val art = when {
-                                    ep != null -> if (hidden) detail.poster else ep.thumbnail ?: detail.poster
-                                    row == BrowseRow.SEASONS -> posters[id.toInt()] ?: detail.poster
-                                    else -> item?.poster
-                                }
-                                val caption = if (ep == null || hidden) "" else PlayerBrowseText.teaser(ep.overview)
-                                // The last episode can lead the row without stretching its hit target.
-                                val slot = if (ep != null && id == ids.last()) Modifier.fillParentMaxWidth() else Modifier
-                                Column(slot) {
-                                    BrowserCard(
-                                        label = when {
-                                            ep != null -> "S" + ep.season + " E" + ep.episode
-                                            row == BrowseRow.SEASONS -> "Season " + id
-                                            item?.watched == true -> "✓ " + item.name
-                                            else -> item?.name.orEmpty()
-                                        }, art = art, tv = tv, episode = ep != null, caption = caption, score = score,
-                                        active = (ep != null && id == index.current) ||
-                                            (row == BrowseRow.COLLECTION && id == extras.collection?.currentPartId),
-                                        selectedSeason = row == BrowseRow.SEASONS && id == season?.toString(),
-                                        accent = accent, hidden = hidden, focused = cell == focus && !hideFocused,
-                                        onFocus = { if (it) focusOn(cell) else if (deliberate == cell) focusOn(null) },
-                                        onClick = { pick(cell) },
-                                    )
-                                    if (recommendations != null && row == BrowseRow.RELATED && item != null) {
-                                        Box(Modifier.width(if (tv) 108.dp else 92.dp)) {
-                                            RecommendationAction(item, { hideRelated(item) }, player = true,
-                                                remote = tv, focused = cell == focus && hideFocused)
+                        BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 6.dp)) {
+                            // Trailing room lets a finale lead without stretching its hit target or scroll distance.
+                            val episodes = row == BrowseRow.EPISODES
+                            val tail = if (episodes) (maxWidth - 12.dp - browseWidth(tv, true)).coerceAtLeast(18.dp) else 18.dp
+                            LazyRow(
+                                modifier = if (episodes) Modifier.graphicsLayer { alpha = episodeFade.value } else Modifier,
+                                state = horizontal, contentPadding = PaddingValues(start = 12.dp, end = tail),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                items(ids, key = { it }) { id ->
+                                    val cell = BrowseFocus(row, id)
+                                    val ep = if (episodes) index.byId[id] else null
+                                    val hidden = ep != null && index.concealed(id, detail.watchedVideoIds, protect,
+                                        focus.takeIf { finderSeason == null })
+                                    val item = when (row) {
+                                        BrowseRow.COLLECTION -> extras.collection?.parts?.firstOrNull { it.id == id }
+                                        BrowseRow.RELATED -> extras.related.firstOrNull { it.id == id }
+                                        else -> null
+                                    }
+                                    val score = ep?.takeUnless { hidden }?.let { ratings[it.season]?.get(it.episode)?.headline }
+                                        ?.takeIf { it.isFinite() && it > 0 && it <= 10 }
+                                    val poster = if (row == BrowseRow.SEASONS) posters[id.toInt()] else null
+                                    val art = remember(index, detail, cell, item, poster, landscape, hidden, protect) {
+                                        index.artwork(cell, detail, item, poster, landscape, protect, hidden)
+                                    }
+                                    val caption = if (ep == null || hidden) "" else PlayerBrowseText.teaser(ep.overview)
+                                    val editable = item?.takeIf { row == BrowseRow.RELATED && it in editableTitles }
+                                    Box {
+                                        BrowserCard(
+                                            label = when {
+                                                ep != null -> "S" + ep.season + " E" + ep.episode
+                                                row == BrowseRow.SEASONS -> stringResource(R.string.episode_chart_season, id.toInt())
+                                                item?.watched == true -> "✓ " + item.name
+                                                else -> item?.name.orEmpty()
+                                            }, art = art, tv = tv, episode = ep != null, caption = caption, score = score,
+                                            active = (ep != null && id == index.current) ||
+                                                (row == BrowseRow.COLLECTION && id == extras.collection?.currentPartId),
+                                            selectedSeason = row == BrowseRow.SEASONS && id == season?.toString(),
+                                            accent = accent, hidden = hidden, focused = cell == focus,
+                                            onFocus = { if (it) focusOn(cell) else if (deliberate == cell) focusOn(null) },
+                                            onOptions = if (editable != null) ({ options(editable) }) else null,
+                                            onClick = { pick(cell) },
+                                        )
+                                        if (editable != null && menu === editable) {
+                                            BrowseOptions(tv, onHide = { hideRelated(editable) }, dismiss = { menu = null })
                                         }
                                     }
                                 }
@@ -607,9 +788,9 @@ internal fun PlayerBrowseDrawer(
                     }
                     if (extras.related.isEmpty()) item {
                         Column(Modifier.padding(horizontal = 18.dp, vertical = 8.dp)) {
-                            Text("More like this", fontWeight = FontWeight.SemiBold, color = Color.White)
+                            Text("More like this", fontWeight = FontWeight.SemiBold, color = Color.White, style = browseInk)
                             if (extras.loading) CircularProgressIndicator(Modifier.padding(top = 8.dp).size(20.dp), color = accent)
-                            else Text("No recommendations available", color = Color.LightGray)
+                            else Text("No recommendations available", color = Color.White, style = browseInk)
                         }
                     }
                 }
@@ -618,10 +799,45 @@ internal fun PlayerBrowseDrawer(
     }
 }
 
+private val browseInk
+    @Composable get() = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow)
+
+private fun browseWidth(tv: Boolean, wide: Boolean) =
+    if (wide) (if (tv) 196 else 156).dp else (if (tv) 108 else 92).dp
+
+private fun Key.isBrowseActivation() = when (this) {
+    Key.Enter, Key.NumPadEnter, Key.DirectionCenter, Key.ButtonA -> true
+    else -> false
+}
+
+@Composable
+private fun BrowseOptions(tv: Boolean, onHide: () -> Unit, dismiss: () -> Unit) {
+    val action = remember { FocusRequester() }
+    var pressed by remember { mutableStateOf<Key?>(null) }
+    DropdownMenu(expanded = true, onDismissRequest = dismiss, containerColor = VortXTheme.colors.canvas) {
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.recommendation_not_interested)) },
+            leadingIcon = { Icon(Icons.Default.VisibilityOff, null) },
+            modifier = Modifier.focusRequester(action).onPreviewKeyEvent { event ->
+                // The release of the hold that opened this popup is not a second confirmation.
+                if (!event.key.isBrowseActivation()) return@onPreviewKeyEvent false
+                if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0) pressed = event.key
+                if (event.type == KeyEventType.KeyUp) {
+                    if (event.key == pressed && !event.nativeKeyEvent.isCanceled) onHide()
+                    pressed = null
+                }
+                true
+            },
+            onClick = onHide,
+        )
+        LaunchedEffect(tv) { if (tv) { withFrameNanos { }; action.requestFocus() } }
+    }
+}
+
 @Composable
 private fun BrowserCard(
     label: String,
-    art: String?,
+    art: BrowseArtwork,
     tv: Boolean,
     episode: Boolean,
     caption: String,
@@ -632,12 +848,23 @@ private fun BrowserCard(
     hidden: Boolean,
     focused: Boolean,
     onFocus: (Boolean) -> Unit,
+    onOptions: (() -> Unit)?,
     onClick: () -> Unit,
 ) {
-    val width = if (episode) (if (tv) 196 else 156).dp else (if (tv) 108 else 92).dp
-    val shape = RoundedCornerShape(8.dp)
+    val width = browseWidth(tv, art.wide)
+    val shape = RoundedCornerShape(10.dp)
     val interactions = remember { MutableInteractionSource() }
     val hover by interactions.collectIsHoveredAsState()
+    val pressed by interactions.collectIsPressedAsState()
+    val reduced = VortXTheme.reducedMotion
+    val lift by animateFloatAsState(if (focused) 1f else 0f, VortXMotion.stateAware(reduced), label = "browse focus")
+    val scale by animateFloatAsState(when {
+        reduced -> 1f
+        pressed -> VortXMotion.PRESS_SCALE
+        focused -> VortXMotion.POSTER_FOCUS_SCALE
+        else -> 1f
+    }, VortXMotion.stateAware(reduced), label = "browse card")
+    val action = if (onOptions != null) stringResource(R.string.recommendation_hide_title, label) else null
     val latestFocus by rememberUpdatedState(onFocus)
     if (!tv) {
         DisposableEffect(hover) {
@@ -649,23 +876,44 @@ private fun BrowserCard(
     Column(
         Modifier.width(width).focusProperties { canFocus = !tv }
             .onFocusChanged { if (!tv) onFocus(it.hasFocus) }
-            .clickable(
+            .semantics {
+                if (onOptions != null && action != null) {
+                    customActions = listOf(CustomAccessibilityAction(action) { onOptions(); true })
+                }
+            }
+            .combinedClickable(
                 interactionSource = interactions, indication = null, role = Role.Button,
+                onLongClick = onOptions, onLongClickLabel = action,
                 onClickLabel = if (hidden) "Reveal preview" else null, onClick = onClick,
             ),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Box(Modifier.fillMaxWidth().aspectRatio(if (episode) 16f / 9 else 2f / 3)
-            .clip(shape).background(Color.White.copy(alpha = 0.12f))
-            .then(if (focused) Modifier.border(if (tv) 3.dp else 2.dp, Color.White, shape) else Modifier)) {
-            // Never mount the hidden still, including on devices without hardware blur.
+        Box(Modifier.fillMaxWidth().aspectRatio(if (art.wide) 16f / 9 else 2f / 3)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                shadowElevation = (3f + 5f * lift).dp.toPx()
+                this.shape = shape
+                clip = true
+            }
+            .background(Color.Black.copy(alpha = .32f))) {
+            // Discard a revealed painter synchronously. No outgoing still may fade through concealment.
             key(art, hidden) {
-                AsyncImage(art, null, Modifier.matchParentSize().then(if (hidden) Modifier.blur(14.dp) else Modifier),
-                    contentScale = ContentScale.Crop)
+                if (art.wide && !hidden) {
+                    ArtworkOverFallback(art.backdrops, null, fallback = {
+                        FallbackArtwork(art.posters, null, Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Fit, crossfade = false)
+                    })
+                } else {
+                    val urls = if (hidden) art.posters else art.posters + art.backdrops
+                    FallbackArtwork(urls, null, Modifier.matchParentSize().then(if (hidden) Modifier.blur(14.dp) else Modifier),
+                        crossfade = false)
+                }
             }
             if (hidden) {
                 Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.55f)))
-                Icon(Icons.Default.VisibilityOff, "Preview hidden", Modifier.align(Alignment.Center).size(21.dp), tint = Color.White)
+                Icon(Icons.Default.VisibilityOff, stringResource(R.string.episode_find_hidden),
+                    Modifier.align(Alignment.Center).size(21.dp), tint = Color.White)
             }
             if (score != null) Text(
                 "★ " + String.format(Locale.getDefault(), "%.1f", score),
@@ -676,11 +924,13 @@ private fun BrowserCard(
             if (active) Icon(Icons.Default.PlayArrow, "Now playing",
                 Modifier.align(Alignment.BottomStart).padding(6.dp).size(22.dp)
                     .background(Color.Black.copy(alpha = 0.8f), shape).padding(2.dp), tint = Color.White)
+            Box(Modifier.matchParentSize().graphicsLayer { alpha = lift }
+                .border(if (tv) 3.dp else 2.dp, Color.White, shape))
         }
-        Text(label, color = if (active || selectedSeason) accent else Color.White,
-            maxLines = if (episode) 1 else 2, overflow = TextOverflow.Ellipsis,
+        Text(label, color = if (active || selectedSeason) accent else Color.White, style = browseInk,
+            minLines = if (episode) 1 else 2, maxLines = if (episode) 1 else 2, overflow = TextOverflow.Ellipsis,
             fontSize = if (tv) 15.sp else 14.sp, fontWeight = FontWeight.SemiBold)
-        if (episode) Text(caption, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis,
+        if (episode) Text(caption, minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, style = browseInk,
             fontSize = if (tv) 14.sp else 12.sp, lineHeight = if (tv) 17.sp else 15.sp,
             color = Color.White.copy(alpha = 0.84f))
     }

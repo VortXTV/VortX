@@ -66,7 +66,7 @@ import { autoSkipKindSetting, INTRO_PROMPT_LIMIT } from "../lib/autoSkipKinds";
 import { episodeChoices, type EpisodeChoices } from "../lib/episodeChoices";
 import { episodeButtons, episodeFailure, episodeHint, episodeKinds, episodeNames, episodeToggle } from "./episodeOptions";
 import { ALERT_CAPS, episodeAlertSettings } from "../lib/episodeAlerts";
-import { viewerLocal } from "../lib/viewerLocal";
+import { playerPosterSetting, viewerLocal } from "../lib/viewerLocal";
 import { advisoryPreferences, categories, durations, kinds, observeAdvisoryViewer } from "../lib/contentAdvisories";
 import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
@@ -166,6 +166,7 @@ let advisoryEditor: ReturnType<typeof advisoryPreferences>;
 let closeAdvisorySettings: (() => void) | undefined;
 let refreshSettingsSearch: ReturnType<typeof wireSettingsSearch>;
 let alertEditor: ReturnType<typeof episodeAlertSettings> = null;
+let posters: ReturnType<typeof playerPosterSetting>;
 let skipEditor: ReturnType<typeof autoSkipKindSetting> = null;
 let episodeEditor: EpisodeChoices | null = null;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
@@ -225,6 +226,7 @@ function checkAdvisorySettings() {
 }
 
 export function disposeSettingsHistory(): void {
+  posters = null;
   refreshSettingsSearch = undefined;
   closeAdvisorySettings?.();
   closeAdvisorySettings = advisoryEditor = undefined;
@@ -259,6 +261,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   if (advisoryEditor?.id !== active.id || advisoryEditor.binding !== active.nativeBinding) advisoryEditor = undefined;
   alertEditor = unavailable || active.kids ? null : episodeAlertSettings();
   if (alertEditor?.viewer.id !== active.id || alertEditor.viewer.binding !== active.nativeBinding) alertEditor = null;
+  posters = unavailable || active.kids ? null : playerPosterSetting();
   const skipViewer = unavailable || active.kids ? null : viewerLocal("auto-skip-kinds");
   skipEditor = skipViewer && skipViewer.id === active.id && skipViewer.binding === active.nativeBinding
     ? autoSkipKindSetting(skipViewer) : null;
@@ -579,9 +582,9 @@ function playbackSection(
         "Turn off to keep the manual Skip button for recaps.") : "") +
     stillWatchingRows(player.stillWatchingPrompt, player.stillWatchingAfterEpisodes) +
     row("Autoplay trailers", toggle("toggle-autoplay", autoplay && player.trailerAutoplayAllowed, false, "Autoplay trailers"),
-      "Allow featured previews on this browser. When connected, this also changes your account autoplay setting.") +
+      "Featured previews fill the screen after five seconds without input. Move or press a key to return. When connected, this also changes your account autoplay setting.") +
     row("Autoplay with sound", toggle("toggle-trailer-sound", player.trailerAutoplaySound, false, "Autoplay with sound"),
-      "Previews stay silent if the player is muted or your browser blocks sound.") +
+      "Sound starts only while the preview fills the screen. A muted player or browser restriction keeps it silent.") +
     row("Which trailer to play", segmented([
       { value: "any", label: "Any", on: player.trailerAutoplayOrder === "any" },
       { value: "oldest", label: "Oldest", on: player.trailerAutoplayOrder === "oldest" },
@@ -826,7 +829,9 @@ function streamsSection(s: Settings): string {
     row("Max file size", maxS) +
     row("Sort sources by", sort, "Each title starts in this order. A sort chosen on the title lasts for that visit.") +
     row("Compact source rows", toggle("toggle-compact-rows", s.compactLabels),
-      "Show each source's quality pills and size without the full release name.");
+      "Show each source's quality pills and size without the full release name.") +
+    row("Show source explanations", toggle("toggle-source-explanations", s.showSourceExplanations),
+      "Show ranking reasons and filter tips on this browser.");
   return group(
     "streams", "Streams",
     body,
@@ -879,6 +884,12 @@ function appearanceSection(accentID: string, background: string, textScale: numb
     row("Personal source badges", markControls(markEditor, badges ?? getSettings()),
       "Choose a detail for each symbol. Badges only label matching sources and leave playback and list order unchanged.") +
     row("Background", bg) +
+    (posters ? row("Player poster orientation", segmented([
+      { value: "auto", label: "Auto", on: posters.value === "auto" },
+      { value: "portrait", label: "Portrait", on: posters.value === "portrait" },
+      { value: "landscape", label: "Landscape", on: posters.value === "landscape" },
+    ], "player-posters", "posters", "Player poster orientation") + '<span role="status" data-poster-status></span>',
+    "Auto follows your synced poster style when available. Episodes always use wide thumbnails.") : "") +
     row("App text size", stepper("text-size", Math.round(textScale * 100), textScale <= TEXT_MIN + 0.001, textScale >= TEXT_MAX - 0.001, "text")) +
     row("Performance", perf, "Reduced trims animations for low-power devices");
   return group("appearance", "Appearance", body, "Accent, background, text size, and performance apply across the whole app instantly.");
@@ -1143,6 +1154,15 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
     case "set-accent":
       if (hit.node.hasAttribute("disabled") || checkTheme?.() === false) return true;
       return commit({ accentID: d.accent ?? "vortx" });
+    case "player-posters": {
+      if (!posters || !host?.contains(hit.node) || hit.node.closest("[hidden]") || document.hidden) return true;
+      const saved = posters.save(d.posters);
+      rerender();
+      const status = host.querySelector("[data-poster-status]");
+      if (status && !saved) status.textContent = "Couldn’t save. Check this profile and browser storage.";
+      host.querySelector<HTMLElement>('[data-action="player-posters"][aria-pressed="true"]')?.focus({ preventScroll: true });
+      return true;
+    }
     case "set-bg":
       if (hit.node.hasAttribute("disabled") || checkTheme?.() === false) return true;
       return commit({ background: d.bg === "oled" ? "oled" : "warm" });
@@ -1274,6 +1294,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ preferredAudioOnly: !getSettings().preferredAudioOnly });
     case "toggle-compact-rows":
       return commit({ compactLabels: !getSettings().compactLabels });
+    case "toggle-source-explanations":
+      return commit({ showSourceExplanations: !getSettings().showSourceExplanations });
     case "toggle-addon-order":
       return commit({ useAddonOrder: !getSettings().useAddonOrder });
     case "toggle-instant":

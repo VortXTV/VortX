@@ -6,8 +6,8 @@ import AppKit
 
 /// Hands a captured Stremio stream off to a third-party player (Infuse, VLC) via its documented
 /// URL scheme, for users who prefer an external player to the built-in libmpv one. Works on iOS
-/// (UIApplication) and macOS (NSWorkspace); tvOS does not compile this file (it cannot launch other
-/// apps and uses SourcesTV/ExternalPlayers.swift's own curated handoff instead).
+/// (UIApplication) and macOS (NSWorkspace); tvOS does not compile this file and uses its own curated
+/// handoff in SourcesTV/ExternalPlayers.swift.
 enum ExternalPlayer {
     static let localOnly = "This source needs the built-in player. Choose a shareable source to use another app."
     static let launchFailure = "The other player could not open. Check that it is installed. Playback stays in VortX."
@@ -35,12 +35,14 @@ enum ExternalPlayer {
     }
 
     /// A supported external player and how to deep-link a stream into it.
-    struct Target: Identifiable {
+    struct Target: Identifiable, Sendable {
         let id: String                      // stable key (also used if we ever persist a default)
         let name: String                    // display name in the chooser
         let icon: String                    // SF Symbol for the chooser row
         fileprivate let probe: URL          // scheme URL used for `canOpenURL`
-        fileprivate let make: (URL, PlaybackMeta?) -> URL? // builds the deep link for a given stream URL
+        fileprivate let make: (@Sendable (URL, PlaybackMeta?) -> URL?)? // nil for a mandatory async preflight
+        var isVidHub: Bool { id == VidHubHandoff.id }
+        var acceptsPublicSubtitles: Bool { id == "infuse" || isVidHub }
 
         /// Is the app installed? On iOS the scheme must be listed in `LSApplicationQueriesSchemes`;
         /// on macOS NSWorkspace resolves a handler for the scheme.
@@ -54,7 +56,7 @@ enum ExternalPlayer {
             #endif
         }
 
-        func deepLink(for stream: URL, metadata: PlaybackMeta? = nil) -> URL? { make(stream, metadata) }
+        func deepLink(for stream: URL, metadata: PlaybackMeta? = nil) -> URL? { make?(stream, metadata) }
     }
 
     /// Every supported target (installed or not). Order = chooser order. Built per-platform: the
@@ -67,6 +69,8 @@ enum ExternalPlayer {
                make: { stream, metadata in
                    InfuseDeepLink.playURL(stream: stream, metadata: metadata)
                }),
+        Target(id: VidHubHandoff.id, name: VidHubHandoff.name, icon: "play.tv",
+               probe: URL(string: "\(VidHubHandoff.scheme)://")!, make: nil),
         Target(id: "vlc", name: "VLC", icon: "play.tv.fill",
                probe: URL(string: "vlc-x-callback://")!,
                make: { stream, _ in
@@ -112,14 +116,15 @@ enum ExternalPlayer {
     /// Open `stream` in `target` and report the platform's actual asynchronous launch result. The
     /// completion is delivered on the main queue so callers can safely keep or dismiss the built-in
     /// player from it. Infuse starts at `startSeconds` (the saved resume point when nil) and reports its
-    /// stopping point back; `durationSeconds` is the runtime that position is saved against. `subtitle` goes
-    /// only to Infuse, the one player here whose documentation names a subtitle parameter.
+    /// stopping point back; `durationSeconds` is the runtime that position is saved against. VidHub accepts a
+    /// starting position and an explicitly shared public subtitle, without a return link.
     @MainActor static func open(
         _ target: Target,
         stream: URL,
         metadata: PlaybackMeta? = nil,
         startSeconds: Double? = nil,
         durationSeconds: Double? = nil,
+        source: CoreStream? = nil,
         subtitle: ExternalSubtitle? = nil,
         isCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
         completion: @escaping @MainActor @Sendable (Bool) -> Void
@@ -129,6 +134,12 @@ enum ExternalPlayer {
         }
         guard isCurrent(), target.isInstalled else {
             finish(false)
+            return
+        }
+        if target.isVidHub {
+            VidHubHandoff.open(stream, source: source, metadata: metadata, startSeconds: startSeconds,
+                               subtitle: subtitle, isCurrent: isCurrent, installed: { target.isInstalled },
+                               launch: { launch($0, finish: $1) }, completion: completion)
             return
         }
         if target.id == infuseID {
@@ -245,10 +256,13 @@ enum ExternalPlayer {
         metadata: PlaybackMeta? = nil,
         startSeconds: Double? = nil,
         durationSeconds: Double? = nil,
+        source: CoreStream? = nil,
+        isCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         guard !isTorrent, canRouteExternally(stream, isTorrent: isTorrent), let target = defaultTarget else { return }
+        guard !target.isVidHub || VidHubHandoff.canOffer(stream, source: source) else { return }
         open(target, stream: stream, metadata: metadata, startSeconds: startSeconds,
-             durationSeconds: durationSeconds, completion: completion)
+             durationSeconds: durationSeconds, source: source, isCurrent: isCurrent, completion: completion)
     }
 }

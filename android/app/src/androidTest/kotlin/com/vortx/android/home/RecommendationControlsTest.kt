@@ -71,27 +71,89 @@ class RecommendationControlsTest {
         compose.runOnIdle { assertNull(saved) }
     }
 
-    @Test fun remoteCanHideAndUndoTheFinalPlayerRecommendationWithoutOpeningOrPlayingIt() {
+    private fun player(
+        tv: Boolean,
+        title: MetaItem = movie,
+        onDismiss: () -> Unit = { fail("Drawer closed") },
+        onOpen: (MetaItem) -> Unit = { fail("Unexpected navigation") },
+    ) {
         compose.setContent {
             input = LocalInputModeManager.current
             VortXTheme {
-                val state = rememberRecommendationEdits(memory, owner, memory.revision.collectAsState().value)!!
+                val state = rememberRecommendationEdits(memory, owner, memory.revision.collectAsState().value)
+                    ?: return@VortXTheme
                 PlayerBrowseDrawer(
                     MetaDetail("current", MediaType.MOVIE, "Current movie"), PlayerBrowseIndex(emptyList(), null, 0),
-                    PlayerBrowseTitles(related = state.snapshot.related(listOf(movie)), loading = false),
-                    emptyMap(), null, true, true, Color.White, { true },
-                    { fail("Unexpected playback") }, { fail("Unexpected navigation") }, { fail("Drawer closed") },
+                    PlayerBrowseTitles(related = state.snapshot.related(listOf(title)), loading = false),
+                    emptyMap(), null, true, tv, Color.White, { true },
+                    { fail("Unexpected playback") }, onOpen, onDismiss,
                     recommendations = state,
                 )
             }
         }
+    }
+
+    @Test fun remoteCanHideAndUndoTheFinalPlayerRecommendationWithoutOpeningOrPlayingIt() {
+        player(tv = true)
         compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        compose.onNodeWithText("Not interested").assertDoesNotExist()
         compose.onNode(isDialog()).performKeyInput {
-            pressKey(Key.DirectionDown)
-            pressKey(Key.DirectionCenter)
+            keyDown(Key.ShiftLeft)
+            pressKey(Key.F10)
+            keyUp(Key.ShiftLeft)
         }
+        compose.onNodeWithText("Not interested").assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
         compose.onNodeWithText("Undo").assertIsDisplayed().performClick()
         compose.onNodeWithText("Moonrise").assertIsDisplayed()
+        compose.runOnIdle { assertNull(saved) }
+    }
+
+    @Test fun menuReturnsToThePreviousLevelWithoutActingOnTheFocusedRecommendation() {
+        var closed = 0
+        player(tv = true, onDismiss = { closed++ })
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        compose.onNode(isDialog()).performKeyInput { pressKey(Key.Menu) }
+        compose.onNodeWithText("Not interested").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(1, closed); assertNull(saved) }
+    }
+
+    @Test fun aShortPressStillOpensOnlyTheFocusedTitle() {
+        var opened: String? = null
+        val title = movie.copy(id = "tt123456")
+        player(tv = true, title = title) { opened = it.id }
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        compose.onNode(isDialog()).performKeyInput { pressKey(Key.DirectionCenter) }
+        compose.runOnIdle { assertEquals(title.id, opened); assertNull(saved) }
+    }
+
+    @Test fun anIneligibleTitleHasNoFeedbackActions() {
+        player(tv = false, title = movie.copy(serverTitleOnly = true))
+        compose.onNodeWithText(movie.name).assert(SemanticsMatcher.keyNotDefined(SemanticsActions.CustomActions))
+    }
+
+    @Test fun aHoldOpensOptionsAndNeverNavigatesOrHidesWithoutConfirmation() {
+        player(tv = true)
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        compose.onNode(isDialog()).performKeyInput {
+            keyDown(Key.DirectionCenter)
+            advanceEventTime(1500)
+            keyUp(Key.DirectionCenter)
+        }
+        compose.onNodeWithText("Not interested").assertIsDisplayed()
+        compose.runOnIdle { assertNull(saved); live.value = false }
+        compose.onNodeWithText("Not interested").assertDoesNotExist()
+    }
+
+    @Test fun playerTouchAndAccessibilityCanReachFeedbackWithoutAVisibleCardButton() {
+        player(tv = false)
+        val card = compose.onNodeWithText("Moonrise")
+        compose.onNodeWithText("Not interested").assertDoesNotExist()
+        card.performTouchInput { longClick() }
+        compose.onNodeWithText("Not interested").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Undo").performClick()
+        val actions = card.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        compose.runOnIdle { assertTrue(actions.single { it.label.contains("Not interested") }.action()) }
+        compose.onNodeWithText("Not interested").assertIsDisplayed()
         compose.runOnIdle { assertNull(saved) }
     }
 

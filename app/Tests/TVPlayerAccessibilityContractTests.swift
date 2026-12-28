@@ -31,7 +31,11 @@ let remoteHandling = section(
     to: "private var canEditSkip"
 ) ?? ""
 check.require(
-    remoteHandling.contains("case .sourceAudio:      openPanel(.sources, preferredAccessibilityID: \"sources.audio\")"),
+    remoteHandling.contains("case .menu:\n                stepBackPanel()")
+        && player.contains("invokingPanelRow = rows[optionRow].accessibilityID")
+        && player.contains("panelHistory.parent(of: panelKind, owner: panelOwner)")
+        && player.contains("openPanel(previous.page, preferredAccessibilityID: previous.row)")
+        && player.contains("accessibilityID: \"sources.audio\", label: \"Audio\""),
     "Back from source audio returns to Sources at the stable Audio parent"
 )
 check.require(
@@ -86,8 +90,11 @@ let opening = section(player, from: "private func openPanel(", to: "private func
 let closing = section(player, from: "private func closePanel()", to: "private func refreshTracks()") ?? ""
 let resolving = section(player, from: "private func resolveAndSwitchStream(", to: "private func resetRuntimeForIssuedSourceSwitch(") ?? ""
 check.require(
-    remoteHandling.contains("case .quality where loadFailed:")
-        && remoteHandling.contains("openPanel(.sources, preferredAccessibilityID: \"sources.quality\")")
+    remoteHandling.contains("stepBackPanel()")
+        && !remoteHandling.contains("case .quality where loadFailed:")
+        && opening.contains("panelHistory.show(kind, from: showOptions ? panelKind : nil, invoking: invokingPanelRow")
+        && opening.contains("$0.accessibilityID == identity && !$0.isHeader && $0.isEnabled")
+        && resolving.contains("panelHistory.claimSelection(from: panelBeforeClaim, to: panelOwner)")
         && opening.contains("if showOptions && panelKind != kind && cancelPanelSelection() { return }")
         && opening.contains("failedEpisodeResolutionTarget == nil && sourcePanel")
         && closing.contains("showOptions = false")
@@ -179,6 +186,21 @@ check.require(
 
 let problemHost = (try? String(contentsOf: root.appendingPathComponent(
     "app/SourcesShared/PlaybackProblemControls.swift"), encoding: .utf8)) ?? ""
+let touchPlayer = (try? String(contentsOf: root.appendingPathComponent(
+    "app/Sources/PlayerScreen.swift"), encoding: .utf8)) ?? ""
+let shortcut = section(player, from: "private var problemShortcutAvailable:", to: "private func handlePlaybackProblemPress") ?? ""
+check.require(
+    touchPlayer.contains("showEntry: false")
+        && touchPlayer.contains("Label(problemRecorder.problemTitle")
+        && touchPlayer.contains("Row(label: problemRecorder.problemTitle")
+        && shortcut.contains("problemControlsAvailable && problemRecorder.offersTVShortcut(")
+        && shortcut.contains("controlsHidden: controlsHidden || refinding")
+        && player.contains("showEntry: problemShortcutAvailable")
+        && player.contains("problemShortcutAvailable, canRecordPlaybackProblem() else { return false }")
+        && player.contains("guard problemControlsAvailable, problemShortcutAvailable || problemRecorder.phase != .idle")
+        && player.contains("OptionRow(accessibilityID: \"problem.open\""),
+    "ordinary loading has no recorder overlay or Down action; settings, failures and active recordings stay accessible"
+)
 check.require(
     player.contains("private var downOpensBackups: Bool { showingFailure && canChooseLiveAlternative }")
         && player.contains("if type == .downArrow && downOpensBackups { return false }")

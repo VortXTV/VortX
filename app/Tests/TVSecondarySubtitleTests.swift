@@ -91,6 +91,11 @@ struct TestOwner: Equatable {
         player.activeLoadToken = nil
         check(menu().isEmpty, "no live media")
         player.activeLoadToken = 1
+        let privateFile = MPVTrack(id: 5, type: "sub", title: "https://example.invalid/?token=private",
+                                   lang: "https://example.invalid/file", selected: false, isAddedSubtitle: true)
+        tracks([fr, privateFile])
+        check(!rows().last!.label.lowercased().contains("example.invalid"), "the second track hides file addresses")
+        tracks([en, fr, forced, unsupported])
         check(menu().first?.accessibilityID == "subtitles.secondary", "menu has a stable identity")
         menu().first?.action()
         check(state.panel == .secondarySubtitles, "Select opens the second track list")
@@ -187,9 +192,10 @@ struct TestOwner: Equatable {
         check(fixture.acceptedRetry(nil, pending: late).0 == late,
               "another retry before the track arrives cannot turn the pending language into Off")
         let tv = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
-        for text in ["case .secondarySubtitles: openPanel(.subtitles, preferredAccessibilityID: \"subtitles.secondary\")",
+        for text in ["accessibilityID: \"subtitles.secondary\"", "invokingPanelRow = rows[optionRow].accessibilityID",
+                     "openPanel(previous.page, preferredAccessibilityID: previous.row)",
                      "rows += secondarySubtitleRows(forMenu: true)", "return secondarySubtitleRows(forMenu: false)",
-                     "preferredAccessibilityID != \"subtitles.secondary\""] {
+                     "if kind == .subtitles, preferredAccessibilityID == nil"] {
             check(tv.contains(text), text)
         }
         let capture = tv.components(separatedBy: "private func captureSubtitleChoice()").last?

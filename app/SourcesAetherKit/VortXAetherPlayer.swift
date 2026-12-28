@@ -63,6 +63,7 @@ public final class VortXAetherPlayer {
     private var subtitleDelaySeconds = 0.0
     /// Invalidates next-turn inventory notifications when their session retires.
     private var observationGeneration = 0
+    private var pendingTrackGeneration: Int?
     private var isStopping = false
     /// A snapshot paired with onTime, never inferred from a falling seek level.
     public private(set) var positionIsSettled = false
@@ -322,20 +323,20 @@ public final class VortXAetherPlayer {
               engine.subtitleTracks.contains(where: { $0.id == id }) else { return }
         secondarySelectionID = id
         engine.selectSecondarySubtitleTrack(index: id)
-        onTracksChanged?()
+        scheduleTracksChanged()
     }
     public func removeExternalSubtitleTrack(id: Int) {
         engine.removeExternalSubtitleTrack(id: id)
         if secondarySelectionID == id { secondarySelectionID = nil }
         updateSubtitle(at: engine.sourceTime)
-        onTracksChanged?()
+        scheduleTracksChanged()
     }
     public func clearSecondarySubtitle() {
         secondarySelectionID = nil
         secondaryCues = []
         engine.clearSecondarySubtitle()
         updateSubtitle(at: engine.sourceTime)
-        onTracksChanged?()
+        scheduleTracksChanged()
     }
     public func selectLocalSubtitle(url: URL, title: String, lang: String, secondary: Bool,
         permitsPreparation: @MainActor () -> Bool, permitsCommit: @MainActor () -> Bool, committedTrack: @MainActor (Int) -> Void, finishedCommit: @MainActor () -> Void) async throws {
@@ -349,7 +350,7 @@ public final class VortXAetherPlayer {
         let track = try engine.commitExternalSubtitle(prepared, secondary: secondary)
         if secondary { secondarySelectionID = track.id }
         committedTrack(track.id)
-        onTracksChanged?()
+        scheduleTracksChanged()
     }
     public func clearSubtitle() {
         engine.clearSubtitle()
@@ -484,13 +485,14 @@ public final class VortXAetherPlayer {
             scheduleTimePublication()
         }.store(in: &subscriptions)
         Publishers.Merge4(engine.$audioTracks.map { _ in () }, engine.$subtitleTracks.map { _ in () },
-                          engine.$activeAudioTrackIndex.map { _ in () }, engine.$activeSubtitleTrackIndex.map { _ in () })
+                          engine.$activeAudioTrackIndex.removeDuplicates().map { _ in () },
+                          engine.$activeSubtitleTrackIndex.removeDuplicates().map { _ in () })
             .sink { [weak self] in self?.scheduleTracksChanged() }
             .store(in: &subscriptions)
         engine.$mediaChapters.removeDuplicates().sink { [weak self] _ in
             self?.scheduleTracksChanged()
         }.store(in: &subscriptions)
-        engine.$isSecondarySubtitleActive.sink { [weak self] _ in
+        engine.$isSecondarySubtitleActive.removeDuplicates().sink { [weak self] _ in
             self?.scheduleTracksChanged()
         }.store(in: &subscriptions)
         engine.$secondarySubtitleCues.sink { [weak self] cues in
@@ -588,12 +590,14 @@ public final class VortXAetherPlayer {
     }
 
     private func scheduleTracksChanged() {
-        // @Published emits in willSet. Read after storage changes, but only for
-        // the session that scheduled the read; stop's reset publishes no inventory.
-        guard !isStopping else { return }
+        // @Published emits in willSet. Read one complete snapshot after the current
+        // burst of changes. A retired task must never consume a later load's slot.
         let generation = observationGeneration
+        guard !isStopping, pendingTrackGeneration != generation else { return }
+        pendingTrackGeneration = generation
         Task { @MainActor [weak self] in
             guard let self, generation == observationGeneration, !isStopping else { return }
+            pendingTrackGeneration = nil
             onTracksChanged?()
         }
     }
@@ -636,11 +640,15 @@ public final class VortXAetherPlayer {
         let secondary = secondaryCues.filter { $0.startTime <= time && time < $0.endTime }
         func text(_ active: [SubtitleCue]) -> String? {
             let lines = active.compactMap { cue -> String? in
+                let raw: String
                 switch cue.body {
-                case .text(let text): return text
-                case .richText(let runs): return runs.map(\.text).joined()
+                case .text(let text): raw = text
+                case .richText(let runs): raw = runs.map(\.text).joined()
                 case .image: return nil
                 }
+                // Flatten only the text destined for the two plain labels. Keep styled images intact.
+                let line = PlainCaptionText.display(raw)
+                return line.isEmpty ? nil : line
             }
             return lines.isEmpty ? nil : lines.joined(separator: "\n")
         }

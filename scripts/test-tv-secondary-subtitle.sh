@@ -20,6 +20,7 @@ tv=app/SourcesTV/TVPlayerView.swift
     echo '    }'
     echo '}'
 } > "$work/Rows.swift"
-swiftc -swift-version 6 app/Sources/Player/MPVTrack.swift app/Tests/TVSecondarySubtitleTests.swift \
+swiftc -swift-version 6 app/Sources/Player/MPVTrack.swift app/Sources/Player/AudioLanguagePolicy.swift \
+    app/SourcesShared/SourcePresentationPolicy.swift app/Sources/Player/CaptionMenu.swift app/Tests/TVSecondarySubtitleTests.swift \
     "$work/Rows.swift" -o "$work/test"
 "$work/test" "$tv"

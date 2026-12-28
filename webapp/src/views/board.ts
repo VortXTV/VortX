@@ -4,12 +4,13 @@ import { catalogRefs, catalogPages, supportsResource, type CatalogRef } from "..
 import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { isSchedule } from "../lib/series";
+import { trailerTitle } from "../lib/trailer";
 import { icon } from "../lib/icons";
 import { type CWEntry, hiddenRailCount, isRailHidden, libraryText, retirePosterSaves, savedPosterItems } from "../lib/store";
 import { catalogLayout } from "./catalogLayout";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { openHomeChoices } from "../lib/homeChoices";
-import { bindHomeWatch } from "./homeWatch";
+import { bindHomeWatch, type ResumeVisit } from "./homeWatch";
 import { bindHomeReleases } from "./homeReleases";
 import { isBingeCat } from "../lib/homeLayout";
 import { dashboardShell } from "./catalogDashboard";
@@ -130,7 +131,7 @@ export function updatePageAction(wrap: HTMLElement, html: string, grid: HTMLElem
 /** Each rail owns a cursor and an independent retry. Only a viewer action requests a later page. */
 export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonOrder> & {
   layout?: ReturnType<typeof catalogLayout>;
-} = addonOrder(addons, "catalog", "home")): Promise<void> {
+} = addonOrder(addons, "catalog", "home"), resume?: (visit: ResumeVisit) => void): Promise<void> {
   const generation = ++boardGeneration;
   releaseBoard?.();
   const refs = homeCatalogs(order.addons, !!order.layout);
@@ -166,7 +167,7 @@ export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonO
     board.refreshWatch();
     releases?.refresh();
     layout?.refreshPreview();
-  });
+  }, resume);
   const board = personaliseBoard(metadata, refs, readable, posterCard, pool => mountFeatured(pool, readable, () => order.bound),
     retire, viewer, watch);
   // Retire this board's queued and active rails immediately. Detail may still share its metadata.
@@ -328,7 +329,7 @@ function featuredHero(item: MetaItem): string {
       ${title}
       ${featuredMeta(item)}
       <div class="featured-actions">
-        <a class="btn-primary" href="${escapeHtml(href)}">${icon("play")}<span>Play</span></a>
+        <a class="btn-primary" href="${escapeHtml(href)}" title="${name}"${trailerTitle(item) ? " data-trailer-title" : ""}>${icon("play")}<span>Play</span></a>
       </div>
       ${synopsis}
     </div>`;
@@ -358,6 +359,7 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
   if (!pool.length) { host.innerHTML = ""; host.hidden = true; return; }
   let index = 0;
   host.hidden = false;
+  bindPosterOwner(host, current);
   const show = () => {
     host.innerHTML = featuredHero(pool[index]);
     return previewFeatured(host, pool[index], () => current() && canPreview());
@@ -374,6 +376,7 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
   let retired = false;
   const available = () => !retired && !document.hidden && !host.hidden &&
     document.getElementById("featured") === host && !host.contains?.(document.activeElement) &&
+    !document.getElementById("card-menu") && !document.getElementById("card-trailer-status") &&
     !document.getElementById("discover-preview") && document.getElementById("player")?.getAttribute("aria-hidden") !== "false";
   const paint = (step: number) => {
     stopPreview();
@@ -398,14 +401,14 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
         releaseFeatured = undefined;
         return;
       }
-      if (motion.matches || !available() || !current() || host.classList.contains("preview-audible")) return;
+      if (motion.matches || !available() || !current() || host.classList.contains("preview-playing")) return;
       host.classList.add("is-swapping");
       fade = window.setTimeout(() => {
         if (mine !== revision) return;
         fade = undefined;
         host.classList.remove("is-swapping");
         // Focus may have entered Play while the old title was fading out.
-        if (!motion.matches && available() && current() && !host.classList.contains("preview-audible")) paint(1);
+        if (!motion.matches && available() && current() && !host.classList.contains("preview-playing")) paint(1);
       }, HERO_FADE_MS);
     }, HERO_ROTATE_MS);
   };
@@ -542,7 +545,7 @@ export function initSavedPosters(): void {
 /** A single poster card linking to the detail route (an anchor, so it is keyboard-focusable). When a
  *  `progress` fraction (0..1) is given, a thin watched-progress track is drawn under the art (used by
  *  the Continue Watching rail); omitted everywhere else, so other grids are unchanged. */
-export function posterCard(item: MetaItem, progress?: number, current = false, watched = false): string {
+export function posterCard(item: MetaItem, progress?: number, current = false, watched = false, resume = false): string {
   const name = escapeHtml(item.name ?? "");
   const art = httpUrl(item.poster);
   const movie = item.type === "movie" && !isSchedule(item) ? " data-focus-movie" : "";
@@ -555,7 +558,7 @@ export function posterCard(item: MetaItem, progress?: number, current = false, w
       ? `<span class="cw-progress" aria-hidden="true"><span style="width:${Math.min(100, Math.round(progress * 100))}%"></span></span>`
       : "";
   return `
-    <a class="poster" role="listitem"${movie}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" title="${name}">
+    <a class="poster" ${resume ? `aria-label="Resume ${name}"` : 'role="listitem"'}${movie}${trailerTitle(item) ? " data-trailer-title" : ""}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" title="${name}">
       ${inner}${bar}
       <span class="poster-saved" role="img" aria-label="Saved in Library"${savedHrefs.has(href) ? "" : " hidden"}>${icon("bookmarkFill")}</span>
       <span class="poster-name">${watched ? '<span role="img" aria-label="Watched">✓</span> ' : ""}${name}</span>
@@ -565,7 +568,9 @@ export function posterCard(item: MetaItem, progress?: number, current = false, w
 /** A poster card wrapped with a remove (×) control, for the Continue Watching + Library rails. The button
  *  is a SIBLING of the card anchor (not nested) so clicking it removes rather than navigating. */
 export function removableCard(item: MetaItem, kind: "cw" | "lib" | "watchlist", label: string, progress?: number): string {
-  return `<div class="card-wrap">${posterCard(item, progress)}<button class="card-remove" type="button" data-action="remove-saved" data-id="${escapeHtml(item.id)}" data-type="${escapeHtml(item.type ?? "")}" data-kind="${kind}" aria-label="${escapeHtml(label)}">×</button></div>`;
+  const resume = kind === "cw" && (item.type === "movie" || item.type === "series");
+  const details = resume ? `<a class="card-details" href="${escapeHtml(hashFor({ name: "detail", type: item.type, id: item.id }))}" aria-label="Details for ${escapeHtml(item.name ?? "")}">Details</a>` : "";
+  return `<div class="card-wrap"${resume ? ' role="listitem"' : ""}>${posterCard(item, progress, false, false, resume)}${details}<button class="card-remove" type="button" data-action="remove-saved" data-id="${escapeHtml(item.id)}" data-type="${escapeHtml(item.type ?? "")}" data-kind="${kind}" aria-label="${escapeHtml(label)}">×</button></div>`;
 }
 
 const RAIL_TYPE_LABEL: Record<string, string> = { movie: "Movies", series: "Series", channel: "Channels", tv: "TV" };

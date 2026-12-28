@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.animation.AnticipateInterpolator
 import androidx.activity.ComponentActivity
@@ -21,6 +22,7 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.deeplink.ActivityDeepLinkDelivery
 import com.vortx.android.player.PlayerPipBridge
+import com.vortx.android.trailer.PreviewWake
 import com.vortx.android.ui.components.AccountStartupLoading
 import com.vortx.android.ui.VortXApp
 import com.vortx.android.ui.prefs.AppLanguage
@@ -35,6 +37,12 @@ import java.util.Locale
 /// (engine double-init / event-listener orphaning safety across Activity recreation).
 class MainActivity : ComponentActivity() {
     internal val previewInput = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    internal val previewWake = PreviewWake()
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        previewWake.consume(event.keyCode, event.downTime, event.action == KeyEvent.ACTION_DOWN) ||
+            super.dispatchKeyEvent(event)
 
     override fun onUserInteraction() {
         super.onUserInteraction()

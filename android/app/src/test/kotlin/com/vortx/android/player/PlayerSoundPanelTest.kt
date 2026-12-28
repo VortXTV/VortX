@@ -161,7 +161,7 @@ class PlayerSoundPanelTest {
         }
         assertTrue("engine.setSessionAudioPreset(preset)" in preset)
         val chrome = File(root, "player/PlayerChrome.kt").readText()
-        assertTrue("openSheet = ControlSheet.AUDIO_SETTINGS" in chrome)
+        assertTrue("opens = ControlSheet.AUDIO_SETTINGS" in chrome)
         assertTrue("Audio sync isn't available on the Dolby Vision player" !in chrome)
         assertTrue("Audio delay is unavailable on Media3" in chrome)
         val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()

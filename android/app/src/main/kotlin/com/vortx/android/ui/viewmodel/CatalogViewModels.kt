@@ -50,6 +50,7 @@ import com.vortx.android.home.ContinueWatchingPermit
 import com.vortx.android.home.SimklContinueWatchingModel
 import com.vortx.android.home.continueWatchingOwnerIsKnown
 import com.vortx.android.home.matchesContinueWatchingResume
+import com.vortx.android.home.matchesContinueWatchingTarget
 import com.vortx.android.home.withSelectedContinueWatchingRail
 import com.vortx.android.home.ContinueWatchingRefreshJob
 import com.vortx.android.home.boundContinueWatching
@@ -812,15 +813,15 @@ class HomeViewModel internal constructor(
     internal fun localContinueWatchingResume(item: MetaItem, renderedDownloadId: String? = null): MetaItem? {
         val ownerToken = com.vortx.android.player.PlaybackOwnerEpoch.capture() ?: return null
         val original = currentContinueWatchingPermit()
-        val admission = com.vortx.android.home.ContinueWatchingAdmission(ownerToken, renderedDownloadId) {
-            val row = (_state.value as? UiState.Success)?.data?.firstOrNull {
-                it.id == HomeRail.CONTINUE_CATALOG_ID && !it.readOnly
-            }
+        fun row() = (_state.value as? UiState.Success)?.data?.firstOrNull {
+            it.id == HomeRail.CONTINUE_CATALOG_ID && !it.readOnly
+        }?.items?.singleOrNull { it.matchesContinueWatchingTarget(item) }
+        val admission = com.vortx.android.home.ContinueWatchingAdmission(ownerToken, renderedDownloadId,
+            acceptsPosition = { row()?.matchesContinueWatchingResume(item) == true }) {
             original.selection.source == ContinueWatchingSource.LOCAL &&
-                original == currentContinueWatchingPermit() && isContinueWatchingTapCurrent(item) &&
-                row?.items?.any { it.matchesContinueWatchingResume(item) } == true
+                original == currentContinueWatchingPermit() && isContinueWatchingTapCurrent(item) && row() != null
         }
-        return item.copy(continueWatchingAdmission = admission).takeIf { admission.isCurrent() }
+        return item.copy(continueWatchingAdmission = admission).takeIf { admission.canStart() }
     }
 
     /** Explicit Home choice: use loaded rows only, then re-admit that one title at the native boundary.
@@ -1673,12 +1674,13 @@ class LibraryLandingViewModel(private val repo: CatalogRepository) : ViewModel()
     internal fun localContinueWatchingResume(owner: ContinueWatchingOwner, item: MetaItem): MetaItem? {
         val ownerToken = com.vortx.android.player.PlaybackOwnerEpoch.capture() ?: return null
         if (!continueWatchingOwnerIsKnown(owner, owner.profileId)) return null
-        val admission = com.vortx.android.home.ContinueWatchingAdmission(downloadedResumeOwner = ownerToken) {
-            val current = (_state.value as? UiState.Success)?.data
-            current != null && current.owner == owner && repo.continueWatchingOwner() == owner &&
-                current.continueWatching.any { it.matchesContinueWatchingResume(item) }
+        fun row() = (_state.value as? UiState.Success)?.data?.takeIf { it.owner == owner }
+            ?.continueWatching?.singleOrNull { it.matchesContinueWatchingTarget(item) }
+        val admission = com.vortx.android.home.ContinueWatchingAdmission(downloadedResumeOwner = ownerToken,
+            acceptsPosition = { row()?.matchesContinueWatchingResume(item) == true }) {
+            repo.continueWatchingOwner() == owner && row() != null
         }
-        return item.copy(continueWatchingAdmission = admission).takeIf { admission.isCurrent() }
+        return item.copy(continueWatchingAdmission = admission).takeIf { admission.canStart() }
     }
 
     /** Keep the Library-local Continue Watching rail's long-press removal functional without creating Home. */
@@ -1921,8 +1923,9 @@ class SearchViewModel(
             if (request.text.trim() == term.trim()) submitQuery()
             else _request.value = request.copy(text = term, debounce = false)
         }
+        fun acceptsResult() = active() && displayed.query == _request.value.text
         fun open(): Boolean {
-            if (!active() || displayed.query != _request.value.text) return false
+            if (!acceptsResult()) return false
             recordHistory()
             return active()
         }

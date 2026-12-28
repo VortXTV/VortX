@@ -476,6 +476,8 @@ private struct XperienceCatalogPage: View {
                                 .padding(Theme.Space.md).frame(maxWidth: .infinity, minHeight: 150, alignment: .leading)
                             }
                             .buttonStyle(RowFocusStyle()).accessibilityLabel(item.name)
+                            .posterTitleMenu(type: item.type, id: item.id, title: item.name)
+                            .posterTrailerWhile { model.accepts(routeGeneration) && activeSelection == selection }
                         }
                     }
                     if more {

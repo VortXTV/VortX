@@ -22,7 +22,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
@@ -80,6 +79,7 @@ internal fun PlayerControlEditor(
     tv: Boolean,
     store: PlayerControlStore,
     available: (PlayerShortcut) -> Boolean = { true },
+    onBack: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val mounted = remember { store }
@@ -87,7 +87,7 @@ internal fun PlayerControlEditor(
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = onBack ?: onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val colors = VortXTheme.colors
         val title = stringResource(R.string.player_controls_edit)
         val layout by store.layout.collectAsState()
@@ -113,12 +113,7 @@ internal fun PlayerControlEditor(
             modifier = Modifier.padding(12.dp).widthIn(max = 560.dp).fillMaxWidth().heightIn(max = 660.dp)
                 .vortxPlayerPanel(VortXShapes.card).padding(12.dp)
                 .semantics { paneTitle = title }
-                .onPreviewKeyEvent {
-                    if (it.key != Key.Escape) false else {
-                        if (it.type == KeyEventType.KeyUp) onDismiss()
-                        true
-                    }
-                },
+                .playerSheetBackKeys(mounted, onBack ?: onDismiss),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val summary = toolbar.map { stringResource(it.label(tv)) } + stringResource(R.string.player_controls_more)

@@ -1,7 +1,7 @@
 import Foundation
 
 @main enum PlayerBrowsePolicyTests {
-    static func main() {
+    @MainActor static func main() async {
         typealias Policy = PlayerBrowsePolicy
         let now = Date(timeIntervalSince1970: 1000)
         func episode(_ s: Int, _ n: Int, _ date: Date? = nil) -> Policy.Episode {
@@ -53,15 +53,27 @@ import Foundation
         precondition(movie.move(horizontal: 0, vertical: 0, counts: [(.collection, 0), (.related, 3)]))
         precondition(movie.focus == .init(row: .related, index: 0))
         precondition(!movie.move(horizontal: 0, vertical: -1, counts: [(.related, 3)]))
-        // Each More like this card has a remote action directly below it. Vertical movement
-        // must keep the target column, and the action must never be a playback cell.
-        let withFeedback: [(Policy.Row, Int)] = [(.related, 3), (.feedback, 3)]
-        precondition(movie.move(horizontal: 1, vertical: 0, counts: withFeedback))
-        precondition(movie.move(horizontal: 0, vertical: 1, counts: withFeedback))
-        precondition(movie.focus == .init(row: .feedback, index: 1))
-        precondition(movie.move(horizontal: 1, vertical: 0, counts: withFeedback))
-        precondition(movie.move(horizontal: 0, vertical: -1, counts: withFeedback))
-        precondition(movie.focus == .init(row: .related, index: 2))
+        // Feedback is a context action. There is no second stop under each recommendation.
+        let movies: [(Policy.Row, Int)] = [(.collection, 12), (.related, 3)]
+        precondition(movie.move(horizontal: 1, vertical: 0, counts: movies))
+        precondition(movie.move(horizontal: 0, vertical: 1, counts: movies))
+        precondition(movie.focus == .init(row: .related, index: 1))
+        movie.focus(.init(row: .collection, index: 7))
+        precondition(movie.move(horizontal: 0, vertical: 1, counts: movies))
+        precondition(movie.focus == .init(row: .related, index: 1))
+        precondition(movie.move(horizontal: 0, vertical: -1, counts: movies))
+        precondition(movie.focus == .init(row: .collection, index: 7))
+        var press = Policy.RecommendationPress()
+        press.begin("first")
+        precondition(press.finish(current: "first", held: true) == .menu)
+        precondition(press.finish(current: "first", held: false) == nil)
+        press.begin("first")
+        precondition(press.finish(current: "changed", held: true) == nil)
+        press.begin("second")
+        press.cancel()
+        precondition(press.finish(current: "second", held: false) == nil)
+        press.begin("second")
+        precondition(press.finish(current: "second", held: false) == .open)
         let partial = Policy(ordered: Array(items.prefix(2)), current: "1:2", watched: [], protect: true, now: now)
         let updated = Policy(ordered: Policy.enriched(items, refreshed: items, launch: partial.episodes),
                              current: "1:2", watched: [], protect: true, now: now)
@@ -80,6 +92,16 @@ import Foundation
         precondition(remote.move(horizontal: 0, vertical: 1, counts: [(.episodes, 2), (.seasons, 1)]))
         precondition(refreshed.restoreRemoteSelection(from: remote))
         precondition(refreshed.focus == .init(row: .seasons, index: 1))
+        var browsing = menu
+        browsing.jump(to: 3, focusEpisode: false)
+        var touchRefresh = Policy(ordered: inserted, current: "1:2", watched: [], protect: true, now: now)
+        precondition(touchRefresh.restoreRemoteSelection(from: browsing))
+        precondition(touchRefresh.focus == nil && touchRefresh.episodeStart == 5 && touchRefresh.activeSeason == 3)
+        precondition(touchRefresh.concealed(5))
+        browsing.focus(.init(row: .episodes, index: 3))
+        browsing.focus(nil)
+        precondition(touchRefresh.restoreRemoteSelection(from: browsing))
+        precondition(touchRefresh.focus == nil && touchRefresh.episodeStart == 4 && touchRefresh.concealed(4))
         var removed = Policy(ordered: [episode(2, 1)], current: "2:1", watched: [], protect: true, now: now)
         precondition(!removed.restoreRemoteSelection(from: remote))
         let dated = Policy.enriched(items, refreshed: items, launch: [episode(2, 1, now.addingTimeInterval(60))])
@@ -132,6 +154,53 @@ import Foundation
         precondition(Policy.teaser("One two three four five  ") == "One two three four five")
         precondition(Policy.teaser(nil).isEmpty && Policy.teaser("  \n").isEmpty)
         precondition(Policy.teaser(String(repeating: "猫", count: 100)).count == 57)
+        let glass = Policy.Appearance(reduceMotion: false, opaque: false)
+        precondition(glass.tintOpacity == 0.25 && glass.enter > glass.exit && glass.exit > 0)
+        precondition(glass.focus > 0 && glass.scroll > glass.focus)
+        let reduced = Policy.Appearance(reduceMotion: true, opaque: true)
+        precondition(reduced.tintOpacity == 1 && reduced.enter == 0 && reduced.exit == 0)
+        precondition(reduced.focus == 0 && reduced.scroll == 0)
+        for row in [Policy.Row.episodes, .seasons, .collection, .related] {
+            for landscape in [true, false] {
+                let layout = Policy.Layout(row: row, landscapeCards: landscape, remote: false)
+                precondition(layout.landscape == (row == .episodes || landscape))
+                precondition(layout.height == layout.width * (layout.landscape ? 9.0 / 16 : 1.5))
+                precondition(Policy.Layout(row: row, landscapeCards: landscape, remote: true).width > layout.width)
+            }
+        }
+        let poster = "https://images.invalid/poster"
+        let still = "https://images.invalid/still"
+        let backdrop = "https://images.invalid/landscape"
+        let show = [Policy.Episode(id: "one", season: 1, number: 1, thumbnail: still, overview: nil, released: nil),
+                    Policy.Episode(id: "two", season: 2, number: 1, thumbnail: "https://images.invalid/secret", overview: nil, released: nil)]
+        var series = Policy(ordered: show, current: "one", watched: [], protect: true, now: now)
+        let season = Policy.Cell(row: .seasons, index: 1)
+        let next = Policy.Cell(row: .episodes, index: 1)
+        precondition(series.still(for: .init(row: .seasons, index: 0)) == still)
+        precondition(series.still(for: season) == nil && series.still(for: next) == nil)
+        series.focus(next)
+        precondition(series.still(for: next) == show[1].thumbnail && series.still(for: season) == nil)
+        series.focus(nil)
+        precondition(series.still(for: next) == nil)
+        let wide = Policy.Artwork(landscape: true, still: nil, id: "tmdb:25", type: "movie", posters: [poster])
+        var requests = [String]()
+        let art = await wide.load(backdrop: { id, type in
+            precondition(id == "tmdb:25" && type == "movie")
+            return backdrop
+        }, image: { requests.append($0); return $0 })
+        precondition(art == backdrop && requests == [backdrop])
+        let missing = await wide.load(backdrop: { _, _ in backdrop }, image: { $0 == backdrop ? nil : $0 })
+        precondition(missing == poster)
+        let tall = Policy.Artwork(landscape: false, still: still, id: "tmdb:25", type: "movie", posters: [poster])
+        let portrait = await tall.load(backdrop: { _, _ in preconditionFailure() }, image: { $0 })
+        precondition(portrait == poster)
+        let invalid = Policy.Artwork(landscape: true, still: nil, id: "private", type: "series", posters: ["file:///poster"])
+        let denied: String? = await invalid.load(backdrop: { _, _ in preconditionFailure() }, image: { _ in preconditionFailure() })
+        precondition(denied == nil)
+        let seen = Policy.Artwork(landscape: true, still: still, id: "tt1234567", type: "series", posters: [poster])
+        let frame = await seen.load(backdrop: { _, _ in preconditionFailure() }, image: { $0 })
+        precondition(frame == still)
+        print("PASS profile layouts, tint, reduced effects, artwork fallback, spoiler-safe stills and remote holds")
         print("PASS player focus, re-concealment, release dates, season jumps, single films and five-word previews")
     }
 }

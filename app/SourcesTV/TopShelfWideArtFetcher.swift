@@ -1,12 +1,13 @@
 import CoreGraphics
+import CoreText
 import Foundation
 import ImageIO
 
 /// Downloads one wide image for the Apple TV Top Shelf spotlight, checks it, and writes it as a JPEG to the
 /// temporary file the writer names, for the writer to commit.
 ///
-/// What it guarantees about a file it writes: the response came over https, through at most three https
-/// redirects; it was a 2xx image of at most `maxSourceBytes`; its pixel size, read from the image header with
+/// A download came over https through at most three secure redirects. Its 2xx response was an image of at
+/// most `maxSourceBytes`; its pixel size, read from the image header with
 /// the orientation applied, passed the plan's rule for wide art (`TopShelfPlan.wideFetchEnd`); and the file
 /// holds one fresh JPEG encode, no wider than `maxPixelWidth`, with no orientation left to apply, that fits the
 /// stored-image cap `commitWideArtwork` checks. The system therefore never decodes a downloaded byte itself.
@@ -219,10 +220,10 @@ enum TopShelfWideArtFetcher {
 
     private static let maxLogoBytes = 1024 * 1024
 
-    /// An optional clear logo is composited in the app, on the same serial queue as the backdrop.
-    /// Never stretch a poster or a missing-art placeholder over a landscape frame.
-    private static func brandedImage(_ backdrop: CGImage, logo data: Data?) -> CGImage? {
-        guard let data, data.count <= maxLogoBytes, let source = inspected(data),
+    /// Keep the source limits independent of the backdrop. Reject opaque placeholders and marks
+    /// with no usable ink, then fit the visible logo rather than the surrounding transparent canvas.
+    private static func clearLogo(_ data: Data, ticket: DecodeTicket?) -> CGImage? {
+        guard data.count <= maxLogoBytes, let source = inspected(data),
               source.width >= 64, source.height >= 16, source.width > source.height,
               source.width <= 4_194_304 / source.height else { return nil }
         let options = [
@@ -232,42 +233,134 @@ enum TopShelfWideArtFetcher {
             kCGImageSourceThumbnailMaxPixelSize: min(1200, source.width),
         ] as [CFString: Any] as CFDictionary
         guard let logo = CGImageSourceCreateThumbnailAtIndex(source.source, 0, options),
-              hasClearBackground(logo),
+              let sample = CGContext(data: nil, width: logo.width, height: logo.height, bitsPerComponent: 8,
+                                     bytesPerRow: logo.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
+                                         CGImageAlphaInfo.premultipliedLast.rawValue),
+              let rgba = sample.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: logo.width, height: logo.height)
+        sample.draw(logo, in: bounds)
+        var left = logo.width, right = 0, top = logo.height, bottom = 0
+        var clear = 0, solid = 0, dark = 0
+        for y in 0..<logo.height {
+            if y % 64 == 0 && ticket?.isCancelled == true { return nil }
+            for x in 0..<logo.width {
+                let i = (y * logo.width + x) * 4
+                let alpha = rgba[i + 3]
+                if alpha < 32 { clear += 1; continue }
+                left = min(left, x)
+                right = max(right, x)
+                top = min(top, y)
+                bottom = max(bottom, y)
+                if alpha > 128 {
+                    solid += 1
+                    if max(rgba[i], rgba[i + 1], rgba[i + 2]) < alpha / 3 { dark += 1 }
+                }
+            }
+        }
+        guard clear >= logo.width * logo.height / 100, solid >= 32, right - left >= 15, bottom - top >= 5 else {
+            return nil
+        }
+        // A nearly black monochrome wordmark needs its light variant against the dark scrim.
+        if dark * 10 >= solid * 9 {
+            sample.setBlendMode(.sourceAtop)
+            sample.setFillColor(gray: 1, alpha: 1)
+            sample.fill(bounds)
+        }
+        return sample.makeImage()?.cropping(to: CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1))
+    }
+
+    /// Shape the entire paragraph together, so fallback fonts, joined emoji and bidirectional runs
+    /// survive wrapping. Fit actual ink (including accents and descenders) to the space above the rail.
+    private static func drawTitle(_ title: String, in rect: CGRect, context: CGContext) -> Bool {
+        let bounded = String(title.unicodeScalars.prefix(TopShelfSnapshot.maxOverflowTitleScalars))
+        let text = bounded.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let size = rect.height * 0.55
+        guard !text.isEmpty, let system = CTFontCreateUIFontForLanguage(.system, size, nil) else { return false }
+        let traits = [kCTFontWeightTrait: 0.3] as CFDictionary
+        let semibold = CTFontDescriptorCreateWithAttributes([kCTFontTraitsAttribute: traits] as CFDictionary)
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateCopyWithAttributes(system, size, nil, semibold),
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 1, alpha: 1),
+        ]
+        let paragraph = NSAttributedString(string: text, attributes: attributes)
+        let typesetter = CTTypesetterCreateWithAttributedString(paragraph)
+        let whole = CTTypesetterCreateLine(typesetter, CFRange(location: 0, length: paragraph.length))
+        let advance = CTLineGetTypographicBounds(whole, nil, nil, nil)
+        let rtl = CTLineGetOffsetForStringIndex(whole, 0, nil) > CTLineGetOffsetForStringIndex(whole, paragraph.length, nil)
+        let limit = rect.width * 2.5
+        for count in 1...3 {
+            // Prefer a single line. Longer titles wrap near even widths before shrinking further.
+            let measure = min(limit, max(rect.width, advance / CGFloat(count) * 1.15))
+            var lines: [(line: CTLine, ink: CGRect)] = []
+            var start = 0
+            while start < paragraph.length && lines.count < count {
+                let last = lines.count == count - 1
+                let length = last ? paragraph.length - start : CTTypesetterSuggestLineBreak(typesetter, start, measure)
+                guard length > 0 else { return false }
+                var line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: length))
+                if last && count == 3 && CTLineGetTypographicBounds(line, nil, nil, nil) > limit {
+                    let dots = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
+                    guard let cut = CTLineCreateTruncatedLine(line, limit, .end, dots) else { return false }
+                    line = cut
+                }
+                let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+                guard !ink.isEmpty else { return false }
+                lines.append((line, ink))
+                start += length
+            }
+            let gap = size * 0.13
+            let height = lines.reduce(-gap) { $0 + $1.ink.height + gap }
+            let width = lines.map(\.ink.width).max() ?? 0
+            let scale = min(1, rect.width / width, rect.height / height)
+            if (count == 1 && scale < 0.68) || (count == 2 && scale < 0.51) { continue }
+            context.translateBy(x: rect.minX, y: rect.minY)
+            context.scaleBy(x: scale, y: scale)
+            context.textMatrix = .identity
+            var y = height
+            for (line, ink) in lines {
+                let x = rtl ? width - ink.width : 0
+                context.textPosition = CGPoint(x: x - ink.minX, y: y - ink.maxY)
+                CTLineDraw(line, context)
+                y -= ink.height + gap
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func brandedImage(_ backdrop: CGImage, logo: Data?, title: String?, ticket: DecodeTicket?) -> CGImage? {
+        let mark = logo.flatMap { clearLogo($0, ticket: ticket) }
+        guard ticket?.isCancelled != true, mark != nil || (logo == nil && title != nil),
               let context = CGContext(data: nil, width: backdrop.width, height: backdrop.height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         let bounds = CGRect(x: 0, y: 0, width: backdrop.width, height: backdrop.height)
-        let mark = logoFrame(backdrop: bounds.size, logo: CGSize(width: logo.width, height: logo.height))
         context.draw(backdrop, in: bounds)
-        if let shade = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(), colors: [CGColor(gray: 0, alpha: 0.54),
-                                                           CGColor(gray: 0, alpha: 0)] as CFArray, locations: nil) {
-            context.drawLinearGradient(shade, start: .zero, end: CGPoint(x: bounds.width * 0.62, y: 0), options: [])
+        let shades = [CGColor(gray: 0, alpha: 0.61), CGColor(gray: 0, alpha: 0.46), CGColor(gray: 0, alpha: 0)]
+        if let shade = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(), colors: shades as CFArray,
+                                  locations: [0, 0.55, 1]) {
+            context.drawLinearGradient(shade, start: .zero, end: CGPoint(x: bounds.width * 0.7, y: 0), options: [])
         }
         context.interpolationQuality = .high
         context.setShadow(offset: CGSize(width: 0, height: -bounds.height * 0.003),
-                          blur: bounds.height * 0.012, color: CGColor(gray: 0, alpha: 0.9))
-        context.draw(logo, in: mark)
+                          blur: bounds.height * 0.009, color: CGColor(gray: 0, alpha: 0.85))
+        if let mark {
+            context.draw(mark, in: logoFrame(backdrop: bounds.size, logo: CGSize(width: mark.width, height: mark.height)))
+        } else {
+            let rect = CGRect(x: bounds.width * 0.06, y: bounds.height * 0.52,
+                              width: bounds.width * 0.39, height: bounds.height * 0.24)
+            guard let title, drawTitle(title, in: rect, context: context) else { return nil }
+        }
         return context.makeImage()
-    }
-
-    private static func hasClearBackground(_ logo: CGImage) -> Bool {
-        // Some placeholder PNGs declare an alpha channel but have no transparent pixels.
-        guard let sample = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
-                                     space: CGColorSpaceCreateDeviceRGB(),
-                                     bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
-                                         CGImageAlphaInfo.premultipliedLast.rawValue),
-              let data = sample.data else { return false }
-        sample.draw(logo, in: CGRect(x: 0, y: 0, width: 16, height: 16))
-        let rgba = data.assumingMemoryBound(to: UInt8.self)
-        let alpha = stride(from: 3, to: 1024, by: 4).map { rgba[$0] }
-        return alpha.contains { $0 < 32 } && alpha.contains { $0 > 128 }
     }
 
     /// One ImageIO thumbnail of `data` with the orientation applied, encoded as JPEG, no wider than
     /// `maxPixelWidth` and never enlarged. Nil when `data` is not an image this fetcher decodes, has more pixels
     /// than `maxSourcePixels`, or cannot be encoded, and when `ticket` was cancelled by the time the thumbnail
     /// was made.
-    static func encodeJPEG(_ data: Data, maxPixelWidth: Int, logo: Data? = nil, ticket: DecodeTicket? = nil) -> Data? {
+    static func encodeJPEG(_ data: Data, maxPixelWidth: Int, logo: Data? = nil, ticket: DecodeTicket? = nil,
+                           title: String? = nil) -> Data? {
         guard maxPixelWidth > 0, let image = inspected(data),
               image.width <= maxSourcePixels / image.height else { return nil }
         // The bound applies to the longer side. Capping it at that side keeps a smaller image at its size,
@@ -286,8 +379,8 @@ enum TopShelfWideArtFetcher {
                                                                  nil) else { return nil }
         let properties = [kCGImageDestinationLossyCompressionQuality: jpegQuality] as [CFString: Any] as CFDictionary
         let artwork: CGImage
-        if let logo {
-            guard let marked = brandedImage(thumbnail, logo: logo) else { return nil }
+        if logo != nil || title != nil {
+            guard let marked = brandedImage(thumbnail, logo: logo, title: title, ticket: ticket) else { return nil }
             artwork = marked
         } else {
             artwork = thumbnail
@@ -323,7 +416,7 @@ enum TopShelfWideArtFetcher {
     /// `cancelled`: before anything is read when it was cancelled first, or with no JPEG when it was cancelled
     /// while the image was decoded.
     static func examine(statusCode: Int, mimeType: String?, body: Data, maxPixelWidth: Int,
-                        logo: Data? = nil, ticket: DecodeTicket? = nil) -> Examined {
+                        logo: Data? = nil, ticket: DecodeTicket? = nil, title: String? = nil) -> Examined {
         guard ticket?.isCancelled != true else { return (.cancelled, nil) }
         let size = pixelSize(of: body)
         let end = TopShelfPlan.wideFetchEnd(statusCode: statusCode, mimeType: mimeType, byteCount: body.count,
@@ -332,7 +425,8 @@ enum TopShelfWideArtFetcher {
         guard end == .accepted || end == .refusedShape else { return (end, nil) }
         guard let size else { return (.refusedType, nil) }
         guard end == .accepted, size.width <= maxSourcePixels / size.height else { return (.refusedShape, nil) }
-        guard let jpeg = encodeJPEG(body, maxPixelWidth: min(maxPixelWidth, Self.maxPixelWidth), logo: logo, ticket: ticket) else {
+        guard let jpeg = encodeJPEG(body, maxPixelWidth: min(maxPixelWidth, Self.maxPixelWidth),
+                                    logo: logo, ticket: ticket, title: title) else {
             return ticket?.isCancelled == true ? (.cancelled, nil) : (.refusedType, nil)
         }
         guard jpeg.count <= TopShelfSnapshot.maxWideArtworkBytes else { return (.refusedSize, nil) }
@@ -343,7 +437,7 @@ enum TopShelfWideArtFetcher {
     /// cancellation ends the wait at once with `cancelled`, so a pass's time limit bounds the decode as it bounds
     /// the download; the decode then stops at its next look and its result is dropped.
     static func examineOffPool(statusCode: Int, mimeType: String?, body: Data, logo: Data? = nil,
-                               maxPixelWidth: Int) async -> Examined {
+                               maxPixelWidth: Int, title: String? = nil) async -> Examined {
         let ticket = DecodeTicket()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Examined, Never>) -> Void in
@@ -353,7 +447,7 @@ enum TopShelfWideArtFetcher {
                 guard ticket.start(delivery) else { return }
                 let work: @Sendable () -> Void = { () -> Void in
                     ticket.finish(examine(statusCode: statusCode, mimeType: mimeType, body: body,
-                                          maxPixelWidth: maxPixelWidth, logo: logo, ticket: ticket))
+                                          maxPixelWidth: maxPixelWidth, logo: logo, ticket: ticket, title: title))
                 }
                 decodeQueue.async(execute: work)
             }
@@ -503,6 +597,23 @@ enum TopShelfWideArtFetcher {
         if Task.isCancelled { return .cancelled }
         let examined = await examineOffPool(statusCode: status, mimeType: mime, body: body, logo: logo,
                                             maxPixelWidth: maxPixelWidth)
+        return write(examined, to: temporary)
+    }
+
+    /// Only the writer chooses the checked local backdrop and fresh temporary destination.
+    /// A title never becomes a URL, a file name or a network request.
+    static func renderTitle(_ title: String, over source: URL, to temporary: URL,
+                            maxPixelWidth: Int) async -> TopShelfPlan.WideFetchEnd {
+        if Task.isCancelled { return .cancelled }
+        guard temporary.isFileURL, source != temporary,
+              source.deletingLastPathComponent() == temporary.deletingLastPathComponent(),
+              let bytes = readBackdrop(source) else { return .transportError }
+        let rendered = await examineOffPool(statusCode: 200, mimeType: "image/jpeg", body: bytes,
+                                            maxPixelWidth: maxPixelWidth, title: title)
+        return write(rendered, to: temporary)
+    }
+
+    private static func write(_ examined: Examined, to temporary: URL) -> TopShelfPlan.WideFetchEnd {
         guard examined.end == .accepted else { return examined.end }
         guard let jpeg = examined.jpeg else { return .refusedType }
         if Task.isCancelled { return .cancelled }

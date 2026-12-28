@@ -3,12 +3,8 @@ import Foundation
 import UIKit
 #endif
 
-/// #130 secondary mitigation: hold a short background-task assertion while a LOOPBACK (torrent) stream is
-/// playing, so a quick app-switch away and back does not immediately suspend the process and let iOS/tvOS
-/// tear down the embedded server's bound listener. This only defers suspension by the OS grant (~30s), so it
-/// helps brief app-switch hops, NOT the long-background case -- the in-node listener rebind (`NodeServer`)
-/// is the real recovery for #130. It is a strict no-op for direct/debrid streams (not loopback) and on
-/// macOS (no `UIApplication`; there the server is a separate child process this cannot and need not defer).
+/// An already-authorized local stream can request a short OS grant on app switch.
+/// Return denial and expiration to the owner so it can stop its listener promptly.
 #if canImport(UIKit)
 @MainActor
 #endif
@@ -36,10 +32,11 @@ enum LoopbackPlaybackAssertion {
     }
 
     /// Begin the assertion iff `url` is a loopback stream. Depth-counted; a no-op for direct/debrid URLs.
-    static func begin(for url: URL) {
-        guard isLoopback(url) else { return }
+    @discardableResult
+    static func begin(for url: URL, onExpiration: @escaping @MainActor () -> Void = {}) -> Bool {
+        guard isLoopback(url) else { return false }
         depth += 1
-        guard depth == 1, task == .invalid else { return }   // start the OS task only on the 0 -> 1 transition
+        guard depth == 1, task == .invalid else { return task != .invalid }   // start the OS task only on the 0 -> 1 transition
         let originalGeneration = UUID()
         generation = originalGeneration
         let acquiredTask = UIApplication.shared.beginBackgroundTask(withName: "vortx.playback.loopback") {
@@ -47,13 +44,15 @@ enum LoopbackPlaybackAssertion {
             guard generation == originalGeneration else { return }
             depth = 0
             finishTask()
+            onExpiration()
         }
         // Retain the original grant only if it survived synchronous expiration/reentry during acquisition.
         guard generation == originalGeneration, depth > 0 else {
             if acquiredTask != .invalid { UIApplication.shared.endBackgroundTask(acquiredTask) }
-            return
+            return false
         }
         task = acquiredTask
+        return acquiredTask != .invalid
     }
 
     /// End one loopback assertion. Safe to call unconditionally (player teardown / foreground); a no-op when
@@ -65,7 +64,8 @@ enum LoopbackPlaybackAssertion {
         finishTask()
     }
     #else
-    static func begin(for url: URL) {}
+    @discardableResult
+    static func begin(for url: URL, onExpiration: @escaping @MainActor () -> Void = {}) -> Bool { false }
     static func end() {}
     #endif
 }

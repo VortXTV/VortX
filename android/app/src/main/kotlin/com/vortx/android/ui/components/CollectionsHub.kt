@@ -269,6 +269,8 @@ internal fun CollectionsBrowseScreen(
             ) {
                 items(state.items, key = { "${it.type.id}|${it.id}" }) { item ->
                     PosterCard(
+                        menuItem = item,
+                        menu = PosterCardMenu.TRAILER_ONLY,
                         title = item.name,
                         subtitle = listOfNotNull(item.year, item.type.label).joinToString(" · "),
                         onClick = { onItem(item) },

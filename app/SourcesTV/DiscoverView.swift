@@ -66,7 +66,17 @@ struct DiscoverView: View {
                               let key = posterReturn.begin(canRestore) else { return }
                         proxy.scrollTo(key, anchor: .center)
                     }
-                    .onPosterRemoteMove { if detail == nil && posterReturn.hasSelection { posterReturn.cancel() } }
+                    .onPosterRemoteMove { down, failed in
+                        if canMoveToPosters, posterReturn.hasSelection {
+                            posterReturn.remoteMove(down: down, failed: failed)
+                        }
+                    }
+                    .onChange(of: firstRequestedPoster) { _, target in
+                        guard let target, let filter = currentFilter, let item = visibleReturn(target),
+                              let key = posterReturn.beginFirst(target, key: item.catalogIdentity, filter: filter, canRestore)
+                        else { return }
+                        proxy.scrollTo(key, anchor: .center)
+                    }
                     .onChange(of: focusedTitle) { previous, current in
                         if posterReturn.hasSelection { posterReturn.focusMoved(from: previous, to: current) }
                     }
@@ -80,6 +90,7 @@ struct DiscoverView: View {
                 .scrollToTopOnBump(TabScrollKeys.discover)
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(TVTabStackAnchor(tab: 1))
             .modifier(DiscoverDrawDestination(draws: draws))
             .navigationDestination(item: $detail) { target in
                 DetailView(type: target.type, id: target.id)
@@ -96,7 +107,8 @@ struct DiscoverView: View {
             autoFillFilteredGrid()
         }
         .onChange(of: query) {
-            posterReturn.cancel()
+            if let currentFilter { posterReturn.changedFilter(currentFilter) }
+            else { posterReturn.cancel() }
             filteredFill = .init()
             focusModel.resetFocus()
             seed()
@@ -118,6 +130,37 @@ struct DiscoverView: View {
         guard filters.isActive, filters.permitsAutomaticPaging, let discover = core.discover, core.discoverHasNextPage else { return }
         let shownCount = draws.matching(discover).count
         if filteredFill.claim(visibleCount: shownCount) { core.loadDiscoverNextPage(for: discover) }
+    }
+
+    private var canMoveToPosters: Bool {
+        detail == nil && !showFilters && !showTogether && draws.route == nil && engineActive && scenePhase == .active
+    }
+
+    private var firstRequestedPoster: CoreDiscover.ReturnTarget? {
+        guard canMoveToPosters, posterReturn.wantsFirst(cardFocused: focusedTitle != nil),
+              let discover = core.discover, let first = draws.matching(discover).first else { return nil }
+        return discover.returnTarget(for: first)
+    }
+
+    /// The old catalogue can still be mounted when Down arrives. Match the exact
+    /// provider, type, catalogue and genre before moving into the replacement grid.
+    private var currentFilter: [String]? {
+        guard let discover = core.discover, let request = discover.catalog.first?.request else { return nil }
+        let genre = discover.selectable.extra.first { $0.name.caseInsensitiveCompare("genre") == .orderedSame }
+        let selected = genre?.options.first(where: \.selected)?.value
+        return [request.base, request.path.type, request.path.id] + (selected.map { [$0] } ?? [])
+    }
+
+    private func select(_ request: CoreRequest, changed: Bool) {
+        if changed {
+            focusModel.resetFocus()
+            let genre = request.path.extra.first { $0.first?.caseInsensitiveCompare("genre") == .orderedSame }
+            let value = genre?.dropFirst().first
+            posterReturn.changedFilter([request.base, request.path.type, request.path.id] + (value.map { [$0] } ?? []))
+        } else {
+            posterReturn.cancel()
+        }
+        core.selectDiscover(request)
     }
 
     private func canRestore(_ target: CoreDiscover.ReturnTarget) -> Bool {
@@ -144,9 +187,7 @@ struct DiscoverView: View {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(shown) { type in
                     Button {
-                        if !type.selected { focusModel.resetFocus() }
-                        posterReturn.cancel()
-                        core.selectDiscover(type.request)
+                        select(type.request, changed: !type.selected)
                     } label: { Text(type.type.capitalized) }
                         .buttonStyle(ChipButtonStyle(selected: type.selected))
                 }
@@ -160,9 +201,7 @@ struct DiscoverView: View {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(catalogs) { catalog in
                     Button {
-                        if !catalog.selected { focusModel.resetFocus() }
-                        posterReturn.cancel()
-                        core.selectDiscover(catalog.request)
+                        select(catalog.request, changed: !catalog.selected)
                     } label: { Text(catalog.catalog).lineLimit(1) }
                         .buttonStyle(ChipButtonStyle(selected: catalog.selected))
                 }
@@ -179,9 +218,7 @@ struct DiscoverView: View {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(genre.options) { option in
                         Button {
-                            if !option.selected { focusModel.resetFocus() }
-                            posterReturn.cancel()
-                            core.selectDiscover(option.request)
+                            select(option.request, changed: !option.selected)
                         } label: { Text(AddonTerms.localize(option.label)).lineLimit(1) }
                             .buttonStyle(ChipButtonStyle(selected: option.selected))
                     }

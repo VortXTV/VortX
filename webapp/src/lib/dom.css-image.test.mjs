@@ -15,7 +15,7 @@ function productionFunction(path, start, end, name, extras = {}) {
 }
 const detailShell = productionFunction("../views/detail.ts", "function detailShell(", "/** The title block:", "detailShell", { castBack: () => "" });
 const featuredHero = productionFunction("../views/board.ts", "function featuredHero(", "/** ★ imdb", "featuredHero",
-  { hashFor: () => "#/detail/movie/fixture", icon: () => "", featuredMeta: () => "" });
+  { hashFor: () => "#/detail/movie/fixture", icon: () => "", featuredMeta: () => "", trailerTitle: () => true });
 const decodeHTML = (text) => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 function decodeOnlyURL(markup, className) {
   const match = new RegExp(`class="${className}" style="([^"]*)"`).exec(markup);

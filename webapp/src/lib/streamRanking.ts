@@ -1078,6 +1078,30 @@ function conflictingEpisode(text: string, episode: Video): boolean {
   return false;
 }
 
+/** A deliberate resume names the video but not a release. Refuse contradictory file labels
+ *  without requiring an add-on to supply language or binge metadata for a first selection. */
+export function matchesResumeFile(row: Stream, episode: Video | null): boolean {
+  if ("archive" in row || !linkAvailability(row) || !isWebReady(row)) return false;
+  try {
+    const url = new URL(row.url!);
+    if (url.username || url.password) return false;
+    const members = [decodeURIComponent(url.pathname)];
+    for (const [name, value] of url.searchParams) {
+      if (/^(?:file(?:name)?|name|path)$/i.test(name)) members.push(value);
+      if (!/^(?:expires?|expiry|exp)$/i.test(name) || !/^\d+$/.test(value)) continue;
+      const expires = Number(value);
+      if ((expires < 1e12 ? expires * 1000 : expires) <= Date.now()) return false;
+    }
+    const text = reportedText(row, "\n") + "\n" + members.join("\n").toLowerCase();
+    if (members.some(member => /\.(?:torrent|nzb|rar|zip|7z|tar|tgz)$/i.test(member.trim())) ||
+        bounded(text, "sample|trailer|preview|extras?|bonus|pack")) return false;
+    for (const match of text.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/g)) {
+      if (Number(match[1]) !== episode?.season) return false;
+    }
+    return episode ? !conflictingEpisode(text, episode) : !EPISODE_LABEL.test(text);
+  } catch { return false; }
+}
+
 // Extra evidence is only usable for this exact member. A pack label alone, a
 // different range, an alternative episode or a second file is insufficient.
 function exactAudioMember(stream: Stream, episode: Video, language: string, path: string): boolean {

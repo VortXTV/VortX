@@ -61,6 +61,11 @@ fun HomeCatalogSnapshotBrowseScreen(
                         }
                     }, emptyHint = catalog.statusMessage ?: "This catalog has no titles right now.", showMenu = !catalog.readOnly,
                         homeCatalog = catalog,
+                        onContinueDetails = if (isHomeContinue(catalog.id) && !catalog.readOnly) ({ item ->
+                            if (viewModel.isContinueWatchingTapCurrent(item)) onItem(item)
+                        }) else null,
+                        onRemoveFromContinueWatching = if (isHomeContinue(catalog.id) && !catalog.readOnly)
+                            viewModel::removeFromContinueWatching else null,
                         footer = if (catalog.hasNextPage) {
                             {
                                 Chip(catalog.pagePrompt?.label ?: "Load more", selected = false,

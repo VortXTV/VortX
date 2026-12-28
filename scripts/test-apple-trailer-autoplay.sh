@@ -84,8 +84,15 @@ assert '.trailerChrome()' not in layer, 'never fade the entire trailer layer'
 chrome = source('SourcesShared/TrailerChrome.swift')
 for part in ['TrailerBackdropPlayingKey.self', 'AmbientActivityProbe', 'UIFocusSystem.didUpdateNotification',
              'event.window === window', 'NSEvent.removeMonitor', 'return event', 'vortx.browseControllerActivity',
-             'clock.wake()', 'Task.isCancelled', '.opacity(receded ? 0.55 : 1)']:
+             'clock.wake()', 'Task.isCancelled', '.opacity(receded ? 0.55 : 1)',
+             'TrailerBackdropMovingKey.self', 'let preview = moving', '!update.focusHeading.isEmpty',
+             '.opacity(receded ? 0.02 : 1)']:
     assert part in chrome, part
+assert 'allowSound: receded' in layer and r'@Environment(\.trailerChromeReceded)' in layer
+assert 'receded' not in layer[layer.index('private struct Request'):layer.index('private struct Preview')]
+assert 'allowSound: receded' not in layer.split('#else')[-1], 'desktop and phone retain their own audio settings'
+assert 'private var trailerAutoplaySound = true' in source('SourcesTV/SettingsView.swift')
+assert 'private var trailerAutoplaySound = false' in source('SourcesiOS/iOSSettingsView.swift')
 print('Apple autoplay settings, all four preview surfaces, visibility and audio routing verified')
 WIRING
 

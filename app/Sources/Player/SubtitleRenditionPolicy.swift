@@ -554,27 +554,7 @@ enum SubtitleRenditionPolicy {
     /// The override blocks are positioning and styling instructions with no WebVTT equivalent; leaving them in
     /// would print them on screen as literal text.
     static func stripASSMarkup(_ raw: String) -> String {
-        var out = ""
-        var depth = 0
-        var iterator = raw.makeIterator()
-        var pending: Character? = nil
-        while let ch = pending ?? iterator.next() {
-            pending = nil
-            if ch == "{" { depth += 1; continue }
-            if ch == "}" { if depth > 0 { depth -= 1 }; continue }
-            if depth > 0 { continue }
-            if ch == "\\" {
-                guard let next = iterator.next() else { out.append(ch); break }
-                switch next {
-                case "N", "n": out.append("\n")
-                case "h": out.append(" ")
-                default: out.append(ch); pending = next
-                }
-                continue
-            }
-            out.append(ch)
-        }
-        return out
+        PlainCaptionText.display(raw)
     }
 
     /// Make text safe to place in a WebVTT cue body, or nil when nothing displayable is left.

@@ -145,7 +145,7 @@ struct UIBackgroundTaskIdentifier: RawRepresentable, Hashable, Sendable {
     private static func invalidGrant() {
         app.reset()
         app.nextResult = .invalid
-        LoopbackPlaybackAssertion.begin(for: loopback)
+        require(!LoopbackPlaybackAssertion.begin(for: loopback), "a refused grant cannot prolong playback")
         LoopbackPlaybackAssertion.begin(for: loopback)
         require(app.beginIDs == [0], "invalid acquisition still belongs to original depth lifetime")
         LoopbackPlaybackAssertion.end(); LoopbackPlaybackAssertion.end(); LoopbackPlaybackAssertion.end()
@@ -157,8 +157,11 @@ struct UIBackgroundTaskIdentifier: RawRepresentable, Hashable, Sendable {
 
     private static func expirationAtOverlappingDepth() {
         app.reset()
-        LoopbackPlaybackAssertion.begin(for: loopback); LoopbackPlaybackAssertion.begin(for: loopback)
+        var expired = 0
+        require(LoopbackPlaybackAssertion.begin(for: loopback) { expired += 1 }, "valid grant reported")
+        LoopbackPlaybackAssertion.begin(for: loopback)
         app.expire(UIBackgroundTaskIdentifier(rawValue: 1))
+        require(expired == 1, "expiry signals the player once")
         require(app.endIDs == [1], "OS expiration must end grant at depth greater than one")
         LoopbackPlaybackAssertion.end(); LoopbackPlaybackAssertion.end()
         require(app.endIDs == [1], "expiration must reset all depth, without duplicate end")

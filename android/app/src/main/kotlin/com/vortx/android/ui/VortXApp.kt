@@ -118,7 +118,6 @@ import com.vortx.android.model.Playable
 import com.vortx.android.downloads.isDownloadedPlaybackOwnerCurrent
 import com.vortx.android.downloads.isDownloadedPlaybackAdmissionCurrent
 import com.vortx.android.downloads.nextDownloadedPlayback
-import com.vortx.android.downloads.DownloadedContinueWatchingRequest
 import com.vortx.android.downloads.DownloadedContinueWatchingResult
 import com.vortx.android.downloads.refreshDownloadedPlaybackAdmission
 import com.vortx.android.model.PreferredEpisode
@@ -158,6 +157,7 @@ import com.vortx.android.profile.ProfilePickerEntry
 import com.vortx.android.profile.profilePickerEntry
 import com.vortx.android.ui.profilepicker.PickerProfilesUnavailable
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
+import com.vortx.android.ui.components.LocalCardTrailerPlayer
 import com.vortx.android.ui.components.LocalSavedPosters
 import com.vortx.android.ui.components.rememberSavedPosters
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
@@ -278,17 +278,6 @@ import kotlinx.coroutines.launch
 /// TVPlayerView.swift:810. Expressed in ms because Android reports position in ms.
 private const val AUTO_ADD_AFTER_MS = 60_000L
 
-/** One-shot resume intent; type + id prevent an old card tap from arming a colliding later Detail route. */
-private data class DirectResumeTarget(
-    val type: MediaType,
-    val id: String,
-    val generation: Long,
-    val local: DownloadedContinueWatchingRequest?,
-    val localChecked: Boolean = false,
-    /** An Up next card's next episode, prepared on this device: Detail starts this exact source. */
-    val upNext: com.vortx.android.ui.viewmodel.PreparedEpisodePick? = null,
-)
-
 internal fun detailViewModelKey(
     prefix: String,
     typeId: String,
@@ -378,7 +367,44 @@ fun VortXApp(
         ?: AppearancePrefs.TEXT_SCALE_DEFAULT
     val deviceDensity = LocalDensity.current
 
+    var playing by remember { mutableStateOf<Playable?>(null) }
+    // Session-only route chosen on Detail. It rides source retries and episode advances inside the same
+    // player, but every non-detail launch below explicitly resets it to Automatic. No preference store is
+    // mutated, so one title's choice cannot become the next title's global default.
+    var playingEngineOverride by remember {
+        mutableStateOf(PlayerLaunchPolicy.defaultPreference(MpvEngineFactory.isBundled))
+    }
+    val automaticEngineFor: (Playable) -> PlayerEngineRouter.Override = { candidate ->
+        PlayerLaunchPolicy.effectivePreference(
+            requested = PlayerEngineRouter.Override.AUTO,
+            playable = candidate,
+            mpvAvailable = MpvEngineFactory.isBundled,
+        )
+    }
+    // "Still watching?" binge streak: consecutive auto-advanced episodes with no manual play between
+    // them, so the player can raise the prompt at the binge boundary (Apple `consecutiveAutoAdvances`).
+    // Incremented on each Up Next AUTO-advance (countdown expiry), reset on any manual play. A one-element
+    // holder so bumping it never itself recomposes.
+    val autoAdvanceStreak = remember { intArrayOf(0) }
+    // The catalog meta of the title currently in [playing], captured at the moment play starts. This is
+    // the Android analogue of Apple's `curMeta` (`PlaybackMeta`): [Playable] itself carries only the
+    // resolved stream (url/flags/mediaRef), never the library identity, so the auto-add seam below would
+    // otherwise have nothing to add. Bound explicitly at each play entrypoint rather than read off the
+    // `detail` slot, so an entrypoint with no catalog title (a local download) can never inherit a stale
+    // detail and auto-add the WRONG title. Null = an ad-hoc play, which auto-add skips (fail-soft, and
+    // exactly what Apple's `let m = curMeta` does).
+    var playingMeta by remember { mutableStateOf<MetaDetail?>(null) }
+
     CompositionLocalProvider(
+        LocalCardTrailerPlayer provides if (!nativePickerHost || playing != null || activeProfile?.isKids != false ||
+            profileStore?.needsPicker != false || fileRecoveryPausedNow()) null else { trailer ->
+            if (playing == null && trailer.isTrailer && !fileRecoveryPausedNow()) {
+                playingEngineOverride = automaticEngineFor(trailer)
+                playingMeta = null
+                autoAdvanceStreak[0] = 0
+                playing = trailer
+            }
+        },
         LocalSavedPosters provides rememberSavedPosters(repo, pickerRoster),
         LocalDensity provides Density(
             density = deviceDensity.density,
@@ -446,7 +472,7 @@ fun VortXApp(
                 null
             }
         }
-        var pendingDirectResumeTarget by remember { mutableStateOf<DirectResumeTarget?>(null) }
+        var pendingDirectResumeTarget by remember { mutableStateOf<ContinueWatchingRequest?>(null) }
         // The title page visit a VortX link opened, so that page takes the link's time. Any other route forgets it.
         var linkRoute by remember { mutableStateOf<com.vortx.android.deeplink.VortXLinkRoute?>(null) }
         // A picker Play is not a Continue Watching resume. Its complete, session-only witness remains
@@ -493,50 +519,16 @@ fun VortXApp(
         }
         var detailGeneration by remember { mutableStateOf(0L) }
         var liveVisit by remember(activeProfile) { mutableStateOf<LiveChannelVisit?>(null) }
-        var playing by remember { mutableStateOf<Playable?>(null) }
         val openDirectResume: (MetaItem) -> Unit = resume@{ item ->
             if (!openDetail(item)) return@resume
             detailGeneration += 1
-            val local = DownloadedContinueWatchingRequest.capture(item, detailGeneration)
-            // An Up next card starts the next episode only when this device prepared its source (as on iPhone).
-            val upNext = if (local == null) {
-                com.vortx.android.ui.viewmodel.PreparedUpNextStart.pickFor(appContext, item)
-            } else null
-            // Other Up Next and sparse episode cards stay in Detail; their prior source is not a resume target.
-            if (local == null && upNext == null && item.continueWatchingAdmission?.downloadedResumeOwner != null) return@resume
-            pendingDirectResumeTarget = DirectResumeTarget(item.type, item.id, detailGeneration, local, upNext = upNext)
+            pendingDirectResumeTarget = ContinueWatchingRequest.capture(appContext, item, detailGeneration)
         }
-        // Session-only route chosen on Detail. It rides source retries and episode advances inside the same
-        // player, but every non-detail launch below explicitly resets it to Automatic. No preference store is
-        // mutated, so one title's choice cannot become the next title's global default.
-        var playingEngineOverride by remember {
-            mutableStateOf(PlayerLaunchPolicy.defaultPreference(MpvEngineFactory.isBundled))
-        }
-        val automaticEngineFor: (Playable) -> PlayerEngineRouter.Override = { candidate ->
-            PlayerLaunchPolicy.effectivePreference(
-                requested = PlayerEngineRouter.Override.AUTO,
-                playable = candidate,
-                mpvAvailable = MpvEngineFactory.isBundled,
-            )
-        }
-        // "Still watching?" binge streak: consecutive auto-advanced episodes with no manual play between
-        // them, so the player can raise the prompt at the binge boundary (Apple `consecutiveAutoAdvances`).
-        // Incremented on each Up Next AUTO-advance (countdown expiry), reset on any manual play. A one-element
-        // holder so bumping it never itself recomposes.
-        val autoAdvanceStreak = remember { intArrayOf(0) }
         val detailVmOwner = rememberReplacingViewModelStoreOwner(
             (detail?.let {
                 "${it.type}:${it.id}:${detailEpisodeRouteKey(it.preferredEpisode)}:$detailSourceEpoch:${it.continueWatchingAdmission?.let(System::identityHashCode)}"
             } ?: "no-detail:$detailSourceEpoch") + ":route-$detailGeneration",
         )
-        // The catalog meta of the title currently in [playing], captured at the moment play starts. This is
-        // the Android analogue of Apple's `curMeta` (`PlaybackMeta`): [Playable] itself carries only the
-        // resolved stream (url/flags/mediaRef), never the library identity, so the auto-add seam below would
-        // otherwise have nothing to add. Bound explicitly at each play entrypoint rather than read off the
-        // `detail` slot, so an entrypoint with no catalog title (a local download) can never inherit a stale
-        // detail and auto-add the WRONG title. Null = an ad-hoc play, which auto-add skips (fail-soft, and
-        // exactly what Apple's `let m = curMeta` does).
-        var playingMeta by remember { mutableStateOf<MetaDetail?>(null) }
         var showGallery by remember { mutableStateOf(false) }
         var showAccount by remember { mutableStateOf(false) }
         var showVortxAccount by remember { mutableStateOf(false) }
@@ -2238,13 +2230,12 @@ fun VortXApp(
         if (current != null) {
             val resume = pendingDirectResumeTarget
             val local = resume?.local
-            if (resume != null && local != null && !resume.localChecked && resume.generation == detailGeneration &&
-                current.type == resume.type && current.id == resume.id) {
+            if (resume != null && local != null && !resume.localChecked && resume.matches(current, detailGeneration)) {
                 LaunchedEffect(local) {
                     fun ownsRoute() = pendingDirectResumeTarget === resume && detailGeneration == local.detailGeneration &&
                         savedDetailId == local.item.id && savedDetailType == local.item.type.id
                     fun canPlay() = ownsRoute() && playing == null && !fileRecoveryPausedNow() &&
-                        !showWhosWatching && profileStore?.needsPicker == false && local.isCurrent()
+                        !showWhosWatching && profileStore?.needsPicker == false && resume.isCurrent()
                     val result = if (canPlay()) local.open(appContext) else DownloadedContinueWatchingResult.Unavailable
                     if (!ownsRoute()) return@LaunchedEffect
                     if (!canPlay()) {
@@ -2261,15 +2252,12 @@ fun VortXApp(
                         playing = result.playable
                     }
                 }
-                BackHandler { openDetail(null) }
-                Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                    androidx.compose.material3.CircularProgressIndicator()
-                }
+                ContinueWatchingProgress { if (pendingDirectResumeTarget === resume) openDetail(null) }
                 return@VortXTheme
             }
             // The generation boundary deliberately tears down DetailScreen's local person/nested-title
             // navigation when a new deep-link event targets the same media id again.
-            key(current.type, current.id, detailGeneration) {
+            keyedContent(current.type, current.id, detailGeneration) {
                 // A fresh bounded ViewModel owner follows this route generation, including repeated
                 // picks of the same title, so old manual episode and resolver state cannot leak in.
                 // Replacing the owner clears the previous store rather than retaining past visits.
@@ -2306,20 +2294,22 @@ fun VortXApp(
                     val link = pageLink ?: return@LaunchedEffect
                     detailVm.offerLinkStart(link.link)
                 }
-                LaunchedEffect(detailVm, pendingDirectResumeTarget) {
-                    val target = pendingDirectResumeTarget
-                    if (target?.type == current.type && target.id == current.id &&
-                        target.generation == detailGeneration) {
-                        val localStillCurrent = target.local?.let { target.localChecked && it.isCurrent() } ?: true
-                        if (localStillCurrent && !fileRecoveryPausedNow() && profileStore?.needsPicker == false &&
-                            current.continueWatchingAdmission?.isCurrent() != false) {
-                            // One attempt only. Cross-device history can lack a remembered source.
-                            val upNext = target.upNext
-                            if (upNext != null) detailVm.playPreparedUpNext(upNext)
-                            else detailVm.playLastStream(current.preferredEpisode.takeIf { target.local != null })
-                        }
-                        pendingDirectResumeTarget = null
+                if (resume != null && resume.localChecked && resume.matches(current, detailGeneration)) {
+                    ContinueWatchingLaunch(resume, detailVm,
+                        current = {
+                            pendingDirectResumeTarget === resume && detailGeneration == resume.generation &&
+                                savedDetailId == resume.item.id && savedDetailType == resume.item.type.id &&
+                                playing == null && !fileRecoveryPausedNow() && !showWhosWatching && profileStore?.needsPicker == false
+                        },
+                        cancel = { if (pendingDirectResumeTarget === resume) openDetail(null) },
+                        finish = { if (pendingDirectResumeTarget === resume) pendingDirectResumeTarget = null },
+                    ) { video, metadata ->
+                        autoAdvanceStreak[0] = 0
+                        playingEngineOverride = automaticEngineFor(video)
+                        playingMeta = metadata
+                        playing = video
                     }
+                    return@keyedContent
                 }
                 fun acceptsMixEpisode(loaded: MetaDetail? = null) = mixLaunch?.acceptsMixEpisode(
                     detailVm.meta.value, detailVm.selectedEpisodeId.value, loaded) != false
@@ -2665,6 +2655,7 @@ fun VortXApp(
                     onItem = onCinemaItem,
                     modifier = content,
                     onDirectResume = openDirectResume,
+                    onContinueDetails = onItem,
                     onRandomPlay = onRandomLibraryPlay,
                     onMixPlay = mix@{ launch ->
                         if (playing != null || savedDetailId != null || fileRecoveryPausedNow() || !launch.current()) return@mix false

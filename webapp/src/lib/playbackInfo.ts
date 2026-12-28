@@ -34,7 +34,7 @@ export function infoKey(e: KeyboardEvent) {
 }
 
 /** One panel per opening. An old sample can only update the now detached panel that asked for it. */
-export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore: boolean) => void, more?: () => void) {
+export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore: boolean, back: boolean) => void, more?: () => void) {
   const panel = document.createElement("section");
   panel.className = "pl-menu pl-info";
   panel.setAttribute("aria-label", "Playback info");
@@ -51,13 +51,14 @@ export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore
     panel.querySelector("header")!.appendChild(options);
   }
   let open = true;
-  const dismiss = (restore = true) => {
+  const dismiss = (restore = true, back = false) => {
     if (!open) return;
     open = false;
     document.removeEventListener("visibilitychange", visibility);
     panel.remove();
-    onClose(restore);
+    onClose(restore, back);
   };
+  const back = () => dismiss(true, true);
   const visibility = () => { if (document.hidden) dismiss(false); };
   const scroll = (direction: number) => { body.scrollTop += direction * Math.max(64, body.clientHeight * 0.6); };
   const key = (e: KeyboardEvent) => {
@@ -70,7 +71,9 @@ export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore
       if (!e.repeat) options.click();
     } else if (["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(e.key)) {
       scroll(e.key.endsWith("Up") ? -1 : 1);
-    } else if (infoKey(e) || ["Enter", "Select", " ", "Escape", "GoBack", "Backspace"].includes(e.key)) {
+    } else if (["Escape", "GoBack", "Backspace"].includes(e.key)) {
+      if (!e.repeat) back();
+    } else if (infoKey(e) || ["Enter", "Select", " "].includes(e.key)) {
       if (!e.repeat) dismiss();
     } else return false;
     return true;
@@ -119,5 +122,5 @@ export function openInfo(host: HTMLElement, initial: InfoRows, onClose: (restore
   });
   document.addEventListener("visibilitychange", visibility);
   close.focus({ preventScroll: true });
-  return { panel, dismiss, key, gamepad, update };
+  return { panel, dismiss, back, key, gamepad, update, options };
 }

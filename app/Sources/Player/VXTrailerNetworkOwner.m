@@ -144,7 +144,11 @@ typedef void (^VXTrailerWindowCompletion)(NSUInteger taskID, NSData *payload, NS
     if (!completion) { return; }
     _completion = nil;
     BOOL valid = !_refused && !error && _payload && _payload.length == _expected;
-    BOOL retryable = _retryHTTP || (!_refused && VXTrailerRetryableTransportError(error));
+    // A chunked 200 can finish without a transport error after only part of
+    // the validated window. Discard those bytes and retry this same range.
+    // Refused headers, overflows, cancellations and denied requests stay terminal.
+    BOOL truncated = !_refused && !error && _payload && _payload.length < _expected;
+    BOOL retryable = truncated || _retryHTTP || (!_refused && VXTrailerRetryableTransportError(error));
     completion(task.taskIdentifier, valid ? _payload : nil, _status, error.code, retryable);
     _payload = nil;
 }
@@ -166,6 +170,7 @@ typedef void (^VXTrailerWindowCompletion)(NSUInteger taskID, NSData *payload, NS
 @property(nonatomic, assign) NSUInteger fileLength;
 @property(nonatomic, assign) NSUInteger bytesSent;
 @property(nonatomic, assign) NSUInteger attempt;
+@property(nonatomic, assign) NSUInteger retries;
 @property(nonatomic, strong, nullable) NSURL *upstreamURL;
 @property(nonatomic, copy) NSString *mime;
 @property(nonatomic, copy, nullable) NSString *requestUserAgent;
@@ -185,11 +190,14 @@ typedef void (^VXTrailerWindowCompletion)(NSUInteger taskID, NSData *payload, NS
 @property(nonatomic, strong) NSMutableArray *failureCompletions;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *userAgentsByURL;
 @property(nonatomic, assign) uint64_t readinessGeneration;
+@property(nonatomic, assign) NSUInteger completedReports;
+@property(nonatomic, assign) NSUInteger failureReports;
 @end
 
 @interface VXTrailerNetworkOwner ()
 @property(nonatomic) dispatch_queue_t queue;
 @property(nonatomic, strong) NSURLSession *session;
+@property(nonatomic, copy) void (^transferReport)(NSString *summary);
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, VXTrailerLeaseState *> *leases;
 @property(nonatomic, assign) uint64_t nextConnectionID;
 - (void)stopLeaseOnQueue:(uint64_t)leaseID state:(VXTrailerLeaseState *)lease;
@@ -250,6 +258,30 @@ typedef void (^VXTrailerWindowCompletion)(NSUInteger taskID, NSData *payload, NS
         _nextConnectionID = 1;
     }
     return self;
+}
+
+- (void)observeTransfers:(void (^)(NSString *summary))report {
+    dispatch_async(self.queue, ^{ self.transferReport = report; });
+}
+
+- (void)reportTransfer:(VXTrailerConnectionState *)state served:(NSUInteger)served
+                status:(NSInteger)status errorCode:(NSInteger)errorCode {
+    VXTrailerLeaseState *lease = self.leases[@(state.leaseID)];
+    if (!lease || !self.transferReport) { return; }
+    BOOL complete = served == state.promisedLength;
+    // Retain failure evidence even when the decoder makes many small range requests.
+    if (complete) {
+        if (lease.completedReports >= 8) { return; }
+        lease.completedReports++;
+    } else {
+        if (lease.failureReports >= 8) { return; }
+        lease.failureReports++;
+    }
+    self.transferReport([NSString stringWithFormat:
+        @"proxy %@ leg=%@ served=%lu/%lu total=%lu retries=%lu status=%ld error=%ld",
+        complete ? @"complete" : @"failed", [state.mime isEqualToString:@"audio/mp4"] ? @"audio" : @"video",
+        (unsigned long)served, (unsigned long)state.promisedLength, (unsigned long)state.fileLength,
+        (unsigned long)state.retries, (long)status, (long)errorCode]);
 }
 
 - (void)startLease:(uint64_t)leaseID
@@ -768,7 +800,7 @@ typedef void (^VXTrailerWindowCompletion)(NSUInteger taskID, NSData *payload, NS
                                sent:(NSUInteger)sent {
     if (![self connectionIsLive:state]) { return; }
     if (position > state.rangeEnd) {
-        NSLog(@"[trailer] proxy stream complete served=%lu/%lu bytes", (unsigned long)sent, (unsigned long)state.promisedLength);
+        [self reportTransfer:state served:sent status:0 errorCode:0];
         [self cancelConnection:state];
         return;
     }
@@ -847,6 +879,7 @@ typedef void (^VXTrailerWindowCompletion)(NSUInteger taskID, NSData *payload, NS
     NSUInteger sent = state.bytesSent;
     if (!data) {
         if (retryable && attempt < VXTrailerMaxWindowAttempts) {
+            state.retries++;
             // A connection that cannot deliver a MiB before the deadline may still sustain
             // the clip. Retry from the same byte and retain the smaller size on this leg.
             if (errorCode == NSURLErrorTimedOut && stop - position + 1 > 64 * 1024) {
@@ -858,10 +891,7 @@ typedef void (^VXTrailerWindowCompletion)(NSUInteger taskID, NSData *payload, NS
                 [self fetchWindowForConnection:state position:position stop:stop sent:sent attempt:attempt + 1];
             });
         } else {
-            NSLog(@"[trailer] proxy window %lu-%lu gave up after %lu attempts served=%lu/%lu (status=%ld errorCode=%ld retryable=%d)",
-                  (unsigned long)position, (unsigned long)stop, (unsigned long)attempt,
-                  (unsigned long)sent, (unsigned long)state.promisedLength, (long)status,
-                  (long)errorCode, (int)retryable);
+            [self reportTransfer:state served:sent status:status errorCode:errorCode];
             [self cancelConnection:state];
         }
         return;

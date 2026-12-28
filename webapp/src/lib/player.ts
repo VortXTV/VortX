@@ -80,6 +80,8 @@ export interface PlayOptions {
   advisory?: StartAdvisory;
   /** Restore a redacted guide only after the private player has left the screen. */
   onPrivateEnded?: () => void;
+  /** Resolve the current title control for a one-press Home launch. */
+  returnFocus?: () => HTMLElement | null;
   /** One local film or episode. All replacement sources inherit this decision. */
   privatePlayback?: boolean;
   /** Omitted for ordinary playback. Only an explicit protected selection can carry a host permit. */
@@ -149,7 +151,7 @@ export interface PlayOptions {
     automatic: () => boolean;
     measured: (width: number, height: number) => void;
     choose: (reason?: "stall") => void;
-    /** A confirmed source switch must resume here or return to choices. Never a link or saved place. */
+    /** A source change or Continue Watching press must reach this time or return to choices. Never a shared link. */
     requiredStart?: number;
     /** A local preview only. Play requires a second, deliberate viewer action. */
     reviewLower?: (url: string, picture: number) => {
@@ -2764,7 +2766,7 @@ export function close(): void {
   if (token !== playToken) return;
   if (nativePlaybackOwned()) nativePlayer.releaseNative();
   const host = controller?.host ?? el(PLAYER_HOST_ID);
-  const launcher = playerLauncher;
+  const launcher = sessionOptions.returnFocus ? sessionOptions.returnFocus() : playerLauncher;
   const privateEnded = sessionOptions.privatePlayback ? sessionOptions.onPrivateEnded : undefined;
   playerLauncher = null;
   const restoreFocus = launcher?.isConnected && host?.contains(document.activeElement) &&

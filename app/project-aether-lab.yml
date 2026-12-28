@@ -27,6 +27,7 @@ targets:
     supportedDestinations: [iOS, tvOS, macOS]
     sources:
       - path: SourcesAetherKit
+      - path: Sources/Player/PlainCaptionText.swift
       - path: SourcesAetherBridge
     dependencies:
       - package: AetherEngine

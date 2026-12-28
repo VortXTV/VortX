@@ -213,7 +213,7 @@ struct PlayerSourceBadges {}
         precondition(tv.panelKind == .subtitles)
         tv.activate(.settings)
         controls.first { $0.accessibilityID == "player.more.episodes" }!.action()
-        precondition(tv.events.values.last == "browser" && !tv.showOptions)
+        precondition(tv.events.values.last == "browser" && tv.showOptions)
         tv.activate(.settings)
         controls.first { $0.accessibilityID == "player.customize" }!.action()
         let reset = tv.actionEditorRows().first { $0.accessibilityID == "player.reset" }!

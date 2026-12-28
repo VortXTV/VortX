@@ -245,6 +245,7 @@ struct LibraryView: View {
                 .scrollToTopOnBump(TabScrollKeys.library)
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(TVTabStackAnchor(tab: 2))
             .navigationDestination(isPresented: randomLibraryPresented) { randomLibraryDestination }
         }
 

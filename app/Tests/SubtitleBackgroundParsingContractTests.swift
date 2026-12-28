@@ -87,6 +87,22 @@ private struct FixtureSelectionIntent { mutating func selectExternalSubtitle() {
         print("PASS \(label)")
     }
     static func main() async {
+        let plain = SubtitleCueRenderer.parse(text: #"""
+        WEBVTT
+
+        00:00.000 --> 00:01.000
+        {\an8}Look {here}{\i0}\Nnext\hline
+        """#)
+        guard plain.map(\.text) == ["Look {here}\nnext line"] else {
+            print("FAIL downloaded WebVTT with ASS overrides leaked control syntax or lost literal braces")
+            exit(1)
+        }
+        let drawing = SubtitleCueRenderer.parse(text: #"""
+        [Events]
+        Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\p1}m 1 1{\c&HFF&}l 2 2{\p0}Hello
+        """#).map(\.text)
+        guard drawing == ["Hello"] else { print("FAIL ASS drawings crossed into text-only overlays"); exit(1) }
+        print("PASS ASS drawing instructions are hidden on text-only overlays")
         let fixture = Data("1\n00:00:01,000 --> 00:00:02,000\nOwned cue\n\n".utf8)
         let engine = FixtureEngine()
         engine.request()

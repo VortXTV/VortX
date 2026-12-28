@@ -37,6 +37,7 @@ async function fixture(account, values) {
   document.querySelector = selector => document.documentElement.querySelector(selector);
   document.querySelectorAll = selector => document.documentElement.querySelectorAll(selector);
   dom.FakeElement.prototype.append = function(...nodes) { for (const n of nodes) this.appendChild(n); };
+  dom.FakeElement.prototype.replaceChildren = function(...nodes) { this.textContent = ""; this.append(...nodes); };
   const click = dom.FakeElement.prototype.click;
   dom.FakeElement.prototype.click = function() { this.onclick?.(new FakeEvent("click")); click.call(this); };
   globalThis.location.hash = "#/";
@@ -181,9 +182,10 @@ test("the player remote hides and undoes without opening a title or changing the
   assert.ok(guide && !guide.querySelector("[data-dismiss-pick]"));
   const more = f.all(".pb-rail")[1];
   const choose = () => drawer.gamepad({ action: "select", repeat: false });
+  assert.equal(more.querySelector("[data-dismiss-pick]"), null, "action appears only on demand");
   more.querySelector(".pb-card").focus();
   drawer.gamepad({ action: "moveDown" });
-  assert.equal(document.activeElement, more.querySelector("[data-dismiss-pick]"));
+  assert.equal(document.activeElement, f.find("[data-dismiss-pick]"));
   choose();
   assert.equal(model.recommendations.read().has(first), true);
   assert.equal(document.activeElement, f.find("[data-undo-pick]"));
@@ -194,7 +196,8 @@ test("the player remote hides and undoes without opening a title or changing the
   assert.equal(f.calls.length, 0);
   more.querySelectorAll(".pb-card")[1].focus();
   drawer.gamepad({ action: "moveDown" });
-  assert.equal(document.activeElement, more.querySelectorAll("[data-dismiss-pick]")[1]);
+  assert.equal(document.activeElement, f.find("[data-dismiss-pick]"));
+  assert.match(document.activeElement.getAttribute("aria-label"), /Other film/);
   const stale = document.activeElement;
   f.local.values.set(selected, "two");
   storage(selected);
@@ -368,4 +371,225 @@ test("a failed native purge cannot re-expose labels after reimport, and the next
   f.local.fault = undefined;
   admit(f, [owner, secondary]);
   assert.deepEqual(open().read().entries, []);
+});
+
+async function player(f, overrides = {}) {
+  const { hiddenRecommendations } = await import("./hiddenRecommendations.ts" + f.query);
+  const { mountPlayerBrowser } = await import("./playerBrowseView.ts" + f.query);
+  f.host.innerHTML = '<button id="pl-browse"></button>';
+  const model = { item: item("movie"), current: () => true, metadataKey: () => "", episodes: () => [],
+    related: async () => [first, second], open: () => assert.fail("unexpected open"),
+    recommendations: hiddenRecommendations(), ...overrides };
+  const drawer = mountPlayerBrowser(f.host, model, { allowed: () => true, seconds: () => 10, show() {} });
+  drawer.open("titles", true);
+  await flush();
+  return drawer;
+}
+
+test("player recommendation context opens by keyboard, click or deliberate hold, cancels on drag and never opens the title", async t => {
+  const f = await fixture();
+  const drawer = await player(f);
+  const card = f.find(".pb-card");
+  const action = () => f.find("[data-dismiss-pick]");
+  assert.equal(action(), null);
+  assert.equal(drawer.key(keydown("F10", { shiftKey: true })), true);
+  assert.equal(document.activeElement, action());
+  drawer.key(keydown("Escape"));
+  assert.equal(document.activeElement, card);
+  assert.equal(action(), null);
+  f.find(".pb-options").click();
+  assert.equal(document.activeElement, action());
+  drawer.dismiss();
+  assert.equal(action(), null);
+  const right = new FakeEvent("contextmenu", { bubbles: true });
+  card.dispatchEvent(right);
+  assert.equal(right.defaultPrevented, true);
+  assert.equal(document.activeElement, action());
+  drawer.gamepad({ action: "back" });
+  let pending;
+  t.mock.method(window, "setTimeout", fn => { pending = fn; return 1; });
+  t.mock.method(window, "clearTimeout", () => { pending = undefined; });
+  const pointer = (type, clientX = 12) => card.dispatchEvent(new FakeEvent(type,
+    { bubbles: true, pointerType: "touch", pointerId: 4, button: 0, clientX, clientY: 4 }));
+  pointer("pointerdown");
+  pointer("pointermove", 24);
+  assert.equal(pending, undefined);
+  pointer("pointerdown");
+  f.all(".pb-card")[1].dispatchEvent(new FakeEvent("blur"));
+  pointer("pointermove", 13);
+  pending();
+  pointer("pointerup");
+  action().blur();
+  const retargeted = new FakeEvent("click", { bubbles: true, detail: 1 });
+  f.find(".pb-context").dispatchEvent(retargeted);
+  assert.ok(retargeted.defaultPrevented, "the release cannot click through onto the menu");
+  assert.equal(document.activeElement, action(), "the menu keeps its focus after release");
+  card.click();
+  assert.ok(action() && drawer.panel(), "compatibility click after a hold does not choose or dismiss");
+  drawer.key(keydown("Escape"));
+  pointer("pointerdown");
+  drawer.dispose();
+  assert.equal(pending, undefined);
+  assert.equal(f.calls.length, 0);
+});
+
+test("player motion keeps navigation smooth, exit inert, and reduced motion and ownership retirement immediate", async () => {
+  const f = await fixture(), animations = [], moves = [];
+  const prototype = Object.getPrototypeOf(f.host);
+  prototype.animate = function(frames) {
+    const effect = { frames, finished: new Promise(resolve => { this.finishAnimation = resolve; }), cancel() {} };
+    animations.push(effect);
+    return effect;
+  };
+  prototype.scrollIntoView = options => moves.push(options);
+  const drawer = await player(f);
+  assert.ok(animations.some(({frames}) => frames.some(frame => frame.opacity === 0 && frame.transform)));
+  drawer.gamepad({ action: "moveRight" });
+  assert.equal(moves.at(-1).behavior, "smooth");
+  const panel = drawer.panel(), before = animations.length;
+  drawer.dismiss();
+  assert.ok(animations.length > before);
+  assert.equal(panel.inert, true);
+  assert.equal(drawer.panel(), null);
+  assert.equal(document.activeElement, f.find("#pl-browse"));
+  drawer.open("titles", true);
+  assert.equal(panel.isConnected, false);
+  await flush();
+  const count = animations.length;
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.equal(f.find(".pb-overlay"), null);
+  drawer.dispose();
+  document.documentElement.setAttribute("data-perf", "reduced");
+  const reduced = await player(f);
+  reduced.gamepad({ action: "moveRight" });
+  assert.equal(moves.at(-1).behavior, "instant");
+  reduced.dismiss();
+  assert.equal(f.find(".pb-overlay"), null);
+  assert.equal(animations.length, count);
+  reduced.dispose();
+});
+
+test("player poster orientation follows the selected profile and never reveals an unwatched season still", async () => {
+  const f = await fixture();
+  const { renderSettings, handleSettingsClick, disposeSettingsHistory } = await import("../views/settings.ts" + f.query);
+  renderSettings(f.host);
+  const wide = f.find('[data-posters="landscape"]');
+  assert.ok(wide);
+  handleSettingsClick(wide);
+  assert.equal(f.find('[data-posters="landscape"]').getAttribute("aria-pressed"), "true");
+  disposeSettingsHistory();
+  const poster = "https://art.invalid/poster", background = "https://art.invalid/wide";
+  const episodes = [{ id: "a", season: 1, episode: 1 }, { id: "b", season: 2, episode: 1, thumbnail: "https://art.invalid/spoiler" }];
+  const model = { item: { ...item("s", "Film", "series"), poster, background }, episodes: () => episodes, episode: episodes[0],
+    watched: () => new Set(), related: async () => [{ ...first, type: "series", poster, background }] };
+  const drawer = await player(f, model);
+  const next = f.all(".pb-episode")[1];
+  assert.equal(document.activeElement, next);
+  assert.ok(next.querySelector(".pb-concealed"));
+  assert.ok(f.find(".pb-landscape"));
+  const season = f.all(".pb-rail")[1].querySelectorAll(".pb-card")[1];
+  const related = f.find(".pb-pick .pb-image");
+  assert.equal(season.querySelector("img").src, background);
+  assert.equal(related.src, background);
+  related.dispatchEvent(new FakeEvent("error"));
+  assert.equal(f.find(".pb-pick .pb-image").src, poster);
+  assert.ok(f.find(".pb-pick .pb-fit"));
+  season.onclick({ detail: 0 });
+  assert.equal(document.activeElement, next, "a jump within a page reuses the episode buttons");
+  assert.ok(f.all("img").every(img => !img.src.includes("spoiler")));
+  next.onclick();
+  assert.ok(next.querySelector("img"), "an explicit reveal works");
+  f.all(".pb-rail")[1].querySelector(".pb-card").onclick({ detail: 1 });
+  assert.ok(next.querySelector(".pb-concealed"), "a touch jump dismisses the previous reveal without requiring a blur");
+  drawer.dispose();
+  f.profiles.setActiveProfile("two");
+  const other = await player(f, model);
+  assert.equal(f.find(".pb-landscape"), null);
+  assert.equal(f.find(".pb-pick .pb-image").src, poster);
+  other.dispose();
+  assert.equal(f.calls.length, 0);
+});
+
+test("native poster preference is read only, scoped and falls back when reset", async () => {
+  const f = await fixture(session());
+  const { projectNativeSync } = await import("./nativeSyncProjection.ts" + f.query);
+  const doc = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url), "utf8")).cases[0].document;
+  const before = JSON.stringify(projectNativeSync(doc));
+  for (const value of [true, false, null, "true"]) {
+    doc.nativeHostPreferences.globals.fields = { "stremiox.catalog.landscapeCards":
+      { actor: "11111111-1111-1111-1111-111111111111", clock: 1, value } };
+    const view = projectNativeSync(doc);
+    assert.equal(JSON.stringify(view), before);
+    admit(f, view.profiles.filter(row => row.main));
+    const drawer = await player(f, { item: item("tt0371746") });
+    assert.equal(!!f.find(".pb-landscape"), value === true);
+    const image = f.find(".pb-card img");
+    assert.ok(image.src.includes(value === true ? "/background/" : "/poster/"));
+    drawer.dispose();
+  }
+});
+
+test("a delayed collection leaves the already focused related row in place", async t => {
+  const f = await fixture();
+  let complete;
+  t.mock.method(globalThis, "fetch", async url => url.endsWith("/movie/1")
+    ? Response.json({ id: 1, belongs_to_collection: { id: 9 } })
+    : new Promise(resolve => { complete = resolve; }));
+  const drawer = await player(f, { item: item("tmdb:1"), metadataKey: () => "synthetic" });
+  const existing = f.find(".pb-rail"), focus = document.activeElement;
+  assert.ok(existing.contains(focus));
+  complete(Response.json({ id: 9, parts: [{ id: 1, title: "One", release_date: "2010-02-01" },
+    { id: 2, title: "Two", release_date: "2011-02-01" }] }));
+  await flush();
+  assert.equal(f.all(".pb-rail").length, 2);
+  assert.equal(f.find(".pb-rail"), existing);
+  assert.equal(document.activeElement, focus);
+  drawer.dispose();
+});
+
+test("OK on a recommendation selects on release, a hold opens options, and losing focus cancels the press", async t => {
+  for (const key of ["Enter", "Select", " "]) {
+    const f = await fixture();
+    const opened = [];
+    const drawer = await player(f, { open: item => opened.push(item) });
+    const card = f.find(".pb-card");
+    const release = () => document.activeElement.dispatchEvent(new FakeEvent("keyup", { key, bubbles: true }));
+    let pending;
+    t.mock.method(window, "setTimeout", fn => { pending = fn; return 1; });
+    t.mock.method(window, "clearTimeout", () => { pending = undefined; });
+    assert.equal(drawer.key(keydown(key)), true);
+    assert.equal(opened.length, 0);
+    card.dispatchEvent(new FakeEvent("blur"));
+    assert.equal(pending, undefined);
+    release();
+    assert.equal(opened.length, 0);
+    drawer.key(keydown(key));
+    f.find(".pb-strip").dispatchEvent(new FakeEvent("scroll"));
+    pending();
+    drawer.key(keydown(key, { repeat: true }));
+    release();
+    assert.equal(document.activeElement, f.find("[data-dismiss-pick]"));
+    assert.equal(opened.length, 0);
+    drawer.key(keydown("Escape"));
+    drawer.key(keydown(key));
+    release();
+    assert.deepEqual(opened, [first]);
+    drawer.dispose();
+  }
+});
+
+test("episode search keeps the input visible while results update and only scrolls the strip", async () => {
+  const f = await fixture(), moves = [];
+  Object.getPrototypeOf(f.host).scrollIntoView = function() { moves.push(this.className); };
+  const episodes = [{ id: "a", season: 1, episode: 1 }, { id: "b", season: 1, episode: 2 }];
+  const drawer = await player(f, { item: item("s", "Film", "series"), episodes: () => episodes, episode: episodes[0],
+    watched: () => new Set(), related: async () => [] });
+  const field = f.find(".episode-query");
+  field.focus();
+  field.value = "1";
+  moves.length = 0;
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.equal(document.activeElement, field);
+  assert.deepEqual(moves, [], "a query cannot scroll the focused field off a short screen");
+  drawer.dispose();
 });

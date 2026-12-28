@@ -108,6 +108,7 @@ enum SettingsBackup {
         // would leave a change that can never settle. The chips it keeps are per profile, under
         // "vortx.streams.savedQuickFilters." in deviceLocalKeyPrefixes. Android lists the same keys.
         "vortx.streams.rememberQuickFilters",
+        "vortx.streams.showSourceExplanations",
         // Settings > Game controller (ControllerActionTable.settingKey): chosen for the controller paired with THIS
         // device, and the pinned engine's website parser rejects unknown synced keys, so it never travels.
         "vortx.input.controllerEnabled",

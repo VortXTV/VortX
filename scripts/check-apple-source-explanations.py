@@ -10,9 +10,20 @@ def require(path, *checks):
             missing.append(f"{path} needs {check}")
 
 require("SourcesShared/SourceQuickFilterControls.swift", "next.device", "Compatible links", "Show all codecs and routes")
+preference = '@AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false'
+for path in ["SourcesTV/SettingsView.swift", "SourcesiOS/iOSSettingsView.swift"]:
+    require(path, preference, '"Show source explanations"')
+require("SourcesShared/SettingsBackup.swift", '"vortx.streams.showSourceExplanations"')
+require("SourcesShared/SourceQuickFilterControls.swift", preference, "if showSourceExplanations {")
+require("SourcesShared/SourceBadgeSettings.swift", 'defaults.bool(forKey: "vortx.streams.showSourceExplanations")',
+        "style.showSourceExplanations ? sourceNotes : nil")
 require("SourcesShared/SourceListModel.swift", "publicationOwner.sourceReasons =", "preferences: workerPreferences")
 for path in ["SourcesTV/DetailView.swift", "SourcesiOS/iOSDetailView.swift"]:
     require(path, "let confirmedCache = debridCache.confirmedCacheSnapshot", "reasons.caption(", "sourceReasons", "reason: reason", "Text(verbatim: reason)")
+    require(path, preference, "guard showSourceExplanations || !available else { return nil }")
+    for line in (app / path).read_text().splitlines():
+        if "sourceReasons?.recommendation(" in line and "showSourceExplanations" not in line:
+            missing.append(f"{path} needs opt-in Watch explanations")
 for path in ["Sources/PlayerScreen.swift", "SourcesTV/TVPlayerView.swift"]:
     terminal = (app / path).read_text().split("private func presentTerminalLoadFailure() {", 1)[1].split("TerminalLoadFailurePolicy.presentTerminal(", 1)[0]
     if terminal.count("observeSourceFailure()") != 1 or terminal.index("observeSourceFailure()") > terminal.index("autoRetryTask?.cancel()"):

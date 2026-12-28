@@ -35,7 +35,11 @@ final class VXTrailerProxy {
     /// listener and leave its continuation without a result.
     private var readinessTask: Task<UInt16, Never>?
 
-    private init() {}
+    private init() {
+        VXTrailerNetworkOwner.shared().observeTransfers { @Sendable summary in
+            DiagnosticsLog.log("trailer", summary)
+        }
+    }
 
     func registerOwner() -> UInt64? {
         guard nextOwnerID != UInt64.max else { return nil }

@@ -318,7 +318,7 @@ test("focus lookup closes in-flight title and sources together when leaving Deta
   assert.equal(find('[data-action="play-best"]'), null);
 });
 
-test("focus lookup follows a deliberate long-press menu and its Open action, never a swipe", async t => {
+test("a deliberate long-press menu, like a swipe, makes no request until Open", async t => {
   const f = await focusedMovie(t);
   const { initCardMenu } = await import("./cardmenu.ts");
   const prior = [window.setTimeout, window.clearTimeout, dom.FakeElement.prototype.append];
@@ -329,7 +329,7 @@ test("focus lookup follows a deliberate long-press menu and its Open action, nev
     [window.setTimeout, window.clearTimeout, dom.FakeElement.prototype.append] = prior;
     document.querySelector(".ctx-menu")?.remove();
   });
-  initCardMenu(f.scope.hold);
+  initCardMenu();
   const touch = (target = f.cards[0], count = 1) => target.dispatchEvent(new FakeEvent("touchstart", {
     isTrusted:true, bubbles:true, touches:Array.from({ length:count }, () => ({ clientX:20, clientY:10 })),
   }));
@@ -356,15 +356,15 @@ test("focus lookup follows a deliberate long-press menu and its Open action, nev
   document.elementFromPoint = () => button;
   await f.pass(790);
   assert.equal(f.calls.length, 0);
-  await f.pass(10);
-  assert.deepEqual(f.paths(), ["/meta/movie/tt1234567.json"]);
+  await f.pass(1500);
+  assert.deepEqual(f.paths(), [], "even opted-in focus lookup must not prefetch while choosing an action");
   button.dispatchEvent(new FakeEvent("touchstart", { bubbles:true, isTrusted:true, touches:[{}] }));
   button.dispatchEvent(new FakeEvent("click", { bubbles:true, isTrusted:true }));
   location.hash = "#" + location.hash;
   document.elementFromPoint = () => f.cards[0];
   const route = { name:"detail", type:"movie", id:"tt1234567" };
   const offer = f.scope.take(route);
-  assert.ok(offer);
+  assert.equal(offer, undefined);
   f.slow.resolve(); f.ready();
   await openDetail(host, f.providers, "movie", route.id, null, undefined, offer); await tick();
   assert.equal(f.calls.length, 3);

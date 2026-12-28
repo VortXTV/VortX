@@ -34,7 +34,7 @@ class PlayerControlEditorTest {
     private val viewer = CaptionViewer("fixture", 1, Any(), Any())
     private fun readStore() = PlayerControlStore(preferences, viewer) { viewer }
     private val store = readStore()
-    private val sheet = mutableStateOf(ControlSheet.NONE)
+    private val sheet = PlayerSheetState()
     private lateinit var input: InputModeManager
     private var rate = 1f
     private val chapters = mutableStateOf(emptyList<PlayerChapter>())
@@ -117,7 +117,41 @@ class PlayerControlEditorTest {
         val dialog = compose.onNode(isDialog())
         compose.onNode(isFocused() and hasAnyAncestor(isDialog())).assertIsDisplayed()
         dialog.performKeyInput { pressKey(Key.Escape) }
+        option(R.string.player_controls_edit).assertIsFocused()
+        compose.runOnIdle { assertEquals(ControlSheet.MORE, sheet.value) }
+        compose.onRoot().performKeyInput { pressKey(Key.Escape) }
         icon(R.string.player_controls_more).assertIsFocused()
+        compose.runOnIdle { assertEquals(ControlSheet.NONE, sheet.value) }
+    }
+
+    @Test fun remoteReturnsThroughSettingsOnePageAtATimeAndRefocusesTheOpeningRow() {
+        mount(tv = true)
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        icon(R.string.player_controls_more).performClick()
+        option(R.string.player_controls_settings).performClick()
+        option(R.string.player_sleep_timer).performClick()
+        compose.onRoot().performKeyInput { pressKey(Key.Escape) }
+        option(R.string.player_sleep_timer).assertIsFocused()
+        compose.onRoot().performKeyInput { pressKey(Key.ButtonB) }
+        option(R.string.player_controls_settings).assertIsFocused()
+        compose.onRoot().performKeyInput { pressKey(Key.Menu) }
+        icon(R.string.player_controls_more).assertIsFocused()
+        compose.runOnIdle { assertEquals(ControlSheet.NONE, sheet.value) }
+    }
+
+    @Test fun phoneBackArrowStepsToTracksAndDirectBackReturnsToThePlayer() {
+        mount()
+        icon(R.string.player_controls_audio).performClick()
+        compose.onNodeWithText("Audio Settings").performScrollTo().performClick()
+        compose.onNode(hasContentDescription(context.getString(R.string.player_close_back)) and
+            hasAnySibling(hasText("Audio Settings"))).performClick()
+        compose.runOnIdle { assertEquals(ControlSheet.AUDIO, sheet.value) }
+        compose.onNodeWithText("Audio Settings").performScrollTo().performClick()
+        compose.waitForIdle()
+        val remote = InstrumentationRegistry.getInstrumentation()
+        remote.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        compose.runOnIdle { assertEquals(ControlSheet.AUDIO, sheet.value) }
+        remote.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
         compose.runOnIdle { assertEquals(ControlSheet.NONE, sheet.value) }
     }
 

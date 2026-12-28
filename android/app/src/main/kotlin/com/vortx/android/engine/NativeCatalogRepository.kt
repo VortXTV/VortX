@@ -29,6 +29,7 @@ import com.vortx.android.model.PlaybackContext
 import com.vortx.android.notifications.episodeReminderSeries
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.trailer.supportsCardTrailer
 import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.search.MAX_SEARCH_SUGGESTIONS
@@ -1199,6 +1200,7 @@ internal class NativeCatalogRepository(
     internal suspend fun downloadedResumePositionMs(
         context: PlaybackContext,
         token: PlaybackOwnerToken,
+        continueWatchingMs: Long? = null,
     ): Long = attempt {
         check(PlaybackOwnerEpoch.isCurrent(token))
         val session = session()
@@ -1210,7 +1212,7 @@ internal class NativeCatalogRepository(
             val reply = session.resolve(JSONObject().put("kind", "resume_point").put("id", context.videoId), read.owner)
             check(reply.getString("kind") == "resume_point")
             val resume = reply.optJSONObject("resume") ?: return@owned 0L
-            playableDownloadResumeMs(resume.getLong("offsetMs"), resume.getLong("durationMs"))
+            playableDownloadResumeMs(resume.getLong("offsetMs"), resume.getLong("durationMs"), continueWatchingMs)
         }
     }.getOrDefault(0L)
 
@@ -1758,6 +1760,29 @@ internal class NativeCatalogRepository(
     }.flowOn(Dispatchers.IO)
 
     override suspend fun meta(type: MediaType, id: String): Result<MetaDetail> = liveMeta(type, id, null)
+
+    /** A related card must never retire the open title's metadata or supplemental episode choices. */
+    internal suspend fun cardTrailerMetadata(
+        item: MetaItem, expected: ContinueWatchingOwner, token: PlaybackOwnerToken,
+    ): MetaDetail? = attempt {
+        val session = session()
+        val caller = currentCoroutineContext()
+        fun current() = caller.isActive && PlaybackOwnerEpoch.isCurrent(token) && sessionProvider() === session
+        val read = session.read()
+        check(current() && owner(read.owner) == expected && !parental(read) && item.supportsCardTrailer())
+        val slot = "card-trailer"
+        val addons = registry(session, read)
+        val request = VortxResourceRequest(VortxResourceRequest.Resource.META, item.type.id, item.id)
+        val page = session.load(slot, read.owner, listOf(request to addons), ::current).single()
+        session.publish(slot, read.owner, listOf(page)) {
+            check(current())
+            requireSettled(page)
+            val selected = page.groups.firstNotNullOfOrNull { it.items(request.resource).singleOrNull() } ?: return@publish null
+            check(!selected.liveOrScheduled() && !selected.optBoolean("live") && !selected.optBoolean("private"))
+            EngineState.parseMetaDetail(VortxResourceProjection.metaDetails(page, null, null, addons),
+                appliedAddonOrder = emptyList())?.takeIf { it.id == item.id && it.type == item.type }
+        }
+    }.getOrNull()
 
     // Only the opening screen receives this one-use proof. A copy, cached preview or
     // another screen cannot spend it, and it never becomes a source or account receipt.

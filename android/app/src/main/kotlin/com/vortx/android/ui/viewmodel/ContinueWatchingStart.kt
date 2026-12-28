@@ -1,0 +1,132 @@
+package com.vortx.android.ui.viewmodel
+
+import com.vortx.android.debrid.DebridFileSelection
+import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.automaticSuccessor
+import com.vortx.android.engine.serverEpisode
+import com.vortx.android.model.Episode
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
+import com.vortx.android.model.MetaItem
+import com.vortx.android.model.StreamSource
+import com.vortx.android.model.Playable
+import com.vortx.android.player.warm.NextVideoBuffer
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import kotlin.math.roundToLong
+
+internal data class ContinueWatchingStart(val episode: Episode?, val offsetMs: Long)
+
+/** The card names the target. A default selection made while opening Detail is never permission to play it. */
+internal fun continueWatchingStart(
+    item: MetaItem, detail: MetaDetail, selected: String?, nowMs: Long = System.currentTimeMillis(),
+): ContinueWatchingStart? {
+    if (item.id.isBlank() || item.id != detail.id || item.type != detail.type || detail.hasEpisodeChoices ||
+        item.continueWatchingUnavailableMessage != null || item.progress?.let { it !in 0f..<1f } == true) return null
+    val lib = detail.libraryItem
+    if (lib?.id != null && lib.id != item.id || lib?.timeOffsetMs?.let { it < 0L } == true) return null
+    val seconds = item.resumeSeconds
+    if (seconds != null && (!seconds.isFinite() || seconds < 0 || seconds * 1000 >= Long.MAX_VALUE)) return null
+    val offset = seconds?.let { (it * 1000).roundToLong() }
+    val hint = item.preferredEpisode
+    val target = when (item.type) {
+        MediaType.MOVIE -> {
+            if (selected != null || item.watched || lib?.flaggedWatched == 1 || hint != null || lib?.videoId?.let {
+                    it != item.id && it != detail.movieVideoId
+                } == true) return null
+            null
+        }
+        MediaType.SERIES -> {
+            val episode = detail.serverEpisode(selected) ?: return null
+            if (!episode.mayAutoAdvance(nowMs) || episode.id in detail.watchedVideoIds) return null
+            // Equal offsets cannot identify an episode that the rendered card did not name.
+            val origin = detail.serverEpisode(hint?.videoIdentity) ?: return null
+            if (hint == null || hint.season != origin.season || hint.episode != origin.episode) return null
+            if (lib?.videoId != null && lib.videoId != origin.id) return null
+            if (hint.upNext) {
+                if (origin.id !in detail.watchedVideoIds || (offset ?: 0) != 0L || (lib?.timeOffsetMs ?: 0) != 0L)
+                    return null
+                var next = origin
+                do {
+                    next = automaticSuccessor(detail.videos, next.id, nowMs) ?: return null
+                    if (detail.serverEpisode(next.id) == null) return null
+                } while (next.id in detail.watchedVideoIds)
+                return if (next == episode) ContinueWatchingStart(episode, 0L) else null
+            }
+            if (episode != origin) return null
+            episode
+        }
+        else -> return null
+    }
+    val current = lib?.timeOffsetMs?.takeIf { it > 0 && (target == null || lib.videoId == target.id) }
+    if (offset != null && current != null && offset != current) return null
+    val start = offset ?: current ?: return null
+    if (lib != null && lib.durationMs > 0L && start >= lib.durationMs) return null
+    if (start == 0L && (item.continueWatchingActivityAtMillis == null || (item.progress ?: 0f) > 0f)) return null
+    return ContinueWatchingStart(target, start)
+}
+
+/** The file/edition resolver owns its position. A title clock alone cannot authorize a different cut. */
+internal fun continueWatchingPositionMatches(expected: Long, resolved: Long): Boolean = expected >= 0 && expected == resolved
+
+private val numberedFile = Regex("""(?i)(?<![0-9])s(?:eason)?[ ._/\\-]*([0-9]+)[ ._/\\-]*e(?:p(?:isode)?)?[ ._/\\-]*([0-9]+)""")
+private val extraFile = Regex("""(?i)(?<![\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?)\d*(?![\p{L}\p{N}])""")
+
+private val archiveFile = Regex("""(?i)[.](?:zip|rar|7z|r[0-9]{2}|tar|gz|bz2|xz|tgz|iso)(?:[.][0-9]+)?(?:$|[/\\])""")
+private val namedFileFields = setOf("filename", "file", "path", "name")
+
+/** Unmarked files use the repository's exact request. Never let an explicit contradiction override it. */
+private fun Episode?.acceptsLabel(name: String?, floor: Int? = null): Boolean {
+    if (name.isNullOrBlank()) return true
+    if (extraFile.containsMatchIn(name) || archiveFile.containsMatchIn(name.trim())) return false
+    val normalized = numberedFile.replace(name, "S$1E$2")
+    val claim = DebridFileSelection.episodeClaim(normalized, DebridResolver.Episode(this?.season ?: -1, this?.episode ?: -1))
+    if (claim == false) return false
+    if (floor == null) return true
+    val height = StreamRanking.mediaFileTags(name).height ?: return true
+    // Ranking records 4K as 4000, file tags use the actual pixel height.
+    return height >= (if (floor == 4000) 2160 else floor)
+}
+
+private fun Episode?.acceptsLink(url: String?, floor: Int?): Boolean {
+    val link = url?.toHttpUrlOrNull() ?: return true // Non-HTTP sources are owned by their resolver.
+    if (NextVideoBuffer.expiresAt(link)?.let { it <= System.currentTimeMillis() } == true) return false
+    if (!acceptsLabel(link.pathSegments.joinToString("/"), floor)) return false
+    // Check every decoded filename, including repeated fields. Opaque parameters are not media labels.
+    for (index in 0 until link.querySize) {
+        if (link.queryParameterName(index).lowercase() in namedFileFields &&
+            !acceptsLabel(link.queryParameterValue(index), floor)) return false
+    }
+    return true
+}
+
+internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: String, profile: String, floor: Int?): Boolean {
+    if (playable.isTorrent || playable.isLive || playable.isTrailer || playable.privateSession != null ||
+        !episode.acceptsLink(playable.url, floor) || !episode.acceptsLabel(playable.title, floor)) return false
+    val video = episode?.id ?: id
+    if (playable.watchPartyVideoId?.let { it != video } == true) return false
+    val context = playable.playbackContext ?: return true
+    return context.owner.profileId == profile && context.contentId == id && context.videoId == video &&
+        context.type == (if (episode == null) MediaType.MOVIE.id else MediaType.SERIES.id) &&
+        context.season == episode?.season && context.episode == episode?.episode
+}
+
+/** Only current, admitted rows enter here. A server version is selected exclusively by its own resolver. */
+internal fun continueWatchingSources(
+    remembered: StreamSource?, best: StreamSource?, ranked: List<StreamSource>, floor: Int?, episode: Episode? = null,
+    rememberedDebridHash: String? = null,
+): List<StreamSource> {
+    if (best == null) return emptyList()
+    val candidates = if (best.isMediaServer) listOfNotNull(remembered, best) else
+        listOfNotNull(remembered, best) + ranked
+    return candidates.filter {
+        // A previous instant result permits a fresh debrid lookup for that exact row only.
+        // The transport and final handoff still reject peer playback on a cache miss.
+        val debridMatch = it === remembered && !rememberedDebridHash.isNullOrBlank() &&
+            it.infoHash.equals(rememberedDebridHash, ignoreCase = true)
+        it.isFeatureCandidate && (it.vortxProvider == null && !it.isMediaServer || it == best && it.isMediaServer) &&
+            it.externalUrl == null && it.ytId == null && (debridMatch || !StreamRanking.isPeerToPeer(it)) &&
+            StreamRanking.meetsQualityFloor(it, floor) && episode.acceptsLink(it.url, floor) &&
+            episode.acceptsLabel(it.filename, floor) && episode.acceptsLabel(it.title) && episode.acceptsLabel(it.description)
+    }.distinctBy { it.nativePlaybackToken ?: it.id }
+}

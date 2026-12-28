@@ -787,7 +787,7 @@ test("hiding them again after Show anyway closes the list it opened, leaving one
 });
 
 test("range and codec filters narrow the list only, count each choice, and reset for the next title", async () => {
-  await withSettings({}, async () => {
+  await withSettings({ showSourceExplanations: true }, async () => {
     const f = fixture(movie, async () => [titled("a", ["Film 2160p DV HEVC", "Film 1080p HDR10 x264", "Film 1080p x265", "Film 720p"])]);
     const host = new Element();
     await openDetail(host, [], "movie", "tt1"); await flush();
@@ -1327,8 +1327,60 @@ test("scrub preview proof belongs to the exact installed edition and unchanged e
   assert.equal(selection(url).preview, undefined, "ordinary saved moments must remain available");
 });
 
+test("source explanations are opt-in on Watch, rows, filters, Quality and both player source menus", async () => {
+  for (const enabled of [undefined, true, false]) {
+    await withSettings({ showSourceExplanations: enabled }, async () => {
+      const files = titled("choice", ["Film 1080p H264 AAC English", "Other 720p"]);
+      files.streams[0].description = "Original release description";
+      const f = fixture(movie, async () => [files]);
+      const host = new Element();
+      await openDetail(host, [], "movie", "tt54"); await flush();
+      const check = (text, pattern) => enabled ? assert.match(text, pattern) : assert.doesNotMatch(text, pattern);
+      check(host.innerHTML, /data-watch-reason/);
+      await action("toggle-sources");
+      await action("quick-menu", {menu:"codec"});
+      assert.deepEqual(rowIds(host.innerHTML), ["choice/0", "choice/1"]);
+      assert.match(rowsOf(host.innerHTML)[0], /Film 1080p H264 AAC English/);
+      assert.match(rowsOf(host.innerHTML)[0], /Original release description/);
+      assert.match(host.innerHTML, /data-action="source-compatible"/);
+      check(rowsOf(host.innerHTML)[0], /Watch pick/);
+      for (const pattern of [/List only: Watch/, /Format estimates use reported details/, /Every word must match/]) {
+        check(host.innerHTML, pattern);
+      }
+      await action("toggle-picker");
+      await action("picker-tier", {tier:"1080p"});
+      const variant = host.innerHTML.match(/data-action="play-variant"[^>]*>(.*?)<\/button>/s)?.[1];
+      assert.ok(variant);
+      check(variant, /source-guidance/);
+      check(variant, /Watch pick/);
+      await action("play-best");
+      const { url, options } = f.played[0];
+      assert.equal(url, files.streams[0].url);
+      check(options.sourcePresentation(url).reason ?? "", /Watch pick/);
+      check(options.browse.sources(url).find(row => row.current).explain(), /Watch pick/);
+    });
+  }
+});
+
+test("Quality keeps the protected source warning with or without optional explanations", async () => {
+  for (const showSourceExplanations of [false, true]) {
+    await withSettings({ showSourceExplanations }, async () => {
+      const files = titled("blocked", ["Film 1080p"]);
+      files.streams[0].drm = true;
+      const f = fixture(movie, async () => [files]);
+      const host = new Element();
+      await openDetail(host, [], "movie", "tt55"); await flush();
+      await action("toggle-picker");
+      await action("picker-tier", {tier:"1080p"});
+      const variant = host.innerHTML.match(/data-action="play-variant"[^>]*>(.*?)<\/button>/s)?.[1];
+      assert.match(variant, /Protected source · Unavailable here/);
+      assert.deepEqual(f.played, []);
+    });
+  }
+});
+
 test("source guidance follows the real Watch cap, preference, audio and saved-filter decisions", async () => {
-  await withSettings({preferredQuality:1080, preferKeywords:"winner", hideWords:"skip", audioLang:"en"}, async () => {
+  await withSettings({showSourceExplanations:true, preferredQuality:1080, preferKeywords:"winner", hideWords:"skip", audioLang:"en"}, async () => {
     const files = titled("a", ["Film 2160p H264 AAC English", "Film 720p winner H264 AAC English",
       "Film 1080p HEVC DTS German", "Film 1080p skip", "Film"]);
     for (const row of files.streams) row.url += ".mp4?token=private-link";
@@ -1426,7 +1478,7 @@ test("source guidance attributes starts to the exact row and viewer, never to a 
 });
 
 test("source guidance explains explicit playback, and an empty estimate cannot trap the controller", async () => {
-  await withSettings({}, async () => {
+  await withSettings({showSourceExplanations:true}, async () => {
     const files = titled("a", ["Film 1080p", "Film 720p"]);
     const f = fixture(movie, async () => [files]);
     const host = new Element();
@@ -1449,7 +1501,7 @@ test("source guidance explains explicit playback, and an empty estimate cannot t
 });
 
 test("source guidance explains the choice at the press after settings changed on a mounted page", async () => {
-  await withSettings({preferredQuality:1080}, async () => {
+  await withSettings({showSourceExplanations:true, preferredQuality:1080}, async () => {
     const files = titled("a", ["Film 1080p", "Film 720p"]);
     const f = fixture(movie, async () => [files]);
     const host = new Element();
@@ -1486,7 +1538,7 @@ test("source guidance preserves 1200 row pagination, provider counts and exact r
 });
 
 test("source guidance counts the actual final shortlist and distinguishes web preference from fallback", async () => {
-  await withSettings({preferredQuality:1080}, async () => {
+  await withSettings({showSourceExplanations:true, preferredQuality:1080}, async () => {
     const files = titled("a", ["Film 2160p", "Film 1080p HEVC", "Film 720p H264 AAC"]);
     const f = fixture(movie, async () => [files]);
     const host = new Element();

@@ -68,6 +68,7 @@ struct Recovery { var freshLinkInFlight = false }
 }
 @MainActor class Fixture {
     let screen = UUID()
+    var privatePlayback: Bool?
     let coordinator = Coordinator()
     let url = URL(string: "https://example.invalid/active.mkv")!
     var curURL: URL?, curHeaders: [String:String]? = ["Synthetic": "header"]
@@ -180,8 +181,8 @@ struct Recovery { var freshLinkInFlight = false }
         }
         fixture.outgoing.gate.finish(invalidation == 7 ? false : true)
         await fixture.avToMPVHandoffTask?.value
-        check(RecentPlayback.shared.screens == (invalidation == nil ? [fixture.screen] : []),
-              "only an accepted handoff records one load for the current screen")
+        check(RecentPlayback.shared.screens == (invalidation == nil && fixture.privatePlayback == nil ? [fixture.screen] : []),
+              "only an accepted non-private handoff records a load for the current screen")
         if let invalidation {
             check(fixture.mounts == 0 && fixture.watchdogs == 0, "failed/stale handoff cannot mount or arm successor work")
             if invalidation >= 8 {
@@ -235,6 +236,9 @@ struct Recovery { var freshLinkInFlight = false }
         let mac = MacFixture(); await exercise(mac, begin:mac.begin, invalidation:nil)
         let tv = TVFixture(); await exercise(tv, begin:tv.begin, invalidation:nil)
         check(tv.queuedPause == true, "tvOS holds paused intent across handoff")
+        let privateTV = TVFixture()
+        privateTV.privatePlayback = true
+        await exercise(privateTV, begin: privateTV.begin, invalidation: nil)
         for reason in 0...10 {
             let mac = MacFixture(); await exercise(mac, begin:mac.begin, invalidation:reason)
             let tv = TVFixture(); await exercise(tv, begin:tv.begin, invalidation:reason)

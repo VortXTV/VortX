@@ -51,6 +51,7 @@ object SimilarClient {
                     type = type,
                     name = name,
                     poster = "${CatalogTmdbEdge.IMAGE_BASE}/w342$posterPath",
+                    background = entry.tmdbCardBackdrop(),
                     year = date.take(4).takeIf { it.length == 4 },
                 ),
                 sameLanguage = entry.optStringOrNull("original_language") == seedLanguage,

@@ -169,3 +169,38 @@ test("only an admitted current film guide may read viewer completions", async ()
     assert.equal(reads, state === "current" ? 1 : 0);
   }
 });
+
+test("collection artwork keeps the real backdrop, rejects malformed paths, and retains a fallback poster", () => {
+  const parts = [{ ...first, backdrop_path: "/one-wide.jpg" }, { ...now, backdrop_path: "/../bad.png" }];
+  const group = movieGroup({ parts }, 2);
+  assert.equal(group.parts[0].background, "https://image.tmdb.org/t/p/w500/one-wide.jpg");
+  assert.equal(group.parts[0].poster, "https://image.tmdb.org/t/p/w342/one.jpg");
+  assert.equal(group.parts[1].background, undefined);
+});
+
+test("the title pane has one quarter-strength accent layer, local ink and an opaque accessibility fallback", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../styles/playerBrowse.css", import.meta.url), "utf8");
+  assert.match(css, /\.pb-titles\s*\{[^}]*background:\s*transparent/);
+  assert.match(css, /\.pb-titles \.pb-panel\s*\{[^}]*background: color-mix\(in srgb, var\(--accent\) 25%, transparent\)/);
+  assert.match(css, /\.pb-titles \.pb-header\s*\{[^}]*background:\s*transparent/);
+  assert.match(css, /\.pb-titles button\s*\{[^}]*text-shadow: var\(--glass-ink\)/);
+  assert.match(css, /prefers-reduced-transparency: reduce[^{]*\{\s*\.pb-titles \.pb-panel\s*\{[^}]*background: var\(--bg\)/);
+  assert.match(css, /\.pb-landscape \.pb-art\s*\{[^}]*aspect-ratio: 16\/9/);
+});
+
+test("the HTML video stage cannot override the drawer's local ink with the source chooser reset", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../styles/playerBrowse.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css, /\.pl-stage \.pb-overlay button\s*\{\s*text-shadow: none/);
+  assert.match(css, /\.pb-titles \.pb-card\s*\{[^}]*box-shadow: none/);
+});
+
+test("the desktop shell hides the native Back button and title while its controls are inert", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../styles/playerBrowse.css", import.meta.url), "utf8");
+  const hidden = /#player > :is\(([^)]+)\)\[inert\]\s*\{ visibility: hidden;/.exec(css);
+  for (const selector of [".player-close", ".player-title", ".native-transport", ".pb-opener", ".pb-sources-btn"]) {
+    assert.ok(hidden?.[1].split(", ").includes(selector), selector);
+  }
+});

@@ -32,6 +32,8 @@ assert "!isTrailer" in rapid, "a trailer must not bypass proxy admission on a ra
 retry = tv.split("func retryLoad(resetAutoRetries:", 1)[1].split("startLoadTimeout()", 1)[0]
 assert retry.index("guard issuedToken != nil") < retry.index("resumeSeconds = resume")
 assert "resumeIsMidPlayRecovery = true" in retry
+refused = retry.split("guard issuedToken != nil else", 1)[1].split("if isTrailer, resume", 1)[0]
+assert "if isTrailer" in refused and "presentTerminalLoadFailure()" in refused
 
 phone = (root / "Sources/PlayerScreen.swift").read_text()
 recovery = phone.split("func recoverFromStall(localNNTPStarvation:", 1)[1].split("private func showEngineNotice", 1)[0]
@@ -42,6 +44,10 @@ for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
     player = (root / path).read_text()
     assert "candidateToken == player.activeLoadToken" in player
     assert "trailerVideoProgress.observe(" in player
+    stall = player.split("func handleTrailerVideoStall(", 1)[1].split("func deferTrailerRetry(", 1)[0]
+    assert "handleMidPlayFailure(" in stall and "mpv.seek(" not in stall
+    assert "trailerVideoProgress.resumePosition(" in player
+    assert "if isTrailer, let loadToken, midPlayFailureOwner == loadToken { return }" in player
     assert "guard isTrailer" in player
     delayed = player.split("func deferTrailerRetry(", 1)[1].split("if ready { retry() }", 1)[0]
     assert "stall.stillNeeded" in delayed and "watchPartyScenePhase == .active" in delayed

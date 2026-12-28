@@ -17,6 +17,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +32,7 @@ import com.vortx.android.foryou.ForYouEditSession
 import com.vortx.android.foryou.SmartCollection
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.PosterRail
 import com.vortx.android.ui.foryou.SmartCollectionEditor
@@ -107,8 +109,10 @@ fun SmartCollectionsScreen(onBack: () -> Unit, onItem: (MetaItem) -> Unit, modif
                             }))
                         }
                     } else {
-                        PosterRail(catalog = Catalog("smartCollection.${collection.id}", collection.name, items), onItem = { if (state.isCurrent()) onItem(it) },
-                            eyebrow = text.summary(collection.rules))
+                        CompositionLocalProvider(LocalCardTrailerAdmission provides { _, _ -> state.isCurrent() }) {
+                            PosterRail(catalog = Catalog("smartCollection.${collection.id}", collection.name, items), onItem = { if (state.isCurrent()) onItem(it) },
+                                eyebrow = text.summary(collection.rules))
+                        }
                     }
                 }
             }

@@ -130,7 +130,7 @@ struct WarmPosterArt: View {
 
 /// Which long-press (context) menu a `PosterCard` shows. `.continueWatching` offers a dismiss; `.catalog`
 /// offers add-to-library plus mark watched / unwatched; `.library` swaps add for remove-from-library;
-/// `.none` attaches no menu at all.
+/// `.none` omits engine mutations. An eligible title can still play its trailer.
 enum PosterMenu { case none, continueWatching, catalog, library }
 
 // MARK: - Focused hero (the browse pages' living backdrop)
@@ -250,7 +250,13 @@ extension CoreCWItem {
 /// Cinemeta in the background, once per title per session.
 @MainActor final class FocusedItemModel: ObservableObject {
     @Published private(set) var hero: FocusedHero? {
-        willSet { artworkID = UUID() }
+        willSet {
+            // A late synopsis or a progress tick must not cancel and restart both image loads.
+            if hero?.id != newValue?.id || hero?.type != newValue?.type || hero?.backdrop != newValue?.backdrop
+                || hero?.logo != newValue?.logo || hero?.allowsUltraHD != newValue?.allowsUltraHD {
+                artworkID = UUID()
+            }
+        }
         didSet { if oldValue?.id != hero?.id { onHeroIDChange?(hero) } }
     }
     private(set) var artworkAccess: TVArtworkAccess?
@@ -262,6 +268,8 @@ extension CoreCWItem {
     /// backdrop art, so the details can never collide with content that scrolled up.
     @Published private(set) var detailsVisible = true
     private var pending: Task<Void, Never>?
+    private var pendingHero: FocusedHero?
+    private var pendingDetails = true
     // One ordered provider chain per admitted page, grant and exact title. A warm subscriber
     // may keep the request alive after focus moves, but can never publish to the current card.
     private struct EnrichmentKey: Hashable {
@@ -319,7 +327,7 @@ extension CoreCWItem {
     /// Keep the selected card for Back, but retire callbacks from the previous presentation.
     func suspendArtwork() {
         artworkSuspended = true
-        pending?.cancel()
+        cancelPending()
         detachFocus()
         guard hero != nil else { return }
         objectWillChange.send()
@@ -346,8 +354,7 @@ extension CoreCWItem {
     func resetFocus() {
         artworkSuspended = false
         serverSelection = nil
-        pending?.cancel()
-        pending = nil
+        cancelPending()
         for request in enrichments.values { request.task.cancel() }
         enrichments.removeAll()
         focusedEnrichment = nil
@@ -362,24 +369,38 @@ extension CoreCWItem {
         return artworkAccess
     }
 
+    private func cancelPending() {
+        pending?.cancel()
+        pending = nil
+        pendingHero = nil
+    }
+
     func focus(_ hero: FocusedHero, showsDetails: Bool = true) {
         serverSelection = nil
-        // Cancel before the fast path: A -> B -> A must never allow the pending B to publish.
-        pending?.cancel()
         guard let access = accessForFocus() else { return }
-        let resolved = Self.resolve(hero, access: access)
-        if resolved == self.hero {
+        if pendingHero == hero {
+            pendingDetails = showsDetails
+            return
+        }
+        // A -> B -> A must retire B even when A is already displayed. For a different
+        // title, leave cache lookup and text formatting off the remote's movement path.
+        cancelPending()
+        if self.hero?.id == hero.id, self.hero?.type == hero.type, Self.resolve(hero, access: access) == self.hero {
             if detailsVisible != showsDetails { detailsVisible = showsDetails }
             return
         }
+        pendingHero = hero
+        pendingDetails = showsDetails
         pending = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled, self?.artworkAccess?.id == access.id, access.isCurrent else { return }
-            // A warm read can finish during the debounce, before there is a focus subscriber.
+            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+            guard let self, !Task.isCancelled, self.artworkAccess?.id == access.id else { return }
+            self.pendingHero = nil
+            self.pending = nil
+            guard access.isCurrent else { return }
             let settled = Self.resolve(hero, access: access)
-            self?.hero = settled
-            self?.detailsVisible = showsDetails
-            self?.enrichIfNeeded(settled)
+            if self.hero != settled { self.hero = settled }
+            if self.detailsVisible != self.pendingDetails { self.detailsVisible = self.pendingDetails }
+            self.enrichIfNeeded(settled)
         }
     }
 
@@ -1052,17 +1073,10 @@ struct PosterCard: View {
     }
 
     var body: some View {
-        if menu == .none {
-            cardLink
-        } else if let onNotInterested {
-            cardLink.contextMenu {
-                Button(action: onNotInterested) { Label("Not interested", systemImage: "hand.thumbsdown") }
-                Divider()
-                menuItems
-            }
-            .accessibilityAction(named: Text("Not interested"), onNotInterested)
-        } else {
-            cardLink.contextMenu { menuItems }
+        cardLink.posterTitleMenu(type: type, id: id, title: displayTitle,
+                                 restricted: privateArtwork || serverTitleOnly,
+                                 hasItems: menu != .none, onNotInterested: onNotInterested) {
+            menuItems
         }
     }
 

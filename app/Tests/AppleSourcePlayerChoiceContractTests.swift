@@ -204,6 +204,18 @@ private enum AppleSourcePlayerChoiceContractTests {
               !SourcePlayerChoicePolicy.canHandOffExternally(
                 url: loopback, isTorrent: false, isUsenet: false, requestHeaders: nil))
 
+        let tvPicker = section(tvDetail, from: ".confirmationDialog(\"Pick a player\"", to: "// Keep the disclosure")
+        let sharedPicker = section(iosDetail, from: "private var launchPlayerMenu", to: "Label(launchPlayerLabel")
+        for (name, picker) in [("Apple TV", tvPicker), ("iPhone, iPad and Mac", sharedPicker)] {
+            check("\(name) offers Aether in the launch picker when the engine is available",
+                  picker.contains("#if VORTX_AETHER_ENGINE\n")
+                    && picker.contains("if PlayerEngineRouter.aetherEngineAvailable {")
+                    && picker.contains("Button(\"AetherEngine\")")
+                    && picker.contains("launchEnginePreference = .aether")
+                    && picker.contains("#endif") && !picker.contains("UserDefaults"))
+        }
+        check("Apple TV revokes pending random play before changing engines",
+              tvPicker.contains("randomPlayIntent?.revoke(); launchEnginePreference = .aether"))
         let tvMenu = section(tvDetail, from: "private func sourcePlayerMenu", to: "private func pinMenu")
         check("tvOS source menu offers one-launch VortX and eligible AVPlayer routes",
               tvMenu.contains("enginePreference: .mpv")
@@ -313,8 +325,8 @@ private enum AppleSourcePlayerChoiceContractTests {
         let playerSources = section(player, from: "private func sourceRows()", to: "private func sourceLabel")
         check("iOS/macOS in-player Sources orders Quality then Audio then matching sources",
               ordered([
-                "Row(label: \"Quality\", detail: \"›\"",
-                "Row(label: \"Audio\", detail: \"›\"",
+                "Row(id: \"sources.quality\", label: \"Quality\", detail: \"›\"",
+                "Row(id: \"sources.audio\", label: \"Audio\", detail: \"›\"",
                 "Row(label: \"Sources\", isHeader: true)",
                 "TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages)",
                 "pickSource(stream, origin: SourceOrigin(id: group.id, addon: group.addon))"
@@ -363,9 +375,11 @@ private enum AppleSourcePlayerChoiceContractTests {
                     "openPanel(.sources, preferredAccessibilityID: \"sources.audio\")").count == 3
                 && !tvAudioRows.contains("resolveAndSwitchStream"))
         check("tvOS source Audio Back restores the stable Audio parent",
-              tvRemoteHandling.contains(
-                "case .sourceAudio:      openPanel(.sources, preferredAccessibilityID: \"sources.audio\")")
-                && !tvRemoteHandling.contains("case .sourceAudio:      closePanel()"))
+              tvRemoteHandling.contains("case .menu:\n                stepBackPanel()")
+                && tvSourceRows.contains("accessibilityID: \"sources.audio\", label: \"Audio\"")
+                && tvPlayer.contains("invokingPanelRow = rows[optionRow].accessibilityID")
+                && tvPlayer.contains("openPanel(previous.page, preferredAccessibilityID: previous.row)")
+                && tvPlayer.contains("$0.accessibilityID == identity && !$0.isHeader && $0.isEnabled"))
         check("tvOS episode advance preserves the outgoing surface until a replacement is issued",
               section(tvPlayer, from: "private var firstFrameCoverMetadata:", to: "private var firstFrameCoverMedia:")
                 .contains("pendingAdvance?.issued == true")
@@ -501,7 +515,7 @@ private enum AppleSourcePlayerChoiceContractTests {
               iosDetail.contains("private var liveSourceSection")
                 && iosDetail.components(separatedBy: "sessionAudioLanguages: sourceList.sessionAudioLanguages").count >= 3
                 && sourceControlBar.contains("audioLanguageMenu")
-                && inPlayerSources.contains("Row(label: \"Audio\", detail: \"›\""))
+                && inPlayerSources.contains("Row(id: \"sources.audio\", label: \"Audio\", detail: \"›\""))
 
         check("long episode lists publish a stable top anchor",
               iosDetail.contains("private static let episodesTopAnchor")

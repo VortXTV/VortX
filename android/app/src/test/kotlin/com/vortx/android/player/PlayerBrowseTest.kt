@@ -223,6 +223,9 @@ class PlayerBrowseTest {
         assertFalse(guide.collection(false).parts.first().watched)
         assertEquals(b.imdb, watched.collection(true).parts.last().id)
         assertTrue(watched.collection(true).parts.last().watched)
+        val next = watched.collection(true).parts.last()
+        assertTrue(next.background!!.contains("/background/big/${b.imdb}/"))
+        assertNotEquals(next.poster, next.background)
     }
 
     @Test fun aMovieStartsAtTheFollowingPartButCanMoveBackToEarlierFilms() {

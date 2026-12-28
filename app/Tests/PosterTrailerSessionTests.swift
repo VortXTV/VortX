@@ -1,0 +1,225 @@
+import SwiftUI
+
+// Synthetic shell and metadata resolver. Exercise the actual menu coordinator, including
+// callbacks delivered after a change to a profile, card, source, or player.
+@MainActor final class ProfileStore: ObservableObject {
+    static let shared = ProfileStore()
+    struct Profile { var isKids = false }
+    struct Picker { var pinChallenge: Int? }
+    var activeID = UUID()
+    var active: Profile? = .init()
+    var needsPicker = false
+    var picker = Picker()
+    func pickerPresentation() -> Picker { picker }
+    static var disabled = Set<String>()
+    static func activeDisabledAddons() -> Set<String> { disabled }
+    static func activeIsKids() -> Bool { shared.active?.isKids == true }
+}
+@MainActor enum RemoteConfig {
+    @MainActor struct Config { func isFeatureOn(_ key: String, default: Bool) -> Bool { RemoteConfig.enabled } }
+    static var enabled = true
+    static let snapshot = Config()
+}
+@MainActor final class CoreBridge {
+    struct Resource {
+        var name = "meta", invalidTypes = false
+        var types: [String]? = ["movie"]
+        var idPrefixes: [String]? = ["tt"]
+    }
+    struct Manifest {
+        var types: [String]? = ["movie"]
+        var idPrefixes: [String]?
+        var resources: [Resource]? = [.init()]
+    }
+    struct Descriptor {
+        var manifest = Manifest()
+        let baseUrl: String
+        var transportUrl: String { baseUrl + "/manifest.json" }
+    }
+    static let shared = CoreBridge()
+    var addons = [Descriptor]()
+    var viewer = UUID()
+}
+struct PlaybackMutationTarget {
+    let viewer: UUID
+    @MainActor static func capture(core: CoreBridge) -> Self { .init(viewer: core.viewer) }
+    @MainActor func stillOwnsCurrentContext(core: CoreBridge) -> Bool { viewer == core.viewer }
+}
+struct PosterTrailer: Equatable {
+    let type, id, title: String
+    struct Playback: Identifiable {
+        let id = UUID()
+        let url = URL(string: "https://media.invalid/film.mp4")!
+        let audio: URL? = nil
+        let youTubeID: String? = nil
+        let title: String
+    }
+    @MainActor static var lookup: (([URL]) -> Bool)?
+    @MainActor func resolve(sources: [URL], current: @escaping @MainActor @Sendable () -> Bool) async -> Playback? {
+        guard current(), Self.lookup?(sources) == true else { return nil }
+        await Task.yield()
+        // Deliberately deliver the result even when cancellation was requested.
+        return .init(title: title)
+    }
+}
+extension EnvironmentValues {
+    var engineObservationActive: Bool { true }
+    var ambientShowing: Bool { false }
+}
+#if os(tvOS)
+struct PlaybackRequest {
+    let url: URL
+    let title: String
+    let isTrailer: Bool
+    let trailerYouTubeID: String?
+    let audioSidecarURL: URL?
+    let id = UUID()
+}
+final class PlayerPresenter: ObservableObject {
+    var requestGeneration = UUID()
+    var request: PlaybackRequest?
+}
+#else
+@MainActor final class MacPlayerHost {
+    static let shared = MacPlayerHost()
+    var content: AnyView?
+    var owner: UUID?
+    func present(_ view: AnyView, owner: UUID) {
+        precondition(content == nil)
+        self.owner = owner
+        content = view
+    }
+    func dismiss(owner: UUID) {
+        guard self.owner == owner else { return }
+        self.owner = nil
+        content = nil
+    }
+}
+extension View {
+    func platformFullScreenPlayerCover<Item: Identifiable, C: View>(
+        item: Binding<Item?>, @ViewBuilder content: @escaping (Item) -> C) -> some View { self }
+}
+struct PlayerScreen: View {
+    let url: URL, title: String, headers: [String: String]?, resumeSeconds: Double, recordMeta: String?
+    let isTrailer: Bool, audioSidecarURL: URL?, onClose: () -> Void
+    var body: some View { EmptyView() }
+}
+#endif
+
+struct PosterTrailerButtonFixture: View {
+    var body: some View {
+        VStack {
+            Button("Title") {}
+                .posterTitleMenu(type: "movie", id: "tt1234567", title: "Title")
+            Button("Title") {}
+                .posterTitleMenu(type: "movie", id: "tt1234567", title: "Title", hasItems: true) {
+                    Button("Add to Library") {}
+                }
+        }
+        .modifier(PosterTrailerHost(enabled: true))
+    }
+}
+
+@main enum PosterTrailerSessionTests {
+    @MainActor static func main() async {
+        #if os(macOS)
+        let session = PosterTrailerSession()
+        let core = CoreBridge.shared
+        let viewer = PlaybackMutationTarget.capture(core: core)
+        let title = PosterTrailer(type: "movie", id: "tt1234567", title: "First")
+        let old = UUID()
+        var visible = true
+        func press() { session.play(title, card: old, viewer: viewer, stillVisible: { visible }) }
+        func completed() async {
+            for _ in 0..<1000 {
+                if session.pending == nil { return }
+                await Task.yield()
+            }
+            preconditionFailure("Poster lookup did not finish")
+        }
+        var reads = 0
+        let permitted: CoreBridge.Descriptor = .init(baseUrl: "https://meta.invalid")
+        core.addons = [permitted, .init(baseUrl: "https://disabled.invalid"),
+                       .init(manifest: .init(resources: [.init(name: "stream")]), baseUrl: "https://streams.invalid"),
+                       .init(manifest: .init(resources: [.init(idPrefixes: ["tmdb:"])]), baseUrl: "https://prefix.invalid"),
+                       .init(manifest: .init(types: ["series"]), baseUrl: "https://series.invalid"),
+                       .init(baseUrl: "http://invalid.invalid")]
+        ProfileStore.disabled = ["https://disabled.invalid/manifest.json"]
+        PosterTrailer.lookup = { urls in
+            reads += 1
+            precondition(urls.map(\.absoluteString) == ["https://meta.invalid/meta/movie/tt1234567.json"])
+            return true
+        }
+        let profiles = ProfileStore.shared
+        profiles.active?.isKids = true
+        press()
+        profiles.active?.isKids = false
+        profiles.needsPicker = true
+        press()
+        profiles.needsPicker = false
+        profiles.picker.pinChallenge = 1
+        press()
+        profiles.picker.pinChallenge = nil
+        RemoteConfig.enabled = false
+        press()
+        RemoteConfig.enabled = true
+        MacPlayerHost.shared.content = AnyView(Text("Another movie"))
+        press()
+        MacPlayerHost.shared.content = nil
+        FullscreenPlaybackGate.shared.playerDidAppear(old)
+        press()
+        FullscreenPlaybackGate.shared.playerDidDisappear(old)
+        visible = false
+        press()
+        visible = true
+        precondition(session.pending == nil && reads == 0)
+        press()
+        await completed()
+        precondition(reads == 1 && session.launch?.title == "First")
+        precondition(MacPlayerHost.shared.content != nil && MacPlayerHost.shared.owner == session.launch?.id)
+        press()
+        precondition(session.pending == nil)
+        let first = session.launch!
+        session.close(first)
+        precondition(MacPlayerHost.shared.content == nil && session.launch == nil)
+        PosterTrailer.lookup = { _ in false }
+        press()
+        await completed()
+        precondition(session.launch == nil && session.unavailable)
+        session.cancel()
+        precondition(!session.unavailable)
+        let original = core.addons
+        let changes: [@MainActor () -> Void] = [{ core.viewer = UUID() }, { visible = false },
+                                              { core.addons = [] }, { profiles.active?.isKids = true },
+                                              { MacPlayerHost.shared.content = AnyView(Text("Another movie")) },
+                                              { session.cancel(card: old) }]
+        for revoke in changes {
+            PosterTrailer.lookup = { _ in revoke(); return true }
+            press()
+            await completed()
+            precondition(session.launch == nil && !session.unavailable)
+            core.viewer = viewer.viewer
+            visible = true
+            core.addons = original
+            profiles.active?.isKids = false
+            MacPlayerHost.shared.content = nil
+        }
+        let newer = PosterTrailer(type: "movie", id: "tt7654321", title: "Second")
+        PosterTrailer.lookup = { _ in
+            PosterTrailer.lookup = { _ in true }
+            session.play(newer, card: UUID(), viewer: viewer, stillVisible: { true })
+            session.cancel(card: old)
+            return true
+        }
+        press()
+        await completed()
+        session.close(first)
+        precondition(session.launch?.title == "Second" && MacPlayerHost.shared.owner == session.launch?.id)
+        let replacement = UUID()
+        MacPlayerHost.shared.owner = replacement
+        session.close(session.launch!)
+        precondition(MacPlayerHost.shared.content != nil && MacPlayerHost.shared.owner == replacement)
+        print("Poster session profile, PIN, player, source and last-gesture ownership passed")
+        #endif
+    }
+}

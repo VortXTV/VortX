@@ -1,0 +1,243 @@
+package com.vortx.android.ui.viewmodel
+
+import com.vortx.android.home.ContinueWatchingAdmission
+import com.vortx.android.home.matchesContinueWatchingResume
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaItem
+import com.vortx.android.model.Episode
+import com.vortx.android.model.LibraryItemInfo
+import com.vortx.android.model.MetaDetail
+import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
+import com.vortx.android.model.PreferredEpisode
+import com.vortx.android.sources.SourceRequestFence
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import com.vortx.android.model.StreamSource
+import java.io.File
+import org.junit.Assert.*
+import org.junit.Test
+
+class ContinueWatchingStartTest {
+    private val movie = MetaItem("title", MediaType.MOVIE, "Film", resumeSeconds = 123.456,
+        progress = .25f, continueWatchingActivityAtMillis = 50)
+
+    @Test fun aRefreshedPositionCannotInheritAnEarlierTap() {
+        assertTrue(movie.matchesContinueWatchingResume(movie.copy(name = "New artwork")))
+        assertFalse(movie.matchesContinueWatchingResume(movie.copy(resumeSeconds = 999.0)))
+        assertFalse(movie.matchesContinueWatchingResume(movie.copy(continueWatchingActivityAtMillis = 51)))
+        assertFalse(movie.matchesContinueWatchingResume(movie.copy(progress = .99f)))
+    }
+
+    @Test fun bothShellsResolveAfterMissingDownloadsAndDetailsNeverDispatchesPlay() {
+        fun source(path: String) = File("src/main/kotlin/com/vortx/android/ui/$path.kt").readText()
+        for (shell in listOf("tv/TvApp", "VortXApp")) {
+            val text = source(shell)
+            assertTrue(shell, text.contains("DownloadedContinueWatchingResult.Missing"))
+            assertTrue(shell, text.contains("ContinueWatchingLaunch("))
+        }
+        assertFalse(source("tv/TvCinemaCards").contains("onDetails = onClick"))
+        assertFalse(source("components/Poster").contains("onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onItem(item) })"))
+    }
+
+    private val first = Episode("title:1:1", "First", 1, 1)
+    private val second = Episode("title:1:2", "Second", 1, 2)
+    private val nextSeason = Episode("title:2:1", "Third", 2, 1)
+    private val series = movie.copy(type = MediaType.SERIES, preferredEpisode = PreferredEpisode(1, 1, first.id))
+    private val meta = MetaDetail("title", MediaType.SERIES, "Show", videos = listOf(second, first, nextSeason))
+    private val upNext = series.copy(preferredEpisode = series.preferredEpisode!!.copy(upNext = true),
+        progress = 0f, resumeSeconds = 0.0)
+    private val finished = meta.copy(watchedVideoIds = setOf(first.id))
+    private fun history(video: String?, offset: Long) = LibraryItemInfo("title", false, false, video, offset, 500_000, 0)
+
+    @Test fun crossDeviceCardSuppliesMillisecondsWithoutAnyRememberedSource() {
+        val detail = MetaDetail("title", MediaType.MOVIE, "Movie")
+        assertEquals(123456L, continueWatchingStart(movie, detail, null)?.offsetMs)
+        assertEquals(123456L, continueWatchingStart(series, meta, first.id)?.offsetMs)
+        assertEquals(0L, continueWatchingStart(series.copy(resumeSeconds = 0.0, progress = null), meta, first.id)?.offsetMs)
+        assertNull(continueWatchingStart(movie.copy(resumeSeconds = null), detail, null))
+        assertNull(continueWatchingStart(movie.copy(resumeSeconds = Double.NaN), detail, null))
+        assertNull(continueWatchingStart(movie.copy(watched = true), detail, null))
+        assertNull(continueWatchingStart(movie, detail.copy(id = "other"), null))
+        assertNull(continueWatchingStart(movie, detail.copy(type = MediaType.SERIES), null))
+        assertNull(continueWatchingStart(movie, detail.copy(libraryItem = history("another-cut", 30)), null))
+        assertNull(continueWatchingStart(movie, detail.copy(libraryItem = history("title", 490_000)), null))
+        assertNull(continueWatchingStart(series.copy(progress = 1f), meta, first.id))
+        assertEquals(490000L, continueWatchingStart(movie.copy(progress = .98f, resumeSeconds = 490.0),
+            detail.copy(libraryItem = history("title", 490000)), null)?.offsetMs)
+        assertNull(continueWatchingStart(movie.copy(resumeSeconds = 500.0),
+            detail.copy(libraryItem = history("title", 500000)), null))
+        assertNull(continueWatchingStart(movie, detail.copy(libraryItem = history("title", 123456).copy(flaggedWatched = 1)), null))
+    }
+
+    @Test fun seriesRequiresOneVerifiedCurrentEpisodeAndAnUnambiguousPosition() {
+        val sparse = series.copy(preferredEpisode = null)
+        assertNull(continueWatchingStart(sparse, meta, first.id))
+        assertNull(continueWatchingStart(sparse, meta.copy(libraryItem = history(first.id, 123456)), first.id))
+        assertNull(continueWatchingStart(series, meta, second.id))
+        assertNull(continueWatchingStart(series, meta.copy(libraryItem = history(second.id, 123456)), first.id))
+        assertNull(continueWatchingStart(series, meta.copy(libraryItem = history(first.id, 200000)), first.id))
+        assertNull(continueWatchingStart(series, finished, first.id))
+        assertNull(continueWatchingStart(series, meta.copy(videos = meta.videos + first.copy(id = "ambiguous")), first.id))
+        assertNull(continueWatchingStart(series, meta.withEpisodeChoices { listOf(first) }, first.id))
+        assertNull(continueWatchingStart(series, meta.copy(videos = listOf(first.copy(released = "2999-01-01"))), first.id))
+        val wrong = first.copy(id = "another:1:1")
+        assertNull(continueWatchingStart(series.copy(preferredEpisode = PreferredEpisode(1, 1, wrong.id)),
+            meta.copy(videos = listOf(wrong)), wrong.id))
+    }
+
+    @Test fun upNextRequiresInventoryAndNeverReplaysOrSeeksIntoAFinishedEpisode() {
+        assertEquals(0L, continueWatchingStart(upNext, finished, second.id)?.offsetMs)
+        val watchedTwo = finished.copy(watchedVideoIds = setOf(first.id, second.id))
+        assertEquals(nextSeason, continueWatchingStart(upNext, watchedTwo, nextSeason.id)?.episode)
+        assertNull(continueWatchingStart(upNext, meta, first.id))
+        assertNull(continueWatchingStart(upNext, finished, first.id))
+        assertNull(continueWatchingStart(upNext, watchedTwo, second.id))
+        assertNull(continueWatchingStart(upNext, finished.copy(videos = listOf(first)), first.id))
+        assertNull(continueWatchingStart(upNext, finished.copy(videos = listOf(first, second.copy(episode = 3))), second.id))
+        assertNull(continueWatchingStart(upNext, finished.copy(videos = listOf(first, second.copy(released = "invalid"))), second.id))
+        assertNull(continueWatchingStart(upNext, finished.copy(videos = listOf(first, second, second.copy(id = "duplicate"))), second.id))
+        assertNull(continueWatchingStart(upNext.copy(resumeSeconds = 10.0), finished, second.id))
+    }
+
+    @Test fun selectOnlyFreshMatchesAndFallbacksAtOrAboveTheWatchedResolution() {
+        val remembered = StreamSource("old", "First", "Film 1080p", url = "https://example.invalid/movie",
+            nativePlaybackToken = "fresh")
+        val ranked = remembered.copy(id = "next", addon = "Second", nativePlaybackToken = "ranked")
+        val lower = remembered.copy(id = "sd", title = "Film 480p", nativePlaybackToken = "low")
+        val blocked = remembered.copy(id = "archive", archive = StreamSource.Archive(1, 0, emptyList()))
+        val trailer = remembered.copy(id = "clip", url = null, ytId = "clip")
+        val server = remembered.copy(id = "library", isMediaServer = true, nativePlaybackToken = "server")
+        val candidates = listOf(lower, blocked, trailer, server, ranked)
+        assertEquals(listOf(remembered, ranked), continueWatchingSources(remembered, ranked, candidates, 1080))
+        assertEquals(listOf(ranked), continueWatchingSources(null, ranked, candidates, 1080))
+        assertEquals(listOf(server), continueWatchingSources(null, server, candidates, 1080))
+        assertTrue(continueWatchingSources(null, lower, listOf(lower), 1080).isEmpty())
+        assertTrue(continueWatchingSources(null, null, candidates, null).isEmpty())
+        assertTrue(continueWatchingSources(null, blocked, listOf(blocked, trailer), null).isEmpty())
+    }
+
+    @Test fun mountedProgressDoesNotRenewOrInvalidateTheOriginalPress() {
+        var owner = true
+        var position = true
+        val admission = ContinueWatchingAdmission(acceptsPosition = { position }) { owner }
+        assertTrue(admission.canStart())
+        position = false
+        assertFalse(admission.canStart())
+        assertTrue(admission.isCurrent())
+        owner = false
+        assertFalse(admission.isCurrent())
+    }
+
+    @Test fun anExpiredOrMislabeledMovieYieldsToAnAdmittedSibling() {
+        val safe = StreamSource("safe", "First", "Film 1080p", url = "https://example.invalid/movie")
+        val wrong = safe.copy(id = "wrong", filename = "Episode.S01E02.mkv")
+        val expired = safe.copy(id = "old", url = "https://example.invalid/video?Expires=1")
+        val raw = safe.copy(id = "swarm", isTorrent = true, url = null, infoHash = "a".repeat(40))
+        assertEquals(listOf(safe), continueWatchingSources(expired, wrong, listOf(expired, wrong, raw, safe), 1080))
+    }
+
+    @Test fun anEpisodeCanNeverUseAConflictingFileOrResolvedContext() {
+        val safe = StreamSource("safe", "First", "Episode 1080p", filename = "Show.S01E01.mkv",
+            url = "https://example.invalid/show/S01E01.mkv")
+        val wrong = safe.copy(id = "wrong", filename = "Show.S01E02.mkv")
+        val badLabel = safe.copy(id = "label", title = "Show S01E01-E02")
+        val badLink = safe.copy(id = "link", url = "https://example.invalid/show/S01E02.mkv")
+        val lower = safe.copy(id = "sd", url = "https://example.invalid/show/S01E01.480p.mkv")
+        assertEquals(listOf(safe), continueWatchingSources(wrong, badLabel,
+            listOf(wrong, badLabel, lower, badLink, safe), 1080, first))
+        val folder = safe.copy(id = "folder", url = "https://example.invalid/Season%202/Episode%201.mp4")
+        val clip = safe.copy(id = "clip", url = "https://example.invalid/TRAILER.mp4")
+        val sample = safe.copy(id = "sample", filename = "Show.S01E01.Sample.mkv")
+        val smaller = safe.copy(id = "small", filename = "Show.S01E01.480p.mkv")
+        for (mismatch in listOf(folder, clip, sample, smaller)) {
+            assertEquals(mismatch.id, listOf(safe), continueWatchingSources(null, mismatch, listOf(mismatch, safe), 1080, first))
+        }
+        val uhd = safe.copy(title = "Show 4K", url = "https://example.invalid/S01E01.2160p.mkv")
+        assertEquals(listOf(uhd), continueWatchingSources(null, uhd, listOf(safe), 4000, first))
+        val target = requireNotNull(continueWatchingStart(series, meta, first.id))
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "title", first.id, "series", 1, 1,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val result = Playable(safe.url!!, safe.title, playbackContext = context)
+        fun permits(playable: Playable) = target.acceptsPlayback(playable, "title", "viewer", 1080)
+        assertTrue(permits(result))
+        assertFalse(permits(result.copy(isTorrent = true)))
+        assertFalse(permits(result.copy(isTrailer = true)))
+        assertFalse(permits(result.copy(url = "https://example.invalid/S01E01.mkv?exp=1")))
+        assertFalse(permits(result.copy(url = badLink.url!!)))
+        assertFalse(permits(result.copy(url = folder.url!!)))
+        assertFalse(permits(result.copy(url = clip.url!!)))
+        assertFalse(permits(result.copy(playbackContext = context.copy(videoId = second.id))))
+        assertFalse(permits(result.copy(playbackContext = context.copy(episode = 2))))
+        assertFalse(permits(result.copy(playbackContext = context.copy(contentId = "other"))))
+        assertFalse(permits(result.copy(playbackContext = context.copy(owner = context.owner.copy(profileId = "other")))))
+        assertFalse(permits(result.copy(watchPartyVideoId = second.id)))
+    }
+
+    @Test fun aChangedSelectionOrViewerDuringLookupCannotInheritThePress() = runBlocking {
+        val fence = SourceRequestFence("viewer")
+        val token = fence.begin("viewer", first.id)
+        val active = MutableStateFlow(EpisodeSourceSettlement(token))
+        val finished = MutableStateFlow<SourceRequestFence.Token?>(null)
+        var viewer = "viewer"
+        val pending = async(start = CoroutineStart.UNDISPATCHED) {
+            awaitRememberedPublication(null, active, finished, { fence.accepts(it, viewer) }) { "fresh" }
+        }
+        assertFalse(pending.isCompleted)
+        finished.value = token
+        assertEquals(token to "fresh", pending.await())
+        assertNull(awaitRememberedPublication(token, active, finished, { fence.accepts(it, viewer) }) {
+            viewer = "other"
+            "stale"
+        })
+        viewer = "viewer"
+        assertNull(awaitRememberedPublication(token, active, finished, { fence.accepts(it, viewer) }) {
+            fence.begin(viewer, first.id)
+            "stale"
+        })
+    }
+
+    @Test fun onlyExplicitFileQueryFieldsCanVetoASelectionAndEveryValueCounts() {
+        val target = requireNotNull(continueWatchingStart(series, meta, first.id))
+        val base = "https://example.invalid/stream"
+        val safe = StreamSource("sibling", "First", "Show S01E01 1080p", url = base)
+        val conflicts = listOf("filename=Show.S01E02.mkv", "FILE=Show.S01E02.mkv", "path=Season%202%2FEpisode%201.mkv",
+            "name=Show.S01E02.mkv", "filename=Show.S01E01.mkv&filename=Show.S01E02.mkv",
+            "file=Show.S01E02.mkv&file=Show.S01E01.mkv", "file%6Eame=Show.S01E02.mkv",
+            "name=Show.S01E01.480p.mkv", "file=Show.S01E01.Sample.mkv", "path=Show.S01E01.zip",
+            "filename=Show.S01E01.rar.001", "name=Trailer.mp4")
+        for (fields in conflicts) {
+            val url = "$base?$fields"
+            val conflict = safe.copy(id = "mismatch", url = url)
+            assertEquals(listOf(safe), continueWatchingSources(null, conflict, listOf(conflict, safe), 1080, first))
+            assertFalse(target.acceptsPlayback(Playable(url, safe.title), "title", "viewer", 1080))
+        }
+        val allowed = "$base?token=Show.S01E02.Sample.rar&filename=Show.S01E01.mkv&name=Show.S01E01.mkv"
+        val matching = safe.copy(url = allowed)
+        assertEquals(listOf(matching), continueWatchingSources(null, matching, listOf(matching), 1080, first))
+        assertTrue(target.acceptsPlayback(Playable(allowed, safe.title), "title", "viewer", 1080))
+    }
+
+    @Test fun onlyTheMatchedPreviouslyDebridedRowCanTryAnUnmarkedHash() {
+        val saved = StreamSource("matched", "First", "Episode 1080p", isTorrent = true, infoHash = "a".repeat(40))
+        val sibling = saved.copy(id = "sibling", addon = "Other")
+        val direct = StreamSource("fallback", "First", "Episode 1080p", url = "https://example.invalid/show.mp4")
+        val ranked = listOf(saved, sibling, direct)
+        assertEquals(listOf(direct), continueWatchingSources(saved, saved, ranked, 1080, first))
+        assertEquals(listOf(saved, direct), continueWatchingSources(saved, saved, ranked, 1080, first,
+            rememberedDebridHash = saved.infoHash))
+        assertEquals(listOf(direct), continueWatchingSources(saved, saved, ranked, 1080, first,
+            rememberedDebridHash = "b".repeat(40)))
+        assertEquals(listOf(direct), continueWatchingSources(null, sibling, ranked, 1080, first,
+            rememberedDebridHash = saved.infoHash))
+    }
+
+    @Test fun serviceOrFileCannotSilentlyResetTheSavedPosition() {
+        assertTrue(continueWatchingPositionMatches(555L, 555L))
+        assertFalse(continueWatchingPositionMatches(555L, 0L))
+        assertFalse(continueWatchingPositionMatches(555L, 123L))
+        assertFalse(continueWatchingPositionMatches(0L, 123L))
+    }
+}

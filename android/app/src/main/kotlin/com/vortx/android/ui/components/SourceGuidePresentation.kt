@@ -22,6 +22,7 @@ import com.vortx.android.sources.SourceFit
 import com.vortx.android.sources.SourceGuideIndex
 import com.vortx.android.sources.SourceObservation
 import com.vortx.android.sources.SourceObservations
+import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceRoute
 import com.vortx.android.sources.SourceWeight
@@ -37,6 +38,7 @@ internal class SourceGuidePresentation(
     private val index: SourceGuideIndex?,
     private val history: SourceObservations.View?,
     val compatibleOnly: Boolean,
+    val showExplanations: Boolean,
     val toggle: () -> Unit,
 ) {
     val button: String get() = resources.getString(if (compatibleOnly) R.string.source_guide_show_all else R.string.source_guide_filter)
@@ -56,6 +58,7 @@ internal class SourceGuidePresentation(
     private val labels = IdentityHashMap<StreamSource, String>()
 
     fun explain(row: StreamSource, watch: Boolean = false): String {
+        if (!showExplanations) return ""
         val detail = labels.getOrPut(row) { describe(row) }
         if (!watch) return detail
         return listOf(resources.getString(R.string.source_guide_watch), StreamRanking.watchLabel(row), detail)
@@ -106,6 +109,12 @@ internal class SourceGuidePresentation(
 }
 
 @Composable
+internal fun showSourceExplanations(): Boolean {
+    val context = LocalContext.current.applicationContext
+    return remember(context) { SourcePreferencesStore(context) }.showSourceExplanations
+}
+
+@Composable
 internal fun rememberSourceGuide(
     scope: Any, groups: List<StreamGroup>, prefs: SourcePrefsSnapshot, revision: Long, observations: SourceObservations?,
 ): SourceGuidePresentation {
@@ -137,7 +146,8 @@ internal fun rememberSourceGuide(
         delay(remaining)
         expiry++
     }
-    return remember(slot, slot.value, history, compatibleOnly) {
-        SourceGuidePresentation(resources, slot.value, history, compatibleOnly) { compatibleOnly = !compatibleOnly }
+    val showExplanations = showSourceExplanations()
+    return remember(slot, slot.value, history, compatibleOnly, showExplanations) {
+        SourceGuidePresentation(resources, slot.value, history, compatibleOnly, showExplanations) { compatibleOnly = !compatibleOnly }
     }
 }

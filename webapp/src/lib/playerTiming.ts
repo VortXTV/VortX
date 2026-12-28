@@ -280,6 +280,8 @@ export interface TimingSurfaceOptions {
   /** Redraw the Subtitles menu if it is open. */
   readonly renderMenu: () => void;
   readonly closeMenus: () => void;
+  readonly back: () => boolean;
+  readonly suspendMenu: () => () => void;
   /** Where focus goes when the ear bar closes. */
   readonly restoreFocus: () => void;
 }
@@ -333,6 +335,7 @@ interface LineSession {
 
 interface EarSession {
   readonly key: string;
+  readonly back: () => void;
   readonly tool: EarToolState;
 }
 
@@ -512,8 +515,10 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
 
   function escape(): boolean {
     if (ear) {
+      const { key, back } = ear;
       closeEar();
-      options.restoreFocus();
+      if (options.snapshot()?.active?.key === key) back();
+      else options.restoreFocus();
       return true;
     }
     if (view === "main") return false;
@@ -543,7 +548,7 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
     }
     if (!isSearchBox(target)) return;
     if (event.key === "Escape") {
-      if (event.repeat || escape()) event.preventDefault();
+      if (event.repeat || options.back()) event.preventDefault();
       return;
     }
     const searching = lineSearches(session.query);
@@ -678,8 +683,7 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
   function openEar(form: "touch" | "remote"): void {
     const active = options.snapshot()?.active;
     if (!active) return;
-    options.closeMenus();
-    ear = { key: active.key, tool: openEarTool(form) };
+    ear = { key: active.key, tool: openEarTool(form), back: options.suspendMenu() };
     earSignature = "";
     earBar.hidden = false;
     renderEar();

@@ -24,6 +24,7 @@ table=app/SourcesShared/ControllerActionTable.swift
 owners=app/SourcesShared/ControllerInputOwners.swift
 input=app/SourcesShared/GameControllerInput.swift
 keyboard=app/SourcesShared/PlayerKeyboardShortcuts.swift
+history=app/SourcesShared/PlayerPanelHistory.swift
 policy=app/Sources/Player/PlayerGameController.swift
 pad=app/Sources/Player/PlayerControllerPad.swift
 menu=app/SourcesiOS/ControllerMenu.swift
@@ -31,7 +32,7 @@ flags=(-parse-as-library -swift-version 6 -strict-concurrency=complete -warnings
   -module-cache-path "$dir/mc")
 
 printf '%s\n' 'Player game controller: commands, panels, remote copies and Settings words on the Mac'
-nice -n 15 xcrun swiftc "${flags[@]}" "$table" "$keyboard" "$policy" app/Tests/PlayerGameControllerTests.swift \
+nice -n 15 xcrun swiftc "${flags[@]}" "$table" "$keyboard" "$history" "$policy" app/Tests/PlayerGameControllerTests.swift \
   -o "$dir/policy"
 "$dir/policy"
 
@@ -43,7 +44,7 @@ check() {
   local sdk=$1 target=$2
   shift 2
   nice -n 15 xcrun --sdk "$sdk" swiftc -typecheck "${flags[@]}" -target "$target" "$@" \
-    "$table" "$owners" "$input" "$keyboard" "$policy" "$pad"
+    "$table" "$owners" "$input" "$keyboard" "$history" "$policy" "$pad"
   printf 'type-checked: %s %s\n' "$target" "$*"
 }
 check appletvos arm64-apple-tvos18.0

@@ -63,7 +63,7 @@ check(tvShoulder.includes('.previousEpisode : .nextEpisode') && tvShoulder.inclu
 const tvPanel = declaration(tv, 'private func controllerPanel(_ target: PlayerControllerPanel) {');
 check(tvPanel.includes('acceptsPlayerCommand(withPanel: true)') && tvPanel.includes('PlayerControllerPanels.step(for: target'),
   'TV: X and Y move between their own panels');
-for (const call of ['openPanel(.subtitles)', 'openPanel(.audio)', 'openPanel(.sources)', 'closePanel()']) {
+for (const call of ['openPanel(.subtitles)', 'openPanel(.audio)', 'openPanel(.sources)', 'stepBackPanel()']) {
   check(tvPanel.includes(call), `TV: panel buttons can ${call}`);
 }
 check(tvPanel.includes('timingLinePicker == nil') && tvPanel.includes('subtitleTiming.earTool == nil'),
@@ -118,7 +118,7 @@ check(phoneShoulder.includes('ControllerShoulder.resolve(') && phoneShoulder.inc
 const phonePanel = declaration(phone, 'private func controllerPanel(_ target: PlayerControllerPanel) -> Bool {');
 check(phonePanel.includes('acceptsPlayerCommand(withPanel: true)') && phonePanel.includes('PlayerControllerPanels.step(for: target')
   && phonePanel.includes('!castOwnsPlayback'), 'iOS and Mac: X, Y and Select move between their own panels');
-for (const call of ['openPanel(.subtitles)', 'openPanel(.audio)', 'openPanel(.sources)', 'openPanel(.info)', 'close()']) {
+for (const call of ['openPanel(.subtitles)', 'openPanel(.audio)', 'openPanel(.sources)', 'openPanel(.info)', 'stepBackPanel()']) {
   check(phonePanel.includes(call), `iOS and Mac: panel buttons can ${call}`);
 }
 check(/private var acceptsPlayerKeyboardTransport: Bool \{\s*acceptsPlayerCommand\(\)\s*\}/.test(phone),
@@ -128,6 +128,45 @@ for (const part of ['keyboardPresentationAvailable', 'hasStartedPlaying', '!isLo
   '!touchOptionsVisible', '!skipEditActive', '!stillWatchingPrompt', '!scrubbing', '!editingVolume', '!switchingEpisode',
   'pendingAdvance == nil', 'supersededAdvance == nil', '!hasUncommittedIssuedMedia', 'coordinator.player?.activeLoadToken != nil']) {
   check(phoneAccepts.includes(part), `iOS and Mac: the shared check keeps ${part}`);
+}
+
+for (const [name, source] of [['TV', tv], ['iOS and Mac', phone]]) {
+  const back = declaration(source, 'private func stepBackPanel() {');
+  check(back.includes('panelHistory.parent(of:') && back.includes('owner: panelOwner') &&
+    back.includes('openPanel(previous.page') && back.includes('previous.row'), name + ': Back reopens the live parent at the invoking row');
+  check(source.includes('panelHistory.show(') && source.includes('invokingPanelRow =') &&
+    source.includes('panelHistory.reset()'), name + ': only row actions add ancestors and dismissal retires them');
+}
+check(/case \.menu:\s*stepBackPanel\(\)/.test(tv) && tv.includes('onAccessibilityEscape: { handlePress(.menu) }'),
+  'TV: Menu and accessibility escape share the same single-step path');
+check(phone.includes('if panel != nil { stepBackPanel() }') && phone.includes('.accessibilityAction(.escape)') &&
+  phone.includes('Button { stepBackPanel() }') && phone.includes('subtitleTiming.closeTool(.line)'),
+  'iOS and Mac: keyboard, accessibility and on-screen Back share the single-step path');
+
+check(phone.includes('Row(id: "timing." + row.rawValue') &&
+  phone.includes('suspendPanel(.ear, row: "timing." + row.rawValue)') &&
+  phone.includes('returningPanelRow = "timing." + SubtitleTimingRow.line.rawValue'),
+  'iOS and Mac: timing tools restore the same row IDs rendered in the list');
+check(phone.includes('panelHistory.show(.touchOptions, from: nil') && phone.includes('returnToTouchOptions(previous.row)') &&
+  phone.includes('if restore { returnFromDialog(.watchParty) }') && phone.includes('onDismiss: closeWatchPartyPanel'),
+  'touch: Watch Party waits for sheet dismissal before returning to the active options popover');
+for (const [name, source] of [['TV', tv], ['iOS and Mac', phone]]) {
+  check(source.includes('case .quality where panelHistory.parent(') && source.includes('?.page == .sources: return .sources'),
+    name + ': controller Y only treats Quality as Sources when nested there');
+  check(source.includes('returnFromDialog(.ear)') && source.includes('returnFromDialog(.problem)') &&
+    source.includes('panelHistory.invalidate(unless:'), name + ': tool and report Back require current playback');
+}
+
+const browser = read('app/SourcesShared/PlayerBrowserView.swift');
+check(phone.includes('onBack: browserBack') && browser.includes('if let onBack') &&
+  browser.includes('menu?.id == snapshot.id') && browser.includes('Button(action: close)'),
+  'touch: episode browsing offers one Back without reusing Close or invalidation');
+check(tv.includes('.onChange(of: panelKind, initial: true)') && tv.includes('handlesExitCommand: false'),
+  'TV: returning from QR restores the invoking scroll position and the remote owns Menu once');
+for (const [name, source] of [['TV', tv], ['iOS and Mac', phone]]) {
+  const back = declaration(source, 'private func stepBackPanel() {');
+  check(back.includes('!subtitleTiming.ratioChoices().isEmpty') && back.includes('subtitleTiming.perform(.ratio)') &&
+    back.includes('SubtitleTimingRow.ratio.rawValue'), name + ': Back collapses timing ratios at the original row');
 }
 
 // Settings: one device-local switch under the shared key, on every Apple settings screen, with the pad's own names.
@@ -168,7 +207,7 @@ check(select.includes('controllerMenuOpen') && select.includes('controllerMenuAl
   'Apple menu: only an eligible destination can use the existing tab router');
 check((shell.match(/\.controllerMenuShortcut\(when:/g) || []).length === 3 &&
   shell.includes('!showSignIn && !showCustomizeHome') && shell.includes('randomLibraryPreview == nil') &&
-  shell.includes('!showFilters && !controllerSearchFocused && searchQuery.isEmpty'),
+  shell.includes('!showFilters && !showTogether && draws.route == nil && !controllerSearchFocused && searchQuery.isEmpty'),
   'Apple menu: only unblocked Home, Library and Discover roots offer shortcuts');
 for (const part of ['GameControllerInput(context: .browse)', 'input.start()', 'input.stop()', 'input.onAction = nil',
   'window.isKeyWindow', 'window.attachedSheet == nil', 'presentedViewController', 'isDescendant(of:',

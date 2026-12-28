@@ -1,0 +1,136 @@
+import Foundation
+
+@main
+enum CaptionMenuTests {
+    @MainActor static func main() {
+        let embedded = MPVTrack(id: 3, type: "sub", title: "Main", lang: "eng", selected: false)
+        let added = MPVTrack(id: 4, type: "sub", title: "Main", lang: "en-GB", selected: true,
+                             isAddedSubtitle: true)
+        let french = MPVTrack(id: 7, type: "sub", title: "French", lang: "fre", selected: false)
+        let unavailable = MPVTrack(id: 10, type: "sub", title: "Images", lang: "en", selected: false,
+                                   unavailableReason: "Not available")
+        let tracks = [embedded, french, added, unavailable]
+        let sections = CaptionMenu.sections(tracks, language: "en")
+        precondition(sections.map(\.added) == [true, false])
+        precondition(sections.flatMap(\.tracks) == [added, embedded, unavailable])
+        precondition(CaptionMenu.sections(tracks, language: "fr").flatMap(\.tracks) == [french])
+        precondition(CaptionMenu.sections(tracks, language: "it").isEmpty)
+        let hidden = MPVTrack.presentingPrimarySubtitle(tracks, primaryID: 4, visible: false)
+        precondition(!hidden[2].selected && hidden[2].isAddedSubtitle)
+        precondition(CaptionMenu.languageKey("pt_BR") == "pt")
+        for tag in ["", "unknown", "UND", "https://example.invalid", "ab?access=private", "en\nfr"] {
+            precondition(CaptionMenu.languageKey(tag) == "und")
+        }
+        precondition(CaptionMenu.label("Signed · SDH") == "Signed · SDH")
+        for name in ["https://example.invalid/file", "/home/viewer/Test.srt", "title?token=test",
+                     "a%2Fb.srt", "abc\nprivate detail", "abc\u{202e}xyz", "someone@example.invalid"] {
+            precondition(CaptionMenu.label(name) == nil)
+        }
+
+        let release = CaptionMenu.Release(filename: "River.S01E03.1080p.WEB-DL-Team.mkv",
+                                          name: "Other title", description: nil)
+        let miss = "River.S01E04.1080p.WEB-DL-Team.srt"
+        let wrong = "River.S01E03.1080p.WEB-DL-Other.srt"
+        let match = "river s01e03 1080p web dl Team.eng.SDH.srt"
+        let otherMatch = "River.S01E03.1080p.WEB-DL-Team.forced.en.ass"
+        let choices = [miss, wrong, match, "", otherMatch, "Other title.srt"]
+        let ranked = release.ordered(choices, language: "en", releaseName: { $0 })
+        precondition(ranked.map(\.file) == [match, otherMatch, miss, wrong, "", "Other title.srt"])
+        precondition(ranked.map(\.matched) == [true, true, false, false, false, false])
+        precondition(release.ordered(Array(repeating: miss, count: 70) + [match],
+                                     language: "en", releaseName: { $0 }).prefix(60).first?.file == match)
+        let fallback = CaptionMenu.Release(filename: nil, name: "1080p",
+            description: "River.S01E03.1080p.WEB-DL-Team\nhttps://example.invalid/private")
+        precondition(fallback.ordered([miss, match], language: "en", releaseName: { $0 }).first?.file == match)
+        let absent = CaptionMenu.Release(filename: nil, name: nil, description: nil)
+        precondition(absent.ordered(choices, language: "en", releaseName: { $0 }).map(\.file) == choices)
+        let file = AddonSubtitle(url: "https://example.invalid/sub", lang: "eng", addonName: "Provider",
+                                 releaseName: "https://example.invalid/private?token=abc")
+        let second = AddonSubtitle(url: "https://example.invalid/other", lang: "fr", addonName: "Service")
+        let pool = SubtitlePoolClient.PooledSubtitle(id: 77, lang: "en", url: URL(string: "https://example.invalid/list")!)
+        precondition(file.captionMenuTitle == "Provider")
+        func menu(_ engine: any PlayerEngine, list: [AddonSubtitle] = [file, second]) -> CaptionOffers {
+            CaptionOffers(player: engine, tracks: tracks, addons: list, pooled: [pool],
+                          folder: [.init(language: "en")], addedURLs: [file.url], addedPoolIDs: [pool.id])
+        }
+        let mpv = MPVMetalViewController()
+        precondition(menu(mpv).counts == ["en": 4, "fr": 2])
+        mpv.alignedExternalSubtitle = .init(url: file.url, title: "Selected", lang: "en")
+        precondition(menu(mpv).alignedOnly != nil && menu(mpv).counts["en"] == 5)
+        mpv.originalTrack = added.id
+        precondition(menu(mpv).alignedTrack == added.id && menu(mpv).counts["en"] == 4)
+        let av = AVPlayerEngineController()
+        av.externalLocalSubtitleID = pool.url
+        precondition(menu(av).pooled.isEmpty && menu(av).addons.count == 2)
+        av.externalLocalSubtitleID = URL(string: file.url)
+        precondition(menu(av).pooled.count == 1 && menu(av).addons.count == 1)
+        let native = AetherEngineController()
+        native.mountedCaptionURLs = [file.url]
+        precondition(menu(native).addons.count == 1)
+        TrackSelector.preferred = "en"
+        precondition(menu(native).addons.isEmpty && menu(native).counts["fr"] == 1)
+        native.mountedCaptionURLs = []
+        precondition(menu(native, list: Array(repeating: file, count: 90)).counts["en"] == 65)
+        let best = AddonSubtitle(url: "https://example.invalid/best", lang: "en-GB",
+                                  addonName: "Other provider", releaseName: match)
+        let choicesMenu = menu(native, list: Array(repeating: file, count: 90) + [best])
+        let rows = choicesMenu.rows(language: "en", primary: 4, release: release, loadingURL: nil, preferred: nil,
+            addonBadge: { $0.url == best.url ? "Timing verified" : nil }, poolBadge: { _ in nil })
+        precondition(rows.filter(\.header).map(\.label) == ["Added", "Embedded", "External"])
+        precondition(rows.filter(\.selected).map(\.accessibilityID) == ["subtitles.primary.4"])
+        precondition(rows.filter { !$0.header }.count == choicesMenu.counts["en"])
+        precondition(rows.first { $0.label == "Images" }?.choice == nil)
+        let links = rows.compactMap { row -> String? in
+            if case .addon(let sub) = row.choice { return sub.url }
+            return nil
+        }
+        precondition(links.count == 60 && links.first == best.url)
+        precondition(rows.first { $0.label == best.captionMenuTitle }?.detail == "Release match · Timing verified")
+        precondition(rows.allSatisfy { !($0.label + $0.detail + ($0.accessibilityID ?? "")).contains("example.invalid") })
+        let off = choicesMenu.rows(language: "en", primary: nil, release: absent, loadingURL: best.url,
+            preferred: nil, addonBadge: { _ in nil }, poolBadge: { _ in nil })
+        precondition(off.allSatisfy { !$0.selected })
+        print("PASS caption menu sections, ISO aliases, retained Off, private labels, stable exact release priority before limit")
+    }
+}
+
+// Minimal host boundaries for the maintained menu policies. The values stay entirely local.
+struct PlayerAlignedSubtitleSelection { let url: String, title: String, lang: String }
+struct AddonSubtitle {
+    let url: String, lang: String, addonName: String
+    var releaseName: String?
+}
+struct NetworkShareSubtitle: Equatable { var language: String?; var label = "Local file" }
+enum SubtitlePoolClient {
+    struct PooledSubtitle { let id: Int, lang: String, url: URL }
+}
+@MainActor protocol PlayerEngine: AnyObject {
+    var alignedExternalSubtitle: PlayerAlignedSubtitleSelection? { get }
+}
+@MainActor final class MPVMetalViewController: PlayerEngine {
+    var activeLoadToken: Int? = 2
+    var alignedExternalSubtitle: PlayerAlignedSubtitleSelection?
+    var originalTrack: Int?
+    func isMountedAddonSubtitle(track: Int, load: Int, url: URL, key: String) -> Bool {
+        load == activeLoadToken && track == originalTrack && url.absoluteString == alignedExternalSubtitle?.url
+    }
+}
+@MainActor final class AVPlayerEngineController: PlayerEngine {
+    var alignedExternalSubtitle: PlayerAlignedSubtitleSelection?
+    var externalLocalSubtitleID: URL?
+}
+@MainActor final class AetherEngineController: PlayerEngine {
+    var alignedExternalSubtitle: PlayerAlignedSubtitleSelection?
+    var mountedCaptionURLs = Set<String>()
+}
+enum SubtitleTimingCoordinator {
+    static func poolKey(id: String) -> String { id }
+    static func addonKey(url: String) -> String { url }
+}
+@MainActor enum TrackSelector {
+    static var preferred: String?
+    static func keepingPreferredSubtitleLanguages<T>(_ items: [T], language: (T) -> String) -> [T] {
+        guard let preferred else { return items }
+        return items.filter { [preferred, "und"].contains(language($0)) }
+    }
+}

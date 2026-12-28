@@ -246,7 +246,7 @@ internal class NextVideoBuffer private constructor(
             runCatching { LocalDateTime.parse(it, format).toInstant(ZoneOffset.UTC).toEpochMilli() }.getOrNull()
         }
 
-        private fun expiresAt(url: HttpUrl): Long? {
+        internal fun expiresAt(url: HttpUrl): Long? {
             val fields = (0 until url.querySize).map { url.queryParameterName(it).lowercase() to url.queryParameterValue(it) }
             return fields.mapNotNull { (key, value) ->
                 when (key) {

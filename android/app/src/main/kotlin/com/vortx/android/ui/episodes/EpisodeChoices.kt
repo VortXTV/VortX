@@ -1,6 +1,7 @@
 package com.vortx.android.ui.episodes
 
 import androidx.compose.runtime.*
+import com.vortx.android.ui.keyedContent
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.VortXApplication
@@ -69,8 +70,8 @@ internal fun rememberEpisodeChoices(
         }
         active
     } else null
-    return key(vm, visit ?: detail, room, roster, selection, generation, forPlayback) {
-        val epoch = remember { PlaybackOwnerEpoch.capture() } ?: return@key null
+    return keyedContent(vm, visit ?: detail, room, roster, selection, generation, forPlayback) {
+        val epoch = remember { PlaybackOwnerEpoch.capture() } ?: return@keyedContent null
         val access = selection
         val version = generation
         fun admitted(mounting: String?) = PlaybackOwnerEpoch.isCurrent(epoch) && profiles.pickerRoster.value === roster &&

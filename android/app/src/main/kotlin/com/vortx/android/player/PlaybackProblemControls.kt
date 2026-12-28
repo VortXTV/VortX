@@ -66,7 +66,7 @@ import kotlinx.coroutines.delay
 @Composable
 internal fun rememberPlaybackProblem(
     holder: AtomicReference<PlayerEngine?>, owner: PlaybackOwnerToken?, engine: PlayerEngine?,
-    tv: Boolean, enabled: Boolean, privatePlayback: Boolean,
+    tv: Boolean, sheets: PlayerSheetState, enabled: Boolean, privatePlayback: Boolean,
 ): PlaybackProblemUi? {
     val activity = LocalContext.current.findActivity() ?: return null
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -95,19 +95,19 @@ internal fun rememberPlaybackProblem(
         return null
     }
     SideEffect { problem.bind(engine) }
-    ObserveProblem(problem)
+    ObserveProblem(problem, sheets)
     return problem
 }
 
 @Composable
-private fun ObserveProblem(problem: PlaybackProblemUi) {
+private fun ObserveProblem(problem: PlaybackProblemUi, sheets: PlayerSheetState) {
     LaunchedEffect(problem, problem.mode) {
         while (problem.mode == PlaybackProblemUi.Mode.ACTIVE) {
             delay(1_000L)
             problem.tick()
         }
     }
-    if (problem.open) ProblemDialog(problem)
+    if (problem.open) ProblemDialog(problem, sheets)
 }
 
 internal class PlaybackProblemUi(
@@ -115,7 +115,11 @@ internal class PlaybackProblemUi(
     private val holder: AtomicReference<PlayerEngine?>,
     private val eligible: () -> Boolean,
 ) {
-    enum class Mode { IDLE, ACTIVE, REPORT }
+    enum class Mode {
+        IDLE, ACTIVE, REPORT;
+
+        fun showsShortcut(controlsVisible: Boolean) = this == ACTIVE || (this == REPORT && controlsVisible)
+    }
     private var engine: PlayerEngine? = null
     private var retired = false
     private var local = true
@@ -308,7 +312,13 @@ private fun ProblemAction(label: String, modifier: Modifier = Modifier, onClick:
 }
 
 @Composable
-private fun ProblemDialog(problem: PlaybackProblemUi) {
+private fun ProblemDialog(problem: PlaybackProblemUi, sheets: PlayerSheetState) {
+    val origin = remember(problem, sheets) { sheets.page }
+    // Back dismisses only the dialog. Explicit completion also leaves its invoking sheet.
+    fun finish(action: () -> Unit) {
+        action()
+        if (!problem.open && sheets.page === origin && origin.sheet != ControlSheet.NONE) sheets.value = ControlSheet.NONE
+    }
     val context = LocalContext.current
     val reviewed = problem.rows
     var copied by remember(reviewed) { mutableStateOf<Boolean?>(null) }
@@ -323,7 +333,8 @@ private fun ProblemDialog(problem: PlaybackProblemUi) {
             }
         }
         LazyColumn(
-            Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)
+            Modifier.playerSheetBackKeys(problem, problem::close)
+                .windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp)
                 .widthIn(max = 640.dp).fillMaxWidth().heightIn(max = 560.dp)
                 .background(Color(0xFF131418), RoundedCornerShape(20.dp)).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -348,10 +359,12 @@ private fun ProblemDialog(problem: PlaybackProblemUi) {
             }
             item {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ProblemAction(stringResource(R.string.playback_info_close), Modifier.focusRequester(closeFocus), problem::close)
+                    ProblemAction(stringResource(R.string.playback_info_close), Modifier.focusRequester(closeFocus)) {
+                        finish(problem::close)
+                    }
                     when (problem.mode) {
                         PlaybackProblemUi.Mode.IDLE ->
-                            ProblemAction(stringResource(R.string.playback_problem_confirm), onClick = problem::start)
+                            ProblemAction(stringResource(R.string.playback_problem_confirm)) { finish(problem::start) }
                         PlaybackProblemUi.Mode.ACTIVE -> {
                             if (problem.marks < PlaybackProblem.MAX_MARKS)
                                 ProblemAction(stringResource(R.string.playback_problem_add), onClick = problem::mark)
@@ -364,7 +377,7 @@ private fun ProblemDialog(problem: PlaybackProblemUi) {
                         }
                     }
                     if (problem.mode != PlaybackProblemUi.Mode.IDLE)
-                        ProblemAction(stringResource(R.string.playback_problem_discard), onClick = problem::discard)
+                        ProblemAction(stringResource(R.string.playback_problem_discard)) { finish(problem::discard) }
                 }
             }
             copied?.let { ok -> item {

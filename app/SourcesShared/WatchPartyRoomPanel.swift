@@ -1210,6 +1210,7 @@ struct WatchPartyRoomPanel: View {
     var onRevealInvite: (() -> Void)?
     var onOpenTitle: (() -> Void)?
     var onChooseSource: (() -> Void)?
+    var onBack: (() -> Void)?
     @ObservedObject private var pending = WatchPartyPendingInvite.shared
     @State private var inviteText = ""
     @State private var enteringInvite = false
@@ -1345,7 +1346,7 @@ struct WatchPartyRoomPanel: View {
             if model.isPairingChatPhone { model.cancelChatPhone() }
             else if let preview = model.preview { model.decline(preview.id) }
             else if enteringInvite && !model.isBusy { cancelEntry() }
-            else { onClose() }
+            else { (onBack ?? onClose)() }
         }
         #endif
     }
@@ -1366,6 +1367,12 @@ struct WatchPartyRoomPanel: View {
 
     private var footer: some View {
         Group {
+            if let onBack, !model.isPairingChatPhone, model.preview == nil, !enteringInvite {
+                Button("Back", action: onBack)
+                    #if !os(tvOS)
+                    .keyboardShortcut(.cancelAction)
+                    #endif
+            }
             Button(model.connected && model.hasPlayer ? "Back to player" : "Close", action: onClose)
                 .focused($focus, equals: .back)
             if !model.isPairingChatPhone && model.connected && model.preview == nil {

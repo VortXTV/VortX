@@ -13,7 +13,67 @@ struct PlayerBrowsePolicy {
         var title: String? = nil
     }
 
-    enum Row: String, Hashable { case episodes, navigator, seasons, collection, related, feedback }
+    enum Row: String, Hashable { case episodes, navigator, seasons, collection, related }
+
+    struct Appearance {
+        let reduceMotion: Bool
+        var opaque = false
+
+        var tintOpacity: Double { opaque ? 1 : 0.25 }
+        var enter: Double { reduceMotion ? 0 : 0.32 }
+        var exit: Double { reduceMotion ? 0 : 0.22 }
+        var focus: Double { reduceMotion ? 0 : 0.15 }
+        var scroll: Double { reduceMotion ? 0 : 0.24 }
+    }
+
+    struct Layout {
+        let row: Row
+        let landscapeCards: Bool
+        let remote: Bool
+
+        var landscape: Bool { row == .episodes || landscapeCards }
+        var width: CGFloat { landscape ? (remote ? 308 : 178) : (remote ? 162 : 108) }
+        var height: CGFloat { width * (landscape ? 9.0 / 16 : 1.5) }
+    }
+
+    /// The first successful image wins. A failed landscape request must still leave
+    /// the original poster available, without sending a local identifier to lookup.
+    struct Artwork: Equatable {
+        let landscape: Bool
+        let still: String?
+        let id: String?
+        let type: String
+        let posters: [String?]
+
+        @MainActor func load<Image>(backdrop: (String, String) async -> String?,
+                                    image: (String) async -> Image?) async -> Image? {
+            if landscape {
+                if let frame = await ArtworkFallbackPolicy.firstAvailable(ArtworkFallbackPolicy.candidates([still]), load: image) {
+                    return frame
+                }
+                if !Task.isCancelled, let id, PlayerBrowsePolicy.publicID(id, type: type),
+                   let wide = await backdrop(id, type),
+                   let result = await ArtworkFallbackPolicy.firstAvailable(ArtworkFallbackPolicy.candidates([wide]), load: image) {
+                    return result
+                }
+            }
+            return await ArtworkFallbackPolicy.firstAvailable(ArtworkFallbackPolicy.candidates(posters), load: image)
+        }
+    }
+
+    /// One physical Select can open a title or present its menu, never both.
+    /// The target includes the drawer ID, focus and recommendation revision.
+    struct RecommendationPress {
+        enum Action { case open, menu }
+        private var target: String?
+        mutating func begin(_ identity: String) { target = identity }
+        mutating func cancel() { target = nil }
+        mutating func finish(current: String?, held: Bool) -> Action? {
+            defer { cancel() }
+            guard let target, target == current else { return nil }
+            return held ? .menu : .open
+        }
+    }
 
     struct Cell: Hashable {
         let row: Row
@@ -39,6 +99,8 @@ struct PlayerBrowsePolicy {
     private(set) var seasonJump = 0
     private(set) var activeSeason: Int?
     private let starts: [Int: Int]
+    private let seasonStills: [Int: String]
+    private var titlePositions: [Row: Int] = [:]
     private let watched: Set<String>
     private let protect: Bool
 
@@ -55,9 +117,15 @@ struct PlayerBrowsePolicy {
         self.ordered = rows
         episodes = rows
         var first = [Int: Int]()
+        var stills = [Int: String]()
         var numbers = [Int]()
         var episodesBySeason = [Int: [Int]]()
         for (index, episode) in rows.enumerated() {
+            // A transient episode reveal must never leak into a season tile.
+            if stills[episode.season] == nil, (episode.released ?? .distantPast) <= now,
+               !protect || episode.id == current || watched.contains(episode.id) {
+                stills[episode.season] = ArtworkFallbackPolicy.candidates([episode.thumbnail]).first
+            }
             if rows.count > 100 { episodesBySeason[episode.season, default: []].append(episode.number) }
             if first[episode.season] == nil {
                 first[episode.season] = index
@@ -66,6 +134,7 @@ struct PlayerBrowsePolicy {
         }
         sectionsBySeason = episodesBySeason.mapValues(EpisodeNavigator.sections)
         starts = first
+        seasonStills = stills
         seasons = numbers
         let index = rows.firstIndex { $0.id == current }
         if let index, index + 1 < rows.count, (rows[index + 1].released ?? .distantPast) <= now {
@@ -151,6 +220,14 @@ struct PlayerBrowsePolicy {
         return protect && id != current && !watched.contains(id) && focus != Cell(row: .episodes, index: index)
     }
 
+    func still(for cell: Cell) -> String? {
+        switch cell.row {
+        case .episodes where !concealed(cell.index): return episodes[cell.index].thumbnail
+        case .seasons where seasons.indices.contains(cell.index): return seasonStills[seasons[cell.index]]
+        default: return nil
+        }
+    }
+
     /// A nil rail identifies a vertical scroll of the whole drawer.
     func clearsPreview(onDragIn rail: Row?, focusedInput: Bool) -> Bool {
         !focusedInput && focus?.row == .episodes && (rail == nil || rail == .episodes)
@@ -169,6 +246,7 @@ struct PlayerBrowsePolicy {
         if let cell, cell.row == .episodes, !episodes.indices.contains(cell.index) { return }
         if let cell, cell.row == .seasons, !seasons.indices.contains(cell.index) { return }
         if !seed { navigated = true }
+        if let cell, cell.row == .collection || cell.row == .related { titlePositions[cell.row] = cell.index }
         if let cell, cell.row == .episodes {
             if !navigation.filtered { activeSeason = episodes[cell.index].season }
             episodeStart = cell.index
@@ -243,27 +321,38 @@ struct PlayerBrowsePolicy {
     /// refresh inserts earlier episodes or another season.
     mutating func restoreRemoteSelection(from previous: Self) -> Bool {
         guard previous.navigated else { return true }
+        titlePositions = previous.titlePositions
         if previous.navigation.filtered || previous.episodeSearchID != nil || previous.focus?.row == .navigator {
             guard let season = previous.activeSeason, starts[season] != nil else { return false }
             jump(to: season, focusEpisode: false)
             episodeSearchID = previous.episodeSearchID
             navigateEpisodes(previous.navigation, focusEpisode: false)
         }
+        // A refresh can insert episodes before an unfocused touch anchor. Keep its
+        // stable identity separate from focus so restoring it cannot reveal a preview.
+        navigationRevision = previous.navigationRevision
+        seasonJump = previous.seasonJump
+        if let season = previous.activeSeason, starts[season] != nil { activeSeason = season }
+        if let start = previous.episodeStart {
+            let old = previous.episodes[start]
+            let position = episodes.firstIndex {
+                $0.id == old.id && $0.season == old.season && $0.number == old.number
+            }
+            if let position { episodeStart = position }
+            else if previous.focus?.row == .episodes { return false }
+        }
         guard let cell = previous.focus else { focus(nil); return true }
         switch cell.row {
         case .episodes:
-            let old = previous.episodes[cell.index]
-            guard let index = episodes.firstIndex(where: {
-                $0.id == old.id && $0.season == old.season && $0.number == old.number
-            }) else { return false }
-            focus(Cell(row: .episodes, index: index))
+            guard let episodeStart else { return false }
+            focus(Cell(row: .episodes, index: episodeStart))
         case .navigator:
             guard canNavigate, cell.index == 0 || sections == previous.sections else { return false }
             focus(cell)
         case .seasons:
             guard seasons.count > 1, let index = seasons.firstIndex(of: previous.seasons[cell.index]) else { return false }
             focus(Cell(row: .seasons, index: index))
-        case .related, .feedback, .collection:
+        case .related, .collection:
             // The menu retains the exact ordered title lists for the refreshed drawer.
             focus(cell)
         }
@@ -281,9 +370,7 @@ struct PlayerBrowsePolicy {
         let (row, count) = rows[position]
         let first: Int
         if let focus, focus.row == row { first = focus.index + dx }
-        else if let focus, (row == .feedback && focus.row == .related) || (row == .related && focus.row == .feedback) {
-            first = focus.index
-        }
+        else if let previous = titlePositions[row] { first = previous }
         else if row == .episodes { first = episodeStart ?? 0 }
         else if row == .seasons { first = activeSeason.flatMap { seasons.firstIndex(of: $0) } ?? 0 }
         else { first = 0 }

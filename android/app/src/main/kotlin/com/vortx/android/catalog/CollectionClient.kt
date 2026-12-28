@@ -69,6 +69,7 @@ object CollectionClient {
                     type = MediaType.MOVIE,
                     name = title,
                     poster = posterPath?.let { "${CatalogTmdbEdge.IMAGE_BASE}/w342$it" },
+                    background = entry.tmdbCardBackdrop(),
                     year = date.take(4).takeIf { it.length == 4 },
                 ),
             )

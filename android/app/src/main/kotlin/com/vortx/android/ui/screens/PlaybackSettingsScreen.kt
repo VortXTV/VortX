@@ -722,7 +722,7 @@ fun PlaybackSettingsScreen(
                 if (trackStore.canEditPriorities) {
                     ToggleRow(
                         label = "Autoplay with sound",
-                        detail = "Start trailer previews with sound when media volume is on.",
+                        detail = "Allow sound after five seconds of inactivity, while the preview fills the screen.",
                         checked = autoplay.sound,
                         onCheckedChange = { updateAutoplay(autoplay.copy(sound = it)) },
                     )

@@ -53,8 +53,10 @@ contract(source.includes('let work = Task.detached(priority: .utility)'),'factor
 const holder=block(source,'final class AVPlayerColdRemuxPreparation:');
 const methods=['private func claimTerminalAndRetireContribution(', 'private func replaceContributionPlayerItem(',
 'private func cancelColdLocalRemuxPreparation()','private func beginColdLocalRemuxMount(',
-'private func failRemuxMount(','private func finishLoadAsset(','private func pendingLoadIsCurrent(','private func attachPreparedItem(']
-.map(m=>block(source,m)).join('\n').replaceAll('private func ','func ');
+'private func failRemuxMount(','private func previewOutputForCurrentItem(','private func finishLoadAsset(','private func pendingLoadIsCurrent(','private func attachPreparedItem(']
+.map(m=>block(source,m)).join('\n').replaceAll('private func ','func ')
+ // Run the tvOS branch against inert doubles on the Mac. Real SDK checks keep the platform guards.
+ .replaceAll('#if os(tvOS)', '#if os(tvOS) || !REAL_SDK');
 const fixture=read('app/Tests/AVPlayerColdRemuxContractTests.swift').replace('/* HOLDER */',holder).replace('/* METHODS */',methods);
 const file=compileRun('avplayer-cold-remux',fixture);
 for(const [sdk,target] of [['macosx','arm64-apple-macos14.0'],['iphonesimulator','arm64-apple-ios17.0-simulator'],['appletvsimulator','arm64-apple-tvos17.0-simulator']])sdkCheck(file,sdk,target,['-D','REAL_SDK','-warnings-as-errors']);

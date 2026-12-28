@@ -120,7 +120,13 @@ private fun HomeWatchRows(
     val shown = remember(PublishedHomeRows(board), edits, repository, owner) {
         if (repository == null) board else edits?.snapshot.recommendationBoard(board, owner)
     }
-    CompositionLocalProvider(LocalHomeWatch provides display, LocalHomeRecommendations provides edits) { content(shown) }
+    CompositionLocalProvider(
+        LocalHomeWatch provides display,
+        LocalHomeRecommendations provides edits,
+        LocalCardTrailerAdmission provides { _, expected ->
+            owner == expected && viewModel.homeWatchCurrent(rows, owner, generation)
+        },
+    ) { content(shown) }
     RecommendationUndo(edits)
 }
 

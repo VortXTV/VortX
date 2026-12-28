@@ -74,6 +74,8 @@ function isTextInput(node: EventTarget | null): boolean {
  *  shell: brand, main content, and the tabbar. */
 function scopeRoots(): HTMLElement[] {
   if (isPlayerOpen()) return [];
+  const menu = el("card-menu");
+  if (menu) return [menu];
   const chooser = el("source-badge-chooser");
   if (chooser) return [chooser];
   const preview = el("discover-preview");
@@ -240,6 +242,8 @@ function back(canExit = true): boolean {
     if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
     return true;
   }
+  const menu = el("card-menu") ?? el("card-trailer-status");
+  if (menu) { menu.click(); return true; }
   const keep = el("source-badge-chooser")?.querySelector<HTMLElement>('[data-choice="keep"]');
   if (keep) { keep.click(); return true; }
   const previewBack = el("discover-preview")?.querySelector<HTMLElement>('[data-preview="back"]');
@@ -398,6 +402,8 @@ const CONTROLLER_DIRECTIONS: Readonly<Record<string, Dir>> = { moveUp: "up", mov
  *  a poster left behind when its title page opened over it) only seats focus, so it never presses something hidden.
  *  Returns whether the press was used. */
 export function controllerNavigate(action: string): boolean {
+  // At the end of a rail the controller produces neither a DOM key nor a focus change.
+  if (el("featured")?.classList.contains("preview-playing")) window.dispatchEvent(new Event("vortx:controller-input"));
   if (action === "back") return back(active);
   if (isPlayerOpen()) return false;
   const roots = scopeRoots();

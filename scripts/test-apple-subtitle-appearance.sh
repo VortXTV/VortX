@@ -31,6 +31,7 @@ SWIFT
 sources=("$style" "$out/NativeRule.swift" app/Sources/Player/AVEmbeddedSubtitleBackground.swift app/SourcesShared/SubtitleAppearanceSettings.swift app/Tests/SubtitleAppearanceFixtures.swift
     app/SourcesShared/LegacyWatchOwnership.swift
     app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeRules.swift
+    app/Sources/Player/PlainCaptionText.swift
     app/Sources/Player/SubtitleCueRenderer.swift app/SourcesShared/SubtitleReferencePresentation.swift
     "$out/Query.swift")
 "${compile[@]}" -target "$(uname -m)-apple-macosx14.0" "${sources[@]}" app/Tests/SubtitleAppearanceTests.swift -o "$out/look"

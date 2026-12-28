@@ -9,7 +9,7 @@ import type { Addon } from "./lib/types";
 import { loadInstalledAddons } from "./lib/store";
 import { actionOf, el } from "./lib/dom";
 import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRailCount, setAccountWatchlist, nativeWatchlistItems } from "./lib/store";
-import { adoptWatchPath, navigate, onRouteChange, parseRoute, replaceRoute, type Route } from "./lib/router";
+import { adoptWatchPath, hashFor, navigate, onRouteChange, parseRoute, replaceRoute, type Route } from "./lib/router";
 import { editingKey } from "./lib/playerSeek";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
 import { isDesktop, nativePlaybackOwned, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
@@ -28,6 +28,7 @@ import {
 import { bindSearchForm, disposeSearch, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
 import { disposeLibrary, renderLibrary } from "./views/library";
+import type { ResumeVisit } from "./views/homeWatch";
 import type { MixVisit } from "./views/seriesMixes";
 import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
 import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
@@ -143,7 +144,7 @@ function pageTitle(route: Route): string {
 }
 
 /** Render a route. Async surfaces paint a shell synchronously, then stream content in. */
-async function renderRoute(route: Route): Promise<void> {
+async function renderRoute(route: Route, resume?: ResumeVisit): Promise<void> {
   const incoming = pendingMix;
   pendingMix = undefined;
   const mix = incoming && route.name === "detail" && route.type === "series" && route.id === incoming.route.id &&
@@ -176,7 +177,15 @@ async function renderRoute(route: Route): Promise<void> {
   switch (route.name) {
     case "home": {
       const order = renderBoardShell(mainHost(), addons);
-      await loadBoard(addons, order);
+      await loadBoard(addons, order, visit => {
+        if (playbackBusy() || document.hidden || !visit.current()) return;
+        const { type, id } = visit.entry;
+        const target = { name: "detail", type, id } as const;
+        // Deliver the press synchronously. Back, reload and shared links carry only the plain title.
+        try { history.pushState(null, "", hashFor(target)); }
+        catch { navigate(target); return; }
+        void renderRoute(target, visit);
+      });
       return;
     }
     case "discover": {
@@ -225,7 +234,7 @@ async function renderRoute(route: Route): Promise<void> {
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
-      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused, mix);
+      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused, mix, resume);
       return;
     }
   }
@@ -411,7 +420,7 @@ async function start(): Promise<void> {
   wireGlobalClicks();
   initSavedPosters();
   focusLookup = bindFocusLookup(() => addons);
-  initCardMenu(focusLookup.hold); // right-click / long-press context menu on poster cards
+  initCardMenu(); // right-click / long-press context menu on poster cards
   initTvPlatform(); // D-pad + OK + BACK remote input on webOS/Tizen; no-op in the browser
   startEpisodeAlerts(el("episode-reminder")!);
   initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on

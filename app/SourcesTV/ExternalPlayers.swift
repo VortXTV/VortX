@@ -18,9 +18,10 @@ enum ExternalPlayers {
     struct Player: Identifiable, Sendable {
         let name: String
         let scheme: String                       // bare scheme for the canOpenURL probe
-        let launch: @Sendable (URL, PlaybackMeta?, ExternalSubtitle?) -> URL?
+        fileprivate let launch: (@Sendable (URL, PlaybackMeta?, ExternalSubtitle?) -> URL?)?
         var id: String { name }
-        var acceptsPublicSubtitles: Bool { scheme == "infuse" || scheme == "nativeplayer" }
+        var isVidHub: Bool { scheme == VidHubHandoff.scheme }
+        var acceptsPublicSubtitles: Bool { scheme == "infuse" || scheme == "nativeplayer" || isVidHub }
     }
 
     /// Curated tvOS players that expose a URL-scheme handoff, preferred order. Keep the
@@ -29,6 +30,7 @@ enum ExternalPlayers {
     static let candidates: [Player] = [
         Player(name: "Infuse", scheme: "infuse",
                launch: { stream, metadata, _ in InfuseDeepLink.playURL(stream: stream, metadata: metadata) }),
+        Player(name: VidHubHandoff.name, scheme: VidHubHandoff.scheme, launch: nil),
         Player(name: "Native Player", scheme: "nativeplayer",
                launch: { stream, metadata, subtitle in
                    nativePlayerURL(stream, title: metadata?.name, subtitle: subtitle)
@@ -64,16 +66,13 @@ enum ExternalPlayers {
         }
     }
 
-    /// What the player menu should list: ALWAYS the full curated list. canOpenURL detection is
-    /// unreliable on tvOS (it can both miss an installed player and false-positive a single scheme,
-    /// which is why the menu was showing only VLC even with nothing installed), so every player
-    /// stays selectable and the user picks whichever they actually have. Detected players sort
-    /// first so a known-installed one is the top pick; opening an absent player just no-ops.
+    /// Keep the established players selectable after a missed tvOS probe.
+    /// VidHub requires a handler before its anonymous network check can run.
     @MainActor
     static func menu() -> [Player] {
         let installed = detected()
         let installedIDs = Set(installed.map(\.id))
-        return installed + candidates.filter { !installedIDs.contains($0.id) }
+        return installed + candidates.filter { !$0.isVidHub && !installedIDs.contains($0.id) }
     }
 
     /// True when this player is detected as installed (so the menu can mark untested rows).
@@ -87,23 +86,29 @@ enum ExternalPlayers {
     /// unknown id == the built-in libmpv player). Settings binds an @AppStorage Picker to this.
     static let defaultKey = "stremiox.player.tvDefaultPlayer"
 
-    /// The user's chosen default player to auto-hand-off every eligible stream to, or nil for the
-    /// built-in player. Resolved from the full curated list (not `detected()`): tvOS canOpenURL is
-    /// unreliable, so a player the user deliberately picked is trusted even if detection misses it.
-    static func defaultPlayer() -> Player? {
-        guard let id = UserDefaults.standard.string(forKey: defaultKey), !id.isEmpty else { return nil }
-        return candidates.first { $0.id == id }
+    /// A missing VidHub installation falls back to the built-in player.
+    /// Keep the stored preference intact in case the app is reinstalled.
+    @MainActor static func defaultPlayer() -> Player? {
+        guard let id = UserDefaults.standard.string(forKey: defaultKey),
+              let player = candidates.first(where: { $0.id == id }),
+              !player.isVidHub || isInstalled(player) else { return nil }
+        return player
     }
 
-    /// Infuse alone registers a return and receives a resume position. Both Infuse and
-    /// Native Player accept a separately approved public subtitle.
+    /// Only Infuse registers a return. VidHub can resume without a callback.
     @MainActor @discardableResult
     static func open(_ streamURL: URL, in player: Player, metadata: PlaybackMeta? = nil,
                      startSeconds: Double? = nil, durationSeconds: Double? = nil,
-                     subtitle: ExternalSubtitle? = nil,
+                     source: CoreStream? = nil, subtitle: ExternalSubtitle? = nil,
                      isCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
                      completion: @escaping @MainActor @Sendable (Bool) -> Void = { _ in }) -> Bool {
         guard isCurrent() else { return false }
+        if player.isVidHub {
+            return VidHubHandoff.open(streamURL, source: source, metadata: metadata, startSeconds: startSeconds,
+                                     subtitle: subtitle, isCurrent: isCurrent, installed: { isInstalled(player) },
+                                     launch: { UIApplication.shared.open($0, options: [:], completionHandler: $1) },
+                                     completion: completion)
+        }
         if player.scheme == "infuse" {
             let viewer = InfuseReturnCoordinator.captureViewer()
             Task { @MainActor in
@@ -131,7 +136,7 @@ enum ExternalPlayers {
             return true
         }
         guard subtitle == nil || player.acceptsPublicSubtitles,
-              let url = player.launch(streamURL, metadata, subtitle) else { completion(false); return false }
+              let url = player.launch?(streamURL, metadata, subtitle) else { completion(false); return false }
         UIApplication.shared.open(url, options: [:]) { launched in
             Task { @MainActor in
                 guard isCurrent() else { return }

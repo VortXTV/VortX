@@ -42,7 +42,7 @@ class FakeVideo extends EventTarget {
 }
 
 /** Real controls over a stand-in player: actions run through the timing machine as player.ts runs them. */
-function mount(cues, { key = "addon:one", onSubtitleFile } = {}) {
+function mount(cues, { key = "addon:one", onSubtitleFile, canSeek } = {}) {
   const host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
   const video = new FakeVideo();
@@ -55,7 +55,7 @@ function mount(cues, { key = "addon:one", onSubtitleFile } = {}) {
     title: "Timing",
     skipStep: 10,
     onSelectSubtitle() {},
-    onSubtitleFile,
+    onSubtitleFile, canSeek,
     timing: () => ({ state: machine, status: statusText(machine), active }),
     onTimingAction(action) {
       actions.push(action);
@@ -250,6 +250,39 @@ test("two matched lines far enough apart apply the frame rate fix they measure, 
   assert.equal(ui.status(), TIMING_COPY.ST_HAND_ORIGINAL, "Off keeps the hand value on the file's own times");
   assert.equal(dom.document.activeElement, ui.row("R_RATIO"), "back on the Timing group");
   ui.dispose();
+});
+
+test("Back must not rebuild subtitle tools after a source loses control", () => {
+  for (const id of ["R_LINE", "R_RATIO", "R_TAP"]) {
+    let current = true;
+    const ui = mount(LINES, { canSeek: () => current });
+    try {
+      ui.openMenu();
+      ui.row(id).click();
+      current = false;
+      assert.equal(ui.controller.dismissSurface(), true);
+      assert.equal(ui.menu.hidden, true, id);
+      assert.equal(ui.bar.hidden, true, id);
+      assert.equal(ui.controller.dismissSurface(), false);
+      assert.deepEqual(ui.actions, []);
+    } finally { ui.dispose(); }
+  }
+});
+
+test("Escape while typing in retired subtitle search cannot restore a previous menu", () => {
+  let current = true;
+  const ui = mount(LINES, { canSeek: () => current });
+  try {
+    ui.video.currentTime = 62;
+    ui.video.pause();
+    ui.openMenu();
+    ui.row("R_LINE").click();
+    ui.type("First");
+    current = false;
+    ui.search().dispatchEvent(keydown("Escape"));
+    assert.equal(ui.menu.hidden, true);
+    assert.deepEqual(ui.actions, []);
+  } finally { ui.dispose(); }
 });
 
 test("the ear bar: two buttons by pointer, Mark and a question by keyboard, refusals keep it open", () => {

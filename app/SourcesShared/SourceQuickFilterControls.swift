@@ -187,6 +187,7 @@ struct SourceWaitingFilterControls: View {
 }
 
 struct SourceQuickFilterHelp: View {
+    @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     let pinContext: SourcePinContext?
     let groups: [SourceQuickFilterPolicy.Group]
     let hasSourceMenu: @MainActor (CoreStream) -> Bool
@@ -222,19 +223,21 @@ struct SourceQuickFilterHelp: View {
                 .font(Theme.Typography.label)
             #endif
         }
-        Text("This filter checks reported video codecs against this device’s hardware decoders. Playback, display and tracks may vary.")
-            .font(Theme.Typography.label)
-            #if os(tvOS)
-            .vortxSourceCaption()
-            #else
-            .foregroundStyle(Theme.Palette.textSecondary)
-            #endif
-        Text("List only; Play and Quality are unchanged. Cache reflects the last successful account check, not guaranteed availability. Range and codec are provider-reported, not verified. Unknown is not SDR or uncached.")
-            .font(Theme.Typography.label)
-            #if os(tvOS)
-            .vortxSourceCaption()
-            #else
-            .foregroundStyle(Theme.Palette.textTertiary)
-            #endif
+        if showSourceExplanations {
+            Text("This filter checks reported video codecs against this device’s hardware decoders. Playback, display and tracks may vary.")
+                .font(Theme.Typography.label)
+                #if os(tvOS)
+                .vortxSourceCaption()
+                #else
+                .foregroundStyle(Theme.Palette.textSecondary)
+                #endif
+            Text("List only; Play and Quality are unchanged. Cache reflects the last successful account check, not guaranteed availability. Range and codec are provider-reported, not verified. Unknown is not SDR or uncached.")
+                .font(Theme.Typography.label)
+                #if os(tvOS)
+                .vortxSourceCaption()
+                #else
+                .foregroundStyle(Theme.Palette.textTertiary)
+                #endif
+        }
     }
 }

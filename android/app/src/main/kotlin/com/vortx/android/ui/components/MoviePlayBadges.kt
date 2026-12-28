@@ -138,7 +138,11 @@ internal fun LibraryMoviePlays(
     val snapshot = if (expected != null && active == expected)
         rememberMovieSnapshot()?.takeIf { it.owner.native == expected } else null
     val plays = snapshot?.let { rememberVisibleMoviePlays(it) }
-    CompositionLocalProvider(LocalLibraryPlays provides plays, content = content)
+    CompositionLocalProvider(
+        LocalLibraryPlays provides plays,
+        LocalCardTrailerAdmission provides { _, owner -> owner == expected && owner == active },
+        content = content,
+    )
 }
 
 @Composable

@@ -6,6 +6,10 @@ import AVFoundation
 
 extension ThemeManager { var effectiveTextScale: Double { 1 } }
 
+#if os(iOS)
+extension EnvironmentValues { var cinemaCompactBottomInset: CGFloat { 0 } }
+#endif
+
 extension Theme.Palette {
     static let surface1 = Color.gray
     @MainActor static var onAccent: Color { .white }

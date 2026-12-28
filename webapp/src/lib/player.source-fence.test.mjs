@@ -380,6 +380,7 @@ async function withTimingSurfaces(run, { beforeControls, subtitleMenu } = {}) {
   try {
     await player.play("https://media.test/timing-surfaces.mp4", "Timing surfaces");
     const video = state.controls.at(-1).video;
+    video.style = {};
     video.textTracks.push({ kind: "subtitles", language: "fr", label: "FR", mode: "showing" });
     const machine = reduceTiming(initialTiming(WEB_CONTEXT), { type: "mount", subtitleKey: "addon:fixture", kind: "addon", eligible: true, record: null }).state;
     const snapshot = { state: machine, status: statusText(machine), active: { key: "addon:fixture", cues: FIXTURE_CUES } };
@@ -459,6 +460,10 @@ test("Escape inside the line picker or the ear bar closes only that surface and 
     assert.equal(reached.global, 0, "Escape in the ear bar never reaches the global handler");
     assert.deepEqual(actions, [], "closing a tool changes no timing");
 
+    assert.equal(menu.hidden, false, "Back restores Subtitles");
+    assert.equal(dom.document.activeElement, row("R_TAP"));
+    press("Escape");
+    assert.equal(reached.global, 0);
     press("Escape", dom.document.body);
     assert.equal(reached.global, 1, "with nothing open, Escape still reaches the global handler");
     press("j", dom.document.body);
@@ -493,6 +498,19 @@ test("the TV remote's BACK closes the ear bar, the line picker, the menu and the
       assert.equal(player.isPlayerOpen(), true);
     }
 
+    const settings = surface.querySelector("#pl-menu-settings");
+    const info = settings.querySelector('[data-action="player-info"]');
+    surface.querySelector("#pl-settings-btn").click();
+    info.click();
+    assert.equal(back(10009).defaultPrevented, true);
+    assert.equal(settings.hidden, false);
+    assert.equal(dom.document.activeElement, info);
+    dom.document.activeElement.dispatchEvent(keydown("Unidentified", { keyCode: 10009, repeat: true }));
+    assert.equal(settings.hidden, false);
+    assert.equal((await import("./tvnav.ts")).controllerNavigate("back"), true);
+    assert.equal(settings.hidden, true);
+    assert.equal(dom.document.activeElement.id, "pl-settings-btn");
+
     surface.querySelector("#pl-subs-btn").click();
     row("R_TAP").click();
     assert.equal(bar.hidden, false, "the ear bar is open");
@@ -500,7 +518,8 @@ test("the TV remote's BACK closes the ear bar, the line picker, the menu and the
     assert.equal(bar.hidden, true, "BACK closes the ear bar");
     assert.equal(player.isPlayerOpen(), true, "and leaves the player open");
 
-    surface.querySelector("#pl-subs-btn").click();
+    assert.equal(menu.hidden, false, "BACK restores Subtitles from the ear bar");
+    assert.equal(dom.document.activeElement, row("R_TAP"));
     row("R_LINE").click();
     assert.equal(menu.querySelector(".pl-menu-h").textContent, TIMING_COPY.T_LINE_TITLE);
     back(10009);

@@ -19,9 +19,9 @@ import Foundation
             target
         }
     }
-    struct ConnectivityMonitor {
-        static let shared = Self()
-        let hasConfirmedOfflinePath = true
+    @MainActor final class ConnectivityMonitor {
+        static let shared = ConnectivityMonitor()
+        var hasConfirmedOfflinePath = true
     }
     enum TraktAuth { static let storedSessionID: UUID? = nil }
     struct Intent {
@@ -81,6 +81,10 @@ import Foundation
         }
         func isCurrentLocalDownloadTarget(_ target: DownloadedContinueWatchingTarget) -> Bool { true }
         func rememberedDirectResume(_ item: CoreCWItem) -> (() -> Void)? { nil }
+        func resolveResume(_ item: CoreCWItem) {
+            if ConnectivityMonitor.shared.hasConfirmedOfflinePath { openDetails(item) }
+            else { presenter.request = "lookup-" + item.id }
+        }
         func tap(_ item: CoreCWItem) {
             resumeOfflineDownload(item, target: .init(id: item.id), profileID: profiles.activeID, remembered: nil)
         }
@@ -93,6 +97,15 @@ import Foundation
         let owner = tv.components(separatedBy: "struct CoreContinueWatchingRow: View {")[1]
             .components(separatedBy: "private func openDetails(")[0]
         let movie = CoreCWItem("movie", "a"), series = CoreCWItem("series", "b")
+        for reconnect in [true, false] {
+            let player = Presenter(), row = Row(player)
+            row.tap(movie)
+            ConnectivityMonitor.shared.hasConfirmedOfflinePath = !reconnect
+            player.reply(movie.id, available: false)
+            precondition(player.request == (reconnect ? "lookup-" + movie.id : nil))
+            precondition(row.detailTarget?.id == (reconnect ? nil : movie.id))
+            ConnectivityMonitor.shared.hasConfirmedOfflinePath = true
+        }
         for tv in [true, false] {
             let player = Presenter(), row = Row(player)
             row.tap(movie)

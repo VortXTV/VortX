@@ -860,6 +860,8 @@ struct UpcomingView: View {
                 guard model.isCurrent, rows.contains(where: { $0.event == row.event }) else { return }
                 detail = row
             }
+            .posterTitleMenu(type: row.type, id: row.metaId, title: row.title)
+            .posterTrailerWhile { detail == nil && model.isCurrent && rows.contains { $0.event == row.event } }
             #if !os(tvOS)
             Button {
                 guard model.isCurrent, rows.contains(where: { $0.event == row.event }) else { return }

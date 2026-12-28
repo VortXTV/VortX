@@ -174,6 +174,13 @@ struct TVWatchlistView: View {
             detailNativeTarget = navigation
             openDetails(entry, fence: fence)
         })
+        .posterTrailerWhile {
+            guard let navigation, let fence else { return false }
+            return isVisible && selectedDetail == nil && core.nativeNavigationTargetIsCurrent(navigation)
+                && fence.allows(owner: CredentialScopeRegistry.shared.capture(), profileID: profiles.activeID,
+                                generation: generation, nativeReady: nativeReady)
+                && entries.contains { $0.tvWatchlistIdentity == entry.tvWatchlistIdentity }
+        }
     }
 
     private func openDetails(_ entry: LibraryAutoAdd.WatchlistEntry,

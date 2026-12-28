@@ -14,6 +14,8 @@ struct MPVTrack: Identifiable, Equatable {
     /// Non-nil keeps a real source row visible while making the reason it cannot be selected explicit.
     /// Today this is used for image-based subtitles on AVPlayer, which cannot be converted to WebVTT.
     var unavailableReason: String? = nil
+    /// True only for a file mounted alongside the container on this player.
+    var isAddedSubtitle = false
     var isSelectable: Bool { unavailableReason == nil }
 
     var label: String {
@@ -38,7 +40,8 @@ struct MPVTrack: Identifiable, Equatable {
         return tracks.map { track in
             guard track.type == "sub", track.id == primaryID, track.selected else { return track }
             return MPVTrack(id: track.id, type: track.type, title: track.title, lang: track.lang, selected: false,
-                            forced: track.forced, unavailableReason: track.unavailableReason)
+                            forced: track.forced, unavailableReason: track.unavailableReason,
+                            isAddedSubtitle: track.isAddedSubtitle)
         }
     }
 }

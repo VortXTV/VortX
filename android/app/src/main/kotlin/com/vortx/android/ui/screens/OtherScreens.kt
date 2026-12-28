@@ -39,6 +39,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,6 +68,7 @@ import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Catalog
 import com.vortx.android.home.HOME_RECENT_ID
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.components.HomeHistoryArt
 import com.vortx.android.ui.components.LocalHomeWatch
 import com.vortx.android.home.isRecommendationRow
@@ -97,6 +99,7 @@ import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.ErrorState
 import com.vortx.android.ui.components.PosterArt
 import com.vortx.android.ui.components.PosterCard
+import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.PosterRail
 import com.vortx.android.ui.components.LoadingRail
 import com.vortx.android.ui.components.SignedOutState
@@ -225,27 +228,31 @@ fun DiscoverScreen(
                         )
                     }
                 }
-                PosterGrid(
-                    items = shown,
-                    onItem = { if (viewModel.acceptsDiscoverItem(s.data, it, tools.query)) onItem(it) },
-                    emptyHint = if (tools.isActive && s.data.items.isNotEmpty()) {
-                        stringResource(R.string.discover_no_matches_message)
-                    } else {
-                        stringResource(R.string.discover_catalog_empty)
-                    },
-                    showMenu = true,
-                    gridState = gridState,
-                    header = if (snapshot.isVisible) {
-                        { CollectionsHub(snapshot,
-                            onOpen = { target -> hubScope.launch { collectionsHub.open(target) } },
-                            onRetryProviders = { hubScope.launch { collectionsHub.load() } }) }
-                    } else null,
-                    footer = if (s.data.filters.hasNextPage) {
-                        { LoadMoreFooter(loading = loadingMore, failed = pageFailed, onClick = viewModel::loadMore) }
-                    } else {
-                        null
-                    },
-                )
+                CompositionLocalProvider(LocalCardTrailerAdmission provides { item, _ ->
+                    viewModel.acceptsDiscoverItem(s.data, item, tools.query)
+                }) {
+                    PosterGrid(
+                        items = shown,
+                        onItem = { if (viewModel.acceptsDiscoverItem(s.data, it, tools.query)) onItem(it) },
+                        emptyHint = if (tools.isActive && s.data.items.isNotEmpty()) {
+                            stringResource(R.string.discover_no_matches_message)
+                        } else {
+                            stringResource(R.string.discover_catalog_empty)
+                        },
+                        showMenu = true,
+                        gridState = gridState,
+                        header = if (snapshot.isVisible) {
+                            { CollectionsHub(snapshot,
+                                onOpen = { target -> hubScope.launch { collectionsHub.open(target) } },
+                                onRetryProviders = { hubScope.launch { collectionsHub.load() } }) }
+                        } else null,
+                        footer = if (s.data.filters.hasNextPage) {
+                            { LoadMoreFooter(loading = loadingMore, failed = pageFailed, onClick = viewModel::loadMore) }
+                        } else {
+                            null
+                        },
+                    )
+                }
             }
         }
     }
@@ -310,6 +317,7 @@ fun LibraryScreen(
     onNetworkShares: (() -> Unit)? = null,
     onRandomPlay: (MetaItem, () -> Boolean) -> Unit = { item, _ -> onDirectResume(item) },
     onMixPlay: ((com.vortx.android.ui.library.SeriesMixLaunch) -> Boolean)? = null,
+    onContinueDetails: (MetaItem) -> Unit = onItem,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val landingState by landingViewModel.state.collectAsStateWithLifecycle()
@@ -348,14 +356,19 @@ fun LibraryScreen(
                 is UiState.Loading -> Unit
                 is UiState.Error -> ErrorState(landing.message, onRetry = landingViewModel::retry)
                 is UiState.Success -> if (landing.data.continueWatching.isNotEmpty()) {
-                    PosterRail(
-                        catalog = Catalog("continue", "Continue Watching", landing.data.continueWatching),
-                        onItem = { item ->
-                            landingViewModel.localContinueWatchingResume(landing.data.owner, item)?.let(onDirectResume)
-                        },
-                        onRemoveFromContinueWatching = landingViewModel::removeFromContinueWatching,
-                        eyebrow = "Pick up where you left off",
-                    )
+                    CompositionLocalProvider(LocalCardTrailerAdmission provides { _, owner -> owner == landing.data.owner }) {
+                        PosterRail(
+                            catalog = Catalog("continue", "Continue Watching", landing.data.continueWatching),
+                            onItem = { item ->
+                                landingViewModel.localContinueWatchingResume(landing.data.owner, item)?.let(onDirectResume)
+                            },
+                            onContinueDetails = { item ->
+                                landingViewModel.localContinueWatchingResume(landing.data.owner, item)?.let(onContinueDetails)
+                            },
+                            onRemoveFromContinueWatching = landingViewModel::removeFromContinueWatching,
+                            eyebrow = "Pick up where you left off",
+                        )
+                    }
                 }
             }
             LibraryFilterChips(filters = filters, onSelect = { viewModel.load(it) })
@@ -599,17 +612,19 @@ fun SearchScreen(
         // SD-4: as-you-type suggestions under the field. Surfaced from one character (client-side); the
         // engine's own local-search index feeds in from two characters. Cleared when the query is empty.
         SearchSuggestionsRow(suggestions, controls::pick)
-        SearchResultRails(
-            query = query,
-            items = (state as? UiState.Success)?.data.orEmpty(),
-            isLoading = searchState.isLoading,
-            pageActions = searchState.pageActions,
-            onPage = viewModel::loadSearchPage,
-            onItem = openItem,
-            modifier = Modifier.weight(1f),
-            listState = listState,
-            errorMessage = (state as? UiState.Error)?.message,
-        )
+        CompositionLocalProvider(LocalCardTrailerAdmission provides { _, _ -> controls.acceptsResult() }) {
+            SearchResultRails(
+                query = query,
+                items = (state as? UiState.Success)?.data.orEmpty(),
+                isLoading = searchState.isLoading,
+                pageActions = searchState.pageActions,
+                onPage = viewModel::loadSearchPage,
+                onItem = openItem,
+                modifier = Modifier.weight(1f),
+                listState = listState,
+                errorMessage = (state as? UiState.Error)?.message,
+            )
+        }
     }
 }
 
@@ -902,9 +917,7 @@ internal fun PosterGrid(
     emptyHint: String,
     sectioned: Boolean = false,
     onRemove: ((String) -> Unit)? = null,
-    // Attach the long-press catalog quick-action menu (Add to Library / Mark Watched / Unwatched)
-    // to each card and honor the item's watched flag. On for Discover/Search result cards, off for the
-    // Library grid (which uses its own remove ("x") badge instead).
+    // Library and read-only grids offer only the trailer action. Catalogue grids also offer edits.
     showMenu: Boolean = false,
     // Hoisted so the shell's active-tab re-tap can scroll this grid to the top; null = the grid owns its
     // own scroll state (Library, the offline preview).
@@ -915,6 +928,8 @@ internal fun PosterGrid(
     cinemaSearch: Boolean = false,
     homeCatalog: Catalog? = null,
     finishPlan: LibraryTimePlan? = null,
+    onContinueDetails: ((MetaItem) -> Unit)? = null,
+    onRemoveFromContinueWatching: ((MetaItem) -> Unit)? = null,
 ) {
     val watch = LocalHomeWatch.current
     val edits = LocalHomeRecommendations.current?.takeIf { homeCatalog?.isRecommendationRow() == true }
@@ -964,7 +979,14 @@ internal fun PosterGrid(
                             moviePlayItem = item.takeIf { onRemove != null || homeCatalog != null },
                             progress = item.progress,
                             watched = item.watched || homeCatalog != null && watch?.board?.dimmed(homeCatalog, item) == true,
-                            menuItem = if (showMenu) item else null,
+                            menuItem = item,
+                            menu = when {
+                                !showMenu -> PosterCardMenu.TRAILER_ONLY
+                                onContinueDetails != null -> PosterCardMenu.CONTINUE_WATCHING
+                                else -> PosterCardMenu.CATALOG
+                            },
+                            onDetails = onContinueDetails?.let { open -> { open(item) } },
+                            onRemoveFromContinueWatching = onRemoveFromContinueWatching?.let { remove -> { remove(item) } },
                             cinema = true,
                             landscape = true.takeIf { cinemaSearch },
                             showLabels = true.takeIf { cinemaSearch },

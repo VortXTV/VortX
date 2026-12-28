@@ -17,6 +17,7 @@ struct PlayerTimePositionEvent {
 struct MPVTrack {
     let id: Int; let type: String; let title: String; let lang: String; let selected: Bool; let forced: Bool
     var unavailableReason: String? = nil
+    var isAddedSubtitle = false
 }
 struct MPVChapter { let title: String; let start: Double }
 enum AudioOutputMode { case automatic }

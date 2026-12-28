@@ -44,6 +44,8 @@ struct InHeroTrailerView: View {
     var window: (start: Double, length: Double)? = nil
     var audioSidecar: URL?
     var volume: Double?
+    /// The idle gate changes independently of the source and never restarts the clip.
+    var allowSound = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -65,6 +67,7 @@ struct InHeroTrailerView: View {
     @State private var trailerVideoProgress = TrailerVideoProgress<PlayerLoadToken>()
     @State private var firstOutputAt: TimeInterval?
     @State private var soundEnabled = false
+    @State private var soundRequested = false
     /// Set if libmpv reports a load failure: keeps the clip hidden so the still backdrop stays visible
     /// instead of a frozen black surface.
     @State private var failed = false
@@ -95,14 +98,15 @@ struct InHeroTrailerView: View {
                     .videoFill(true)   // fill the WHOLE hero band, never a small letterboxed box (owner ask)
                     .probeChannel("trailer")   // diag-21: the hero trailer must not impersonate [player] in the diag log
                     .onPropertyChange { engine, name, data, owner in
-                        guard engine === coordinator.player, engine.activeLoadToken == owner else { return }
+                        guard serverReady, engine === coordinator.player, engine.activeLoadToken == owner else { return }
                         handleProperty(engine, name, data)
                     }
                     .allowsHitTesting(false)   // ambient: never in the tap path
                     .opacity(showClip ? 1 : 0)
                     .animation(reduceMotion ? nil : .easeOut(duration: Self.fadeDuration), value: showClip)
                     .overlay(scrim.trailerChrome())
-                    .preference(key: TrailerBackdropPlayingKey.self, value: showClip && soundEnabled)
+                    .preference(key: TrailerBackdropMovingKey.self, value: showClip)
+                    .preference(key: TrailerBackdropPlayingKey.self, value: showClip && allowSound && soundEnabled)
             }
         }
         .frame(height: height)
@@ -111,25 +115,19 @@ struct InHeroTrailerView: View {
         // Rebuild the whole layer (new coordinator, restarted delay) when the trailer changes, so A's clip
         // never lingers over B's backdrop.
         .id(url)
-        .onValueChange(of: showClip) { visible in
-            guard visible, !failed, let volume, volume > 0, !FullscreenPlaybackGate.shared.playerActive else {
-                coordinator.player?.setMuted(true)
-                soundEnabled = false
-                return
-            }
-            coordinator.player?.setVolume(volume)
-            coordinator.player?.setMuted(false)
-            soundEnabled = (coordinator.player as? MPVMetalViewController)?.trailerSoundEnabled == true
+        .onValueChange(of: allowSound) { allowed in
+            if !allowed { mutePreview() }
         }
         .onDisappear {
-            coordinator.player?.setMuted(true)
-            soundEnabled = false
+            serverReady = false
+            hidePreview()
         }
         .task(id: url) {
+            guard !Task.isCancelled else { return }
             serverReady = false
             showClip = false
             firstOutputAt = nil
-            soundEnabled = false
+            mutePreview()
             failed = false
             // A REMOTE url (the public trailer.vortx.tv/yt resolver or a direct CDN stream) does NOT need the
             // embedded server, so mount it IMMEDIATELY. Only a loopback /yt URL (resolved by the in-process
@@ -147,7 +145,7 @@ struct InHeroTrailerView: View {
         // Single-parameter onChange form: the iOS target deploys to 16.0, where the zero-parameter
         // iOS 17 overload does not exist (it broke the CI iOS build).
         .onValueChange(of: playbackGate.playerActive) { active in
-            if active { showClip = false; firstOutputAt = nil; soundEnabled = false }
+            if active { showClip = false; firstOutputAt = nil; mutePreview() }
         }
         // Decorative ambient layer; the hero title / actions carry the accessible content.
         .accessibilityHidden(true)
@@ -191,9 +189,19 @@ struct InHeroTrailerView: View {
             case .waiting:
                 return
             case .moving:
-                if showClip, let volume, volume > 0, trailerVideoProgress.shouldSampleSound(at: now) {
-                    let audible = mpv.trailerSoundEnabled
-                    if audible != soundEnabled { soundEnabled = audible }
+                // Never unmute from an idle callback alone. The current load must still be rendering.
+                if TrailerPreviewAudio.mayReveal(visible: showClip, allowed: allowSound, volume: volume,
+                                                 covered: FullscreenPlaybackGate.shared.playerActive), let volume {
+                    if !soundRequested {
+                        soundRequested = true
+                        mpv.setVolume(volume)
+                        mpv.setMuted(false)
+                        soundEnabled = mpv.trailerSoundEnabled
+                    } else if trailerVideoProgress.shouldSampleSound(at: now) {
+                        mpv.repairTrailerSound(for: event.loadToken)
+                        let audible = mpv.trailerSoundEnabled
+                        if audible != soundEnabled { soundEnabled = audible }
+                    }
                 }
                 if let firstOutputAt {
                     if !showClip, now - firstOutputAt >= Self.startDelay {
@@ -207,23 +215,28 @@ struct InHeroTrailerView: View {
                     if let window { engine.seek(to: window.start) }
                 }
             case .recover:
-                hidePreview(engine)
+                hidePreview()
                 engine.seek(to: event.seconds)
             case .stop:
-                hidePreview(engine, finished: true)
+                hidePreview(finished: true)
             }
         case MPVProperty.pause, MPVProperty.pausedForCache:
-            if data as? Bool == true { hidePreview(engine) }
+            if data as? Bool == true { hidePreview() }
         case MPVProperty.endFileError, MPVProperty.endFileEof:
-            hidePreview(engine, finished: true)
+            hidePreview(finished: true)
         default:
             break
         }
     }
 
-    private func hidePreview(_ engine: any PlayerEngine, finished: Bool = false) {
-        engine.setMuted(true)
+    private func mutePreview() {
+        coordinator.player?.setMuted(true)
+        soundRequested = false
         soundEnabled = false
+    }
+
+    private func hidePreview(finished: Bool = false) {
+        mutePreview()
         firstOutputAt = nil
         showClip = false
         if finished { failed = true }

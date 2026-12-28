@@ -110,13 +110,21 @@ class ContinueWatchingAdmission internal constructor(
     internal val downloadedResumeOwner: PlaybackOwnerToken? = null,
     internal val renderedDownloadId: String? = null,
     internal val peerTarget: com.vortx.android.downloads.PeerReselection? = null,
+    private val acceptsPosition: () -> Boolean = { true },
     private val acceptsCapture: () -> Boolean,
 ) {
+    // A mounted player may legitimately advance its own clock. Only a pending press requires the exact position.
+    internal fun canStart(): Boolean = isCurrent() && runCatching(acceptsPosition).getOrDefault(false)
+
     fun isCurrent(): Boolean = downloadedResumeOwner?.let(PlaybackOwnerEpoch::isCurrent) != false &&
         runCatching(acceptsCapture).getOrDefault(false)
 }
 
 internal fun MetaItem.matchesContinueWatchingResume(other: MetaItem): Boolean =
+    matchesContinueWatchingTarget(other) && resumeSeconds == other.resumeSeconds && progress == other.progress &&
+        continueWatchingActivityAtMillis == other.continueWatchingActivityAtMillis
+
+internal fun MetaItem.matchesContinueWatchingTarget(other: MetaItem): Boolean =
     id == other.id && type == other.type && preferredEpisode == other.preferredEpisode &&
         watched == other.watched && continueWatchingUnavailableMessage == other.continueWatchingUnavailableMessage
 

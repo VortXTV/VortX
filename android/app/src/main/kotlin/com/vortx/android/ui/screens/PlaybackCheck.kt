@@ -20,6 +20,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import com.vortx.android.ui.keyedContent
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -101,7 +102,7 @@ internal fun PlaybackCheckSection(onOpenDownloads: () -> Unit, onChanged: () -> 
                 CheckText(stringResource(R.string.playback_check_restricted))
                 return@Column
             }
-            key(viewer, visit) {
+            keyedContent(viewer, visit) {
                 val view = LocalView.current
                 val scope = rememberCoroutineScope()
                 val top = remember { FocusRequester() }
@@ -123,7 +124,7 @@ internal fun PlaybackCheckSection(onOpenDownloads: () -> Unit, onChanged: () -> 
                         else -> R.string.playback_check_run
                     }))
                 }
-                if (session == null) return@key
+                if (session == null) return@keyedContent
                 DisposableEffect(session) {
                     val watch = session.observe {
                         if (check === session) {
@@ -147,9 +148,9 @@ internal fun PlaybackCheckSection(onOpenDownloads: () -> Unit, onChanged: () -> 
                 }
                 if (error || reading) {
                     CheckStatus(if (error) R.string.playback_check_failed else R.string.playback_check_reading)
-                    return@key
+                    return@keyedContent
                 }
-                if (result == null) return@key
+                if (result == null) return@keyedContent
                 val preview = result.advice
                 var selected by remember(result) { mutableStateOf(emptySet<PlaybackAdjustment>()) }
                 var saving by remember { mutableStateOf(false) }

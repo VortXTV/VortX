@@ -5,8 +5,29 @@ import AVFoundation
 import CoreMedia
 #else
 final class AVURLAsset { let url: URL; init(url: URL) { self.url = url } }
-final class AVPlayerItem { enum Status { case unknown }; let status = Status.unknown; var preferredForwardBufferDuration = 0.0; init(asset: AVURLAsset) {}; func add(_ output: AVPlayerItemVideoOutput) {} }
-final class AVPlayerItemVideoOutput { init(pixelBufferAttributes: [String: Int]) {} }
+final class AVPlayerItem {
+ enum Status { case unknown }
+ let status = Status.unknown
+ var preferredForwardBufferDuration = 0.0
+ var appliesPerFrameHDRDisplayMetadata = false
+ var outputs: [AVPlayerItemVideoOutput] = []
+ init(asset: AVURLAsset) {}
+ func add(_ output: AVPlayerItemVideoOutput) { outputs.append(output) }
+}
+final class AVPlayerItemVideoOutput {
+ let wide: Bool
+ let forcedPixelFormat: Bool
+ init(pixelBufferAttributes: [String: Int]) {
+  wide = false
+  forcedPixelFormat = pixelBufferAttributes[kCVPixelBufferPixelFormatTypeKey] != nil
+ }
+ init(outputSettings: [String: Bool]) {
+  wide = outputSettings[AVVideoAllowWideColorKey] == true
+  forcedPixelFormat = outputSettings[kCVPixelBufferPixelFormatTypeKey] != nil
+ }
+}
+let kCVPixelBufferMetalCompatibilityKey = "metal"
+let AVVideoAllowWideColorKey = "wide"
 final class AVPlayer { var automaticallyWaitsToMinimizeStalling = false; var allowsExternalPlayback = false; var currentItem: AVPlayerItem?; func replaceCurrentItem(with item: AVPlayerItem?) { currentItem = item } }
 let kCVPixelBufferPixelFormatTypeKey = "format"
 let kCVPixelFormatType_32BGRA = 42
@@ -21,8 +42,11 @@ enum VortXRemuxForwardBufferPolicy {
  static func preferredDuration(mount: MountKind, hasProducedFirstFrame: Bool) -> Double { 4 }
  static func automaticallyWaitsToMinimizeStalling(mount: MountKind) -> Bool { true }
 }
-#if os(tvOS)
-enum HDRDisplayMode { static func reset(in: Int?) {} }
+#if os(tvOS) || !REAL_SDK
+@MainActor enum HDRDisplayMode {
+ static func reset(in: Int?) {}
+ static var nativeDisplaySwitchSettled = true
+}
 #endif
 struct TerminalLatch { var hasEmitted = false; mutating func claim(generation: UInt64) -> Bool { if hasEmitted { return false }; hasEmitted = true; return true } }
 struct NativePreflightState { mutating func didAttach(generation: UInt64, uptime: Double) {} }
@@ -98,9 +122,12 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
  func handleStatus(_ item: AVPlayerItem, loadToken: PlayerLoadToken) {}
  func recoverAudioReplacementIfNeeded(generation: UInt64, reason: String) -> Bool { rollback }
  func emit(_ name: String, _ message: String, loadToken: PlayerLoadToken) { errors.append(message) }
- #if os(tvOS)
- func beginNativeDVPreAttach(asset: AVURLAsset, item: AVPlayerItem, output: AVPlayerItemVideoOutput, loadToken: PlayerLoadToken, generation: UInt64) {}
+ #if os(tvOS) || !REAL_SDK
+ func beginNativeDVPreAttach(asset: AVURLAsset, item: AVPlayerItem, output: AVPlayerItemVideoOutput, loadToken: PlayerLoadToken, generation: UInt64) {
+  attachPreparedItem(item, output: output, loadToken: loadToken, generation: generation)
+ }
  #endif
+ var hasProducedPlayableVideoFrame = false
  /* METHODS */
  deinit { coldLocalRemuxPreparation?.cancel(); coldLocalRemuxMountTask?.cancel() }
 }
@@ -130,6 +157,31 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
   check(timeoutCounter.read() == 1,"original startup timeout callback reaches adopted cold mount")
   if isBaseline { print("BASELINE \(failures) failures / \(count) checks"); exit(failures == 1 ? 1 : 2) }
 
+  let native = FixtureEngine(), movie = URL(string: "https://example.test/movie.mp4")!
+  native.contentIsDolbyVision = true
+  native.finishLoadAsset(AVURLAsset(url: movie), url: movie, headers: nil, live: false,
+                         wantsDVRemux: false, loadToken: native.activeLoadToken!, generation: 1)
+  check(native.item?.outputs.isEmpty == true && native.item?.appliesPerFrameHDRDisplayMetadata == true,
+        "native tvOS Dolby Vision starts with only the display renderer and per-frame metadata")
+  check(native.videoOutput?.wide == true && native.videoOutput?.forcedPixelFormat == false,
+        "native Dolby Vision preview never requests an eight-bit pixel format")
+  check(native.previewOutputForCurrentItem() == nil && native.item?.outputs.isEmpty == true,
+        "a preview cannot force a native tap ahead of the first displayed frame")
+  native.hasProducedPlayableVideoFrame = true
+  HDRDisplayMode.nativeDisplaySwitchSettled = false
+  check(native.previewOutputForCurrentItem() == nil && native.item?.outputs.isEmpty == true,
+        "an unsettled output still blocks the preview tap after a first frame")
+  HDRDisplayMode.nativeDisplaySwitchSettled = true
+  check(native.previewOutputForCurrentItem() === native.videoOutput
+        && native.previewOutputForCurrentItem() === native.videoOutput && native.item?.outputs.count == 1,
+        "settled previews share exactly one wide-colour tap on the same native item")
+  native.activeLoadToken = nil
+  check(native.previewOutputForCurrentItem() == nil, "a retired item cannot return a preview output")
+  let ordinary = FixtureEngine()
+  ordinary.finishLoadAsset(AVURLAsset(url: movie), url: movie, headers: nil, live: false,
+                           wantsDVRemux: false, loadToken: ordinary.activeLoadToken!, generation: 1)
+  check(ordinary.item?.outputs.count == 1 && ordinary.videoOutput?.forcedPixelFormat == true
+        && engine.item?.outputs.count == 1, "ordinary movies and local remux retain their existing tap")
   let revoked = FixtureEngine(); let blocked = FactoryPlan(); VortXRemuxHLSServer.store.set("revoked",blocked)
   revoked.nativeMediaAdmission = { true }
   launch(revoked,key:"revoked"); await waitFor { blocked.snapshot().entered }

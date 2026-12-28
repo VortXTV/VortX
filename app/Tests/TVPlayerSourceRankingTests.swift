@@ -340,6 +340,24 @@ enum PanelProbe {
     }
 
     static func focus() {
+        var short = TVSourcePanelPolicy.Reading(id: "short", index: 4, height: 160, viewport: 800)
+        check(short.anchor == 0.5 && !short.advance(1, for: "short"),
+              "a short card centers and leaves Up and Down to the source list")
+        var tall = TVSourcePanelPolicy.Reading(id: "long", index: 5, height: 2300, viewport: 800)
+        check(tall.anchor == 0 && !tall.advance(-1, for: "long") && !tall.advance(1, for: "other"),
+              "open at the title, allow preceding choices, never page a stale source")
+        var pages = 0
+        while pages < 10 {
+            let before = tall.anchor
+            guard tall.advance(1, for: "long") else { break }
+            check(tall.anchor > before && (tall.anchor - before) * 1500 < 800,
+                  "each page overlaps the last so every line is readable")
+            pages += 1
+        }
+        check(pages == 3 && tall.anchor == 1 && !tall.advance(1, for: "long"),
+              "the last line is reachable and the next Down leaves the card")
+        for _ in 0..<pages { _ = tall.advance(-1, for: "long") }
+        check(tall.anchor == 0 && !tall.advance(-1, for: "long"), "Up reaches the title and exits the card")
         var f = TVPlayerSourceRanking.Focus()
         f.open(preparing: true, preferredID: nil)
         check(f.refresh(previousID: "quality.close", preparing: false, wasPreparing: true, selectedID: "4K") == "4K",

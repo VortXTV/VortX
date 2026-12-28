@@ -1575,16 +1575,18 @@ do {
     let referenceRows = (try referenceObject()["recommended"] as? [[String: Any]]) ?? []
     check(referenceRows.count == 8, "the reference payload carries eight recommended rows")
 
-    let nineRecommended = suggested + [TopShelfSnapshot.Item(id: "tt1999999", type: "movie", title: "Ninth", poster: nil, progress: 0)]
-    let nineRecommendedBytes = try encoder.encode(TopShelfSnapshot.Payload(version: TopShelfSnapshot.currentVersion, writtenAt: Date(),
-        items: continuing, recommended: nineRecommended, layout: "spotlight", labels: labels))
-    try nineRecommendedBytes.write(to: file)
+    let longPool = suggested + (1...10).map { index in
+        TopShelfSnapshot.Item(id: "tt19800" + String(index), type: "movie", title: "Reserve", poster: nil, progress: 0)
+    }
+    let longPoolBytes = try encoder.encode(TopShelfSnapshot.Payload(version: TopShelfSnapshot.currentVersion, writtenAt: Date(),
+        items: continuing, recommended: longPool, layout: "spotlight", labels: labels))
+    try longPoolBytes.write(to: file)
     let ninthRead = TopShelfSnapshot.readResult(from: file)
-    check(ninthRead.status == .ready && ninthRead.items == continuing && ninthRead.recommended == suggested
+    check(ninthRead.status == .ready && ninthRead.items == continuing && ninthRead.recommended == Array(longPool.prefix(16))
             && ninthRead.layout == .spotlight && ninthRead.labels == labels,
-          "a ninth recommended element is ignored and the first eight render")
-    check(try rawPayload().recommended?.count == TopShelfSnapshot.maxRecommended, "the decoder itself stops at eight recommended rows")
-    check(try Data(contentsOf: file) == nineRecommendedBytes, "reading an over-long recommended part does not rewrite the file")
+          "a spotlight can carry reserves and drops entries beyond sixteen")
+    check(try rawPayload().recommended?.count == TopShelfSnapshot.maxSpotlightPool, "the decoder itself caps the spotlight pool")
+    check(try Data(contentsOf: file) == longPoolBytes, "reading an over-long recommended part does not rewrite the file")
 
     var brokenThird = referenceRows
     if brokenThird.count > 2 { brokenThird[2]["title"] = 9 }
@@ -1855,6 +1857,17 @@ if let key = TopShelfSnapshot.logoVariant(for: publicWide),
             && TopShelfSnapshot.backdrop(forLogoVariant: key + "?query") == nil
             && TopShelfSnapshot.logoVariant(for: wideSource) == nil,
           "only a matching, validated public title can decorate its own backdrop")
+    let local = TopShelfSnapshot.titleVariant(for: publicWide, title: "My title")
+        .flatMap { TopShelfSnapshot.wideArtworkURL(for: $0, in: syntheticWide) }
+    check(local != nil && local != plain && local != branded
+            && TopShelfSnapshot.titleVariant(for: publicWide, title: " ") == nil
+            && TopShelfSnapshot.preferredWideFile(for: publicWide, in: syntheticWide, title: "My title",
+                                                   present: { $0 == local || $0 == plain }) == local
+            && TopShelfSnapshot.preferredWideFile(for: publicWide, in: syntheticWide, title: "New title",
+                                                   present: { $0 == local || $0 == plain }) == plain
+            && TopShelfSnapshot.preferredWideFile(for: publicWide, in: syntheticWide, title: "My title",
+                                                   present: { _ in true }) == branded,
+          "an offline title never leaks across renames and is replaced by a genuine logo")
     check(TopShelfSnapshot.preferredWideFile(for: publicWide, in: syntheticWide, present: { $0 == plain }) == plain
             && TopShelfSnapshot.preferredWideFile(for: publicWide, in: syntheticWide, present: { _ in true }) == branded
             && TopShelfSnapshot.preferredWideFile(for: publicWide, in: syntheticWide, present: { _ in false }) == nil,
@@ -1981,6 +1994,10 @@ do {
         return url
     }
     let real = try stored("real.jpg", in: wideDirectory)
+    let tooLarge = try stored("large.jpg", in: wideDirectory)
+    let empty = try stored("empty.jpg", in: wideDirectory)
+    try Data(count: TopShelfSnapshot.maxWideArtworkBytes + 1).write(to: tooLarge)
+    try Data().write(to: empty)
     let outside = try stored("outside.jpg", in: neighbour)
     let pending = try stored("pending.part", in: wideDirectory)
     let refused: [(String, String)] = try [
@@ -2003,6 +2020,8 @@ do {
         (linked("renamed.jpg", to: pending).absoluteString, "a link in the folder that points at a temporary file"),
         (wideDirectory.appendingPathComponent("missing.jpg", isDirectory: false).absoluteString, "a missing file"),
         (pending.absoluteString, "a .part file in the folder"),
+        (tooLarge.absoluteString, "an oversized file in the folder"),
+        (empty.absoluteString, "an empty file in the folder"),
         (stored("earlier.image", in: wideDirectory).absoluteString, "a .image file in the folder"),
         (stored("photo.jpeg", in: wideDirectory).absoluteString, "a .jpeg file in the folder"),
         (stored("LOUD.JPG", in: wideDirectory).absoluteString, "an upper-case extension"),
@@ -2283,7 +2302,7 @@ do {
 
 // MARK: Presentation
 
-section("a spotlight has at most ten slots: in-progress titles first, then recommended titles")
+section("a spotlight has at most twelve slots: in-progress titles first, then recommended titles")
 
 // In-progress titles are numbered from 1 and recommended titles from 101; the number is also the title, so a
 // failed row of a table reads as a list of numbers. A title whose number is in `bare` has no wide art.
@@ -2303,15 +2322,15 @@ func entries(_ continueWatching: [TopShelfSnapshot.Item], _ recommended: [TopShe
         + recommended.map { TopShelfSnapshot.SpotlightEntry(item: $0, kind: .recommended) }
 }
 
-check(TopShelfSnapshot.maxSpotlightItems == 10 && TopShelfSnapshot.minSpotlightItems == 1,
-      "a spotlight holds at most ten items and can start with a single wide title")
+check(TopShelfSnapshot.maxSpotlightItems == 12 && TopShelfSnapshot.minSpotlightItems == 1,
+      "a spotlight holds at most twelve items and can start with a single wide title")
 check(TopShelfSnapshot.SpotlightKind.continueWatching.rawValue == "continueWatching"
         && TopShelfSnapshot.SpotlightKind.recommended.rawValue == "recommended",
       "the two kinds of spotlight item have stable names")
 // In-progress titles, recommended titles, then the slots each part is expected to take.
 let slotTable: [(Int, Int, Int, Int)] = [
-    (0, 0, 0, 0), (4, 6, 4, 6), (8, 8, 4, 6), (8, 6, 4, 6), (3, 2, 3, 2), (8, 0, 8, 0), (8, 3, 7, 3), (8, 5, 5, 5),
-    (7, 4, 6, 4), (5, 3, 5, 3), (2, 8, 2, 6), (0, 8, 0, 6), (0, 4, 0, 4), (1, 1, 1, 1), (12, 12, 4, 6), (12, 0, 8, 0),
+    (0, 0, 0, 0), (4, 6, 4, 6), (8, 8, 4, 8), (8, 6, 6, 6), (3, 2, 3, 2), (8, 0, 8, 0), (8, 3, 8, 3), (8, 5, 7, 5),
+    (7, 4, 7, 4), (5, 3, 5, 3), (2, 8, 2, 8), (0, 8, 0, 8), (0, 4, 0, 4), (1, 1, 1, 1), (12, 12, 2, 10), (12, 0, 8, 0),
 ]
 for (inProgress, recommended, expectedInProgress, expectedRecommended) in slotTable {
     let order = TopShelfSnapshot.spotlightOrder(continueWatching: watching(inProgress), recommended: picks(recommended))
@@ -2327,13 +2346,12 @@ for inProgress in 0...12 {
         let first = order.filter { $0.kind == .continueWatching }.count
         let second = order.count - first
         let partsInOrder = order.prefix(first).allSatisfy { $0.kind == .continueWatching }
-        // In-progress titles pass four slots only when every recommended title already has one.
-        let extraOnlyWhenShort = first <= 4 || second == recommended
-        if order.count > 10 || first > 8 || second > 6 || !partsInOrder || !extraOnlyWhenShort { slotBoundsHold = false }
+        let expected = min(10, recommended)
+        if second != expected || first != min(8, inProgress, 12 - expected) || !partsInOrder { slotBoundsHold = false }
     }
 }
 check(slotBoundsHold,
-      "no sizes of the two parts give more than ten slots, more than eight in-progress slots or more than six recommended slots")
+      "no sizes of the two parts give more than twelve slots, more than eight in-progress slots or more than ten recommended slots")
 check(TopShelfSnapshot.spotlightOrder(continueWatching: watching(2, bare: [1, 2]), recommended: picks(2, bare: [101])).count == 4,
       "the slot list does not depend on wide art, so the app can name the slots it still has to store an image for")
 let repeatedWatching = [watching(2)[0], watching(2)[1], watching(2)[0].replacingProgress(0.9)]
@@ -2367,6 +2385,31 @@ func shelf(_ layout: TopShelfSnapshot.Layout, _ continueWatching: [TopShelfSnaps
            labels: TopShelfSnapshot.Labels? = nil) -> TopShelfSnapshot.ReadResult {
     .init(status: .ready, items: continueWatching, recommended: recommended, layout: layout, labels: labels)
 }
+let dailyShelf = shelf(.spotlight, watching(8), picks(16, bare: [101, 102]))
+var visited = Set<[String]>()
+var balanced = true
+for visit in [0, 1, 2, 8, 11, Int.max] {
+    guard case let .spotlight(slides) = TopShelfSnapshot.presentation(for: dailyShelf, visit: visit) else {
+        balanced = false
+        continue
+    }
+    let fresh = slides.filter { $0.kind == .recommended }
+    let keys = slides.map(\.item.id)
+    visited.insert(keys)
+    if fresh.filter({ $0.item.type == "movie" }).count != 5 || fresh.filter({ $0.item.type == "series" }).count != 5
+        || Set(keys).count != 12 || slides.count != 12 || slides.first?.kind != .recommended
+        || slides.contains(where: { $0.item.wide == nil }) { balanced = false }
+}
+check(balanced && visited.count >= 4, "each visit can mix five new movies and five shows with two resume cards")
+let prepared = TopShelfSnapshot.preparationOrder(continueWatching: watching(8), recommended: picks(16))
+check(prepared.count == 24 && Set(prepared.map(\.item.id)).count == 24
+    && prepared.prefix(12).filter { $0.kind == .continueWatching }.count == 2,
+      "warm the selected twelve cards first, then unique reserves")
+let waiting = watching(3, bare: [1, 2])
+let sharedTitle = waiting[2].replacingProgress(0)
+let reserveOrder = TopShelfSnapshot.preparationOrder(continueWatching: waiting, recommended: [sharedTitle] + picks(15))
+check(reserveOrder.filter { $0.item.id == sharedTitle.id }.map(\.kind) == [.continueWatching],
+      "an overlapping reserve keeps its resume identity even when the first two posters are missing")
 let presentationTable: [(String, TopShelfSnapshot.ReadResult, String)] = [
     ("rows requested gives rows, even when every title has wide art",
      shelf(.rows, watching(4), picks(6)), rowsOf(Array(1...4), Array(101...106))),
@@ -2384,20 +2427,20 @@ let presentationTable: [(String, TopShelfSnapshot.ReadResult, String)] = [
      shelf(.spotlight, watching(1, bare: [1]), picks(8)), rowsOf([1], Array(101...108))),
     ("ten wide items split four and six",
      shelf(.spotlight, watching(4), picks(6)), spotlightOf(Array(1...4), Array(101...106))),
-    ("eight in progress and eight recommended still split four and six",
-     shelf(.spotlight, watching(8), picks(8)), spotlightOf(Array(1...4), Array(101...106))),
+    ("eight in progress and eight recommended split four and eight",
+     shelf(.spotlight, watching(8), picks(8)), spotlightOf(Array(1...4), Array(101...108))),
     ("three in progress and two recommended gives five",
      shelf(.spotlight, watching(3), picks(2)), spotlightOf(Array(1...3), [101, 102])),
     ("eight in progress and no recommended gives eight",
      shelf(.spotlight, watching(8), []), spotlightOf(Array(1...8), [])),
     ("in-progress titles take more slots when recommendations are short",
-     shelf(.spotlight, watching(8), picks(3)), spotlightOf(Array(1...7), Array(101...103))),
+     shelf(.spotlight, watching(8), picks(3)), spotlightOf(Array(1...8), Array(101...103))),
     ("a recommended item without wide art is skipped",
      shelf(.spotlight, watching(4), picks(6, bare: [103])), spotlightOf(Array(1...4), [101, 102, 104, 105, 106])),
-    ("the slot of a skipped recommended title is not handed to a title outside the slots",
-     shelf(.spotlight, watching(4), picks(8, bare: [101])), spotlightOf(Array(1...4), Array(102...106))),
+    ("ready recommendations fill in for missing art",
+     shelf(.spotlight, watching(4), picks(8, bare: [101])), spotlightOf(Array(1...4), Array(102...108))),
     ("an in-progress title outside the slots needs no wide art",
-     shelf(.spotlight, watching(8, bare: [5, 6, 7, 8]), picks(8)), spotlightOf(Array(1...4), Array(101...106))),
+     shelf(.spotlight, watching(8, bare: [5, 6, 7, 8]), picks(8)), spotlightOf(Array(1...4), Array(101...108))),
     ("in-progress titles alone are a spotlight when no recommended title has wide art",
      shelf(.spotlight, watching(4), picks(6, bare: Set(101...106))), spotlightOf(Array(1...4), [])),
     ("no in-progress titles and four wide recommended gives a spotlight of four",
@@ -2523,8 +2566,8 @@ do {
     if case let .rows(first, second, titles) = shown() {
         check(first == [bare(continuing[0]), bare(continuing[1])],
               "a remote address and a temporary name are never shown as wide art, so those in-progress titles are rows")
-        check(second == suggested + [seventh],
-              "the recommended row that repeats a Continue Watching title and the ninth recommended row are not shown")
+        check(second == suggested + [seventh, ninth],
+              "classic rows use the next eligible title when an earlier one duplicates a resume item")
         check(titles == english, "a section title of 5,000 characters is not shown")
     } else {
         check(false, "a forged file with unusable wide art for its in-progress titles is shown as rows")
@@ -2532,8 +2575,8 @@ do {
     try forge(items: [], recommended: [suggested[0], suggested[1].replacingWide(remoteWide),
                                        suggested[2].replacingWide(pendingWide.absoluteString), suggested[3], suggested[4],
                                        suggested[5], seventh, eighth, ninth])
-    check(shown() == .spotlight(entries([], [suggested[0], suggested[3], suggested[4], suggested[5]])),
-          "a forged spotlight shows only titles whose wide image is a stored .jpg, and never a title past the slots")
+    check(shown() == .spotlight(entries([], [suggested[0], suggested[3], suggested[4], suggested[5], seventh, eighth, ninth])),
+          "a forged spotlight shows only titles whose wide image is a stored .jpg, including valid reserves")
 
     check(TopShelfSnapshot.writeResult(.init(items: [], recommended: [], layout: .spotlight, labels: labels),
                                        inContainer: container) == .written,

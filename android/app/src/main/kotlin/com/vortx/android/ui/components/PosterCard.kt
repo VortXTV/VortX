@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -39,10 +38,12 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.toArgb
+import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.engine.NativeCatalogRepository
@@ -59,6 +60,7 @@ import kotlinx.coroutines.launch
 
 enum class PosterCardMenu {
     NONE,
+    TRAILER_ONLY,
     CATALOG,
     CONTINUE_WATCHING,
 }
@@ -122,7 +124,9 @@ fun PosterCard(
     )
     val elevationSpec = if (active) VortXTheme.elevation.glow(colors.accent) else VortXTheme.elevation.rest
 
-    var menuOpen by remember(LocalHomeReleaseDay.current) { mutableStateOf(false) }
+    val hasMenu = menuItem != null && menu != PosterCardMenu.NONE &&
+        (menu != PosterCardMenu.TRAILER_ONLY || canOfferCardTrailer(menuItem))
+    var menuOpen by remember(menuItem, menu, LocalHomeReleaseDay.current) { mutableStateOf(false) }
     val appContext = LocalContext.current.applicationContext
 
     Column(
@@ -136,14 +140,16 @@ fun PosterCard(
                 // Long-press opens the quick-action menu only when a [menuItem] is attached; a card
                 // without one behaves exactly as before (combinedClickable with a null onLongClick
                 // is a plain clickable).
-                onLongClick = if (menuItem != null && menu != PosterCardMenu.NONE) {
+                onLongClickLabel = if (hasMenu && menu == PosterCardMenu.TRAILER_ONLY)
+                    stringResource(R.string.card_play_trailer) else null,
+                onLongClick = if (hasMenu) {
                     { menuOpen = true }
                 } else {
                     null
                 },
             ),
     ) {
-        if (menuItem != null) {
+        if (menuItem != null && hasMenu) {
             PosterQuickActionMenu(
                 item = menuItem,
                 menu = menu,
@@ -272,9 +278,9 @@ internal fun PosterQuickActionMenu(
             }
         }
     }
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+    CardTrailerMenu(item, expanded, onDismiss, onlyTrailer = menu == PosterCardMenu.TRAILER_ONLY) {
         when (menu) {
-            PosterCardMenu.NONE -> Unit
+            PosterCardMenu.NONE, PosterCardMenu.TRAILER_ONLY -> Unit
             PosterCardMenu.CATALOG -> {
                 onQuickView?.let { quickView ->
                     DropdownMenuItem(

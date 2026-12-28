@@ -66,3 +66,50 @@ assert 'TrailerRequest.from(meta: m)' in block(tv, 'private func heroTrailerTarg
 assert 'TrailerRequest.from(meta: m)' in block(phone, 'private var detailNativeTrailerURL:')
 print('Apple title controls use only public links and separate manual trailer playback')
 PY
+swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Models.swift" \
+    app/SourcesShared/{TrailerRequest,UsenetStreamValidation,PosterTrailer}.swift \
+    app/Tests/{ProviderResourceHostStubs,PosterTrailerTests}.swift -o "$dir/poster"
+"$dir/poster"
+
+python3 - <<'PY'
+from pathlib import Path
+app = Path("app")
+menu = (app / "SourcesShared/PosterTrailerMenu.swift").read_text()
+for needle in ['Label("Play Trailer"', 'Button("Play Trailer", action: play)',
+               'isTrailer: true', 'recordMeta: nil', 'presenter.requestGeneration',
+               'presenter.request == nil', 'FullscreenPlaybackGate.shared', 'stillOwnsCurrentContext',
+               '.activeIsKids()', 'needsPicker', 'pinChallenge', '.onDisappear', 'scenePhase',
+               'isFeatureOn("trailers"', 'Trailer unavailable', 'activeDisabledAddons()']:
+    assert needle in menu, needle
+for file in ["SourcesTV/RootTabView.swift", "SourcesiOS/iOSRootView.swift"]:
+    assert 'PosterTrailerHost(' in (app / file).read_text()
+for file in ["SourcesTV/SharedUI.swift", "SourcesiOS/iOSRootView.swift"]:
+    src = (app / file).read_text()
+    assert 'posterTitleMenu(' in src
+    for marker in ['case .continueWatching:', 'case .catalog:', 'case .library:', 'Remove from Continue Watching']:
+        assert marker in src
+for denied in ['loadMeta(', 'loadStreams(', 'DetailView(', 'SourceFocus.', 'directResume(', 'LastStreamStore']:
+    assert denied not in menu
+for file in ["HomeGenreView", "HomeBingeCatView", "HomeReleaseRail", "XperienceCollectionsBrowserView",
+             "CurationCollectionsIntegration", "ReleaseCalendarModel"]:
+    src = (app / "SourcesShared" / (file + ".swift")).read_text()
+    assert ".posterTitleMenu(" in src and ".posterTrailerWhile" in src, file
+phone = (app / "SourcesiOS/iOSRootView.swift").read_text()
+tv = (app / "SourcesTV/HomeView.swift").read_text()
+assert "restricted: accessibilityProvenance != nil || serverRow || fixtureCardPresentation != nil" in phone
+assert "restricted: privateArtwork || serverTitleOnly" in (app / "SourcesTV/SharedUI.swift").read_text()
+assert ".disablePosterTrailers(key != nil)" in tv
+assert ".posterTrailerWhile" in (app / "SourcesTV/TVWatchlistView.swift").read_text()
+assert ".posterTrailerWhile" in phone and ".posterTrailerWhile" in tv
+assert "posterTrailerDisabled" in menu and ".onValueChange(of: active)" in menu
+assert ".disablePosterTrailers(updates.prompt != nil || showSeedingNag)" in (app / "SourcesTV/RootTabView.swift").read_text()
+assert "macSearchFocused" in phone.split("private var posterTrailerShellVisible: Bool {")[1].split("\n    }")[0]
+for guard in ["showSignIn", "showAccountRecovery", "showOpenLink", "showFilters"]:
+    assert any(guard in line for line in phone.splitlines() if ".disablePosterTrailers(" in line), guard
+assert ".disablePosterTrailers(interestsPresentation != nil || continueWatchingRequestID != nil)" in tv
+print("Poster trailer actions and explicit full-player routing are wired on Apple")
+PY
+swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors \
+    app/SourcesShared/{ProfileAddonPreferences,FullscreenPlaybackGate,ValueChangeObservation,PosterTrailerMenu}.swift \
+    app/Tests/PosterTrailerSessionTests.swift -o "$dir/poster-session"
+"$dir/poster-session"

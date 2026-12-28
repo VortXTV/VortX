@@ -26,6 +26,11 @@ actor LandscapeBackdropCache {
         await shared.resolve(id: id, type: type).backdrop
     }
 
+    /// Saved orders may reuse a known backdrop without resolving every title in a private list.
+    func cachedBackdrop(id: String, type: String) -> String? {
+        cache[Request(id: id, type: type)]?.backdrop
+    }
+
     /// The clearlogo URL for a title (for the cinematic title overlay), or nil.
     static func logo(id: String, type: String) async -> String? {
         await shared.resolve(id: id, type: type).logo

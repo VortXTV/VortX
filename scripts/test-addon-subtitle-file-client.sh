@@ -35,6 +35,7 @@ nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-
   app/SourcesShared/AddonURLGuard.swift \
   app/SourcesShared/SubtitleAddons.swift \
   app/Tests/AddonSubtitleFileClientFixtures.swift \
+  app/Sources/Player/PlainCaptionText.swift \
   "$run_dir/SubtitleParser.swift" \
   app/SourcesShared/AddonSubtitleFileClient.swift \
   app/SourcesShared/PooledSubtitleSelectionPolicy.swift \

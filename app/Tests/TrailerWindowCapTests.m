@@ -42,6 +42,25 @@ static dispatch_semaphore_t fixtureBegan;
         [self.client URLProtocolDidFinishLoading:self];
         return;
     }
+    if ([name isEqualToString:@"cut-middle"]) {
+        // The second 1 MiB window ends cleanly but short. Never emit its partial
+        // bytes and never restart the first window. Retry exactly the missing range.
+        NSUInteger bytes = 1024 * 1024;
+        NSUInteger index = attempt == 1 ? 0 : attempt <= 3 ? 1 : 2;
+        NSUInteger first = 64 + index * bytes;
+        NSString *range = [NSString stringWithFormat:@"range=%lu-%lu", (unsigned long)first, (unsigned long)(first + bytes - 1)];
+        assert([self.request.URL.query isEqualToString:range]);
+        NSHTTPURLResponse *part = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL statusCode:200
+            HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type": @"video/mp4"}];
+        [self.client URLProtocol:self didReceiveResponse:part cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+        NSMutableData *payload = [NSMutableData dataWithLength:attempt == 2 ? bytes / 2 : bytes];
+        for (NSUInteger i = 0; i < payload.length; i++) {
+            ((uint8_t *)payload.mutableBytes)[i] = (uint8_t)((first + i) % 251);
+        }
+        [self.client URLProtocol:self didLoadData:payload];
+        [self.client URLProtocolDidFinishLoading:self];
+        return;
+    }
     if ([name isEqualToString:@"cancel"]) {
         dispatch_semaphore_signal(fixtureBegan);
         return;
@@ -93,7 +112,8 @@ static dispatch_semaphore_t fixtureBegan;
 @implementation VXFixtureOwner
 - (void)sendData:(NSData *)data connection:(VXTrailerConnectionState *)state
       completion:(void (^)(BOOL))completion {
-    if ([state.upstreamURL.lastPathComponent isEqualToString:@"slow"]) {
+    if ([state.upstreamURL.lastPathComponent isEqualToString:@"slow"] ||
+        [state.upstreamURL.lastPathComponent isEqualToString:@"cut-middle"]) {
         const uint8_t *received = data.bytes;
         for (NSUInteger i = 0; i < data.length; i++) {
             assert(received[i] == (uint8_t)((64 + self.delivered + i) % 251));
@@ -113,6 +133,11 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
     fixtureBegan = dispatch_semaphore_create(0);
     VXFixtureOwner *owner = [[VXFixtureOwner alloc] initPrivate];
     owner.done = dispatch_semaphore_create(0);
+    NSMutableArray<NSString *> *reports = [NSMutableArray array];
+    [owner observeTransfers:^(NSString *summary) {
+        assert(![summary containsString:@"fixture"] && ![summary containsString:@"vxwindow"]);
+        [reports addObject:summary];
+    }];
     [owner.session invalidateAndCancel];
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     cfg.protocolClasses = @[[VXFixtureProtocol class]];
@@ -126,7 +151,7 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
     state.fileLength = 200;
     state.rangeEnd = 127;
     state.promisedLength = 64;
-    if ([name isEqualToString:@"slow"]) {
+    if ([name isEqualToString:@"slow"] || [name isEqualToString:@"cut-middle"]) {
         state.fileLength = delivered + 64;
         state.rangeEnd = state.fileLength - 1;
         state.promisedLength = delivered;
@@ -154,6 +179,19 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
         assert(state.windowTask == nil && owner.delivered == delivered);
         assert(owner.leases[@(state.leaseID)].connections.count == 0);
         assert(atomic_load(&fixtureRequests) == expectedRequests);
+        if ([name isEqualToString:@"cut-middle"]) {
+            assert(reports.count == 1);
+            assert([reports.firstObject containsString:@"complete leg=video served=3145728/3145728"]);
+            assert([reports.firstObject containsString:@"retries=1"]);
+        } else if ([name isEqualToString:@"short"]) {
+            assert(reports.count == 1);
+            assert([reports.firstObject containsString:@"failed leg=video served=0/64"]);
+            assert([reports.firstObject containsString:@"retries=2 status=200 error=0"]);
+        } else if ([name isEqualToString:@"cancel"]) {
+            assert(reports.count == 0);
+        } else if ([name isEqualToString:@"forbidden"]) {
+            assert(reports.count == 1 && [reports.firstObject containsString:@"retries=0 status=403"]);
+        }
     });
     [owner.session invalidateAndCancel];
 }
@@ -162,7 +200,8 @@ int main(void) {
     @autoreleasepool {
         VXCheckFixture(@"declared", 0, 1);
         VXCheckFixture(@"overflow", 0, 1);
-        VXCheckFixture(@"short", 0, 1);
+        VXCheckFixture(@"cut-middle", 3 * 1024 * 1024, 4);
+        VXCheckFixture(@"short", 0, 3);
         VXCheckFixture(@"wrong-offset", 0, 1);
         VXCheckFixture(@"forbidden", 0, 1);
         VXCheckFixture(@"cancel", 0, 1);

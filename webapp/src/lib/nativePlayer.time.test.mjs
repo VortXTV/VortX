@@ -442,6 +442,16 @@ test("native More edits only supported actions and keeps Info, Back and transpor
       ui.press(info);
       assert.ok(find(".pl-info"));
       document.activeElement.dispatchEvent(keydown("Escape"));
+      assert.equal(find(".pa-native").hidden, false);
+      assert.equal(document.activeElement, info);
+      ui.press(info);
+      const back = find(".player-close");
+      back.focus();
+      back.dispatchEvent(keydown("Enter"));
+      assert.equal(find(".pa-native").hidden, false);
+      assert.equal(document.activeElement, info);
+      ui.press(back);
+      assert.equal(find(".pa-native").hidden, true);
       assert.equal(document.activeElement, more);
       assert.ok(find(".native-transport").contains(find('[data-native-action="pause"]')));
       await ui.close();
@@ -478,6 +488,9 @@ test("native controls stop editing when the profile becomes restricted", async (
       store.set(roster, JSON.stringify([{ id: "owner", name: "Owner", restricted: true }]));
       hide.click();
       assert.equal(store.has(key), false);
+      assert.equal((await import("./nativePlayer.ts")).dismissNativeBrowser(), true);
+      assert.equal(ui.host.querySelector(".pa-native").hidden, true);
+      assert.equal(ui.host.querySelector("[data-player-editor]").hidden, true);
       await ui.close();
       const blocked = await open(() => true);
       blocked.host.querySelector("[data-player-more]").click();
@@ -485,6 +498,44 @@ test("native controls stop editing when the profile becomes restricted", async (
       await blocked.close();
     });
   } finally { store.set(roster, before); store.delete(key); }
+});
+
+test("desktop Sources restores its More button only on a nested Back, including controller dismissal", async () => {
+  const key = "vortx.web.player.native-actions.v1";
+  store.set(key, JSON.stringify({ bar: [], more: ["sources", "info"] }));
+  globalThis.window = new EventTarget();
+  dom.FakeElement.prototype.append = function (...nodes) { for (const node of nodes) this.appendChild(node); };
+  try {
+    await withTimers(async () => {
+      const host = bridge.host = document.body.appendChild(document.createElement("div"));
+      host.id = "player";
+      const browse = { current: () => true, sources: () => [], item: { id: "series", name: "Series" } };
+      let valid = true;
+      await playNative({}, "Title", { browse, canControl: () => valid });
+      const { dismissNativeBrowser, nativeGamepadTarget } = await import("./nativePlayer.ts");
+      const find = selector => host.querySelector(selector);
+      const menu = find(".pa-native");
+      const sources = find("#pl-sources");
+      find("[data-player-more]").click();
+      sources.click();
+      assert.ok(find(".pb-sources"));
+      assert.equal(dismissNativeBrowser(), true);
+      assert.equal(menu.hidden, false);
+      assert.equal(document.activeElement, sources);
+      assert.equal(dismissNativeBrowser(), true);
+      assert.ok(nativeGamepadTarget()({ action: "sources", repeat: false }));
+      assert.equal(dismissNativeBrowser(), true);
+      assert.equal(menu.hidden, true);
+      find("[data-player-more]").click();
+      host.onclick({ target: find('[data-native-action="info"]') });
+      assert.ok(find(".pl-info"));
+      valid = false;
+      assert.equal(dismissNativeBrowser(), true);
+      assert.equal(menu.hidden, true);
+      await closeNative();
+      host.remove();
+    });
+  } finally { store.delete(key); delete dom.FakeElement.prototype.append; delete globalThis.window; }
 });
 
 test("held Escape dismisses desktop More without stopping playback via the global fallback", async () => {

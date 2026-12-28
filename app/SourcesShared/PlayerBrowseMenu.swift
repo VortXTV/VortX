@@ -106,6 +106,9 @@ struct PlayerBrowseMenu {
     private(set) var similar = [MetaPreview]()
     private(set) var recommendationRevision = 0
     var recommendationNotice: RecommendationNotice?
+    #if os(tvOS)
+    var recommendationMenuTarget: Cell?
+    #endif
     var loading = true
     var imdb: String?
 
@@ -169,18 +172,19 @@ struct PlayerBrowseMenu {
     var counts: [(Row, Int)] {
         [(.episodes, policy.episodes.count), (.navigator, navigatorCount),
          (.seasons, policy.seasons.count > 1 ? policy.seasons.count : 0),
-         (.collection, collection.count), (.related, similar.count),
-         (.feedback, remote ? similar.count : 0)]
+         (.collection, collection.count), (.related, similar.count)]
     }
 
     // One remote row, after the episode rail. Position zero always reopens the system keyboard.
     private var firstSection: Int { policy.navigation.filtered ? 2 : 1 }
     var navigatorCount: Int { remote && policy.canNavigate ? firstSection + policy.sections.count : 0 }
 
-    mutating func restoreRemoteSelection(from previous: Self) -> Bool {
-        guard remote, previous.remote, isCurrent,
+    mutating func restoreSelection(from previous: Self) -> Bool {
+        guard remote == previous.remote, isCurrent,
               previous.matches(meta, episode: episodeGeneration, source: sourceGeneration),
               policy.restoreRemoteSelection(from: previous.policy) else { return false }
+        posters = previous.posters
+        ratings = previous.ratings
         if !previous.loading || !previous.collection.isEmpty {
             guard previous.savedOrderProof?.revalidate() != false else { return false }
             savedOrderProof = previous.savedOrderProof
@@ -242,7 +246,6 @@ struct PlayerBrowseMenu {
             return policy.sections[cell.index - firstSection].label
         case .seasons: return "Season \(policy.seasons[cell.index])"
         case .collection, .related: return title(cell)?.name ?? ""
-        case .feedback: return String(localized: "Not interested") + ", " + similar[cell.index].name
         }
     }
 
@@ -284,17 +287,13 @@ struct PlayerBrowseMenu {
         counts.flatMap { row, n -> [Cell] in
             let anchor = row == .episodes ? policy.episodeStart ?? 0 : 0
             let range = row == .episodes ? max(0, anchor - 12)..<min(n, anchor + 13) : 0..<n
-            if row == .feedback { return [] }
-            if remote, row == .related {
-                return range.flatMap { [Cell(row: .related, index: $0), Cell(row: .feedback, index: $0)] }
-            }
             return range.map { Cell(row: row, index: $0) }
         }
     }
 
     func accessibilityID(_ cell: Cell) -> String {
         let base = "\(cell.key).\(id).\(policy.navigationRevision)"
-        return cell.row == .related || cell.row == .feedback ? base + ".\(recommendationRevision)" : base
+        return cell.row == .related ? base + ".\(recommendationRevision)" : base
     }
 
     mutating func installCollection(_ result: TMDBClient.CollectionChronology?, saved: PlayerSavedOrder?,
@@ -360,8 +359,11 @@ struct PlayerBrowseMenu {
         let previous = similar
         similar = next
         recommendationRevision &+= 1
+        #if os(tvOS)
+        recommendationMenuTarget = nil
+        #endif
         guard let focus = policy.focus else { seedRemoteFocus(); return }
-        guard focus.row == .related || focus.row == .feedback else { return }
+        guard focus.row == .related else { return }
         if next.isEmpty {
             policy.focus(nil)
             seedRemoteFocus()
@@ -410,9 +412,6 @@ struct PlayerBrowseMenu {
             let episode = policy.episodes[cell.index]
             guard (episode.released ?? .distantPast) <= Date() else { return nil }
             return episode.id == policy.current ? .current : .episode(episode.id)
-        case .feedback:
-            hideRecommendation(cell.index)
-            return nil
         case .collection, .related:
             guard let title = title(cell) else { return nil }
             if cell.row == .related {

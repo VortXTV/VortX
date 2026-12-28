@@ -17,6 +17,7 @@ struct PlayerTimePositionEvent {
 struct MPVTrack {
     let id: Int; let type: String; let title: String; let lang: String; let selected: Bool; let forced: Bool
     var unavailableReason: String? = nil
+    var isAddedSubtitle = false
 }
 struct MPVChapter { let title: String; let start: Double }
 enum AudioOutputMode { case automatic }
@@ -134,7 +135,8 @@ enum SubtitleFileFetcher {
     var subtitleTracks: [[String: Any]] = []
     var activeAudioTrackID: NSNumber?
     var activeSubtitleTrackID: NSNumber?
-    func selectAudioTrack(id: Int) {}
+    var onAudioSwitch: (() -> Void)?
+    func selectAudioTrack(id: Int) { activeAudioTrackID = NSNumber(value: id); onAudioSwitch?() }
     func selectSubtitleTrack(id: Int) { selections.append(id); activeSubtitleTrackID = NSNumber(value: id) }
     func clearSubtitle() { selections.append(-1); activeSubtitleTrackID = nil; onSubtitleText?(nil) }
     var activeSecondarySubtitleTrackID: NSNumber?
@@ -220,6 +222,94 @@ enum SubtitleFileFetcher {
         return completion
     }
     static func main() async {
+        do {
+            let (controller, fake) = fresh()
+            let bytes = PlayerLocalSubtitleSource(data: Data("guarded-local-cues".utf8), permitsUse: { true })
+            let result = Completion()
+            let owner = PlayerSubtitleAlignmentOwner(applicationEpoch: LegacyWatchOwnership.epoch)
+            _ = controller.selectLocalExternalSubtitleAutomatically(bytes, title: "English", lang: "eng",
+                owner: owner, expectedLoad: controller.activeLoadToken!, expectedRevision: controller.subtitleAlignmentRevision!) {
+                if case .selectedWithoutAlignment = $0 { result.record(true) } else { result.record(false) }
+            }
+            check(await result.value(), "account-owned caption commits while admitted")
+            fake.subtitleTracks = [[VortXAetherBridgeTrackKey.id: fake.activeSubtitleTrackID!.intValue]]
+            fake.onAudioSwitch = {
+                CredentialPublicationOutbox.permitsEffects.withLock { $0 = false }
+                fake.activeSubtitleTrackID = nil
+            }
+            controller.setAudioTrack(50)
+            CredentialPublicationOutbox.permitsEffects.withLock { $0 = true }
+            fake.onTracksChanged?()
+            let denied = controller.primarySubtitleID == -1
+            controller.stop()
+            check(denied, "a lost account publication lease prevents restoring an old external caption")
+        }
+        do {
+            let (controller, fake) = fresh()
+            fake.subtitleTracks = [7, 11].map { [VortXAetherBridgeTrackKey.id: $0] }
+            controller.setSubtitleTrack(7)
+            controller.setSecondarySubtitleTrack(11)
+            fake.onAudioSwitch = { fake.activeSubtitleTrackID = nil; fake.activeSecondarySubtitleTrackID = nil }
+            controller.setAudioTrack(42)
+            let retained = controller.primarySubtitleID == 7 && controller.secondarySubtitleID == 11
+            controller.setSubtitleTrack(-1)
+            controller.setSecondarySubtitleTrack(-1)
+            fake.onAudioSwitch = { fake.activeSubtitleTrackID = 7 }
+            controller.setAudioTrack(43)
+            let stayedOff = controller.primarySubtitleID == -1
+            controller.setSubtitleTrack(7)
+            fake.onAudioSwitch = { fake.onState?(.loading, nil) }
+            controller.setAudioTrack(44)
+            let rows = fake.subtitleTracks
+            fake.subtitleTracks = []
+            fake.activeSubtitleTrackID = nil
+            fake.onTracksChanged?()
+            await Task.yield()
+            fake.onState?(.playing, nil)
+            fake.subtitleTracks = rows
+            fake.onTracksChanged?()
+            let deferred = controller.primarySubtitleID == 7
+            if !retained { print("FAIL audio switch lost selected primary and secondary captions") }
+            if !stayedOff { print("FAIL audio switch re-enabled manual Off") }
+            if !deferred { print("FAIL deferred same-source audio rebuild lost caption") }
+            guard retained, stayedOff, deferred else { exit(1) }
+            check(true, "audio switches preserve selected captions and Off through a deferred reload")
+            controller.setSecondarySubtitleTrack(11)
+            fake.onAudioSwitch = { fake.onTracksChanged?() }
+            controller.setAudioTrack(47)
+            fake.onState?(.loading, nil)
+            fake.activeSubtitleTrackID = nil
+            fake.activeSecondarySubtitleTrackID = nil
+            fake.onState?(.playing, nil)
+            let acknowledgedDual = controller.primarySubtitleID == 7 && controller.secondarySubtitleID == 11
+            controller.setSubtitleTrack(-1)
+            controller.setSecondarySubtitleTrack(-1)
+            controller.setAudioTrack(48)
+            fake.onState?(.loading, nil)
+            fake.activeSubtitleTrackID = 7
+            fake.onState?(.paused, nil)
+            let acknowledgedOff = controller.primarySubtitleID == -1
+            if !acknowledgedDual { print("FAIL early audio acknowledgement lost both captions on reload") }
+            if !acknowledgedOff { print("FAIL early audio acknowledgement lost manual Off on reload") }
+            guard acknowledgedDual, acknowledgedOff else { exit(1) }
+            check(true, "an early audio acknowledgement cannot consume dual captions or Off before a reload")
+            controller.setSubtitleTrack(7)
+            fake.onAudioSwitch = { fake.onState?(.loading, nil) }
+            controller.setAudioTrack(45)
+            controller.setSubtitleTrack(-1)
+            fake.onState?(.playing, nil)
+            fake.onTracksChanged?()
+            check(controller.primarySubtitleID == -1, "a newer manual Off wins over the deferred restoration")
+            controller.setSubtitleTrack(7)
+            controller.setAudioTrack(46)
+            fake.activeSubtitleTrackID = nil
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: controller.activeLoadToken)
+            fake.onState?(.playing, nil)
+            fake.onTracksChanged?()
+            check(controller.primarySubtitleID == -1, "same-token mount replacement retires pending caption restoration")
+            fake.onAudioSwitch = nil
+        }
+
         do {
             let (controller, fake) = fresh()
             check(!controller.replayMediaEligible, "replay waits for the first frame")
@@ -557,6 +647,17 @@ enum SubtitleFileFetcher {
             controller.invalidateLoadToken(); SubtitleFileFetcher.completeFirst()
             check(!(await result.value()) && fake.sidecars.isEmpty, "invalidated load refuses late download")
         }
+        for stateFirst in [true, false] {
+            let (controller, fake) = fresh(), delegate = Delegate()
+            controller.playDelegate = delegate
+            let failure = NSError(domain: VortXAetherBridgeErrorDomain, code: VortXAetherBridgeErrorCode.loadFailed.rawValue)
+            if stateFirst { fake.onState?(.failed, "Unavailable") }
+            fake.loadCompletions[0](failure)
+            if !stateFirst { fake.onState?(.failed, "Unavailable") }
+            for _ in 0..<20 { await Task.yield() }
+            check(delegate.properties == [MPVProperty.endFileError],
+                  "state and load-completion failure share one terminal delivery in either order")
+        }
         do {
             let (controller, fake) = fresh(); let delegate = Delegate(); controller.playDelegate = delegate
             fake.publishDuringStop = true; controller.stop()
@@ -751,6 +852,13 @@ enum SubtitleFileFetcher {
             check(await result.value() && fake.sidecars.count == 1,
                   "shared local-byte picker route reaches actual Aether controller and completes after commit")
             let oldID = fake.activeSubtitleTrackID!.intValue, oldFile = fake.sidecars[0]
+            fake.subtitleTracks = [[VortXAetherBridgeTrackKey.id: oldID]]
+            check(controller.tracks(ofType: "sub").first?.isAddedSubtitle == true, "registered caption belongs under Added")
+            fake.onAudioSwitch = { fake.activeSubtitleTrackID = nil }
+            controller.setAudioTrack(51)
+            check(controller.primarySubtitleID == oldID && fake.sidecars.count == 1,
+                  "audio switches retain a permitted local caption without another file read or registration")
+            fake.onAudioSwitch = nil
             let selectedAgain = Completion(); fake.onLocalCommit = { selectedAgain.record(true) }
             controller.setSubtitleTrack(oldID)
             check(await selectedAgain.value() && fake.sidecars.count == 2 && fake.removedExternalIDs.contains(oldID),

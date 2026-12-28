@@ -1,0 +1,5 @@
+<resources>
+    <string name="card_play_trailer">Play Trailer</string>
+    <string name="card_trailer_loading">Loading trailer…</string>
+    <string name="card_trailer_unavailable">This trailer isn\'t available right now.</string>
+</resources>

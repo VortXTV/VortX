@@ -56,6 +56,7 @@ import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
+import com.vortx.android.ui.components.canOfferCardTrailer
 import com.vortx.android.ui.components.ArtworkOverFallback
 import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.preferredArtworkCandidates
@@ -131,7 +132,8 @@ fun TvPosterCard(
     val cardShape = if (layout.cornerRadius == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerRadius)
     val appContext = LocalContext.current.applicationContext
     var focused by remember { mutableStateOf(false) }
-    var menuOpen by remember(releaseDay) { mutableStateOf(false) }
+    val cardMenu = if (menu == PosterCardMenu.NONE && canOfferCardTrailer(item)) PosterCardMenu.TRAILER_ONLY else menu
+    var menuOpen by remember(item, releaseDay) { mutableStateOf(false) }
     Column(
         modifier = modifier.then(
             when {
@@ -141,10 +143,10 @@ fun TvPosterCard(
             },
         ),
     ) {
-        if (menu != PosterCardMenu.NONE) {
+        if (cardMenu != PosterCardMenu.NONE) {
             PosterQuickActionMenu(
                 item = item,
-                menu = menu,
+                menu = cardMenu,
                 expanded = menuOpen,
                 onDismiss = { menuOpen = false },
                 onDetails = onDetails,
@@ -154,7 +156,7 @@ fun TvPosterCard(
         }
         Surface(
             onClick = { if (watch.canOpen(homeCatalog) && releaseDay?.accepts(item) != false && edits?.current() != false) onClick() },
-            onLongClick = if (menu != PosterCardMenu.NONE) ({ menuOpen = true }) else null,
+            onLongClick = if (cardMenu != PosterCardMenu.NONE) ({ menuOpen = true }) else null,
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(layout.aspectRatio)

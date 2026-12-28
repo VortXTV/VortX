@@ -8,7 +8,7 @@
 import { getSettings, applySettingsSnapshot, onSettingsChange, type Settings, type Background, type SubtitlesMode } from "./settings";
 import { BADGE_DEFAULTS, BADGE_KEYS, PROFILE_BADGE_SYNC, badgeSettings, badgeLookFromProfile, profileBadgeFields, type BadgeSettings } from "./sourceBadgeSettings";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
-import { recommendationRestricted } from "./nativeSyncProjection";
+import { nativeLandscapeCards, recommendationRestricted } from "./nativeSyncProjection";
 import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
 import { forgetLiveProfile, localAgendaKey, nativeAgendaKey } from "./liveGuide";
 import { forgetAccountHistory, forgetLocalHistory, movieCountKeys } from "./watchHistoryDevice";
@@ -28,6 +28,7 @@ export interface Profile {
   /** Credential-free native account-binding revision; local look intent never crosses a rebind. */
   nativeBinding?: string;
   nativeBadgeRevision?: number;
+  nativeLandscapeCards?: boolean;
   /** The legacy roster reuses its local owner ID between accounts. Only its owner holds this digest. */
   badgeAccount?: string;
   /** Device-only identity of the local or bound viewer for hidden recommendations. */
@@ -126,7 +127,7 @@ function retireNativeRecommendations(scope: string, roster: Profile[]) {
   const prefix = recommendationPrefix(scope);
   const keep = new Set(roster.flatMap(row => row.recommendationSlot
     ? [row.recommendationSlot, row.recommendationSlot + ".choices", row.recommendationSlot + ".advisories",
-      row.recommendationSlot + ".draws", nativeAgendaKey(row.recommendationSlot)] : []));
+      row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", nativeAgendaKey(row.recommendationSlot)] : []));
   try {
     for (let index = localStorage.length - 1; index >= 0; index--) {
       const key = localStorage.key(index);
@@ -145,7 +146,7 @@ function retireNativeRecommendations(scope: string, roster: Profile[]) {
 
 /** Accepted native roster is authoritative, including deletions; legacy local profiles stay intact. */
 export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look: Partial<ProfileLook>; restricted: boolean; binding: string; [recommendationRestricted]?: true;
-  badgeRevision?: number; pendingBadges?: Partial<BadgeSettings> })[] | null): boolean {
+  [nativeLandscapeCards]?: boolean; badgeRevision?: number; pendingBadges?: Partial<BadgeSettings> })[] | null): boolean {
   const previous = JSON.stringify(nativeRoster);
   nativeScope = scope;
   nativeRoster = roster ? roster.map((profile) => ({ id: profile.id, name: profile.name,
@@ -153,7 +154,7 @@ export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look
       .filter((key) => key in profile.look).map((key) => [key, profile.look[key as keyof ProfileLook]])),
       ...projectedLook(profile) }, restricted: profile.restricted, nativeBinding: profile.binding,
     recommendationSlot: nativeRecommendationSlot(scope, profile, roster),
-    nativeBadgeRevision: profile.badgeRevision })) : null;
+    nativeLandscapeCards: profile[nativeLandscapeCards], nativeBadgeRevision: profile.badgeRevision })) : null;
   if (nativeRoster && (!nativeRoster.some((profile) => profile.id === activeProfileId() && !profile.restricted))) {
     try { localStorage.setItem(activeKey(), nativeRoster.find((profile) => !profile.restricted)?.id ?? nativeRoster[0].id); } catch { /* optional */ }
   }
@@ -383,7 +384,7 @@ function unrestrictedLocal(row: Profile) {
 
 function preferenceKeys(account: string, id: string, owner: boolean): string[] {
   const slot = [account, id, null, owner ? "captions" : "captions." + id];
-  const keys = ["home.hidden", "playback-choices", "advisories"].map(name =>
+  const keys = ["home.hidden", "playback-choices", "advisories", "player-posters"].map(name =>
     "vortx.web." + name + "." + canonicalJSONHashSync(slot, name + "-v1"));
   return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), ...movieCountKeys(account, id)];
 }
@@ -393,7 +394,7 @@ export function localRecommendationSlot(id: string): string | null {
     const key = nativeRoster.find(row => row.id === id)?.recommendationSlot;
     return key && !failedRetirements.has(key) && !failedRetirements.has(key + ".choices") &&
       !failedRetirements.has(key + ".advisories") && !failedRetirements.has(key + ".draws") &&
-      !failedRetirements.has(nativeAgendaKey(key)) ? key : null;
+      !failedRetirements.has(key + ".posters") && !failedRetirements.has(nativeAgendaKey(key)) ? key : null;
   }
   try {
     const live: Profile[] = JSON.parse(localStorage.getItem(KEY) ?? "null");
@@ -619,6 +620,8 @@ function forgetLocalPlayback(id: string): void {
     const skipKey = "vortx.web.auto-skip-kinds." + canonicalJSONHashSync(slot, "auto-skip-kinds-v1");
     if (!owns()) return;
     try { localStorage.removeItem(skipKey); } catch { /* Continue with the saved moments. */ }
+    if (!owns()) return;
+    try { localStorage.removeItem("vortx.web.player-posters." + canonicalJSONHashSync(slot, "player-posters-v1")); } catch { /* Continue. */ }
     const layout = "vortx.web.settings-order." + canonicalJSONHashSync(slot, "settings-order-v1");
     if (!owns()) return;
     try { localStorage.removeItem(layout); } catch { /* Continue with the remaining preferences. */ }

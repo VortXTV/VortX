@@ -66,9 +66,30 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -n
 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1 \
   -parse-as-library -I "$observation_dir" -L "$observation_dir" -lAetherEngine \
   -Xlinker -rpath -Xlinker "$observation_dir" \
+  app/Sources/Player/PlainCaptionText.swift \
   app/SourcesAetherBridge/VortXAetherBridging.swift app/SourcesAetherKit/VortXAetherPlayer.swift \
   app/Tests/AetherPlayerObservationTests.swift -o "$observation_dir/player-observation"
 "$observation_dir/player-observation"
+# Combine the actual TV selection gate with the complete app adapters and synthetic SDK.
+# Reuse the callback fixture's app collaborators, omitting its fake player and preferences.
+{
+  sed -n '1,/^struct VortXAetherTrack {/ { /^struct VortXAetherTrack {/d; /^@MainActor enum UserDefaults {/,/^}/d; p; }' \
+    app/Tests/AetherLoadCallbackIsolationTests.swift
+  echo 'extension AetherTVTrackPublicationTests { func publishTrackDecisions() {'
+  sed -n '/^            let firstAutomaticTrackPass = /,/^            if let loadToken,/ { /^            if let loadToken,/!p; }' \
+    app/SourcesTV/TVPlayerView.swift
+  echo '} }'
+} > "$observation_dir/tv-tracks.swift"
+swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1 \
+  -parse-as-library -D VORTX_AETHER_ENGINE -I "$observation_dir" -L "$observation_dir" -lAetherEngine \
+  -Xlinker -rpath -Xlinker "$observation_dir" \
+  app/SourcesAetherBridge/VortXAetherBridging.swift app/SourcesAetherKit/VortXAetherPlayer.swift \
+  app/Sources/Player/PlainCaptionText.swift \
+  app/SourcesAetherKit/VortXAetherBridgePlayer.swift app/Sources/Player/PlaybackMetadataFacts.swift \
+  app/Sources/Player/PlaybackInfo.swift app/Sources/Player/AetherEngine/AetherPlaybackTrace.swift \
+  app/Sources/Player/AetherEngine/AetherEngineController.swift app/Tests/AetherSubtitleControllerFixtures.swift \
+  "$observation_dir/tv-tracks.swift" app/Tests/AetherTVTrackPublicationTests.swift -o "$observation_dir/tv-tracks"
+"$observation_dir/tv-tracks"
 # Skip intro, skip credits and chapter jumps aim at a marked boundary, so they ask for an exact landing
 # (AetherEngine's seek(to:exact:)); scrubbing keeps the fast keyframe seek. The policy runs against the
 # real segment model, and both player chromes must route every absolute seek through it.

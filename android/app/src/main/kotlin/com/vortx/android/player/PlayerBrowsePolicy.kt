@@ -1,5 +1,6 @@
 package com.vortx.android.player
 
+import com.vortx.android.catalog.catalogueArtworkUrl
 import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
@@ -109,7 +110,9 @@ internal class PlayerBrowseRows(
     }
 
     // null signals Up back to the transport controls.
-    fun move(from: BrowseFocus?, x: Int, y: Int, episode: String?): BrowseFocus? {
+    fun move(
+        from: BrowseFocus?, x: Int, y: Int, episode: String?, remembered: Map<BrowseRow, String> = emptyMap(),
+    ): BrowseFocus? {
         if (from == null || !contains(from)) return initial()
         val dest = rows.indexOf(from.row) + y
         if (dest < 0) return null
@@ -119,10 +122,60 @@ internal class PlayerBrowseRows(
             row == from.row -> (ids.indexOf(from.id) + x).coerceIn(ids.indices)
             row == BrowseRow.EPISODES -> ids.indexOf(episode).takeIf { it >= 0 } ?: index.anchor
             row == BrowseRow.SEASONS -> ids.indexOf(index.byId[episode]?.season?.toString()).coerceAtLeast(0)
-            else -> 0
+            row == BrowseRow.COLLECTION -> ids.indexOf(remembered[row]).takeIf { it >= 0 } ?: collectionAnchor
+            else -> ids.indexOf(remembered[row]).coerceAtLeast(0)
         }
         return BrowseFocus(row, ids[i])
     }
+}
+
+internal data class BrowseArtwork(val wide: Boolean, val backdrops: List<String>, val posters: List<String>)
+
+internal fun PlayerBrowseIndex.artwork(
+    cell: BrowseFocus, detail: MetaDetail, title: MetaItem?, seasonPoster: String?,
+    landscape: Boolean, protect: Boolean, hidden: Boolean,
+): BrowseArtwork {
+    val episode = cell.row == BrowseRow.EPISODES
+    val wide = episode || landscape
+    val posters = when (cell.row) {
+        BrowseRow.EPISODES -> listOf(detail.poster)
+        BrowseRow.SEASONS -> listOf(seasonPoster, detail.poster)
+        else -> listOf(title?.poster)
+    }
+    val backdrops = when {
+        hidden -> emptyList()
+        episode -> listOf(byId[cell.id]?.thumbnail, detail.background)
+        cell.row == BrowseRow.SEASONS -> {
+            // Season art never inherits a temporary focus reveal from the episode row.
+            val season = cell.id.toIntOrNull()
+            val safe = if (!wide) null else episodes.firstOrNull {
+                it.season == season && (!protect || it.id == current || it.id in detail.watchedVideoIds) &&
+                    it.mayAutoAdvance() && it.thumbnail.catalogueArtworkUrl() != null
+            }
+            listOf(safe?.thumbnail, detail.background)
+        }
+        else -> listOf(title?.background, title?.poster?.takeIf { title.posterShape == "landscape" })
+    }
+    return BrowseArtwork(wide, backdrops.mapNotNull { it.catalogueArtworkUrl() }.distinct(),
+        posters.mapNotNull { it.catalogueArtworkUrl() }.distinct())
+}
+
+/** Reveal just the clipped edge. An oversize row keeps its heading in view. */
+internal fun browseScrollDelta(start: Int, size: Int, viewportEnd: Int, neighbor: Int = 0): Int {
+    val offset = start + neighbor
+    return if (offset < 0 || size >= viewportEnd) offset else (offset + size - viewportEnd).coerceAtLeast(0)
+}
+
+internal enum class BrowseActivation { OPEN, OPTIONS }
+
+/** Remote activation belongs to the exact card pressed, even if a provider refreshes mid-hold. */
+internal class BrowsePress(val item: MetaItem, private val code: Int, private val start: Long) {
+    fun release(title: MetaItem?, key: Int, time: Long, timeout: Long, cancelled: Boolean): BrowseActivation? =
+        when {
+            cancelled || item !== title || code != key || time < start -> null
+            time - start >= timeout -> BrowseActivation.OPTIONS
+            else -> BrowseActivation.OPEN
+        }
 }
 
 internal object PlayerBrowseText {

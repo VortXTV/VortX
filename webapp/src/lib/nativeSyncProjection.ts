@@ -14,10 +14,12 @@ export interface NativeMediaItem { id: string; type?: string; name: string; post
 export interface NativeAddonMember { identity: string; addon: ObjectValue | null; live: boolean; addedAt: number; removedAt: number; }
 // This local policy flag follows a projected profile through object spread, never its wire JSON.
 export const recommendationRestricted = Symbol("recommendationRestricted");
+// A read-only appearance hint. Keep it out of the serialised projection and editable account settings.
+export const nativeLandscapeCards = Symbol("nativeLandscapeCards");
 export interface NativeSyncProjection {
   scope: string;
   globals: ObjectValue;
-  profiles: { id: string; name: string; main: boolean; avatar?: string; revision?: number; badgeClocks?: unknown; settings: ObjectValue; catalogLayout?: CatalogLayout; binding: string; pending: boolean; locked: boolean; kids: boolean; [recommendationRestricted]?: true }[];
+  profiles: { id: string; name: string; main: boolean; avatar?: string; revision?: number; badgeClocks?: unknown; settings: ObjectValue; catalogLayout?: CatalogLayout; binding: string; pending: boolean; locked: boolean; kids: boolean; [recommendationRestricted]?: true; [nativeLandscapeCards]?: boolean }[];
   addonsByProfile: Record<string, NativeAddonMember[]>;
   addonOrderByProfile: Record<string, string[]>;
   watchlistByProfile: Record<string, NativeMediaItem[]>;
@@ -452,6 +454,7 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
   const host = hostCarrier(doc.nativeHostPreferences, native.scope, ownerProfileId);
   const globals: ObjectValue = {};
   const globalFields = map(host?.globals?.fields);
+  const landscape = globalFields["stremiox.catalog.landscapeCards"]?.value;
   for (const [field, key] of [["stremiox.autoplayTrailers", "autoplayTrailers"], ["stremiox.directLinksOnly", "directLinksOnly"]]) {
     if (globalFields[field] === undefined) continue;
     const value = register(globalFields[field]).value;
@@ -489,6 +492,7 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
     for (const key of ["kids", "familyEdit"]) if (parental[key] !== undefined && typeof parental[key] !== "boolean") error();
     const bound = nativeProfileAccountBindingState(doc, profileId).current;
     projectedProfiles.push({ id: profileId, name: profile.name, main: profileId === ownerProfileId,
+      ...(typeof landscape === "boolean" ? { [nativeLandscapeCards]: landscape } : {}),
       ...(projectBadgeMetadata && Number.isSafeInteger(profile.rev) && profile.rev >= 0 ? {revision: profile.rev} : {}),
       ...(projectBadgeMetadata && record.badgeClocks !== undefined ? {badgeClocks: record.badgeClocks} : {}),
       avatar: avatarValue === null ? "🍿" : avatarValue, settings, ...(catalogLayout ? { catalogLayout } : {}),

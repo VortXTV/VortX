@@ -63,7 +63,15 @@ final class CoreBridge {
     var boardRows: [CoreBoardRow] = []
 }
 
+// The signer scope must never consult personal feedback.
+@MainActor enum RecommendationFeedback {
+    struct Mask { func allows(type: String, id: String) -> Bool { false } }
+    static var shared: Self.Type { self }
+    static var mask: Mask? { fatalError("Unexpected feedback access on a common shelf") }
+}
+
 @MainActor enum ShelfWriter {
+    static var currentSpotlightDay: Int?
     struct Intent { func isCurrent() -> Bool { true } }
     static let selectedIntent: Intent? = Intent()
     static func delayedWrite() -> () -> Bool {
@@ -82,7 +90,8 @@ final class CoreBridge {
         let lists = TopShelfPlan.resolve(forYou: .pending, catalogs: builtInCatalogs(), retained: retained,
             profileID: "owner", now: Date(timeIntervalSince1970: 1_000))
         let selected = TopShelfPlan.select(forYou: [], catalogs: lists.catalogs, scope: gate.recommendations,
-            forYouAllowed: true, catalogsAllowed: !HomeRailPreferences.shared.isHidden(.addonCatalogs), excluding: [], watchedIDs: [], currentYear: 2026)
+            forYouAllowed: true, catalogsAllowed: !HomeRailPreferences.shared.isHidden(.addonCatalogs), excluding: [], watchedIDs: [],
+            currentYear: 2026, spotlightDay: currentSpotlightDay)
         return commonItems(selected.items)
     }
 }
@@ -99,6 +108,8 @@ final class CoreBridge {
         let manifest: VortxJSON = .object(["name": .string("Public"), "id": .string("com.linvo.cinemeta"),
             "catalogs": .array([.object(["type": .string("movie"), "id": .string("top")]),
                                 .object(["type": .string("series"), "id": .string("top")]),
+                                .object(["type": .string("movie"), "id": .string("year")]),
+                                .object(["type": .string("series"), "id": .string("year")]),
                                 .object(["type": .string("movie"), "id": .string("new")])])])
         let installed: VortxJSON = .object(["transportUrl": .string(base), "manifest": manifest,
             "flags": .object(["protected": .bool(true), "official": .bool(true)])])
@@ -218,6 +229,32 @@ final class CoreBridge {
             forYou: [], catalogs: [.init(id: "tt33", type: "movie", title: "Removed", poster: nil,
                                         background: nil, summary: nil, genre: nil, releaseInfo: nil)])
         expect(ShelfWriter.titles(retained: old).isEmpty, "no native board means no unverified retained catalog")
+        let rails = [("movie", "top"), ("series", "top"), ("movie", "year"), ("series", "year")]
+        core.publish(receipt, rails.map { [page(base, $0.0, $0.1)] })
+        core.boardRows = try rails.enumerated().map { index, rail in
+            let (type, category) = rail
+            let titles = try (0..<35).map { position -> CoreMeta in
+                let meta = ["type": type, "id": "tt\(1000000 + index * 100 + position)", "name": "\(type).\(category).\(position)"]
+                return try JSONDecoder().decode(CoreMeta.self, from: JSONEncoder().encode(meta))
+            }
+            return CoreBoardRow(pageGeneration: "\(type).\(category)", id: "\(base)|\(type)|\(category)", title: "Public",
+                                type: type, items: titles, engineIndex: index)
+        }
+        ShelfWriter.currentSpotlightDay = 0
+        let firstMix = ShelfWriter.titles()
+        expect(firstMix.count == 16 && firstMix.prefix(4).map(\.title) ==
+            ["movie.year.0", "series.year.0", "movie.top.0", "series.top.0"], "new and popular rails reach the spotlight")
+        ShelfWriter.currentSpotlightDay = 1
+        let nextMix = ShelfWriter.titles()
+        expect(nextMix.count == 16 && Set(firstMix.map(\.id)) != Set(nextMix.map(\.id))
+            && nextMix.filter { $0.type == "movie" }.count == 8, "a new day rotates the mixed reserve")
+        CatalogPrefsStore.hiddenRows = Set(core.boardRows.filter { $0.id.hasSuffix("|year") }.map(\.id))
+        expect(ShelfWriter.titles().count == 16 && ShelfWriter.titles().allSatisfy { $0.title.contains(".top.") },
+               "hidden new release rails contribute no titles")
+        CatalogPrefsStore.hiddenRows = []
+        ShelfWriter.currentSpotlightDay = nil
+        expect(ShelfWriter.titles().count == 8 && ShelfWriter.titles().allSatisfy { $0.title.contains(".top.") },
+               "classic preserves the first visible rows and the old cap")
         if failures > 0 { exit(1) }
     }
 }

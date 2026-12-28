@@ -123,6 +123,8 @@ struct DetailView: View {
     /// Actual production graph state. Visible title/row controls bind their FocusState to this enum, while
     /// lower-region handlers update it before requesting the next visible region.
     @FocusState private var detailFocusTarget: DetailFocusRegion?
+    @FocusState private var loadingFocused: Bool
+    @State private var entryFocus = TVDetailEntryFocus()
     @State private var detailFocusRegion: DetailFocusRegion = .top
 
     // BEGIN RANDOM PICK EPISODE STATE
@@ -238,13 +240,17 @@ struct DetailView: View {
             } else if metaUnavailable {
                 metaUnavailablePage
             } else {
-                // Focusable so Back pops this view instead of exiting the app while it loads.
                 ScrollView {
-                    BigSpinner().padding(120).focusable()
+                    BigSpinner().padding(120)
+                        .focusable()
+                        .focused($loadingFocused)
+                        .accessibilityLabel("Loading")
                 }
+                .tvDetailEntryFocus($loadingFocused, true, slot: .loading)
             }
         }
 
+        .environment(\.tvDetailEntry, entryFocus)
         .recommendationNotice($recommendationNotice)
         .supplementalEpisodeDestination($supplementalChoice, requestedID: metaRequestID, core: core, profiles: profiles)
         .castMatchDestination($castMatchRoute)
@@ -370,10 +376,6 @@ struct DetailView: View {
             ratingsGeneration = nil
             ratingsTask?.cancel(); ratingsTask = nil
             langChipsDebounce?.cancel()
-            // Scrolling the series episode list auto-hides the tab bar at the UIKit level. When the
-            // user presses Back the NavigationStack pops but the bar can stay hidden at its scroll-
-            // suppressed position. Heal it the same way the player-close path does.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { TabBarHealer.heal("detail-popped") }
         }
         // Re-dispatch streams under the AUTHORITATIVE meta.type once it arrives (Collections-hub fix): if the
         // hub's TMDB guess was wrong, meta.type corrects it and the request re-fires under the type add-ons use.
@@ -454,6 +456,8 @@ struct DetailView: View {
                     .frame(maxWidth: 720)
                 Button("Try Again") { retryMeta() }
                     .buttonStyle(PrimaryActionStyle())
+                    .focused($loadingFocused)
+                    .tvDetailEntryFocus($loadingFocused, true, slot: .retry)
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, Theme.Space.screenEdge)
@@ -1113,8 +1117,7 @@ struct DetailView: View {
                     LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                         ForEach(visible.prefix(20), id: \.recommendationIdentity) { item in
                             PosterCard(title: item.name, poster: item.poster,
-                                       type: item.type, id: item.id)
-                            .recommendationMenu { actions.hide(item) }
+                                       type: item.type, id: item.id, onNotInterested: { actions.hide(item) })
                         }
                     }
                     .padding(.horizontal, Theme.Space.screenEdge)
@@ -1502,6 +1505,7 @@ struct DetailView: View {
             }
         }
         .trailerIdleScope()
+        .tvDetailEntryFocus($detailFocusTarget, .primary, slot: .series)
         .onAppear { routeRandomSeriesPlay(meta: meta, primary: primary?.video) }
         .onChange(of: videos, initial: false) { _, _ in routeRandomSeriesPlay(meta: meta, primary: primary?.video) }
         // Show-level watched rollup (issue #143): a series reads as watched once every AIRED, regular-season
@@ -3265,6 +3269,7 @@ struct CoreEpisodeStreams: View {
     @State private var episodeTargetGeneration = 0
     /// The visible episode title/metadata block is the top escape target for the episode's source list.
     @FocusState private var episodeFocusTarget: DetailFocusRegion?
+    @State private var entryFocus = TVDetailEntryFocus()
 
     init(
         meta: CoreMetaItem,
@@ -3436,6 +3441,7 @@ struct CoreEpisodeStreams: View {
             }
         }
         }
+        .environment(\.tvDetailEntry, entryFocus)
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .onAppear {
             guard offeredVideoIsCurrent else { return }
@@ -3767,19 +3773,10 @@ struct CoreStreamList: View {
     @State private var watchPreparation = PlaybackPreparationState()
     /// The TorBox waits this page began for explicit NZB plays; leaving the page stops them and keeps the jobs.
     @State private var torBoxWaits = TorBoxUsenetWaitPage()
-    @State private var hasSeatedFocus = false      // one-shot: seat focus on Watch Now once, then leave the user alone
     /// Focus anchors are visible action controls: Watch/Resume owns `.primary`, and the first secondary action
     /// owns `.secondary`. Setting either target performs a real row transition; no dummy button is inserted.
     @FocusState private var sourceFocusTarget: DetailFocusRegion?
-    // FIX H (take 3): seat the detail page's initial focus on Watch Now, not the Trailer chip. The movie
-    // page lays the trailer chip out ABOVE this list, so without an explicit default the focus engine parks
-    // on Trailer. The earlier takes set `.defaultFocus($watchFocused, true)` but ONLY bound $watchFocused to
-    // the READY button (`if let best`), which does not exist on first appear while sources are still loading
-    // - so defaultFocus had no target and tvOS fell back to the first focusable (the trailer chip). This
-    // take binds $watchFocused to the loading AND no-sources status targets too, so the target always exists
-    // and focus follows the one primary-action slot as it transitions loading -> ready, plus a one-shot
-    // programmatic seat (.task below) as belt-and-suspenders over defaultFocus (only a hint tvOS can drop).
-    // It only sets WHERE focus lands; it does not touch the RemoteCatcher model.
+    // One primary focus binding follows the loading, Watch and unavailable controls.
     @FocusState private var watchFocused: Bool
     @EnvironmentObject private var presenter: PlayerPresenter   // root-replacement player presentation
     @ObservedObject private var pinStore = SourcePinStore.shared   // pinned source floats to top + row menu/badge (#15)
@@ -3810,6 +3807,7 @@ struct CoreStreamList: View {
     /// Compact rows (#117): show each source as its parsed quality line (resolution · format · size)
     /// instead of the add-on's raw release name/blurb. Device-local; iOS/Mac read the SAME key.
     @AppStorage("vortx.streams.compactLabels") private var compactLabels = false
+    @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     /// Drives the first-download confirmation dialog; carries the resolve closure to run on confirm.
     @State private var pendingDownload: (() -> Void)?
     /// Smart Source Selection (Lane A) auto-pick guard. Set once when the auto-pick fires so it never
@@ -4301,6 +4299,11 @@ struct CoreStreamList: View {
                         Button("Auto") { randomPlayIntent?.revoke(); launchEnginePreference = nil }
                         Button("VortX Player") { randomPlayIntent?.revoke(); launchEnginePreference = .mpv }
                         Button("AVPlayer when compatible") { randomPlayIntent?.revoke(); launchEnginePreference = .avfoundation }
+                        #if VORTX_AETHER_ENGINE
+                        if PlayerEngineRouter.aetherEngineAvailable {
+                            Button("AetherEngine") { randomPlayIntent?.revoke(); launchEnginePreference = .aether }
+                        }
+                        #endif
                     }
                 }
 
@@ -4384,7 +4387,7 @@ struct CoreStreamList: View {
 
             if let best = earlyWatch?.stream ?? best {
                 // #16: why the recommended source was auto-picked - the rank decision the per-row tags don't show.
-                if let reason = sourceList.sourceReasons?.recommendation(best) {
+                if showSourceExplanations, let reason = sourceList.sourceReasons?.recommendation(best) {
                     Text(verbatim: reason)
                         .font(Theme.Typography.label).vortxSourceCaption()
                 }
@@ -4402,7 +4405,7 @@ struct CoreStreamList: View {
                                 .modifier(DetailMoveCommandHandler(action: sourceMoveHandler(from: .lower, state: actionState)))
                         }
                         SourceQuickFilterHelp(pinContext: pinContext, groups: visible, hasSourceMenu: hasSourceMenu)
-                        if sourceList.quickFilters.search.isActive {
+                        if showSourceExplanations, sourceList.quickFilters.search.isActive {
                             Text(verbatim: sourceList.quickFilters.search.explanation)
                                 .font(Theme.Typography.label).vortxSourceCaption()
                                 .fixedSize(horizontal: false, vertical: true)
@@ -4484,9 +4487,8 @@ struct CoreStreamList: View {
         // (just two buttons + a status line, no full-width row yet) collapsed to button-width and an
         // enclosing ScrollView centered it, the "black bar with two buttons in the middle" bug.
         .frame(maxWidth: .infinity, alignment: .leading)
-        // FIX H: on appear, seat focus on Watch Now (above) rather than letting the focus engine pick the
-        // first focusable view, which on the movie page is the Trailer chip laid out higher up.
-        .defaultFocus($watchFocused, true)
+        .tvDetailEntryFocus($watchFocused, true, slot: best != nil || earlyWatch != nil
+            ? .watch : (loadingAddons ? .finding : .empty))
         .movieFileDialog(movieFiles)
         .privatePlaybackPrompt($privateOffer)
         .alert("Playback", isPresented: Binding(
@@ -4501,15 +4503,6 @@ struct CoreStreamList: View {
         // blocking the page on a network call. Internally throttled, opt-in gated, and a no-op when Trakt is
         // unconfigured or disconnected, so it costs nothing for everyone else. Mirrors iOS iOSDetailView.
         .onAppear { TraktPlaybackShadow.shared.refreshIfStale(core: core) }
-        .task {
-            // Belt-and-suspenders over .defaultFocus (a hint tvOS drops when a sibling like the trailer chip
-            // is laid out first): force the seat onto the Watch Now slot once, just after appear. One-shot
-            // via hasSeatedFocus so it never yanks focus back after the user has moved it.
-            guard !hasSeatedFocus else { return }
-            try? await Task.sleep(for: .milliseconds(60))
-            hasSeatedFocus = true
-            watchFocused = true
-        }
         // BEGIN TV RANDOM PLAY SOURCE LIFECYCLE
         .task(id: randomPlayMetadata?.id) {
             guard autoPlayOnAppear, let intent = randomPlayIntent, intent.isPending,
@@ -5745,7 +5738,8 @@ struct CoreStreamList: View {
         let origin = SourceOrigin(id: row.groupID, addon: row.addon)
         let addon = origin.addon
         let reason: @MainActor (Bool) -> String? = { available in
-            sourceList.sourceReasons.map { reasons in
+            guard showSourceExplanations || !available else { return nil }
+            return sourceList.sourceReasons.map { reasons in
                 reasons.caption(row, available: available, confirmed: cached, meta: isLive ? nil : meta)
             }
         }
@@ -5864,14 +5858,15 @@ struct CoreStreamList: View {
                     liveChoiceIsCurrent(stream, origin: origin)
                 })
             let players = ExternalPlayers.detected().filter {
-                $0.scheme != "nativeplayer" || (!stream.isTorrent && !stream.isYouTubeTrailer &&
+                if $0.isVidHub { return !isLive && VidHubHandoff.canOffer(url, source: stream) }
+                return $0.scheme != "nativeplayer" || (!stream.isTorrent && !stream.isYouTubeTrailer &&
                     url.user == nil && url.password == nil)
             }
             ForEach(players) { player in
                 Button("Play in \(player.name)") {
                     guard let current = sourceHandoff.activate(eligible) else { return }
                     ExternalPlayers.open(url, in: player, metadata: meta, durationSeconds: traktDurationSeconds,
-                                         isCurrent: current, completion: { launched in
+                                         source: stream, isCurrent: current, completion: { launched in
                         guard !launched, current() else { return }
                         sourcePlaybackMessage = "Could not open \(player.name). Check that it is installed or choose VortX Player."
                     })

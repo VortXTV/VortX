@@ -137,6 +137,19 @@ private enum NativeServerAndTVAudioRecoveryTests {
 
         let special = PlayerRecoveryAudioChoice(language: "en", title: "Director commentary")
         let commentary = MPVTrack(id: 99, type: "audio", title: "Director Commentary", lang: "en", selected: false)
+        let picked = AppleTrackRecoveryPolicy.EpisodeMix(series: "show", track: commentary)
+        let newRow = MPVTrack(id: 34, type: "audio", title: commentary.title, lang: "eng", selected: false)
+        let mix = picked?.matchingChoice(series: "show", desired: "en", tracks: audioTracks + [newRow])
+        check("manual next-episode mix restores the physical row on its own load",
+              mix == .init(language: "en", title: commentary.title)
+                && AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: audioTracks + [newRow],
+                    pending: mix) == .init(id: newRow.id, restoredID: newRow.id))
+        check("a missing manual mix does not reject a playable next episode or override a new language",
+              picked?.matchingChoice(series: "show", desired: "en", tracks: audioTracks) == nil &&
+              picked?.matchingChoice(series: "show", desired: "ja", tracks: [newRow]) == nil)
+        check("a manual mix is confined to its originating series",
+              picked?.matchingChoice(series: "other", desired: "en", tracks: [newRow]) == nil &&
+              AppleTrackRecoveryPolicy.EpisodeMix(series: nil, track: commentary) == nil)
         let main = MPVTrack(id: 45, type: "audio", title: "Main mix", lang: "en", selected: true)
         let dub = MPVTrack(id: 46, type: "audio", title: "Dub", lang: "ja", selected: false)
         let english = PlayerRecoveryAudioChoice(language: "eng", title: "Original")

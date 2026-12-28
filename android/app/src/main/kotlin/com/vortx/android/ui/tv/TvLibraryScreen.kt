@@ -17,6 +17,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
@@ -39,6 +40,7 @@ import com.vortx.android.model.LibraryFilters
 import com.vortx.android.model.LibraryResult
 import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.library.FinishWithin
 import com.vortx.android.ui.library.FinishWithinControls
 import com.vortx.android.ui.library.finishLabel
@@ -162,6 +164,9 @@ fun TvLibraryScreen(
                 onLocalResume = { owner, item ->
                     landingViewModel.localContinueWatchingResume(owner, item)?.let(onLocalResume)
                 },
+                onContinueDetails = { owner, item ->
+                    landingViewModel.localContinueWatchingResume(owner, item)?.let(onItem)
+                },
                 onRemoveContinueWatching = landingViewModel::removeFromContinueWatching,
                 onDownloads = onDownloads,
                 onWatchlist = onWatchlist,
@@ -201,6 +206,7 @@ private fun TvLibraryContent(
     landingState: UiState<LibraryLandingResult>,
     onRetryLanding: () -> Unit,
     onLocalResume: (com.vortx.android.data.ContinueWatchingOwner, MetaItem) -> Unit,
+    onContinueDetails: (com.vortx.android.data.ContinueWatchingOwner, MetaItem) -> Unit,
     onRemoveContinueWatching: (MetaItem) -> Unit,
     onDownloads: () -> Unit,
     onWatchlist: () -> Unit,
@@ -280,11 +286,14 @@ private fun TvLibraryContent(
                 }
                 is UiState.Success -> if (landing.data.continueWatching.isNotEmpty()) {
                     item(key = "library-continue-watching", span = { GridItemSpan(maxLineSpan) }) {
-                        TvContinueWatchingRail(
-                            landing.data.continueWatching,
-                            { item -> onLocalResume(landing.data.owner, item) },
-                            onRemoveContinueWatching,
-                        )
+                        CompositionLocalProvider(LocalCardTrailerAdmission provides { _, owner -> owner == landing.data.owner }) {
+                            TvContinueWatchingRail(
+                                landing.data.continueWatching,
+                                { item -> onLocalResume(landing.data.owner, item) },
+                                onRemoveContinueWatching,
+                                { item -> onContinueDetails(landing.data.owner, item) },
+                            )
+                        }
                     }
                 }
             }

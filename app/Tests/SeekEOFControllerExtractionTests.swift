@@ -47,6 +47,8 @@ struct NativeCacheFlight {
     var seekEOFRecovery = SeekEOFRecoveryPolicy<Int>()
     var seekEOFTerminalPark = SeekEOFTerminalParkPolicy<Int>()
     var seekEOFRecoveryTimeout: DispatchWorkItem?
+    var retiredTrailerPreparations = 0
+    func retirePendingTrailerPreparation() { retiredTrailerPreparations += 1 }
     var cacheFlushFlight = NativeCacheFlight(), freshOrigin = NativeFreshOrigin()
     let mpvLog = Logger(subsystem: "local.vortx.source-replay", category: "no-native-player")
     let probeChannel = "fixture"
@@ -215,6 +217,7 @@ struct NativeCacheFlight {
     pending.parkAfterTerminalFailure(owner: 1)
     check(!timer.isCancelled && pending.flags.isEmpty, "stale failure cannot park or cancel a newer restore")
     pending.parkAfterTerminalFailure(owner: 2)
+    check(pending.retiredTrailerPreparations == 1, "only the current failure retires pending trailer preparation")
     check(timer.isCancelled && pending.seekEOFRecoveryTimeout == nil &&
           pending.seekEOFRecovery.completeReloadAtPosition(owner: 2, position: 2497.495) == nil,
           "park cancels an in-flight restore before a late position can unpause it")

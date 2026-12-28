@@ -1,5 +1,6 @@
 package com.vortx.android.ui.screens
 
+import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.LiveBackupButton
 import com.vortx.android.iptv.LiveBackupMenu
 import com.vortx.android.ui.badges.SourceBadgeChooser
@@ -119,6 +120,7 @@ import com.vortx.android.ui.components.SourceQuickFilterControls
 import com.vortx.android.ui.components.rememberManualBest
 import com.vortx.android.ui.components.rememberSourceFilterSession
 import com.vortx.android.ui.components.rememberSourceGuide
+import com.vortx.android.ui.components.showSourceExplanations
 import com.vortx.android.ui.components.rememberSourcePicker
 import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.ServerLookupNotices
@@ -741,7 +743,8 @@ fun DetailScreen(
     val watchChoice = (pickerState as? UiState.Success)?.let { visible ->
         viewModel.bestSource()?.takeIf { top -> !top.isMediaServer || visible.data.any { top in it.streams } }
     }
-    val detailFacts = (if (watchChoice != null) 1 else 0) +
+    val showWatchExplanation = showSourceExplanations() && watchChoice != null
+    val detailFacts = (if (showWatchExplanation) 1 else 0) +
         (if (ratings != null) 1 else 0) +
         (if (financials?.let(FinancialsClient::financialsText) != null) 1 else 0) +
         (if (releaseDates?.let(ReleaseDatesClient::releaseDatesText) != null) 1 else 0)
@@ -985,7 +988,7 @@ fun DetailScreen(
                     }
                 }
                 // The hero explains the same admitted row as Watch, even with the source list closed.
-                if (watchChoice != null) {
+                if (showWatchExplanation && watchChoice != null) {
                     item {
                         val groups = remember(watchChoice) { listOf(StreamGroup(watchChoice.addon, listOf(watchChoice))) }
                         val guide = rememberSourceGuide(viewModel to selectedEpisodeId, groups, viewModel.manualSourcePreferences(),
@@ -2120,6 +2123,8 @@ private fun SimilarRail(
             items(titles) { item ->
                 com.vortx.android.ui.components.RecommendationPoster(item, recommendations, Modifier.width(120.dp)) {
                     PosterCard(
+                        menuItem = item,
+                        menu = PosterCardMenu.TRAILER_ONLY,
                         title = item.name,
                         subtitle = cinemaCardFacts(item),
                         onClick = { onOpen(item) },
@@ -2156,6 +2161,8 @@ internal fun CollectionRail(collection: CollectionClient.MovieCollection, onOpen
             // the duplicate-key crash the grid screens guard against, and this list is static per title.
             items(collection.parts) { item ->
                 PosterCard(
+                    menuItem = item,
+                    menu = PosterCardMenu.TRAILER_ONLY,
                     title = if (item.watched) "✓ " + item.name else item.name,
                     subtitle = cinemaCardFacts(item),
                     onClick = { onOpen(item) },
@@ -2777,6 +2784,7 @@ private fun SourcesSection(
                     // list filter like the chips below, so Reset list filters clears it too.
                     SourceSearchField(
                         query = quickFilters.search,
+                        showExplanations = guide.showExplanations,
                         onChange = {
                             quickFilters = quickFilters.copy(search = it)
                             pinMenuFor = null
@@ -2928,9 +2936,11 @@ private fun SourcesSection(
                     if (result == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     else Text(
                         (if (serverOnly) "Server copies" else "List filters") +
-                            " · $facetCount of ${filteredGroups.sumOf { it.streams.size }} sources. " +
-                            "Range/codec are provider-reported; cache Unknown means not confirmed. " +
-                            "Quality, Audio and Watch Now stay unchanged. " + stringResource(R.string.source_guide_scope),
+                            " · $facetCount of ${filteredGroups.sumOf { it.streams.size }} sources" +
+                            if (guide.showExplanations) {
+                                ". Range/codec are provider-reported; cache Unknown means not confirmed. " +
+                                    "Quality, Audio and Watch Now stay unchanged. " + stringResource(R.string.source_guide_scope)
+                            } else "",
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                     )
                 }

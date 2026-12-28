@@ -434,10 +434,10 @@ func inProgress(_ id: String, _ type: String) -> Row {
 /// allowed, in 2026, so each check names only what it changes.
 func pick(forYou: [Candidate] = [], catalogs: [Candidate] = [], scope: Scope, forYouAllowed: Bool = true,
           catalogsAllowed: Bool = true, continueWatching: [Row] = [], watched: Set<String> = [],
-          year: Int = 2026) -> Selection {
+          year: Int = 2026, day: Int? = nil) -> Selection {
     TopShelfPlan.select(forYou: forYou, catalogs: catalogs, scope: scope, forYouAllowed: forYouAllowed,
                         catalogsAllowed: catalogsAllowed, excluding: continueWatching, watchedIDs: watched,
-                        currentYear: year)
+                        currentYear: year, spotlightDay: day)
 }
 
 func ids(_ selection: Selection) -> [String] { selection.items.map(\.id) }
@@ -593,6 +593,28 @@ check(kept(make("tt3000001", "movie", "Bare", poster: art("bare"))),
 check(kept(make("tt3000001", "series", "Rich", poster: art("rich"), background: "https://posters.example/wide.jpg",
                 summary: "A summary.", genre: "Drama", release: "2019\u{2013}2021")),
       "a kept title comes back exactly as it was given, its own poster included")
+
+section("spotlight pools rotate only eligible titles")
+let recentMovies = (1...65).map { film("tt" + String(5100000 + $0)) }
+let popularShows = (1...65).map { show("tt" + String(5200000 + $0)) }
+let catalogMix = TopShelfPlan.interleave(films: recentMovies, series: popularShows)
+let sentinelFilm = film("tt7010000")
+let todayPool = pick(forYou: [sentinelFilm], catalogs: catalogMix, scope: .all, day: 42)
+let tomorrowPool = pick(forYou: [sentinelFilm], catalogs: catalogMix, scope: .all, day: 43)
+check(todayPool.source == .catalogs && todayPool.items.count == 16 && todayPool.items.filter { $0.type == "series" }.count == 8
+    && todayPool.items != tomorrowPool.items && todayPool.items == pick(catalogs: catalogMix, scope: .all, day: 42).items
+    && todayPool.items.allSatisfy { catalogMix.prefix(100).contains($0) }, "rotate within a stable, mixed daily pool of 100")
+check(pick(forYou: [sentinelFilm], catalogs: catalogMix, scope: .all).items == [sentinelFilm]
+    && pick(forYou: [sentinelFilm], catalogs: catalogMix, scope: .all, catalogsAllowed: false, day: 42).items == [sentinelFilm]
+    && pick(forYou: [sentinelFilm], catalogs: catalogMix, scope: .none, day: 42).items.isEmpty,
+      "classic preference, hidden rails and closed gates remain intact")
+let firstSeen = Set(todayPool.items.map(\.id))
+let afterExclusion = pick(catalogs: catalogMix, scope: .all, watched: firstSeen, day: 42)
+let commonPool = pick(catalogs: catalogMix, scope: .common, day: 42)
+check(afterExclusion.items.count == 16 && firstSeen.isDisjoint(with: afterExclusion.items.map(\.id))
+    && commonPool.items == pick(forYou: [sentinelFilm], catalogs: catalogMix, scope: .common, watched: firstSeen, day: 42).items
+    && commonPool.items.allSatisfy { $0.background == nil && $0.poster == TopShelfPlan.commonPoster(forID: $0.id) },
+      "personal exclusions apply before the cap and signer recommendations never use viewer state or supplied art")
 
 section("select, scope all: the cap of eight")
 
@@ -1357,9 +1379,9 @@ check(composeFollowsLayout,
       "for every shelf and every setting the layout and the reason are those of layout, and the extension shows a spotlight exactly then")
 
 let composedNine = composed(watching(9), picks(9))
-check(composedNine.content.items == watching(8) && composedNine.content.recommended == picks(8)
+check(composedNine.content.items == watching(8) && composedNine.content.recommended == picks(9)
         && TopShelfSnapshot.maxItems == 8 && TopShelfSnapshot.maxRecommended == 8,
-      "each part is cut to the eight titles a publication carries")
+      "a spotlight keeps the ninth recommendation as well as eight resume titles")
 // A ninth in-progress title is cut. Here it repeats the third recommended title, so with it five recommended
 // titles would count as four, a sixth in-progress title would take a slot, and that one has no wide image.
 let withNinth = composed(watching(8, bare: [6]) + [slotItem(103, progress: 0.5)], picks(5))

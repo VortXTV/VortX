@@ -98,6 +98,7 @@ export interface SourceToolsView {
   extra: number;
   limited: boolean;
   compatibleOnly?: boolean;
+  showExplanations: boolean;
   filters: SourceQuickFilters;
   menu: QuickMenu | null;
   /** The listed groups before the range and codec filters, for the counts: only the chosen add-on's when one is. */
@@ -120,7 +121,7 @@ export function sourceTools(view: SourceToolsView): string {
   const limit = view.extra ? `<button class="chip" data-action="source-limit" aria-pressed="${view.limited}">${view.limited
     ? "Show " + view.extra + " more" : view.otherSort ? "Top 3 per add-on in each group" : "Top 3 per add-on"}</button>` : "";
   const reset = active ? `<button class="chip" data-action="quick-reset">Reset list filters</button>` : "";
-  const help = active || view.menu ? `<p class="muted small source-help">${escapeHtml(LIST_ONLY_HELP)}</p>` : "";
+  const help = view.showExplanations && (active || view.menu) ? `<p class="muted small source-help">${escapeHtml(LIST_ONLY_HELP)}</p>` : "";
   return `<div class="source-tools">
       ${order}
       <button class="chip" data-action="source-separate" aria-pressed="${!!view.otherSort}">${view.otherSort ? "Combine sources" : "Group by Instant filter"}</button>${limit}

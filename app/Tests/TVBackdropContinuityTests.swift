@@ -76,6 +76,7 @@ struct UserProfile {
 
 extension FocusedItemModel {
     func settle() async { await pending?.value }
+    var focusWork: Task<Void, Never>? { pending }
     var metadataCompletion: Task<Void, Never>? { pendingEnrichment }
     static func addresses(_ hero: FocusedHero, access: TVArtworkAccess) -> [String] {
         metaURLs(for: hero, access: access).compactMap(\.host)
@@ -147,8 +148,59 @@ extension FocusedItemModel {
         choose()
         ProfileStore.shared.needsPicker = false
         precondition(restore.begin(visible) == nil, "a locked gesture cannot be revived")
+        let filtered = ["movie", "catalog", "Drama"]
+        let old = ["movie", "catalog", "Comedy"]
+        let shownFirst = shown[0]
+        func enter(_ filter: [String]) -> [String]? {
+            restore.beginFirst(revision, key: shownFirst, filter: filter) { $0 == revision }
+        }
+        restore.changedFilter(filtered)
+        precondition(!restore.wantsFirst(cardFocused: true), "changing a chip alone must not steal focus")
+        restore.remoteMove(down: true, failed: false)
+        precondition(!restore.wantsFirst(cardFocused: false), "Down to another chip stays native")
+        precondition(restore.wantsFirst(cardFocused: true))
+        precondition(enter(old) == nil, "the previous grid must not consume Down")
+        guard restore.wantsFirst(cardFocused: false) else {
+            print("FAIL replacing the old focused card with a spinner dropped the requested Down")
+            exit(1)
+        }
+        precondition(enter(filtered) == shownFirst, "use the first match even after the old grid lost focus")
+        let entering = restore.ticket(for: shownFirst)!
+        precondition(restore.finish(entering, key: shownFirst) { $0 == revision })
+        precondition(enter(filtered) == nil)
+        restore.changedFilter(filtered)
+        restore.remoteMove(down: true, failed: true)
+        precondition(restore.wantsFirst(cardFocused: false), "Down while loading waits for a visible result")
+        restore.remoteMove(down: false, failed: false)
+        precondition(enter(filtered) == nil, "a later direction cancels the queued move")
+        restore.changedFilter(filtered)
+        restore.remoteMove(down: true, failed: true)
+        restore.changedFilter(old)
+        precondition(enter(filtered) == nil && enter(old) == nil, "a new filter needs its own Down")
+        restore.remoteMove(down: true, failed: true)
+        CoreBridge.shared.grant = UUID()
+        precondition(enter(old) == nil, "a new viewer cannot inherit the earlier Down")
+        restore.changedFilter(old)
+        restore.remoteMove(down: true, failed: true)
+        TabScrollToTop.shared.bump("discover")
+        precondition(enter(old) == nil, "explicit tab reset wins over a pending Down")
+        print("PASS native chip traversal, delayed filtered entry, replacement, cancellation and viewer guards")
+        let rows = Array(shown.prefix(6))
+        for scrolled in [false, true] {
+            for detail in [false, true] {
+                for index in 0..<rows.count {
+                    let handled = restore.handlesBack(scrolled: scrolled, detailOpen: detail,
+                                                       focused: rows[index], firstRow: rows.prefix(3))
+                    precondition(handled == (scrolled && !detail && index >= 3))
+                }
+            }
+        }
+        precondition(!restore.handlesBack(scrolled: true, detailOpen: false, focused: nil, firstRow: rows.prefix(3)))
+        print("PASS only a deeper focused row intercepts Back, leaving first-row, controls and details alone")
         for name in ["DiscoverView", "BrowseGridView"] {
             let source = try String(contentsOfFile: "app/SourcesTV/\(name).swift", encoding: .utf8)
+            precondition(source.contains("posterReturn.changedFilter(") && source.contains("posterReturn.beginFirst(")
+                         && source.contains("posterReturn.remoteMove("), "both grids must receive native directional moves")
             precondition(source.contains("posterReturn.select(") && source.contains("posterReturn.begin(")
                             && source.contains(".whenPosterVisible(posterReturn.ticket(")
                             && source.contains(".onPosterRemoteMove") && source.contains("posterReturn.finish("),
@@ -436,6 +488,13 @@ extension FocusedItemModel {
         model.seedIfEmpty(hero("A"))
         let first = model.artworkID
         model.focus(hero("B"))
+        let pendingB = model.focusWork
+        model.focus(hero("B"))
+        guard pendingB != nil, pendingB == model.focusWork else {
+            print("FAIL repeated focus restarted the dwell for the very same card")
+            exit(1)
+        }
+        print("PASS repeated focus retains the original pending update")
         model.focus(hero("A"))
         await model.settle()
         precondition(model.hero?.id == "A" && model.artworkID == first, "B must be cancelled on A-B-A")
@@ -445,6 +504,13 @@ extension FocusedItemModel {
         precondition(model.hero?.id == "C" && !model.permitsArtwork(first))
         let accepted = model.artworkID
         precondition(model.permitsArtwork(accepted))
+        var annotated = hero("C")
+        annotated.genreLine = "Comedy"
+        model.focus(annotated)
+        await model.settle()
+        precondition(model.hero == annotated && model.artworkID == accepted,
+                     "text-only updates should not restart either artwork request")
+        print("PASS metadata refresh preserves artwork identity")
         model.focus(hero("hidden"))
         model.suspendArtwork()
         await model.settle()

@@ -15,6 +15,19 @@ enum AVNativeSubtitleOverlayBridgeTests {
                 }
             }
         }
+        let external = AVAudioCaptionSnapshot(audio: 2, subtitle: nil, group: nil, generation: 4, mount: 5, revision: 6, alignment: 7)
+        precondition(external.matches(audio: 2, subtitle: nil, group: nil, generation: 4, mount: 5, revision: 6, alignment: 7))
+        let group = NSObject()
+        let identity = ObjectIdentifier(group)
+        precondition(!external.matches(audio: 2, subtitle: nil, group: identity, generation: 4, mount: 5, revision: 6, alignment: 7))
+        let audio = AVAudioCaptionSnapshot(audio: 2, subtitle: 3, group: identity, generation: 4, mount: 5, revision: 6, alignment: 7)
+        precondition(audio.matches(audio: 2, subtitle: 3, group: identity, generation: 4, mount: 5, revision: 6, alignment: 7))
+        precondition(!audio.matches(audio: 2, subtitle: nil, group: identity, generation: 4, mount: 5, revision: 6, alignment: 7))
+        precondition(!audio.matches(audio: 2, subtitle: 3, group: identity, generation: 4, mount: 5, revision: 7, alignment: 7))
+        precondition(!audio.matches(audio: 2, subtitle: 3, group: identity, generation: 4, mount: 5, revision: 6, alignment: 8))
+        precondition(!audio.matches(audio: 2, subtitle: 3, group: identity, generation: 9, mount: 5, revision: 6, alignment: 7))
+        precondition(!audio.matches(audio: 2, subtitle: 3, group: identity, generation: 4, mount: 6, revision: 6, alignment: 7))
+        precondition(!audio.matches(audio: 1, subtitle: 3, group: identity, generation: 4, mount: 5, revision: 6, alignment: 7))
         let item = AVPlayerItem(url: URL(string: "https://example.invalid/test.m3u8")!)
         var rendered: [String?] = []
         let bridge = AVNativeSubtitleOverlayBridge(item: item, option: nil) { rendered.append($0) }
@@ -36,6 +49,23 @@ enum AVNativeSubtitleOverlayBridgeTests {
         bridge.legibleOutput(bridge.output, didOutputAttributedStrings: [NSAttributedString(string: "Plain")],
                              nativeSampleBuffers: [], forItemTime: .zero)
         precondition(bridge.followsControls, "Plain native text can clear the controls")
+        bridge.legibleOutput(bridge.output, didOutputAttributedStrings: [
+            NSAttributedString(string: #"{\an8}{\i1}Look {here}{\i0}{\p1}m 0 0{\c&HFF&}l 3 4{\p0}\Nnext\hline"#)
+        ], nativeSampleBuffers: [], forItemTime: .zero)
+        guard rendered.last! == "Look {here}\nnext line" else {
+            print("FAIL native plain-text overlay displayed ASS control codes or removed literal braces")
+            exit(1)
+        }
+        bridge.legibleOutput(bridge.output, didOutputAttributedStrings: [NSAttributedString(string: #"{\pos(10,2)}"#)],
+                             nativeSampleBuffers: [], forItemTime: .zero)
+        precondition(rendered.last! == nil && bridge.output.suppressesPlayerRendering)
+        bridge.legibleOutput(bridge.output, didOutputAttributedStrings: [
+            NSAttributedString(string: #"{\p1}m 0 0 l 3 4"#), NSAttributedString(string: "Dialogue")
+        ], nativeSampleBuffers: [], forItemTime: .zero)
+        guard rendered.last! == "Dialogue" else {
+            print("FAIL a drawing swallowed a separate simultaneous dialogue cue")
+            exit(1)
+        }
         for key in [kCMTextMarkupAttribute_VerticalLayout, kCMTextMarkupAttribute_Alignment,
                     kCMTextMarkupAttribute_TextPositionPercentageRelativeToWritingDirection,
                     kCMTextMarkupAttribute_OrthogonalLinePositionPercentageRelativeToWritingDirection,

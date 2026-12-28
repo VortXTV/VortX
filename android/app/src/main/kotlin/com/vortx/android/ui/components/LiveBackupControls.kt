@@ -56,6 +56,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.player.playerSheetBackKeys
 import com.vortx.android.R
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.iptv.LiveBackupChoice
@@ -246,7 +247,8 @@ internal fun rememberLiveBackupAction(
             }
             LiveBackupPanel(options?.choices.orEmpty(), options?.primary, menu.links, tv, playing = true,
                 busy = busy, failed = !busy && options == null,
-                modifier = Modifier.widthIn(max = 680.dp).safeDrawingPadding(), close = close, save = {},
+                modifier = Modifier.widthIn(max = 680.dp).safeDrawingPadding().playerSheetBackKeys(menu, close),
+                close = close, save = {},
                 pick = pick@{ choice ->
                     if (busy || !shown) return@pick
                     if (!eligible()) {

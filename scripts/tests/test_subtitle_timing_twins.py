@@ -56,7 +56,7 @@ HANDLER = "private func subtitleTimingPort("
 TV_REMOTE_ONLY = {"moveLineFocus", "searchLines", "focusComparison"}
 # Own-file notices (design S6): tvOS has no file picker, so only iPhone, iPad and Mac show them.
 IOS_ONLY = {"viewerFileNotice"}
-IOS_LIST = ('            var rs: [Row] = [Row(label: String(localized: "Subtitle Settings")',
+IOS_LIST = ('            var rs: [Row] = [Row(id: "subtitles.settings", label: String(localized: "Subtitle Settings")',
             "        case .subtitleLanguage(let code, _):")
 TV_LIST = ('            var rows = [OptionRow(label: String(localized: "Subtitle Settings")',
            "        case .subtitleLanguage:\n")

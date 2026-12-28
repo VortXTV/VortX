@@ -430,6 +430,12 @@ enum TopShelfSnapshot {
     /// Most recommended titles one publication carries beside the Continue Watching rows. The writer keeps the
     /// first eight; the decoder stops reading there, so a longer list in a shared file costs nothing.
     static let maxRecommended = 8
+    // A bounded pool gives the extension a choice even when some artwork hasn't arrived.
+    static let maxSpotlightPool = 16
+
+    static func recommendationLimit(for layout: Layout) -> Int {
+        layout == .spotlight ? maxSpotlightPool : maxRecommended
+    }
 
     /// Ceiling for the complete UTF-8 JSON cache, including metadata and both parts (at most sixteen rows).
     /// A 256 KiB budget allows roughly 16 KiB per row for titles, summaries and URLs without admitting an
@@ -671,7 +677,7 @@ enum TopShelfSnapshot {
         /// The three original keys are strict, as before: a ninth item or one item that does not decode fails
         /// the payload. The keys added at version 1 are lenient, each on its own: a wrong-typed layout or labels
         /// value reads as absent, and the recommended list ends at its first element that does not decode and
-        /// at `maxRecommended`. So nothing a new key holds can cost the Continue Watching rows.
+        /// at the limit for the selected layout. So nothing a new key holds can cost the Continue Watching rows.
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             version = try container.decode(Int.self, forKey: .version)
@@ -690,16 +696,17 @@ enum TopShelfSnapshot {
             }
             items = decoded
 
+            layout = try? container.decode(String.self, forKey: .layout)
+            let limit = TopShelfSnapshot.recommendationLimit(for: layout.flatMap(Layout.init(rawValue:)) ?? .rows)
             var suggestions: [Item] = []
             if var list = try? container.nestedUnkeyedContainer(forKey: .recommended) {
                 // A failed element does not advance the list, so reading stops there instead of skipping it.
-                while !list.isAtEnd, suggestions.count < TopShelfSnapshot.maxRecommended,
+                while !list.isAtEnd, suggestions.count < limit,
                       let item = try? list.decode(Item.self) {
                     suggestions.append(item)
                 }
             }
             recommended = suggestions.isEmpty ? nil : suggestions
-            layout = try? container.decode(String.self, forKey: .layout)
             labels = try? container.decode(Labels.self, forKey: .labels)
             publicationID = try? container.decode(PublicationID.self, forKey: .publicationID)
         }
@@ -937,7 +944,7 @@ enum TopShelfSnapshot {
     }
 
     /// A cache identity, never a network address. Keep the old key for the original unbranded image.
-    private static let logoVariantPrefix = "logo-v1:"
+    private static let logoVariantPrefix = "logo-v2:"
 
     static func logoVariant(for address: String) -> String? {
         spotlightLogoAddress(forBackdrop: address) == nil ? nil : logoVariantPrefix + address
@@ -950,9 +957,17 @@ enum TopShelfSnapshot {
     }
 
     /// Use the same preference for lookup and eviction so a failed logo never removes usable artwork.
-    static func preferredWideFile(for address: String, in directory: URL, present: (URL) -> Bool) -> URL? {
+    static func titleVariant(for address: String, title: String?) -> String? {
+        guard !address.isEmpty, let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return "title-v1:" + artworkKey(title) + ":" + address
+    }
+
+    static func preferredWideFile(for address: String, in directory: URL, title: String? = nil,
+                                  present: (URL) -> Bool) -> URL? {
         if let key = logoVariant(for: address), let branded = wideArtworkURL(for: key, in: directory),
            present(branded) { return branded }
+        if let key = titleVariant(for: address, title: title), let titled = wideArtworkURL(for: key, in: directory),
+           present(titled) { return titled }
         guard let plain = wideArtworkURL(for: address, in: directory), present(plain) else { return nil }
         return plain
     }
@@ -982,10 +997,7 @@ enum TopShelfSnapshot {
         guard let destination = wideArtworkURL(for: sourceURL, in: directory),
               temporary.isFileURL, temporary.pathExtension == temporaryWideArtworkExtension,
               isRealDirectory(directory), isDirectChild(temporary, of: directory),
-              let attributes = try? FileManager.default.attributesOfItem(atPath: temporary.path),
-              attributes[.type] as? FileAttributeType == .typeRegular,
-              let size = (attributes[.size] as? NSNumber)?.int64Value,
-              size > 0, size <= Int64(maxWideArtworkBytes) else { return nil }
+              hasWideArtworkBytes(temporary) else { return nil }
         guard rename(temporary.path, destination.path) == 0 else { return nil }
         return destination
     }
@@ -1059,7 +1071,14 @@ enum TopShelfSnapshot {
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
         return resolved.pathExtension == wideArtworkExtension
             && isDirectChild(resolved, of: directory)
-            && entryType(of: resolved) == .typeRegular
+            && hasWideArtworkBytes(resolved)
+    }
+
+    static func hasWideArtworkBytes(_ file: URL) -> Bool {
+        guard file.isFileURL, let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = (attributes[.size] as? NSNumber)?.int64Value else { return false }
+        return size > 0 && size <= Int64(maxWideArtworkBytes)
     }
 
     // MARK: Read (extension side)
@@ -1270,11 +1289,8 @@ enum TopShelfSnapshot {
     // MARK: Presentation
 
     /// One ready title is enough to fill the screen. tvOS advances the carousel when more arrive.
-    static let maxSpotlightItems = 10, minSpotlightItems = 1
-
-    /// The slots in-progress titles keep when recommended titles could fill every other slot, and the most
-    /// slots recommended titles ever take.
-    private static let reservedContinueWatchingSlots = 4, maxRecommendedSlots = 6
+    static let maxSpotlightItems = 12, minSpotlightItems = 1
+    static let spotlightPerType = 5
 
     /// Which part of a publication a spotlight item came from. The extension gives the two kinds different
     /// buttons, and the app uses the same value to say which slots it stores wide art for.
@@ -1286,20 +1302,59 @@ enum TopShelfSnapshot {
         let kind: SpotlightKind
     }
 
-    /// The slots of a spotlight in the order they are shown: in-progress titles first, then recommended ones.
-    ///
-    /// Normally four in-progress titles and six recommended. In-progress titles take more than four slots
-    /// only when there are too few recommended titles to fill the rest, never more than eight, and the
-    /// whole list never passes `maxSpotlightItems`. A title is given one slot: a row that repeats an earlier
-    /// row's type and id is left out before the slots are counted. This looks at no wide art and at nothing
-    /// outside its arguments, so the app and the extension name the same slots for the same two lists.
+    /// Give five movies and five shows first choice. A short category lends its unused slots
+    /// to the other. Continue Watching always has at least two places if there are two items.
     static func spotlightOrder(continueWatching: [Item], recommended: [Item]) -> [SpotlightEntry] {
         let rows = uniqueRows(continueWatching: continueWatching, recommended: recommended)
-        let continueCount = min(rows.continueWatching.count, maxItems,
-                                max(reservedContinueWatchingSlots, maxSpotlightItems - rows.recommended.count))
-        let recommendedCount = min(rows.recommended.count, maxRecommendedSlots, maxSpotlightItems - continueCount)
+        var counts: [String: Int] = [:]
+        var selected: [Item] = []
+        var extras: [Item] = []
+        for item in rows.recommended.prefix(maxSpotlightPool) {
+            guard item.type == "movie" || item.type == "series" else { continue }
+            if counts[item.type, default: 0] < spotlightPerType {
+                counts[item.type, default: 0] += 1
+                selected.append(item)
+            } else {
+                extras.append(item)
+            }
+        }
+        selected += extras.prefix(2 * spotlightPerType - selected.count)
+        let continueCount = min(maxItems, maxSpotlightItems - selected.count)
         return rows.continueWatching.prefix(continueCount).map { SpotlightEntry(item: $0, kind: .continueWatching) }
-            + rows.recommended.prefix(recommendedCount).map { SpotlightEntry(item: $0, kind: .recommended) }
+            + selected.map { SpotlightEntry(item: $0, kind: .recommended) }
+    }
+
+    /// Warm the selected artwork before filling reserves within the same time budget.
+    static func preparationOrder(continueWatching: [Item], recommended: [Item]) -> [SpotlightEntry] {
+        let rows = uniqueRows(continueWatching: continueWatching, recommended: recommended)
+        let first = spotlightOrder(continueWatching: rows.continueWatching, recommended: rows.recommended)
+        var seen = Set(first.map(\.item.shelfIdentifier))
+        let rest = rows.recommended.prefix(maxSpotlightPool).map { SpotlightEntry(item: $0, kind: .recommended) }
+            + rows.continueWatching.prefix(maxItems).map { SpotlightEntry(item: $0, kind: .continueWatching) }
+        return first + rest.filter { seen.insert($0.item.shelfIdentifier).inserted }
+    }
+
+    private static func rotate(_ items: [Item], by offset: Int) -> [Item] {
+        guard !items.isEmpty else { return [] }
+        let start = max(0, offset) % items.count
+        return Array(items[start...] + items[..<start])
+    }
+
+    /// Mix resume cards through the carousel, starting with a new film or show when available.
+    private static func mixed(_ items: [SpotlightEntry]) -> [SpotlightEntry] {
+        let resume = items.filter { $0.kind == .continueWatching }
+        let fresh = items.filter { $0.kind == .recommended }
+        guard !fresh.isEmpty, !resume.isEmpty else { return items }
+        var result: [SpotlightEntry] = []
+        var index = 0
+        for (i, entry) in fresh.enumerated() {
+            result.append(entry)
+            if index < resume.count, (i + 1) * (resume.count + 1) >= (index + 1) * fresh.count {
+                result.append(resume[index])
+                index += 1
+            }
+        }
+        return result + resume.dropFirst(index)
     }
 
     /// What the extension shows for one read.
@@ -1322,14 +1377,18 @@ enum TopShelfSnapshot {
     /// The decision is made from the rows of the result alone, with no clock, disk or stored setting, so the
     /// same result always gives the same answer. A `wide` value in a result from `readResult` has already
     /// been checked against the disk by `displayable`, which is what makes a non-nil value mean a stored image.
-    static func presentation(for result: ReadResult) -> Presentation {
+    static func presentation(for result: ReadResult, visit: Int? = nil) -> Presentation {
         let rows = uniqueRows(continueWatching: result.items, recommended: result.recommended)
         guard !rows.continueWatching.isEmpty || !rows.recommended.isEmpty else { return .none }
         if result.layout == .spotlight {
-            let slots = spotlightOrder(continueWatching: rows.continueWatching, recommended: rows.recommended)
-            let shown = slots.filter { $0.item.wide != nil }
+            let watching = rows.continueWatching.filter { $0.wide != nil }
+            let ready = rows.recommended.filter { $0.wide != nil }
+            let shown = spotlightOrder(continueWatching: rotate(watching, by: visit ?? 0),
+                                       recommended: rotate(ready, by: visit ?? 0))
             let keepsResume = rows.continueWatching.isEmpty || shown.contains { $0.kind == .continueWatching }
-            if keepsResume, shown.count >= minSpotlightItems { return .spotlight(shown) }
+            if keepsResume, shown.count >= minSpotlightItems {
+                return .spotlight(visit == nil ? shown : mixed(shown))
+            }
         }
         return .rows(continueWatching: Array(rows.continueWatching.prefix(maxItems)),
                      recommended: Array(rows.recommended.prefix(maxRecommended)),
@@ -1510,7 +1569,7 @@ enum TopShelfSnapshot {
         func failed(_ result: WriteResult) -> WriteOutcome { WriteOutcome(result: result, content: nil) }
         guard url.isFileURL else { return failed(.invalidDestination) }
         var bounded = Content(items: Array(content.items.prefix(maxItems)),
-                              recommended: Array(content.recommended.prefix(maxRecommended)),
+                              recommended: Array(content.recommended.prefix(recommendationLimit(for: content.layout))),
                               layout: content.layout, labels: content.labels)
         // Compare CONTENT, not the encoded bytes: `writtenAt` changes on every call, so comparing
         // payloads would always report a change and defeat the point of the check. The whole content is

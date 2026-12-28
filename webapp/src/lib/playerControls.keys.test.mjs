@@ -1480,6 +1480,9 @@ test("the player edits real toolbar buttons, keeps More and transport, and resto
     assert.equal(find("#pl-menu-subs").hidden, false);
     assert.ok(find("#pl-menu-subs").contains(document.activeElement));
     assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(find("#pl-menu-settings").hidden, false);
+    assert.equal(document.activeElement, subtitles);
+    assert.equal(ui.controller.dismissSurface(), true);
     assert.equal(document.activeElement, more);
     more.click();
     subtitles.click();
@@ -1568,6 +1571,10 @@ test("remote OK still opens info and leads to More, keyboard edits respect held 
     current = false;
     old.click();
     assert.equal(store.get(actionKey), saved);
+    key("Escape");
+    assert.equal(editor.hidden, true);
+    assert.equal(menu.hidden, true, "a retired source cannot restore More");
+    assert.equal(ui.controller.dismissSurface(), false);
     assert.equal(ui.video.paused, false);
     assert.equal(ui.video.currentTime, 600);
   } finally { ui.dispose(); store.delete(actionKey); document.documentElement.classList.remove("tv"); }
@@ -1645,13 +1652,16 @@ test("TV can reach a pinned action on the visible bar, Sources returns to More a
     sources.click();
     assert.ok(ui.host.querySelector(".pb-sources"));
     assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(ui.host.querySelector("#pl-menu-settings").hidden, false);
+    assert.equal(document.activeElement, sources);
+    key("Escape");
     assert.equal(document.activeElement, more);
     key("ArrowLeft");
     assert.equal(document.activeElement.dataset.quick, "sleep");
     key("Select");
     assert.equal(document.activeElement.dataset.action, "player-sleep");
     key("Escape");
-    assert.ok(ui.host.querySelector(".pl-bar").contains(document.activeElement));
+    assert.equal(document.activeElement.dataset.quick, "sleep");
     key("ArrowDown");
     assert.ok(ui.host.querySelector(".pb-titles"));
     assert.equal(ui.controller.dismissSurface(), true);
@@ -1662,6 +1672,121 @@ test("TV can reach a pinned action on the visible bar, Sources returns to More a
     ui.dispose(); store.delete(actionKey); document.documentElement.classList.remove("tv");
     delete dom.FakeElement.prototype.append;
   }
+});
+
+test("Back retraces TV Info, More and moved Subtitles, one layer per press", () => {
+  store.set(actionKey, JSON.stringify({ bar: [], more: ["subtitles"] }));
+  document.documentElement.classList.add("tv");
+  const ui = mount();
+  const find = selector => ui.host.querySelector(selector);
+  const key = (name, init) => document.activeElement.dispatchEvent(keydown(name, init));
+  try {
+    key("Select");
+    key("ArrowRight");
+    key("Enter");
+    const settings = find("#pl-menu-settings");
+    const subtitles = find("#pl-subs-btn");
+    subtitles.click();
+    key("Escape");
+    assert.equal(settings.hidden, false);
+    assert.equal(document.activeElement, subtitles);
+    key("Escape", { repeat: true });
+    assert.equal(settings.hidden, false);
+    const info = find('[data-action="player-info"]');
+    info.click();
+    assert.ok(find(".pl-info"));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(settings.hidden, false);
+    assert.equal(document.activeElement, info);
+    key("Escape");
+    assert.ok(find(".pl-info")?.contains(document.activeElement));
+    assert.equal(document.activeElement.textContent, "More");
+    key("Escape");
+    assert.equal(document.activeElement, ui.stage);
+    assert.equal(ui.controller.dismissSurface(), false);
+    assert.equal(ui.video.currentTime, 600);
+  } finally { ui.dispose(); store.delete(actionKey); document.documentElement.classList.remove("tv"); }
+});
+
+test("on-screen Back consumes a nested panel click, while explicit Close ends the menu path", () => {
+  const ui = mount();
+  const find = selector => ui.host.querySelector(selector);
+  const settings = find("#pl-menu-settings");
+  const info = find('[data-action="player-info"]');
+  let exits = 0;
+  ui.host.addEventListener("click", event => { if (event.target === find(".pl-back")) exits++; });
+  try {
+    find("#pl-settings-btn").click();
+    info.click();
+    ui.pointer("pointerdown", { target: find(".pl-back") });
+    ui.pointer("click", { target: find(".pl-back"), detail: 1 });
+    assert.equal(exits, 0);
+    assert.equal(settings.hidden, false);
+    assert.equal(document.activeElement, info);
+    info.click();
+    find(".pl-back").focus();
+    const enter = keydown("Enter");
+    document.activeElement.dispatchEvent(enter);
+    assert.equal(enter.defaultPrevented, true);
+    assert.equal(settings.hidden, false);
+    assert.equal(document.activeElement, info);
+    info.click();
+    find(".pl-info button").click();
+    assert.equal(settings.hidden, true);
+    assert.equal(ui.controller.dismissSurface(), false);
+    find(".pl-back").click();
+    assert.equal(exits, 1);
+  } finally { ui.dispose(); }
+});
+
+test("browser Back keys pop a moved Subtitles panel once without leaving playback", () => {
+  store.set(actionKey, JSON.stringify({ bar: [], more: ["subtitles"] }));
+  const ui = mount();
+  const find = selector => ui.host.querySelector(selector);
+  try {
+    for (const key of ["GoBack", "BrowserBack", "XF86Back", "Backspace"]) {
+      find("#pl-settings-btn").click();
+      find("#pl-subs-btn").click();
+      const back = keydown(key);
+      document.activeElement.dispatchEvent(back);
+      assert.equal(back.defaultPrevented, true, key);
+      assert.equal(document.activeElement, find("#pl-subs-btn"));
+      document.activeElement.dispatchEvent(keydown(key, { repeat: true }));
+      assert.equal(find("#pl-menu-settings").hidden, false);
+      document.activeElement.dispatchEvent(keydown(key));
+      assert.equal(find("#pl-menu-settings").hidden, true);
+      assert.equal(ui.controller.dismissSurface(), false);
+    }
+  } finally { ui.dispose(); store.delete(actionKey); }
+});
+
+test("a direct shortcut never invents More and Back cannot restore a retired menu", () => {
+  store.set(actionKey, JSON.stringify({ bar: ["info"], more: ["subtitles"] }));
+  let current = true;
+  const ui = mount({ context: { canSeek: () => current } });
+  const find = selector => ui.host.querySelector(selector);
+  try {
+    const quick = find('[data-quick="info"]');
+    quick.click();
+    assert.ok(ui.controller.dismissSurface());
+    assert.equal(find("#pl-menu-settings").hidden, true);
+    assert.equal(document.activeElement, quick);
+    padPress(ui, "tracks");
+    assert.ok(ui.controller.dismissSurface());
+    assert.equal(find("#pl-menu-settings").hidden, true, "direct Tracks while the button lives in More");
+    find("#pl-settings-btn").click();
+    find('[data-action="player-info"]').click();
+    current = false;
+    assert.ok(ui.controller.dismissSurface());
+    current = true;
+    assert.equal(find("#pl-menu-settings").hidden, true);
+    assert.equal(ui.controller.dismissSurface(), false);
+    find("#pl-settings-btn").click();
+    find("#pl-subs-btn").click();
+    window.dispatchEvent(new Event("vortx:profile-changed"));
+    ui.controller.dismissSurface();
+    assert.equal(find("#pl-menu-settings").hidden, true);
+  } finally { ui.dispose(); store.delete(actionKey); }
 });
 
 test("a switched or kids viewer keeps playback and More but cannot change the device layout", () => {
@@ -1676,6 +1801,8 @@ test("a switched or kids viewer keeps playback and More but cannot change the de
     store.set(roster, JSON.stringify([{ id: "viewer", name: "Viewer", look: {}, kids: true }]));
     button.click();
     assert.equal(store.has(actionKey), false);
+    arrange(ui.host, "done").click();
+    assert.equal(ui.host.querySelector("#pl-menu-settings").hidden, true, "Done retires the old editor");
     ui.dispose();
     const child = mount();
     try {

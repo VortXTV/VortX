@@ -377,6 +377,7 @@ private fun TvSourceListContent(
         ) {
             SourceSearchField(
                 query = quickFilters.search,
+                showExplanations = guide.showExplanations,
                 onChange = ::changeSearch,
                 clearIcon = false,
                 modifier = Modifier.weight(1f).focusRequester(searchFocus),
@@ -449,9 +450,11 @@ private fun TvSourceListContent(
         if (result == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         else Text(
             text = (if (serverOnly) "Server copies" else "List filters") +
-                " · $facetCount of $total sources · $shownRows of $expandableTotal shown. Range/codec are provider-reported; " +
-                "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged. " +
-                stringResource(R.string.source_guide_scope),
+                " · $facetCount of $total sources · $shownRows of $expandableTotal shown" +
+                if (guide.showExplanations) {
+                    ". Range/codec are provider-reported; cache Unknown means not confirmed. " +
+                        "Quality, Audio and Watch Now stay unchanged. " + stringResource(R.string.source_guide_scope)
+                } else "",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
         SourcePinStore.repinAction(pin.resolved, facetGroups, entryNoun)?.let { action ->

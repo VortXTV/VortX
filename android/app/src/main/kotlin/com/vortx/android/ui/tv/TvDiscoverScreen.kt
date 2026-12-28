@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,6 +32,7 @@ import com.vortx.android.R
 import com.vortx.android.model.DiscoverFilters
 import com.vortx.android.model.DiscoverResult
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.rememberDiscoverTools
 import com.vortx.android.ui.search.searchResultItemKey
@@ -178,18 +180,22 @@ fun TvDiscoverScreen(
                     null
                 },
             ) { item ->
-                TvPosterCard(
-                    item = item,
-                    onClick = {
-                        if (viewModel.acceptsDiscoverItem(s.data, item, tools.query)) {
-                            viewModel.rememberGridReturn(item)
-                            onItem(item)
-                        }
-                    },
-                    focusRequester = returnFocus.takeIf { target?.type == item.type && target?.id == item.id },
-                    onFocused = { focusedItem = item },
-                    width = null,
-                )
+                CompositionLocalProvider(LocalCardTrailerAdmission provides { title, _ ->
+                    viewModel.acceptsDiscoverItem(s.data, title, tools.query)
+                }) {
+                    TvPosterCard(
+                        item = item,
+                        onClick = {
+                            if (viewModel.acceptsDiscoverItem(s.data, item, tools.query)) {
+                                viewModel.rememberGridReturn(item)
+                                onItem(item)
+                            }
+                        },
+                        focusRequester = returnFocus.takeIf { target?.type == item.type && target?.id == item.id },
+                        onFocused = { focusedItem = item },
+                        width = null,
+                    )
+                }
             }
         }
     }

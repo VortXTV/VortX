@@ -2,6 +2,7 @@ package com.vortx.android.ui.tv
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.KeyEvent
 import android.media.tv.TvContract
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +19,7 @@ import androidx.compose.runtime.getValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.player.PlayerPipBridge
+import com.vortx.android.trailer.PreviewWake
 import com.vortx.android.ui.components.AccountStartupLoading
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -62,6 +64,12 @@ internal val LocalTvListHost = staticCompositionLocalOf<TvActivity?> { null }
 /// TV with no extra code). Splash + edge-to-edge mirror [com.vortx.android.MainActivity].
 class TvActivity : ComponentActivity() {
     internal val previewInput = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    internal val previewWake = PreviewWake()
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        previewWake.consume(event.keyCode, event.downTime, event.action == KeyEvent.ACTION_DOWN) ||
+            super.dispatchKeyEvent(event)
 
     override fun onUserInteraction() {
         super.onUserInteraction()

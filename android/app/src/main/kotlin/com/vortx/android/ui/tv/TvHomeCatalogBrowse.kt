@@ -31,6 +31,7 @@ internal fun TvHomeCatalogBrowse(
     catalog: Catalog?,
     onBack: () -> Unit,
     onItem: (MetaItem) -> Unit,
+    onDetails: (MetaItem) -> Unit,
     onLoadNextPage: (Catalog) -> Unit,
     onRemoveFromContinueWatching: (MetaItem) -> Unit,
 ) {
@@ -77,6 +78,7 @@ internal fun TvHomeCatalogBrowse(
                         item,
                         onClick = { onItem(item) },
                         continueWatching = true,
+                        onDetails = { onDetails(item) },
                         onRemoveFromContinueWatching = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onRemoveFromContinueWatching(item) }) else null,
                     )
                 } else {

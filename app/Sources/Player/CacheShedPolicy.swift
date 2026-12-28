@@ -398,12 +398,14 @@ struct SeekEOFTerminalParkPolicy<Owner: Equatable> {
 }
 
 enum SeekEOFRecoveryContinuationPolicy {
-    enum Action: Equatable { case ordinaryRecovery, chooseSource, tryAlternateSource }
+    enum Action: Equatable { case ordinaryRecovery, chooseSource, tryAlternateSource, trailerUnavailable }
     static func action(exhaustion: SeekEOFRecoveryExhaustion?, live: Bool, trailer: Bool,
                        explicitPick: Bool, resumedPlayback: Bool) -> Action {
-        guard let exhaustion, !live, !trailer, exhaustion.duration.isFinite, exhaustion.duration > 0,
+        guard let exhaustion, !live, exhaustion.duration.isFinite, exhaustion.duration > 0,
               exhaustion.target.isFinite, exhaustion.target >= 0,
               exhaustion.target < exhaustion.duration - 8 else { return .ordinaryRecovery }
+        // The engine already reopened this seek. A trailer has no alternate content source.
+        if trailer { return .trailerUnavailable }
         return explicitPick && !resumedPlayback ? .chooseSource : .tryAlternateSource
     }
 }

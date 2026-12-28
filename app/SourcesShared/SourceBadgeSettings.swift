@@ -180,6 +180,7 @@ struct SourceBadgePreview: View {
     struct Style {
         let visit: SourceBadgeVisit
         let compact: Bool
+        let showSourceExplanations: Bool
         let palette: SourceBadgeColours?
         let layout: SourceBadgeLayout?
 
@@ -187,6 +188,7 @@ struct SourceBadgePreview: View {
             guard let visit = PlayerSourceBadges.currentVisit else { return nil }
             self.visit = visit
             compact = defaults.bool(forKey: "vortx.streams.compactLabels")
+            showSourceExplanations = defaults.bool(forKey: "vortx.streams.showSourceExplanations")
             let pack = SourceBadgePack.read(visit.viewer.key, defaults: defaults)
             layout = pack?.layout
             let choice = pack?.choice ?? SourceBadgeChoice.read(visit.viewer.key, defaults: defaults)
@@ -216,7 +218,7 @@ struct SourceBadgePreview: View {
         sample = available.map { SourceBadgeSample($0).applying(style.layout) }
         release = style.layout == nil ? nil : StreamRanking.releaseLabel(stream)
         self.summary = summary
-        self.sourceNotes = sourceNotes
+        self.sourceNotes = style.showSourceExplanations ? sourceNotes : nil
         if style.compact && stream.mediaServerSelectionID == nil {
             lines = []
         } else {
@@ -237,25 +239,97 @@ struct SourceBadgePreview: View {
 
     var line: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: name).font(.headline)
+            Text(verbatim: name).font(PlayerSourceCard.titleFont)
             if let release { SourceRowBadge(text: release.uppercased(), spoken: release) }
             if let sample, palette != nil || style.layout != nil {
                 if !sample.spoken.isEmpty { SourceBadgePreview(sample: sample, palette: palette) }
             } else if !summary.isEmpty {
-                Text(verbatim: summary).font(.subheadline.weight(.medium))
+                Text(verbatim: summary).font(PlayerSourceCard.detailFont.weight(.medium))
             }
             if let notes = sourceNotes?(), !notes.isEmpty {
-                Text(verbatim: notes).font(.subheadline)
+                Text(verbatim: notes).font(PlayerSourceCard.detailFont)
             }
             if !lines.isEmpty {
                 Text(verbatim: lines.joined(separator: "\n"))
-                    .font(.subheadline)
+                    .font(PlayerSourceCard.detailFont)
+                    .foregroundStyle(Color.white.opacity(0.86))
+                    .lineSpacing(2)
             }
         }
         .lineLimit(nil)
         .multilineTextAlignment(.leading)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Only stream choices get this face. The neutral base keeps moving video out of the text and badges.
+struct PlayerSourceCard: View {
+    let name: String
+    let summary: String
+    let badges: PlayerSourceBadges?
+    let selected: Bool
+    var focused: Bool = false
+    @Environment(\.colorSchemeContrast) private var contrast
+    #if os(tvOS)
+    private var highlighted: Bool { focused }
+    private let inset: CGFloat = Theme.Space.md
+    private let outer: CGFloat = 0
+    private let focusWidth: CGFloat = 4
+    static var titleFont: Font { Theme.Typography.body.weight(.semibold) }
+    static var detailFont: Font { Theme.Typography.label }
+    #else
+    @Environment(\.isFocused) private var systemFocus
+    private var highlighted: Bool { focused || systemFocus }
+    private let inset: CGFloat = Theme.Space.sm
+    private let outer: CGFloat = Theme.Space.sm
+    private let focusWidth: CGFloat = 2.5
+    static var titleFont: Font { .headline }
+    static var detailFont: Font { .subheadline }
+    #endif
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+        let tint = Theme.Palette.playerGlassAccent
+        let rim = Color.white.opacity(contrast == .increased ? 0.65 : 0.40)
+        HStack(alignment: .top, spacing: Theme.Space.xs) {
+            if let badges, badges.showsDetails {
+                badges.line
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: name).font(Self.titleFont)
+                    if !summary.isEmpty {
+                        Text(verbatim: summary).font(Self.detailFont.weight(.medium))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if selected {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(Self.titleFont)
+                    .accessibilityHidden(true)
+            }
+        }
+        .environment(\.isPlayerSourceCard, true)
+        .environment(\.sourceBadgeHighlighted, highlighted || selected)
+        .foregroundStyle(Color.white)
+        .lineLimit(nil)
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, inset).padding(.vertical, Theme.Space.sm)
+        .frame(minHeight: 44)
+        .background {
+            shape.fill(Color(.sRGB, white: 0.10, opacity: 1))
+                .overlay(shape.fill(tint.opacity(highlighted ? 0.23 : selected ? 0.17 : 0.08)))
+        }
+        .overlay {
+            shape.strokeBorder(highlighted ? Color.white : selected ? Theme.Palette.accentBright : rim,
+                               lineWidth: highlighted ? focusWidth : selected ? 2 : 1)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, outer).padding(.vertical, 4)
+        .contentShape(Rectangle())
     }
 }
 

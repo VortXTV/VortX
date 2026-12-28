@@ -127,6 +127,7 @@ export interface Settings extends BadgeSettings {
   preferredAudioOnly: boolean; // hide a release that clearly has one audio language other than yours
   defaultSourceSort: SourceSort; // the order a title's source list starts in
   compactLabels: boolean; // source rows show their pills and facts line, not the full release name
+  showSourceExplanations: boolean;
   // Game controller (controllerInput.ts). Device-local like the player controls above; the apps keep the same
   // value under vortx.input.controllerEnabled. Off until the viewer turns it on.
   controllerEnabled: boolean;
@@ -239,6 +240,7 @@ const DEFAULTS: Settings = {
   preferredAudioOnly: false,
   defaultSourceSort: "addon",
   compactLabels: false,
+  showSourceExplanations: false,
   controllerEnabled: false,
 };
 
@@ -348,6 +350,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     preferredAudioOnly: canonBool(s.preferredAudioOnly, DEFAULTS.preferredAudioOnly),
     defaultSourceSort: canonSourceSort(s.defaultSourceSort),
     compactLabels: canonBool(s.compactLabels, DEFAULTS.compactLabels),
+    showSourceExplanations: canonBool(s.showSourceExplanations, DEFAULTS.showSourceExplanations),
     controllerEnabled: s.controllerEnabled === true,
   };
 }
@@ -500,6 +503,7 @@ export function applyColours(accent: Pick<Accent, "base" | "bright" | "onAccent"
   root.style.setProperty("--accent-bright", accent.bright);
   root.style.setProperty("--accent-glass", hexToRgba(accent.base, 0.10));
   root.style.setProperty("--accent-navigation", hexToRgba(accent.base, 0.24));
+  root.style.setProperty("--accent-player-browse", hexToRgba(accent.base, 0.25));
   root.style.setProperty("--accent-source", hexToRgba(accent.base, 0.24));
   const base = parseHexColor(accent.base)!;
   // These controls sit directly on the current settings canvas, including

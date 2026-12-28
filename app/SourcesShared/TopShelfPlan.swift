@@ -255,15 +255,12 @@ enum TopShelfPlan {
         roundRobin([films, series])
     }
 
-    /// The recommended titles of one publication, at most `TopShelfSnapshot.maxRecommended` of them, and the
-    /// source they came from. No titles means no source.
-    ///
-    /// Every publication calls this with whatever candidates are in hand, a list kept from an earlier launch
-    /// included, so nothing that passed once is ever shown again without passing again.
+    /// The recommended titles and source of one publication. Reapply every filter to
+    /// retained candidates before selecting the daily spotlight or classic rows.
     ///
     /// - Scope `none`: nothing, from either list.
-    /// - Scope `all`: For You when it is allowed and any of its titles passes, otherwise the built-in catalog
-    ///   when it is allowed and any of its titles passes, otherwise nothing. The two are never mixed, so a
+    /// - Scope `all`: prefer the built-in catalog for daily spotlights and For You
+    ///   for classic shelves. Try the other source only if no eligible titles remain. A
     ///   short For You list is not topped up. A title passes when it is listable (`isListable`), its poster
     ///   is an https address, it is not in the Continue Watching part by type and id, and its id is not in
     ///   the watched set. A title is returned exactly as it was given.
@@ -275,7 +272,8 @@ enum TopShelfPlan {
     static func select(forYou: [RecommendationCandidate], catalogs: [RecommendationCandidate],
                        scope: RecommendationScope, forYouAllowed: Bool, catalogsAllowed: Bool,
                        excluding continueWatching: [TopShelfSnapshot.Item], watchedIDs: Set<String>,
-                       currentYear: Int) -> (source: RecommendationSource?, items: [RecommendationCandidate]) {
+                       currentYear: Int, spotlightDay: Int? = nil)
+        -> (source: RecommendationSource?, items: [RecommendationCandidate]) {
         switch scope {
         case .none:
             return (nil, [])
@@ -283,24 +281,29 @@ enum TopShelfPlan {
             guard catalogsAllowed else { return (nil, []) }
             let titles = commonList(from: catalogs, currentYear: currentYear)
             if titles.isEmpty { return (nil, []) }
-            return (.catalogs, titles)
+            return (.catalogs, dailySelection(titles, day: spotlightDay))
         case .all:
             let inProgress = Set(continueWatching.map { (row: TopShelfSnapshot.Item) -> TitleKey in
                 TitleKey(type: row.type, id: row.id)
             })
             func passing(_ candidates: [RecommendationCandidate]) -> [RecommendationCandidate] {
-                firstUnique(candidates.filter { (candidate: RecommendationCandidate) -> Bool in
+                let eligible = firstUnique(candidates.filter { (candidate: RecommendationCandidate) -> Bool in
                     isListable(candidate, currentYear: currentYear)
                         && isSecureAddress(candidate.poster)
                         && !inProgress.contains(TitleKey(type: candidate.type, id: candidate.id))
                         && !watchedIDs.contains(candidate.id)
                 })
+                return dailySelection(eligible, day: spotlightDay)
+            }
+            if spotlightDay != nil && catalogsAllowed {
+                let titles = passing(catalogs)
+                if !titles.isEmpty { return (.catalogs, titles) }
             }
             if forYouAllowed {
                 let titles = passing(forYou)
                 if !titles.isEmpty { return (.forYou, titles) }
             }
-            if catalogsAllowed {
+            if spotlightDay == nil && catalogsAllowed {
                 let titles = passing(catalogs)
                 if !titles.isEmpty { return (.catalogs, titles) }
             }
@@ -392,7 +395,22 @@ enum TopShelfPlan {
         let unique = candidates.filter { (candidate: RecommendationCandidate) -> Bool in
             seen.insert(TitleKey(type: candidate.type, id: candidate.id)).inserted
         }
-        return Array(unique.prefix(TopShelfSnapshot.maxRecommended))
+        return Array(unique.prefix(100))
+    }
+
+    /// Keep row order for classic shelves. Rotate only the eligible pool, after all
+    /// per-scope privacy, feedback and release checks, with reserves for failed art.
+    private static func dailySelection(_ eligible: [RecommendationCandidate], day: Int?) -> [RecommendationCandidate] {
+        guard let day else { return Array(eligible.prefix(TopShelfSnapshot.maxRecommended)) }
+        func rotate(_ type: String) -> [RecommendationCandidate] {
+            let titles = eligible.filter { $0.type == type }
+            guard !titles.isEmpty else { return [] }
+            let step = titles.count.isMultiple(of: 7) ? 1 : 7
+            let offset = (max(0, day) % titles.count) * step % titles.count
+            return Array(titles.dropFirst(offset) + titles.prefix(offset))
+        }
+        let mixed = interleave(films: rotate("movie"), series: rotate("series"))
+        return Array(mixed.prefix(TopShelfSnapshot.maxSpotlightPool))
     }
 
     // MARK: Wide art
@@ -406,6 +424,7 @@ enum TopShelfPlan {
         let id, type: String
         let kind: TopShelfSnapshot.SpotlightKind
         let candidates: [String]
+        var title: String? = nil
     }
 
     /// The most addresses one slot is ever asked from.
@@ -617,13 +636,14 @@ enum TopShelfPlan {
                         continueWatchingIsLocal: Bool, anySlotUndecided: Bool)
         -> (content: TopShelfSnapshot.Content, reason: LayoutReason) {
         let items = Array(continueWatching.prefix(TopShelfSnapshot.maxItems))
-        let titles = Array(recommended.prefix(TopShelfSnapshot.maxRecommended))
+        let titles = Array(recommended.prefix(TopShelfSnapshot.recommendationLimit(for: requested)))
         let written: TopShelfSnapshot.Labels? = items.isEmpty && titles.isEmpty ? nil : labels
         let parts = TopShelfSnapshot.Content(items: items, recommended: titles, layout: .rows, labels: written)
         let decided = layout(requested: requested, remoteSpotlightOn: remoteSpotlightOn,
                              continueWatchingIsLocal: continueWatchingIsLocal, content: parts,
                              anySlotUndecided: anySlotUndecided)
-        return (TopShelfSnapshot.Content(items: items, recommended: titles, layout: decided.layout, labels: written),
+        let published = Array(titles.prefix(TopShelfSnapshot.recommendationLimit(for: decided.layout)))
+        return (TopShelfSnapshot.Content(items: items, recommended: published, layout: decided.layout, labels: written),
                 decided.reason)
     }
 

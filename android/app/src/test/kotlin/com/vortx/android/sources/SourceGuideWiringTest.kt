@@ -8,6 +8,21 @@ class SourceGuideWiringTest {
     private fun source(name: String) = listOf("", "app/", "android/app/")
         .map { File("${it}src/main/kotlin/com/vortx/android/$name.kt") }.first(File::isFile).readText()
 
+    @Test fun sourceExplanationsAreAnOptInDisplayPreference() {
+        val store = source("sources/SourcePreferences")
+        assertTrue(store.contains("prefs.getBoolean(SHOW_EXPLANATIONS_KEY, false)"))
+        assertTrue(store.contains("putBoolean(SHOW_EXPLANATIONS_KEY, value)"))
+        assertTrue(source("backup/SettingsBackup").contains("\"vortx.streams.showSourceExplanations\""))
+        val settings = source("ui/screens/SourcesSettingsScreen")
+        assertTrue(settings.contains("checked = ui.showSourceExplanations"))
+        assertTrue(settings.contains("mutate { showSourceExplanations = value }"))
+        val guide = source("ui/components/SourceGuidePresentation")
+        assertTrue(guide.contains("if (!showExplanations) return \"\""))
+        for (path in listOf("ui/screens/DetailScreen", "ui/tv/TvSourceList", "player/PlayerChrome")) {
+            assertTrue(path, source(path).contains("if (guide.showExplanations)"))
+        }
+    }
+
     @Test fun detailAndPlayerUseTheSameGuideOnBothFormFactors() {
         for (path in listOf("ui/screens/DetailScreen", "ui/tv/TvSourceList", "player/PlayerChrome")) {
             val screen = source(path)

@@ -71,11 +71,13 @@ struct SearchView: View {
     @EnvironmentObject private var vortxSync: VortXSyncManager   // VortX-primary front door: a VortX sign-in unlocks the tabs even with no Stremio account connected
 
     var body: some View {
-        Group {
+        ZStack {
+            // Search can briefly be smaller than the screen as the keyboard or a pushed
+            // detail closes. Keep the canvas independent of the field and result bounds.
+            Theme.Palette.canvas.ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
             // TVSearchHost takes no inputs, so redraws of this gate (account or sync state) do not reach it.
             if account.isSignedIn || vortxSync.isSignedIn { TVSearchHost() } else { CoreEmptyState.signedOut }
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
     }
 }
 
@@ -116,6 +118,7 @@ private struct TVSearchContent: View {
     @ObservedObject var submitted: TVSearchFieldModel.LiveSubmit
     @VisibleCore private var core   // observed only while this tab is on screen (EngineObservation.swift)
     @EnvironmentObject private var profiles: ProfileStore
+    @Environment(\.dismissSearch) private var dismissSearch
     @ObservedObject private var collectionsHub = CollectionsHubModel.shared
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @State private var showOpenLink = false
@@ -136,7 +139,10 @@ private struct TVSearchContent: View {
             }
             if !isTyping {
                 HStack(spacing: Theme.Space.sm) {
-                    Button { showOpenLink = true } label: {
+                    Button {
+                        dismissSearch()
+                        showOpenLink = true
+                    } label: {
                         Label(directLinksOnly ? "Play a direct link" : "Play a link or magnet", systemImage: "link")
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
@@ -170,6 +176,9 @@ private struct TVSearchContent: View {
             collectionsHub.load()
             core.loadSearchSuggestions()
             refreshRecentSearches()
+            // Leaving before the debounce expired cancelled the task. Resume only that
+            // unfinished query after the viewer check, keeping settled results in place.
+            if searchDebouncePending { scheduleSearch(query) }
         }
         .onChange(of: live.text) { _, value in scheduleSearch(value) }
         // People lookups follow the typing, debounced; a newer query cancels the older one.

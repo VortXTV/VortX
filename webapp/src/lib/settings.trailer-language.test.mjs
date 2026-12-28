@@ -31,7 +31,7 @@ globalThis.document = {
 Object.defineProperty(globalThis, "navigator", { value: { language: "es-ES", languages: ["es-ES"] }, configurable: true });
 
 const settings = await import("./settings.ts");
-const { userTrailerLang } = await import("./trailer.ts");
+const { userTrailerLang, resolveBackendTrailer } = await import("./trailer.ts");
 const { AUTO_SKIP_CHOICES } = await import("./autoSkip.ts");
 const { STILL_WATCHING_EPISODE_CHOICES } = await import("./stillWatching.ts");
 const { escapeHtml } = await import("./dom.ts");
@@ -45,6 +45,18 @@ function viewPart(start, end) {
   assert.ok(offset >= 0 && limit > offset, `extraction markers remain exact: ${start}`);
   return source.slice(offset, limit);
 }
+
+test("opaque, mismatched and live IDs stay out of trailer requests", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  let requests = 0;
+  globalThis.fetch = async () => { requests++; return Response.json({}); };
+  for (const [id, type] of [["private:opaque", "movie"], ["tmdb:tv:42", "movie"],
+    ["tt0000000", "series"], ["tt1234567", "channel"], ["tt1234567:1:2", "series"]]) {
+    assert.equal(await resolveBackendTrailer(id, type, "en"), null);
+  }
+  assert.equal(requests, 0);
+});
 
 test("trailer language starts empty and keeps only a language the web offers", () => {
   assert.equal(settings.getSettings().trailerLanguage, "");

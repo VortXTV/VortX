@@ -18,9 +18,9 @@ final class TrailerIdleClock {
 
     func didIdle(at now: ContinuousClock.Instant = .now) -> Bool { now >= deadline }
 
-    static func canFade(audible: Bool, activeScene: Bool, voiceOver: Bool, highContrast: Bool,
+    static func canFade(moving: Bool, activeScene: Bool, voiceOver: Bool, highContrast: Bool,
                         reduceTransparency: Bool, reduceMotion: Bool) -> Bool {
-        audible && activeScene && !voiceOver && !highContrast && !reduceTransparency && !reduceMotion
+        moving && activeScene && !voiceOver && !highContrast && !reduceTransparency && !reduceMotion
     }
 }
 
@@ -28,7 +28,7 @@ private enum TrailerChromeKey: EnvironmentKey {
     static let defaultValue = false
 }
 
-private extension EnvironmentValues {
+extension EnvironmentValues {
     var trailerChromeReceded: Bool {
         get { self[TrailerChromeKey.self] }
         set { self[TrailerChromeKey.self] = newValue }
@@ -40,7 +40,12 @@ private struct TrailerChrome: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            #if os(tvOS)
+            // Preserve the remote focus target while the trailer fills the screen.
+            .opacity(receded ? 0.02 : 1)
+            #else
             .opacity(receded ? 0.55 : 1)
+            #endif
             .animation(receded ? .easeOut(duration: 0.4) : nil, value: receded)
     }
 }
@@ -61,22 +66,36 @@ private struct TrailerIdleScope: ViewModifier {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var moving = false
     @State private var audible = false
     @State private var receded = false
     @State private var clock = TrailerIdleClock()
 
     func body(content: Content) -> some View {
-        let active = TrailerIdleClock.canFade(audible: audible, activeScene: scenePhase == .active,
+        // tvOS starts silently. Waiting for audible output before starting the idle timer
+        // would prevent the very transition that opens the audio gate.
+        #if os(tvOS)
+        let preview = moving
+        #else
+        let preview = audible
+        #endif
+        let active = TrailerIdleClock.canFade(moving: preview, activeScene: scenePhase == .active,
                                               voiceOver: voiceOver, highContrast: contrast == .increased,
                                               reduceTransparency: reduceTransparency, reduceMotion: reduceMotion)
         content
             .environment(\.trailerChromeReceded, active && receded)
+            #if os(tvOS)
+            .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $moving] in
+                binding.wrappedValue = $0
+            }
+            #endif
             .onPreferenceChange(TrailerBackdropPlayingKey.self) { [binding = $audible] in
                 binding.wrappedValue = $0
             }
             .onValueChange(of: audible) { playing in onPlaying(playing) }
             .onDisappear {
                 onPlaying(false)
+                moving = false
                 audible = false
                 wake()
             }
@@ -113,7 +132,12 @@ private struct TrailerIdleScope: ViewModifier {
         TrailerWindowProbe(onActivity: wake)
         #else
         AmbientActivityProbe(onActivity: wake)
-            .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { _ in wake() }
+            .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { note in
+                // Artwork and list updates also produce focus notifications while the viewer is idle.
+                guard let update = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext,
+                      !update.focusHeading.isEmpty else { return }
+                wake()
+            }
             #if os(iOS)
             // Follow momentum and external trackpad scrolling after the initial touch.
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY.rounded() } action: { _ in wake() }

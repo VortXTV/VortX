@@ -2,7 +2,7 @@ import { desktopMovieCoverage } from "./movieCoverage";
 import type { StartAdvisory } from "./contentAdvisories";
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountPlayerBrowser } from "./playerBrowseView";
-import { mountActionBar } from "./playerActions";
+import { mountActionBar, playerPanelBack } from "./playerActions";
 import { playbackChoices } from "./playbackChoices";
 import { viewerLocal } from "./viewerLocal";
 import { infoKey, openInfo } from "./playbackInfo";
@@ -104,10 +104,12 @@ export function retireNativeProblem() {
   problem = undefined;
 }
 
+const panelOpen = () => problem?.panel() || controlsMenu?.active() || info || browser?.panel();
+
 export function dismissNativeBrowser() {
-  if (problem?.dismiss()) return true;
-  if (info) { info.dismiss(); return true; }
-  return controlsMenu?.dismiss() || browser?.dismiss() || !!dismissAdvisory?.();
+  if (problem?.back()) return true;
+  if (info) { info.back(); return true; }
+  return controlsMenu?.dismiss() || browser?.back() || !!dismissAdvisory?.();
 }
 
 /** A different handler for every started file, even when the same overlay is reused. */
@@ -138,15 +140,15 @@ function render(host: HTMLElement, title: string, hasNextEpisode: boolean, canBr
       <span style="${TIME_TEXT_STYLE}"><span data-native-position>0:00</span> /</span>
       <button type="button" data-native-action="time-label" title="${escapeHtml(TIME_LABEL_COPY.LABEL_HINT)}">0:00</button>
       <button type="button" data-native-action="info" hidden aria-keyshortcuts="I" title="Playback info (I)">Playback info</button>
-      <button type="button" data-native-action="problem" data-problem-open aria-haspopup="dialog" hidden>Record a problem</button>
       <button type="button" data-native-action="more" data-player-more aria-expanded="false" aria-haspopup="menu" hidden>More</button>
       <span data-native-clock role="timer" aria-live="off" style="${TIME_TEXT_STYLE}" hidden></span>
     </div>
     ${canBrowse ? `<button type="button" class="pb-sources-btn" id="pl-sources" aria-haspopup="dialog">Sources</button>
       <button type="button" class="pb-opener" id="pl-browse" aria-label="Browse episodes and related titles" aria-haspopup="dialog">⌃</button>` : ""}
     <div class="pl-menu pa-native" role="menu" aria-label="More player controls" hidden>
-      <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-player-edit>Customize player controls</button>
-      <div data-player-secondary></div>
+      <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-player-edit hidden>Customize player controls</button>
+      <button type="button" class="pl-menu-item" role="menuitem" aria-haspopup="dialog" data-problem-open hidden>Record a problem</button>
+      <div data-player-secondary hidden></div>
     </div>
     <p class="player-error" data-native-status></p>`;
   const choices = playbackChoices(viewerLocal("playback-choices"))?.active;
@@ -169,16 +171,33 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
   };
   const viewer = viewerLocal("player-actions");
   const actions = mountActionBar(host, menu, { native: true, current, close, canEdit: () => !!viewer?.current() });
-  actions.more.hidden = false;
-  actions.more.addEventListener("click", () => {
+  // Until the transport is ready, only an eligible viewer's explicit recording action is available.
+  actions.more.hidden = menu.querySelector<HTMLButtonElement>("[data-problem-open]")!.hidden;
+  const ready = () => {
+    actions.more.hidden = false;
+    menu.querySelector<HTMLElement>("[data-player-edit]")!.hidden = false;
+    menu.querySelector<HTMLElement>("[data-player-secondary]")!.hidden = false;
+  };
+  const open = (focus?: HTMLElement) => {
     if (!current()) return;
-    if (active()) return close();
     menu.hidden = false;
     replay?.refresh();
     actions.more.setAttribute("aria-expanded", "true");
     revealChrome(host);
-    (Array.from(menu.querySelectorAll<HTMLButtonElement>("button:not([disabled])"))
-      .find(button => !button.closest("[hidden]")) ?? actions.more).focus();
+    const buttons = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled])")).filter(button => !button.closest("[hidden]"));
+    (focus && buttons.includes(focus) ? focus : buttons[0] ?? actions.more).focus();
+  };
+  const fromMenu = (invoker: HTMLElement) => {
+    if (menu.hidden || !menu.contains(invoker) || !current()) return;
+    close(false);
+    return () => {
+      if (!active() && (!viewer || viewer.current())) open(invoker);
+    };
+  };
+  actions.more.addEventListener("click", () => {
+    if (!current()) return;
+    if (active()) close();
+    else open();
   });
   function dismiss() {
     if (!active()) return false;
@@ -204,7 +223,7 @@ function nativeControlsMenu(host: HTMLElement, canControl: () => boolean) {
     else return false;
     return true;
   };
-  return { active, close, dismiss, key, navigate, more: actions.more };
+  return { active, close, dismiss, key, navigate, ready, fromMenu, more: actions.more };
 }
 
 function setStatus(host: HTMLElement, text: string): void {
@@ -380,12 +399,18 @@ function isNativeControlTarget(target: EventTarget | null): boolean {
     target.matches("button, a, [role=button], input[type=range]");
 }
 
-/** A session that stopped on screen keeps one working control: Back, which closes the player. */
+/** A terminal failure keeps Back and the existing, viewer-gated reporting action. */
 function wireBackOnly(host: HTMLElement, ownsPlayback?: () => boolean): void {
   const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
   if (infoButton) infoButton.hidden = true;
   const more = host.querySelector<HTMLElement>("[data-player-more]");
   if (more) more.hidden = true;
+  const opener = host.querySelector<HTMLButtonElement>("[data-problem-open]");
+  if (opener && !opener.hidden) {
+    opener.removeAttribute("role");
+    opener.classList.remove("pl-menu-item");
+    host.querySelector(".native-transport")?.appendChild(opener);
+  }
   const mounted = captureMount(host);
   wiredHost = host;
   host.onclick = (event) => {
@@ -397,15 +422,16 @@ function wireBackOnly(host: HTMLElement, ownsPlayback?: () => boolean): void {
 }
 
 function wireControls(host: HTMLElement, mounted: () => boolean, current: () => boolean,
-  seekBy: (seconds: number) => void, showInfo: () => void, onNextEpisode?: () => void): void {
+  seekBy: (seconds: number) => void, showInfo: (from?: HTMLElement) => void, onNextEpisode?: () => void): void {
   wiredHost = host;
   host.onclick = (event) => {
     if (!mounted()) return;
-    const action = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-native-action]")?.dataset
-      .nativeAction;
-    if (action === "close") void closeNative();
-    else if (!current()) return;
-    else if (action === "info") showInfo();
+    const button = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-native-action]");
+    const action = button?.dataset.nativeAction;
+    if (action === "close") {
+      if (!panelOpen() || !dismissNativeBrowser()) void closeNative();
+    } else if (!current()) return;
+    else if (action === "info") showInfo(button ?? undefined);
     else if (action === "pause") void togglePause(host, current);
     else if (action === "back10") seekBy(-SEEK_STEP_SECONDS);
     else if (action === "fwd10") seekBy(SEEK_STEP_SECONDS);
@@ -464,12 +490,18 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
       event.stopImmediatePropagation();
       return;
     }
+    if (panelOpen() && playerPanelBack(event)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!event.repeat) dismissNativeBrowser();
+      return;
+    }
     if (problem?.key(event) || controlsMenu?.key(event) || info?.key(event) || (!info && browser?.key(event))) {
       event.preventDefault();
       event.stopImmediatePropagation();
       return;
     }
-    if (problem?.panel() || info || browser?.panel() || controlsMenu?.active()) return;
+    if (panelOpen()) return;
     const isEscape = event.key === "Escape" || event.code === "Escape";
     revealChrome(host);
     if (modified(event)) return;
@@ -596,14 +628,16 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     void move(() => seekNative(seconds)).then(settled);
   };
   let refresh: (() => void) | undefined;
-  const showInfo = () => {
+  const showInfo = (from?: HTMLElement) => {
     if (!canControl() || browser?.panel() || document.hidden) return;
     if (info) return info.dismiss();
+    const parent = from && controlsMenu?.fromMenu(from);
     controlsMenu?.close(false);
     revealChrome(host);
-    info = openInfo(host, nativeInfo(), restore => {
+    info = openInfo(host, nativeInfo(), (restore, back) => {
       info = undefined;
       if (restore && ownsControls()) {
+        if (back && parent) return parent();
         const invoker = host.querySelector<HTMLElement>('[data-native-action="info"]');
         (invoker?.closest("[hidden]") ? controlsMenu?.more : invoker)?.focus({ preventScroll: true });
         revealChrome(host);
@@ -622,17 +656,25 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     }, {
       current: () => !requestedNext && options.canControl?.() !== false &&
         (failedMount ? admitted() && failedMount() && (!nativePlaybackOwned() || playbackCurrent?.() === true) : current()),
-      beforeOpen: () => {
-        if (info || browser?.panel() || controlsMenu?.active()) return false;
+      beforeOpen: (_terminal, from) => {
+        if (info || browser?.panel() || host.querySelector("[data-player-editor]:not([hidden])")) return false;
+        const parent = from && controlsMenu?.fromMenu(from);
+        controlsMenu?.close(false);
         revealChrome(host);
-        return true;
+        if (!parent) return true;
+        return () => {
+          if (failedMount) host.querySelector<HTMLButtonElement>("[data-problem-open]")?.focus();
+          else parent();
+        };
       },
       restore: () => {
         revealChrome(host);
-        host.querySelector<HTMLButtonElement>("[data-problem-open]")?.focus();
+        host.querySelector<HTMLButtonElement>(failedMount ? "[data-problem-open]" : "[data-player-more]")?.focus();
       },
     });
   }
+  controlsMenu = nativeControlsMenu(host, () => canControl() ||
+    (!started && !failedMount && current() && options.canControl?.() !== false));
   clockStyle = clockStyleFor();
   renderTime(host);
   renderClock(host);
@@ -656,6 +698,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     // The overlay remains so Back still works, but a failed Windows/native start must not leave a
     // document-level shortcut handler claiming keys after the typed mpv command was rejected.
     removeKeyHandler();
+    controlsMenu.close(false);
+    controlsMenu = undefined;
     wireBackOnly(host);
     failedMount = captureMount(host);
     problem?.failed();
@@ -665,7 +709,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   problem?.sample();
   const infoButton = host.querySelector<HTMLElement>('[data-native-action="info"]');
   if (infoButton) infoButton.hidden = false;
-  controlsMenu = nativeControlsMenu(host, canControl);
+  controlsMenu.ready();
   const tools = item && replayId && !options.live && (replayType === "movie" || replayType === "series")
     ? captureNativeReplay() : undefined;
   if (tools && item) replay = nativeReplay(host.querySelector<HTMLElement>(".pa-native")!, tools,
@@ -677,6 +721,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     play: video => advanceTo(alive => browse.play(video, alive)),
   }, {
     allowed: () => !info && !controlsMenu?.active() && canControl(), seconds: () => transferTime ?? initialTime, show: () => revealChrome(host),
+    fromMenu: controlsMenu.fromMenu,
   });
   setStatus(host, "");
   autoHide = true;

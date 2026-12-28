@@ -18,7 +18,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
+import com.vortx.android.ui.keyedContent
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -76,10 +76,10 @@ internal fun EpisodeReminderEntry(tv: Boolean, entry: @Composable (open: () -> U
     val selection by profiles.preparedPlaybackChanges.collectAsStateWithLifecycle()
     val viewer = roster.profiles.singleOrNull { it.id == roster.activeID } ?: return
     if (viewer.isKids || roster.needsSelection || profiles.preparedPlaybackAccess !== selection) return
-    key(roster, selection) {
+    keyedContent(roster, selection) {
         var open by remember { mutableStateOf(false) }
         entry { open = true }
-        if (!open) return@key
+        if (!open) return@keyedContent
         LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { open = false }
         var draft by remember { mutableStateOf<ReminderDraft?>(null) }
         var failed by remember { mutableStateOf(false) }

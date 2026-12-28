@@ -11,6 +11,7 @@ internal fun FilmWatchOrders.Match.collection(release: Boolean): CollectionClien
         name = "$name · $order",
         parts = films(release).map { film ->
             MetaItem(film.imdb, MediaType.MOVIE, film.title, film.poster, film.year.toString(),
+                background = "https://images.metahub.space/background/big/${film.imdb}/img",
                 watched = film.imdb in completed)
         },
         currentPartId = current.imdb,

@@ -92,14 +92,15 @@ private const val METAHUB_BACKDROP_BASE = "https://images.metahub.space/backgrou
 internal fun rememberEnrichedHeroItem(item: MetaItem?): MetaItem? {
     val context = LocalContext.current
     val previewKey = item?.heroPreviewKey()
-    val seeded = remember(previewKey) { item?.let(::seedHeroBackdrop) }
-    var enriched by remember(previewKey) { mutableStateOf(seeded) }
-    LaunchedEffect(previewKey) {
+    val seeded = remember(item) { item?.let(::seedHeroBackdrop) }
+    var enriched by remember(seeded) { mutableStateOf(seeded) }
+    LaunchedEffect(previewKey, seeded) {
         enriched = seeded
         val current = seeded ?: return@LaunchedEffect
         // Do not confuse a synopsis + trailer with a complete hero.  The screen also consumes art, logo,
         // rating, genre, and year, and a catalog refresh can change any of them without changing the id.
-        if (!current.needsHeroEnrichment()) return@LaunchedEffect
+        if (current.serverTitleOnly || current.continueWatchingPermit != null ||
+            current.continueWatchingAdmission != null || !current.needsHeroEnrichment()) return@LaunchedEffect
         delay(HERO_ENRICH_DWELL_MS)
         val repo = (context.applicationContext as? VortXApplication)?.catalogRepository ?: return@LaunchedEffect
         val detail = try {
@@ -111,7 +112,7 @@ internal fun rememberEnrichedHeroItem(item: MetaItem?): MetaItem? {
         }
         // The effect key already cancels on a focus move, so reaching here means focus still rests on this
         // item; merge the meta and publish the enriched hero.
-        if (detail != null) enriched = current.mergedWith(detail)
+        if (detail != null && detail.id == current.id && detail.type == current.type) enriched = current.mergedWith(detail)
     }
     return enriched
 }
@@ -121,7 +122,7 @@ internal fun rememberEnrichedHeroItem(item: MetaItem?): MetaItem? {
 /// metahub logo URL 404s for titles without a clearlogo, and the hero overlay would then show a blank image
 /// instead of the title text -- the real logo (when it exists) arrives via [mergedWith] from the meta.
 private fun seedHeroBackdrop(item: MetaItem): MetaItem {
-    if (!item.background.isNullOrBlank()) return item
+    if (item.serverTitleOnly || !item.background.isNullOrBlank()) return item
     if (!item.id.startsWith("tt")) return item
     return item.copy(background = "$METAHUB_BACKDROP_BASE/${item.id}/img")
 }

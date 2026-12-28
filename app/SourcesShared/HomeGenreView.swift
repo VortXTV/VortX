@@ -307,5 +307,7 @@ private struct HomeGenrePage: View {
         }
         .buttonStyle(RowFocusStyle())
         .accessibilityLabel(Text(item.name))
+        .posterTitleMenu(type: item.type, id: item.id, title: item.name)
+        .posterTrailerWhile { visit.current }
     }
 }

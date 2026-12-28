@@ -6,71 +6,125 @@ import SwiftUI
 struct PlayerBrowserView: View {
     typealias Cell = PlayerBrowsePolicy.Cell
     typealias Row = PlayerBrowsePolicy.Row
+    let snapshot: PlayerBrowseMenu
     @Binding var menu: PlayerBrowseMenu?
     @ObservedObject private var feedback = RecommendationFeedback.shared
     let activate: (UUID, Cell) -> Void
     let close: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var onBack: (() -> Void)?
+    @ObservedObject private var catalog = CatalogPreferences.shared
+    @ReducedMotion private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @AppStorage(VisualEffects.glassKey) private var glassChoice = VisualEffects.auto
     #if !os(tvOS)
     @FocusState private var keyboard: Cell?
     @AccessibilityFocusState private var assistive: Cell?
     #endif
 
+    static func transition(reduceMotion: Bool) -> AnyTransition {
+        reduceMotion ? .identity : .offset(y: 44).combined(with: .opacity)
+    }
+
+    static func animation(opening: Bool, reduceMotion: Bool) -> Animation? {
+        let motion = PlayerBrowsePolicy.Appearance(reduceMotion: reduceMotion)
+        guard !reduceMotion else { return nil }
+        return opening ? .timingCurve(0.22, 0.82, 0.24, 1, duration: motion.enter)
+                       : .easeInOut(duration: motion.exit)
+    }
+
+    private var appearance: PlayerBrowsePolicy.Appearance {
+        .init(reduceMotion: reduceMotion, opaque: VortXPlayerChromePolicy.requiresContrast(
+            reduceTransparency: reduceTransparency, highContrast: contrast == .increased,
+            glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: false)))
+    }
+
+    private struct ScoreRequest: Equatable {
+        let id: UUID
+        let season: Int?
+    }
+
+    #if os(tvOS)
+    private var recommendationMenuPresented: Binding<Bool> {
+        Binding(get: { menu?.id == snapshot.id && menu?.recommendationMenuTarget != nil },
+                set: { visible in
+                    if !visible, menu?.id == snapshot.id { menu?.recommendationMenuTarget = nil }
+                })
+    }
+    #endif
+
     var body: some View {
-        if let snapshot = menu {
-            GeometryReader { frame in
-                ZStack(alignment: .bottom) {
-                    Color.black.opacity(0.22).ignoresSafeArea()
-                        #if !os(tvOS)
-                        .onTapGesture(perform: close)
-                        #endif
-                    drawer(snapshot, width: frame.size.width)
-                        .frame(maxWidth: .infinity, maxHeight: min(frame.size.height, max(286, frame.size.height * 0.72)))
-                        .background(
-                            LinearGradient(colors: [.black.opacity(0.8), .black.opacity(0.97)],
-                                           startPoint: .top, endPoint: .bottom).ignoresSafeArea(edges: [.horizontal, .bottom])
-                        )
-                }
-                .frame(width: frame.size.width, height: frame.size.height)
+        GeometryReader { frame in
+            ZStack(alignment: .bottom) {
+                Color.clear.contentShape(Rectangle()).ignoresSafeArea()
+                    #if !os(tvOS)
+                    .onTapGesture(perform: close)
+                    #endif
+                drawer(snapshot, width: frame.size.width)
+                    .frame(maxWidth: .infinity, maxHeight: min(frame.size.height, max(286, frame.size.height * 0.72)))
+                    .background {
+                        PlayerBrowseGlass(appearance: appearance)
+                            .ignoresSafeArea(edges: [.horizontal, .bottom])
+                    }
             }
-            .foregroundStyle(.white)
-            .onReceive(CoreBridge.shared.$nativePlaylistChangeRevision.dropFirst()) { revision in
-                // This also fires for unrelated preference edits. Only a saved row owns a revision.
-                if menu?.id == snapshot.id, let proof = menu?.savedOrderProof,
-                   proof.authority.revision != revision { close() }
-            }
-            .onReceive(SavedPlaylistStore.shared.objectWillChange.receive(on: DispatchQueue.main)) { _ in
-                if menu?.id == snapshot.id, menu?.savedOrderProof?.isCurrent == false { close() }
-            }
-            .onReceive(ProfileStore.shared.$activeID.removeDuplicates().dropFirst()) { _ in
-                if menu?.id == snapshot.id { close() }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: StremioAccount.credentialBoundaryDidChange)) { _ in
-                if menu?.id == snapshot.id { close() }
-            }
-            .recommendationNotice(Binding(
-                get: { menu?.id == snapshot.id ? menu?.recommendationNotice : nil },
-                set: { value in if menu?.id == snapshot.id { menu?.recommendationNotice = value } }
-            ))
-            .onValueChange(of: feedback.revision) { _ in
-                guard menu?.id == snapshot.id else { return }
-                menu?.refreshRecommendations()
-            }
-            .task(id: snapshot.id) { await loadTitles(snapshot) }
-            .task(id: snapshot.id) { await loadPosters(snapshot) }
-            .task(id: snapshot.policy.activeSeason) { await loadScores(snapshot) }
-            #if !os(tvOS)
-            .onValueChange(of: keyboard) { focus($0, in: snapshot) }
-            .onValueChange(of: assistive) { focus($0, in: snapshot) }
-            .accessibilityAction(.escape, close)
-            #endif
+            .frame(width: frame.size.width, height: frame.size.height)
         }
+        .foregroundStyle(.white)
+        .onReceive(CoreBridge.shared.$nativePlaylistChangeRevision.dropFirst()) { revision in
+            // This also fires for unrelated preference edits. Only a saved row owns a revision.
+            if menu?.id == snapshot.id, let proof = menu?.savedOrderProof,
+               proof.authority.revision != revision { close() }
+        }
+        .onReceive(SavedPlaylistStore.shared.objectWillChange.receive(on: DispatchQueue.main)) { _ in
+            if menu?.id == snapshot.id, menu?.savedOrderProof?.isCurrent == false { close() }
+        }
+        .onReceive(ProfileStore.shared.$activeID.removeDuplicates().dropFirst()) { _ in
+            if menu?.id == snapshot.id { close() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: StremioAccount.credentialBoundaryDidChange)) { _ in
+            if menu?.id == snapshot.id { close() }
+        }
+        .recommendationNotice(Binding(
+            get: { menu?.id == snapshot.id ? menu?.recommendationNotice : nil },
+            set: { value in if menu?.id == snapshot.id { menu?.recommendationNotice = value } }
+        ))
+        .onValueChange(of: feedback.revision) { _ in
+            guard menu?.id == snapshot.id else { return }
+            menu?.refreshRecommendations()
+        }
+        .task(id: snapshot.id) { await loadTitles(snapshot) }
+        .task(id: snapshot.id) { await loadPosters(snapshot) }
+        .task(id: ScoreRequest(id: snapshot.id, season: snapshot.policy.activeSeason)) { await loadScores(snapshot) }
+        #if !os(tvOS)
+        .onValueChange(of: snapshot.id) { _ in alignInputFocus(relatedOnly: false) }
+        .onValueChange(of: snapshot.recommendationRevision) { _ in alignInputFocus(relatedOnly: true) }
+        .onValueChange(of: keyboard) { focus($0, in: snapshot) }
+        .onValueChange(of: assistive) { focus($0, in: snapshot) }
+        .accessibilityAction(.escape) {
+            guard menu?.id == snapshot.id else { return }
+            (onBack ?? close)()
+        }
+        #else
+        .confirmationDialog(Text(verbatim: snapshot.recommendationMenuTarget.map(snapshot.label) ?? ""),
+                            isPresented: recommendationMenuPresented, titleVisibility: .visible,
+                            presenting: snapshot.recommendationMenuTarget) { target in
+            Button("Not interested") { hideAction(target, snapshot)?() }
+            Button("Cancel", role: .cancel) {}
+        }
+        #endif
     }
 
     private func drawer(_ snapshot: PlayerBrowseMenu, width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             #if !os(tvOS)
             HStack {
+                if let onBack {
+                    Button(action: onBack) {
+                        Image(systemName: "chevron.backward").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Back")
+                }
                 if snapshot.policy.canNavigate {
                     if width > 650 {
                         Text(verbatim: snapshot.meta.name).font(.headline).lineLimit(1)
@@ -89,6 +143,7 @@ struct PlayerBrowserView: View {
                 .accessibilityLabel("Close browsing")
             }
             .padding(.horizontal, 18)
+            .vortxGlassInk()
             #endif
             ScrollViewReader { vertical in
                 ScrollView(.vertical, showsIndicators: false) {
@@ -96,7 +151,7 @@ struct PlayerBrowserView: View {
                         if !snapshot.policy.episodes.isEmpty {
                             rail(.episodes, "Episodes", snapshot.policy.episodes.count, snapshot, viewport: width)
                         } else if snapshot.policy.navigation.filtered {
-                            Text("No matching episodes").padding(.horizontal, inset(snapshot)).id(Row.episodes)
+                            Text("No matching episodes").vortxGlassInk().padding(.horizontal, inset(snapshot)).id(Row.episodes)
                         }
                         #if os(tvOS)
                         if snapshot.navigatorCount > 0 {
@@ -112,9 +167,9 @@ struct PlayerBrowserView: View {
                         if snapshot.allowsTitles {
                             if snapshot.similar.isEmpty {
                                 VStack(alignment: .leading, spacing: 10) {
-                                    Text("More like this").font(.headline)
+                                    Text("More like this").font(.headline).vortxGlassInk()
                                     if snapshot.loading { ProgressView().tint(.white) }
-                                    else { Text("No recommendations available").foregroundStyle(.white.opacity(0.8)) }
+                                    else { Text("No recommendations available").vortxGlassInk() }
                                 }
                                 .padding(.horizontal, inset(snapshot))
                             } else {
@@ -134,17 +189,19 @@ struct PlayerBrowserView: View {
                 #endif
                 .onAppear {
                     if snapshot.remote, let focus = snapshot.policy.focus, focus.row != .episodes {
-                        vertical.scrollTo(focus.row == .feedback ? Row.related : focus.row, anchor: .top)
+                        vertical.scrollTo(focus.row, anchor: .top)
                     }
                 }
-                .onValueChange(of: snapshot.policy.focus?.row) { row in
-                    guard let row, snapshot.remote || row == .episodes && keyboardIsActive else { return }
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                        vertical.scrollTo(row == .feedback ? Row.related : row, anchor: row == .navigator ? .bottom : .top)
+                .onValueChange(of: ScrollTarget(value: snapshot.policy.focus?.row,
+                                                revision: snapshot.policy.navigationRevision)) { old, next in
+                    // A season jump changes focus and the episode anchor together. Dispatch
+                    // only one scroll per axis, and leave already-visible rows in place.
+                    let jump = old.revision != next.revision
+                    let row = jump ? Row.episodes : next.value
+                    guard let row, jump || snapshot.remote || keyboardIsActive else { return }
+                    withAnimation(scrollAnimation) {
+                        vertical.scrollTo(row, anchor: jump ? .top : nil)
                     }
-                }
-                .onValueChange(of: snapshot.policy.navigationRevision) { _ in
-                    vertical.scrollTo(Row.episodes, anchor: .top)
                 }
                 #if !os(tvOS)
                 .onValueChange(of: snapshot.policy.seasonJump) { _ in
@@ -160,6 +217,13 @@ struct PlayerBrowserView: View {
     }
 
     #if !os(tvOS)
+    // Cell indices can shift on metadata refresh or hide/undo. Only move an
+    // input that already had focus, so a scroll never exposes a hidden episode.
+    private func alignInputFocus(relatedOnly: Bool) {
+        if let keyboard, !relatedOnly || keyboard.row == .related { self.keyboard = snapshot.policy.focus }
+        if let assistive, !relatedOnly || assistive.row == .related { self.assistive = snapshot.policy.focus }
+    }
+
     private func episodeFinder(_ snapshot: PlayerBrowseMenu) -> some View {
         EpisodeNavigationControls(navigation: snapshot.policy.navigation, sections: snapshot.policy.sections,
                                   begin: { focus(nil, in: snapshot) }) { next in
@@ -181,26 +245,35 @@ struct PlayerBrowserView: View {
         #endif
     }
 
+    private struct ScrollTarget<Value: Equatable>: Equatable {
+        let value: Value
+        let revision: Int
+        var first: Int?
+    }
+
+    private var scrollAnimation: Animation? {
+        reduceMotion ? nil : .easeOut(duration: appearance.scroll)
+    }
+
     private func inset(_ snapshot: PlayerBrowseMenu) -> CGFloat { snapshot.remote ? 66 : 18 }
 
     private func rail(_ row: Row, _ heading: String, _ count: Int, _ snapshot: PlayerBrowseMenu,
                       viewport: CGFloat = 0) -> some View {
-        let active = snapshot.policy.focus.flatMap { cell -> Cell? in
-            if cell.row == .feedback, row == .related { return .init(row: row, index: cell.index) }
-            return cell.row == row ? cell : nil
-        }
+        let active = snapshot.policy.focus.flatMap { $0.row == row ? $0 : nil }
+        let layout = PlayerBrowsePolicy.Layout(row: row, landscapeCards: catalog.landscapeCards,
+                                              remote: snapshot.remote)
         let first = row == .episodes ? snapshot.policy.episodeStart : (row == .collection ? snapshot.movieStart : nil)
         // Allow Next to lead the row even when it's the last episode.
-        let trailing = max(inset(snapshot), viewport - inset(snapshot) - PlayerBrowseTile.episodeWidth(remote: snapshot.remote))
+        let trailing = max(inset(snapshot), viewport - inset(snapshot) - layout.width)
         return VStack(alignment: .leading, spacing: 8) {
-            Text(verbatim: heading).font(.headline).accessibilityAddTraits(.isHeader)
+            Text(verbatim: heading).font(.headline).vortxGlassInk().accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, inset(snapshot))
             ScrollViewReader { horizontal in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: snapshot.remote ? 22 : 14) {
                         ForEach(0..<count, id: \.self) { index in
                             let cell = Cell(row: row, index: index)
-                            card(cell, snapshot).id(cell)
+                            card(cell, snapshot, layout).id(cell)
                         }
                     }
                     .padding(.vertical, 5)
@@ -219,23 +292,24 @@ struct PlayerBrowserView: View {
                     if let index = first { horizontal.scrollTo(Cell(row: row, index: index), anchor: .leading) }
                     else if snapshot.remote, let active { horizontal.scrollTo(active) }
                 }
-                .onValueChange(of: active) { position in
-                    guard let position, snapshot.remote || keyboardIsActive else { return }
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                        horizontal.scrollTo(position)
+                .onValueChange(of: ScrollTarget(value: active, revision: snapshot.policy.navigationRevision,
+                                                first: first)) { old, next in
+                    let jump = row == .episodes && (old.revision != next.revision ||
+                        (next.value == nil && old.first != next.first))
+                    let target = jump ? first.map { Cell(row: row, index: $0) } : next.value
+                    guard let target, jump || snapshot.remote || keyboardIsActive else { return }
+                    withAnimation(scrollAnimation) {
+                        horizontal.scrollTo(target, anchor: jump ? .leading : nil)
                     }
-                }
-                .onValueChange(of: snapshot.policy.navigationRevision) { _ in
-                    guard row == .episodes, let first else { return }
-                    horizontal.scrollTo(Cell(row: .episodes, index: first), anchor: .leading)
                 }
             }
         }
         .id(row)
     }
 
-    @ViewBuilder private func card(_ cell: Cell, _ snapshot: PlayerBrowseMenu) -> some View {
-        let tile = PlayerBrowseTile(snapshot: snapshot, cell: cell)
+    @ViewBuilder private func card(_ cell: Cell, _ snapshot: PlayerBrowseMenu,
+                                   _ layout: PlayerBrowsePolicy.Layout) -> some View {
+        let tile = PlayerBrowseTile(snapshot: snapshot, cell: cell, layout: layout, appearance: appearance)
         #if os(tvOS)
         if cell.row == .navigator {
             let selected = snapshot.policy.focus == cell
@@ -244,21 +318,10 @@ struct PlayerBrowserView: View {
                 .foregroundStyle(selected ? Color.black : Color.white)
                 .padding(.horizontal, 24)
                 .frame(minWidth: 144, maxWidth: 590, minHeight: 66)
-                .background(selected ? Color.white : Color.white.opacity(0.16), in: Capsule())
+                .background(selected ? Color.white : Color.white.opacity(0.12), in: Capsule())
+                .vortxGlassInk(!selected)
+                .animation(reduceMotion ? nil : .easeOut(duration: appearance.focus), value: selected)
                 .accessibilityHidden(true)
-        } else if cell.row == .related {
-            let selected = snapshot.policy.focus == Cell(row: .feedback, index: cell.index)
-            VStack(alignment: .leading, spacing: 8) {
-                tile
-                Text("Not interested")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(2, reservesSpace: true)
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(selected ? Color.black : Color.white)
-                    .frame(width: 162).frame(minHeight: 60)
-                    .background(selected ? Color.white : Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
-            }
-            .accessibilityHidden(true)
         } else {
             tile.accessibilityHidden(true) // The player's single remote catcher supplies the accessible buttons.
         }
@@ -286,7 +349,7 @@ struct PlayerBrowserView: View {
     }
 
     private func hideAction(_ cell: Cell, _ snapshot: PlayerBrowseMenu) -> (() -> Void)? {
-        guard cell.row == .related else { return nil }
+        guard cell.row == .related, snapshot.recommendationViewer != nil else { return nil }
         return {
             guard menu?.id == snapshot.id, menu?.recommendationRevision == snapshot.recommendationRevision else { return }
             menu?.hideRecommendation(cell.index)
@@ -369,34 +432,43 @@ struct PlayerBrowserView: View {
 }
 
 private struct PlayerBrowseTile: View {
-    static func episodeWidth(remote: Bool) -> CGFloat { remote ? 308 : 178 }
-
     let snapshot: PlayerBrowseMenu
     let cell: PlayerBrowsePolicy.Cell
+    let layout: PlayerBrowsePolicy.Layout
+    let appearance: PlayerBrowsePolicy.Appearance
 
     var body: some View {
         let isEpisode = cell.row == .episodes
         let wide = snapshot.remote
-        let width: CGFloat = isEpisode ? Self.episodeWidth(remote: wide) : (wide ? 162 : 108)
-        let height = isEpisode ? width * 9 / 16 : width * 1.5
+        let width = layout.width
+        let height = layout.height
         let selected = snapshot.policy.focus == cell
         let hidden = isEpisode && snapshot.policy.concealed(cell.index)
         let episode = isEpisode ? snapshot.policy.episodes[cell.index] : nil
         let active = episode?.id == snapshot.policy.current ||
             (cell.row == .collection && snapshot.title(cell)?.id == snapshot.currentMovieID)
         let season = cell.row == .seasons ? snapshot.policy.seasons[cell.index] : nil
-        let art = hidden ? nil : episode?.thumbnail ?? season.flatMap { snapshot.posters[$0] } ?? snapshot.title(cell)?.poster
-        let fallback = isEpisode || season != nil || active ? snapshot.meta.poster : nil
+        let title = snapshot.title(cell)
+        let art = PlayerBrowsePolicy.Artwork(
+            landscape: layout.landscape, still: snapshot.policy.still(for: cell),
+            id: season != nil ? snapshot.catalogID : title?.id, type: title?.type ?? snapshot.meta.type,
+            posters: [season.flatMap { snapshot.posters[$0] } ?? title?.poster,
+                      isEpisode || season != nil || active ? snapshot.meta.poster : nil])
         let shape = RoundedRectangle(cornerRadius: wide ? 12 : 8, style: .continuous)
         return VStack(alignment: .leading, spacing: wide ? 8 : 5) {
             ZStack {
-                Color.white.opacity(0.10)
-                PlayerBrowseArtwork(urls: ArtworkFallbackPolicy.candidates([art, fallback]))
-                    .frame(width: width, height: height).clipped()
-                    .blur(radius: hidden ? 14 : 0, opaque: true)
+                Theme.Palette.surface2
+                // A concealed request contains only the series poster. Never fetch
+                // an unwatched still just to blur it.
+                if !hidden || (!appearance.opaque && snapshot.meta.poster != nil) {
+                    PlayerBrowseArtwork(request: art, snapshot: snapshot, opaque: appearance.opaque,
+                                        cachedOnly: cell.row == .collection && snapshot.savedOrderProof != nil)
+                        .frame(width: width, height: height).clipped()
+                        .blur(radius: hidden ? 14 : 0, opaque: true)
+                        .opacity(hidden ? 0.5 : 1)
+                }
                 if hidden {
-                    Color.black.opacity(0.48)
-                    Image(systemName: "eye.slash").font(.body)
+                    Image(systemName: "eye.slash").font(.body).vortxGlassInk()
                 }
                 if let score = snapshot.score(cell) {
                     Label(score, systemImage: "star.fill").font(.caption.bold())
@@ -417,12 +489,17 @@ private struct PlayerBrowseTile: View {
             }
             .frame(width: width, height: height)
             .clipShape(shape)
+            // A lost focus conceals the actual still immediately, even mid-animation.
+            .transaction { $0.animation = nil }
             .overlay(shape.strokeBorder(selected ? Color.white : .clear, lineWidth: wide ? 4 : 2))
+            .scaleEffect(appearance.reduceMotion || selected ? 1 : 0.975)
+            .animation(appearance.reduceMotion ? nil : .easeOut(duration: appearance.focus), value: selected)
             .accessibilityHidden(true)
             Text(verbatim: snapshot.label(cell))
                 .font(wide ? .body.bold() : .subheadline.bold())
-                .lineLimit(isEpisode || season != nil ? 1 : 2, reservesSpace: wide && cell.row == .related)
-                .foregroundStyle(active || season != nil && season == snapshot.policy.activeSeason ? Theme.Palette.accent : .white)
+                .lineLimit(isEpisode || season != nil ? 1 : 2, reservesSpace: true)
+                .foregroundStyle(active || season != nil && season == snapshot.policy.activeSeason ? Theme.Palette.accentBright : .white)
+                .vortxGlassInk()
             if isEpisode {
                 // LazyHStack measures the first card. Empty Text would collapse
                 // the caption slot and clip the focused preview on later cards.
@@ -431,7 +508,8 @@ private struct PlayerBrowseTile: View {
                     .font(wide ? .caption : .footnote)
                     .lineLimit(2, reservesSpace: true)
                     .fixedSize(horizontal: false, vertical: true)
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .vortxGlassInk()
             }
         }
         .frame(width: width, alignment: .leading)
@@ -439,28 +517,61 @@ private struct PlayerBrowseTile: View {
     }
 }
 
+/// Composite the profile colour before applying a single opacity. The uncovered
+/// video has no scrim and text gets its own local contrast protection.
+private struct PlayerBrowseGlass: View {
+    let appearance: PlayerBrowsePolicy.Appearance
+
+    var body: some View {
+        ZStack {
+            Theme.Palette.canvas
+            LinearGradient(colors: [Theme.Palette.playerGlassAccent.opacity(0.24),
+                                    Theme.Palette.playerGlassAccent.opacity(0.06)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+        .overlay(alignment: .top) { Rectangle().fill(.white.opacity(0.36)).frame(height: 1) }
+        .compositingGroup()
+        .opacity(appearance.tintOpacity)
+    }
+}
+
 private struct PlayerBrowseArtwork: View {
-    let urls: [String]
-    @State private var loaded: (urls: [String], image: VXPosterImage)?
+    let request: PlayerBrowsePolicy.Artwork
+    let snapshot: PlayerBrowseMenu
+    let opaque: Bool
+    let cachedOnly: Bool
+    @State private var loaded: (request: PlayerBrowsePolicy.Artwork, image: VXPosterImage)?
 
     var body: some View {
         Group {
-            if let loaded, loaded.urls == urls {
+            if let loaded, loaded.request == request {
                 #if canImport(UIKit)
-                Image(uiImage: loaded.image).resizable().scaledToFill()
+                let image = Image(uiImage: loaded.image)
                 #else
-                Image(nsImage: loaded.image).resizable().scaledToFill()
+                let image = Image(nsImage: loaded.image)
                 #endif
+                if request.landscape && loaded.image.size.width <= loaded.image.size.height {
+                    LandscapePosterFallback(image: image, background: Theme.Palette.surface2,
+                                            blurRadius: opaque || !VisualEffects.glassEnabled ? nil : 16)
+                } else {
+                    image.resizable().scaledToFill()
+                }
             } else {
                 Image(systemName: "film").foregroundStyle(.white.opacity(0.6))
             }
         }
-        .task(id: urls) {
-            let result = await ArtworkFallbackPolicy.firstAvailable(urls) {
-                await PosterImageLoader.load($0, maxPixel: 620)
-            }
-            guard !Task.isCancelled else { return }
-            loaded = result.map { (urls, $0) }
+        .task(id: request) {
+            guard loaded?.request != request, snapshot.isCurrent else { return }
+            let result = await request.load(backdrop: { id, type in
+                guard snapshot.isCurrent else { return nil }
+                if cachedOnly { return await LandscapeBackdropCache.shared.cachedBackdrop(id: id, type: type) }
+                return await LandscapeBackdropCache.backdrop(id: id, type: type)
+            }, image: { url -> VXPosterImage? in
+                guard snapshot.isCurrent else { return nil }
+                return await PosterImageLoader.load(url, maxPixel: 620)
+            })
+            guard !Task.isCancelled, snapshot.isCurrent else { return }
+            loaded = result.map { (request, $0) }
         }
     }
 }

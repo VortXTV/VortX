@@ -16,6 +16,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -108,12 +109,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -185,11 +188,15 @@ import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.theme.vortxPlayerPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
 import com.vortx.android.ui.theme.vortxPlayerGlass
+import com.vortx.android.ui.theme.vortxShadow
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /// Sheets are shared by the phone and TV hosts. Focus trapping is only valid for the couch host: a phone
 /// relies on touch/back and must not acquire synthetic remote focus when opening an overlay.
 private val LocalPlayerChromeIsTv = staticCompositionLocalOf { false }
+private val LocalPlayerSheets = staticCompositionLocalOf<PlayerSheetState?> { null }
+private val LocalSheetBack = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 internal class ServerSkipAction(val label: Int, val onPick: () -> Unit)
 
@@ -315,7 +322,7 @@ internal fun PlayerChrome(
     scrubPreview: suspend (Double) -> Bitmap? = { null },
     scrubPreviewRevision: Long = 0L,
     /// Shared with the host so keyboard shortcuts can open these same sheets and yield to an open sheet.
-    controlSheet: MutableState<ControlSheet>,
+    controlSheet: PlayerSheetState,
     sourceOptions: PlayerSourceMenu = PlayerSourceMenu.Empty,
     qualityOptions: Lazy<List<Pair<String, StreamSource>>>? = null,
     /// Current-season episodes for the in-player EPISODES sheet (series only). Empty hides the control
@@ -399,6 +406,25 @@ internal fun PlayerChrome(
     modifier: Modifier = Modifier,
 ) {
     var openSheet by controlSheet
+    val page = controlSheet.page
+    val stepBack = {
+        controlSheet.back(page) { sheet ->
+            when (sheet) {
+                ControlSheet.JELLYFIN_VIDEO -> jellyfinVideo?.dismiss()
+                ControlSheet.JELLYFIN_TEXT -> jellyfinText?.dismiss()
+                ControlSheet.JELLYFIN_PROGRESS -> jellyfinProgress?.dismiss()
+                ControlSheet.SUBTITLE_LINE -> subtitleTimingTools.onLineClose()
+                ControlSheet.SUBTITLE_EAR -> subtitleTimingTools.onEarClose()
+                else -> Unit
+            }
+        }
+    }
+    BackHandler(enabled = openSheet != ControlSheet.NONE) { stepBack() }
+    // The host replaces controlSheet for each new playback session. An engine or viewer change
+    // can also retire this chrome without replacing the host's session.
+    DisposableEffect(controlSheet, scrubOwner, controlStore) {
+        onDispose { controlSheet.value = ControlSheet.NONE }
+    }
     // Session-only source hint, deliberately separate from [trackPrefs]. It reorders release-name metadata in
     // Sources but never writes the user's preferred audio language or selects an engine track. The live engine's
     // [PlayerState.audioTracks] remains the authority once a source mounts.
@@ -456,20 +482,25 @@ internal fun PlayerChrome(
     val tvPartyFocus = remember { FocusRequester() }.takeIf { partyButton != null }
     val tvTransportFocus = remember { FocusRequester() }
     if (problem != null) PlaybackProblemSignals(problem, state)
+    // An outgoing source can still report its error while the replacement resolves.
+    val recoveryProblem = problem?.takeIf {
+        it.mode == PlaybackProblemUi.Mode.ACTIVE || (state.hasError || sourceSwitchError != null) &&
+            (!sourceSwitching || it.mode == PlaybackProblemUi.Mode.REPORT)
+    }
     val problemFocus = remember { FocusRequester() }.takeIf {
         problem != null && !state.hasError && openSheet == ControlSheet.NONE &&
-            (problem.mode == PlaybackProblemUi.Mode.ACTIVE || controlsVisible &&
-                (problem.mode == PlaybackProblemUi.Mode.REPORT || state.isBuffering ||
-                    state.startupEvidence == PlaybackStartupEvidence.AWAITING))
+            problem.mode.showsShortcut(controlsVisible)
     }
     // A sheet returns to the control that opened it. This must be per-open rather than a sticky boolean:
     // after a More drill-in closes, a later Sources sheet must return to Sources, not stale More.
-    var focusReturnTarget by remember { mutableStateOf<FocusRequester?>(null) }
+    var focusReturnTarget by remember(controlSheet, scrubOwner, controlStore) { mutableStateOf<FocusRequester?>(null) }
     fun openSheetFromControl(sheet: ControlSheet, invoker: FocusRequester) {
+        if (controlSheet.page !== page || openSheet != ControlSheet.NONE) return
         focusReturnTarget = invoker
         openSheet = sheet
     }
-    fun openMoreSubsheet(sheet: ControlSheet) = openSheetFromControl(sheet, tvMoreFocus)
+    fun openMoreSubsheet(sheet: ControlSheet) = controlSheet.openChild(page, sheet)
+    val keyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
     LaunchedEffect(isTvPlayer, controlsVisible, openSheet) {
         if (isTvPlayer && controlsVisible && openSheet == ControlSheet.NONE) {
             val focusTarget = focusReturnTarget ?: tvChromeFocus
@@ -478,6 +509,13 @@ internal fun PlayerChrome(
             // A title change can retire the invoking Episodes or Chapters button while its sheet is open.
             if (!runCatching { focusTarget.requestFocus() }.getOrDefault(false)) {
                 runCatching { tvMoreFocus.requestFocus() }.getOrNull()
+            }
+        } else if (openSheet == ControlSheet.NONE) {
+            val target = focusReturnTarget
+            focusReturnTarget = null
+            if (keyboard && controlsVisible && target != null) {
+                withFrameNanos { }
+                runCatching { target.requestFocus() }
             }
         }
     }
@@ -560,10 +598,11 @@ internal fun PlayerChrome(
         onSelectSubtitle(if (subtitleId == null || subtitleId < 0) null else subtitleId)
     }
 
-    Box(modifier = modifier) {
+    Box(modifier = modifier.playerSheetBackKeys(page.takeIf { openSheet != ControlSheet.NONE })) {
         // Title and time use local shadows. Reserve the extra gradient for increased contrast.
         // Gated (with the transport bar below) on [controlsVisible]: this pair is what auto-hides.
-        if (controlsVisible) Column(
+        val showTransport = controlsVisible && openSheet != ControlSheet.BROWSE
+        if (showTransport) Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
@@ -578,7 +617,7 @@ internal fun PlayerChrome(
                 modifier = if (isTvPlayer) Modifier.focusGroup() else Modifier,
             ) {
                 PlaybackIconButton(
-                    onClick = onBack,
+                    onClick = if (openSheet == ControlSheet.NONE) onBack else stepBack,
                     fillAlpha = VortXGlass.navigationFillAlpha,
                     modifier = if (isTvPlayer) {
                         Modifier
@@ -672,7 +711,7 @@ internal fun PlayerChrome(
         }
 
         // Bottom transport: play/pause + scrubber, driven entirely by [state] (engine-agnostic).
-        if (controlsVisible) TransportBar(
+        if (showTransport) TransportBar(
             scrubOwner = scrubOwner,
             replayScrub = replay?.scrubbing,
             state = state,
@@ -715,22 +754,32 @@ internal fun PlayerChrome(
                 .padding(top = 72.dp, start = 24.dp, end = 24.dp),
         )
 
-        // The line picker follows the host: it opens once the host has opened the tool and closes with it (a
-        // pick, a subtitle change, or the ear tool taking over).
-        val linePickerOpen = subtitleTiming.line != null
-        LaunchedEffect(linePickerOpen) {
-            if (linePickerOpen) openSheet = ControlSheet.SUBTITLE_LINE
-            else if (openSheet == ControlSheet.SUBTITLE_LINE) openSheet = ControlSheet.NONE
+        // A timing tool opens only after the host accepts it. A successful pick or a retired
+        // subtitle closes the tool outright. Only the viewer's Back returns to Timing.
+        val tool = when {
+            subtitleTiming.line != null -> ControlSheet.SUBTITLE_LINE
+            subtitleTiming.ear != null -> ControlSheet.SUBTITLE_EAR
+            else -> null
+        }
+        LaunchedEffect(controlSheet, tool) {
+            when {
+                tool == null -> if (openSheet == ControlSheet.SUBTITLE_LINE || openSheet == ControlSheet.SUBTITLE_EAR) {
+                    openSheet = ControlSheet.NONE
+                }
+                openSheet == ControlSheet.SUBTITLE_SETTINGS -> controlSheet.openChild(page, tool)
+                openSheet != tool -> if (tool == ControlSheet.SUBTITLE_LINE) subtitleTimingTools.onLineClose()
+                    else subtitleTimingTools.onEarClose()
+            }
         }
 
         // "Time it by ear" (design S3): its own bar at the top of the picture, away from the subtitle area and
         // outside the selection sheets, so the picture and the subtitle stay fully visible.
         SubtitleEarTimingBar(
-            bar = subtitleTiming.ear,
+            bar = subtitleTiming.ear.takeIf { openSheet == ControlSheet.SUBTITLE_EAR },
             emberAccent = emberAccent,
             onPress = subtitleTimingTools.onEarPress,
             onAnswer = subtitleTimingTools.onEarAnswer,
-            onClose = subtitleTimingTools.onEarClose,
+            onClose = stepBack,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
@@ -738,7 +787,11 @@ internal fun PlayerChrome(
         )
 
         // Selection sheets (audio / subtitle / speed) as a bottom overlay panel.
-        CompositionLocalProvider(LocalPlayerChromeIsTv provides isTvPlayer) {
+        CompositionLocalProvider(
+            LocalPlayerChromeIsTv provides isTvPlayer,
+            LocalPlayerSheets provides controlSheet,
+            LocalSheetBack provides stepBack,
+        ) {
         when (openSheet) {
             ControlSheet.SOURCES -> SourceBadgeList(tv = isTvPlayer) { badges ->
                 val compact = remember(context) { SourcePreferencesStore(context.applicationContext).compactStreamLabels }
@@ -767,7 +820,7 @@ internal fun PlayerChrome(
                             showChevron = qualityChoices.size > 1,
                             enabled = qualityChoices.any { playerReplacementChoiceEnabled(it.selected, episodeSwitchPending) },
                             dismissOnPick = false,
-                            onPick = { openSheet = ControlSheet.QUALITY },
+                            opens = ControlSheet.QUALITY,
                         ),
                     )
                     add(
@@ -777,11 +830,12 @@ internal fun PlayerChrome(
                             detail = sourceAudioLanguageHint?.let(::sourceLanguageLabel)?.plus(" ›") ?: "Auto ›",
                             enabled = true,
                             dismissOnPick = false,
-                            onPick = { openSheet = ControlSheet.SOURCE_AUDIO },
+                            opens = ControlSheet.SOURCE_AUDIO,
                         ),
                     )
                     add(SheetOption(guide.button, guide.compatibleOnly,
-                        detail = stringResource(R.string.source_guide_scope), dismissOnPick = false, onPick = guide.toggle))
+                        detail = if (guide.showExplanations) stringResource(R.string.source_guide_scope) else "",
+                        dismissOnPick = false, onPick = guide.toggle))
                     if (shown == null) {
                         add(SheetOption(stringResource(R.string.source_guide_checking), false, enabled = false, isStatus = true))
                     } else {
@@ -805,8 +859,7 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
-                    if (problem != null && (state.hasError || sourceSwitchError != null ||
-                        problem.mode == PlaybackProblemUi.Mode.ACTIVE)) add(problemOption(problem, quickMark = true))
+                    if (recoveryProblem != null) add(problemOption(recoveryProblem, quickMark = true))
                     sourceChoices.forEach { choice ->
                         val expanded = !compact
                         val sourceLabel = if (expanded) choice.label else choice.addon ?: "Source"
@@ -844,7 +897,7 @@ internal fun PlayerChrome(
                             dismissOnPick = false,
                             onPick = {
                                 sourceAudioLanguageHint = null
-                                openSheet = ControlSheet.SOURCES
+                                stepBack()
                             },
                         ),
                     )
@@ -858,7 +911,7 @@ internal fun PlayerChrome(
                                 dismissOnPick = false,
                                 onPick = {
                                     sourceAudioLanguageHint = code
-                                    openSheet = ControlSheet.SOURCES
+                                    stepBack()
                                 },
                             ),
                         )
@@ -890,8 +943,7 @@ internal fun PlayerChrome(
                             ),
                         )
                     }
-                    if (problem != null && (state.hasError || sourceSwitchError != null ||
-                        problem.mode == PlaybackProblemUi.Mode.ACTIVE)) add(problemOption(problem, quickMark = true))
+                    if (recoveryProblem != null) add(problemOption(recoveryProblem, quickMark = true))
                     qualityChoices.forEach { choice ->
                         add(
                             SheetOption(
@@ -915,7 +967,7 @@ internal fun PlayerChrome(
                 } else {
                     PlayerBrowserSheet(
                         host = browseHost, playable = playable, tv = isTvPlayer, accent = emberAccent,
-                        onEpisode = onBrowseEpisode, onTitle = onBrowseTitle,
+                        onEpisode = onBrowseEpisode, onTitle = onBrowseTitle, onBack = stepBack,
                         dismiss = { if (openSheet == ControlSheet.BROWSE) openSheet = ControlSheet.NONE },
                     )
                 }
@@ -1018,7 +1070,7 @@ internal fun PlayerChrome(
                                 label = "Preferred audio language",
                                 selected = false,
                                 detail = preferredLanguageDetail(trackPrefs.audioLanguages),
-                                onPick = { openSheet = ControlSheet.AUDIO_LANGUAGE },
+                                opens = ControlSheet.AUDIO_LANGUAGE,
                                 dismissOnPick = false,
                             ),
                         )
@@ -1027,7 +1079,7 @@ internal fun PlayerChrome(
                         SheetOption(
                             label = "Audio Settings",
                             selected = false,
-                            onPick = { openSheet = ControlSheet.AUDIO_SETTINGS },
+                            opens = ControlSheet.AUDIO_SETTINGS,
                             detail = "›",
                             dismissOnPick = false,
                         ),
@@ -1042,7 +1094,7 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onSetVolume = onSetVolume,
                 onToggleMute = onToggleMute,
-                onDismiss = { openSheet = ControlSheet.NONE },
+                onDismiss = stepBack,
             )
             ControlSheet.SUBTITLE -> ControlSelectionSheet(
                 title = if (gamepadHints == null) "Subtitles" else stringResource(R.string.pad_tracks),
@@ -1073,7 +1125,7 @@ internal fun PlayerChrome(
                     if (gamepadHints != null) {
                         // Keep Off first. A gamepad reaches audio with one Down even on long subtitle lists.
                         add(SheetOption(context.getString(R.string.pad_audio), false, detail = "›",
-                            dismissOnPick = false, onPick = { openSheet = ControlSheet.AUDIO }))
+                            dismissOnPick = false, opens = ControlSheet.AUDIO))
                     }
                     state.subtitleTracks.forEach { track ->
                         val primary = if (dualActive) track.id == primarySubtitleId else track.selected
@@ -1146,7 +1198,7 @@ internal fun PlayerChrome(
                             SheetOption(
                                 label = secondSubtitleLabel(state.subtitleTracks, secondarySubtitleId),
                                 selected = false,
-                                onPick = { openSheet = ControlSheet.SECOND_SUBTITLE },
+                                opens = ControlSheet.SECOND_SUBTITLE,
                                 detail = "›",
                                 dismissOnPick = false,
                             ),
@@ -1159,7 +1211,7 @@ internal fun PlayerChrome(
                                 label = "Subtitle language & forced",
                                 selected = false,
                                 detail = trackPrefs.forcedPolicy.label,
-                                onPick = { openSheet = ControlSheet.SUBTITLE_LANGUAGE },
+                                opens = ControlSheet.SUBTITLE_LANGUAGE,
                                 dismissOnPick = false,
                             ),
                         )
@@ -1168,7 +1220,7 @@ internal fun PlayerChrome(
                         SheetOption(
                             label = subtitleSettingsTitle,
                             selected = false,
-                            onPick = { openSheet = ControlSheet.SUBTITLE_SETTINGS },
+                            opens = ControlSheet.SUBTITLE_SETTINGS,
                             detail = "›",
                             dismissOnPick = false,
                         ),
@@ -1212,13 +1264,7 @@ internal fun PlayerChrome(
                     strings = subtitleTimingStrings,
                     onTimingRow = { row ->
                         when (row) {
-                            // The frame rate list is this sheet's own page; the line picker replaces it once the
-                            // host has opened the tool; the ear bar is its own surface and the sheet closes.
-                            SubtitleTimingRow.R_RATIO -> openSheet = ControlSheet.SUBTITLE_RATIO
-                            SubtitleTimingRow.R_TAP -> {
-                                openSheet = ControlSheet.NONE
-                                onTimingRow(row)
-                            }
+                            SubtitleTimingRow.R_RATIO -> controlSheet.openChild(page, ControlSheet.SUBTITLE_RATIO)
                             else -> onTimingRow(row)
                         }
                     },
@@ -1239,10 +1285,10 @@ internal fun PlayerChrome(
                 title = subtitleTimingStrings.label(SubtitleTimingRow.R_RATIO),
                 options = subtitleRatioOptions(subtitleTiming.ratio, subtitleTimingStrings.ratioOff) { ratio ->
                     subtitleTimingTools.onChooseRatio(ratio)
-                    openSheet = ControlSheet.SUBTITLE_SETTINGS
+                    stepBack()
                 },
                 emberAccent = emberAccent,
-                onDismiss = { openSheet = ControlSheet.SUBTITLE_SETTINGS },
+                onDismiss = stepBack,
             )
             ControlSheet.SUBTITLE_LINE -> subtitleTiming.line?.let { picker ->
                 SubtitleLinePickerSheet(
@@ -1251,10 +1297,7 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onPause = subtitleTimingTools.onLinePause,
                 onPick = subtitleTimingTools.onLinePick,
-                onDismiss = {
-                    openSheet = ControlSheet.NONE
-                    subtitleTimingTools.onLineClose()
-                },
+                onDismiss = stepBack,
                 )
             }
             ControlSheet.AUDIO_SETTINGS -> ControlSelectionSheet(
@@ -1388,7 +1431,7 @@ internal fun PlayerChrome(
                                 }
                             }))
                     } else if (jellyfinVideo?.available() == true) {
-                        add(SheetOption(stringResource(R.string.jf_video_title), false,
+                        add(SheetOption(stringResource(R.string.jf_video_title), false, opens = ControlSheet.JELLYFIN_VIDEO,
                             detail = context.getString(R.string.jf_video_target), showChevron = true,
                             dismissOnPick = false, onPick = {
                                 if (openSheet == ControlSheet.MORE && jellyfinVideo.offer() != null)
@@ -1396,14 +1439,14 @@ internal fun PlayerChrome(
                             }))
                     }
                     if (textOffer != null) {
-                        add(SheetOption(stringResource(R.string.jf_text_title), false, showChevron = true,
+                        add(SheetOption(stringResource(R.string.jf_text_title), false, opens = ControlSheet.JELLYFIN_TEXT, showChevron = true,
                             detail = stringResource(R.string.jf_text_check), dismissOnPick = false, onPick = {
                                 if (openSheet == ControlSheet.MORE && textOffer.check(progressScope))
                                     openMoreSubsheet(ControlSheet.JELLYFIN_TEXT)
                             }))
                     }
                     if (progressOffer != null) {
-                        add(SheetOption(stringResource(R.string.jf_progress_check), false, showChevron = true,
+                        add(SheetOption(stringResource(R.string.jf_progress_check), false, opens = ControlSheet.JELLYFIN_PROGRESS, showChevron = true,
                             detail = stringResource(R.string.jf_progress_read_only), dismissOnPick = false,
                             onPick = jellyfinProgressPick(controlSheet, progressOffer, progressScope, ::openMoreSubsheet)))
                     }
@@ -1416,10 +1459,7 @@ internal fun PlayerChrome(
                     if (playable.isLive && onLiveBackup != null) {
                         add(SheetOption(stringResource(R.string.live_backups), false, showChevron = true,
                             dismissOnPick = false, onPick = {
-                                if (openSheet == ControlSheet.MORE) {
-                                    openSheet = ControlSheet.NONE
-                                    onLiveBackup()
-                                }
+                                if (openSheet == ControlSheet.MORE) onLiveBackup()
                             }))
                     }
                     liveChannels.forEach { channel ->
@@ -1434,14 +1474,12 @@ internal fun PlayerChrome(
                     }
                     onShowQueue?.let { show ->
                         add(SheetOption(stringResource(R.string.player_queue_title), false, showChevron = true,
-                            detail = playerCount(R.plurals.player_queue_count, queueCount), onPick = {
-                                openSheet = ControlSheet.NONE
-                                show()
-                            }))
+                            detail = playerCount(R.plurals.player_queue_count, queueCount),
+                            dismissOnPick = false, onPick = { if (openSheet == ControlSheet.MORE) show() }))
                     }
                     replay?.menu?.let { menu ->
                         add(SheetOption(stringResource(R.string.player_replay_tools), false,
-                            detail = menu.range(context), showChevron = true, dismissOnPick = false,
+                            detail = menu.range(context), showChevron = true, dismissOnPick = false, opens = ControlSheet.REPLAY,
                             onPick = {
                                 if (openSheet == ControlSheet.MORE) openMoreSubsheet(ControlSheet.REPLAY)
                             }))
@@ -1463,17 +1501,18 @@ internal fun PlayerChrome(
                             detail = detail,
                             showChevron = action != PlayerShortcut.VOLUME && action != PlayerShortcut.SPEED &&
                                 action != PlayerShortcut.ASPECT,
+                            opens = action.sheet,
                             onPick = { activate(action, ::openMoreSubsheet) },
                             dismissOnPick = false,
                         ))
                     }
                     onEnterPip?.let { pip -> add(SheetOption("Picture in picture", false, onPick = pip)) }
                     onLock?.let { lock -> add(SheetOption("Lock player controls", false, onPick = lock)) }
-                    add(SheetOption(stringResource(R.string.player_controls_settings), false, detail = "›", onPick = {
-                        openMoreSubsheet(ControlSheet.PLAYER_SETTINGS)
-                    }, dismissOnPick = false))
+                    add(SheetOption(stringResource(R.string.player_controls_settings), false, detail = "›",
+                        opens = ControlSheet.PLAYER_SETTINGS, dismissOnPick = false,
+                        onPick = { openMoreSubsheet(ControlSheet.PLAYER_SETTINGS) }))
                     if (controlStore.editable) add(SheetOption(stringResource(R.string.player_controls_edit), false, showChevron = true,
-                        dismissOnPick = false, onPick = { openMoreSubsheet(ControlSheet.EDIT_CONTROLS) }))
+                        dismissOnPick = false, opens = ControlSheet.EDIT_CONTROLS, onPick = { openMoreSubsheet(ControlSheet.EDIT_CONTROLS) }))
                 }
                 // Never turn a held Queue/Volume press into a progress read as the first frame arrives.
                 androidx.compose.runtime.key(progressOffer, textOffer, overflow, replay?.menu?.owner) {
@@ -1505,7 +1544,7 @@ internal fun PlayerChrome(
                     )
                 }
             }
-            ControlSheet.EDIT_CONTROLS -> PlayerControlEditor(isTvPlayer, controlStore, ::available) {
+            ControlSheet.EDIT_CONTROLS -> PlayerControlEditor(isTvPlayer, controlStore, ::available, onBack = stepBack) {
                 onInteraction()
                 openSheet = ControlSheet.NONE
             }
@@ -1514,14 +1553,14 @@ internal fun PlayerChrome(
                 options = buildList {
                     if (gamepadHints != null) {
                         add(SheetOption(context.getString(R.string.pad_hints), false, detail = "›",
-                            dismissOnPick = false, onPick = { openSheet = ControlSheet.GAMEPAD_SHORTCUTS }))
+                            dismissOnPick = false, opens = ControlSheet.GAMEPAD_SHORTCUTS))
                     }
                     add(
                         SheetOption(
                             label = "Keyboard Shortcuts",
                             selected = false,
                             detail = "›",
-                            onPick = { openSheet = ControlSheet.KEYBOARD_SHORTCUTS },
+                            opens = ControlSheet.KEYBOARD_SHORTCUTS,
                             dismissOnPick = false,
                         ),
                     )
@@ -1530,7 +1569,7 @@ internal fun PlayerChrome(
                             label = stringResource(R.string.player_sleep_timer),
                             selected = false,
                             detail = sleepStatusDetail(sleepSelectionMinutes, sleepAtEpisodeEnd),
-                            onPick = { openSheet = ControlSheet.SLEEP },
+                            opens = ControlSheet.SLEEP,
                             dismissOnPick = false,
                         ),
                     )
@@ -1593,7 +1632,7 @@ internal fun PlayerChrome(
                             label = stringResource(R.string.playback_info_title),
                             selected = false,
                             detail = "›",
-                            onPick = { openSheet = ControlSheet.INFO },
+                            opens = ControlSheet.INFO,
                             dismissOnPick = false,
                         ),
                     )
@@ -1609,6 +1648,8 @@ internal fun PlayerChrome(
                                 label = "Contribute a skip time",
                                 selected = false,
                                 detail = "›",
+                                opens = ControlSheet.SKIP_EDITOR,
+                                dismissOnPick = false,
                                 onPick = { submit() },
                             ),
                         )
@@ -1618,7 +1659,7 @@ internal fun PlayerChrome(
                             label = "Seek Bar Style",
                             selected = false,
                             detail = seekBarStyle.displayName,
-                            onPick = { openSheet = ControlSheet.SEEK_BAR_STYLE },
+                            opens = ControlSheet.SEEK_BAR_STYLE,
                             dismissOnPick = false,
                         ),
                     )
@@ -1630,7 +1671,7 @@ internal fun PlayerChrome(
                                 label = "HDR Tone Mapping",
                                 selected = false,
                                 detail = hdrToneMapMode.label,
-                                onPick = { openSheet = ControlSheet.HDR_TONE_MAP },
+                                opens = ControlSheet.HDR_TONE_MAP,
                                 dismissOnPick = false,
                             ),
                         )
@@ -1641,7 +1682,7 @@ internal fun PlayerChrome(
                                 label = "Player Engine",
                                 selected = false,
                                 detail = liveEngineLabel.ifBlank { "›" },
-                                onPick = { openSheet = ControlSheet.ENGINE },
+                                opens = ControlSheet.ENGINE,
                                 dismissOnPick = false,
                             ),
                         )
@@ -1654,7 +1695,7 @@ internal fun PlayerChrome(
                                 label = if (playable.isTorrent) "Magnet link · QR for your phone" else "Stream link · QR for your phone",
                                 selected = false,
                                 detail = "›",
-                                onPick = { openSheet = ControlSheet.SHARE_QR },
+                                opens = ControlSheet.SHARE_QR,
                                 dismissOnPick = false,
                             ),
                         )
@@ -1793,10 +1834,10 @@ internal fun PlayerChrome(
                 }
                 val server = playable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
                 // Navigation only. The regular pickers still require the viewer to choose a row.
-                fun review(label: String, sheet: ControlSheet) = SheetOption(label, false, showChevron = true,
+                fun review(label: String, sheet: ControlSheet) = SheetOption(label, false, opens = sheet, showChevron = true,
                     dismissOnPick = false, onPick = {
                         if (openSheet == ControlSheet.INFO && server?.active() == true &&
-                            playbackInfo().isNotEmpty()) openSheet = sheet
+                            playbackInfo().isNotEmpty()) controlSheet.openChild(page, sheet)
                     })
                 ControlSelectionSheet(
                     title = stringResource(R.string.playback_info_title),
@@ -1820,7 +1861,7 @@ internal fun PlayerChrome(
                 title = stringResource(R.string.pad_hints),
                 options = listOf(
                     SheetOption(stringResource(R.string.pad_hints_back), false, dismissOnPick = false,
-                        onPick = { openSheet = ControlSheet.PLAYER_SETTINGS }),
+                        onPick = stepBack),
                 ),
                 accessory = {
                     // A remote can scroll to every hint without pretending the instructions are buttons.
@@ -1839,13 +1880,13 @@ internal fun PlayerChrome(
                     }
                 },
                 emberAccent = emberAccent,
-                onDismiss = { openSheet = ControlSheet.PLAYER_SETTINGS },
+                onDismiss = stepBack,
             )
             ControlSheet.KEYBOARD_SHORTCUTS -> ControlSelectionSheet(
                 title = "Keyboard Shortcuts",
                 options = listOf(
                     SheetOption("Back to Player Settings", false, dismissOnPick = false,
-                        onPick = { openSheet = ControlSheet.PLAYER_SETTINGS }),
+                        onPick = stepBack),
                 ) + playerKeyboardShortcutHints(isTvPlayer, keyboardEpisodeShortcutsAvailable, onEnterPip != null)
                     .map { (action, keys) -> SheetOption(action, false, detail = keys, enabled = false) },
                 emberAccent = emberAccent,
@@ -1923,10 +1964,10 @@ internal fun PlayerChrome(
                 StreamLinkQrOverlay(
                     link = link,
                     title = if (playable.isTorrent) "Magnet link" else "Stream link",
-                    onDismiss = { openSheet = ControlSheet.NONE },
+                    onDismiss = stepBack,
                 )
             }
-            ControlSheet.NONE -> Unit
+            ControlSheet.NONE, ControlSheet.SKIP_EDITOR, ControlSheet.SUBTITLE_EAR -> Unit
         }
         }
 
@@ -1963,7 +2004,8 @@ internal fun PlayerChrome(
         }
 
         // Error-to-sources fallback: a failed source lands here instead of a dead black frame.
-        if (state.hasError && openSheet != ControlSheet.SOURCES && openSheet != ControlSheet.QUALITY) {
+        if (state.hasError && openSheet != ControlSheet.SOURCES && openSheet != ControlSheet.QUALITY &&
+            openSheet != ControlSheet.SOURCE_AUDIO) {
             PlayerErrorOverlay(
                 emberAccent = emberAccent,
                 isTvPlayer = isTvPlayer,
@@ -1976,7 +2018,7 @@ internal fun PlayerChrome(
                 onBack = onBack,
                 onLiveBackup = onLiveBackup,
                 detail = errorDetail,
-                problem = problem,
+                problem = recoveryProblem,
             )
         }
     }
@@ -2000,47 +2042,6 @@ private fun nextChapterTargetMs(chapters: List<PlayerChapter>, positionMs: Long)
 
 internal fun episodeControlSheet(browser: Boolean, switching: Boolean, failure: Episode?): ControlSheet =
     if (browser && !switching && failure == null) ControlSheet.BROWSE else ControlSheet.EPISODES
-
-internal enum class ControlSheet {
-    NONE,
-    SOURCES,
-    SOURCE_AUDIO,
-    QUALITY,
-    EPISODES,
-    VIDEO,
-    BROWSE,
-    AUDIO,
-    VOLUME,
-    SUBTITLE,
-    SECOND_SUBTITLE,
-    SUBTITLE_SETTINGS,
-    /** The Timing page's frame rate list (design S2). */
-    SUBTITLE_RATIO,
-    /** The line picker of "Match a line I heard" (design S3). */
-    SUBTITLE_LINE,
-    AUDIO_SETTINGS,
-    SPEED,
-    CHAPTERS,
-    MORE,
-    REPLAY,
-    EDIT_CONTROLS,
-    JELLYFIN_PROGRESS,
-    JELLYFIN_TEXT,
-    JELLYFIN_VIDEO,
-    PLAYER_SETTINGS,
-    SLEEP,
-    SEEK_BAR_STYLE,
-    HDR_TONE_MAP,
-    SHARE,
-    INFO,
-    KEYBOARD_SHORTCUTS,
-    GAMEPAD_SHORTCUTS,
-    ENGINE,
-    // TV-only sheets (reached only when the host opts in via shareLink / isTvPlayer).
-    AUDIO_LANGUAGE,
-    SUBTITLE_LANGUAGE,
-    SHARE_QR,
-}
 
 internal fun videoScaleModeLabel(mode: VideoScaleMode): String = when (mode) {
     VideoScaleMode.FIT -> "Fit"
@@ -2100,7 +2101,9 @@ private data class SheetOption(
     val releaseText: String? = null,
     val showChevron: Boolean = false,
     val spokenLabel: String? = null,
-    val onPick: () -> Unit = {},
+    // A guarded or asynchronous action can supply its own onPick while retaining this focus key.
+    val opens: ControlSheet? = null,
+    val onPick: (() -> Unit)? = null,
 )
 
 private fun ReplayMenu.range(context: android.content.Context): String = when {
@@ -2141,7 +2144,8 @@ private fun problemOption(problem: PlaybackProblemUi, quickMark: Boolean = false
         return SheetOption(stringResource(R.string.playback_problem_add), false, detail = detail,
             dismissOnPick = false, onPick = problem::mark)
     }
-    return SheetOption(stringResource(problem.action), false, showChevron = true, onPick = problem::show)
+    return SheetOption(stringResource(problem.action), false, showChevron = true,
+        dismissOnPick = false, onPick = problem::show)
 }
 
 private fun MutableList<SheetOption>.addDownloadCaptions(
@@ -2337,7 +2341,6 @@ private fun sourceLanguageLabel(code: String): String =
 /// D-pad Back and Select both dismiss it. Renders nothing over the video except while open.
 @Composable
 private fun StreamLinkQrOverlay(link: String, title: String, onDismiss: () -> Unit) {
-    BackHandler { onDismiss() }
     val bitmap = remember(link) { qrBitmap(link, 512) }
     Box(
         modifier = Modifier
@@ -2415,7 +2418,13 @@ private fun subtitleSettingsOptions(
     }
     timing.rows.forEach { row ->
         val detail = if (row.isStep) formatDelay(timing.handSeconds) else strings.detail(row).orEmpty()
-        add(SheetOption(strings.label(row), false, detail = detail, dismissOnPick = false) { onTimingRow(row) })
+        val opens = when (row) {
+            SubtitleTimingRow.R_RATIO -> ControlSheet.SUBTITLE_RATIO
+            SubtitleTimingRow.R_LINE -> ControlSheet.SUBTITLE_LINE
+            SubtitleTimingRow.R_TAP -> ControlSheet.SUBTITLE_EAR
+            else -> null
+        }
+        add(SheetOption(strings.label(row), false, detail = detail, dismissOnPick = false, opens = opens) { onTimingRow(row) })
     }
 
     add(SheetOption(copy.style, false, enabled = false, isHeader = true))
@@ -2875,16 +2884,27 @@ private fun ControlSelectionSheet(
     onDismiss: () -> Unit,
 ) {
     val isTvPlayer = LocalPlayerChromeIsTv.current
-    // The active overlay owns Remote Back/Escape. Letting it fall through would exit the player instead
-    // of closing the topmost sheet and restoring the compact chrome's expected focus target.
-    BackHandler { onDismiss() }
-    val firstHeader = options.indexOfFirst(SheetOption::enabled)
+    val sheets = LocalPlayerSheets.current
+    val back = LocalSheetBack.current
+    val page = sheets?.page
+    val restore = page?.restore?.let { if (it == ControlSheet.BROWSE) ControlSheet.EPISODES else it }
+    val returning = if (restore == null) -1 else options.indexOfFirst { it.enabled && it.opens == restore }
+    val firstHeader = if (returning >= 0) returning else options.indexOfFirst(SheetOption::enabled)
+    fun pick(option: SheetOption) {
+        if (sheets != null && sheets.page !== page) return
+        val action = option.onPick
+        if (action != null) action()
+        else if (sheets != null && page != null && option.opens != null) sheets.openChild(page, option.opens)
+        if (sheets != null && sheets.page !== page) return
+        if (option.dismissOnPick) onDismiss()
+    }
     val firstEnabledIndex = episodeMenu?.let {
         remember(it.choices, it.target, options.size, firstHeader) {
             episodeMenuFocusIndex(it.choices, it.target?.id, options.size, firstHeader)
         }
     } ?: firstHeader
     val styledSources = sourceFilter || options.any { it.releaseText != null }
+    val sourceScroll = if (styledSources) rememberLazyListState() else null
     val filterFocused = remember(title) { mutableStateOf(false) }
     val lazyOptions = styledSources || episodeMenu != null
     val episodeScroll = if (episodeMenu != null) rememberLazyListState() else null
@@ -2927,11 +2947,21 @@ private fun ControlSelectionSheet(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             val raisedText = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow)
-            Text(text = title, style = raisedText, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.padding(bottom = 4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (back != null && page?.parent != null) {
+                    IconButton(onClick = back) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.player_close_back), tint = Color.White)
+                    }
+                }
+                Text(text = title, style = raisedText, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                    modifier = Modifier.padding(bottom = 4.dp))
+            }
             if (options.isEmpty() && episodeMenu?.choices.isNullOrEmpty()) {
                 Text(text = "None available", style = raisedText, color = Color.White, fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
             }
             val optionRow: @Composable (Int, SheetOption) -> Unit = { index, option ->
+                // Compact sources carry an empty release. Submenus and notices carry null.
+                val sourceRow = option.releaseText != null
                 val selection = if (option.selected) {
                     VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha, emberAccent)
                 } else null
@@ -2939,18 +2969,45 @@ private fun ControlSelectionSheet(
                 val detailInk = selection?.ink ?: Color.White.copy(alpha = .94f)
                 var focused by remember { mutableStateOf(false) }
                 val shape = RoundedCornerShape(8.dp)
-                val face = if (selection != null || styledSources || focused) {
+                val face = if (sourceRow) {
+                    val card = playerSourceCard(VortXTheme.colors, rememberGlassOpaque(), selection, focused)
+                    val corners = VortXTheme.shapes.control
+                    Modifier.padding(top = 4.dp)
+                        .vortxShadow(VortXGlass.Shadow.disc, corners)
+                        .clip(corners).background(card.fill)
+                        .border(card.width, card.edge, corners)
+                } else if (selection != null || styledSources || focused) {
                     Modifier.vortxGlass(shape, highlight = .28f, shadow = VortXGlass.Shadow.disc,
                         activeFill = if (focused) Color.White else null,
                         fill = selection?.fill ?: VortXTheme.colors.artworkFill(
                             if (styledSources) VortXGlass.sourceFillAlpha else VortXGlass.playerControlFillAlpha,
                         ))
                 } else Modifier.clip(shape)
+                val paging = if (sourceRow && isTvPlayer && sourceScroll != null) {
+                    val scope = rememberCoroutineScope()
+                    Modifier.onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        val down = when (event.key) {
+                            Key.DirectionDown -> true
+                            Key.DirectionUp -> false
+                            else -> return@onPreviewKeyEvent false
+                        }
+                        val layout = sourceScroll.layoutInfo
+                        val item = layout.visibleItemsInfo.firstOrNull { it.index == index }
+                            ?: return@onPreviewKeyEvent false
+                        val step = playerSourcePage(item.offset - layout.viewportStartOffset, item.size,
+                            layout.viewportEndOffset - layout.viewportStartOffset, down)
+                        if (step == 0) return@onPreviewKeyEvent false
+                        scope.launch { sourceScroll.scrollBy(step.toFloat()) }
+                        true
+                    }
+                } else Modifier
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .onFocusChanged { focused = it.isFocused }
                         .then(face)
+                        .then(paging)
                         .then(
                             if (index == firstEnabledIndex) {
                                 Modifier.focusRequester(firstOptionFocus)
@@ -2971,14 +3028,14 @@ private fun ControlSelectionSheet(
                                     selected = option.selected,
                                     role = Role.RadioButton,
                                 ) {
-                                    option.onPick()
-                                    if (option.dismissOnPick) onDismiss()
+                                    pick(option)
                                 }
                             } else if (option.enabled) {
                                 Modifier.clickable(role = Role.Button) {
-                                    option.onPick()
-                                    if (option.dismissOnPick) onDismiss()
+                                    pick(option)
                                 }
+                            } else if (sourceRow) {
+                                Modifier.disabledPlayerSource(option.selected, isTvPlayer)
                             } else if (episodeMenu != null && index == firstEnabledIndex && option.selected) {
                                 Modifier.focusable()
                             } else {
@@ -2986,11 +3043,13 @@ private fun ControlSelectionSheet(
                             },
                         )
                         .heightIn(min = 48.dp)
-                        .padding(vertical = 10.dp, horizontal = 4.dp),
+                        .padding(vertical = 10.dp, horizontal = if (sourceRow) 14.dp else 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (sourceRow) 8.dp else 0.dp),
                 ) {
                     val longDetail = option.detail.length > 24 || (option.releaseText != null && option.detail.isNotEmpty())
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(if (sourceRow) 4.dp else 0.dp)) {
                         Text(
                             text = option.label,
                             modifier = option.spokenLabel?.let { spoken ->
@@ -3003,17 +3062,17 @@ private fun ControlSelectionSheet(
                                 else -> Color.White.copy(alpha = 0.65f)
                             },
                             fontWeight = when {
-                                option.selected || option.isHeader || option.isFailure -> FontWeight.SemiBold
+                                sourceRow || option.selected || option.isHeader || option.isFailure -> FontWeight.SemiBold
                                 else -> FontWeight.Normal
                             },
-                            fontSize = if (option.isHeader) 13.sp else 15.sp,
+                            fontSize = if (sourceRow && isTvPlayer) 17.sp else if (option.isHeader) 13.sp else 15.sp,
                         )
                         if (longDetail) {
                             Text(
                                 text = option.detail,
                                 style = labelStyle,
                                 color = detailInk,
-                                fontSize = 12.sp,
+                                fontSize = if (sourceRow && isTvPlayer) 14.sp else 12.sp,
                                 maxLines = if (option.releaseText == null) 2 else Int.MAX_VALUE,
                             )
                         }
@@ -3025,7 +3084,7 @@ private fun ControlSelectionSheet(
                             Text(
                                 text = release, style = labelStyle, color = detailInk,
                                 fontSize = if (isTvPlayer) 15.sp else 13.sp,
-                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
@@ -3055,10 +3114,10 @@ private fun ControlSelectionSheet(
                         optionRow(options.size + index, episodeMenu.option(choice))
                     }
                 }
-            } else if (styledSources) {
+            } else if (sourceScroll != null) {
                 // Only mounted entries read their optional badges. Each pick still owns its
                 // original source directly, including before another row has ever been composed.
-                LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false),
+                LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = sourceScroll,
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     itemsIndexed(options) { index, option -> optionRow(index, option) }
                 }
@@ -3112,7 +3171,6 @@ private fun VolumeSheet(
     // Unlike a phone touch target, a TV remote needs an explicit entry point when the overlay appears.
     // Start on the labeled mute control rather than relying on focus search to discover the slider.
     val muteFocus = remember { FocusRequester() }
-    BackHandler { onDismiss() }
     LaunchedEffect(isTvPlayer) {
         if (isTvPlayer) {
             withFrameNanos { }
@@ -3671,8 +3729,7 @@ private fun tvHeaderControlModifier(
     right: FocusRequester? = null,
     down: FocusRequester,
 ): Modifier = if (!isTvPlayer) {
-    // Phone calls historically carried this requester (without requesting it). Keep that no-op topology
-    // intact so the TV focus map is a strictly TV-only behavior change.
+    // A keyboard can return to its button on a touch device without adopting TV directional edges.
     Modifier.focusRequester(requester)
 } else {
     Modifier

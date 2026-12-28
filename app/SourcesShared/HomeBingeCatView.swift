@@ -107,6 +107,11 @@ struct HomeBingeCatView: View {
                     .padding(Theme.Space.md).vortxSettingsCard()
                 }
                 .buttonStyle(RowFocusStyle())
+                .posterTitleMenu(type: item.type, id: item.id, title: item.name)
+                .posterTrailerWhile { [selection] in
+                    owner == store.owner && self.selection == selection
+                        && items.contains { $0.catalogIdentity == item.catalogIdentity }
+                }
             }
         }
     }

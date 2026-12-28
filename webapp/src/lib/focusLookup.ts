@@ -54,7 +54,7 @@ function measure(name: string, start: number) {
 /** One visible movie, one public metadata read. A stream manifest alone does not prove that
  *  asking for links is side-effect free. Those requests always wait for the viewer to open Detail. */
 export function bindFocusLookup(installed: () => Addon[]) {
-  type Interest = { card: HTMLElement; open?: HTMLElement; keyboard: boolean; activated: boolean; stop: () => void; scroll: () => void;
+  type Interest = { card: HTMLElement; keyboard: boolean; activated: boolean; stop: () => void; scroll: () => void;
     take: (route: Route) => FocusedMovie | undefined };
   let interest: Interest | undefined;
   let taking: FocusedMovie | undefined;
@@ -66,16 +66,15 @@ export function bindFocusLookup(installed: () => Addon[]) {
   const retire = () => { interest?.stop(); interest = undefined; };
   const invalidate = () => { retire(); taking?.cancel(); taking = undefined; };
   const retireSurface = () => { mounted = false; invalidate(); };
-  const inMenu = (event: Event) => !!interest?.open?.contains(event.target as Node);
   const poster = (target: EventTarget | null) => target instanceof HTMLElement ? target.closest<HTMLElement>("a.poster") : null;
 
-  function pause(card: HTMLElement, keyboard: boolean, open?: HTMLElement) {
+  function pause(card: HTMLElement, keyboard: boolean) {
     retire();
     const route = parseRoute();
     if (!["home", "discover", "search", "library"].includes(route.name) || (route.name === "search" && route.bingecat)) return;
     const href = card.getAttribute("href");
     const id = /^#\/detail\/movie\/(tt(?!0+$)[0-9]{1,10})$/.exec(href ?? "")?.[1];
-    if (!mounted || !id || card.closest("[data-local-history]") || !card.hasAttribute("data-focus-movie") || !card.closest("main") ||
+    if (!mounted || !id || document.getElementById("card-menu") || card.closest("[data-local-history]") || !card.hasAttribute("data-focus-movie") || !card.closest("main") ||
         !sourcePreferences().lookUpOnFocus || !available() || !allowsFocusMetadata() || !posterCurrent(card)) return;
     const list = installed();
     const first = list.find(addon => supportsResource(addon, "meta", "movie", id));
@@ -110,7 +109,7 @@ export function bindFocusLookup(installed: () => Addon[]) {
       locales === JSON.stringify(navigator.languages) && admitted() && checks() && order.current() && !!order.backups?.current();
     const fresh = () => [performance.now() - issued, Date.now() - wall].every(age => age >= 0 && age < LIFETIME);
     const here = () => interest === item && available() && card.isConnected && posterCurrent(card) && card.getAttribute("href") === href &&
-      visible(open && !item.activated ? open : card) &&
+      !document.getElementById("card-menu") && visible(card) &&
       (!keyboard || document.activeElement === card) && (!battery || battery.charging || battery.level > 0.2);
     const current = () => valid() && (adopted || (fresh() && here() && (location.hash === source || item.activated)));
     const remove = () => {
@@ -128,7 +127,7 @@ export function bindFocusLookup(installed: () => Addon[]) {
         timer = schedule();
       } else if (!keyboard || !visible(card)) retire();
     };
-    const item: Interest = { card, open, keyboard, activated: false, stop, scroll, take(route) {
+    const item: Interest = { card, keyboard, activated: false, stop, scroll, take(route) {
       if (!title || !item.activated || route.name !== "detail" || route.type !== "movie" || route.id !== id ||
           href !== location.hash || !current()) return;
       adopted = true;
@@ -157,7 +156,7 @@ export function bindFocusLookup(installed: () => Addon[]) {
         observer = new IntersectionObserver(entries => {
           if (interest === item && entries.some(e => !e.isIntersecting || e.intersectionRatio < 0.5)) retire();
         }, { threshold: 0.5 });
-        observer.observe(open ?? card);
+        observer.observe(card);
       }
       title = fetchMeta([first], "movie", id, { current, owner, signal: controller.signal, focused: true }).then(meta => {
         if (!current()) meta = null;
@@ -183,8 +182,14 @@ export function bindFocusLookup(installed: () => Addon[]) {
     // Include synchronous TV focus and browser Tab navigation, never automatic seating on a later paint.
     if (arrow || enter) setTimeout(() => { arrow = enter = false; }, 0);
   });
+  // A TV card waits for OK release to distinguish a tap from a held context menu.
+  listen(document, "keyup", event => {
+    if (event.isTrusted && (event as KeyboardEvent).key === "Enter") {
+      enter = true;
+      setTimeout(() => { enter = false; }, 0);
+    }
+  });
   listen(document, "focusin", event => {
-    if (inMenu(event)) return;
     const card = poster(event.target);
     if (card !== interest?.card && !interest?.activated) retire();
     if (arrow && card) pause(card, true);
@@ -195,7 +200,7 @@ export function bindFocusLookup(installed: () => Addon[]) {
   });
   listen(document, "pointermove", event => {
     const move = event as PointerEvent;
-    if (!move.isTrusted || move.pointerType !== "mouse" || move.buttons || inMenu(event)) return;
+    if (!move.isTrusted || move.pointerType !== "mouse" || move.buttons) return;
     const card = poster(event.target);
     if (card === pointed) return;
     pointed = card;
@@ -211,15 +216,12 @@ export function bindFocusLookup(installed: () => Addon[]) {
   listen(document, "click", event => {
     const click = event as MouseEvent;
     if (!interest) return;
-    if ((interest.open ? !inMenu(event) : poster(click.target) !== interest.card) || (!click.isTrusted && !enter) ||
+    if (poster(click.target) !== interest.card || (!click.isTrusted && !enter) ||
         click.ctrlKey || click.altKey || click.metaKey || click.shiftKey || click.button > 0) retire();
     else interest.activated = true;
   });
   listen(document, "scroll", () => interest?.scroll());
-  listen(document, "touchstart", event => {
-    if (!inMenu(event) || (event as TouchEvent).touches.length !== 1) retire();
-  });
-  for (const name of ["visibilitychange", "pointercancel", "touchcancel", "touchmove", "contextmenu", "wheel"]) listen(document, name, retire);
+  for (const name of ["touchstart", "visibilitychange", "pointercancel", "touchcancel", "touchmove", "contextmenu", "wheel"]) listen(document, name, retire);
   for (const name of ["offline", "blur", "pagehide"]) listen(window, name, retire);
   for (const name of ["vortx:profile-changed", "vortx:addons-changed"]) listen(window, name, retireSurface);
   listen(window, "vortx:source-checks-changed", invalidate);
@@ -229,7 +231,6 @@ export function bindFocusLookup(installed: () => Addon[]) {
   });
   listen((navigator as Device).connection, "change", retire);
   return {
-    hold(card: HTMLElement, open: HTMLElement) { pause(card, false, open); },
     take(route: Route) {
       mounted = true;
       const offer = interest?.take(route);

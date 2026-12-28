@@ -80,6 +80,7 @@ enum TopShelfSnapshotWriter {
     /// The parts of the last publication that had titles, so a wide commit or a return to the foreground can
     /// write them again with the wide files on disk now, without selecting anything.
     @MainActor private static var lastComposition: ShelfParts?
+    @MainActor private static var lastSpotlightDay: Int?
     @MainActor private static var selectedIntent: HomeContinueWatchingSelection.Intent?
     @MainActor private static var lastEmptyIntent: HomeContinueWatchingSelection.Intent?
     @MainActor private static var lastPublicationID: TopShelfSnapshot.PublicationID?
@@ -209,14 +210,14 @@ enum TopShelfSnapshotWriter {
         pinnedProfileVisibleKeyPrefix + profileID.uuidString
     }
     /// The recommended titles this app last put in the snapshot, as `type/id` entries, at most
-    /// `TopShelfSnapshot.maxRecommended`. Device-local. A trailer link is honoured only for a title on it, because
+    /// `TopShelfSnapshot.maxSpotlightPool`. Device-local. A trailer link is honoured only for a title on it, because
     /// any app on the device can call the scheme.
     static let trailerLedgerKey = "vortx.topShelf.trailerLedger"
 
     /// Whether `type` and `id` name a title this app itself last published as recommended.
     static func isPublishedRecommendation(type: String, id: String) -> Bool {
         let ledger = UserDefaults.standard.stringArray(forKey: trailerLedgerKey) ?? []
-        return ledger.prefix(TopShelfSnapshot.maxRecommended).contains(trailerLedgerEntry(type: type, id: id))
+        return ledger.prefix(TopShelfSnapshot.maxSpotlightPool).contains(trailerLedgerEntry(type: type, id: id))
     }
 
     /// One entry of the published list. A type is "movie" or "series" and holds no slash, so an entry names one title.
@@ -613,6 +614,10 @@ enum TopShelfSnapshotWriter {
     @MainActor
     static func sceneDidBecomeActive() {
         guard let parts = lastComposition, ownsComposition(parts) else { return }
+        if lastSpotlightDay != currentSpotlightDay {
+            queueFreshPublication()
+            return
+        }
         composeAndPublish(parts, ignoreCooldown: true)
     }
 
@@ -910,6 +915,7 @@ enum TopShelfSnapshotWriter {
                                continueWatchingIsLocal: isLocal, profileID: profiles.activeID, gate: gate,
                                catalogAccess: picked.source == .catalogs ? catalogAccess : nil)
         lastComposition = parts
+        lastSpotlightDay = currentSpotlightDay
         wideFolderOwner = owner
         composeAndPublish(parts, ignoreCooldown: false, feedbackOnly: feedbackOnly)
     }
@@ -1026,7 +1032,13 @@ enum TopShelfSnapshotWriter {
         return TopShelfPlan.select(forYou: lists.forYou, catalogs: lists.catalogs, scope: gate.recommendations,
                                    forYouAllowed: forYouAllowed, catalogsAllowed: !rails.isHidden(.addonCatalogs),
                                    excluding: continueWatching, watchedIDs: WatchedIndex.shared.ids,
-                                   currentYear: currentYear())
+                                   currentYear: currentYear(), spotlightDay: currentSpotlightDay)
+    }
+
+    @MainActor
+    private static var currentSpotlightDay: Int? {
+        guard requestedLayout == .spotlight && remoteSpotlightOn else { return nil }
+        return Calendar.autoupdatingCurrent.ordinality(of: .day, in: .era, for: Date())
     }
 
     /// The retained copy, read from its file the first time it is needed in this launch.
@@ -1051,6 +1063,13 @@ enum TopShelfSnapshotWriter {
         let rows = core.builtInCatalogRows().filter {
             !hidden.contains($0.id) && layout.admitsCatalogue($0.id)
                 && layout.genres[HomeCatalogueLayout.catalogue($0.id)] == nil
+        }
+        if currentSpotlightDay != nil {
+            let discovery = ["|movie|year", "|series|year", "|movie|top", "|series|top"]
+                .compactMap { suffix in rows.first { $0.id.hasSuffix(suffix) } }
+                .map { $0.items.prefix(50).map(catalogCandidate) }
+            let mixed = TopShelfPlan.roundRobin(discovery)
+            if !mixed.isEmpty { return .answered(mixed) }
         }
         let films = rows.first { (row: CoreBoardRow) -> Bool in row.type == "movie" }?.items ?? []
         let series = rows.first { (row: CoreBoardRow) -> Bool in row.type == "series" }?.items ?? []
@@ -1184,7 +1203,7 @@ enum TopShelfSnapshotWriter {
     private static func wideSlots(continueWatching: [TopShelfSnapshot.Item], recommended: [TopShelfSnapshot.Item],
                                   scope: TopShelfPlan.RecommendationScope, source: TopShelfPlan.RecommendationSource?,
                                   candidates: [TopShelfPlan.RecommendationCandidate]) -> [TopShelfPlan.WideSlot] {
-        TopShelfSnapshot.spotlightOrder(continueWatching: continueWatching, recommended: recommended)
+        TopShelfSnapshot.preparationOrder(continueWatching: continueWatching, recommended: recommended)
             .map { (entry: TopShelfSnapshot.SpotlightEntry) -> TopShelfPlan.WideSlot in
                 let item = entry.item
                 let addresses: [String]
@@ -1201,7 +1220,7 @@ enum TopShelfSnapshotWriter {
                     }
                     addresses = personalWide(item, source: source, candidate: candidate)
                 }
-                return TopShelfPlan.WideSlot(id: item.id, type: item.type, kind: entry.kind, candidates: addresses)
+                return TopShelfPlan.WideSlot(id: item.id, type: item.type, kind: entry.kind, candidates: addresses, title: item.title)
             }
     }
 
@@ -1247,8 +1266,16 @@ enum TopShelfSnapshotWriter {
         guard let container = TopShelfSnapshot.containerURL else { return [] }
         let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
         return Set(slots.flatMap { (slot: TopShelfPlan.WideSlot) -> [URL] in
-            slot.candidates.compactMap { (address: String) -> URL? in
-                TopShelfSnapshot.preferredWideFile(for: address, in: directory, present: isStoredWideFile)
+            slot.candidates.flatMap { (address: String) -> [URL] in
+                guard let best = TopShelfSnapshot.preferredWideFile(for: address, in: directory, title: slot.title,
+                                                                     present: isStoredWideFile) else { return [] }
+                // Keep the clean source for a later logo upgrade, never composite over our wordmark.
+                if let key = TopShelfSnapshot.titleVariant(for: address, title: slot.title),
+                   best == TopShelfSnapshot.wideArtworkURL(for: key, in: directory),
+                   let plain = TopShelfSnapshot.wideArtworkURL(for: address, in: directory), isStoredWideFile(plain) {
+                    return [best, plain]
+                }
+                return [best]
             }
         })
     }
@@ -1284,7 +1311,8 @@ enum TopShelfSnapshotWriter {
     /// The address of a slot's stored wide file, when one of its addresses has one on disk now.
     private static func storedWide(for slot: TopShelfPlan.WideSlot, in directory: URL) -> String? {
         for address in slot.candidates {
-            if let file = TopShelfSnapshot.preferredWideFile(for: address, in: directory, present: isStoredWideFile) {
+            if let file = TopShelfSnapshot.preferredWideFile(for: address, in: directory, title: slot.title,
+                                                               present: isStoredWideFile) {
                 return file.absoluteString
             }
         }
@@ -1293,7 +1321,7 @@ enum TopShelfSnapshotWriter {
 
     /// Whether `file` is a regular file now. A link in its place is not one.
     private static func isStoredWideFile(_ file: URL) -> Bool {
-        (try? FileManager.default.attributesOfItem(atPath: file.path))?[.type] as? FileAttributeType == .typeRegular
+        TopShelfSnapshot.hasWideArtworkBytes(file)
     }
 
     /// The wide folder of `container`, made a real folder when it is missing. Anything else found in its place,
@@ -1473,6 +1501,20 @@ enum TopShelfSnapshotWriter {
 
     /// Whether `address` was refused less than `failedWideLifetime` ago.
     @MainActor
+    private static func decorationSource(_ address: String, logo: String?, generation: UInt64,
+                                         profileID: UUID?, slots: [TopShelfPlan.WideSlot]) -> URL? {
+        guard ownsWide(generation: generation, profileID: profileID, slots: slots),
+              let container = TopShelfSnapshot.containerURL else { return nil }
+        let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        if let logo, let url = TopShelfSnapshot.wideArtworkURL(for: logo, in: directory), isStoredWideFile(url) {
+            return nil
+        }
+        guard let plain = TopShelfSnapshot.wideArtworkURL(for: address, in: directory),
+              isStoredWideFile(plain) else { return nil }
+        return plain
+    }
+
+    @MainActor
     private static func isFailedWide(_ address: String) -> Bool {
         guard let failedAt = failedWideAddresses[address] else { return false }
         let age = Date().timeIntervalSince(failedAt)
@@ -1505,7 +1547,8 @@ enum TopShelfSnapshotWriter {
     /// removed, however the fetch ends, so no other task of this process fetches it into the same file meanwhile.
     /// A pass that finds it held waits for the other task's file within its time; the prefetch gives way.
     private static func wideStep(_ address: String, slots: [TopShelfPlan.WideSlot]?, profileID: UUID?,
-                                 generation: UInt64, seconds: TimeInterval, pixelWidth: Int) async -> WideStep {
+                                 generation: UInt64, seconds: TimeInterval, pixelWidth: Int,
+                                 titleJob: (source: URL, title: String)? = nil) async -> WideStep {
         let started = ProcessInfo.processInfo.systemUptime
         let claim = await claimWhenFree(address, slots: slots, profileID: profileID, generation: generation,
                                         seconds: seconds)
@@ -1520,7 +1563,7 @@ enum TopShelfSnapshotWriter {
         }
         let remaining = seconds - (ProcessInfo.processInfo.systemUptime - started)
         let step = await fetchAndCommit(address, into: temporary, slots: slots, profileID: profileID,
-                                        generation: generation, seconds: remaining, pixelWidth: pixelWidth)
+                                        generation: generation, seconds: remaining, pixelWidth: pixelWidth, titleJob: titleJob)
         await MainActor.run { () -> Void in releaseWideFetch(address) }
         return step
     }
@@ -1549,8 +1592,9 @@ enum TopShelfSnapshotWriter {
     /// a refusal is remembered as failed.
     private static func fetchAndCommit(_ address: String, into temporary: URL, slots: [TopShelfPlan.WideSlot]?,
                                        profileID: UUID?, generation: UInt64, seconds: TimeInterval,
-                                       pixelWidth: Int) async -> WideStep {
-        var end = await fetchWithinBudget(address, to: temporary, seconds: seconds, pixelWidth: pixelWidth)
+                                       pixelWidth: Int, titleJob: (source: URL, title: String)?) async -> WideStep {
+        var end = await fetchWithinBudget(address, to: temporary, seconds: seconds, pixelWidth: pixelWidth,
+                                          titleJob: titleJob)
         var owned = true
         if end == .accepted {
             let committed: WideCommit = await MainActor.run { () -> WideCommit in
@@ -1588,6 +1632,7 @@ enum TopShelfSnapshotWriter {
         for slot in slots {
             if !owned || budgetUsed { break }
             var ends: [TopShelfPlan.WideFetchEnd] = []
+            var titlePending = false
             for address in slot.candidates {
                 if Task.isCancelled { owned = false; break }
                 let remaining = widePassBudget - (ProcessInfo.processInfo.systemUptime - started)
@@ -1598,14 +1643,41 @@ enum TopShelfSnapshotWriter {
                 case .skipped: continue
                 case let .ended(end):
                     ends.append(end)
-                    if end == .accepted, let key = TopShelfSnapshot.logoVariant(for: address) {
-                        decorations.append((outcomes.count, key))
+                    if end == .accepted {
+                        let logo = TopShelfSnapshot.logoVariant(for: address)
+                        if let source = await decorationSource(address, logo: logo, generation: generation,
+                                                               profileID: profileID, slots: slots) {
+                            if let logo { decorations.append((outcomes.count, logo)) }
+                            let available = widePassBudget - (ProcessInfo.processInfo.systemUptime - started)
+                            if let title = slot.title, let key = TopShelfSnapshot.titleVariant(for: address, title: title) {
+                                if available <= 0 {
+                                    titlePending = true
+                                } else {
+                                    let step = await wideStep(key, slots: slots, profileID: profileID, generation: generation,
+                                                              seconds: min(1, available), pixelWidth: pixelWidth,
+                                                              titleJob: (source, title))
+                                    switch step {
+                                    case .lost: owned = false
+                                    case .skipped: break
+                                    case let .ended(end): titlePending = TopShelfPlan.wideOutcome([end]) == .undecided
+                                    }
+                                }
+                            }
+                        }
                     }
                     if end == .budgetEnded { budgetUsed = true }
                 }
                 if !owned || budgetUsed || ends.last == .accepted { break }
             }
-            outcomes.append(ends.isEmpty && (!owned || budgetUsed) ? .undecided : TopShelfPlan.wideOutcome(ends))
+            outcomes.append(titlePending || (ends.isEmpty && (!owned || budgetUsed))
+                            ? .undecided : TopShelfPlan.wideOutcome(ends))
+            if owned, outcomes.count == 3, slots.count > 3, !Task.isCancelled {
+                await MainActor.run { () -> Void in
+                    guard ownsWide(generation: generation, profileID: profileID, slots: slots),
+                          let parts = lastComposition, parts.slots == slots, ownsComposition(parts) else { return }
+                    composeAndPublish(parts, ignoreCooldown: false)
+                }
+            }
         }
         // Publish usable art first. Logo work can only replace it with a separate, validated image.
         // Both phases share the same pass, profile fence, exclusive claims and total time budget.
@@ -1624,7 +1696,8 @@ enum TopShelfSnapshotWriter {
                 case .lost: owned = false
                 case .skipped: break
                 case let .ended(end):
-                    if TopShelfPlan.wideOutcome([end]) == .undecided { outcomes[job.slot] = .undecided }
+                    if end == .accepted { outcomes[job.slot] = .stored }
+                    else if TopShelfPlan.wideOutcome([end]) == .undecided { outcomes[job.slot] = .undecided }
                 }
                 if !owned { break }
             }
@@ -1641,13 +1714,18 @@ enum TopShelfSnapshotWriter {
     /// `budgetEnded` when the time ran out first and `cancelled` when the task itself was cancelled; otherwise as
     /// the fetch ended.
     private static func fetchWithinBudget(_ address: String, to temporary: URL, seconds: TimeInterval,
-                                          pixelWidth: Int) async -> TopShelfPlan.WideFetchEnd {
+                                          pixelWidth: Int, titleJob: (source: URL, title: String)?)
+        async -> TopShelfPlan.WideFetchEnd {
         let limit = UInt64(min(max(seconds, 0), widePassBudget) * 1_000_000_000)
         let first = await withTaskGroup(of: TopShelfPlan.WideFetchEnd?.self,
                                         returning: TopShelfPlan.WideFetchEnd?.self) {
             (group: inout TaskGroup<TopShelfPlan.WideFetchEnd?>) async -> TopShelfPlan.WideFetchEnd? in
             group.addTask { () async -> TopShelfPlan.WideFetchEnd? in
-                await TopShelfWideArtFetcher.fetch(address, to: temporary, maxPixelWidth: pixelWidth)
+                if let titleJob {
+                    return await TopShelfWideArtFetcher.renderTitle(titleJob.title, over: titleJob.source, to: temporary,
+                                                                     maxPixelWidth: pixelWidth)
+                }
+                return await TopShelfWideArtFetcher.fetch(address, to: temporary, maxPixelWidth: pixelWidth)
             }
             group.addTask { () async -> TopShelfPlan.WideFetchEnd? in
                 try? await Task.sleep(nanoseconds: limit)
@@ -1936,14 +2014,14 @@ enum TopShelfSnapshotWriter {
 
     /// Records the recommended titles of a publication once the snapshot holds them, the content written or
     /// unchanged, as the write reports them: an overflow that dropped the recommended part records none. An empty
-    /// recommended part clears the list whatever the write did, because a shorter list can only refuse more links. Keeps at most `TopShelfSnapshot.maxRecommended` entries and writes only when the list
+    /// recommended part clears the list whatever the write did, because a shorter list can only refuse more links. Keeps at most `TopShelfSnapshot.maxSpotlightPool` entries and writes only when the list
     /// changed, so an unchanged publication writes nothing to the settings.
     @MainActor
     private static func recordTrailerLedger(_ recommended: [TopShelfSnapshot.Item],
                                             after result: TopShelfSnapshot.WriteResult) {
         guard recommended.isEmpty || result == .written || result == .unchanged else { return }
         var ledger: [String] = []
-        for item in recommended where ledger.count < TopShelfSnapshot.maxRecommended {
+        for item in recommended where ledger.count < TopShelfSnapshot.maxSpotlightPool {
             let entry = trailerLedgerEntry(type: item.type, id: item.id)
             if !ledger.contains(entry) { ledger.append(entry) }
         }

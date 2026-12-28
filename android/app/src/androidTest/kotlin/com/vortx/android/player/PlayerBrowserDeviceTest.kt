@@ -1,5 +1,6 @@
 package com.vortx.android.player
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -17,6 +18,7 @@ import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.theme.LocalReducedMotion
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.*
 import org.junit.Rule
@@ -50,15 +52,19 @@ class PlayerBrowserDeviceTest {
         extras: PlayerBrowseTitles = titles,
         episodes: PlayerBrowseIndex = index,
         order: PlayerSavedOrder? = null,
+        landscape: Boolean = false,
+        reducedMotion: Boolean = false,
     ) {
         val detail = if (movie) show.copy(type = MediaType.MOVIE, videos = emptyList()) else show
         var showing by mutableStateOf(true)
         compose.setContent {
-            if (showing) PlayerBrowseDrawer(
-                detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else episodes, extras, emptyMap(),
-                null, true, tv, Color.Yellow, { admitted }, { played = it.id }, { opened = it.id },
-                { closing = true; showing = false }, order,
-            )
+            CompositionLocalProvider(LocalReducedMotion provides reducedMotion) {
+                if (showing) PlayerBrowseDrawer(
+                    detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else episodes, extras, emptyMap(),
+                    null, true, tv, Color.Yellow, { admitted }, { played = it.id }, { opened = it.id },
+                    { closing = true; showing = false }, order, landscape = landscape,
+                )
+            }
         }
         compose.waitForIdle()
     }
@@ -252,6 +258,56 @@ class PlayerBrowserDeviceTest {
         compose.runOnIdle { assertNull(opened); assertFalse(closing) }
         press(Key.DirectionCenter)
         compose.runOnIdle { assertEquals(second.id, opened) }
+    }
+
+    @Test fun widePreferenceAppliesToBothMovieRowsEvenWithoutArtwork() {
+        val collection = CollectionClient.MovieCollection(1, "Two movies", listOf(first, second), first.id)
+        mount(tv = true, movie = true, extras = titles.copy(collection = collection), landscape = true)
+        val part = compose.onNodeWithText(second.name).getUnclippedBoundsInRoot()
+        assertTrue(part.right - part.left > part.bottom - part.top)
+        press(Key.DirectionDown)
+        val card = compose.onNodeWithText(similar.name).getUnclippedBoundsInRoot()
+        assertTrue(card.right - card.left > card.bottom - card.top)
+        assertNull(opened)
+    }
+
+    @Test fun selectingTheAnchoredSeasonStillRevealsTheEpisodeRow() {
+        mount()
+        compose.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("Episodes"))).performScrollToIndex(1)
+        compose.onNodeWithText("Season 2").performClick()
+        compose.onNodeWithText("Episodes").assertIsDisplayed()
+        compose.onNodeWithText("S2 E1").assertIsDisplayed()
+        compose.onNodeWithText("Preview 11 has five words…").assertDoesNotExist()
+        compose.runOnIdle { assertNull(played) }
+    }
+
+    @Test fun aRevokedOwnerCannotPlayDuringTheExitTransition() {
+        mount(tv = true)
+        compose.mainClock.autoAdvance = false
+        press(Key.DirectionCenter)
+        compose.mainClock.advanceTimeBy(48L)
+        compose.runOnIdle { assertNull(played); admitted = false }
+        compose.mainClock.advanceTimeBy(400L)
+        compose.runOnIdle { assertTrue(closing); assertNull(played) }
+    }
+
+    @Test fun closeFinishesAfterTheExitAndDoesNotAcceptAnotherSelection() {
+        mount(tv = true)
+        compose.mainClock.autoAdvance = false
+        press(Key.DirectionUp)
+        compose.mainClock.advanceTimeBy(48L)
+        assertFalse(closing)
+        press(Key.DirectionCenter)
+        compose.mainClock.advanceTimeBy(400L)
+        compose.runOnIdle { assertTrue(closing); assertNull(played) }
+    }
+
+    @Test fun reducedMotionDismissalNeedsNoAnimationFrames() {
+        mount(tv = true, reducedMotion = true)
+        compose.mainClock.autoAdvance = false
+        press(Key.DirectionUp)
+        compose.mainClock.advanceTimeByFrame()
+        compose.runOnIdle { assertTrue(closing) }
     }
 
     @Test fun standaloneFilmHasOnlySimilarTitles() {

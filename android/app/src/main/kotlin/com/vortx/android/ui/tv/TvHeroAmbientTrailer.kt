@@ -2,7 +2,13 @@ package com.vortx.android.ui.tv
 
 import android.content.Context
 import android.graphics.Color as AndroidColor
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
+import android.widget.PopupWindow
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -46,8 +52,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.player.isOrdinaryDash
 import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.TrailerCoordinator
-import com.vortx.android.trailer.ambientTrailerVolume
-import com.vortx.android.trailer.audibleTrailer
+import com.vortx.android.trailer.previewVolume
 import com.vortx.android.trailer.observeTrailerIdle
 import com.vortx.android.trailer.autoplayTrailerId
 import com.vortx.android.ui.theme.VortXTheme
@@ -59,27 +64,29 @@ import kotlinx.coroutines.ensureActive
 internal class HeroTrailerChrome {
     var playing by mutableStateOf(false)
     var idle by mutableStateOf(false)
+    var expanded by mutableStateOf(false)
 }
 
 /** Keep animation frame reads on the layer. A wake or interruption restores contrast at once. */
 @Composable
 internal fun Modifier.trailerOverlay(chrome: HeroTrailerChrome): Modifier {
     if (!chrome.playing) return this
-    val idle = chrome.idle
+    val idle = chrome.expanded
     val opacity = animateFloatAsState(
-        targetValue = if (idle) 0.55f else 1f,
+        targetValue = if (idle) 0f else 1f,
         animationSpec = if (idle) tween(400) else snap(),
         label = "trailerOverlay",
     )
     return graphicsLayer { alpha = opacity.value }
 }
 
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-private fun TrailerIdleMonitor(chrome: HeroTrailerChrome) {
+private fun TrailerIdleMonitor(chrome: HeroTrailerChrome, player: ExoPlayer, inline: PlayerView) {
     val activity = LocalActivity.current ?: return
-    val input = when (activity) {
-        is MainActivity -> activity.previewInput
-        is TvActivity -> activity.previewInput
+    val (input, keys) = when (activity) {
+        is MainActivity -> activity.previewInput to activity.previewWake
+        is TvActivity -> activity.previewInput to activity.previewWake
         else -> return
     }
     val manager = remember(activity) { activity.getSystemService(AccessibilityManager::class.java) } ?: return
@@ -90,11 +97,62 @@ private fun TrailerIdleMonitor(chrome: HeroTrailerChrome) {
         enabled = manager.isEnabled
         onDispose { manager.removeAccessibilityStateChangeListener(listener) }
     }
-    if (!enabled) {
-        LaunchedEffect(chrome, input) {
-            observeTrailerIdle(input) { chrome.idle = it }
+    if (enabled) return
+    LaunchedEffect(chrome, input, player) {
+        observeTrailerIdle(input) { chrome.idle = it }
+    }
+    if (!chrome.idle || activity.isFinishing || activity.isDestroyed || !inline.isAttachedToWindow) return
+
+    // A non-focusable window covers the entire shell, including rails and navigation. Transfer the
+    // existing decoder to it so the trailer continues from the same frame with no second request.
+    val wake: () -> Unit = {
+        if (!player.isReleased) player.volume = 0f
+        chrome.idle = false
+        input.tryEmit(Unit)
+    }
+    BackHandler(onBack = wake)
+    DisposableEffect(player, inline, keys) {
+        val full = previewView(activity, fullscreen = true)
+        val window = PopupWindow(full, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, false)
+        window.isClippingEnabled = false
+        window.setTouchInterceptor { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) wake()
+            true
+        }
+        full.setOnGenericMotionListener { _, _ -> wake(); true }
+        full.setOnHoverListener { _, _ -> wake(); true }
+        try {
+            window.showAtLocation(inline, Gravity.FILL, 0, 0)
+        } catch (_: WindowManager.BadTokenException) {
+            wake()
+            return@DisposableEffect onDispose {}
+        }
+        PlayerView.switchTargetView(player, inline, full)
+        keys.wake = wake
+        chrome.expanded = true
+        onDispose {
+            if (keys.wake === wake) keys.wake = null
+            chrome.expanded = false
+            if (!player.isReleased) {
+                player.volume = 0f
+                PlayerView.switchTargetView(player, full, inline)
+            }
+            window.dismiss()
         }
     }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+private fun previewView(context: Context, fullscreen: Boolean) = PlayerView(context).apply {
+    useController = false
+    isFocusable = false
+    isClickable = false
+    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+    importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    resizeMode = if (fullscreen) AspectRatioFrameLayout.RESIZE_MODE_FIT else AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+    val background = if (fullscreen) AndroidColor.BLACK else AndroidColor.TRANSPARENT
+    setShutterBackgroundColor(background)
+    setBackgroundColor(background)
 }
 
 /// The hero owns a lightweight player. Its only audio opt-in is the active viewer's preview
@@ -164,7 +222,10 @@ internal fun TvHeroAmbientTrailer(
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val player = remember(playable.url, lifecycle, chrome) { buildAmbientTrailerPlayer(context, playable) }
+    val inline = remember(player) { previewView(context, fullscreen = false) }
+    var hasAudio by remember(player) { mutableStateOf(false) }
     DisposableEffect(player, lifecycle) {
+        inline.player = player
         // A paused activity may not receive a Compose frame. Stop audio immediately on the event.
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
@@ -184,12 +245,8 @@ internal fun TvHeroAmbientTrailer(
 
             override fun onEvents(player: Player, events: Player.Events) {
                 ended = player.playbackState == Player.STATE_ENDED
-                chrome.playing = audibleTrailer(
-                    showClip && !failed && !ended,
-                    player.isPlaying,
-                    player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO),
-                    player.volume,
-                )
+                hasAudio = player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+                chrome.playing = showClip && !failed && !ended && player.isPlaying
             }
         }
         player.addListener(listener)
@@ -198,16 +255,17 @@ internal fun TvHeroAmbientTrailer(
             chrome.idle = false
             lifecycle.removeObserver(observer)
             player.removeListener(listener)
+            inline.player = null
             player.release()
         }
     }
 
-    if (chrome.playing && !reducedMotion) TrailerIdleMonitor(chrome)
-    LaunchedEffect(player, sound, muted, volume, showClip, failed, ended) {
-        val visible = showClip && !failed && !ended && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-        val output = ambientTrailerVolume(sound, visible, muted, volume)
-        // Silent motion can loop. An audible clip finishes once and returns to artwork.
-        player.repeatMode = if (output > 0f || ended) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ALL
+    if (chrome.playing && !reducedMotion) TrailerIdleMonitor(chrome, player, inline)
+    LaunchedEffect(player, sound, muted, volume, hasAudio, chrome.playing, chrome.idle, chrome.expanded, ended) {
+        val playing = chrome.playing && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        val output = previewVolume(playing, chrome.idle && chrome.expanded, hasAudio, sound, muted, volume)
+        // Once expanded, even a silent clip finishes and gives the billboard back to the viewer.
+        if (chrome.expanded || ended) player.repeatMode = Player.REPEAT_MODE_OFF
         player.setAudioAttributes(AudioAttributes.DEFAULT, output > 0f)
         player.volume = output
     }
@@ -223,23 +281,9 @@ internal fun TvHeroAmbientTrailer(
     )
 
     Box(modifier) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    useController = false
-                    isFocusable = false
-                    isClickable = false
-                    descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                    // Transparent before the first frame so the still backdrop shows through, never a black slab.
-                    setShutterBackgroundColor(AndroidColor.TRANSPARENT)
-                    setBackgroundColor(AndroidColor.TRANSPARENT)
-                    this.player = player
-                }
-            },
-            update = { it.player = player },
-            modifier = Modifier.fillMaxSize().alpha(animatedAlpha),
-        )
+        androidx.compose.runtime.key(inline) {
+            AndroidView(factory = { inline }, modifier = Modifier.fillMaxSize().alpha(animatedAlpha))
+        }
         // A deeper scrim tuned for moving art (a clip has bright motion the still art does not), so the
         // logo / meta / synopsis painted ABOVE this layer stay legible once it fades in. Mirrors the extra
         // top + left scrim Apple's `TVInHeroTrailerView` carries.

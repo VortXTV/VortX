@@ -37,6 +37,8 @@ struct Superseded { var pending = Pending() }
     var currentTime = 2499.0, loadErrorMsg = ""
     var autoRetryTask: Task<Void,Never>?, loadTimeout: Task<Void,Never>?, recoveryDeadline: Task<Void,Never>?
     var completionEvidence = PlaybackCompletionEvidence<Int>()
+    let trailerVideoProgress = TrailerVideoProgress<Int>()
+    var requestedRecoveryPosition: Double?
     var skipTimingPending = false
     var skipTimeline = FixtureTimeline()
     var pendingAdvance: Pending?, supersededAdvance: Superseded?, uncommittedIdentityBlocked = false
@@ -54,7 +56,10 @@ struct Superseded { var pending = Pending() }
         return alternateAvailable
     }
     func presentTerminalLoadFailure() { overlays += 1 }
-    func handleMidPlayFailure(_ message: String, loadToken: Int?, resumeOverride: Double? = nil) { ordinaryMidPlayCalls += 1 }
+    func handleMidPlayFailure(_ message: String, loadToken: Int?, resumeOverride: Double? = nil) {
+        ordinaryMidPlayCalls += 1
+        requestedRecoveryPosition = resumeOverride
+    }
     func handleLoadFailure(_ message: String) { ordinaryStartupCalls += 1 }
 }
 @MainActor final class SharedChrome: ChromeFixture {
@@ -305,8 +310,41 @@ struct Superseded { var pending = Pending() }
         check(!live.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated) && live.overlays == 0,
               "live EOF semantics remain unchanged")
         let trailer = TVChrome(); trailer.isTrailer = true; seed(trailer, position: 2498.579)
-        check(!trailer.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated) && trailer.overlays == 0,
-              "trailer EOF semantics remain unchanged")
+        check(trailer.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated) && trailer.overlays == 1
+                && trailer.hops == 0 && trailer.ordinaryMidPlayCalls == 0 && trailer.resumeSeconds == 2498.579
+                && trailer.loadErrorMsg == "Trailer unavailable.",
+              "TV trailer with an exhausted seek stops once and retains its retry point")
+        let sharedTrailer = SharedChrome(); sharedTrailer.isTrailer = true
+        check(sharedTrailer.handleExhaustedSeekEOFRecovery(timeoutFailure, loadToken: 2)
+                && sharedTrailer.overlays == 1 && sharedTrailer.hops == 0
+                && sharedTrailer.midPlayFailureResume == 2499 && sharedTrailer.loadErrorMsg == "Trailer unavailable.",
+              "shared trailer does not stack a fresh recovery ladder on a timed-out seek")
+        func checkFullTrailer(_ player: ChromeFixture, reject: () -> Bool) {
+            player.isTrailer = true
+            seed(player, position: 60, duration: 97.931)
+            for time in 54...60 {
+                _ = player.trailerVideoProgress.observe(owner: 2, seconds: Double(time),
+                    drawables: UInt64(min(time, 55)), uptime: Double(time), active: true)
+            }
+            check(reject() && reject() && player.ordinaryMidPlayCalls == 1
+                    && player.requestedRecoveryPosition == 55 && player.hops == 0 && player.overlays == 0,
+                  "a 60/98 trailer EOF after frozen video resumes once from the last picture")
+            player.coordinator.player?.activeLoadToken = 3
+            seed(player, position: 97.5, duration: 97.931, owner: 3)
+            check(!reject() && player.ordinaryMidPlayCalls == 1, "the recovered trailer can finish normally")
+        }
+        let fullTV = TVChrome()
+        checkFullTrailer(fullTV) { fullTV.rejectPrematureEOFIfNeeded(loadToken: fullTV.coordinator.player!.activeLoadToken!) }
+        let fullShared = SharedChrome()
+        checkFullTrailer(fullShared) { fullShared.rejectPrematureEOFIfNeeded(loadToken: fullShared.coordinator.player!.activeLoadToken!) }
+        let emptyTrailer = TVChrome()
+        emptyTrailer.isTrailer = true
+        emptyTrailer.hasStartedPlaying = false
+        emptyTrailer.completionEvidence.begin(owner: 2, mountGeneration: 0)
+        emptyTrailer.completionEvidence.recordDuration(150, owner: 2)
+        check(emptyTrailer.rejectPrematureEOFIfNeeded(loadToken: 2) && emptyTrailer.ordinaryStartupCalls == 1
+                && emptyTrailer.ordinaryMidPlayCalls == 0,
+              "known-duration trailer with no frame takes the startup path instead of exiting")
         let unknown = SharedChrome(); seed(unknown, position: 2498.579, duration: nil)
         check(!unknown.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: nil) && unknown.overlays == 0,
               "genuinely unknown-duration source has no finite receipt and keeps EOF semantics")

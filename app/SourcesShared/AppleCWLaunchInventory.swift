@@ -10,10 +10,18 @@ extension CoreBridge {
                                deadline: ContinuousClock.Instant = .now + .milliseconds(1_500),
                                isCurrent: @MainActor () -> Bool,
                                sourceReady: @MainActor () -> Bool = { true }) async -> [CoreVideo]? {
-        guard !Task.isCancelled, isCurrent() else { return nil }
-        func ready() -> Bool {
+        guard await awaitCWPublication(deadline: deadline, isCurrent: isCurrent, ready: {
             metaDetails?.appleCWLaunchEpisodes(for: titleID).isEmpty == false && sourceReady()
-        }
+        }) else { return nil }
+        return metaDetails?.appleCWLaunchEpisodes(for: titleID) ?? []
+    }
+
+    /// A waiter owns its subscriptions only. The caller must revalidate the exact committed
+    /// frame on return because a permitted timeout can still have incomplete results.
+    @MainActor
+    func awaitCWPublication(deadline: ContinuousClock.Instant, isCurrent: @MainActor () -> Bool,
+                            ready: @MainActor () -> Bool) async -> Bool {
+        guard !Task.isCancelled, isCurrent() else { return false }
         if !ready(), ContinuousClock.now < deadline {
             let (wakes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
             // Install both observers before checking again. A stream-only publication can
@@ -32,11 +40,10 @@ extension CoreBridge {
             }
             signal.yield(())
             for await _ in wakes {
-                guard !Task.isCancelled, isCurrent() else { return nil }
+                guard !Task.isCancelled, isCurrent() else { return false }
                 if ContinuousClock.now >= deadline || ready() { break }
             }
         }
-        guard !Task.isCancelled, isCurrent() else { return nil }
-        return metaDetails?.appleCWLaunchEpisodes(for: titleID) ?? []
+        return !Task.isCancelled && isCurrent()
     }
 }

@@ -456,6 +456,8 @@ private struct ViewerGuideGrid: View {
     @EnvironmentObject private var theme: ThemeManager
     @AppStorage(LiveGuideDensity.storageKey) private var density: LiveGuideDensity = .standard
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
     @State private var choosingSize = false
     @State private var timeline = LiveGuideTimeline(now: Date(), hours: LiveGuideMetrics.hours)
     @State private var now = Date()
@@ -472,9 +474,11 @@ private struct ViewerGuideGrid: View {
     @State private var preview: Preview?
     private let tick = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
     #if os(iOS)
+    @Environment(\.cinemaCompactBottomInset) private var compactBottomInset
     @Environment(\.horizontalSizeClass) private var widthClass
     private var narrow: Bool { widthClass == .compact }
     #else
+    private var compactBottomInset: CGFloat { 0 }
     private var narrow: Bool { false }
     #endif
 
@@ -560,8 +564,9 @@ private struct ViewerGuideGrid: View {
         return GeometryReader { geometry in
             let trackWidth = max(geometry.size.width - LiveGuideMetrics.channelWidth, 1)
             let pointsPerMinute = trackWidth / (timeline.hours * 60)
+            let marker = timeline.marker(at: now, locale: locale, timeZone: timeZone)
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                ruler(pointsPerMinute: pointsPerMinute)
+                ruler(pointsPerMinute: pointsPerMinute, marker: marker)
                 ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: metrics.rowSpacing) {
                         ForEach(shown, id: \.key) { channel in
@@ -579,7 +584,8 @@ private struct ViewerGuideGrid: View {
                                 }
                         }
                     }
-                    .overlay(alignment: .topLeading) { nowLine(pointsPerMinute: pointsPerMinute) }
+                    .overlay(alignment: .topLeading) { nowLine(pointsPerMinute: pointsPerMinute, marker: marker) }
+                    .padding(.bottom, metrics.bottomInset(compact: compactBottomInset, safeArea: geometry.safeAreaInsets.bottom))
                 }
             }
         }
@@ -877,29 +883,40 @@ private struct ViewerGuideGrid: View {
         return lines.joined(separator: "\n")
     }
 
-    private func ruler(pointsPerMinute: Double) -> some View {
+    private func ruler(pointsPerMinute: Double, marker: LiveGuideTimeline.Marker?) -> some View {
         let step = 30 * pointsPerMinute
         let stride = step < 60 * metrics.textScale ? 2 : 1
         return HStack(spacing: 0) {
-            Color.clear.frame(width: LiveGuideMetrics.channelWidth, height: 1)
+            Group {
+                if let marker {
+                    Text(verbatim: marker.label)
+                        .font(Theme.Typography.label.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.Palette.accent)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .accessibilityLabel(Text("Now"))
+                        .accessibilityValue(Text(verbatim: marker.label))
+                } else {
+                    Color.clear.frame(height: 1).accessibilityHidden(true)
+                }
+            }
+            .frame(width: LiveGuideMetrics.channelWidth, alignment: .leading)
             ForEach(Array(LiveGuidePolicy.marks(timeline.window).enumerated()), id: \.element) { index, mark in
                 if index.isMultiple(of: stride) {
-                    Text(mark.formatted(date: .omitted, time: .shortened))
+                    Text(mark, format: Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, timeZone: timeZone))
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         .lineLimit(1)
                         .frame(width: step * Double(stride), alignment: .leading)
+                        .accessibilityHidden(true)
                 }
             }
         }
-        .accessibilityHidden(true)
     }
 
-    @ViewBuilder private func nowLine(pointsPerMinute: Double) -> some View {
-        let window = timeline.window
-        if window.lowerBound <= now && now < window.upperBound {
+    @ViewBuilder private func nowLine(pointsPerMinute: Double, marker: LiveGuideTimeline.Marker?) -> some View {
+        if let marker {
             Rectangle().fill(Theme.Palette.accent).frame(width: 2)
                 .frame(maxHeight: .infinity)
-                .offset(x: LiveGuideMetrics.channelWidth + now.timeIntervalSince(window.lowerBound) / 60 * pointsPerMinute)
+                .offset(x: LiveGuideMetrics.channelWidth + marker.minutes * pointsPerMinute)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
@@ -938,6 +955,9 @@ struct LiveGuideMetrics {
     static let channelWidth: CGFloat = 156
     private static let tv = false
     #endif
+    func bottomInset(compact: CGFloat, safeArea: CGFloat) -> CGFloat {
+        density.bottomInset(tv: Self.tv, textScale: textScale, compactInset: compact, safeArea: safeArea)
+    }
     var rowHeight: CGFloat { (density.height(tv: Self.tv) * max(1, textScale)).rounded() }
     var rowSpacing: CGFloat { density == .compact ? 4 : (density == .large ? 12 : 8) }
     @MainActor var labelFont: Font { density == .large ? Theme.Typography.body : Theme.Typography.label }

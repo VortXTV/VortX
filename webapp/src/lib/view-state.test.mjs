@@ -104,19 +104,19 @@ test("a newer board load owns reused rail nodes even when the older request comp
   assert.match(body.innerHTML, /new board/); assert.doesNotMatch(body.innerHTML, /old board/);
 });
 
-test("audible playback holds both the rotation timer and a swap already fading", () => {
+test("moving playback holds both the rotation timer and a swap already fading", () => {
   disposeFeatured(); nodes.clear(); const host = node(); nodes.set("featured", host);
   mountFeatured([media("first"), media("second")]);
   const roll = [...intervals.values()][0];
-  host.classList.add("preview-audible"); roll();
+  host.classList.add("preview-playing"); roll();
   assert.equal(timeouts.size, 0);
-  host.classList.remove("preview-audible"); roll();
+  host.classList.remove("preview-playing"); roll();
   const pending = [...timeouts.values()][0];
   assert.equal(host.classList.contains("is-swapping"), true);
-  host.classList.add("preview-audible"); timeouts.clear(); pending();
+  host.classList.add("preview-playing"); timeouts.clear(); pending();
   assert.equal(host.classList.contains("is-swapping"), false);
   assert.match(host.innerHTML, /first/);
-  host.classList.remove("preview-audible"); roll();
+  host.classList.remove("preview-playing"); roll();
   const resumed = [...timeouts.values()][0]; timeouts.clear(); resumed();
   assert.match(host.innerHTML, /second/);
   disposeFeatured();

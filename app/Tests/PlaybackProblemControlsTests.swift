@@ -86,15 +86,25 @@ struct PlaybackMutationTarget {
         precondition(PlaybackProblemRoute(OtherPlayer()) == .unknown)
         print("PASS  known routes categorised, unknown routes remain unknown")
         let recorder = PlaybackProblemSession()
+        for state: PlaybackProblemState in [.starting, .playing, .paused, .seeking, .buffering, .stalled, .recovering] {
+            precondition(!recorder.offersTVShortcut(state: state, controlsHidden: true))
+            precondition(!recorder.offersTVShortcut(state: state, controlsHidden: false))
+        }
+        precondition(recorder.offersTVShortcut(state: .failed, controlsHidden: false))
         var permitted = true
         func reading() -> PlaybackProblemInput<PlaybackInfoOwner>? {
             guard permitted else { return nil }
             return .init(mount: .init(key: 91234567), state: .playing, route: .system, position: 12.5)
         }
         recorder.accept(.start, at: 1700000000, read: reading)
+        precondition(recorder.offersTVShortcut(state: .recovering, controlsHidden: true))
+        precondition(!recorder.offersTVShortcut(state: .starting, controlsHidden: false))
         recorder.accept(.mark, at: 1700000001.125, read: reading)
         precondition(recorder.reviewText(allowed: permitted) == nil)
         recorder.accept(.stop, at: 1700000002, read: reading)
+        precondition(recorder.offersTVShortcut(state: .buffering, controlsHidden: true))
+        precondition(!recorder.offersTVShortcut(state: .playing, controlsHidden: false))
+        print("PASS  Down stays with navigation until a failure or a deliberate recording")
         let lines = recorder.rows.map(\.reviewLine)
         let text = recorder.reviewText(allowed: permitted)
         precondition(text == lines.joined(separator: "\n"))

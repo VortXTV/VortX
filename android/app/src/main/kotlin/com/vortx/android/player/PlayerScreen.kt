@@ -508,9 +508,8 @@ fun PlayerScreen(
         mutableStateOf(com.vortx.android.player.extras.AspectRatioSetting.current(context))
     }
     var speed by remember(playbackSessionKey) { mutableStateOf(1.0f) }
-    val controlSheet = remember(playbackSessionKey) { mutableStateOf(ControlSheet.NONE) }
-    // Whether the "contribute a skip time" editor overlay is open. Reset per playback session.
-    var showSkipEditor by remember(playbackSessionKey) { mutableStateOf(false) }
+    val controlSheet = remember(playbackSessionKey) { PlayerSheetState() }
+    val showSkipEditor = controlSheet.value == ControlSheet.SKIP_EDITOR
     // Subtitle timing (design S1): one machine per playback, driven by the player's timing events through the
     // host. The viewer's own timing is saved per subtitle file and profile; the per-title value of earlier
     // versions is only read, once, when its title's first subtitle is mounted.
@@ -1028,7 +1027,7 @@ fun PlayerScreen(
         if (engine == null) PlayerState(startupEvidence = PlaybackStartupEvidence.AWAITING)
         else engine.state.collectAsStateWithLifecycle().value
     }
-    val problem = rememberPlaybackProblem(engineHolder, originalPlaybackOwner, engine, isTvPlayer,
+    val problem = rememberPlaybackProblem(engineHolder, originalPlaybackOwner, engine, isTvPlayer, controlSheet,
         enabled = !playerExitRequested && !controlsLocked,
         privatePlayback = playable.privateSession != null || currentPlayable.privateSession != null)
     if (engine == null) {
@@ -4056,6 +4055,7 @@ fun PlayerScreen(
             .fillMaxSize()
             .pointerInput(touchGuard) { guardPictureContacts(touchGuard) { gestureHud = null } }
             .focusRequester(rootFocus)
+            .playerSheetBackKeys(controlSheet.page.takeIf { it.sheet != ControlSheet.NONE })
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
                 if (!keyboardOverlayOpen() && !pip.isInPip && problem?.key(native) == true) return@onPreviewKeyEvent true
@@ -4086,6 +4086,8 @@ fun PlayerScreen(
             }
             .onKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                // The active sheet must receive system Back ahead of the hidden-chrome skip pill.
+                if (event.key == Key.Back && controlSheet.value != ControlSheet.NONE) return@onKeyEvent false
                 // Let Android translate raw confirm/back presses even when the chrome is hidden or locked.
                 if (event.nativeKeyEvent.isFromSource(InputDevice.SOURCE_GAMEPAD) &&
                     event.nativeKeyEvent.keyCode in listOf(AndroidKeyEvent.KEYCODE_BUTTON_A, AndroidKeyEvent.KEYCODE_BUTTON_B)
@@ -4746,7 +4748,11 @@ fun PlayerScreen(
                     contentId = currentPlayable.mediaRef?.imdb ?: "",
                 )
             ) {
-                { if (withCurrentSubtitleOwnerState { true } && !sourceSwitchState.isSwitching) showSkipEditor = true }
+                {
+                    val page = controlSheet.page
+                    if (page.sheet == ControlSheet.PLAYER_SETTINGS && withCurrentSubtitleOwnerState { true } &&
+                        !sourceSwitchState.isSwitching) controlSheet.openChild(page, ControlSheet.SKIP_EDITOR)
+                }
             } else {
                 null
             },
@@ -4923,7 +4929,8 @@ fun PlayerScreen(
         val skipMedia = currentPlayable.mediaRef
         val skipImdb = skipMedia?.imdb
         if (showSkipEditor && skipMedia != null && skipImdb != null && !pip.isInPip) {
-            key(playbackSessionKey, engine) {
+            val skipPage = controlSheet.page
+            key(playbackSessionKey, engine, skipPage) {
                 com.vortx.android.player.extras.SkipSubmitEditor(
                     isSeries = skipMedia.isSeries,
                     imdbId = skipImdb,
@@ -4936,7 +4943,7 @@ fun PlayerScreen(
                     mountedDurationMs = { engine.state.value.durationMs },
                     emberAccent = emberAccent,
                     current = {
-                        showSkipEditor && !playerExitRequested && !pip.isInPip &&
+                        controlSheet.page === skipPage && !playerExitRequested && !pip.isInPip &&
                             sourceSwitchState.playable == currentPlayable && !currentPlayable.isLive && !currentPlayable.isTrailer &&
                             sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
                             sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
@@ -4945,7 +4952,8 @@ fun PlayerScreen(
                             !stallError && !engine.state.value.hasError &&
                             withCurrentSubtitleOwnerState { true } && originalPlaybackOwner?.isActive == true
                     },
-                    onDismiss = { showSkipEditor = false },
+                    onCancel = { controlSheet.back(skipPage) },
+                    onDismiss = { if (controlSheet.page === skipPage) controlSheet.value = ControlSheet.NONE },
                 )
             }
         }
@@ -4956,8 +4964,9 @@ fun PlayerScreen(
 private fun ConnectingPlayer(
     modifier: Modifier, gamepad: PlayerGamepadInput, controllerEnabled: Boolean,
     startupWindow: StartupCoverWindow, subtitleProfileRevision: Long, playerExitRequested: Boolean,
-    hostActivity: Activity?, currentPlayable: Playable, emberAccent: Color, problem: PlaybackProblemUi?,
+    hostActivity: Activity?, currentPlayable: Playable, emberAccent: Color, recorder: PlaybackProblemUi?,
 ) {
+    val problem = recorder?.takeIf { it.mode.showsShortcut(controlsVisible = true) }
     val connectingFocus = remember { FocusRequester() }
     val problemFocus = remember { FocusRequester() }
     LaunchedEffect(gamepad, problem) {

@@ -68,6 +68,7 @@ actual_dependencies = '\n'.join([
     source('app/SourcesShared/AddonURLGuard.swift'),
     source('app/Tests/AddonSubtitleFileClientFixtures.swift'),
     source('app/SourcesShared/SubtitleAddons.swift'),
+    source('app/Sources/Player/PlainCaptionText.swift'),
     renderer_value_source,
     source('app/SourcesShared/AddonSubtitleFileClient.swift'),
     'enum SubtitleEmbeddedExtractor {\n' + actual_cancellation + '\n}',

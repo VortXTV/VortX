@@ -16,6 +16,9 @@ typedef void (^VXTrailerNetworkFailureBlock)(uint64_t leaseID);
 
 + (instancetype)sharedOwner;
 
+/// A bounded, structural summary per completed or failed transfer on the transport queue.
+- (void)observeTransfers:(void (^)(NSString *summary))report;
+
 - (void)startLease:(uint64_t)leaseID
          userAgent:(NSString *)userAgent
         completion:(VXTrailerNetworkReadyBlock)completion

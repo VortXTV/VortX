@@ -91,6 +91,10 @@ extension PlaybackProblemRecorder {
             + ", " + String(localized: "Marks") + " " + String(markCount)
     }
 
+    func offersTVShortcut(state: PlaybackProblemState, controlsHidden: Bool) -> Bool {
+        state == .failed || (controlsHidden && phase != .idle)
+    }
+
     var problemTitle: String {
         switch phase {
         case .idle: String(localized: "Record a problem")
@@ -112,6 +116,7 @@ extension PlaybackProblemRecorder {
     let showEntry: Bool
     let topInset: CGFloat
     var downOpensBackups = false
+    var onBack: (() -> Void)?
     @Environment(\.scenePhase) private var scenePhase
 
     private func retire() {
@@ -121,6 +126,11 @@ extension PlaybackProblemRecorder {
 
     private func validate() {
         if !allowed() { retire() }
+    }
+
+    private func back() {
+        guard presented else { return }
+        if let onBack { onBack() } else { presented = false }
     }
 
     private var alignment: Alignment {
@@ -136,8 +146,8 @@ extension PlaybackProblemRecorder {
             Color.clear.allowsHitTesting(false)
             if presented {
                 #if os(tvOS)
-                PlaybackProblemPanel(recorder: recorder, presented: $presented, allowed: allowed, read: read)
-                    .onExitCommand { presented = false }
+                PlaybackProblemPanel(recorder: recorder, presented: $presented, allowed: allowed, read: read, onBack: onBack)
+                    .onExitCommand { back() }
                 #endif
             } else if showControls && (showEntry || recorder.phase != .idle) && allowed() {
                 badge.padding(.top, topInset)
@@ -151,8 +161,8 @@ extension PlaybackProblemRecorder {
             }
         }
         #if !os(tvOS)
-        .sheet(isPresented: $presented) {
-            PlaybackProblemPanel(recorder: recorder, presented: $presented, allowed: allowed, read: read)
+        .sheet(isPresented: Binding(get: { presented }, set: { if !$0 { back() } })) {
+            PlaybackProblemPanel(recorder: recorder, presented: $presented, allowed: allowed, read: read, onBack: onBack)
         }
         #endif
         .task(id: recorder.phase == .recording) {
@@ -245,6 +255,7 @@ extension PlaybackProblemRecorder {
     @Binding var presented: Bool
     let allowed: () -> Bool
     let read: () -> PlaybackProblemInput<PlaybackInfoOwner>?
+    var onBack: (() -> Void)?
     @State private var page = 0
     @State private var copyResult: String?
     private let pageSize = 8
@@ -254,9 +265,15 @@ extension PlaybackProblemRecorder {
             HStack {
                 Text(recorder.problemTitle).font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
+                if let onBack {
+                    Button("Back", action: onBack)
+                        #if !os(tvOS)
+                        .keyboardShortcut(.cancelAction)
+                        #endif
+                }
                 Button("Done") { presented = false }
                     #if !os(tvOS)
-                    .keyboardShortcut(.cancelAction)
+                    .keyboardShortcut(onBack == nil ? .cancelAction : nil)
                     #endif
             }
             ScrollView {
@@ -310,6 +327,9 @@ extension PlaybackProblemRecorder {
         .frame(minWidth: 520, idealWidth: 650, minHeight: 400, idealHeight: 540)
         #endif
         .buttonStyle(.bordered)
+        .accessibilityAction(.escape) {
+            if let onBack { onBack() } else { presented = false }
+        }
         .privacySensitive()
     }
 

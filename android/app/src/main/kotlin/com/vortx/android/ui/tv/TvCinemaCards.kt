@@ -41,6 +41,7 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.VortXApplication
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.canOfferCardTrailer
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.PosterQuickActionMenu
 import com.vortx.android.ui.components.cinemaCardFacts
@@ -68,10 +69,12 @@ internal fun TvCinemaCard(
     focusRequester: FocusRequester? = null,
     continueWatching: Boolean = false,
     onRemoveFromContinueWatching: (() -> Unit)? = null,
+    onDetails: () -> Unit = onClick,
 ) {
     val colors = VortXTheme.colors
     val appContext = LocalContext.current.applicationContext
-    var menuOpen by remember(item.type, item.id) { mutableStateOf(false) }
+    val hasMenu = continueWatching || canOfferCardTrailer(item)
+    var menuOpen by remember(item) { mutableStateOf(false) }
     val continueWatchingWidth = if (continueWatching) {
         if (viewportWidth == null) {
             TvPosterLayoutPolicy.continueWatchingWidth()
@@ -90,20 +93,20 @@ internal fun TvCinemaCard(
             },
         ),
     ) {
-        if (continueWatching) {
+        if (hasMenu) {
             PosterQuickActionMenu(
                 item = item,
-                menu = PosterCardMenu.CONTINUE_WATCHING,
+                menu = if (continueWatching) PosterCardMenu.CONTINUE_WATCHING else PosterCardMenu.TRAILER_ONLY,
                 expanded = menuOpen,
                 onDismiss = { menuOpen = false },
-                onDetails = onClick,
+                onDetails = onDetails,
                 onRemoveFromContinueWatching = onRemoveFromContinueWatching,
                 repository = { (appContext as? VortXApplication)?.catalogRepository },
             )
         }
         Surface(
             onClick = onClick,
-            onLongClick = if (continueWatching) ({ menuOpen = true }) else null,
+            onLongClick = if (hasMenu) ({ menuOpen = true }) else null,
             modifier = Modifier
                 .fillMaxWidth()
                 .semantics { contentDescription = listOfNotNull(item.name, cinemaCardFacts(item), item.resumeLabel).joinToString(". ") }
@@ -199,6 +202,7 @@ internal fun TvContinueWatchingRail(
     items: List<MetaItem>,
     onItem: (MetaItem) -> Unit,
     onRemove: (MetaItem) -> Unit,
+    onDetails: (MetaItem) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
         Column(modifier = Modifier.padding(horizontal = TvDimens.edge)) {
@@ -220,6 +224,7 @@ internal fun TvContinueWatchingRail(
                         onClick = { onItem(item) },
                         viewportWidth = viewportWidth,
                         continueWatching = true,
+                        onDetails = { onDetails(item) },
                         onRemoveFromContinueWatching = { onRemove(item) },
                     )
                 }

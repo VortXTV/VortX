@@ -25,6 +25,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.vortx.android.player.playerSheetBackKeys
 import com.vortx.android.player.queue.PlaybackQueueEntry
 import com.vortx.android.player.queue.QueueOrderAction
 import com.vortx.android.player.queue.PlaybackQueueState
@@ -115,6 +116,7 @@ internal fun PlaybackQueueSheet(
     val shuffle = state.order.shuffle != null
     val repeat = state.order.repeatAll
     AlertDialog(
+        modifier = Modifier.playerSheetBackKeys(state.owner ?: Unit, onDismiss),
         onDismissRequest = onDismiss,
         title = { Text("Playback queue (${state.entries.size})") },
         text = {

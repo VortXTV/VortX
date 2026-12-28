@@ -205,7 +205,7 @@ internal class DownloadedContinueWatchingRequest private constructor(
     }
 
     fun isCurrent(): Boolean = selection.isCurrent() &&
-        activeDownloadedPlaybackOwner() == selection.owner && item.continueWatchingAdmission?.isCurrent() == true
+        activeDownloadedPlaybackOwner() == selection.owner && item.continueWatchingAdmission?.canStart() == true
 
     suspend fun open(context: Context): DownloadedContinueWatchingResult {
         if (!isCurrent()) return DownloadedContinueWatchingResult.Unavailable
@@ -216,10 +216,14 @@ internal class DownloadedContinueWatchingRequest private constructor(
             is Copy.Exact -> DownloadStore.record(copy.id)?.takeIf(target::matches)
                 ?: return DownloadedContinueWatchingResult.Unavailable
         }
+        val expected = item.resumeSeconds?.let { Math.round(it * 1000.0) }
         val local = openDownloadedPlaybackWithResume(context, record, selection, episodeTitle = null,
-            refreshSeasonBoundaryOnMount = true)
-        return if (local != null && isCurrent()) DownloadedContinueWatchingResult.Ready(local)
-            else DownloadedContinueWatchingResult.Unavailable
+            refreshSeasonBoundaryOnMount = true, continueWatchingMs = expected)
+            ?: return DownloadedContinueWatchingResult.Unavailable
+        // A missing edition-specific position must not turn a resume into Play from start.
+        if (!isCurrent() || expected != null && expected != local.startPositionMs ||
+            local.startPositionMs == 0L && (item.progress ?: 0f) > 0f) return DownloadedContinueWatchingResult.Unavailable
+        return DownloadedContinueWatchingResult.Ready(local)
     }
 
     companion object {
@@ -274,8 +278,10 @@ internal fun immediateDownloadedSuccessor(
     return ServerDownloads.implicitCopies(coordinate).firstOrNull(isAvailable)
 }
 
-internal fun playableDownloadResumeMs(offsetMs: Long, durationMs: Long): Long {
-    if (offsetMs <= 0L || durationMs <= 0L) return 0L
+internal fun playableDownloadResumeMs(offsetMs: Long, durationMs: Long, continueWatchingMs: Long? = null): Long {
+    if (offsetMs <= 0L || offsetMs >= durationMs) return 0L
+    // A current, unfinished card can carry a real clock inside the usual end-credit cutoff.
+    if (continueWatchingMs == offsetMs) return offsetMs
     return offsetMs.takeUnless { cwItemIsFinished("series", it.toFloat() / durationMs, 0, 0) } ?: 0L
 }
 
@@ -312,6 +318,7 @@ private suspend fun openDownloadedPlaybackWithResume(
     selection: DownloadedSelection,
     episodeTitle: String?,
     refreshSeasonBoundaryOnMount: Boolean = false,
+    continueWatchingMs: Long? = null,
 ): Playable? {
     val local = openDownloadedPlayback(context, record, selection, episodeTitle,
         refreshSeasonBoundaryOnMount) ?: return null
@@ -319,11 +326,11 @@ private suspend fun openDownloadedPlaybackWithResume(
     val native = nativeDownloads(context)
     // Shared title history has no proof of the saved cut.
     val resume = if (record.serverOriginal != null) 0L else if (native != null) {
-        native.downloadedResumePositionMs(bound, selection.ownerToken)
+        native.downloadedResumePositionMs(bound, selection.ownerToken, continueWatchingMs)
     } else if (!selection.owner.usesEngineHistory) {
         val entry = ProfileStore.sharedOrNull()?.watch?.get(bound.contentId)
         if (entry != null && entry.videoId == bound.videoId && entry.type == bound.type) {
-            playableDownloadResumeMs(entry.timeOffsetMs.toLong(), entry.durationMs.toLong())
+            playableDownloadResumeMs(entry.timeOffsetMs.toLong(), entry.durationMs.toLong(), continueWatchingMs)
         } else 0L
     } else 0L
     val admitted = refreshDownloadedPlaybackAdmission(context, local) ?: return null

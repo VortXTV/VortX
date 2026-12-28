@@ -917,7 +917,7 @@ fun TvSettingsScreen(
             section(SettingsSlot.SOURCES, stringResource(R.string.settings_order_sources), show(
                     "source selection", "sources", "source ranking", "quality preset", "size cap",
                     "min quality", "max quality", "add-on order", "regex", "stated quality", "direct links",
-                    "remember filters", "filters", sourceFocusLabel, "focus", "look up", "quick view",
+                    "remember filters", "filters", stringResource(R.string.source_guide_setting), sourceFocusLabel, "focus", "look up", "quick view",
                 )) { title ->
                 TvSettingsSection(title) {
                     com.vortx.android.ui.components.MovieFocusSwitch { checked, change ->

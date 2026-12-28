@@ -189,6 +189,13 @@ class TrailerAutoplayTest {
         }
     }
 
+    @Test fun aMalformedOrRestrictedInlineIdNeverBecomesAPlayerRequest() = runBlocking {
+        for (item in listOf(movie.copy(trailerYouTubeId = "../private?key"),
+                movie.copy(continueWatchingUnavailableMessage = "Unavailable"), movie.copy(inferredEditorialType = true))) {
+            assertNull(autoplayTrailerId(item, TrailerAutoplay(), "en") { error("lookup") })
+        }
+    }
+
     @Test fun theExistingPlayerMuteAndVolumeLimitEveryAudiblePreview() {
         assertEquals(0f, ambientTrailerVolume(sound = true, visible = true, muted = true, volume = 85.0))
         assertEquals(0f, ambientTrailerVolume(sound = true, visible = true, muted = false, volume = 0.0))

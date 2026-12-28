@@ -171,16 +171,21 @@ test("a single featured title starts muted and stops when hidden", async t => {
   assert.equal(f.video(), null);
 });
 
-test("opted-in sound retries a denied start muted, leaves the preference intact and honours a stored mute", async t => {
-  const f = await hero(t, { ...prefs, trailerAutoplaySound: true }, async player => {
-    if (!player.muted) throw new DOMException("blocked", "NotAllowedError");
+test("each preview starts muted, never forces a denied unmute and honours a stored mute", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true }, player => {
+    Object.defineProperty(player, "muted", { get: () => true, set(value) {
+      if (!value) throw new DOMException("blocked", "NotAllowedError");
+    } });
   });
   await f.open();
-  assert.deepEqual(f.starts, [false, true]);
+  f.video().currentTime = 5;
+  f.tickFor(5000);
+  assert.deepEqual(f.starts, [true]);
+  assert.equal(f.video().muted, true);
   assert.equal(f.settings.getSettings().trailerAutoplaySound, true);
   localStorage.setItem("vortx.web.player.volume.v2", JSON.stringify({ muted: true, volume: 0.8 }));
   await f.open();
-  assert.deepEqual(f.starts, [false, true, true]);
+  assert.deepEqual(f.starts, [true, true]);
   f.settings.updateSettings({ autoplayTrailers: false });
   assert.equal(f.video(), null);
 });
@@ -213,14 +218,16 @@ test("muting a playing preview leaves the full player's saved volume alone", asy
   const key = "vortx.web.player.volume.v2";
   localStorage.setItem(key, JSON.stringify({ volume: 0.2, muted: false }));
   await f.open();
-  assert.deepEqual(f.starts, [false]);
+  assert.deepEqual(f.starts, [true]);
   assert.equal(f.video().volume, 0.2);
+  f.video().currentTime = 5; f.tickFor(5000);
+  assert.equal(f.video().muted, false);
   document.getElementById("featured").querySelector(".featured-actions button").click();
   assert.equal(f.video().muted, true);
   assert.equal(f.settings.getSettings().trailerAutoplaySound, false);
   assert.deepEqual(JSON.parse(localStorage.getItem(key)), { volume: 0.2, muted: false });
   await f.open();
-  assert.deepEqual(f.starts, [false, true]);
+  assert.deepEqual(f.starts, [true, true]);
 });
 
 test("offscreen, reduced-motion and protected surfaces cannot keep playing previews", async t => {
@@ -242,6 +249,8 @@ test("other-tab sound withdrawal mutes a playing preview and autoplay withdrawal
   const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
   await f.open();
   const clip = f.video();
+  assert.equal(clip.muted, true);
+  clip.currentTime = 5; f.tickFor(5000);
   assert.equal(clip.muted, false);
   const key = "vortx.web.settings.v1";
   function revoke(field) {
@@ -256,7 +265,7 @@ test("other-tab sound withdrawal mutes a playing preview and autoplay withdrawal
   assert.equal(clip.paused, true);
   assert.equal(f.video(), null);
   await f.open();
-  assert.deepEqual(f.starts, [false]);
+  assert.deepEqual(f.starts, [true]);
 });
 
 test("an autoplay withdrawal before storage delivery stops a pending lookup before its second request", async t => {
@@ -285,6 +294,8 @@ test("an audible preview follows another tab's lower volume and mute without rai
   await f.open();
   const clip = f.video();
   const muteButton = () => document.getElementById("featured").querySelector(".featured-actions button");
+  assert.equal(clip.muted, true);
+  clip.currentTime = 5; f.tickFor(5000);
   assert.equal(clip.muted, false);
   assert.equal(clip.volume, 0.8);
   assert.ok(muteButton());
@@ -309,7 +320,7 @@ test("an audible preview follows another tab's lower volume and mute without rai
   change(1, false);
   assert.equal(clip.muted, true);
   assert.equal(clip.volume, 0.25);
-  assert.deepEqual(f.starts, [false]);
+  assert.deepEqual(f.starts, [true]);
 });
 
 test("a queued zero volume or cleared browser storage silences the current preview", async t => {
@@ -325,6 +336,8 @@ test("a queued zero volume or cleared browser storage silences the current previ
   assert.equal(clip.muted, true);
   await f.open();
   const next = f.video();
+  assert.equal(next.muted, true);
+  next.currentTime = 5; f.tickFor(5000);
   assert.equal(next.muted, false);
   localStorage.values.clear();
   const writes = localStorage.writes.length;
@@ -375,17 +388,23 @@ test("oversized TMDB video metadata is cancelled before reading and a labelled t
   assert.equal(reads, 0);
 });
 
-test("an audible preview keeps its place, softens only while advancing and wakes without eating input", async t => {
+test("a moving preview expands after five idle seconds and wakes muted without eating input", async t => {
   const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
   await f.open([movie, { ...movie, id: "tt5678900", name: "Next" }]);
   const clip = f.video();
-  const dim = () => f.host.classList.contains("preview-idle");
+  const expanded = () => f.host.classList.contains("preview-idle");
+  assert.equal(clip.muted, true);
+  clip.currentTime += 0.5;
+  f.tickFor(4999);
+  assert.equal(clip.muted, true);
+  assert.equal(expanded(), false);
+  document.dispatchEvent(new FakeEvent("pointermove"));
   f.tickFor(5000); // No progress yet.
-  assert.equal(dim(), false);
+  assert.equal(expanded(), false);
   clip.dispatchEvent(new FakeEvent("playing"));
   clip.currentTime += 4;
   f.tickFor(5000);
-  assert.equal(dim(), true);
+  assert.equal(expanded(), true);
   f.tickFor(6000);
   f.tickFor(280);
   clip.currentTime += 6;
@@ -395,23 +414,27 @@ test("an audible preview keeps its place, softens only while advancing and wakes
     const event = new FakeEvent(type);
     assert.equal(document.dispatchEvent(event), true);
     assert.equal(event.propagationStopped, false);
-    assert.equal(dim(), false, type);
+    assert.equal(expanded(), false, type);
+    assert.equal(clip.muted, true, type);
     clip.currentTime += 5;
     f.tickFor(5000);
-    assert.equal(dim(), true, type);
+    assert.equal(expanded(), true, type);
+    assert.equal(clip.muted, false, type);
+    clip.dispatchEvent(new FakeEvent("volumechange"));
+    assert.equal(expanded(), true, "the browser's unmute event is not user activity");
   }
   const link = f.host.querySelector("a");
   link.focus();
   link.dispatchEvent(new FakeEvent("focusin"));
   clip.currentTime += 5;
   f.tickFor(5000);
-  assert.equal(dim(), false, "focused controls should stay readable");
+  assert.equal(expanded(), false, "focused controls should stay readable");
   clip.dispatchEvent(new FakeEvent("ended"));
   assert.equal(f.video(), null);
   link.blur();
   link.dispatchEvent(new FakeEvent("focusout", { bubbles: true }));
   f.tickFor(6000);
-  assert.equal(f.host.classList.contains("preview-audible"), false);
+  assert.equal(f.host.classList.contains("preview-playing"), false);
   assert.equal(f.host.classList.contains("is-swapping"), true);
 });
 
@@ -432,7 +455,8 @@ test("a buffering, muted, finished or retired preview immediately gives the text
     assert.equal(idle(), true);
   }
   f.settings.updateSettings({ trailerAutoplaySound: false });
-  assert.equal(idle(), false);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  assert.equal(idle(), true, "a moving preview can still expand silently");
   assert.equal(clip.muted, true);
   f.board.disposeFeatured();
   clip.dispatchEvent(new FakeEvent("playing"));
@@ -440,20 +464,23 @@ test("a buffering, muted, finished or retired preview immediately gives the text
   assert.equal(f.video(), null);
 });
 
-test("silent playback and a request for stronger contrast keep the full overlay", async t => {
+test("a silent preview can expand, while stronger contrast keeps controls visible", async t => {
   const f = await hero(t, prefs);
-  await f.open();
-  const full = () => {
-    f.video().currentTime += 5;
-    f.tickFor(5000);
-    assert.equal(f.host.classList.contains("preview-idle"), false);
-  };
-  full();
+  await f.open([movie, { ...movie, id: "tt5678900" }]);
+  const clip = f.video();
+  clip.currentTime += 5;
+  f.tickFor(5000);
+  assert.equal(f.host.classList.contains("preview-idle"), true);
+  assert.equal(clip.muted, true);
+  f.tickFor(6000); f.tickFor(280); f.tickFor(10000);
+  assert.equal(f.video(), clip, "rotation and the startup timeout cannot cut a moving preview short");
   f.settings.updateSettings({ trailerAutoplaySound: true });
   window.matchMedia = query => ({ matches: query.includes("prefers-contrast") });
   await f.open();
-  assert.equal(f.video().muted, false);
-  full();
+  f.video().currentTime += 5;
+  f.tickFor(5000);
+  assert.equal(f.video().muted, true);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
 });
 
 test("a resolved play promise alone cannot pin a frozen hero", async t => {
@@ -462,7 +489,7 @@ test("a resolved play promise alone cannot pin a frozen hero", async t => {
   f.video().dispatchEvent(new FakeEvent("timeupdate"));
   f.tickFor(10000);
   assert.equal(f.video(), null);
-  assert.equal(f.host.classList.contains("preview-audible"), false);
+  assert.equal(f.host.classList.contains("preview-playing"), false);
 });
 
 test("a frozen media clock releases a dimmed hero even with repeated events", async t => {
@@ -476,20 +503,20 @@ test("a frozen media clock releases a dimmed hero even with repeated events", as
   assert.equal(f.video(), clip);
   clip.dispatchEvent(new FakeEvent("waiting"));
   clip.dispatchEvent(new FakeEvent("timeupdate"));
-  assert.equal(f.host.classList.contains("preview-audible"), false);
+  assert.equal(f.host.classList.contains("preview-playing"), false);
   f.tickFor(10000);
   assert.equal(f.video(), null);
   assert.equal(f.host.classList.contains("preview-idle"), false);
 });
 
 for (const trackInfo of [{ mozHasAudio: false }, { audioTracks: { length: 0 } }]) {
-  test("a known video-only clip leaves the hero readable with " + Object.keys(trackInfo)[0], async t => {
+  test("a known video-only clip expands silently with " + Object.keys(trackInfo)[0], async t => {
     const f = await hero(t, { ...prefs, trailerAutoplaySound: true }, clip => Object.assign(clip, trackInfo));
     await f.open();
     f.video().currentTime += 5;
     f.tickFor(5000);
-    assert.equal(f.host.classList.contains("preview-idle"), false);
-    assert.equal(f.host.classList.contains("preview-audible"), false);
+    assert.equal(f.host.classList.contains("preview-idle"), true);
+    assert.equal(f.video().muted, true);
   });
 }
 
@@ -506,4 +533,90 @@ test("a brief interruption just before the watchdog wakes text without ending a 
   clip.currentTime += 8;
   f.tickFor(10000);
   assert.equal(f.video(), clip);
+});
+
+test("TV's automatically focused Play link can idle, while an open title menu never does", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  document.documentElement.classList.add("tv");
+  await f.open();
+  const link = f.host.querySelector("a");
+  link.focus();
+  const clip = f.video();
+  clip.currentTime = 5; f.tickFor(5000);
+  assert.equal(f.host.classList.contains("preview-idle"), true);
+  assert.equal(clip.muted, false);
+  document.dispatchEvent(new FakeEvent("keydown", { key: "Enter" }));
+  assert.equal(clip.muted, true);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  const menu = document.body.appendChild(document.createElement("nav"));
+  menu.id = "card-menu";
+  clip.currentTime += 5; f.tickFor(5000);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  assert.equal(clip.muted, true);
+});
+
+for (const saved of [{ muted: true, volume: 0.9 }, { muted: false, volume: 0 }]) {
+  test("a player mute or zero volume saved just before idle prevents sound before event delivery " + JSON.stringify(saved), async t => {
+    const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+    await f.open();
+    const clip = f.video();
+    localStorage.setItem("vortx.web.player.volume.v2", JSON.stringify(saved));
+    clip.currentTime += 5; f.tickFor(5000);
+    assert.equal(clip.muted, true);
+    assert.deepEqual(f.starts, [true]);
+  });
+}
+
+test("no progress, blocked play or browser pause during unmute never prompts a retry", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true }, player => {
+    let muted = true;
+    Object.defineProperty(player, "muted", { get: () => muted, set(value) {
+      muted = value;
+      if (!value) { player.pause(); player.dispatchEvent(new FakeEvent("pause")); }
+    } });
+  });
+  await f.open();
+  const clip = f.video();
+  f.tickFor(5000);
+  assert.equal(clip.muted, true);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  clip.dispatchEvent(new FakeEvent("playing"));
+  clip.currentTime += 5; f.tickFor(5000);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  assert.equal(clip.muted, true);
+  assert.deepEqual(f.starts, [true]);
+});
+
+test("a newly unreadable player mute never permits a delayed unmute", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  await f.open();
+  const clip = f.video();
+  localStorage.fault = (op, key) => {
+    if (op === "get" && key === "vortx.web.player.volume.v2") throw Error("unavailable");
+  };
+  clip.currentTime += 5; f.tickFor(5000);
+  assert.equal(clip.muted, true);
+  assert.equal(f.settings.getSettings().trailerAutoplaySound, true);
+});
+
+test("a held menu blocks a delayed preview start, with no background request", async t => {
+  const f = await hero(t, { ...prefs, tmdbKey: "fixture", trailerAutoplayOrder: "oldest" });
+  const calls = [];
+  globalThis.fetch = async url => { calls.push(url); return Response.json({}); };
+  const menu = document.body.appendChild(document.createElement("nav"));
+  menu.id = "card-menu";
+  await f.open();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(f.starts, []);
+});
+
+test("a controller press with no focus movement wakes the catalogue and silences the preview", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
+  await f.open();
+  const clip = f.video();
+  clip.currentTime = 6; f.tickFor(5000);
+  assert.equal(f.host.classList.contains("preview-idle"), true);
+  window.dispatchEvent(new Event("vortx:controller-input"));
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  assert.equal(clip.muted, true);
 });

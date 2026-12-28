@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -38,6 +37,7 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.R
+import com.vortx.android.ui.components.CardTrailerMenu
 import com.vortx.android.ui.components.MoviePlayBadge
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.theme.VortXIcons
@@ -70,9 +70,9 @@ internal fun TvLibraryPosterCard(
     val layout = TvPosterLayoutPolicy.layout(posterStyle)
     val cardShape = if (layout.cornerRadius == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerRadius)
     var focused by remember { mutableStateOf(false) }
-    var menuOpen by remember { mutableStateOf(false) }
+    var menuOpen by remember(item) { mutableStateOf(false) }
     Column(modifier = modifier.fillMaxWidth()) {
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        CardTrailerMenu(item, menuOpen, onDismiss = { menuOpen = false }) {
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.library_action_mark_watched)) },
                 onClick = {

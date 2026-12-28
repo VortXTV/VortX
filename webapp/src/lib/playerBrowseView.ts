@@ -4,7 +4,7 @@ import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, 
 import { episodeHasAired } from "./series";
 import { getSettings } from "./settings";
 import { onSessionAuthority } from "./vault";
-import { viewerStorageChanged } from "./viewerLocal";
+import { playerPosterSetting, viewerStorageChanged } from "./viewerLocal";
 import { STYLE } from "./sourceBadgeSettings";
 import { badgePackEditor, badgePainter, packSettings, sourceBadgeSummary } from "./sourceBadges";
 import type { MetaItem } from "./types";
@@ -24,13 +24,29 @@ function button(name: string, label = "") {
 }
 
 function image(box: HTMLElement, url?: string, focused = false) {
-  if (!url || !/^https?:\/\//i.test(url)) return;
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return;
   const img = element("img", "pb-image");
   img.alt = "";
   img.loading = focused ? "eager" : "lazy";
   img.referrerPolicy = "no-referrer";
   img.src = url;
   box.append(img);
+  return img;
+}
+
+function motion() {
+  return document.documentElement.dataset.perf !== "reduced" &&
+    !(typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
+function slide(node: HTMLElement, offset: string, out = false) {
+  if (!motion() || !node.animate) return;
+  const edge = { transform: offset, opacity: 0 };
+  const rest = { transform: "none", opacity: 1 };
+  return node.animate(out ? [edge] : [edge, rest], {
+    duration: out ? 175 : 270,
+    easing: out ? "cubic-bezier(.4,0,.8,.5)" : "cubic-bezier(.16,1,.3,1)",
+  });
 }
 
 function sourceLabels() {
@@ -71,29 +87,54 @@ function sourceButton(row: BrowseSource, summary: ReturnType<typeof sourceLabels
 }
 
 type Mode = "titles" | "sources";
-type Controls = { allowed: () => boolean; address?: string; seconds: () => number; show: () => void };
+type Controls = {
+  allowed: () => boolean; address?: string; seconds: () => number; show: () => void;
+  fromMenu?: (invoker: HTMLElement) => (() => void) | undefined;
+};
 
 export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, controls: Controls) {
   const opener = host.querySelector<HTMLButtonElement>("#pl-browse");
   const sources = host.querySelector<HTMLButtonElement>("#pl-sources");
   let pane: HTMLElement | null = null;
+  let closing: HTMLElement | undefined;
+  let context: { root: HTMLElement; close: (restore: boolean) => void } | undefined;
+  const focus = (card?: HTMLElement, initial = false) => {
+    if (!card) return;
+    card.focus({ preventScroll: true });
+    const smooth = !initial && pane?.classList.contains("pb-titles") && motion();
+    card.scrollIntoView({ block: "nearest", inline: "nearest", behavior: smooth ? "smooth" : "instant" });
+  };
   let cancel: AbortController | undefined;
   let invoker: HTMLButtonElement | null = null;
+  let returnToMenu: (() => void) | undefined;
   let rows: HTMLElement[][] = [];
+  let holdPick: ((card: HTMLButtonElement, key: string) => void) | undefined;
   let stepEpisodes: ((card: HTMLElement, delta: number) => boolean) | undefined;
   let target: HTMLButtonElement | null = null;
   let preview: ((reveal: boolean) => void) | undefined;
   const remembered = new Map<HTMLElement[], HTMLElement>();
   const hidden = new Set<HTMLElement>();
   const dismiss = (restore = true) => {
+    if (!restore) { closing?.remove(); closing = undefined; }
     if (!pane) return false;
+    if (context && restore) { context.close(true); return true; }
+    context?.close(false);
     cancel?.abort();
-    pane.remove();
+    const shell = pane;
     pane = null;
+    returnToMenu = undefined;
+    const effect = restore && shell.classList.contains("pb-titles") && permitted() &&
+      slide(shell.querySelector<HTMLElement>(".pb-panel")!, "translateY(2.5rem)", true);
+    if (effect) {
+      closing = shell;
+      shell.inert = true;
+      const remove = () => { shell.remove(); if (closing === shell) closing = undefined; };
+      effect.finished.then(remove, remove);
+    } else shell.remove();
     preview = undefined;
     target = null;
     rows = [];
-    stepEpisodes = undefined;
+    stepEpisodes = holdPick = undefined;
     remembered.clear();
     for (const child of hidden) child.inert = false;
     hidden.clear();
@@ -105,14 +146,28 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     invoker = null;
     return true;
   };
+  const back = () => {
+    if (context) return dismiss();
+    const parent = returnToMenu;
+    if (!parent) return dismiss();
+    dismiss(false);
+    if (permitted()) parent();
+    return true;
+  };
   const retire = () => { dismiss(false); };
   const permitted = () => host.isConnected && !document.hidden && controls.allowed() && model.current();
 
-  function open(mode: Mode, remote = false) {
-    if (pane || !permitted()) return false;
+  function open(mode: Mode, remote = false, from?: HTMLElement) {
+    if (pane) return false;
+    const parent = from && controls.fromMenu?.(from);
+    if (!permitted()) return false;
+    closing?.remove();
+    closing = undefined;
+    returnToMenu = parent;
     invoker = mode === "sources" ? sources : opener;
     const shell = pane = element("div", "pb-overlay pb-" + mode);
-    const panel = element("div", "pb-panel");
+    const surface = element("div", "pb-panel");
+    const panel = mode === "titles" ? element("div", "pb-content") : surface;
     const heading = mode === "sources" ? "Choose a source" : model.item.name;
     const close = button("pb-close", "×");
     close.setAttribute("aria-label", "Return to player");
@@ -120,11 +175,13 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     bar.append(element("h2", "", heading), close);
     const message = element("div", "pb-status");
     message.setAttribute("role", "status");
-    panel.append(bar, message);
+    surface.append(bar);
+    if (panel !== surface) surface.append(panel);
+    panel.append(message);
     shell.setAttribute("role", "dialog");
     shell.setAttribute("aria-modal", "true");
     shell.setAttribute("aria-label", heading);
-    shell.append(panel);
+    shell.append(surface);
     close.onclick = () => dismiss();
     shell.onclick = event => { if (event.target === shell) dismiss(); };
     for (const child of Array.from(host.children)) {
@@ -149,11 +206,6 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       target = card;
       preview = draw;
       draw?.(true);
-    };
-    const focus = (card?: HTMLElement) => {
-      if (!card) return;
-      card.focus({ preventScroll: true });
-      card.scrollIntoView({ block: "nearest", inline: "nearest" });
     };
     function row(title: string) {
       const section = element("section", "pb-rail");
@@ -193,7 +245,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         }
         const count = new Set(list.map(entry => entry.providerSlot ?? entry.addon)).size;
         message.textContent = list.length ? list.length + (list.length === 1 ? " source" : " sources") +
-          " · " + count + (count === 1 ? " add-on" : " add-ons") + (only ? " · Estimated from reported formats" : "") :
+          " · " + count + (count === 1 ? " add-on" : " add-ons") +
+          (only && getSettings().showSourceExplanations ? " · Estimated from reported formats" : "") :
           only ? "No likely compatible sources match. Show all formats to see other choices." :
             "No other sources are available with the current filters.";
         const more = button("pb-more", "More sources");
@@ -236,6 +289,29 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       return true;
     }
 
+    const landscape = playerPosterSetting()?.landscape === true;
+    shell.classList.toggle("pb-landscape", landscape);
+    slide(surface, "translateY(3rem)");
+    // Use a real wide image when one exists. Keep a mismatched fallback intact, including its lettering.
+    function artwork(box: HTMLElement, item: Pick<MetaItem, "poster" | "posterShape" | "background">) {
+      const widePoster = item.posterShape === "landscape";
+      const poster = { url: item.poster, fit: widePoster !== landscape || item.posterShape === "square" };
+      const backdrop = { url: item.background, fit: !landscape };
+      const choices = landscape && !widePoster ? [backdrop, poster] : [poster, backdrop];
+      const next = () => {
+        const choice = choices.shift();
+        if (!choice) return;
+        const img = image(box, choice.url);
+        if (!img) return next();
+        img.classList.toggle("pb-fit", choice.fit);
+        img.addEventListener("error", () => {
+          if (!box.contains(img) || !shell.contains(box) || !current()) return;
+          img.remove();
+          next();
+        }, { once: true });
+      };
+      next();
+    }
     const catalog = browseCatalog(model, signal);
     const { episodes, seasons, anchor } = browseIndex(model.episodes(), model.episode);
     if (episodes.length) {
@@ -296,11 +372,15 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         if (ep === model.episode) card.setAttribute("aria-current", "true");
         if (!aired) card.setAttribute("aria-disabled", "true");
         card.append(box, title, caption);
+        let shown: boolean | undefined, previous: SeasonExtras | undefined;
         const draw = (show: boolean) => {
+          const extra = show ? cache.get(ep.season!) : undefined;
+          if (shown === show && previous === extra) return;
+          shown = show;
+          previous = extra;
           box.replaceChildren();
           box.classList.toggle("pb-concealed", !show);
           if (show) {
-            const extra = cache.get(ep.season!);
             image(box, ep.thumbnail || extra?.images.get(ep.episode!), card === target);
             const score = rating(ep.rating) || extra?.ratings.get(ep.episode!);
             if (score) box.append(element("span", "pb-score", "★ " + score));
@@ -367,6 +447,22 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         buttons.push(card);
         rail.append(card);
       }
+      function position(index: number, focusNow: boolean, smooth: boolean) {
+        const card = buttons[index] ?? buttons[0];
+        if (!card) return;
+        remembered.set(buttons, card);
+        if (focusNow) {
+          stepping = !seating;
+          card.focus({ preventScroll: true });
+          stepping = false;
+        }
+        if (!focusNow && document.activeElement === tools?.field) {
+          rail.scrollLeft = card.offsetLeft - buttons[0].offsetLeft;
+        } else {
+          card.scrollIntoView({ block: "nearest", inline: "start", behavior: smooth && motion() ? "smooth" : "instant" });
+        }
+      }
+      let pageMotion: Animation | undefined;
       function drawPage(index: number, focusNow = false) {
         reveal(null);
         render.clear();
@@ -386,16 +482,9 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           if (selected) remembered.set(rangeRow, selected);
         }
         page.items.forEach(addEpisode);
-        const card = buttons[index] ?? buttons[0];
-        if (card) {
-          remembered.set(buttons, card);
-          rail.scrollLeft = card.offsetLeft - buttons[0].offsetLeft;
-          if (focusNow) {
-            stepping = !seating;
-            focus(card);
-            stepping = false;
-          }
-        }
+        position(index, focusNow, false);
+        pageMotion?.cancel();
+        if (!seating && !nav.query) pageMotion = slide(rail, "translateX(1rem)");
         stepEpisodes = (from, delta) => {
           const next = page.page + delta;
           if (!buttons.includes(from as HTMLButtonElement) || !current() || next < 0 || next >= page.pages) return false;
@@ -405,12 +494,16 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         };
       }
       const jump = (i: number, focusNow: boolean) => {
+        const reuse = !seating && !nav.query && nav.page === Math.floor(i / EPISODES_PER_PAGE);
         home = i;
         season = episodes[i].season!;
         nav.query = "";
         nav.page = Math.floor(i / EPISODES_PER_PAGE);
-        drawPage(i % EPISODES_PER_PAGE, focusNow);
-        rail.scrollIntoView({ block: "nearest" });
+        if (reuse) {
+          reveal(null);
+          tools?.label(season);
+          position(i % EPISODES_PER_PAGE, focusNow, true);
+        } else drawPage(i % EPISODES_PER_PAGE, focusNow);
         schedule(season);
       };
       // Seating the remote on Next is automatic and must leave its artwork covered.
@@ -419,11 +512,15 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       if (seasons.length > 1) {
         const list = row("Seasons");
         const art = new Map<number, HTMLElement>();
+        const stills = new Map<number, string>();
+        if (landscape) for (const ep of episodes) {
+          if (!stills.has(ep.season!) && readable(ep) && episodeHasAired(ep) && ep.thumbnail) stills.set(ep.season!, ep.thumbnail);
+        }
         for (const season of seasons) {
           const card = button("pb-card");
           const box = element("span", "pb-art");
           art.set(season, box);
-          image(box, model.item.poster);
+          artwork(box, { ...model.item, background: stills.get(season) ?? model.item.background });
           card.append(box, element("strong", "", season === 0 ? "Specials" : "Season " + season));
           if (season === episodes[anchor].season) remembered.set(list.buttons, card);
           card.onclick = event => {
@@ -434,11 +531,14 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           list.rail.append(card);
           list.buttons.push(card);
         }
-        void catalog.posters().then(posters => {
+        void catalog.posters().then(({ images, background }) => {
           if (!current()) return;
-          for (const [season, url] of posters) {
-            const box = art.get(season);
-            if (box) { box.replaceChildren(); image(box, url); }
+          for (const [season, box] of art) {
+            const poster = images.get(season);
+            if (landscape && (stills.has(season) || model.item.background || model.item.posterShape === "landscape")) continue;
+            if (!poster && !(landscape && background)) continue;
+            box.replaceChildren();
+            artwork(box, { poster: poster ?? model.item.poster, background: model.item.background ?? background });
           }
         });
       }
@@ -450,12 +550,14 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       function movieCard(item: MetaItem) {
         const card = button("pb-card");
         const box = element("span", "pb-art");
-        image(box, item.poster);
+        const background = landscape && active && catalog.guide && /^tt\d{5,12}$/.test(item.id)
+          ? "https://images.metahub.space/background/big/" + item.id + "/img" : item.background;
+        artwork(box, { ...item, background });
         const seen = active && catalog.guide?.completed?.has(item.id);
         card.append(box, element("strong", "", seen ? "✓ " + item.name : item.name));
         if (active === item.id) card.setAttribute("aria-current", "true");
         card.onclick = async () => {
-          if (resolving || !current() || !shelf.rail.contains(card)) return;
+          if (context || resolving || !current() || !shelf.rail.contains(card)) return;
           if (!active && model.recommendations?.read()?.has(item) !== false) return;
           if (active === item.id) { dismiss(); return; }
           resolving = true;
@@ -471,22 +573,61 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       }
       if (!active) {
         const viewer = model.recommendations;
-        const actions: HTMLButtonElement[] = [], undoRow: HTMLButtonElement[] = [];
-        rows.push(actions, undoRow);
-        let undo: string | undefined;
+        const undoRow: HTMLButtonElement[] = [];
+        rows.push(undoRow);
+        let undo: string | undefined, hold: number | undefined;
+        const cards = new Map<string, HTMLButtonElement>();
         const feedback = element("div", "pick-head");
         const note = element("span", "");
         note.setAttribute("role", "status");
         feedback.append(note);
         shelf.section.append(feedback);
+        let keyPress: { card: HTMLButtonElement; key: string } | undefined;
+        let pointer: PointerEvent | undefined;
+        let consumeRelease = false;
+        // Inerting the pressed card may retarget its compatibility click onto a newly opened action.
+        shell.addEventListener("pointerdown", () => { consumeRelease = false; }, true);
+        shell.addEventListener("click", event => {
+          if (!consumeRelease || !event.detail) return;
+          consumeRelease = false;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          context?.root.querySelector("button")?.focus({ preventScroll: true });
+        }, true);
+        const clearHold = () => {
+          window.clearTimeout(hold);
+          hold = keyPress = pointer = undefined;
+        };
+        holdPick = (card, key) => {
+          if (keyPress?.card === card && keyPress.key === key) return;
+          clearHold();
+          keyPress = { card, key };
+          hold = window.setTimeout(() => {
+            clearHold();
+            if (current() && document.activeElement === card) options();
+          }, 500);
+        };
+        shell.addEventListener("keyup", event => {
+          if (event.key !== keyPress?.key) return;
+          const { card } = keyPress;
+          clearHold();
+          event.preventDefault();
+          if (current() && document.activeElement === card) card.click();
+        });
+        signal.addEventListener("abort", clearHold, { once: true });
+        window.addEventListener("blur", clearHold, { signal });
+        shell.addEventListener("scroll", () => { if (pointer) clearHold(); }, true);
+        guardEpisodeScroll(shelf.rail);
         function draw() {
           if (!current()) return;
-          const wasInside = shelf.section.contains(document.activeElement);
+          clearHold();
+          const wasInside = !!context || shelf.section.contains(document.activeElement);
+          context?.close(false);
           const list = viewer?.read();
           remembered.delete(shelf.buttons);
-          remembered.delete(actions);
           remembered.delete(undoRow);
-          shelf.buttons.length = actions.length = undoRow.length = 0;
+          shelf.buttons.length = undoRow.length = 0;
+          cards.clear();
           shelf.rail.textContent = "";
           feedback.querySelector("button")?.remove();
           note.textContent = "";
@@ -494,35 +635,82 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           for (const item of items) {
             if (list.has(item)) continue;
             const pair = element("div", "pb-pick");
-            const hide = button("board-unhide", "Not interested");
-            const key = list.keyOf(item);
-            hide.setAttribute("data-dismiss-pick", key);
-            hide.setAttribute("aria-label", "Not interested in " + list.label(item));
-            hide.onclick = () => {
-              if (!current() || !shelf.rail.contains(hide)) return;
-              undo = key;
-              if (!list.hide(item)) { undo = undefined; draw(); note.textContent = list.failure; }
+            const card = movieCard(item);
+            const options = button("pb-options", "•••");
+            const key = list.keyOf(item), label = list.label(item);
+            cards.set(key, card);
+            card.setAttribute("aria-keyshortcuts", "Shift+F10");
+            options.setAttribute("aria-label", "More options for " + label);
+            options.setAttribute("aria-haspopup", "dialog");
+            const show = () => {
+              if (pointer) consumeRelease = true;
+              clearHold();
+              if (context || resolving || !current() || !shelf.rail.contains(card) || viewer?.read()?.has(item) !== false) return;
+              const root = element("div", "pb-context");
+              const menu = element("div", "pb-menu");
+              const hide = button("pb-more", "Not interested");
+              const back = button("pb-more", "Cancel");
+              root.setAttribute("role", "dialog");
+              root.setAttribute("aria-modal", "true");
+              root.setAttribute("aria-label", "More options for " + label);
+              hide.setAttribute("data-dismiss-pick", key);
+              hide.setAttribute("aria-label", "Not interested in " + label);
+              menu.append(element("strong", "", label), hide, back);
+              root.append(menu);
+              shell.append(root);
+              surface.inert = true;
+              const close = (restore: boolean) => {
+                if (context?.root !== root) return;
+                context = undefined;
+                surface.inert = false;
+                root.remove();
+                if (restore && current()) focus(card);
+              };
+              context = { root, close };
+              back.onclick = () => close(true);
+              root.onclick = event => { if (event.target === root) close(true); };
+              hide.onclick = () => {
+                if (context?.root !== root || !current() || !shelf.rail.contains(card)) return;
+                undo = key;
+                if (!list.hide(item)) { undo = undefined; draw(); note.textContent = list.failure; }
+              };
+              slide(menu, "translateY(.5rem)");
+              hide.focus({ preventScroll: true });
             };
-            pair.append(movieCard(item), hide);
-            actions.push(hide);
+            options.onclick = show;
+            card.addEventListener("contextmenu", event => { event.preventDefault(); show(); });
+            card.addEventListener("blur", () => { if (keyPress?.card === card) clearHold(); });
+            card.addEventListener("pointerdown", event => {
+              clearHold();
+              if (event.button !== 0 || event.isPrimary === false) return;
+              pointer = event;
+              hold = window.setTimeout(show, 500);
+            });
+            card.addEventListener("pointermove", event => {
+              if (pointer && Math.hypot(pointer.clientX - event.clientX, pointer.clientY - event.clientY) > 8) clearHold();
+            });
+            for (const event of ["pointerup", "pointercancel", "pointerleave"]) {
+              card.addEventListener(event, () => { if (pointer) clearHold(); });
+            }
+            pair.append(card, options);
             shelf.rail.append(pair);
           }
           const last = list.entries.find(row => row.key === undo);
           if (last) {
             note.textContent = "Hidden from recommendations.";
-            const restore = button("board-unhide", "Undo");
+            const restore = button("pb-more", "Undo");
             restore.setAttribute("data-undo-pick", "");
             restore.setAttribute("aria-label", "Undo hiding " + last.label);
             restore.onclick = () => {
               if (!current() || !feedback.contains(restore)) return;
-              if (list.undo(last.key)) focus(actions.find(b => b.dataset.dismissPick === last.key) ?? close);
+              if (list.undo(last.key)) focus(cards.get(last.key) ?? close);
               else { draw(); note.textContent = list.failure; }
             };
             undoRow.push(restore);
             feedback.append(restore);
           } else undo = undefined;
-          shelf.section.hidden = !actions.length && !last;
-          if (wasInside) focus(undoRow[0] ?? actions[0] ?? close);
+          shelf.section.hidden = !cards.size && !last;
+          if (wasInside) focus(undoRow[0] ?? shelf.buttons[0] ?? close);
         }
         const off = viewer?.observe(draw);
         if (off) signal.addEventListener("abort", off, { once: true });
@@ -533,7 +721,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       const selected = items.findIndex(item => item.id === active);
       const start = shelf.buttons[selected + 1] ?? shelf.buttons[selected] ?? shelf.buttons[0];
       if (active) remembered.set(shelf.buttons, start);
-      if (remote && rows[0] === shelf.buttons && document.activeElement === close) focus(start);
+      if (remote && rows[0] === shelf.buttons && document.activeElement === close) focus(start, true);
       else if (active) shelf.rail.scrollLeft = start.offsetLeft - shelf.buttons[0].offsetLeft;
       return shelf.buttons;
     }
@@ -556,7 +744,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       if (!group || !current()) return;
       const prior = panel.querySelector(".pb-rail");
       const buttons = movies(group.name, group.parts, group.active);
-      if (prior) {
+      if (prior && !prior.contains(document.activeElement) && !context && !panel.scrollTop) {
         panel.insertBefore(buttons[0].closest(".pb-rail")!, prior);
         rows.unshift(rows.pop()!);
       }
@@ -567,16 +755,43 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     return true;
   }
 
-  function move(direction: string) {
+  function options() {
+    const button = document.activeElement?.closest(".pb-pick")?.querySelector<HTMLButtonElement>(".pb-options");
+    if (!button || !pane?.contains(button)) return false;
+    button.click();
+    return true;
+  }
+
+  function move(direction: string, repeat = false) {
     if (!pane) return false;
+    if (context) {
+      const [hide, back] = context.root.querySelectorAll("button");
+      focus(direction === "Left" || direction === "Up" ? hide : back);
+      return true;
+    }
     const close = pane.querySelector<HTMLButtonElement>(".pb-close")!;
-    const selected = document.activeElement as HTMLElement;
+    const active = document.activeElement as HTMLElement;
+    const selected = active?.closest(".pb-pick")?.querySelector<HTMLElement>(".pb-card") ?? active;
     const available = rows.filter(row => row.length);
     const r = available.findIndex(row => row.includes(selected));
     const col = available[r]?.indexOf(selected) ?? -1;
     const sources = pane.classList.contains("pb-sources");
     const horizontal = direction === "Left" || direction === "Right";
     const delta = direction === "Right" || direction === "Down" ? 1 : -1;
+    // Read a tall source in overlapping steps before moving past it. The sticky header
+    // covers the top of the scrollport, and a remote cannot drag like a touch screen.
+    if (sources && !horizontal && r >= 0 && selected.classList.contains("pb-source")) {
+      const panel = pane.querySelector<HTMLElement>(".pb-panel")!;
+      const top = pane.querySelector<HTMLElement>(".pb-header")!.getBoundingClientRect().bottom;
+      const bottom = panel.getBoundingClientRect().bottom;
+      const card = selected.getBoundingClientRect();
+      const height = bottom - top;
+      const remaining = delta > 0 ? card.bottom - bottom : top - card.top;
+      if (height > 0 && card.height > height && remaining > 1) {
+        panel.scrollTop += delta * Math.min(remaining, height * .8);
+        return true;
+      }
+    }
     if (r >= 0) remembered.set(available[r], selected);
     const row = available[r < 0 ? 0 : r + delta];
     let next: HTMLElement | undefined;
@@ -588,14 +803,12 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       next = available[r][col + delta];
       if (!next && horizontal && stepEpisodes?.(selected, delta)) return true;
     }
-    else if (r >= 0 && row && selected.closest(".pb-pick") && row[col]?.closest(".pb-pick")) next = row[col];
+    else if (r >= 0 && !row && !repeat && direction === "Down" && options()) return true;
     else if (r >= 0 && row) next = remembered.get(row) || row[0];
-    if (next) {
-      next.focus({ preventScroll: true });
-      next.scrollIntoView({ block: "nearest", inline: "nearest" });
-    } else if (direction === "Up" && (selected?.classList.contains("episode-query") ||
+    if (next) focus(next);
+    else if (direction === "Up" && (selected?.classList.contains("episode-query") ||
         selected?.classList.contains("episode-clear"))) close.focus();
-    else if (direction === "Up") dismiss();
+    else if (direction === "Up") back();
     else if (r < 0) close.focus();
     return true;
   }
@@ -613,19 +826,24 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     }
     if (event.altKey || event.ctrlKey || event.metaKey) return false;
     if (event.key === "Escape" || event.key === "Backspace" || event.key === "GoBack") {
-      if (!event.repeat) dismiss();
+      if (!event.repeat) back();
       return true;
     }
-    if (/^Arrow(Up|Down|Left|Right)$/.test(event.key)) return move(event.key.slice(5));
+    if (/^Arrow(Up|Down|Left|Right)$/.test(event.key)) return move(event.key.slice(5), event.repeat);
+    if (event.key === "ContextMenu" || event.key === "F10" && event.shiftKey) {
+      return !!context || event.repeat || options();
+    }
     if (event.key === "Tab") {
-      const all = Array.from(pane.querySelectorAll<HTMLElement>("button, input")).filter(node => !node.closest("[hidden]"));
+      const all = Array.from((context?.root ?? pane).querySelectorAll<HTMLElement>("button, input")).filter(node => !node.closest("[hidden]"));
       const current = all.indexOf(document.activeElement as HTMLElement);
-      all[(current + (event.shiftKey ? -1 : 1) + all.length) % all.length]?.focus();
+      focus(all[(current + (event.shiftKey ? -1 : 1) + all.length) % all.length]);
       return true;
     }
     if (["Select", "Enter", " "].includes(event.key)) {
       if (!event.repeat && document.activeElement instanceof HTMLButtonElement && pane.contains(document.activeElement)) {
-        document.activeElement.click();
+        const card = document.activeElement;
+        if (holdPick && card.classList.contains("pb-card") && card.closest(".pb-pick")) holdPick(card, event.key);
+        else card.click();
       }
       return true;
     }
@@ -633,16 +851,18 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   }
   const gamepad = ({ action, repeat }: Pick<ControllerInputEvent, "action" | "repeat">) => {
     if (!pane) return false;
-    if (action.startsWith("move")) return move(action.slice(4));
+    if (!repeat && action === "back") return back();
+    if (!repeat && action === "info" && !context && options()) return true;
+    if (action.startsWith("move")) return move(action.slice(4), repeat);
     if (!repeat && action === "select" && document.activeElement instanceof HTMLButtonElement &&
         pane.contains(document.activeElement)) document.activeElement.click();
     return true;
   };
-  const checkOwner = () => { if (pane && !permitted()) retire(); };
+  const checkOwner = () => { if ((pane || closing) && !permitted()) retire(); };
   const offOwner = onSessionAuthority(checkOwner);
   const storage = (event: StorageEvent) => {
     // The episode drawer caches the spoiler decision for every mounted card.
-    if (pane && (!event.key || event.key.startsWith("vortx.history.") || event.key.startsWith("vortx.web.cw.removed."))) {
+    if ((pane || closing) && (!event.key || event.key.startsWith("vortx.history.") || event.key.startsWith("vortx.web.cw.removed."))) {
       retire();
       return;
     }
@@ -650,14 +870,14 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   };
   window.addEventListener("storage", storage);
   const onTitles = (e: MouseEvent) => open("titles", e.detail === 0);
-  const onSources = (e: MouseEvent) => open("sources", e.detail === 0);
+  const onSources = (e: MouseEvent) => open("sources", e.detail === 0, sources ?? undefined);
   opener?.addEventListener("click", onTitles);
   sources?.addEventListener("click", onSources);
   document.addEventListener("visibilitychange", retire);
   window.addEventListener("vortx:addons-changed", retire);
   window.addEventListener("vortx:profile-changed", retire);
   return {
-    open, key, dismiss, gamepad, panel: () => pane,
+    open, key, dismiss, back, gamepad, panel: () => pane,
     dispose() {
       offOwner();
       window.removeEventListener("storage", storage);

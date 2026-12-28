@@ -163,6 +163,14 @@ export function wirePlayerEditors(host: HTMLElement, desktopAvailable: boolean, 
   }
 }
 
+/** A panel owns Back before its focused control handles Enter or the page handles Escape. */
+export function playerPanelBack(event: KeyboardEvent): boolean {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+  return event.code === "Escape" || ["Escape", "BrowserBack", "GoBack", "XF86Back", "Backspace"].includes(event.key) ||
+    (["Enter", "Select", " "].includes(event.key) && event.target instanceof HTMLElement &&
+      event.target.matches(".pl-back, .player-close"));
+}
+
 type BarOptions = {
   native: boolean;
   current: () => boolean;
@@ -264,6 +272,7 @@ export function mountActionBar(host: HTMLElement, menu: HTMLElement, options: Ba
     refresh();
   };
   const finish = () => {
+    if (!current() || !options.canEdit()) return options.close();
     panel.hidden = true;
     menu.hidden = false;
     edit.focus();
@@ -279,7 +288,10 @@ export function mountActionBar(host: HTMLElement, menu: HTMLElement, options: Ba
   // Close before the original click handler checks whether the picture is clear for the action.
   secondary.addEventListener("click", event => {
     if (!current()) { event.stopImmediatePropagation(); return; }
-    if (!menu.hidden && (event.target as HTMLElement).closest("button")) {
+    const button = (event.target as HTMLElement).closest("button");
+    // A child panel needs to see its real launcher before the menu disappears.
+    if (button?.matches('#pl-subs-btn, #pl-sources[aria-haspopup="dialog"], [data-native-action="info"]')) return;
+    if (!menu.hidden && button) {
       options.close();
       more.focus();
     }

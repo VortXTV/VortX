@@ -4,7 +4,8 @@ import { continueWatchingIdentityKeys } from "../lib/continue-watching-dedupe";
 import type { HomeWatchOptions, openHomeChoices } from "../lib/homeChoices";
 import type { HistoryPlayback, ViewerHistory } from "../lib/nativeSyncProjection";
 import { hashFor } from "../lib/router";
-import { continueWatching, hasNativeAccountProjection, type CWEntry } from "../lib/store";
+import { sessionOwner } from "../lib/vault";
+import { captureProgressAdmission, continueWatching, hasNativeAccountProjection, hasWatchClockWarning, type CWEntry } from "../lib/store";
 import type { MetaItem } from "../lib/types";
 import { historyEntry } from "../lib/watchHistoryFile";
 
@@ -19,6 +20,40 @@ function options(viewer: Viewer) {
 }
 
 const href = ({ id, type }: MetaItem) => hashFor({ name: "detail", type, id });
+
+/** Only the press on a painted progress card carries this offer. A title URL never does. */
+export interface ResumeVisit {
+  entry: CWEntry;
+  current: () => boolean;
+}
+
+function resumeVisit(entry: CWEntry, viewer: NonNullable<Viewer>): ResumeVisit | undefined {
+  const { id, type, resumeId, position, duration, updatedAt, nativeAccepted } = entry;
+  if (!id.trim() || !resumeId.trim() || (type !== "movie" && type !== "series") ||
+      !Number.isFinite(position) || !Number.isFinite(duration) || !Number.isFinite(updatedAt) ||
+      position < 0 || duration < 0 || (duration && position > duration) ||
+      (nativeAccepted ? !hasNativeAccountProjection() : !position || !duration) ||
+      (type === "movie" && resumeId !== id)) return;
+  const admitted = captureProgressAdmission();
+  const current = () => {
+    const live = viewer.current();
+    if (!live || !admitted() || hasWatchClockWarning()) return false;
+    const matches = (row: CWEntry) => row.type === type && row.id === id && row.resumeId === resumeId &&
+      row.position === position && row.duration === duration && row.updatedAt === updatedAt &&
+      row.nativeAccepted === nativeAccepted;
+    if (!continueWatching().some(matches)) return false;
+    if (nativeAccepted) {
+      // Native display metadata can name a different episode from its watch key. A conflict
+      // is skipped by the read-only history projection. Zero offsets have no history entry.
+      const history = live.confirmedHistory();
+      return !!history && (!history.skipped || history.entries.some(row => !row.watched && row.type === type &&
+        row.metaId === id && row.videoId === resumeId && row.at * 1000 === updatedAt && row.offsetMs / 1000 === position));
+    }
+    // Shared legacy browser keys cannot establish that a signed-in viewer owns a previous session's plays.
+    return !sessionOwner().session || hasNativeAccountProjection() || live.history().some(matches);
+  };
+  if (current()) return { entry, current };
+}
 
 /** Index one accepted snapshot. Only an exact, typed title completion can
  *  filter a catalogue. Episode ends can still name a recently watched show. */
@@ -65,12 +100,14 @@ function watchIndex(source: ViewerHistory | null, progress: CWEntry[], recent: b
 /** The board owns one set of controls and one index. Paging only inspects the
  *  appended DOM nodes. A preference change can reuse every loaded poster. */
 export function bindHomeWatch(viewer: Viewer, current: () => boolean,
-  rails: (rows: CWEntry[], split: boolean, recent: MetaItem[]) => string, changed: () => void) {
+  rails: (rows: CWEntry[], split: boolean, recent: MetaItem[]) => string, changed: () => void,
+  resume?: (visit: ResumeVisit) => void) {
   const host = document.getElementById("home-viewing");
   const editor = document.getElementById("home-watch-options");
   const edit = document.getElementById("edit-catalogs");
   const status = document.getElementById("catalog-status");
   let saved = options(viewer);
+  let painted = new Map<string, CWEntry>();
   let watched = new Set<string>();
   const active = () => !!host?.isConnected && current() && (!viewer || !!viewer.current());
   if (host) bindPosterOwner(host, viewer ? () => !!viewer.current() : capturePosterViewer());
@@ -83,14 +120,17 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
     const focus = document.activeElement;
     const wasInside = !!focus && host.contains(focus);
     const previous = wasInside && (focus.closest(".card-wrap")?.querySelector("a.poster") ?? focus).getAttribute("href");
+    painted = new Map(progress.map(row => [href(row), row]));
     host.innerHTML = rails(progress, saved.split, titles);
     badges?.paint(host);
     host.hidden = !host.children.length;
     if (wasInside) {
       const links = Array.from(host.querySelectorAll<HTMLElement>("a.poster"));
       const same = links.find(link => link.getAttribute("href") === previous);
-      const remove = focus.classList.contains("card-remove") && same?.closest(".card-wrap")?.querySelector<HTMLElement>(".card-remove");
-      (remove || same || links[0] || edit)?.focus();
+      const action = focus.classList.contains("card-remove") ? ".card-remove"
+        : focus.classList.contains("card-details") ? ".card-details" : null;
+      const control = action && same?.closest(".card-wrap")?.querySelector<HTMLElement>(action);
+      (control || same || links[0] || edit)?.focus();
     }
   }
 
@@ -140,6 +180,19 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
     // A click may beat the storage event for a profile switch. Do not let an
     // outgoing rail remove progress from the newly selected viewer.
     if (!active()) { event.preventDefault(); event.stopPropagation(); return; }
+    const card = (event.target as HTMLElement).closest<HTMLAnchorElement>(".card-wrap a.poster");
+    if (resume && card && viewer && !event.defaultPrevented && !event.altKey && !event.metaKey &&
+        !event.shiftKey && !event.ctrlKey && !event.button && host.contains(card)) {
+      // A touch hold can produce a trailing click on the poster underneath the menu.
+      if (document.body.querySelector(".ctx-menu")) { event.preventDefault(); event.stopPropagation(); return; }
+      const entry = painted.get(card.getAttribute("href") ?? "");
+      const visit = entry && resumeVisit(entry, viewer);
+      if (visit) {
+        event.preventDefault();
+        resume(visit);
+        return;
+      }
+    }
     if ((event.target as HTMLElement).closest("#home-hide-recent") && save({ ...saved, recent: false })) {
       (edit && !edit.hidden ? edit : document.getElementById("featured-auto"))?.focus();
     }

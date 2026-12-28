@@ -329,6 +329,8 @@ PRESENTATION = "static func presentation(for"
 DECISION = (
     PRESENTATION,
     "static func spotlightOrder(",
+    "private static func rotate(",
+    "private static func mixed(",
     "private static func uniqueRows(",
     "static func displayLabels(",
 )
@@ -363,7 +365,7 @@ def _() -> None:
 @check("a presentation decision that looks at the disk is refused")
 def _() -> None:
     snapshot = read(SNAPSHOT)
-    signature = PRESENTATION + " result: ReadResult) -> Presentation {\n"
+    signature = PRESENTATION + " result: ReadResult, visit: Int? = nil) -> Presentation {\n"
     probe = "        if FileManager.default.fileExists(atPath: \"/\") { return .none }\n"
     rejects(presentation_contract, changed(snapshot, signature, signature + probe))
 
@@ -992,7 +994,7 @@ SHOWN_WORDS = "private enum Shown: String"
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 LOAD_START = "        let result = TopShelfSnapshot.readResult()\n"
-LOAD_RENDER = "let rendered = render(TopShelfSnapshot.presentation(for: result))\n"
+LOAD_RENDER = "let rendered = render(TopShelfSnapshot.presentation(for: result, visit: Int.random(in: 0...Int.max)))\n"
 LOAD_END = "        completionHandler(rendered.content)\n"
 SLOT_GENRE = "        shelf.genre = item.genre\n"
 SLOT_DISPLAY = "        shelf.displayAction = open\n"
@@ -1359,7 +1361,7 @@ FETCHER_SOURCE = "app/SourcesTV/TopShelfWideArtFetcher.swift"
 FETCHER_TEST = "app/Tests/TopShelfWideArtFetcherTests.swift"
 FETCHER_SLICE = ("app/SourcesShared/TopShelfSnapshot.swift", PLAN_SOURCE, "app/SourcesShared/TraktArtworkPolicy.swift",
                  FETCHER_SOURCE)
-FETCHER_IMPORTS = ("Foundation", "ImageIO", "CoreGraphics")
+FETCHER_IMPORTS = ("Foundation", "ImageIO", "CoreGraphics", "CoreText")
 FETCHER_NEVER = ("MainActor", "OperationQueue", "Thread", "NotificationCenter", "detached", "concurrent",
                  "UserDefaults", "Bundle", "ProcessInfo", "containerURL", "appGroupID", "appGroupSource", "FileManager",
                  "removeItem", "moveItem", "copyItem", "replaceItemAt", "rename", "unlink", "createDirectory",
@@ -1389,7 +1391,7 @@ OFF_POOL_SHAPE = ("let ticket = DecodeTicket() return await withTaskCancellation
                   "let delivery: @Sendable (Examined) -> Void = { (result: Examined) -> Void in "
                   "continuation.resume(returning: result) } guard ticket.start(delivery) else { return } "
                   "let work: @Sendable () -> Void = { () -> Void in ticket.finish(examine(statusCode: statusCode, "
-                  "mimeType: mimeType, body: body, maxPixelWidth: maxPixelWidth, logo: logo, ticket: ticket)) } "
+                  "mimeType: mimeType, body: body, maxPixelWidth: maxPixelWidth, logo: logo, ticket: ticket, title: title)) } "
                   "decodeQueue.async(execute: work) } } onCancel: { ticket.cancel() }")
 ENCODE = "static func encodeJPEG("
 FETCH_EXAMINE = "let examined = await examineOffPool(statusCode: status, mimeType: mime, body: body,"
@@ -3279,11 +3281,11 @@ SHELF_TASK = ".task(id: shelfTrailerTaskID) { await playShelfTrailerIfClaimed() 
 TRAILER_RESOLVERS = ("YouTubeDirectResolver", "resolveFullTrailerURL", "preferredTrailerYouTubeID", "directTrailerURL",
                      "PlaybackRequest", "StremioServer", "presenter", "openTrailerInYouTubeApp")
 LEDGER_READ = ("let ledger = UserDefaults.standard.stringArray(forKey: trailerLedgerKey) ?? [] "
-               "return ledger.prefix(TopShelfSnapshot.maxRecommended).contains(trailerLedgerEntry(type: type, id: id))")
+               "return ledger.prefix(TopShelfSnapshot.maxSpotlightPool).contains(trailerLedgerEntry(type: type, id: id))")
 LEDGER_RECORD = "private static func recordTrailerLedger(_ recommended: [TopShelfSnapshot.Item],"
 LEDGER_RECORD_BODY = ("guard recommended.isEmpty || result == .written || result == .unchanged else { return } "
                       "var ledger: [String] = [] "
-                      "for item in recommended where ledger.count < TopShelfSnapshot.maxRecommended { "
+                      "for item in recommended where ledger.count < TopShelfSnapshot.maxSpotlightPool { "
                       "let entry = trailerLedgerEntry(type: item.type, id: item.id) "
                       "if !ledger.contains(entry) { ledger.append(entry) } } "
                       "let defaults = UserDefaults.standard "
@@ -3519,10 +3521,10 @@ def _() -> None:
     writer = read(WRITER)
     rejects(trailer_ledger_contract, changed(writer, "        guard recommended.isEmpty || result == .written || "
                                                      "result == .unchanged else { return }\n", ""))
-    rejects(trailer_ledger_contract, changed(writer, " where ledger.count < TopShelfSnapshot.maxRecommended", ""))
+    rejects(trailer_ledger_contract, changed(writer, " where ledger.count < TopShelfSnapshot.maxSpotlightPool", ""))
     rejects(trailer_ledger_contract, changed(writer, "        guard (defaults.stringArray(forKey: trailerLedgerKey) ?? [])"
                                                      " != ledger else { return }\n", ""))
-    rejects(trailer_ledger_contract, changed(writer, "return ledger.prefix(TopShelfSnapshot.maxRecommended).contains(",
+    rejects(trailer_ledger_contract, changed(writer, "return ledger.prefix(TopShelfSnapshot.maxSpotlightPool).contains(",
                                              "return ledger.contains("))
     record = "        recordTrailerLedger(outcome.content?.recommended ?? content.recommended, after: result)\n"
     rejects(trailer_ledger_contract, changed(writer, record, ""))
@@ -3839,7 +3841,7 @@ IN_FLIGHT = "@MainActor private static var wideFetchesInFlight: Set<String> = []
 CLAIM_BUSY = "if wideFetchesInFlight.contains(address) { return .busy }"
 CLAIM_HOLD = "wideFetchesInFlight.insert(address) return .fetch(temporary)"
 STEP_TAIL = ("let step = await fetchAndCommit(address, into: temporary, slots: slots, profileID: profileID, "
-             "generation: generation, seconds: remaining, pixelWidth: pixelWidth) "
+             "generation: generation, seconds: remaining, pixelWidth: pixelWidth, titleJob: titleJob) "
              "await MainActor.run { () -> Void in releaseWideFetch(address) } return step")
 WIDE_STEP = "private static func wideStep("
 CLAIM_WHEN_FREE = "private static func claimWhenFree("
@@ -4038,6 +4040,9 @@ def wide_width_contract(writer: str, fetcher: str) -> None:
         raise ValueError("the stored width is not read from the display through the fetcher's rule")
     if not re.search(r"@MainActor\s*private\s+static\s+var\s+wideStoredPixelWidth", code):
         raise ValueError("the display's width is read off the main actor")
+    titled = calls(code, "TopShelfWideArtFetcher.renderTitle")
+    if len(titled) != 1 or FETCH_WIDTH not in squeeze(titled[0][1]):
+        raise ValueError("the title fallback must use the width of the display")
     fetched = calls(code, "TopShelfWideArtFetcher.fetch")
     if len(fetched) != 1 or FETCH_WIDTH not in squeeze(fetched[0][1]):
         raise ValueError("the fetcher is not handed the width read for this display")
@@ -4061,8 +4066,12 @@ def _() -> None:
 @check("a writer that encodes at the fixed 4K bound, or a fetcher that ignores the width it is handed, is refused")
 def _() -> None:
     writer, fetcher = read(WRITER), read(FETCHER)
-    rejects(wide_width_contract, changed(writer, FETCH_WIDTH, "maxPixelWidth: TopShelfWideArtFetcher.maxPixelWidth"),
-            fetcher)
+    for anchor in ("TopShelfWideArtFetcher.fetch(", "TopShelfWideArtFetcher.renderTitle("):
+        start = writer.index(anchor)
+        end = writer.index(FETCH_WIDTH, start) + len(FETCH_WIDTH)
+        call = writer[start:end]
+        rejects(wide_width_contract, changed(writer, call, call.replace(
+            FETCH_WIDTH, "maxPixelWidth: TopShelfWideArtFetcher.maxPixelWidth")), fetcher)
     rejects(wide_width_contract, changed(writer, "@MainActor " + WIDE_WIDTH, WIDE_WIDTH), fetcher)
     rejects(wide_width_contract, writer, changed(fetcher, FETCH_EXAMINE_WIDTH,
                                                  "body: body,\n                                            "

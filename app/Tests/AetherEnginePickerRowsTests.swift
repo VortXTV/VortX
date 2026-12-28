@@ -51,6 +51,11 @@ struct OptionRow {
     }
 }
 @MainActor final class TVFixture: Fixture {
+    enum Preference { case avfoundation, mpv }
+    var initialEnginePreference: Preference?
+    var avEngineFailed = false, routedToAVPlayer = true
+    var useAetherEngine: Bool { aetherLatch == true && !aetherEngineFailed && manualEngineAVPlayer == nil }
+// @source:tvAVRoute
 // @source:tvUncommitted
 // @source:tvAvailability
 // @source:tvReady
@@ -92,6 +97,18 @@ struct OptionRow {
                     && fixture.engineLatch == false && !fixture.aetherEngineFailed,
                     "actual Aether latch assignments leave libmpv as failure destination")
             }
+        }
+        do {
+            let tv = TVFixture()
+            tv.initialEnginePreference = .avfoundation
+            check(tv.useAVPlayerEngine, "Apple TV honours the initial AVPlayer choice")
+            tvAether(tv)?.action()
+            check(tv.useAetherEngine && !tv.useAVPlayerEngine, "Aether supersedes the initial AVPlayer choice")
+            tv.aetherEngineFailed = true
+            check(!tv.useAetherEngine && !tv.useAVPlayerEngine,
+                  "a failed Aether mount falls back once without reopening the outgoing AVPlayer")
+            tv.switchPlayerEngine(toAVPlayer: true)
+            check(tv.useAVPlayerEngine, "a later explicit AVPlayer choice is still honoured")
         }
         do {
             let mac = MacFixture(); let old = macAether(mac)

@@ -16,6 +16,9 @@ class PreparedUpNextWiringContractTest {
     private val tv = File("src/main/kotlin/com/vortx/android/ui/tv/TvApp.kt").readText()
     private val model = File("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt").readText()
 
+    private val launch = File("src/main/kotlin/com/vortx/android/ui/ContinueWatchingLaunch.kt").readText()
+    private val start = model.substringAfter("suspend fun playContinueWatching(").substringBefore("\n    }\n")
+
     private fun tick(shell: String) = shell.substringAfter("onWarmNext = onWarmNext@{").substringBefore("onBack =")
 
     @Test fun `each shell tells the policy what the value may get again and re-warms without resolving`() {
@@ -45,52 +48,56 @@ class PreparedUpNextWiringContractTest {
         assertTrue(record.contains("PreparedEpisodePickStore(app).record("))
     }
 
-    @Test fun `Up next starts the prepared source only after the direct resume checks`() {
-        val open = phone.substringAfter("val openDirectResume: (MetaItem) -> Unit").substringBefore("var playingEngineOverride")
-        assertTrue(open.contains("PreparedUpNextStart.pickFor(appContext, item)"))
-        val effect = phone.substringAfter("LaunchedEffect(detailVm, pendingDirectResumeTarget)")
-            .substringBefore("val randomRequestForDetail")
-        assertTrue(effect.contains("profileStore?.needsPicker == false"))
-        assertTrue(effect.contains("!fileRecoveryPausedNow()"))
-        assertTrue(effect.contains("current.continueWatchingAdmission?.isCurrent() != false"))
-        assertTrue(effect.contains("detailVm.playPreparedUpNext(upNext)"))
-
-        val tvOpen = tv.substringAfter("fun openDetail(item: MetaItem, tryLocalResume: Boolean = false)")
-            .substringBefore("fun openLibraryPlay(")
-        assertTrue(tvOpen.contains("PreparedUpNextStart.pickFor("))
-        assertTrue(tvOpen.contains("pendingUpNextStart = null"))
-        val tvEffect = tv.substringAfter("LaunchedEffect(detailVm, upNextStart)").substringBefore("TvDetailScreen(")
-        assertTrue(tvEffect.contains("profileStore?.needsPicker == false"))
-        assertTrue(tvEffect.contains("!fileRecoveryPausedNow()"))
-        assertTrue(tvEffect.contains("playing == null"))
-        assertTrue(tvEffect.contains("current.continueWatchingAdmission?.isCurrent() != false"))
-        assertTrue(tvEffect.contains("detailVm.playPreparedUpNext(start.pick)"))
-
-        val play = model.substringAfter("fun playPreparedUpNext(").substringBefore("\n    }\n")
-        assertTrue(play.contains("continueWatchingAdmittedResult(continueWatchingAdmission)"))
-        assertTrue(play.contains("PreparedEpisodePickPolicy.sourceToStart("))
-        assertTrue("the binge transport keeps an instant binge off a raw swarm",
-            play.contains("playAutomatically(source, preserveAudioIntent = true,"))
+    @Test fun `both shells bind the original local card and revalidate it before handing off`() {
+        for ((name, shell) in listOf("phone" to phone, "tv" to tv)) {
+            assertTrue(name, shell.contains("ContinueWatchingRequest.capture("))
+            val effect = shell.substringAfter("ContinueWatchingLaunch(resume, detailVm,").substringBefore("return@keyedContent")
+            assertTrue(name, effect.contains("profileStore?.needsPicker == false"))
+            assertTrue(name, effect.contains("!fileRecoveryPausedNow()"))
+            assertTrue(name, effect.contains("playing == null"))
+            assertTrue(name, effect.contains("=== resume"))
+            assertTrue(name, effect.contains("detailGeneration =="))
+        }
+        assertTrue(launch.contains("PreparedUpNextStart.pickFor(context, item)"))
+        assertTrue(launch.contains("item.continueWatchingAdmission?.canStart() == true"))
+        assertTrue(launch.contains("viewModel.playContinueWatching(request.item, request.upNext, ::admitted)"))
+        assertTrue(launch.contains("!admitted() || !ready.isAdmitted()"))
+        assertTrue(launch.contains("viewModel.abandonPlaybackRoute()"))
+        assertTrue(launch.contains("BackHandler(onBack = cancel)"))
+        assertTrue(launch.contains("Lifecycle.Event.ON_PAUSE"))
+        assertTrue(launch.contains("viewModel.metaUnavailable"))
+        assertTrue(launch.contains("viewModel.movieFiles.shown"))
     }
 
     @Test fun `the original Up next choice guards the row wait and the final resolver publication`() {
-        val start = model.substringAfter("fun playPreparedUpNext(").substringBefore("\n    }\n")
         assertTrue(start.contains("pick.access ?: return false"))
-        assertTrue(start.contains("playbackResolveFence.attemptGeneration != attempt"))
-        assertTrue(start.contains("preparedAdmission ="))
+        assertTrue(start.contains("continueWatchingAdmittedResult(continueWatchingAdmission)"))
+        assertTrue(start.contains("awaitRememberedPublication("))
+        assertTrue(start.contains("playbackResolveFence.attemptGeneration != generation"))
+        assertTrue(start.contains("PreparedEpisodePickPolicy.sourceToStart("))
+        assertTrue(start.contains("preparedAdmission = { accepts(source) }"))
+        assertTrue(start.contains("source !== preparedRow || preparedCurrent(prepared)"))
         val resolve = model.substringAfter("val resolveLease = playbackResolveFence.begin(request) {")
             .substringBefore("val nextPlayback = result.fold(")
         assertTrue(resolve.contains("preparedAdmission?.invoke() != false"))
+        assertTrue(resolve.contains("val instantOnly = continueWatching != null ||"))
         assertTrue(resolve.substringAfter("withBingeTransport(instantOnly)").contains("!canPublishPlaybackResolve(resolveLease)"))
     }
 
-    @Test fun `fresh Home hints with no accepted mount open the exact source picker without resolving`() {
-        val home = model.substringAfter("fun playPreparedUpNext(").substringBefore("\n    }\n")
-        val admission = home.indexOf("automaticChoiceForAdvance(pick.videoId)")
-        val choice = home.indexOf("showEpisodeSources(pick.videoId)")
-        val resolve = home.indexOf("playAutomatically(source,")
-        assertTrue(admission >= 0 && choice > admission && resolve > choice)
-        assertTrue(home.substring(choice, resolve).contains("return@launch"))
+    @Test fun `a fresh explicit press uses an admitted current source without authorizing a provider write`() {
+        val target = start.indexOf("continueWatchingStart(item, detail, request.targetId)")
+        val choice = start.indexOf("continueWatchingSources(remembered, best, ranked, floor, target.episode, debridHash)")
+        val resolve = start.indexOf("play(source, manualPick = false")
+        assertTrue(target >= 0 && choice > target && resolve > choice)
+        assertFalse(start.contains("providerPlayAdmission("))
+        assertFalse(start.contains("randomPlay ="))
+        assertTrue(start.contains("continueWatching = target"))
+        assertTrue(start.contains("preparedRow != null && !prepared.torrent"))
+        assertTrue(start.contains("saved?.takeIf { it.debridService != null }?.infoHash"))
+        assertTrue(start.contains("startPositionOverrideMs = target.offsetMs.takeIf { upNext == null }"))
+    }
+
+    @Test fun `manual episode source choice still shows and focuses the source picker`() {
         val prompt = model.substringAfter("fun showEpisodeSources(").substringBefore("\n    }\n")
         assertTrue(prompt.contains("pendingAutoPick = false"))
         assertTrue(prompt.contains("selectEpisode(target.id, userTap = false)"))

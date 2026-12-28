@@ -93,7 +93,7 @@ const art = (path: unknown, size = "w342") => typeof path === "string" && /^\/[a
 const valid = (id: unknown): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0;
 
 export function movieGroup(data: unknown, current: number): MovieGroup | null {
-  type Part = { id: number; title: string; release_date: string; poster_path: string; adult?: boolean };
+  type Part = { id: number; title: string; release_date: string; poster_path: string; backdrop_path?: string; adult?: boolean };
   const metadata = data as { name?: unknown; parts?: Part[] } | null;
   if (!Array.isArray(metadata?.parts)) return null;
   const seen = new Set<number>();
@@ -103,7 +103,7 @@ export function movieGroup(data: unknown, current: number): MovieGroup | null {
     seen.add(row.id);
     return true;
   }).sort((a,b) => a.release_date.localeCompare(b.release_date)).map(part => ({
-    type: "movie", id: "tmdb:" + part.id, name: part.title, poster: art(part.poster_path),
+    type: "movie", id: "tmdb:" + part.id, name: part.title, poster: art(part.poster_path), background: art(part.backdrop_path, "w500"),
   }));
   if (parts.length < 2 || !seen.has(current)) return null;
   return { parts, active: "tmdb:" + current,
@@ -168,7 +168,8 @@ export function browseCatalog(model: PlayerBrowse, signal: AbortSignal) {
           if (image && Number.isSafeInteger(season.season_number)) images.set(season.season_number, image);
         }
       }
-      return images;
+      const background = !movie && n && same() && meta?.id === n ? art(meta.backdrop_path, "w500") : undefined;
+      return { images, background };
     },
     async season(season: number) {
       const extras: SeasonExtras = { images: new Map(), ratings: new Map() };

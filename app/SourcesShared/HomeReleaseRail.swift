@@ -215,6 +215,12 @@ struct HomeReleaseRail: View {
         .accessibilityLabel(Text(verbatim: card.name))
         .accessibilityValue(Text("\(kind), \(day)"))
         .accessibilityHint("Opens details")
+        .posterTitleMenu(type: card.type, id: card.id, title: card.name)
+        .posterTrailerWhile {
+            guard let snapshot else { return false }
+            return snapshot.key == key && snapshot.releases.refresh > Date() && visit()?.key == key
+                && snapshot.releases.cards.contains { $0.focusID == card.focusID && $0.row == card.row }
+        }
         #if os(macOS)
         if let focus {
             let target = MacBrowseFocus.card(rail: HomeReleaseKeyboard.rail, item: card.focusID)

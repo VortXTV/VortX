@@ -84,7 +84,7 @@ private enum MPVAudioRoutePolicyTests {
         ), let modeSwitch = section(
             source,
             from: "func setAudioOutputMode(_ mode: AudioOutputMode)",
-            to: "/// Live numbers for the player's"
+            to: "var playbackInfoGeneration:"
         ), let routeChange = section(
             source,
             from: "@objc private nonisolated func audioRouteChanged(_ note: Notification)",
@@ -147,7 +147,7 @@ private enum MPVAudioRoutePolicyTests {
               let route = section(source, from: "@objc private nonisolated func audioRouteChanged(_ note: Notification)", to: "#endif   // canImport(UIKit): audio-session + lifecycle observers are iOS/tvOS only"),
               let track = section(source, from: "func setAudioTrack(_ id: Int)", to: "func setSubtitleTrack(_ id: Int)") else { return false }
         return ordered(["for (key, value) in PlaybackSettings.parsedCustomMpvOptions",
-                        "if startMuted {", "if previewAudio {", "setCategory(.ambient", "previewAudio = false",
+                        "if startMuted {", "if previewAudio {", "previewSound.permitted", "restorePreviewSession(",
                         "if !previewAudio {", "let disabledAudio = mpv_set_option_string(mpv, \"aid\", \"no\")",
                         "guard disabledAudio >= 0 else {", "mpv = nil", "mpv_terminate_destroy(failedContext)"], in: setup)
             && ordered(["guard !startMuted else { return }", "AVAudioSession.sharedInstance()"], in: refresh)
@@ -155,9 +155,22 @@ private enum MPVAudioRoutePolicyTests {
             && ordered(["guard !startMuted else { return }", "DispatchQueue.main.async"], in: route)
             && ordered(["guard !startMuted else { return }", "TrackSelector.shouldApplyAudioSelection", "setString(MPVProperty.aid"], in: track)
             && source.contains("if !startMuted || previewAudio, let sidecar {")
-            && source.contains("if startMuted || !PlaybackSettings.keepPlayingInBackground { pause() }")
+            && source.contains("if !ApplePlaybackLifecycle.shared.manages(self) {\n            pause()")
             && source.contains("guard muted || !startMuted || previewAudio else { return }")
             && source.contains("if !startMuted {\n            NotificationCenter.default.addObserver(self, selector: #selector(audioRouteChanged)")
+    }
+
+    static func hasPreviewActivationRecovery(_ source: String) -> Bool {
+        guard let setup = section(source, from: "func setupMpv()", to: "let initializationStatus = mpv_initialize(mpv)"),
+              let restore = section(source, from: "private func restorePreviewSession(", to: "var trailerSoundEnabled: Bool")
+        else { return false }
+        return ordered(["if previewAudio {", "restorePreviewSession(", "if !previewAudio {", "playAudioSidecarURL = nil"], in: setup)
+            && ordered(["UIApplication.shared.applicationState == .active", "!FullscreenPlaybackGate.shared.playerActive",
+                        "#if os(tvOS)", ".playback", ".mixWithOthers", "#else", ".ambient",
+                        "try session.setActive(true)", "routeRate(session.sampleRate)"], in: restore)
+            && source.contains("previewSound.takeActivationRetry()")
+            && source.contains("diagnosticString(\"current-ao\")")
+            && source.contains("diagnosticInt(\"audio-out-params/samplerate\")")
     }
 
     static func main() throws {
@@ -243,6 +256,8 @@ private enum MPVAudioRoutePolicyTests {
         let app = testFile.deletingLastPathComponent().deletingLastPathComponent()
         let controllerURL = app.appendingPathComponent("Sources/Player/MPVMetalViewController.swift")
         let modeURL = app.appendingPathComponent("Sources/Player/AudioOutputMode.swift")
+        let lifecycleURL = app.appendingPathComponent("SourcesShared/ApplePlaybackLifecycle.swift")
+        let lifecycle = try String(contentsOf: lifecycleURL, encoding: .utf8)
         let controller = try String(contentsOf: controllerURL, encoding: .utf8)
         let modeSource = try String(contentsOf: modeURL, encoding: .utf8)
 
@@ -262,6 +277,18 @@ private enum MPVAudioRoutePolicyTests {
               clearsStaleSampleRate(controller))
         check("DiagnosticsLog receipt is bounded to route-policy facts", hasDiagnosticsReceipt(controller))
         check("silent previews disable audio after custom options and ignore audio routes", hasSilentPreviewIsolation(controller))
+        check("opted-in previews keep sidecars during session recovery and require a real output", hasPreviewActivationRecovery(controller))
+        check("an episode on a newly constructed engine does not claim audio twice",
+              ordered(["replacedMediaForAudio = seekEOFReloadSource != nil", "seekEOFReloadSource = SeekEOFReloadSource("],
+                      in: controller)
+                && ordered(["func episode(", "mpv.replacedMediaForAudio", "policy.episode("], in: lifecycle))
+        check("a retiring controller cannot reconfigure the new owner's audio route",
+              ordered(["func audioRouteChanged(", "ApplePlaybackLifecycle.shared.manages(self)",
+                       "self.applyChannelPolicy()"], in: controller))
+        check("a preview cannot claim the owner's audio session through recovery",
+              ordered(["func restorePlaybackAudio()", "guard !startMuted", "!requestedPauseIntent",
+                       "replayAudioMuted == false", "try AVAudioSession.sharedInstance().setActive(true)"],
+                      in: controller) && lifecycle.contains("guard !mpv.startMuted else { return nil }"))
         let enabledPreviewMutant = controller.replacingOccurrences(
             of: "let disabledAudio = mpv_set_option_string(mpv, \"aid\", \"no\")",
             with: "let disabledAudio = mpv_set_option_string(mpv, \"aid\", \"auto\")")

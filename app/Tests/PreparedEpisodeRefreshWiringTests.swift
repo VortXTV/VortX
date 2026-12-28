@@ -155,7 +155,8 @@ struct PreparedEpisodeRefreshWiringTests {
         )
         expect(
             rootView.contains("rewarmNextEpisode: item.rewarmNextEpisode")
-                && rootView.contains("rewarmNextEpisode: rewarmNextEpisode")
+                && rootView.contains("rewarmNextEpisode: navigation.rewarmNextEpisode")
+                && rootView.contains("rewarmNextEpisode: nav.rewarmNextEpisode")
                 && rootView.contains("preparer.rewarm("),
             "the Continue Watching lane wires rewarm next to warmNextEpisode"
         )

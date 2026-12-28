@@ -30,7 +30,11 @@ struct TrailerAutoplayView: View {
     /// tvOS Home fetches its add-on metadata only after focus settles and only for Any.
     var fetchDefault: (@MainActor () async -> TrailerRequest?)?
 
+    #if os(tvOS)
+    @AppStorage("stremiox.trailerAutoplaySound") private var sound = true
+    #else
     @AppStorage("stremiox.trailerAutoplaySound") private var sound = false
+    #endif
     @AppStorage("stremiox.trailerAutoplayOrder") private var order = "any"
     @AppStorage("stremiox.trailerAutoplayTeasersOnly") private var teasersOnly = false
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
@@ -90,6 +94,7 @@ struct TrailerAutoplayView: View {
     }
 
     private struct Preview: View {
+        @Environment(\.trailerChromeReceded) private var receded
         let request: Request
         let height: CGFloat
         let fetchDefault: (@MainActor () async -> TrailerRequest?)?
@@ -100,7 +105,8 @@ struct TrailerAutoplayView: View {
                 Color.clear
                 if let source {
                     #if os(tvOS)
-                    TVInHeroTrailerView(url: source.url, audioSidecar: source.audio, volume: request.volume)
+                    TVInHeroTrailerView(url: source.url, audioSidecar: source.audio, volume: request.volume,
+                                        allowSound: receded)
                     #else
                     InHeroTrailerView(url: source.url, height: height, audioSidecar: source.audio, volume: request.volume)
                     #endif

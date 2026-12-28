@@ -30,6 +30,7 @@ nice -n 15 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=c
   -import-objc-header app/SourcesShared/VXLocalLANInterface.h \
   app/SourcesShared/{ProfilePickerToolsTransferPolicy,ProfilePickerToolsTransferPhonePage,ProfilePickerToolsLANTransfer,VXLocalLANAddress}.swift \
   app/SourcesShared/{AddonPairingProtocol,VortXEdgeAuth,SubtitleRequestMetadata,AddonURLGuard,SubtitleAddons}.swift \
+  app/Sources/Player/PlainCaptionText.swift \
   app/Tests/AddonSubtitleFileClientFixtures.swift "$out/SubtitleParser.swift" \
   app/SourcesShared/{AddonSubtitleFileClient,PooledSubtitleSelectionPolicy,SubtitleReferenceNativeQuery}.swift \
   "$out/engine-double.swift" app/SourcesShared/{SubtitleTimingContract,SubtitleTimingMath,ViewerSubtitleFile}.swift \

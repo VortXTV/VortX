@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -43,14 +45,18 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.ui.components.CardTrailerMenu
+import com.vortx.android.ui.components.canOfferCardTrailer
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
-import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.home.CollectionsHubSnapshot
 import com.vortx.android.home.TOP_PICKS_CATALOG_ID
 import com.vortx.android.home.SIMKL_WATCHLIST_CATALOG_ID
@@ -123,8 +129,6 @@ fun HomeScreen(
     val collectionBrowse by viewModel.collectionBrowse.collectAsStateWithLifecycle()
     val hubOrder by viewModel.collectionsHubOrder.collectAsStateWithLifecycle()
     val hubHidden by viewModel.collectionsHubHidden.collectAsStateWithLifecycle()
-    val appContext = LocalContext.current.applicationContext
-    val lastStreamStore = remember(appContext) { LastStreamStore(appContext) }
 
     if (collectionBrowse.target != null) {
         CollectionsBrowseScreen(
@@ -173,7 +177,6 @@ fun HomeScreen(
                             onQuickView,
                             onImportedCollections,
                             onAddons,
-                            lastStreamStore,
                             viewModel,
                             homeModifier,
                         )
@@ -199,7 +202,6 @@ private fun HomeContent(
     onQuickView: ((MetaItem) -> Unit)?,
     onImportedCollections: (() -> Unit)?,
     onAddons: (() -> Unit)?,
-    lastStreamStore: LastStreamStore,
     viewModel: HomeViewModel,
     modifier: Modifier,
 ) {
@@ -210,17 +212,13 @@ private fun HomeContent(
     val heroCatalog = heroCatalogs.firstOrNull()
     val heroCandidates = remember(heroCatalogs) { PhoneHeroPolicy.candidates(heroCatalogs) }
     val initialHero = heroCandidates.firstOrNull()
-    val savedStream = initialHero?.let { lastStreamStore.load() }
     val downloadRecords by com.vortx.android.downloads.DownloadStore.records.collectAsStateWithLifecycle()
     val renderedHeroDownload = initialHero?.let { com.vortx.android.downloads.continueWatchingDownloadTarget(it) }
         ?.let { target -> downloadRecords.singleOrNull(target::matches)?.id }
-    // WHY audit R01: direct resume belongs only to the first Continue Watching hero, never ordinary cards.
-    // An up-next hero names a finished episode: it opens Detail on the next one, never replays the old link.
-    val heroCanDirectResume = heroCatalog != null && isHomeContinue(heroCatalog.id) && !heroCatalog.readOnly && initialHero != null &&
-        initialHero.preferredEpisode?.upNext != true && (renderedHeroDownload != null || savedStream?.let {
-        it.mediaId == initialHero.id && it.mediaType == initialHero.type && it.positionMs > 0L &&
-            !it.url.startsWith("file:", ignoreCase = true)
-    } == true)
+    // The leading local card can resolve a fresh source even when progress came from another device.
+    val heroCanDirectResume = heroCatalog != null && isHomeContinue(heroCatalog.id) && !heroCatalog.readOnly &&
+        initialHero != null && initialHero.continueWatchingUnavailableMessage == null &&
+        (initialHero.resumeSeconds != null || initialHero.preferredEpisode?.upNext == true || renderedHeroDownload != null)
     val hubShown = collections.isVisible && !hubHidden
     val forYouUi by viewModel.forYouUi.collectAsStateWithLifecycle()
     val catalogLayoutNote by viewModel.catalogLayoutNote.collectAsStateWithLifecycle()
@@ -402,6 +400,7 @@ private fun HomeContent(
                                 else -> onItem(item)
                             }
                         },
+                        onContinueDetails = { item -> if (viewModel.isContinueWatchingTapCurrent(item)) onItem(item) },
                         onRemoveFromContinueWatching = viewModel::removeFromContinueWatching,
                         eyebrow = eyebrow,
                         onEndReached = if (catalog.hasNextPage) {
@@ -461,8 +460,10 @@ private fun PhoneHeroHeader(
     val index = selectedIndex.toInt().coerceIn(0, candidates.lastIndex)
     val selected = candidates[index]
     val chrome = remember(selected.type, selected.id) { HeroTrailerChrome() }
-    LaunchedEffect(selectedIdentity, candidateIds, interactionHeld, reducedMotion, chrome.playing) {
-        if (chrome.playing || !PhoneHeroPolicy.shouldRotate(candidates.size, reducedMotion, interactionHeld)) return@LaunchedEffect
+    var trailerMenu by remember(selected) { mutableStateOf(false) }
+    val covered = trailerMenu || !LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(selectedIdentity, candidateIds, interactionHeld, reducedMotion, chrome.playing, covered) {
+        if (covered || chrome.playing || !PhoneHeroPolicy.shouldRotate(candidates.size, reducedMotion, interactionHeld)) return@LaunchedEffect
         delay(PhoneHeroPolicy.ROTATION_INTERVAL_MS)
         if (chrome.playing) return@LaunchedEffect
         val next = PhoneHeroPolicy.nextIndex(index, candidates.size, forward = true)
@@ -471,6 +472,8 @@ private fun PhoneHeroHeader(
         generation += 1
     }
     val item = rememberPhoneEnrichedHeroItem(selected, generation)
+    val canPlayTrailer = canOfferCardTrailer(selected)
+    val resumeAction = onDirectResume?.takeIf { PhoneHeroPolicy.identity(item) == directResumeIdentity }
     val logoUrl = item.logo?.takeUnless { it.isBlank() }
     // A nonblank URL is not proof the logo rendered. Persist failure only for this URL: composition drops
     // the broken AsyncImage, showing the accessible type/title fallback without retrying it each frame.
@@ -526,11 +529,31 @@ private fun PhoneHeroHeader(
                     Modifier
                 },
             )
-            // Tap the billboard to open the featured title, the same action a poster tap performs.
-            .clickable { onItem(item) }
+            .combinedClickable(
+                onClick = { (resumeAction ?: onItem)(item) },
+                onClickLabel = if (resumeAction != null) stringResource(R.string.continue_watching_resume) else null,
+                onLongClickLabel = when {
+                    resumeAction != null && !canPlayTrailer -> stringResource(R.string.continue_watching_details)
+                    canPlayTrailer && resumeAction == null -> stringResource(R.string.card_play_trailer)
+                    else -> null
+                },
+                onLongClick = when {
+                    canPlayTrailer -> ({ trailerMenu = true })
+                    resumeAction != null -> ({ onItem(item) })
+                    else -> null
+                },
+            )
             // Placeholder fill for when there is no artwork yet; hidden behind the image when there is.
             .background(Brush.verticalGradient(listOf(colors.surface2, colors.canvas))),
     ) {
+        if (canPlayTrailer) {
+            CardTrailerMenu(selected, trailerMenu, onDismiss = { trailerMenu = false }, onlyTrailer = resumeAction == null) {
+                if (resumeAction != null) DropdownMenuItem(
+                    text = { Text(stringResource(R.string.continue_watching_details)) },
+                    onClick = { trailerMenu = false; onItem(item) },
+                )
+            }
+        }
         if (backdrops.isNotEmpty() || !item.poster.isNullOrBlank()) {
             ArtworkOverFallback(
                 preferred = backdrops,
@@ -556,7 +579,7 @@ private fun PhoneHeroHeader(
                     ),
             )
         }
-        if (trailerVisible) {
+        if (trailerVisible && !covered) {
             HeroTrailerLayer(item, reducedMotion, chrome, phone = true, modifier = Modifier.fillMaxSize())
         }
         Column(modifier = Modifier.align(Alignment.BottomStart).padding(VortXTheme.spacing.edge)) {
@@ -602,12 +625,12 @@ private fun PhoneHeroHeader(
                     )
                 }
             }
-            onDirectResume?.takeIf { PhoneHeroPolicy.identity(item) == directResumeIdentity }?.let { resume ->
+            resumeAction?.let { resume ->
                 GlassButton(
                     onClick = { resume(item) },
                     modifier = Modifier.padding(top = VortXTheme.spacing.sm),
                 ) {
-                    Text("Resume")
+                    Text(stringResource(R.string.continue_watching_resume))
                 }
             }
             if (candidates.size > 1) {
@@ -654,8 +677,8 @@ private fun rememberPhoneEnrichedHeroItem(item: MetaItem, generation: Long): Met
     val itemIdentity = PhoneHeroPolicy.identity(item)
     val request = PhoneHeroRequest(itemIdentity, generation)
     val visibleRequest by rememberUpdatedState(request)
-    var enriched by remember(itemIdentity, generation) { mutableStateOf(seedPhoneHeroBackdrop(item)) }
-    LaunchedEffect(request) {
+    var enriched by remember(item, generation) { mutableStateOf(seedPhoneHeroBackdrop(item)) }
+    LaunchedEffect(request, item) {
         val seeded = seedPhoneHeroBackdrop(item)
         enriched = seeded
         if (!seeded.description.isNullOrBlank() && !seeded.background.isNullOrBlank()) return@LaunchedEffect
@@ -671,7 +694,7 @@ private fun rememberPhoneEnrichedHeroItem(item: MetaItem, generation: Long): Met
         } ?: return@LaunchedEffect
         // A repository implementation may complete after cancellation. The visible request is read at
         // publication time, so that late result cannot overwrite a newer title's header.
-        if (PhoneHeroPolicy.acceptsEnrichment(
+        if (detail.id == seeded.id && detail.type == seeded.type && PhoneHeroPolicy.acceptsEnrichment(
                 request.identity,
                 visibleRequest.identity,
                 request.generation,

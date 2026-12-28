@@ -225,6 +225,7 @@ for (const tv of [true, false]) {
   test(`source query keeps editing focus and exact explicit playback on ${tv ? "TV" : "web"}`, async () => {
     let calls = 0;
     const host = await overlay({ tv, streams: async () => { calls++; return SOURCES; } });
+    globalThis.tvFocusSettings.showSourceExplanations = true;
     try {
       await openDetail(host, [], "movie", "tt1"); await flush();
       await press(host, '[data-action="toggle-sources"]');
@@ -270,7 +271,7 @@ for (const tv of [true, false]) {
 
 test("all search terms narrow the list after saved Any and Hide, with independent counts even in Show them", async () => {
   const host = await overlay({ tv: false });
-  globalThis.tvFocusSettings = { requireWords: "2160p, 1080p", hideWords: "HDR10" };
+  globalThis.tvFocusSettings = { requireWords: "2160p, 1080p", hideWords: "HDR10", showSourceExplanations: true };
   try {
     await openDetail(host, [], "movie", "tt1"); await flush();
     await press(host, '[data-action="toggle-sources"]');
@@ -286,7 +287,7 @@ test("all search terms narrow the list after saved Any and Hide, with independen
     assert.ok(host.querySelector(".stream .qtag-filtered"));
     await press(host, '[data-action="play-best"]');
     assert.deepEqual(globalThis.tvFocusFixture.played, ["https://media.invalid/a/0"]);
-    globalThis.tvFocusSettings = { requireWords: "[", hideWords: "2160p|720p", keywordsAreRegex: true };
+    globalThis.tvFocusSettings = { requireWords: "[", hideWords: "2160p|720p", keywordsAreRegex: true, showSourceExplanations: true };
     await openDetail(host, [], "movie", "tt2"); await flush();
     await press(host, '[data-action="toggle-sources"]');
     assert.match(host.textContent, /Invalid patterns are ignored/);

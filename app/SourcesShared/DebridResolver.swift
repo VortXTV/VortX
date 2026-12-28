@@ -3357,6 +3357,20 @@ final class DebridCacheAwareness: ObservableObject {
         }
     }
 
+    /// A Continue Watching press has no visible source list. Join this instance's own
+    /// read-only checks so a cache miss in flight cannot turn a direct resume into P2P.
+    func refreshForContinueWatching(from groups: [CoreStreamSourceGroup]) async {
+        refresh(from: groups)
+        let torrent = task, usenet = usenetTask
+        await withTaskCancellationHandler {
+            await torrent?.value
+            await usenet?.value
+        } onCancel: {
+            torrent?.cancel()
+            usenet?.cancel()
+        }
+    }
+
     /// The usenet twin of the torrent cache check: collect the usenet nzb links in `groups`, key each by
     /// its NZB md5, and ask TorBox which are cached, mapping the cached md5s back to their nzb urls. The
     /// key is the stream's authoritative `usenethash:` marker when its emitter carried one (TorBox search

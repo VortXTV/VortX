@@ -568,6 +568,10 @@ struct WatchPartyPanelModelAsyncTestRunner {
         let http = fixture.transport.http
         for (version, build, enabled, expected) in [
             ("0.5.8", "307", true, true), ("0.5.8", "307", false, false),
+            ("0.5.8", "310", true, true), ("0.5.8", "311", true, true),
+            ("0.5.8", "311", false, false), ("0.5.8", "310", false, false),
+            ("0.5.8", "312", true, false), ("0.5.8", "309", true, false),
+            ("0.5.8", "0311", true, false), ("0.5.9", "311", true, false),
             ("0.5.8", "304", true, false), ("0.5.8", "305", true, false),
             ("0.5.8", "306", true, false), ("0.5.8", "308", true, false),
             ("0.5.9", "307", true, false), ("0.5.8", "0307", true, false)
@@ -594,6 +598,9 @@ struct WatchPartyPanelModelAsyncTestRunner {
         for (status, response) in [
             (302, http.availabilityResponse), (503, http.availabilityResponse), (200, "{}"),
             (200, #"{"enabled":false,"build":307,"protocol":1}"#),
+            (200, project["PARTY_TEST_APP_BUILD"] == "311"
+                ? #"{"enabled":true,"build":310,"protocol":1}"#
+                : #"{"enabled":true,"build":311,"protocol":1}"#),
             (200, #"{"enabled":true,"build":304,"protocol":1}"#),
             (200, #"{"enabled":true,"build":305,"protocol":1}"#),
             (200, #"{"enabled":true,"build":306,"protocol":1}"#),

@@ -6,12 +6,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.SignedOutState
 import com.vortx.android.ui.viewmodel.DiscoverViewModel
@@ -59,16 +61,18 @@ fun MergedDiscoverSearchScreen(
     @Composable
     fun BrowseOrResults(contentModifier: Modifier) {
         if (hasQuery) {
-            SearchResultRails(
-                query = query,
-                items = (searchState.content as? UiState.Success)?.data.orEmpty(),
-                isLoading = searchState.isLoading,
-                pageActions = searchState.pageActions,
-                onPage = searchViewModel::loadSearchPage,
-                onItem = openItem,
-                modifier = contentModifier,
-                errorMessage = (searchState.content as? UiState.Error)?.message,
-            )
+            CompositionLocalProvider(LocalCardTrailerAdmission provides { _, _ -> controls.acceptsResult() }) {
+                SearchResultRails(
+                    query = query,
+                    items = (searchState.content as? UiState.Success)?.data.orEmpty(),
+                    isLoading = searchState.isLoading,
+                    pageActions = searchState.pageActions,
+                    onPage = searchViewModel::loadSearchPage,
+                    onItem = openItem,
+                    modifier = contentModifier,
+                    errorMessage = (searchState.content as? UiState.Error)?.message,
+                )
+            }
         } else {
             // The plain Discover browse fills the space beneath the field.
             DiscoverScreen(

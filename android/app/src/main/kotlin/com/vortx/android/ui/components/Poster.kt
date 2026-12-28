@@ -47,6 +47,7 @@ import com.vortx.android.home.isHomeContinue
 import com.vortx.android.home.isRecommendationRow
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
+import com.vortx.android.trailer.offersReadOnlyTrailers
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.ui.PosterViewportGeometryPolicy
 import com.vortx.android.ui.theme.VortXGlass
@@ -204,12 +205,14 @@ fun PosterRail(
     onSeeAll: (() -> Unit)? = null,
     onQuickView: ((MetaItem) -> Unit)? = null,
     modifier: Modifier = Modifier,
+    onContinueDetails: (MetaItem) -> Unit = onItem,
 ) {
     // Poster width preset (item 5): the rail card width follows the user's Poster Style choice (Balanced
     // = 168dp compact / 224dp regular), read live so a change re-lays out the rail. Also enqueue this page
     // of ids for a localized-metadata resolve (item 9), a cheap no-op for English / when the feature is off.
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     val watch = LocalHomeWatch.current
+    val menu = if (catalog.offersReadOnlyTrailers()) PosterCardMenu.TRAILER_ONLY else posterMenuFor(catalog)
     val edits = LocalHomeRecommendations.current?.takeIf { catalog.isRecommendationRow() }
     val releaseDay = LocalHomeReleaseDay.current
     LaunchedEffect(catalog.items, releaseDay) {
@@ -263,7 +266,6 @@ fun PosterRail(
                             onEndReached()
                         }
                     }
-                    val menu = posterMenuFor(catalog)
                     val continueWatching = isHomeContinue(catalog.id)
                     val movieFocus = rememberMovieFocus(item, inCatalog = releaseDay == null && !continueWatching && !catalog.readOnly)
                     RecommendationPoster(item, edits, Modifier.width(geometry.cardWidth.dp)) {
@@ -282,7 +284,7 @@ fun PosterRail(
                             watched = item.watched || watch?.board?.dimmed(releaseDay?.source(item) ?: catalog, item) == true,
                             menuItem = item.takeIf { menu != PosterCardMenu.NONE },
                             menu = menu,
-                            onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onItem(item) }) else null,
+                            onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onContinueDetails(item) }) else null,
                             onRemoveFromContinueWatching = if (
                                 menu == PosterCardMenu.CONTINUE_WATCHING && onRemoveFromContinueWatching != null
                             ) ({ onRemoveFromContinueWatching(item) }) else null,

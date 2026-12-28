@@ -8677,6 +8677,15 @@ extension CoreBridge {
     }
 
     @MainActor
+    func beginCWSourceLookup(type: String, id: String, videoID: String?) -> (@MainActor () -> Bool)? {
+        guard type == "series" || type == "movie",
+              let host = loadDirectMetadata(type: type, id: id, streamType: videoID == nil ? nil : type,
+                                            streamId: videoID, liveProvider: nil, guessStream: videoID != nil)
+        else { return nil }
+        return seriesMixOwner(host)
+    }
+
+    @MainActor
     private func seriesMixOwner(_ host: NativeMetadataHostRequest) -> (@MainActor () -> Bool)? {
         // A provider or account change can replay the same host request under a new owner.
         guard let intent = ownedMetadataIntent, intent.host.identity == host.identity,

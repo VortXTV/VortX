@@ -140,6 +140,7 @@ compile app/SourcesShared/AddonPairingProtocol.swift \
   app/SourcesShared/AddonURLGuard.swift \
   app/SourcesShared/SubtitleAddons.swift \
   app/Tests/AddonSubtitleFileClientFixtures.swift \
+  app/Sources/Player/PlainCaptionText.swift \
   "$out/SubtitleParser.swift" \
   app/SourcesShared/AddonSubtitleFileClient.swift \
   app/SourcesShared/PooledSubtitleSelectionPolicy.swift \

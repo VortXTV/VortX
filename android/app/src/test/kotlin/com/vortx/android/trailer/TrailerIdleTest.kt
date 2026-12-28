@@ -8,6 +8,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -37,13 +38,30 @@ class TrailerIdleTest {
         assertFalse(idle)
     }
 
-    @Test fun onlyAdvancingVideoWithAnAudibleSelectedSoundtrackQualifies() {
-        assertTrue(audibleTrailer(true, true, true, 0.3f))
-        assertFalse(audibleTrailer(false, true, true, 1f))
-        assertFalse(audibleTrailer(true, false, true, 1f))
-        assertFalse(audibleTrailer(true, true, false, 1f))
-        assertFalse(audibleTrailer(true, true, true, 0f))
-        assertFalse(audibleTrailer(true, true, true, Float.NaN))
+    @Test fun visibleAdvancingVideoCanExpandSilentlyAndOnlyIdlePlaybackMayUnmute() {
+        assertEquals(0f, previewVolume(playing = true, idle = false, hasAudio = true, sound = true, muted = false, volume = 40.0))
+        assertEquals(0.4f, previewVolume(true, true, true, true, false, 40.0))
+        assertEquals(0f, previewVolume(false, true, true, true, false, 40.0))
+        assertEquals(0f, previewVolume(true, true, false, true, false, 40.0))
+        assertEquals(0f, previewVolume(true, true, true, false, false, 40.0))
+        assertEquals(0f, previewVolume(true, true, true, true, true, 40.0))
+        assertEquals(0f, previewVolume(true, true, true, true, false, Double.NaN))
+        assertEquals(0f, previewVolume(true, true, true, true, false, 0.0))
+    }
+
+    @Test fun firstSelectAndBackWakeWithoutActivatingCoveredControlsAndDirectionStillMoves() {
+        val input = PreviewWake()
+        var wakes = 0
+        input.wake = { wakes++ }
+        assertTrue(input.consume(android.view.KeyEvent.KEYCODE_DPAD_CENTER, 42, down = true))
+        input.wake = null
+        assertTrue(input.consume(android.view.KeyEvent.KEYCODE_DPAD_CENTER, 42, down = true))
+        assertTrue(input.consume(android.view.KeyEvent.KEYCODE_DPAD_CENTER, 42, down = false))
+        assertFalse(input.consume(android.view.KeyEvent.KEYCODE_DPAD_CENTER, 43, down = true))
+        input.wake = { wakes++ }
+        assertFalse(input.consume(android.view.KeyEvent.KEYCODE_DPAD_RIGHT, 44, down = true))
+        assertTrue(input.consume(android.view.KeyEvent.KEYCODE_BACK, 45, down = true))
+        assertEquals(3, wakes)
     }
 
     @Test fun bothHostsUseThePlayerSignalAndLeaveNavigationIntact() {
@@ -53,6 +71,11 @@ class TrailerIdleTest {
             assertTrue(path, "super.onUserInteraction()" in input && "previewInput.tryEmit(Unit)" in input)
         }
         assertTrue("trailerOverlay(chrome)" in source("ui/tv/TvAmbientHero"))
+        val surface = source("ui/tv/TvHeroAmbientTrailer")
+        assertTrue("previewVolume(" in surface)
+        assertTrue("PlayerView.switchTargetView(" in surface)
+        assertTrue("AspectRatioFrameLayout.RESIZE_MODE_FIT" in surface)
+        assertFalse("audibleTrailer(" in surface)
         val phone = source("ui/screens/HomeScreen")
         assertTrue("trailerOverlay(chrome)" in phone && "chrome.playing" in phone)
         assertFalse("Keep Resume and the pager at full contrast", "padding(VortXTheme.spacing.edge).trailerOverlay(chrome)" in phone)

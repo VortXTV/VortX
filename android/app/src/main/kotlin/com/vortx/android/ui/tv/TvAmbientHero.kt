@@ -98,7 +98,7 @@ internal fun TvAmbientHero(item: MetaItem?, modifier: Modifier = Modifier, trail
             }
         }
 
-        if (trailerVisible) HeroTrailerLayer(item, reducedMotion, chrome, phone = false, modifier = Modifier.fillMaxSize())
+        if (trailerVisible && !stillBackdrop) HeroTrailerLayer(item, reducedMotion, chrome, phone = false, modifier = Modifier.fillMaxSize())
 
         // 3) Metadata overlay: logo/title, year, rating, genre, synopsis on the lower-left band, crossfaded
         //    in lockstep with the backdrop so it always reads over whichever layer (still or clip) is behind.
@@ -118,7 +118,10 @@ internal fun HeroTrailerLayer(item: MetaItem?, reducedMotion: Boolean, chrome: H
     if (!RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)) return
     val app = LocalContext.current.applicationContext
     val viewer = (app as? VortXApplication)?.syncManager?.sessionOwnerPresentation?.collectAsStateWithLifecycle()?.value
-    val roster = ProfileStore.sharedOrNull()?.pickerRoster?.collectAsStateWithLifecycle()?.value
+    val profiles = ProfileStore.sharedOrNull() ?: return
+    val profile = profiles.activeProfile.collectAsStateWithLifecycle().value
+    if (profiles.needsPicker || profile?.isKids != false) return
+    val roster = profiles.pickerRoster.collectAsStateWithLifecycle().value
     val trackStore = remember(app, viewer, roster) { TrackPreferencesStore(app) }
     if (!trackStore.canEditPriorities) return
     val settings = rememberAutoplayTrailers(app, trackStore)

@@ -9,6 +9,26 @@ class PlaybackProblemWiringTest {
     private val root = File("src/main/kotlin/com/vortx/android")
     private fun source(path: String) = File(root, "$path.kt").readText()
 
+    @Test fun idleNeverTakesOverlayFocusAndDeliberateRecordingKeepsItsActions() {
+        for (visible in listOf(false, true)) {
+            assertFalse(PlaybackProblemUi.Mode.IDLE.showsShortcut(visible))
+            assertTrue(PlaybackProblemUi.Mode.ACTIVE.showsShortcut(visible))
+            assertTrue(PlaybackProblemUi.Mode.REPORT.showsShortcut(visible) == visible)
+        }
+    }
+
+    @Test fun inFlightReplacementDoesNotSurfaceThePreviousSourceFailure() {
+        val chrome = source("player/PlayerChrome")
+        val recovery = chrome.substringAfter("val recoveryProblem = ").substringBefore("val problemFocus = ")
+        assertTrue("!sourceSwitching" in recovery)
+        assertTrue("state.hasError || sourceSwitchError != null" in recovery)
+        assertTrue("problem = recoveryProblem" in chrome.substringAfter("if (state.hasError && openSheet"))
+        for (sheet in listOf("SOURCES", "QUALITY")) {
+            val body = chrome.substringAfter("ControlSheet.$sheet ->").substringBefore("\n            ControlSheet.")
+            assertTrue(sheet, "problemOption(recoveryProblem, quickMark = true)" in body)
+        }
+    }
+
     @Test fun connectingErrorRecoveryAndLiveUseTheCommonPlaybackLifetime() {
         val screen = source("player/PlayerScreen")
         val chrome = source("player/PlayerChrome")
@@ -18,12 +38,28 @@ class PlaybackProblemWiringTest {
         val init = screen.substringAfter("val problem = rememberPlaybackProblem(").substringBefore("if (engine == null) {")
         assertTrue("engineHolder, originalPlaybackOwner, engine" in init)
         assertFalse("isLive" in init)
+        val connecting = screen.substringAfter("private fun ConnectingPlayer(").substringBefore("val connectingFocus")
+        assertTrue("recorder?.takeIf { it.mode.showsShortcut(controlsVisible = true) }" in connecting)
+        val focus = chrome.substringAfter("val problemFocus = ").substringBefore("var focusReturnTarget")
+        assertTrue("problem.mode.showsShortcut(controlsVisible)" in focus)
+        assertFalse("isBuffering" in focus || "startupEvidence" in focus)
+        assertTrue("down = problemFocus ?: tvTransportFocus" in chrome)
         assertTrue("PlaybackProblemControls(" in screen.substringAfter("private fun ConnectingPlayer("))
         assertTrue("PlaybackProblemControls(" in chrome.substringAfter("private fun PlayerErrorOverlay("))
         for (sheet in listOf("MORE", "INFO", "SOURCES", "QUALITY")) {
             val body = chrome.substringAfter("ControlSheet.$sheet ->").substringBefore("\n            ControlSheet.")
             assertTrue(sheet, "problemOption(" in body)
         }
+    }
+
+    @Test fun backingOutOfProblemReviewKeepsThePanelButCompletionRetiresOnlyItsOrigin() {
+        val chrome = source("player/PlayerChrome")
+        val dialog = source("player/PlaybackProblemControls").substringAfter("private fun ProblemDialog(")
+        assertTrue("dismissOnPick = false, onPick = problem::show" in chrome)
+        assertTrue("onDismissRequest = problem::close" in dialog)
+        assertTrue("playerSheetBackKeys(problem, problem::close)" in dialog)
+        assertTrue("!problem.open && sheets.page === origin" in dialog)
+        for (action in listOf("close", "start", "discard")) assertTrue("finish(problem::$action)" in dialog)
     }
 
     @Test fun recorderHasNoLogOrSharePathAndNoBackgroundLifetime() {

@@ -294,10 +294,21 @@ struct iOSRootView: View {
         .onValueChange(of: controllerTabs) { _ in controllerMenuOpen = false }
     }
 
+    private var posterTrailerShellVisible: Bool {
+        guard launchReady, shellVisible, !controllerMenuOpen, quickViewPresenter.presentation == nil,
+              updates.prompt == nil, !showSeedingNag else { return false }
+        #if os(macOS)
+        return !macSearchPresented && !macSearchFocused && updateCheckFeedback == nil
+        #else
+        return true
+        #endif
+    }
+
     /// Keeps the base presentation subtree in its own inferred type so the root's long-lived
     /// observation and presentation modifiers do not all participate in one SwiftUI type-check.
     private var shellPresentation: some View {
         controllerNavigationShell
+        .modifier(PosterTrailerHost(enabled: posterTrailerShellVisible))
         .trailerAutoplayCovered(!launchReady || !shellVisible || controllerMenuOpen
                                 || quickViewPresenter.presentation != nil || updates.prompt != nil || showSeedingNag)
         #if os(macOS)
@@ -1265,6 +1276,20 @@ private struct iOSCWDetailTarget: Hashable {
     let intent: HomeContinueWatchingSelection.Intent
 }
 
+private struct iOSLibraryCWDetailTarget: Hashable {
+    let item: FeaturedHeroItem
+    let resumeSeconds: Double?
+    let videoID: String?
+    let owner: PlaybackMutationTarget
+
+    init(_ rail: RailItem, owner: PlaybackMutationTarget) {
+        item = .from(rail: rail)
+        resumeSeconds = rail.resumeSeconds
+        videoID = rail.cwVideoId
+        self.owner = owner
+    }
+}
+
 /// A quick-view Watch intent. Detail owns authoritative metadata/source settlement; this value only says
 /// that the viewer explicitly chose Watch, keeping it distinct from a plain Details navigation. It remains
 /// module-visible so the paginated category browser can preserve that distinction after resolving a `tmdb:` id.
@@ -1412,6 +1437,7 @@ struct iOSHomeView: View {
         Binding(get: { player }, set: { player = $0 })
     }
     @State private var continueWatchingRequestID: UUID?
+    @State private var resumeTask: Task<Void, Never>?
     /// Owns the post-playback source contribution started by a direct resume.
     /// Cancellation must follow Home teardown instead of escaping in a detached task.
     @State private var resumeHoardTask: Task<Void, Never>?
@@ -1820,8 +1846,8 @@ struct iOSHomeView: View {
                                                           split: homeLayout.layout.watching.split)) { group in
                         // Continue Watching is PINNED first (not part of HomeRailPreferences): it is a resume
                         // queue stepped through in recency order, not a browse surface. A CW card tap resumes
-                        // the exact last-played stream straight into the player (#11), falling back to opening
-                        // detail when no remembered link fits. Long-press offers "Remove from Continue Watching".
+                        // the exact last-played stream or finds a fresh source for the same target.
+                        // Long-press still offers Details and Remove from Continue Watching.
                         homeRail(PosterRail(title: group.title,
                                             eyebrow: renderedContinueWatching.provenance.source.isPrivate
                                                 ? "From \(renderedContinueWatching.provenance.source.label)"
@@ -1850,6 +1876,7 @@ struct iOSHomeView: View {
                                                 renderedContinueWatching.provenance.source.isPrivate
                                                 ? "From \(renderedContinueWatching.provenance.source.label)"
                                                 : nil))
+                            .posterTrailerWhile { renderedContinueWatching.provenance.intent.isCurrent() }
                     }
                     if let status = renderedContinueWatching.status {
                         Text(status).font(.caption).foregroundStyle(.secondary).padding(.horizontal, Theme.Space.md)
@@ -1894,6 +1921,9 @@ struct iOSHomeView: View {
             }
             // Re-tapping the active Home tab scrolls back to the top anchor above the hero.
             .scrollToTopOnBump(TabScrollKeys.home)
+            .disablePosterTrailers(!isActive || !path.isEmpty || homeSurpriseRoute != nil || showSignIn
+                || showCustomizeHome || interestsPresentation != nil || unavailableContinueWatching != nil
+                || player != nil || continueWatchingRequestID != nil)
             // A floating back-to-top button appears once you scroll past the fold (#8); it bumps the same
             // signal as a tab re-tap, so it shares the anchor and animation above.
             .backToTopButton(key: TabScrollKeys.home, active: isActive)
@@ -2046,6 +2076,13 @@ struct iOSHomeView: View {
                     #if os(macOS)
                     .macBackAffordance()
                     #endif
+            }
+            .modifier(AppleCWProgress(pending: continueWatchingRequestID != nil) {
+                continueWatchingRequestID = nil
+                resumeTask?.cancel()
+            })
+            .onValueChange(of: continueWatchingRequestID) { id in
+                if id == nil { resumeTask?.cancel(); resumeTask = nil }
             }
             .iOSPlayerCover(playerBinding, account: account, core: core)
         }
@@ -2342,6 +2379,8 @@ struct iOSHomeView: View {
 
     private func stopHomeTasks() {
         continueWatchingRequestID = nil
+        resumeTask?.cancel()
+        resumeTask = nil
         hero.stop()
         resumeHoardTask?.cancel()
         resumeHoardTask = nil
@@ -2871,16 +2910,15 @@ struct iOSHomeView: View {
         releaseCalendar.refreshUpcoming(core: core, account: account, profiles: profiles)
     }
 
-    /// Continue-Watching one-tap direct resume (#11): play the exact last-played stream straight away
-    /// when one is remembered for this title/episode; otherwise fall back to opening the detail page so
-    /// the user picks a source. (Direct resume needs a remembered link, which the player records as it
-    /// plays; the first watch from the detail page seeds it.)
+    /// Keep the rendered producer and position throughout the press, including a cold source lookup.
     private func handleContinueWatchingTap(
         _ item: RailItem,
         provenance: iOSCWProducerProvenance
     ) {
         hero.noteInteraction()
         guard provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID) else { return }
+        guard isActive, path.isEmpty, player == nil, !playbackGate.playerActive, !profiles.needsPicker else { return }
+        resumeTask?.cancel()
         continueWatchingRequestID = nil
         if let reason = provenance.intent.unavailableReason(id: item.id, type: item.type, videoID: item.cwVideoId) {
             unavailableContinueWatching = reason
@@ -2899,8 +2937,13 @@ struct iOSHomeView: View {
             !Task.isCancelled && continueWatchingRequestID == requestID
                 && start.isCurrent(profiles: profiles, playerPresented: player != nil)
                 && provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID)
+                && (provenance.source != .local || item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles))
+                && path.isEmpty && !playbackGate.playerActive && !showSignIn && !showCustomizeHome
+                && homeSurpriseRoute == nil && interestsPresentation == nil
         }
-        Task { @MainActor in
+        resumeTask?.cancel()
+        resumeTask = Task { @MainActor in
+            defer { if continueWatchingRequestID == requestID { continueWatchingRequestID = nil } }
             guard stillCurrent() else { return }
             let launch = await iOSDirectResume(
                 for: item,
@@ -3158,6 +3201,7 @@ struct iOSLibraryView: View {
         Binding(get: { path }, set: { path = $0 })
     }
     @State private var continueWatchingRequestID: UUID?
+    @State private var resumeTask: Task<Void, Never>?
     /// Active client-side type segment (Movies / TV / Anime); `.all` keeps the flat, mixed grid.
     @State private var segment: LibrarySegment = .all
     @State private var showAccountRecovery = false
@@ -3341,8 +3385,9 @@ struct iOSLibraryView: View {
                                items: shelf.items, onTap: { resumeLibraryContinueWatching($0, producer: shelf.owner) },
                                menu: .continueWatching, onDetails: { item in
                         guard shelf.owner.stillOwnsCurrentContext(core: core) else { return }
-                        path.append(FeaturedHeroItem.from(rail: item))
+                        path.append(iOSLibraryCWDetailTarget(item, owner: shelf.owner))
                     })
+                    .posterTrailerWhile { shelf.owner.stillOwnsCurrentContext(core: core) }
                 }
                 // The owner profile's Library is the account library (engine), with its type/sort filter
                 // chips; an overlay profile's Library is its own private watch overlay, with no engine
@@ -3422,6 +3467,9 @@ struct iOSLibraryView: View {
             .scrollDismissesHeroRotation(model: hero)
             // Re-tapping the active Library tab scrolls back to the top.
             .scrollToTopOnBump(TabScrollKeys.library)
+            .disablePosterTrailers(!isActive || !path.isEmpty || showAccountRecovery
+                || randomLibraryPreview != nil || randomLibraryRoute != nil
+                || downloadPlayer != nil || continueWatchingRequestID != nil)
             .background(Theme.Palette.canvas.ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Library"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
@@ -3429,6 +3477,13 @@ struct iOSLibraryView: View {
                 // Cinemeta meta is nil for a new/unreleased title.
                 iOSDetailView(id: item.id, type: item.type, title: item.name,
                               seedBackdrop: item.backdrop, seedLogo: item.logo)
+            }
+            .navigationDestination(for: iOSLibraryCWDetailTarget.self) { target in
+                if target.owner.stillOwnsCurrentContext(core: core) {
+                    iOSDetailView(id: target.item.id, type: target.item.type, title: target.item.name,
+                                  seedBackdrop: target.item.backdrop, seedLogo: target.item.logo,
+                                  initialResumeSeconds: target.resumeSeconds, initialVideoID: target.videoID)
+                }
             }
             .navigationDestination(isPresented: randomLibraryPresented) { randomLibraryDestination }
             .navigationDestination(for: CinemaDetailTarget.self) { target in
@@ -3449,6 +3504,13 @@ struct iOSLibraryView: View {
                 case .seriesMixes: SeriesMixLibraryView()
                 case .networkShares: iOSNetworkSharesView(onPlay: { downloadPlayer = $0 })
                 }
+            }
+            .modifier(AppleCWProgress(pending: continueWatchingRequestID != nil) {
+                continueWatchingRequestID = nil
+                resumeTask?.cancel()
+            })
+            .onValueChange(of: continueWatchingRequestID) { id in
+                if id == nil { resumeTask?.cancel(); resumeTask = nil }
             }
             .iOSPlayerCover(downloadPlayerBinding, account: account, core: core)
             #endif
@@ -3568,6 +3630,8 @@ struct iOSLibraryView: View {
         .onDisappear {
             #if !os(tvOS)
             continueWatchingRequestID = nil
+            resumeTask?.cancel()
+            resumeTask = nil
             #endif
             hero.stop()
         }
@@ -3721,8 +3785,13 @@ struct iOSLibraryView: View {
                 && start.isCurrent(profiles: profiles, playerPresented: downloadPlayer != nil)
                 && owner.stillOwnsCurrentContext(core: core) && profiles.activeID == profileID
                 && account.credentialBoundaryGeneration == accountBoundary
+                && item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles)
+                && path.isEmpty && !FullscreenPlaybackGate.shared.playerActive && !showAccountRecovery
+                && randomLibraryPreview == nil && randomLibraryRoute == nil
         }
-        Task { @MainActor in
+        resumeTask?.cancel()
+        resumeTask = Task { @MainActor in
+            defer { if continueWatchingRequestID == requestID { continueWatchingRequestID = nil } }
             guard stillCurrent() else { return }
             let launch = await iOSDirectResume(
                 for: item, core: core, account: account, expectedTraktSession: nil,
@@ -3738,11 +3807,11 @@ struct iOSLibraryView: View {
             if let launch {
                 downloadPlayer = launch
             } else {
-                path.append(FeaturedHeroItem.from(rail: item))
+                path.append(iOSLibraryCWDetailTarget(item, owner: owner))
             }
         }
         #else
-        path.append(FeaturedHeroItem.from(rail: item))
+        path.append(iOSLibraryCWDetailTarget(item, owner: owner))
         #endif
     }
 
@@ -4622,6 +4691,7 @@ struct iOSSearchView: View {
             }
             // Re-tapping the active Search tab scrolls back to the top.
             .scrollToTopOnBump(TabScrollKeys.search)
+            .disablePosterTrailers(!isActive || !path.isEmpty || showOpenLink || pendingLaunch != nil || pastedPlayer != nil)
             #if os(iOS)
             // Own the field's position instead of letting searchable place it in an OS bottom
             // accessory, where it competes with our custom navigation on newer iOS versions.
@@ -5099,6 +5169,7 @@ struct iOSDiscoverView: View {
             .scrollDismissesHeroRotation(model: hero)
             // Re-tapping the active Discover tab scrolls back to the top.
             .scrollToTopOnBump(TabScrollKeys.discover)
+            .disablePosterTrailers(!isActive || !path.isEmpty || showFilters || showTogether || draws.route != nil)
             // Floating back-to-top button once you scroll past the fold (#8); bumps the same signal.
             // Suppressed while the inline-search results are up (that mode drops the browse marker), so the
             // button can't strand over search results.
@@ -5620,7 +5691,7 @@ struct RailItem: Identifiable {
     /// is parked on (mirrors the tvOS `directResume` series guard). Nil for catalog/library cards.
     var cwVideoId: String? = nil
     /// The Continue-Watching entry is a series whose latest episode is finished (`CoreCWItem.isUpNext`): a tap
-    /// opens detail on the next episode instead of resuming the remembered link.
+    /// requests the next verified episode instead of resuming the remembered link.
     var cwUpNext: Bool = false
     /// A small secondary caption shown UNDER the card title (e.g. "S2E5 · Jun 30" on the Upcoming
     /// Episodes rail). Nil on every other rail, so their cards are byte-for-byte unchanged.
@@ -5633,6 +5704,10 @@ struct RailItem: Identifiable {
 
     var dimHomeArtwork = false
     var recentFocusID: String? = nil
+
+    var resumeCard: AppleCWCard {
+        AppleCWCard(id: id, type: type, videoID: cwVideoId, seconds: resumeSeconds, upNext: cwUpNext)
+    }
 
     var offlineDownloadTarget: DownloadedContinueWatchingTarget? {
         DownloadedContinueWatchingTarget(libraryID: id, type: type, cardVideoID: cwVideoId,
@@ -5678,7 +5753,7 @@ private func cinemaHistoryRailItem(_ item: CoreCWItem, catalog: [CoreMeta], resi
 
 /// Which long-press (context) menu a `PosterCardiOS` shows, mirroring the tvOS `PosterMenu`.
 /// `.continueWatching` offers a dismiss; `.catalog` offers add-to-library plus mark watched /
-/// unwatched; `.library` swaps add for remove-from-library; `.none` attaches no menu at all. The
+/// unwatched; `.library` swaps add for remove-from-library; `.none` omits all engine actions. The
 /// actions fire straight at the engine (`CoreBridge.shared`); Continue Watching and the catalogs
 /// both refresh on their own when the engine re-emits the affected fields.
 enum iOSPosterMenu { case none, continueWatching, catalog, library }
@@ -5711,6 +5786,7 @@ struct iOSPlayerLaunch: Identifiable {
     /// to reresolve a fresh link on a later CW resume. Carried on a CW debrid-reresolve; nil for torrent/direct.
     var debridRef: DebridPlaybackRef? = nil
     var sourceStream: CoreStream? = nil
+    var sourceAddon: String? = nil
     var sourceInstallation: String? = nil
     /// Exact series engine identity confirmed by the launch path. nil keeps engine writes closed.
     var enginePlayerVideoId: String? = nil
@@ -5772,6 +5848,7 @@ extension View {
                 // launch paths (paste-a-link, downloads) unchanged.
                 recordDebridRef: item.debridRef,
                 initialSourceStream: item.sourceStream,
+                initialSourceAddon: item.sourceAddon,
                 initialSourceInstallation: item.sourceInstallation,
                 initialEnginePlayerVideoId: item.enginePlayerVideoId,
                 startedFromExplicitPick: item.wasExplicitPick,
@@ -5819,15 +5896,14 @@ extension View {
 }
 
 /// Home and Library recheck this press after each wait and before presenting either a player or detail.
-/// An ordinary resume keeps its existing player check. Up next also requires the original unlocked
-/// profile and the live keep-source choice, even when the profile ID has not changed.
+/// Every press requires the same unlocked profile. Up next also requires the live keep-source choice.
 @MainActor private struct iOSContinueWatchingStart {
     private let lock: PreparedEpisodePickPolicy.ProfileLock?
     private let choice: SeriesSourceSticky.Snapshot?
 
     init(for item: RailItem, profiles: ProfileStore) {
         choice = item.cwUpNext ? SeriesSourceSticky.currentSnapshot(for: item.id) : nil
-        lock = item.cwUpNext && !profiles.needsPicker ? Self.currentLock(profiles) : nil
+        lock = !profiles.needsPicker ? Self.currentLock(profiles) : nil
     }
 
     private static func currentLock(_ profiles: ProfileStore) -> PreparedEpisodePickPolicy.ProfileLock? {
@@ -5837,11 +5913,10 @@ extension View {
     }
 
     func isCurrent(profiles: ProfileStore, playerPresented: Bool) -> Bool {
-        guard let choice else { return !playerPresented }
         return PreparedEpisodePickPolicy.admitsUpNextStart(
             captured: lock, current: Self.currentLock(profiles),
             pickerOwed: profiles.needsPicker, playerPresented: playerPresented
-        ) && SeriesSourceSticky.admits(choice)
+        ) && (choice == nil || SeriesSourceSticky.admits(choice))
     }
 }
 
@@ -5887,11 +5962,136 @@ private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) ->
     return PreparedEpisodeLaunch(entry: entry, choice: sticky)
 }
 
-/// Resume the EXACT link a Continue-Watching title last played, straight into the player, instead of
-/// routing through the detail page and re-resolving sources, the touch/Mac twin of the tvOS
-/// `CoreContinueWatchingRow.directResume`. Returns nil (caller then opens detail) when no remembered
-/// link fits: never played on this device, the link is a torrent while torrents are disabled, or the
-/// engine moved the series on to a different episode than the one we remembered.
+/// Both resume paths must supply the same Next, Prev and request-owned preparation callbacks.
+@MainActor
+private struct iOSCWNavigation {
+    var episodes: [PlayerEpisodeRef] = []
+    var loadEpisode: ((String) async -> PlayerEpisodeStream?)? = nil
+    var loadEpisodeWithMetadata: ((CoreVideo) async -> PlayerEpisodeStream?)? = nil
+    var warmNextEpisode: ((NextEpisodePreparationRequest) async -> PlayerEpisodeStream?)? = nil
+    var rewarmNextEpisode: ((PlayerEpisodeStream, NextEpisodePreparationRequest) async -> PreparedEpisodeRewarm)? = nil
+    var cancelNextEpisodePreparation: (() -> Void)? = nil
+
+    init() {}
+
+    init(item: RailItem, entry: PlaybackMeta, qualityText: String?, bingeGroup: String?,
+         launchVideos: [CoreVideo], expectedTraktSession: TraktSessionID?, core: CoreBridge,
+         account: StremioAccount, pid: UUID?) {
+        let accountBoundary = account.credentialBoundaryGeneration
+        let season = entry.season ?? 1
+        let allSeriesVideos = launchVideos.orderedBySeasonEpisode
+        // Keep this exact-metadata path alive even when the launch inventory is empty or partial. PlayerScreen
+        // supplies only a CoreVideo admitted by its request-owned authoritative refresh, so a later S2E1 cannot
+        // be rejected merely because this direct-resume snapshot was mounted before that backfill arrived.
+        loadEpisodeWithMetadata = { video in
+            guard expectedTraktSession == nil
+                    || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
+            let resolved = await iOSResolveEpisodeStream(
+                videoId: video.id,
+                in: [video],
+                seriesId: item.id,
+                seriesName: entry.name,
+                defaultSeason: season,
+                fallbackPoster: entry.poster,
+                continuity: qualityText,
+                binge: bingeGroup,
+                preserveChosenRelease: true,
+                core: core,
+                account: account
+            )
+            guard expectedTraktSession == nil
+                    || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
+            return resolved
+        }
+        if !allSeriesVideos.isEmpty {
+            episodes = allSeriesVideos.map {
+                PlayerEpisodeRef(
+                    id: $0.id,
+                    label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
+                    season: $0.season,
+                    episode: $0.episode, released: $0.released,
+                    thumbnail: $0.thumbnail, overview: $0.overview, labelScope: $0.labelScope
+                )
+            }
+            loadEpisode = { vid in
+                guard expectedTraktSession == nil
+                        || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
+                let resolved = await iOSResolveEpisodeStream(
+                    videoId: vid,
+                    in: allSeriesVideos,
+                    seriesId: item.id,
+                    seriesName: entry.name,
+                    defaultSeason: season,
+                    fallbackPoster: entry.poster,
+                    continuity: qualityText,
+                    binge: bingeGroup,
+                    preserveChosenRelease: true,
+                    core: core,
+                    account: account
+                )
+                guard expectedTraktSession == nil
+                        || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
+                return resolved
+            }
+        }
+        // Do not freeze `allSeriesVideos`: a direct-resume player can mount before the series inventory
+        // settles, then run for many minutes before PlayerScreen reaches its preparation threshold. The
+        // supplier reads the exact current title metadata at THAT point and the captured owner/profile/
+        // credential fence rejects a replacement account or profile before and after every async stage.
+        let preparer = iOSNextEpisodePreparer()
+        cancelNextEpisodePreparation = { preparer.cancel() }
+        // Built fresh for every request, so its fence captures the account and add-on inventory of that moment.
+        func preparationContext() -> iOSNextEpisodePreparationContext {
+            let expectedSources = account.streamSources
+            let expectedAddonCapabilities = EpisodeSourceInventory(legacyAddons: account.addons)
+            let valid = {
+                ProfileStore.shared.activeID == pid
+                    && account.credentialBoundaryGeneration == accountBoundary
+                    && account.streamSources == expectedSources
+                    && EpisodeSourceInventory(legacyAddons: account.addons) == expectedAddonCapabilities
+                    && (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession)
+            }
+            return iOSNextEpisodePreparationContext(
+                seriesID: item.id, seriesName: entry.name, defaultSeason: season,
+                poster: entry.poster, sources: expectedSources,
+                legacyAddons: account.addons,
+                continuity: qualityText, binge: bingeGroup, pin: SourcePinStore.shared.effectivePin(
+                    SourcePinContext(metaId: item.id, isSeries: true)), cachedHashes: [],
+                videos: {
+                    // CW navigation has a request-owned alias payload. It is authoritative even when the
+                    // global active meta slot has moved, and it proves both library and current video identity.
+                    let navigation = core.appleCWMetaRefreshDetails?.appleCWNavigationMeta(
+                        for: item.id, streamID: entry.videoId
+                    ) ?? core.metaDetails?.appleCWNavigationMeta(for: item.id, streamID: entry.videoId)
+                    guard let navigation else {
+                        return []
+                    }
+                    return (navigation.videos ?? []).orderedBySeasonEpisode
+                },
+                resumeOffset: { playbackMeta in
+                    if let engine = core.engineResumeSeconds(for: playbackMeta) { return engine }
+                    return await account.resumeOffset(for: playbackMeta)
+                },
+                isCurrent: valid
+            )
+        }
+        warmNextEpisode = { (request: NextEpisodePreparationRequest) async -> PlayerEpisodeStream? in
+            let context = preparationContext()
+            guard context.isCurrent() else { return nil }
+            return await preparer.warm(request, context: context)
+        }
+        // A refresh re-warms the retained value's own source; it never re-runs fetch or ranking.
+        rewarmNextEpisode = { (retained: PlayerEpisodeStream, request: NextEpisodePreparationRequest) async
+            -> PreparedEpisodeRewarm in
+            let context = preparationContext()
+            guard context.isCurrent() else { return .unconfirmed(failureStatus: nil) }
+            return await preparer.rewarm(retained, request: request, context: context)
+        }
+    }
+}
+
+/// Prefer a managed download or exact remembered request. A local press can also
+/// resolve its own episode when this device never held the original request.
 @MainActor
 private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                              account: StremioAccount,
@@ -5902,13 +6102,48 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
             || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
     let pid = ProfileStore.shared.activeID
     let accountBoundary = account.credentialBoundaryGeneration
-    // Up next: the remembered link is the finished episode. A pick the player prepared for its successor
-    // starts directly; without a valid one, detail picks the next episode as before.
+    let saved = LastStreamStore.entry(for: item.id, profileID: pid)
+    @MainActor func resolveFresh() async -> iOSPlayerLaunch? {
+        guard expectedTraktSession == nil, stillCurrent(), account.credentialBoundaryGeneration == accountBoundary,
+              ProfileStore.shared.activeID == pid, LastStreamStore.entry(for: item.id, profileID: pid) == saved,
+              let launch = await AppleCWSourceResolver.resolve(item.resumeCard, core: core, stillCurrent: stillCurrent)
+        else { return nil }
+        var handedOff = false
+        defer { if !handedOff { launch.ref?.nativeUsenetLease?.close() } }
+        let meta = launch.meta
+        let resume: Double
+        if let seconds = launch.seconds { resume = seconds }
+        else if let engine = core.engineResumeSeconds(for: meta) { resume = engine }
+        else { resume = await account.resumeOffset(for: meta) }
+        guard stillCurrent(), account.credentialBoundaryGeneration == accountBoundary, launch.isCurrent(),
+              resume.isFinite, resume >= 0 else { return nil }
+        let stream = ServerEditionPlayback.shared.launch(launch.stream, meta: meta)
+        let quality = StreamRanking.signature(stream)
+        let binge = stream.behaviorHints?.bingeGroup
+        let engineID = launch.bind(core)
+        if launch.ref == nil, stream.isTorrent { _ = prepareTorrentStream(stream) }
+        let nav = meta.usesSeriesLifecycle ? iOSCWNavigation(item: item, entry: meta, qualityText: quality,
+            bingeGroup: binge, launchVideos: launch.videos, expectedTraktSession: nil,
+            core: core, account: account, pid: pid) : iOSCWNavigation()
+        let contentID = SourceIndexClient.resumeContentID(itemID: item.id, videoID: meta.videoId,
+                                                          season: meta.season, episode: meta.episode)
+        handedOff = true
+        return iOSPlayerLaunch(url: launch.url, title: launch.title, headers: launch.ref == nil ? stream.requestHeaders : nil,
+            resume: resume, meta: meta, qualityText: quality, bingeGroup: binge,
+            isTorrent: launch.ref == nil && stream.isTorrent, debridRef: launch.ref,
+            sourceStream: stream, sourceAddon: launch.origin.addon, sourceInstallation: launch.installation,
+            enginePlayerVideoId: engineID, wasResume: launch.seconds != nil, episodes: nav.episodes,
+            loadEpisode: nav.loadEpisode, loadEpisodeWithMetadata: nav.loadEpisodeWithMetadata,
+            warmNextEpisode: nav.warmNextEpisode, rewarmNextEpisode: nav.rewarmNextEpisode,
+            cancelNextEpisodePreparation: nav.cancelNextEpisodePreparation,
+            resumeHoardContentID: contentID, resumeHoardStreamID: contentID == nil ? nil : meta.videoId)
+    }
+    // The remembered link of an Up next card belongs to the completed episode.
     var startsPreparedUpNext = false
     var preparedChoice: SeriesSourceSticky.Snapshot?
     let remembered: LastStreamStore.Entry?
     if item.cwUpNext {
-        guard let upNext = iOSPreparedUpNextEntry(for: item, profileID: pid) else { return nil }
+        guard let upNext = iOSPreparedUpNextEntry(for: item, profileID: pid) else { return await resolveFresh() }
         remembered = upNext.entry
         preparedChoice = upNext.choice
         startsPreparedUpNext = true
@@ -5935,9 +6170,10 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         }
     }
     guard let entry = remembered else {
-        LastStreamStore.logResume("noEntry", libraryId: item.id, profileID: pid); return nil
+        LastStreamStore.logResume("noEntry", libraryId: item.id, profileID: pid)
+        return await resolveFresh()
     }
-    guard !entry.url.isEmpty || entry.canRenew else { return nil }
+    guard !entry.url.isEmpty || entry.canRenew else { return await resolveFresh() }
     if let url = rememberedURL, url.isFileURL {
         let meta = PlaybackMeta(libraryId: item.id, videoId: entry.videoId, type: entry.type,
                                 name: entry.name, poster: entry.poster,
@@ -5945,26 +6181,30 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         guard item.type == entry.type,
               let candidate = DownloadStore.shared.rememberedPlayableDownload(
                   for: meta, cardVideoID: item.cwVideoId, file: url
-              ) else { return nil }
-        let displayedResume = item.resumeSeconds.flatMap { $0 > 0 ? $0 : nil }
-        guard let prepared = await candidate.prepareForPlayback(core: core, displayedResume: displayedResume),
-              stillCurrent(), ProfileStore.shared.activeID == pid,
+              ) else { return await resolveFresh() }
+        let displayedResume = item.resumeSeconds.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        guard let prepared = await candidate.prepareForPlayback(core: core, displayedResume: displayedResume)
+        else { return await resolveFresh() }
+        guard stillCurrent(), ProfileStore.shared.activeID == pid,
               account.credentialBoundaryGeneration == accountBoundary,
               expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession,
               prepared.copy.ownsCurrentContext(core: core),
               LastStreamStore.entry(for: item.id, profileID: pid) == entry else { return nil }
         return .downloaded(prepared.copy, resume: prepared.resume)
     }
+    if !startsPreparedUpNext, !item.resumeCard.acceptsRemembered(entry) || item.resumeSeconds == 0 {
+        return await resolveFresh()
+    }
     if PlaybackSettings.torrentsDisabled && entry.torrent == true {
-        LastStreamStore.logResume("torrentDisabled", libraryId: item.id, profileID: pid); return nil
+        LastStreamStore.logResume("torrentDisabled", libraryId: item.id, profileID: pid); return await resolveFresh()
     }
     let hasEpisodicPhysicalIdentity = EpisodePlaybackIdentity.isEpisodicContext(
         type: entry.type, season: entry.season, episode: entry.episode,
         videoID: entry.videoId
     )
     let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
-    if !startsPreparedUpNext, hasEpisodicPhysicalIdentity, let cwVideo = item.cwVideoId, cwVideo != entry.videoId {
-        LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return nil
+    if hasEpisodicPhysicalIdentity, let cwVideo = item.cwVideoId, !startsPreparedUpNext, cwVideo != entry.videoId {
+        LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return await resolveFresh()
     }
     LastStreamStore.logResume("hit", libraryId: item.id, profileID: pid)
     // Seed the community pool with the FULL assembled source groups this resume produces. A card resume never
@@ -5997,16 +6237,18 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
-    guard !resolvedURL.isFileURL, resolvedURL.scheme != nil,
-          startsPreparedUpNext || LastStreamStore.entry(for: item.id, profileID: pid) == entry else { return nil }
+    guard startsPreparedUpNext || (LastStreamStore.entry(for: item.id, profileID: pid) == entry
+        && item.resumeCard.acceptsRemembered(entry)) else { return nil }
+    guard AppleCWCard.permitsPlaybackURL(resolvedURL), refreshed || !entry.canRenew,
+          AppleCWCard.permitsMediaLocation(resolvedURL, season: entry.season, episode: entry.episode) else { return await resolveFresh() }
     let playURL = resolvedURL
     if EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
                                                        isEpisode: hasEpisodicPhysicalIdentity, refreshed: refreshed) {
-        return nil
+        return await resolveFresh()
     }
     if hasEpisodicPhysicalIdentity, entry.torrent == true, entry.fileIdx == nil, !refreshed {
         LastStreamStore.logResume("episodeTorrentMissingFileIdx", libraryId: item.id, profileID: pid)
-        return nil
+        return await resolveFresh()
     }
     let hashShort = (entry.infoHash?.prefix(8)).map(String.init) ?? "-"
     var explicitDebridRef: DebridPlaybackRef? = nil
@@ -6037,7 +6279,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     // consulting the engine/account instead would display one remote offset and play from another.
     // Older/non-CW callers with no card offset retain the existing engine/account fallback.
     let resume: Double
-    if let displayed = item.resumeSeconds, displayed.isFinite, displayed > 0 {
+    if let displayed = item.resumeSeconds, !startsPreparedUpNext, displayed.isFinite, displayed > 0 {
         resume = displayed
     } else if let engine = core.engineResumeSeconds(for: meta) {
         resume = engine
@@ -6059,12 +6301,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     // in-player Next / Prev / episode-list as the detail page. The CW item's videos may not be resident,
     // so wait briefly (~1.5s) for the launch meta; if it doesn't arrive, the recorded stream still resumes
     // and the exact-metadata resolver remains available for a later request-owned authoritative backfill.
-    var episodes: [PlayerEpisodeRef] = []
-    var loadEpisode: ((String) async -> PlayerEpisodeStream?)? = nil
-    var loadEpisodeWithMetadata: ((CoreVideo) async -> PlayerEpisodeStream?)? = nil
-    var warmNextEpisode: ((NextEpisodePreparationRequest) async -> PlayerEpisodeStream?)? = nil
-    var rewarmNextEpisode: ((PlayerEpisodeStream, NextEpisodePreparationRequest) async -> PreparedEpisodeRewarm)? = nil
-    var cancelNextEpisodePreparation: (() -> Void)? = nil
+    var navigation = iOSCWNavigation()
     var enginePlayerVideoId: String? = nil
     var launchSource: CoreStream? = nil
     if usesSeriesLifecycle {
@@ -6100,126 +6337,23 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         } else {
             launchVideos = core.metaDetails?.appleCWLaunchEpisodes(for: item.id) ?? []
         }
-        let season = entry.season ?? 1
-        let allSeriesVideos = launchVideos.orderedBySeasonEpisode
-        // Keep this exact-metadata path alive even when the launch inventory is empty or partial. PlayerScreen
-        // supplies only a CoreVideo admitted by its request-owned authoritative refresh, so a later S2E1 cannot
-        // be rejected merely because this direct-resume snapshot was mounted before that backfill arrived.
-        loadEpisodeWithMetadata = { video in
-            guard expectedTraktSession == nil
-                    || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
-            let resolved = await iOSResolveEpisodeStream(
-                videoId: video.id,
-                in: [video],
-                seriesId: item.id,
-                seriesName: entry.name,
-                defaultSeason: season,
-                fallbackPoster: entry.poster,
-                continuity: entry.qualityText,
-                binge: entry.bingeGroup,
-                preserveChosenRelease: true,
-                core: core,
-                account: account
-            )
-            guard expectedTraktSession == nil
-                    || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
-            return resolved
-        }
-        if !allSeriesVideos.isEmpty {
-            episodes = allSeriesVideos.map {
-                PlayerEpisodeRef(
-                    id: $0.id,
-                    label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
-                    season: $0.season,
-                    episode: $0.episode, released: $0.released,
-                    thumbnail: $0.thumbnail, overview: $0.overview, labelScope: $0.labelScope
-                )
-            }
-            loadEpisode = { vid in
-                guard expectedTraktSession == nil
-                        || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
-                let resolved = await iOSResolveEpisodeStream(
-                    videoId: vid,
-                    in: allSeriesVideos,
-                    seriesId: item.id,
-                    seriesName: entry.name,
-                    defaultSeason: season,
-                    fallbackPoster: entry.poster,
-                    continuity: entry.qualityText,
-                    binge: entry.bingeGroup,
-                    preserveChosenRelease: true,
-                    core: core,
-                    account: account
-                )
-                guard expectedTraktSession == nil
-                        || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
-                return resolved
-            }
-        }
-        // Do not freeze `allSeriesVideos`: a direct-resume player can mount before the series inventory
-        // settles, then run for many minutes before PlayerScreen reaches its preparation threshold. The
-        // supplier reads the exact current title metadata at THAT point and the captured owner/profile/
-        // credential fence rejects a replacement account or profile before and after every async stage.
-        let preparer = iOSNextEpisodePreparer()
-        cancelNextEpisodePreparation = { preparer.cancel() }
-        // Built fresh for every request, so its fence captures the account and add-on inventory of that moment.
-        func preparationContext() -> iOSNextEpisodePreparationContext {
-            let expectedSources = account.streamSources
-            let expectedAddonCapabilities = EpisodeSourceInventory(legacyAddons: account.addons)
-            let valid = {
-                ProfileStore.shared.activeID == pid
-                    && account.credentialBoundaryGeneration == accountBoundary
-                    && account.streamSources == expectedSources
-                    && EpisodeSourceInventory(legacyAddons: account.addons) == expectedAddonCapabilities
-                    && (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession)
-            }
-            return iOSNextEpisodePreparationContext(
-                seriesID: item.id, seriesName: entry.name, defaultSeason: season,
-                poster: entry.poster, sources: expectedSources,
-                legacyAddons: account.addons,
-                continuity: entry.qualityText, binge: entry.bingeGroup, pin: SourcePinStore.shared.effectivePin(
-                    SourcePinContext(metaId: item.id, isSeries: true)), cachedHashes: [],
-                videos: {
-                    // CW navigation has a request-owned alias payload. It is authoritative even when the
-                    // global active meta slot has moved, and it proves both library and current video identity.
-                    let navigation = core.appleCWMetaRefreshDetails?.appleCWNavigationMeta(
-                        for: item.id, streamID: entry.videoId
-                    ) ?? core.metaDetails?.appleCWNavigationMeta(for: item.id, streamID: entry.videoId)
-                    guard let navigation else {
-                        return []
-                    }
-                    return (navigation.videos ?? []).orderedBySeasonEpisode
-                },
-                resumeOffset: { playbackMeta in
-                    if let engine = core.engineResumeSeconds(for: playbackMeta) { return engine }
-                    return await account.resumeOffset(for: playbackMeta)
-                },
-                isCurrent: valid
-            )
-        }
-        warmNextEpisode = { (request: NextEpisodePreparationRequest) async -> PlayerEpisodeStream? in
-            let context = preparationContext()
-            guard context.isCurrent() else { return nil }
-            return await preparer.warm(request, context: context)
-        }
-        // A refresh re-warms the retained value's own source; it never re-runs fetch or ranking.
-        rewarmNextEpisode = { (retained: PlayerEpisodeStream, request: NextEpisodePreparationRequest) async
-            -> PreparedEpisodeRewarm in
-            let context = preparationContext()
-            guard context.isCurrent() else { return .unconfirmed(failureStatus: nil) }
-            return await preparer.rewarm(retained, request: request, context: context)
-        }
+        navigation = iOSCWNavigation(item: item, entry: meta, qualityText: entry.qualityText,
+            bingeGroup: entry.bingeGroup, launchVideos: launchVideos, expectedTraktSession: expectedTraktSession,
+            core: core, account: account, pid: pid)
     }
     if hasEpisodicPhysicalIdentity {
         var groups = core.streamGroups(forStreamId: entry.videoId)
         if startsPreparedUpNext {
             guard stillCurrent(), ProfileStore.shared.activeID == pid,
                   account.credentialBoundaryGeneration == accountBoundary,
+                  let details = core.metaDetails, let next = item.resumeCard.target(in: details, core: core),
+                  next.id == entry.videoId, next.episode?.season == entry.season, next.episode?.episode == entry.episode,
                   let fresh = iOSPreparedUpNextEntry(for: item, profileID: pid),
                   fresh.entry == entry, fresh.choice == preparedChoice,
                   let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(preparedChoice),
                   let exact = proof.preparedRow(in: groups, url: playURL, season: entry.season, episode: entry.episode),
-                  (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else { return nil }
+                  item.resumeCard.acceptsPrepared(exact, target: next),
+                  (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else { return await resolveFresh() }
             groups = [exact]
         }
         let flattened = groups.flatMap(\.streams)
@@ -6252,7 +6386,8 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
             )
         }
     }
-    guard startsPreparedUpNext || LastStreamStore.entry(for: item.id, profileID: pid) == entry else { return nil }
+    guard startsPreparedUpNext || (LastStreamStore.entry(for: item.id, profileID: pid) == entry
+        && item.resumeCard.acceptsRemembered(entry)) else { return nil }
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
@@ -6267,11 +6402,11 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                            wasExplicitPick: !startsPreparedUpNext && wasExplicitPick,
                            wasResume: !startsPreparedUpNext, preparedUpNext: startsPreparedUpNext,
                            preparedChoice: preparedChoice,
-                           episodes: episodes, loadEpisode: loadEpisode,
-                           loadEpisodeWithMetadata: loadEpisodeWithMetadata,
-                           warmNextEpisode: warmNextEpisode,
-                           rewarmNextEpisode: rewarmNextEpisode,
-                           cancelNextEpisodePreparation: cancelNextEpisodePreparation,
+                           episodes: navigation.episodes, loadEpisode: navigation.loadEpisode,
+                           loadEpisodeWithMetadata: navigation.loadEpisodeWithMetadata,
+                           warmNextEpisode: navigation.warmNextEpisode,
+                           rewarmNextEpisode: navigation.rewarmNextEpisode,
+                           cancelNextEpisodePreparation: navigation.cancelNextEpisodePreparation,
                            resumeHoardContentID: resumeHoardContentID,
                            resumeHoardStreamID: resumeHoardContentID == nil ? nil : entry.videoId)
 }
@@ -6738,7 +6873,7 @@ struct PosterGrid: View {
                     else { onTap(item) }
                 } label: {
                     PosterCardiOS(id: item.id, type: item.type, name: item.name, poster: item.poster, fallbackArt: item.background, imdbRating: item.imdbRating,
-                                  releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds, menu: menu,
+                                  releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds,
                                   isWatched: showWatchedBadges && watchedIndex.ids.contains(item.id),
                                   moviePlays: moviePlays)
                 }
@@ -6752,6 +6887,7 @@ struct PosterGrid: View {
                 .accessibilityLabel(Text(MovieWatchBadge.title(item.name, count: moviePlays)))
                 .accessibilityHint("Opens details")
                 .accessibilityValue(item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : "")
+                .modifier(PosterContextMenu(item: item, menu: menu))
                 // Infinite scroll: when the last card materializes (LazyVGrid only builds visible
                 // cells), ask the caller to load the next page. The engine + CoreBridge guards make
                 // this a no-op at the end or while a page is already in flight.
@@ -7001,17 +7137,15 @@ private struct PosterRailBody: View {
                     CinemaPosterCardBody(id: item.id, type: item.type, name: item.name, poster: item.poster,
                                          fallbackArt: item.background, caption: item.caption, imdbRating: item.imdbRating,
                                          releaseInfo: item.releaseInfo, progress: item.progress,
-                                         resumeSeconds: item.resumeSeconds, menu: menu,
+                                         resumeSeconds: item.resumeSeconds,
                                          isWatched: showWatchedBadges && watchedIDs.contains(item.id),
-                                         onDetails: onDetails.map { od in { od(item) } },
                                          privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly,
                                          presentation: fixtureCardPresentation(item))
                 } else {
                     PosterCardiOS(id: item.id, type: item.type, name: item.name, poster: item.poster, fallbackArt: item.background, caption: item.caption, imdbRating: item.imdbRating,
-                                  releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds, menu: menu,
+                                  releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds,
                                   isWatched: showWatchedBadges && watchedIDs.contains(item.id),
                                   dimHomeArtwork: item.dimHomeArtwork, moviePlays: moviePlays,
-                                  onDetails: onDetails.map { od in { od(item) } },
                                   privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly)
                 }
             }
@@ -7025,12 +7159,16 @@ private struct PosterRailBody: View {
         .accessibilityLabel(Text(MovieWatchBadge.title(
             accessibilityProvenance.map { "\(item.name), \($0)" } ?? item.name, count: moviePlays
         )))
-        .accessibilityHint("Opens details")
+        .accessibilityHint(menu == .continueWatching
+            ? (item.cwUpNext ? Text("Plays the next episode") : Text("Resumes playback")) : Text("Opens details"))
         .accessibilityValue(item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : "")
-        .recommendationMenu(recommendation.map { actions in
+        .modifier(PosterContextMenu(item: item, menu: menu,
+                                    restricted: accessibilityProvenance != nil || serverRow || fixtureCardPresentation != nil,
+                                    onDetails: onDetails.map { od in { od(item) } },
+                                    onNotInterested: recommendation.map { actions in
             { actions.hide(MetaPreview(id: item.id, type: item.type, name: item.name,
                                        poster: nil, posterShape: nil, popularity: nil)) }
-        })
+        }))
 
         #if os(macOS)
         if let macFocus {
@@ -7457,16 +7595,13 @@ private struct CinemaPosterCardBody: View {
     /// the progress stripe) so Continue Watching cards say where playback resumes. Nil on every non-CW
     /// card, so their tiles are byte-for-byte unchanged.
     var resumeSeconds: Double? = nil
-    /// Which long-press menu to attach (#14). `.none` attaches none.
-    var menu: iOSPosterMenu = .none
     /// Watched state (#111, iOS mirror of the tvOS PosterCard): 55% opacity plus a check badge, exactly the
     /// tvOS treatment. Data-bearing catalog callers (Home rails + browse grids) pass it from the shared
     /// per-profile `WatchedIndex` set; the default keeps every other card pixel-identical.
     var isWatched: Bool = false
     var dimHomeArtwork = false
     var moviePlays: Int? = nil
-    /// Per-card "open details" action, wired into the Continue Watching menu's Details item.
-    var onDetails: (() -> Void)? = nil
+    var onNotInterested: (() -> Void)? = nil
     /// Account-private remote rows may reuse only already-warm local art. They must not enrich, resolve,
     /// fetch, or persist artwork based on private playback history.
     var privateArtwork = false
@@ -7487,11 +7622,6 @@ private struct CinemaPosterCardBody: View {
     /// The existing Appearance control remains authoritative. When Landscape is selected it applies to
     /// every card, including private history rows; those rows use an already-warm-only renderer below.
     private var landscape: Bool { presentation.landscape }
-    /// Preserve this card's actual catalog identity for its context menu. CoreBridge uses it only if
-    /// board/discover/search no longer has the engine's resident raw preview, then validates id/type.
-    private var catalogPreview: LibraryWatchedMutationPolicy.MetaPreview {
-        .init(id: id, type: type, name: name, poster: poster)
-    }
     // Card WIDTH comes from the user's Poster Style preset (default `.balanced` = today's 224 / 116). The
     // grid derives its adaptive column width from the SAME preset (iOSPillMetrics.gridPosterWidth), so grid
     // + cards stay in lockstep and the responsive column count recomputes from the chosen width. The height
@@ -7518,7 +7648,15 @@ private struct CinemaPosterCardBody: View {
     }
 
     var body: some View {
-        card.modifier(PosterContextMenu(id: id, menu: menu, catalogPreview: catalogPreview, onDetails: onDetails))
+        // Grid and rail buttons own their menu outside their accessibility grouping.
+        // Plain detail and filmography links keep it on the shared label.
+        if hasExternalLift {
+            card
+        } else {
+            card.modifier(PosterContextMenu(item: RailItem(id: id, type: type, name: name, poster: poster, progress: progress),
+                                            menu: .none, restricted: privateArtwork || serverTitleOnly || presentation.usesInertArtwork,
+                                            onNotInterested: onNotInterested))
+        }
     }
 
     private var card: some View {
@@ -7679,11 +7817,10 @@ struct PosterCardiOS: View {
     var releaseInfo: String? = nil
     let progress: Double
     var resumeSeconds: Double? = nil
-    var menu: iOSPosterMenu = .none
     var isWatched: Bool = false
     var dimHomeArtwork = false
     var moviePlays: Int? = nil
-    var onDetails: (() -> Void)? = nil
+    var onNotInterested: (() -> Void)? = nil
     var privateArtwork = false
     var serverTitleOnly = false
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
@@ -7694,8 +7831,8 @@ struct PosterCardiOS: View {
         CinemaPosterCardBody(
             id: id, type: type, name: name, poster: poster, fallbackArt: fallbackArt, caption: caption,
             imdbRating: imdbRating, releaseInfo: releaseInfo, progress: progress, resumeSeconds: resumeSeconds,
-            menu: menu, isWatched: isWatched, dimHomeArtwork: dimHomeArtwork, moviePlays: moviePlays,
-            onDetails: onDetails, privateArtwork: privateArtwork,
+            isWatched: isWatched, dimHomeArtwork: dimHomeArtwork, moviePlays: moviePlays,
+            onNotInterested: onNotInterested, privateArtwork: privateArtwork,
             serverTitleOnly: serverTitleOnly,
             presentation: .init(
                 landscape: catalogPrefs.landscapeCards, width: catalogPrefs.posterWidth,
@@ -7710,23 +7847,25 @@ struct PosterCardiOS: View {
 /// The long-press (`.contextMenu`) actions for a poster, ported from the tvOS `PosterCard.menuItems`.
 /// Actions fire straight at the engine (`CoreBridge.shared`), exactly like tvOS; the affected rails
 /// (Continue Watching / Library / catalog) refresh on their own when the engine re-emits the changed
-/// fields. Only the actions that apply to the card's surface are shown. `.none` attaches no menu, so
-/// a plain card on a hero-driven rail keeps its tap-only behaviour.
+/// fields. Rows with no mutation menu can still offer the explicit trailer action.
 private struct PosterContextMenu: ViewModifier {
-    let id: String
+    let item: RailItem
     let menu: iOSPosterMenu
-    let catalogPreview: LibraryWatchedMutationPolicy.MetaPreview
+    var restricted = false
+    private var id: String { item.id }
+    private var catalogPreview: LibraryWatchedMutationPolicy.MetaPreview {
+        .init(id: item.id, type: item.type, name: item.name, poster: item.poster)
+    }
     /// Opens the title's detail page. On a Continue Watching card a tap RESUMES the remembered stream,
     /// so the menu offers "Details" to reach the detail page instead (to pick a different episode or
     /// source), the touch/Mac twin of what the user expects from a long-press on the tvOS row.
     var onDetails: (() -> Void)? = nil
+    var onNotInterested: (() -> Void)? = nil
 
     func body(content: Content) -> some View {
-        if menu == .none {
-            content
-        } else {
-            content.contextMenu { items }
-        }
+        content.posterTitleMenu(type: item.type, id: item.id, title: item.name,
+                                restricted: restricted || !item.permitsFocusLookup || item.recentFocusID != nil,
+                                hasItems: menu != .none, onNotInterested: onNotInterested) { items }
     }
 
     @ViewBuilder private var items: some View {

@@ -228,7 +228,7 @@ class DirectLinkDisplayGroupsTest {
             .startsWith("if (upNext !== nextEp || !ownsReplacement()) return@cancel"))
         assertCallbackAbandonsBeforeRoute(phone, "ManualSourcePickOverlay(\n                            candidates = advanceVm.manualSourceOptions(),", "onClose = {", "},\n                        )", "advanceVm.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "// System Back closes the detail overlay", "BackHandler {", "DetailScreen(", "detailVm.abandonPlaybackRoute()")
-        assertCallbackAbandonsBeforeRoute(phone, "DetailScreen(\n                    viewModel = detailVm,", "onBack = {", "// DetailScreen supplies", "detailVm.abandonPlaybackRoute()")
+        assertCallbackAbandonsBeforeRoute(phone, "DetailScreen(\n                    liveBackups = backups,\n                    viewModel = detailVm,", "onBack = {", "// DetailScreen supplies", "detailVm.abandonPlaybackRoute()")
 
         // The downloaded Up Next offer only answers its choice. A decline returns false, so the player
         // exits through onBack, which the PlayerScreen onBack check above proves abandons first.
@@ -274,7 +274,11 @@ class DirectLinkDisplayGroupsTest {
         val exitPlayer = bracedBlock(tv, tv.indexOf("fun exitPlayer()"))
         assertTrue(exitPlayer.content.contains("cancelPreload()"))
         assertTrue(exitPlayer.content.contains("returnToBrowse()"))
-        assertCallbackAbandonsBeforeRoute(tv, "TvDetailScreen(\n                        viewModel = detailVm,", "onBack = {", "onPlay =", "detailVm.abandonPlaybackRoute()")
+        assertCallbackAbandonsBeforeRoute(
+            tv, "TvDetailScreen(\n                        liveBackups = backups,\n                        viewModel = detailVm,",
+            "onBack = {", "onOpenCastMatch =", "detailVm.abandonPlaybackRoute()",
+            expectedDismissal = "detail = castReturn.pop(current, routeGeneration, detailGeneration)",
+        )
     }
 
     private fun methodBody(source: String, start: String, end: String): String =
@@ -317,6 +321,7 @@ class DirectLinkDisplayGroupsTest {
         callbackStart: String,
         callbackEnd: String,
         abandon: String,
+        expectedDismissal: String? = null,
     ) {
         val scopeIndex = source.indexOf(scopeStart)
         assertTrue("Missing callback scope $scopeStart", scopeIndex >= 0)
@@ -327,7 +332,8 @@ class DirectLinkDisplayGroupsTest {
         assertTrue("Missing callback end $callbackEnd after $callbackStart", endIndex >= 0)
         val body = source.substring(startIndex, endIndex)
         val revoke = body.indexOf(abandon)
-        val route = body.indexOf("playing = null").takeIf { it >= 0 }
+        val route = expectedDismissal?.let { body.indexOf(it) }
+            ?: body.indexOf("playing = null").takeIf { it >= 0 }
             ?: body.indexOf("openDetail(null)").takeIf { it >= 0 }
             ?: body.indexOf("detail = null")
         assertTrue("Missing $abandon after $callbackStart", revoke >= 0)

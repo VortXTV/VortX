@@ -160,6 +160,7 @@ struct iOSSettingsView: View {
     @AppStorage("vortx.mergeHomeDiscover") private var mergeHomeDiscover = true
     // Compact source rows (#117): parsed quality line instead of the raw release name. SAME key as tvOS.
     @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
+    @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
     // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key tvOS and Android bind.
     @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
@@ -1117,16 +1118,19 @@ struct iOSSettingsView: View {
             Toggle("Keep playing in background", isOn: $keepPlayingInBackground)
                 .tint(Theme.Palette.accent)
             #endif
-            if !installedExternalPlayers.isEmpty {
+            if !installedExternalPlayers.isEmpty || defaultExternalPlayer == VidHubHandoff.id {
                 Picker("Play in", selection: $defaultExternalPlayer) {
                     Text("Built-in player").tag("")
+                    if defaultExternalPlayer == VidHubHandoff.id, !installedExternalPlayers.contains(where: { $0.isVidHub }) {
+                        Text("VidHub (unavailable)").tag(VidHubHandoff.id)
+                    }
                     ForEach(installedExternalPlayers) { Label($0.name, systemImage: $0.icon).tag($0.id) }
                 }
             }
         } header: {
             Text("Playback")
                 .onAppear {
-                    if discoveredPlayers == nil { discoveredPlayers = ExternalPlayer.installed }
+                    discoveredPlayers = ExternalPlayer.installed
                 }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
@@ -1137,7 +1141,9 @@ struct iOSSettingsView: View {
                 Text(AudioOutputMode(rawValue: audioOutput)?.detail ?? "")
                 Text(VideoUpscaling(rawValue: videoUpscaling)?.detail ?? "")
                 Text(diskCacheFooter)
-                if !installedExternalPlayers.isEmpty {
+                if defaultExternalPlayer == VidHubHandoff.id {
+                    Text(VidHubHandoff.explanation)
+                } else if !installedExternalPlayers.isEmpty {
                     Text("Direct and debrid streams open straight in your chosen player, which then handles playback and resume. Torrents, header-protected sources, and trailers always use the built-in player.")
                 }
             }
@@ -1479,6 +1485,7 @@ struct iOSSettingsView: View {
             Toggle("Compact source rows", isOn: $compactStreamLabels).tint(Theme.Palette.accent)
             Text("Show each source as its parsed quality line (resolution, format, size) instead of the raw release name.")
                 .font(.footnote).foregroundStyle(.secondary)
+            Toggle("Show source explanations", isOn: $showSourceExplanations).tint(Theme.Palette.accent)
             // Remember filters: device-local, per profile; turning it off forgets what was kept.
             Toggle("Remember filters", isOn: Binding(get: { rememberQuickFilters }, set: { (on: Bool) in
                 rememberQuickFilters = on
@@ -2595,7 +2602,7 @@ private enum SettingsSearchSection: String, SettingsSectionItem {
         case .streams: return ["look up sources on focus", "quick view", "quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
                                "badge style", "plain", "tinted", "badge colours",
-                               "compact source rows", "remember filters", "pinned sources", "resolution"]
+                               "compact source rows", "show source explanations", "remember filters", "pinned sources", "resolution"]
         case .community: return ["contribute", "anonymized data", "singularity", "privacy"]
         case .server: return ["server", "configure server", "server log", "restart", "embedded", "node", "lan", "share",
                               "engine", "external engine", "act as the engine", "engine host", "pair a device",

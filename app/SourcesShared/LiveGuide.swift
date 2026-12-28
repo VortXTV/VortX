@@ -148,6 +148,13 @@ enum LiveGuideDensity: String, CaseIterable {
 
     static let storageKey = "vortx.live.guideSize"
 
+    /// A pushed guide can lose part of the compact tab bar's safe area. Reserve only
+    /// the missing part, plus room for focus lift or a touch scroll past the last row.
+    func bottomInset(tv: Bool, textScale: CGFloat, compactInset: CGFloat = 0, safeArea: CGFloat = 0) -> CGFloat {
+        let margin = (height(tv: tv) * max(1, textScale) * (tv ? 0.5 : 0.25)).rounded(.up)
+        return margin + max(0, compactInset - safeArea)
+    }
+
     func height(tv: Bool) -> CGFloat {
         switch self {
         case .compact: return tv ? 76 : 52
@@ -166,6 +173,18 @@ struct LiveGuideTimeline {
     init(now: Date, hours: Double) {
         self.hours = hours
         window = LiveGuidePolicy.window(now: now, hours: hours)
+    }
+
+    struct Marker {
+        let minutes: Double
+        let label: String
+    }
+
+    func marker(at now: Date, locale: Locale = .autoupdatingCurrent,
+                timeZone: TimeZone = .autoupdatingCurrent) -> Marker? {
+        guard window.lowerBound <= now, now < window.upperBound else { return nil }
+        let style = Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, timeZone: timeZone)
+        return Marker(minutes: now.timeIntervalSince(window.lowerBound) / 60, label: now.formatted(style))
     }
 
     mutating func resize(hours: Double, now: Date) {

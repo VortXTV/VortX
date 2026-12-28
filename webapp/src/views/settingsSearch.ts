@@ -23,6 +23,7 @@ const aliases: Record<string, string> = {
   "set-sub-edge": "outline box shadow",
   "set-sub-size": "font text",
   "set-bg": "dark oled",
+  "player-posters": "landscape portrait style wide artwork series seasons collections",
   "set-accent": "color colour",
   "import-theme": "palette color colour file preview apply reset",
   "badge-style": "source badges colours colors tints",
@@ -57,7 +58,7 @@ const aliases: Record<string, string> = {
 // settings lists, including the three account-only overrides and the mixed quality preset.
 const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "audio-lang", "subtitle-lang", "subtitles-mode"]);
 const localProfile = new Set([
-  "toggle-advisories", "advisory-seconds", "advisory-category",
+  "player-posters", "toggle-advisories", "advisory-seconds", "advisory-category",
   "toggle-alerts", "alert-cap", "alert-quiet", "alert-from", "alert-until",
   "playback-check", "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
   "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
