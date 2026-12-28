@@ -15,3 +15,25 @@
   outline-offset: 4px;
   border-radius: var(--radius-card);
 }
+
+/* Remote and keyboard editing uses the same controls as the player layout editor. */
+#playback-shortcuts .pa-row > div { max-width: 100%; }
+#playback-shortcuts .chip {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#playback-shortcuts .pa-row[role="group"] > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  flex: 1 1 26rem;
+}
+#playback-shortcuts .pa-row[role="group"] > strong { flex: 0 1 9rem; }
+#playback-shortcuts [role="status"], #playback-shortcuts [id^="shortcut-warning-"] {
+  color: var(--text);
+  font-weight: 600;
+  flex-basis: 100%;
+}
+@media (prefers-reduced-motion: reduce) {
+  #playback-shortcuts .chip { transition: none; transform: none; }
+}

@@ -640,3 +640,92 @@ test("desktop after credits choices need a fresh bound EOF and retire with the o
     }
   });
 });
+
+test("native playback shortcuts use the desktop callbacks and retire a pending hold when the file changes", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-shortcuts").key + ".native";
+  t.after(() => store.delete(key));
+  store.set(key, JSON.stringify({ KeyK: { short: "seekForward", long: "playPause" } }));
+  await withTimers(async ({ fire }) => {
+    const launcher = document.body.appendChild(document.createElement("button"));
+    t.after(() => launcher.remove());
+    launcher.focus();
+    const press = () => document.activeElement.dispatchEvent(keydown("k"));
+    const up = () => document.activeElement.dispatchEvent(new FakeEvent("keyup", { key: "k", code: "KeyK", bubbles: true }));
+    const ui = await open(() => true);
+    assert.ok(ui.host.contains(document.activeElement));
+    bridge.paused = []; bridge.seeks = [];
+    press();
+    assert.deepEqual(bridge.paused, []);
+    up();
+    assert.deepEqual(bridge.seeks, [10]);
+    press();
+    fire(500);
+    up();
+    await flush();
+    assert.deepEqual(bridge.paused, [true]);
+    assert.deepEqual(bridge.seeks, [10]);
+    assert.equal(ui.host.querySelector('[data-native-action="pause"]').getAttribute("aria-keyshortcuts"), "Space");
+    press();
+    await ui.close();
+    assert.equal(document.activeElement, launcher);
+    const replacement = await open(() => true);
+    fire(500);
+    up();
+    assert.deepEqual(bridge.paused, [true]);
+    assert.deepEqual(bridge.seeks, [10]);
+    await replacement.close();
+  });
+});
+
+test("native I can be reassigned without taking the dedicated Info key or the open panel's input", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-shortcuts").key + ".native";
+  t.after(() => store.delete(key));
+  store.set(key, JSON.stringify({ KeyI: { short: "playPause", long: "none" } }));
+  await withTimers(async () => {
+    const ui = await open(() => true);
+    document.body.focus();
+    bridge.paused = [];
+    const press = () => {
+      document.body.dispatchEvent(keydown("i"));
+      document.body.dispatchEvent(new FakeEvent("keyup", { key: "i", code: "KeyI", bubbles: true }));
+    };
+    press();
+    assert.deepEqual(bridge.paused, [true]);
+    assert.equal(ui.host.querySelector(".pl-info"), null);
+    document.body.dispatchEvent(keydown("Info", { keyCode: 457 }));
+    assert.ok(ui.host.querySelector(".pl-info"));
+    press();
+    assert.deepEqual(bridge.paused, [true]);
+    await ui.close();
+  });
+});
+
+test("the native shortcut surface leaves text, dialog and deliberately focused transport controls alone", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-shortcuts").key + ".native";
+  t.after(() => store.delete(key));
+  store.set(key, JSON.stringify({ KeyK: { short: "seekForward", long: "none" } }));
+  await withTimers(async () => {
+    const editor = document.body.appendChild(document.createElement("input"));
+    t.after(() => editor.remove());
+    editor.focus();
+    const first = await open(() => true);
+    assert.equal(document.activeElement, editor);
+    await first.close();
+    const dialog = document.body.appendChild(document.createElement("dialog"));
+    dialog.setAttribute("open", "");
+    const modalButton = dialog.appendChild(document.createElement("button"));
+    modalButton.focus();
+    const second = await open(() => true);
+    assert.equal(document.activeElement, modalButton);
+    dialog.remove();
+    const transport = second.host.querySelector('[data-native-action="pause"]');
+    transport.focus();
+    const event = keydown("k");
+    transport.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false);
+    await second.close();
+  });
+});

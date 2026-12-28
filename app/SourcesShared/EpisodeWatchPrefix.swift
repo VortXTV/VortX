@@ -136,7 +136,7 @@ struct EpisodeWatchPrefix: Equatable, Sendable {
 
     /// Comparison only. An alias can veto a mark but can never supply a new video ID.
     /// Keep the episode suffix when the active profile recorded only a title alias.
-    private struct HistoryKeys {
+    struct HistoryKeys {
         var aliases = [String: String]()
 
         init?(_ table: [String: VortxJSON]) {

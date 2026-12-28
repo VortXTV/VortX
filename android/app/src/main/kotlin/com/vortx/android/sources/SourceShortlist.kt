@@ -19,6 +19,7 @@ private val resolutions = listOf(2160, 1440, 1080, 720, 576, 540, 480)
 private val shortlistRanges = setOf("DV", "HDR10+", "HDR10", "HDR")
 private val codecs = setOf("HEVC", "H.264", "AV1")
 private val languages = Locale.getISOLanguages().toSet()
+private val supplement = Regex("(?:^|[^a-z0-9])(?:samples?|trailers?|extras?|bonus)(?![a-z0-9])", RegexOption.IGNORE_CASE)
 private val junk = setOf("CAM", "TELESYNC", "TELECINE", "SCREENER", "WORKPRINT", "R5", "UPSCALED")
 
 internal enum class ShortlistOrder { RANK, COST, SIZE }
@@ -234,6 +235,8 @@ private fun StreamSource.conflicts(height: Int, episode: DebridResolver.Episode?
     val fields = listOfNotNull(title, description, filename, quality, leaf)
     for (field in fields) {
         if (field.length > 4096 || DebridFileSelection.episodeClaim(field, episode ?: movie) == false) return true
+        if ((field == filename || field == leaf) &&
+            supplement.containsMatchIn(field.substringAfterLast('/').substringAfterLast('\\'))) return true
         val fileHeight = StreamRanking.mediaFileTags(field, direct = field == leaf).height
         if (fileHeight != null && fileHeight != height) return true
     }

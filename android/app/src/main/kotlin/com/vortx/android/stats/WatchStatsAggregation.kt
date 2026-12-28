@@ -29,22 +29,22 @@ data class WatchRecord(
     val type: String,
     val name: String,
     val poster: String?,
-    /**
-     * Total time spent watching this title, in seconds (engine `overallTimeWatched` for the owner, an
-     * estimate for overlay / live-only titles).
-     */
+    /** Only an independently measured duration may populate this value. */
     val watchSeconds: Double,
-    /** Finished plays for a movie, or watched-episode count for a series. */
+    /** Only measured plays. A watched mark, including an import, never supplies a play count. */
     val plays: Int,
-    /** The last time this title was watched, for year-in-review scoping (null when unknown). */
+    /** The UTC update time of this unit. Undated evidence belongs to all time only. */
     val lastWatched: Instant?,
+    val unitId: String = id,
+    /** Native history supplies true for a mark and false for progress. Measured summaries omit it. */
+    val marked: Boolean? = null,
 ) {
     val isSeries: Boolean get() = type == "series"
     val isMovie: Boolean get() = type == "movie"
 }
 
 /** One genre's share of watch time within the current scope. */
-data class GenreStat(val name: String, val seconds: Double)
+data class GenreStat(val name: String, val seconds: Double, val titles: Int = 0)
 
 /** The single title the user sank the most into (the "longest binge"). */
 data class BingeStat(val name: String, val type: String, val seconds: Double, val episodes: Int)
@@ -57,6 +57,7 @@ data class TitleStat(
     val poster: String?,
     val seconds: Double,
     val plays: Int,
+    val lastWatched: Instant? = null,
 )
 
 /** The fully computed stats for one scope (all time, or one year). Pure output; the view only formats it. */
@@ -72,6 +73,8 @@ data class WatchStats(
     val genreCoverage: Int,
     val longestBinge: BingeStat?,
     val topTitles: List<TitleStat>,
+    val recordCount: Int,
+    val markCount: Int,
 ) {
     /** True when there is anything at all to show. */
     val hasData: Boolean get() = titlesCount > 0
@@ -140,43 +143,79 @@ data class WatchStats(
             scopeLabel: String,
             topTitles: Int,
             topGenres: Int,
+            checkActive: () -> Unit = {},
         ): WatchStats {
             // Scope by UTC year before combining episodes. One series contributes one title,
             // one ranking and one genre allocation, however many dated units it contains.
-            val safeRecords = records.groupBy { it.type to it.id }.values.map { rows ->
-                val latest = rows.maxBy { it.lastWatched ?: Instant.MIN }
-                latest.copy(
-                    poster = latest.poster ?: rows.firstNotNullOfOrNull { it.poster },
-                    watchSeconds = clampSeconds(rows.sumOf { clampSeconds(it.watchSeconds) }),
-                    plays = rows.fold(0) { sum, row -> boundedPlayTotal(sum, row.plays) },
-                )
+            // Keep one accumulator per title. Avoid materializing every episode group and
+            // sorting a second full-size list just to show the first few titles.
+            val byTitle = HashMap<Pair<String, String>, WatchRecord>()
+            var episodes = 0
+            var marks = 0
+            for ((i, row) in records.withIndex()) {
+                if (i % 512 == 0) checkActive()
+                if (row.marked == true) marks++
+                if (row.isSeries) {
+                    episodes = boundedPlayTotal(episodes, when (row.marked) {
+                        null -> row.plays
+                        true -> if (row.unitId == row.id) 0 else 1
+                        false -> 0
+                    })
+                }
+                val key = row.type to row.id
+                val previous = byTitle[key]
+                val latest = if (previous != null && (previous.lastWatched ?: Instant.MIN) >
+                    (row.lastWatched ?: Instant.MIN)) previous else row
+                val seconds = clampSeconds((previous?.watchSeconds ?: 0.0) + clampSeconds(row.watchSeconds))
+                val plays = boundedPlayTotal(previous?.plays ?: 0, row.plays)
+                byTitle[key] = if (previous == null && seconds == row.watchSeconds && plays == row.plays) row else
+                    latest.copy(poster = latest.poster ?: previous?.poster ?: row.poster, watchSeconds = seconds, plays = plays)
             }
-            val movies = safeRecords.filter { it.isMovie }
-            val series = safeRecords.filter { it.isSeries }
-            val totalSeconds = safeRecords.sumOf { it.watchSeconds }
-            val episodes = series.fold(0) { acc, r -> boundedPlayTotal(acc, r.plays) }
-
-            // Top genres, weighted by watch time so a genre the user spent more hours on ranks higher.
-            val genreSeconds = HashMap<String, Double>()
+            var movies = 0
+            var series = 0
+            var totalSeconds = 0.0
             var covered = 0
-            for (record in safeRecords) {
-                val genres = genresByTitle[record.type to record.id]
+            val genreSeconds = HashMap<String, Double>()
+            val genreTitles = HashMap<String, Int>()
+            val descending = compareByDescending<WatchRecord> { it.watchSeconds }.thenByDescending { it.plays }
+                .thenByDescending { it.lastWatched }.thenBy { it.type }.thenBy { it.id }
+            val ranked = java.util.PriorityQueue(descending.reversed())
+            var bestSeries: WatchRecord? = null
+            var bestMovie: WatchRecord? = null
+            val bingeOrder = compareBy<WatchRecord>({ it.plays }, { it.watchSeconds }, { it.id })
+            for ((i, entry) in byTitle.entries.withIndex()) {
+                if (i % 512 == 0) checkActive()
+                val record = entry.value
+                totalSeconds += record.watchSeconds
+                if (record.isSeries) {
+                    series++
+                    if (bestSeries == null || bingeOrder.compare(record, bestSeries) > 0) bestSeries = record
+                } else if (record.isMovie) {
+                    movies++
+                    if (bestMovie == null || record.watchSeconds > bestMovie.watchSeconds) bestMovie = record
+                }
+                if (topTitles > 0 && (record.marked != null || record.watchSeconds > 0 || record.plays > 0) &&
+                    (ranked.size < topTitles || descending.compare(record, ranked.peek()) < 0)) {
+                    if (ranked.size == topTitles) ranked.poll()
+                    ranked.add(record)
+                }
+                val genres = genresByTitle[entry.key]?.distinct()
                 if (genres.isNullOrEmpty()) continue
-                covered += 1
-                // Split the title's time evenly across its genres so a 3-genre title does not triple-count.
+                covered++
                 val share = record.watchSeconds / genres.size.toDouble()
-                for (genre in genres) genreSeconds[genre] = (genreSeconds[genre] ?: 0.0) + share
+                for (genre in genres) {
+                    genreSeconds[genre] = (genreSeconds[genre] ?: 0.0) + share
+                    genreTitles[genre] = (genreTitles[genre] ?: 0) + 1
+                }
             }
-            val genres = genreSeconds
-                .map { GenreStat(name = it.key, seconds = it.value) }
-                .filter { it.seconds > 0.0 }
-                .sortedByDescending { it.seconds }
+            val genres = genreTitles.map { GenreStat(it.key, genreSeconds.getValue(it.key), it.value) }
+                .sortedWith(compareByDescending<GenreStat> { it.seconds }.thenByDescending { it.titles }.thenBy { it.name })
                 .take(topGenres)
 
             // Longest binge: the series with the most watched episodes (tiebreak on time). With no series,
             // the movie with the most watch time stands in.
-            val topSeries = series.maxWithOrNull(compareBy({ it.plays }, { it.watchSeconds }))
-            val topMovie = movies.maxByOrNull { it.watchSeconds }
+            val topSeries = bestSeries
+            val topMovie = bestMovie
             val binge: BingeStat? = when {
                 topSeries != null && topSeries.plays > 0 ->
                     BingeStat(topSeries.name, topSeries.type, topSeries.watchSeconds, topSeries.plays)
@@ -185,25 +224,21 @@ data class WatchStats(
                 else -> null
             }
 
-            // Most watched, ranked by time spent (tiebreak on play count).
-            val ranked = safeRecords
-                .filter { it.watchSeconds > 0.0 || it.plays > 0 }
-                .sortedWith(compareByDescending<WatchRecord> { it.watchSeconds }.thenByDescending { it.plays }
-                    .thenBy { it.type }.thenBy { it.id })
-                .take(topTitles)
-                .map { TitleStat(it.id, it.name, it.type, it.poster, it.watchSeconds, it.plays) }
-
             return WatchStats(
                 scopeLabel = scopeLabel,
                 totalWatchSeconds = totalSeconds,
-                titlesCount = safeRecords.size,
-                moviesCount = movies.size,
-                seriesCount = series.size,
+                titlesCount = byTitle.size,
+                moviesCount = movies,
+                seriesCount = series,
                 episodesCount = episodes,
                 topGenres = genres,
                 genreCoverage = covered,
                 longestBinge = binge,
-                topTitles = ranked,
+                topTitles = ranked.sortedWith(descending).map {
+                    TitleStat(it.id, it.name, it.type, it.poster, it.watchSeconds, it.plays, it.lastWatched)
+                },
+                recordCount = records.size,
+                markCount = marks,
             )
         }
 

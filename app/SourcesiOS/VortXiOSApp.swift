@@ -130,6 +130,7 @@ struct VortXiOSApp: App {
 
     private func startCore() {
         CoreBridge.shared.start()
+        Task { @MainActor in ServiceHealthSession.shared.start() }
         NSLog("%@", "[StremioX-iOS] stremio-core schema version = \(CoreBridge.shared.schemaVersion)")
     }
 

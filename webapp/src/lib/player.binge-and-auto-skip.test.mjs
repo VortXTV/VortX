@@ -2233,3 +2233,208 @@ test("the shortlist sees only in-band track codes from a successfully playing di
   player.close();
   assert.equal(received.length,1);
 });
+
+async function withShortcuts(t, map, mode = "web") {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-shortcuts").key + "." + mode;
+  document.documentElement.classList.toggle("tv", mode === "tv");
+  store.set(key, JSON.stringify(map));
+  t.after(() => { player.close(); store.delete(key); document.documentElement.classList.remove("tv"); });
+  return playEpisode("Shortcuts");
+}
+
+const liftKey = (key, code = key) => {
+  const event = new FakeEvent("keyup", { key, code, bubbles: true });
+  document.body.dispatchEvent(event);
+  return event;
+};
+
+test("custom playback shortcuts dispatch just one tap or hold, preserve physical releases and describe the new keys", async t => {
+  const v = await withShortcuts(t, { KeyK: { short: "mute", long: "playPause" } });
+  assert.equal($("pl-play").getAttribute("aria-keyshortcuts"), "Space");
+  assert.doesNotMatch($("pl-play").getAttribute("aria-label"), /Space\/K/);
+  assert.match($("pl-mute").getAttribute("aria-keyshortcuts"), /K/);
+  assert.match($("pl-play").getAttribute("title"), /hold K/i);
+  document.body.dispatchEvent(keydown("л", { code: "KeyK" }));
+  assert.equal(v.paused, false);
+  assert.equal(v.muted, false);
+  liftKey("k", "KeyQ");
+  assert.equal(v.muted, false);
+  assert.ok(liftKey("k", "KeyK").defaultPrevented);
+  assert.equal(v.muted, true);
+  assert.equal(v.paused, false);
+  press("k");
+  document.body.dispatchEvent(keydown("k", { repeat: true }));
+  fire(500);
+  assert.equal(v.paused, true);
+  assert.ok(liftKey("k", "KeyK").defaultPrevented);
+  assert.equal(v.muted, true);
+  assert.equal(v.paused, true);
+  assert.doesNotMatch($("pl-play").getAttribute("aria-label"), /Space\/K/);
+  assert.equal(waiting(500), 0);
+});
+
+test("custom playback shortcuts drop held actions on blur, editing, overlays, profile change and source replacement", async t => {
+  let v = await withShortcuts(t, { KeyK: { short: "mute", long: "playPause" } });
+  const clean = () => { assert.equal(v.paused, false); assert.equal(v.muted, false); };
+  for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { keyCode: 229 }, { isComposing: true }]) {
+    const event = keydown("k", init);
+    document.body.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false);
+    liftKey("k", "KeyK");
+    clean();
+  }
+  press("k");
+  window.dispatchEvent(new Event("blur"));
+  liftKey("k", "KeyK");
+  clean();
+  press("k");
+  $("pl-settings-btn").click();
+  liftKey("k", "KeyK");
+  clean();
+  player.dismissPlayerSurface();
+  $("pl-stage").focus();
+  press("k");
+  const field = document.createElement("input");
+  document.body.appendChild(field);
+  field.focus();
+  liftKey("k", "KeyK");
+  clean();
+  field.remove();
+  $("pl-stage").focus();
+  press("k");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  liftKey("k", "KeyK");
+  clean();
+  v = await playEpisode("Replacement");
+  press("k");
+  v = await playEpisode("Fresh");
+  liftKey("k", "KeyK");
+  clean();
+  assert.equal(waiting(500), 0);
+});
+
+test("packaged TV uses a custom direction only on the bare picture and never seeks again after its hold", async t => {
+  const v = await withShortcuts(t, { ArrowLeft: { short: "playPause", long: "seekForward" } }, "tv");
+  $("pl-stage").focus();
+  press("ArrowLeft");
+  fire(500);
+  liftKey("ArrowLeft");
+  assert.equal(v.currentTime, 600 + (await import("./settings.ts")).getSettings().skipStep);
+  assert.equal(v.paused, false);
+  press("ArrowLeft");
+  liftKey("ArrowLeft");
+  assert.equal(v.paused, true);
+  $("pl-settings-btn").focus();
+  press("ArrowLeft");
+  liftKey("ArrowLeft");
+  assert.equal(v.paused, true);
+  assert.equal(waiting(500), 0);
+});
+
+test("controller playback shortcuts honor tap, hold, missed frames, Back and panel changes on the mounted player", async t => {
+  const v = await withShortcuts(t, { "pad-x": { short: "playPause", long: "seekForward" } });
+  const { createGamepadPoller } = await import("./gamepad.ts");
+  const buttons = Array.from({ length: 17 }, () => ({ value: 0, pressed: false }));
+  const pad = { index: 0, id: "Xbox", connected: true, mapping: "standard", buttons, axes: [0, 0] };
+  let clock = 0;
+  const events = [];
+  const poller = createGamepadPoller({
+    getGamepads: () => [pad], now: () => clock, context: () => "player", isEnabled: () => true,
+    shortcutTarget: player.playerGamepadTarget,
+    onAction: event => { events.push(event.action); player.handlePlayerGamepad(event); },
+  });
+  const read = (pressed, elapsed = 0) => { clock += elapsed; buttons[2].pressed = pressed; poller.poll(); };
+  read(false);
+  read(true);
+  assert.deepEqual(events, []);
+  read(false, 499);
+  assert.equal(v.paused, true);
+  read(true);
+  read(true, 500);
+  read(true, 800);
+  read(false);
+  read(true);
+  read(false, 700);
+  assert.deepEqual(events, ["playPause", "seekForward", "seekForward"]);
+  assert.equal(v.currentTime, 600 + 2 * (await import("./settings.ts")).getSettings().skipStep);
+  read(true);
+  buttons[1].pressed = true; read(true, 50);
+  buttons[1].pressed = false; read(false, 100);
+  assert.deepEqual(events, ["playPause", "seekForward", "seekForward", "back"]);
+  read(true);
+  $("pl-settings-btn").click();
+  read(false, 200);
+  player.dismissPlayerSurface();
+  read(true);
+  pad.connected = false; read(true, 300);
+  pad.connected = true; read(true, 800);
+  read(false);
+  assert.equal(events.length, 4);
+});
+
+test("invalid playback shortcuts cannot claim navigation or change a supported key's stock action", async t => {
+  const v = await withShortcuts(t, {
+    Escape: { short: "mute", long: "none" }, Enter: { short: "playPause", long: "none" },
+    KeyK: { short: "mute", long: "mute" }, KeyJ: { short: "close", long: "none" },
+  });
+  press("Enter");
+  assert.equal(v.paused, false);
+  press("k");
+  assert.equal(v.paused, true);
+  assert.equal(v.muted, false);
+  press("Escape");
+  assert.equal(player.isPlayerOpen(), false);
+});
+
+test("the I binding yields to hardware Info and a focused seek slider keeps its accessible arrows", async t => {
+  const v = await withShortcuts(t, {
+    KeyI: { short: "mute", long: "none" }, ArrowRight: { short: "playPause", long: "none" },
+  });
+  press("i"); liftKey("i", "KeyI");
+  assert.ok(v.muted);
+  assert.equal($("pl-menu-settings").hidden, true);
+  assert.equal($("pl-settings-btn").getAttribute("aria-keyshortcuts"), null);
+  $("pl-stage").dispatchEvent(keydown("Info", { keyCode: 457 }));
+  assert.ok(host.querySelector(".pl-info"));
+  player.dismissPlayerSurface();
+  $("pl-seek").focus();
+  press("ArrowRight"); liftKey("ArrowRight");
+  fire(200);
+  assert.equal(v.currentTime, 600 + (await import("./settings.ts")).getSettings().skipStep);
+  assert.equal(v.paused, false);
+});
+
+test("TV Back cancels a custom hold before hiding controls, and TV OK still opens playback info", async t => {
+  window.webOS = {};
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  (await import("./tvnav.ts")).initTvPlatform();
+  const v = await withShortcuts(t, { ArrowRight: { short: "seekForward", long: "playPause" } }, "tv");
+  const stage = $("pl-stage");
+  stage.focus();
+  for (const keyCode of [461, 10009]) {
+    press("ArrowRight");
+    stage.dispatchEvent(keydown("Unidentified", { keyCode }));
+    assert.equal(waiting(500), 0);
+    liftKey("ArrowRight");
+    assert.equal(v.paused, false);
+    assert.equal(v.currentTime, 600);
+    assert.ok(player.isPlayerOpen());
+  }
+  press("Enter");
+  assert.ok(host.querySelector(".pl-info"));
+});
+
+test("controller Back cancels a keyboard hold even when it only hides the control bar", async t => {
+  const { controllerNavigate } = await import("./tvnav.ts");
+  const v = await withShortcuts(t, { KeyK: { short: "mute", long: "playPause" } });
+  press("k");
+  assert.equal(waiting(500), 1);
+  assert.ok(controllerNavigate("back"));
+  assert.equal(waiting(500), 0);
+  liftKey("k", "KeyK");
+  assert.equal(v.paused, false);
+  assert.equal(v.muted, false);
+  assert.ok(player.isPlayerOpen());
+});

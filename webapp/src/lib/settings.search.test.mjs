@@ -78,6 +78,7 @@ for (const [query, expected] of [
   ["closed captions", "Audio & Subtitles"], ["SUBTÍTULOS", "Audio & Subtitles"], ["subtitles size", "Subtitle Style"],
   ["source order", "Streams"], ["source priority", "Streams"], ["backups", "Backup & Restore"],
   ["restore", "Backup & Restore"], ["automatic subtitle timing", "Audio & Subtitles"], ["gamepad", "Game controller"],
+  ["stats", "Watch history"], ["history calendar", "Watch history"],
   ["font colour", "Subtitle Style"], ["manage profiles", "Profiles"], ["API key", "Metadata"],
 ]) {
   test("Settings matches a displayed label or synonym for " + query, () => {
@@ -1480,4 +1481,136 @@ test("arranging Settings separates accounts that reuse a local viewer and recove
   assert.ok(arrange().disabled);
   assert.match(get("#settings-order-note").textContent, /could not load/i);
   assert.equal(values.get(first), saved);
+});
+
+test("playback shortcuts edit a profile-local draft, explain collisions and restore a key or the whole map", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-shortcuts").key + ".web";
+  t.after(() => values.delete(key));
+  apply("keyboard shortcuts");
+  assert.deepEqual(visible(), ["Playback"]);
+  const opener = action("playback-shortcuts");
+  assert.equal(scope('[data-action="playback-shortcuts"]'), "This profile on this browser");
+  opener.click();
+  const panel = get("#playback-shortcuts");
+  const press = (id, length) => get(`[data-shortcut="${id}"][data-press="${length}"]`);
+  const op = name => get(`[data-shortcut-op="${name}"]`);
+  const choose = name => get(`[data-shortcut-choice="${name}"]`).click();
+  assert.equal(panel.hidden, false);
+  assert.ok(panel.contains(document.activeElement));
+  assert.match(press("KeyK", "short").textContent, /Play or pause/);
+  assert.equal(press("Escape", "short"), null);
+  assert.equal(press("Enter", "short"), null);
+  press("KeyK", "long").click();
+  choose("playPause");
+  assert.ok(op("save").disabled);
+  assert.match(panel.querySelector('[role="status"]').textContent, /different/i);
+  assert.equal(document.activeElement, press("KeyK", "long"));
+  const warning = press("KeyK", "long").getAttribute("aria-describedby");
+  assert.ok(warning);
+  assert.match(document.getElementById(warning).textContent, /different/i);
+  press("KeyK", "short").click();
+  choose("mute");
+  assert.equal(values.has(key), false);
+  assert.ok(!op("save").disabled);
+  op("save").click();
+  assert.deepEqual(JSON.parse(values.get(key)), { KeyK: { short: "mute", long: "playPause" } });
+  assert.doesNotMatch((await import("./store.ts")).exportBackup(), /playback-shortcuts/);
+  op("reset").click();
+  assert.match(press("KeyK", "short").textContent, /Play or pause/);
+  op("revert").click();
+  assert.match(press("KeyK", "short").textContent, /Mute/);
+  press("KeyK", "short").click();
+  document.activeElement.dispatchEvent(keydown("Escape"));
+  assert.equal(document.activeElement, press("KeyK", "short"));
+  op("reset").click();
+  op("save").click();
+  assert.equal(values.has(key), false);
+  op("back").click();
+  assert.equal(document.activeElement, opener);
+  assert.equal(panel.hidden, true);
+});
+
+test("TV shortcut controls use real direction buttons, never offer Back or OK and reject stale profile writes", async t => {
+  document.documentElement.classList.add("tv");
+  renderSettings(host);
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-shortcuts").key + ".tv";
+  t.after(() => { values.delete(key); document.documentElement.classList.remove("tv"); });
+  action("playback-shortcuts").click();
+  const panel = get("#playback-shortcuts");
+  assert.match(panel.textContent, /Remote/);
+  for (const name of ["KeyK", "Space", "GoBack", "Enter", "Select", "Home"]) assert.equal(get(`[data-shortcut="${name}"]`), null);
+  get('[data-shortcut="ArrowRight"][data-press="short"]').click();
+  get('[data-shortcut-choice="playPause"]').click();
+  const save = get('[data-shortcut-op="save"]');
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  save.click();
+  assert.equal(values.has(key), false);
+  assert.match(panel.querySelector('[role="status"]').textContent, /profile/i);
+  profiles.setNativeProfiles("fixture", [{ id: "kids", name: "Child", binding: "child", kids: true, look: {} }]);
+  renderSettings(host);
+  assert.ok(!action("playback-shortcuts") || action("playback-shortcuts").disabled);
+});
+
+test("controller playback shortcuts use position labels, preserve protected buttons and report failed or stale saves", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-shortcuts").key + ".web";
+  const { setItem } = localStorage;
+  const previous = navigator.getGamepads;
+  navigator.getGamepads = () => [];
+  t.after(() => { navigator.getGamepads = previous; localStorage.setItem = setItem; values.delete(key); });
+  renderSettings(host);
+  action("playback-shortcuts").click();
+  get('[data-shortcut-device="pad"]').click();
+  const panel = get("#playback-shortcuts");
+  assert.match(panel.textContent, /left face/i);
+  for (const name of ["pad-a", "pad-b", "pad-left", "pad-home"]) assert.equal(get(`[data-shortcut="${name}"]`), null);
+  get('[data-shortcut="pad-x"][data-press="short"]').click();
+  get('[data-shortcut-choice="playPause"]').click();
+  localStorage.setItem = k => { if (k === key) throw Error("storage unavailable"); };
+  get('[data-shortcut-op="save"]').click();
+  assert.match(panel.querySelector('[role="status"]').textContent, /could not save/i);
+  assert.equal(values.has(key), false);
+  localStorage.setItem = setItem;
+  const changed = JSON.stringify({ "pad-y": { short: "seekForward", long: "none" } });
+  values.set(key, changed);
+  get('[data-shortcut-op="save"]').click();
+  assert.equal(values.get(key), changed);
+  assert.match(panel.querySelector('[role="status"]').textContent, /changed|reopen/i);
+});
+
+test("desktop shortcut editors preserve a dirty browser draft and show only native actions and actual controller labels", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const { wireShortcutEditor } = await import("../views/playbackShortcuts.ts");
+  const viewer = viewerLocal("playback-shortcuts");
+  const root = document.body.appendChild(document.createElement("section"));
+  root.innerHTML = '<button data-action="playback-shortcuts">Web</button><button data-action="native-shortcuts">Native</button><div id="playback-shortcuts" hidden></div>';
+  const old = navigator.getGamepads;
+  navigator.getGamepads = () => [];
+  t.after(() => { root.remove(); navigator.getGamepads = old; values.delete(viewer.key + ".native"); });
+  wireShortcutEditor(root, viewer, true, () => "dualsense", true);
+  const find = selector => root.querySelector(selector);
+  const native = find('[data-action="native-shortcuts"]');
+  assert.equal(native.hidden, false);
+  find('[data-action="playback-shortcuts"]').click();
+  find('[data-shortcut="KeyK"][data-press="short"]').click();
+  find('[data-shortcut-choice="mute"]').click();
+  native.click();
+  assert.match(find('[role="status"]').textContent, /save|revert/i);
+  assert.match(find('[data-shortcut="KeyK"][data-press="short"]').textContent, /Mute/);
+  find('[data-shortcut-op="revert"]').click();
+  native.click();
+  assert.equal(find('[data-shortcut="KeyM"]'), null);
+  find('[data-shortcut="KeyK"][data-press="short"]').click();
+  assert.equal(find('[data-shortcut-choice="mute"]'), null);
+  assert.equal(find('[data-shortcut-choice="tracks"]'), null);
+  assert.match(find('[data-shortcut-choice="info"]').textContent, /Playback info/);
+  find('[data-shortcut-choice="seekBack"]').click();
+  find('[data-shortcut-device="pad"]').click();
+  assert.match(find('[data-shortcut="pad-x"]').getAttribute("aria-label"), /Square/);
+  assert.match(find('[data-shortcut="pad-select"]').getAttribute("aria-label"), /Create/);
+  find('[data-shortcut-op="save"]').click();
+  assert.deepEqual(JSON.parse(values.get(viewer.key + ".native")), { KeyK: { short: "seekBack", long: "none" } });
+  assert.equal(values.has(viewer.key + ".web"), false);
 });

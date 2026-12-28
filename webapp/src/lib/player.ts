@@ -1,3 +1,4 @@
+import { changeVolume } from "./playerVolume";
 import { playedMovie } from "./movieCoverage";
 import type { StartAdvisory } from "./contentAdvisories";
 import type { PreviewTarget } from "./hostedPreview";
@@ -810,6 +811,7 @@ async function mountAndLoad(
       current: () => ownsPlay() && credited() && playedHeight !== null && file.current(),
     } : undefined,
     canSeek: ownsPlay,
+    shortcutsAllowed: () => !dismissLower && episodeAdvance !== "requested",
     onResumeFailedSource: recovery?.resume,
     receiverSource: !protectedPlay && opts.receiverEligible && guard ? {
       url, current: () => ownsPlay() && credited() && playedHeight !== null && !!opts.receiverEligible?.(url),
@@ -2015,14 +2017,6 @@ function isPlayerControlTarget(target: EventTarget | null): boolean {
     target.matches("button, a, [role=button], [role^=menuitem], input[type=range]");
 }
 
-function changeVolume(video: HTMLVideoElement, delta: number): void {
-  const current = Number.isFinite(video.volume) ? video.volume : 1;
-  const next = Math.min(1, Math.max(0, current + delta));
-  video.volume = next;
-  if (delta > 0 && video.muted) video.muted = false;
-  if (next === 0) video.muted = true;
-}
-
 const KEYBOARD_SEEK_SECONDS = 10;
 
 /** A player menu or the subtitle ear bar is open: playback shortcuts wait until it closes. */
@@ -2067,6 +2061,7 @@ function wireKeyboard(
         e.shiftKey || (!isEscape && playerPopupOpen(host)) ||
         (!isEscape && isPlayerControlTarget(e.target)) || !canControl()) return;
     const shortcut = keyboardShortcutKey(e);
+    if (controller?.shortcutKey?.(e, shortcut)) return;
     if (e.repeat && discreteKeys.has(shortcut)) return;
     let handled = true;
     switch (shortcut) {

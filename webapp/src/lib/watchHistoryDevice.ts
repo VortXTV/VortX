@@ -125,9 +125,13 @@ export function historyArchive(
       });
       guard();
       return result;
-    } finally { clearTimeout(timeout); }
+    } finally {
+      clearTimeout(timeout);
+      // This tab gets no storage event, even after an erase or a partial write.
+      if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:history-changed"));
+    }
   }
-  function plan(incoming: HistoryEntry[] = [], completion?: HistoryEntry) {
+  function plan(incoming: HistoryEntry[] = [], completion?: HistoryEntry, through?: string) {
     const previous = raw();
     const saved = previous === null ? [] : readHistoryFile(new TextEncoder().encode(previous)).entries;
     const source = snapshot() ?? unavailable();
@@ -142,6 +146,9 @@ export function historyArchive(
       return at > 0 && Date.parse(row.watchedAt) <= at * 1000;
     }
     function take(row: HistoryEntry) {
+      // Portable files tolerate modest clock skew. A future update cannot yet
+      // count for a calendar day or replace an earlier, dated record in Stats.
+      if (through && row.watchedAt > through) { skipped++; return; }
       const unit = unitOf(row), existing = all.get(unit);
       if (unit === completing && row.watched) plays = Math.max(plays, row.timesWatched);
       check(row, canonical(row.metaId), unit);
@@ -207,6 +214,26 @@ export function historyArchive(
   }
   return {
     current, enabled, confirmed,
+    openStats() {
+      // The viewer slot checks local restrictions and shared parents. It does
+      // not require or read the separate movie-count grant.
+      const slot = movieSlot?.();
+      if (slot == null || (session && (!(session.dataKey instanceof Uint8Array) || session.dataKey.length !== 32))) return null;
+      // A temporary authority outage hides the snapshot. Check that grant
+      // first so it cannot permanently retire an otherwise unchanged viewer.
+      const admitted = () => movieSlot?.() === slot && current() && owns();
+      if (!admitted()) return null;
+      return {
+        current: admitted,
+        read() {
+          if (!admitted()) unavailable();
+          const through = new Date().toISOString().slice(0, 19) + "Z";
+          const { all, skipped, source } = plan([], undefined, through);
+          if (!admitted()) unavailable();
+          return { entries: [...all.values()], skipped, canonical: source.canonical };
+        },
+      };
+    },
     movieCounts() {
       const slot = movieSlot?.();
       if (slot == null || !current() || !owns() ||

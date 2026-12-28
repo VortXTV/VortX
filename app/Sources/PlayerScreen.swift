@@ -1435,6 +1435,9 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
 #if os(iOS)
 @MainActor private struct PlayerKeyboardShortcuts: ViewModifier {
     let handle: @MainActor (PlayerKeyboardAction, Bool) -> Bool
+    let shortcutLoad: PlayerLoadToken?
+    let shortcutBinding: (PlayerShortcutKey) -> PlayerShortcutBinding?
+    @State private var shortcuts = PlayerShortcutInput<String>()
     @FocusState private var videoFocused: Bool
 
     @ViewBuilder
@@ -1445,9 +1448,30 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
                 .focused($videoFocused)
                 .defaultFocus($videoFocused, true)
                 .focusEffectDisabled()
-                .onKeyPress(phases: [.down, .repeat]) { press in
+                .onValueChange(of: videoFocused) { if !$0 { shortcuts.cancelAll() } }
+                .onValueChange(of: shortcutLoad) { _ in shortcuts.cancelAll() }
+                .onDisappear { shortcuts.cancelAll() }
+                .onKeyPress(phases: [.down, .repeat, .up]) { press in
                     let modifiers: EventModifiers = [.command, .option, .control, .shift]
-                    guard press.modifiers.intersection(modifiers).isEmpty else { return .ignored }
+                    let modified = !press.modifiers.intersection(modifiers).isEmpty
+                    let id = String(press.key.character).lowercased()
+                    if press.phase == .up {
+                        return shortcuts.end(id, cancelled: modified) ? .handled : .ignored
+                    }
+                    guard !modified else { shortcuts.cancelAll(); return .ignored }
+                    if press.key == .escape { shortcuts.cancelAll() }
+                    let key: PlayerShortcutKey?
+                    switch press.key {
+                    case .leftArrow: key = .left
+                    case .rightArrow: key = .right
+                    case .upArrow: key = .up
+                    case .downArrow: key = .down
+                    case .space: key = .space
+                    default: key = PlayerShortcutKey(character: press.characters)
+                    }
+                    if let key, shortcuts.press(id, repeating: press.phase == .repeat, binding: shortcutBinding(key)) {
+                        return .handled
+                    }
                     let action: PlayerKeyboardAction?
                     switch press.key {
                     case .leftArrow: action = .seekBackward
@@ -1462,7 +1486,101 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
                     return handle(action, press.phase == .repeat) ? .handled : .ignored
                 }
         } else {
-            content
+            content.background {
+                LegacyPlayerKeyboard(load: shortcutLoad, resolve: shortcutBinding).allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+/// iOS 16 predates SwiftUI key phases. Take the responder only for an opted-in, bare player.
+/// Never replace an existing first responder or install a window-wide key handler.
+private struct LegacyPlayerKeyboard: UIViewRepresentable {
+    let load: PlayerLoadToken?
+    let resolve: (PlayerShortcutKey) -> PlayerShortcutBinding?
+
+    func makeUIView(context: Context) -> Receiver { Receiver() }
+    func updateUIView(_ view: Receiver, context: Context) {
+        view.resolve = resolve
+        if view.load != load {
+            view.retire()
+            view.load = load
+            view.requestKeyboard()
+        }
+    }
+
+    static func dismantleUIView(_ view: Receiver, coordinator: ()) { view.retire() }
+
+    final class Receiver: UIView {
+        var load: PlayerLoadToken?
+        var resolve: ((PlayerShortcutKey) -> PlayerShortcutBinding?)?
+        private let input = PlayerShortcutInput<UIPress>()
+        override var canBecomeFirstResponder: Bool { load != nil }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil { input.cancelAll() } else { requestKeyboard() }
+        }
+
+        func requestKeyboard() {
+            guard load != nil, PlayerShortcutVisit.current?.load().overrides.isEmpty == false else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.load != nil, let window = self.window, window.isKeyWindow,
+                      !UIAccessibility.isVoiceOverRunning, !UIAccessibility.isSwitchControlRunning,
+                      !window.subviews.contains(where: { Self.hasResponder($0) }) else { return }
+                self.becomeFirstResponder()
+            }
+        }
+
+        private static func hasResponder(_ view: UIView) -> Bool {
+            if view.isFirstResponder { return true }
+            return view.subviews.contains { hasResponder($0) }
+        }
+
+        override func resignFirstResponder() -> Bool {
+            input.cancelAll()
+            return super.resignFirstResponder()
+        }
+
+        func retire() {
+            load = nil
+            input.cancelAll()
+            if isFirstResponder { _ = resignFirstResponder() }
+        }
+
+        override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let rest = presses.filter { press in
+                guard let key = press.key, key.keyCode != .keyboardEscape,
+                      key.modifierFlags.intersection([.command, .alternate, .control, .shift]).isEmpty
+                else { input.cancelAll(); return true }
+                let inputKey: PlayerShortcutKey?
+                switch key.keyCode {
+                case .keyboardLeftArrow: inputKey = .left
+                case .keyboardRightArrow: inputKey = .right
+                case .keyboardUpArrow: inputKey = .up
+                case .keyboardDownArrow: inputKey = .down
+                case .keyboardSpacebar: inputKey = .space
+                default: inputKey = PlayerShortcutKey(character: key.charactersIgnoringModifiers)
+                }
+                guard let inputKey else { return true }
+                return !input.press(press, repeating: input.ticket(for: press) != nil, binding: resolve?(inputKey))
+            }
+            if !rest.isEmpty { super.pressesBegan(Set(rest), with: event) }
+        }
+
+        override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let rest = presses.filter { input.ticket(for: $0) == nil }
+            if !rest.isEmpty { super.pressesChanged(Set(rest), with: event) }
+        }
+
+        override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let rest = presses.filter { !input.end($0) }
+            if !rest.isEmpty { super.pressesEnded(Set(rest), with: event) }
+        }
+
+        override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let rest = presses.filter { !input.end($0, cancelled: true) }
+            if !rest.isEmpty { super.pressesCancelled(Set(rest), with: event) }
         }
     }
 }
@@ -1827,6 +1945,8 @@ private struct PlayerPictureZoomOwner: Equatable {
 @MainActor private struct MacPlayerKeyboardShortcuts: NSViewRepresentable {
     let handle: @MainActor (PlayerKeyboardAction, Bool) -> Bool
 
+    let shortcutLoad: PlayerLoadToken?
+    let shortcutBinding: (PlayerShortcutKey) -> PlayerShortcutBinding?
     let holdOwner: PlayerLoadToken?
     let onHoldBegan: () -> Bool
     let onHoldEnded: () -> Void
@@ -1836,6 +1956,9 @@ private struct PlayerPictureZoomOwner: Equatable {
     func updateNSView(_ view: ShortcutView, context: Context) {
         if view.owner != holdOwner { view.cancelHold(deferred: true) }
         view.owner = holdOwner
+        if view.shortcutLoad != shortcutLoad { view.shortcuts.cancelAll() }
+        view.shortcutLoad = shortcutLoad
+        view.shortcutBinding = shortcutBinding
         view.begin = onHoldBegan
         view.end = onHoldEnded
         view.handle = handle
@@ -1850,6 +1973,9 @@ private struct PlayerPictureZoomOwner: Equatable {
         var owner: PlayerLoadToken?
         var begin: (() -> Bool)?
         var end: (() -> Void)?
+        let shortcuts = PlayerShortcutInput<UInt16>()
+        var shortcutLoad: PlayerLoadToken?
+        var shortcutBinding: ((PlayerShortcutKey) -> PlayerShortcutBinding?)?
         private var momentary = PlayerMomentaryKey()
         private var monitor: Any?
 
@@ -1861,10 +1987,16 @@ private struct PlayerPictureZoomOwner: Equatable {
             center.addObserver(self, selector: #selector(lostFocus), name: NSWindow.didResignKeyNotification, object: window)
             center.addObserver(self, selector: #selector(lostFocus), name: NSApplication.didResignActiveNotification, object: nil)
             center.addObserver(self, selector: #selector(lostFocus), name: NSMenu.didBeginTrackingNotification, object: nil)
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
                 guard let self else { return event }
+                let modified = !event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+                if event.type == .flagsChanged {
+                    if modified { self.shortcuts.cancelAll() }
+                    return event
+                }
                 // Release by physical key even if the keyboard layout, modifiers or focus changed.
                 if event.type == .keyUp {
+                    if self.shortcuts.end(event.keyCode, cancelled: modified || !self.acceptsShortcut(event)) { return nil }
                     guard self.momentary.release(event.keyCode) else { return event }
                     self.end?()
                     return nil
@@ -1876,13 +2008,48 @@ private struct PlayerPictureZoomOwner: Equatable {
                    let begin = self.begin, self.momentary.press(event.keyCode, repeating: event.isARepeat, start: begin) {
                     return nil
                 }
+                if event.keyCode == 53 { self.shortcuts.cancelAll() }
+                if !modified, self.acceptsShortcut(event), let key = Self.shortcutKey(event),
+                   self.shortcuts.press(event.keyCode, repeating: event.isARepeat, binding: self.binding(key)) {
+                    return nil
+                }
                 guard let action = Self.action(for: event),
                       self.handle?(action, event.isARepeat) == true else { return event }
                 return nil
             }
         }
 
-        @objc private func lostFocus() { cancelHold(deferred: false) }
+        private func acceptsShortcut(_ event: NSEvent? = nil) -> Bool {
+            guard let window, window.isKeyWindow, window.isMainWindow, NSApp.isActive,
+                  event == nil || event?.window === window, window.attachedSheet == nil,
+                  !(window.firstResponder is NSTextInputClient), !(window.firstResponder is NSControl),
+                  !NSWorkspace.shared.isVoiceOverEnabled, !NSWorkspace.shared.isSwitchControlEnabled else { return false }
+            return true
+        }
+
+        private func binding(_ key: PlayerShortcutKey) -> PlayerShortcutBinding? {
+            guard let binding = shortcutBinding?(key) else { return nil }
+            return PlayerShortcutBinding(pair: binding.pair) { [weak self] action, repeating in
+                guard self?.acceptsShortcut() == true else { return }
+                binding.perform(action, repeating)
+            }
+        }
+
+        private static func shortcutKey(_ event: NSEvent) -> PlayerShortcutKey? {
+            switch event.keyCode {
+            case 49: .space
+            case 123: .left
+            case 124: .right
+            case 125: .down
+            case 126: .up
+            default: PlayerShortcutKey(character: event.charactersIgnoringModifiers ?? "")
+            }
+        }
+
+        @objc private func lostFocus() {
+            shortcuts.cancelAll()
+            cancelHold(deferred: false)
+        }
 
         func cancelHold(deferred: Bool) {
             guard momentary.release(), let end else { return }
@@ -1891,12 +2058,14 @@ private struct PlayerPictureZoomOwner: Equatable {
 
         func retire() {
             removeMonitor()
+            shortcutBinding = nil
             handle = nil
             begin = nil
             end = nil
         }
 
         private func removeMonitor() {
+            shortcuts.cancelAll()
             cancelHold(deferred: true)
             NotificationCenter.default.removeObserver(self)
             if let monitor { NSEvent.removeMonitor(monitor) }
@@ -4085,7 +4254,8 @@ struct PlayerScreen: View {
                 zoomOwner: pictureZoomOwner, onPinch: handleVideoPinch,
                 onHoldBegan: { beginHoldSpeed() },
                 onHoldEnded: { endHoldSpeed() })
-                .modifier(PlayerKeyboardShortcuts(handle: handlePlayerKeyboardAction))
+                .modifier(PlayerKeyboardShortcuts(handle: handlePlayerKeyboardAction, shortcutLoad: shortcutLoad,
+                                                  shortcutBinding: shortcutBinding))
                 .ignoresSafeArea()
             #else
             MacPlayerPressSurface(holdEnabled: holdSpeedConditions.allowsHold,
@@ -4235,7 +4405,8 @@ struct PlayerScreen: View {
         }
         #if os(macOS)
         .background {
-            MacPlayerKeyboardShortcuts(handle: handlePlayerKeyboardAction, holdOwner: speedKeyOwner,
+            MacPlayerKeyboardShortcuts(handle: handlePlayerKeyboardAction, shortcutLoad: shortcutLoad,
+                shortcutBinding: shortcutBinding, holdOwner: speedKeyOwner,
                 onHoldBegan: { speedKeyOwner != nil && beginHoldSpeed() }, onHoldEnded: { endHoldSpeed() })
                 .allowsHitTesting(false)
         }
@@ -14512,6 +14683,29 @@ struct PlayerScreen: View {
         return notice
     }
 
+    private var shortcutLoad: PlayerLoadToken? {
+        guard privatePlayback == nil, watchPartyScenePhase == .active, acceptsPlayerKeyboardTransport, subtitleTiming.earTool == nil,
+              holdSpeedPress == nil, engineSurfaceTransfer == nil, infuseCaptionRequest == nil,
+              !viewerSubtitleImporterShown, subtitleAlignmentPresentation == nil,
+              upNextRemaining == nil, !PlayerAssistiveTechnology.voiceOverRunning else { return nil }
+        #if os(iOS)
+        guard !UIAccessibility.isSwitchControlRunning, IOSPlaybackIdleTimer.lease.owns(playbackIdleTimerOwner) else { return nil }
+        #endif
+        return coordinator.player?.activeLoadToken
+    }
+
+    private func shortcutBinding(_ key: PlayerShortcutKey) -> PlayerShortcutBinding? {
+        guard let load = shortcutLoad, let visit = PlayerShortcutVisit.current,
+              let pair = visit.load().overrides[key],
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return PlayerShortcutBinding(pair: pair) { action, repeating in
+            guard shortcutLoad == load, PlayerShortcutVisit.current == visit,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core),
+                  visit.load().overrides[key] == pair else { return }
+            _ = handlePlayerKeyboardAction(action, repeating)
+        }
+    }
+
     private var keyboardPresentationAvailable: Bool {
         seasonSubtitles.review == nil && readingPanel == nil && !playbackExited && !showPlaybackProblem && !showExternalChooser && !showShare && !showWatchParty &&
         sceneCareEditor == nil && grabbedFrame == nil && !externalLinkDead && !subtitleLoadFailed
@@ -16971,7 +17165,13 @@ struct PlayerScreen: View {
                     coordinator.player?.setHardwareDecoding(false)
                 })
             }
-            if #available(iOS 17.0, *) {
+            if privatePlayback == nil, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+               let layout = PlayerShortcutVisit.current?.load(), !layout.overrides.isEmpty {
+                rows.append(Row(label: PlayerShortcutHelp.title, isHeader: true))
+                for hint in PlayerShortcutHelp.lines(layout) {
+                    rows.append(Row(label: hint, wraps: true, isEnabled: false))
+                }
+            } else if #available(iOS 17.0, *) {
                 rows.append(Row(label: String(localized: "Keyboard shortcuts"), isHeader: true))
                 rows.append(Row(label: String(localized: "Space or K: play/pause · J/L or ←/→: seek · S: skip"), wraps: true, isEnabled: false))
                 rows.append(Row(label: String(localized: "↑/↓: volume · M: mute · C: preferred subtitles"), wraps: true, isEnabled: false))

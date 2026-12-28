@@ -198,6 +198,7 @@ final class MDBListMyListsModel: ObservableObject {
     }
 
     private func dropEverything() {
+        ServiceHealthHistory.shared.retire([.mdblist])
         work?.cancel()
         generation += 1
         rows = [:]
@@ -226,8 +227,11 @@ final class MDBListMyListsModel: ObservableObject {
         let ticket = generation
         loadingRows = []
         let client = AddonClient.forTitleSearch()
+        let permit = ServiceHealthHistory.shared.batchPermit()
         work = Task { @MainActor [weak self] in
-            await self?.run(ticket: ticket, fetchLists: fetchLists, rowMode: rowMode, client: client)
+            await ServiceHealthHistory.$batch.withValue(permit) {
+                await self?.run(ticket: ticket, fetchLists: fetchLists, rowMode: rowMode, client: client)
+            }
         }
     }
 
@@ -259,10 +263,12 @@ final class MDBListMyListsModel: ObservableObject {
 
         if fetchLists || lists.isEmpty {
             phase = .loading
+            let health = ServiceHealthHistory.shared.begin(.mdblist)
             let result = await MDBListUserLists.fetchMyLists(key: key, transport: transport)
             guard isCurrent(ticket) else { return }
             switch result {
             case .success(let page):
+                ServiceHealthHistory.shared.finish(health, page.quota?.remaining == 0 ? .quota : .responded)
                 lists = page.lists
                 let shown = MDBListUserLists.effectiveShown(stored: shownIDs, available: lists.map(\.id))
                 // A legacy device-wide array belongs to the first viewer who verifies membership.
@@ -273,6 +279,7 @@ final class MDBListMyListsModel: ObservableObject {
                 rowFailure = nil
                 phase = .loaded
             case .failure(let failure):
+                ServiceHealthHistory.shared.finish(health, Self.healthOutcome(failure))
                 phase = .failed(failure)
                 quota = Self.spent(quota, failure)
                 // A refused key or account can no longer read these lists; a busy or offline moment can.
@@ -297,6 +304,7 @@ final class MDBListMyListsModel: ObservableObject {
             if rowMode == .missing, rows[id] != nil { continue }
             guard isShown(id), let list = lists.first(where: { $0.id == id }) else { continue }
             loadingRows.insert(id)
+            let health = ServiceHealthHistory.shared.begin(.mdblist)
             let result = await MDBListUserLists.fetchItems(listID: id, key: key, cap: MDBListUserLists.itemCap,
                                                            transport: transport) {
                 self.isCurrent(ticket) && self.isShown(id)
@@ -305,6 +313,8 @@ final class MDBListMyListsModel: ObservableObject {
             let failure: MDBListFailure?
             switch result {
             case .success(let read):
+                ServiceHealthHistory.shared.finish(health, read.quota?.remaining == 0 ? .quota :
+                    read.partialFailure.map(Self.healthOutcome) ?? .responded)
                 quota = read.quota ?? quota
                 if isShown(id), read.partialFailure == nil || rows[id] == nil {
                     let items = await ListImport.resolve(read.entries.map(Self.rawEntry), client: client)
@@ -316,6 +326,7 @@ final class MDBListMyListsModel: ObservableObject {
                 }
                 failure = read.quota?.remaining == 0 ? .dailyLimit : read.partialFailure
             case .failure(let error):
+                ServiceHealthHistory.shared.finish(health, Self.healthOutcome(error))
                 failure = error
             }
             loadingRows.remove(id)
@@ -332,6 +343,16 @@ final class MDBListMyListsModel: ObservableObject {
             if limited { break }
         }
         if rowMode == .all, rowFailure == nil { lastRowsRefresh = Date() }
+    }
+
+    private nonisolated static func healthOutcome(_ failure: MDBListFailure) -> ServiceHealthHistory.Outcome {
+        switch failure {
+        case .dailyLimit: .quota
+        case .rateLimited: .rateLimited
+        case .missingKey, .invalidKey: .authRequired
+        case .forbidden: .blocked
+        case .network, .badResponse, .unavailable: .requestFailed
+        }
     }
 
     private func revoke(_ failure: MDBListFailure) {

@@ -335,12 +335,15 @@ function captureProfileCopyAccess(id: string) {
  *  Pure (no network) so it is unit-testable; hydrateFromAccount fetches the doc then calls this. Tolerant
  *  of any missing/odd key - a partial or foreign doc never throws. */
 type ProjectionOutcome = "applied" | "partial" | "unavailable";
+type PendingHistory = { confirm: (() => void)[]; grant?: typeof copyAccess };
+let latestProjection = Symbol();
 
 export function applySyncDoc(doc: Record<string, unknown> | null | undefined): boolean {
   return applySyncDocument(doc) === "applied";
 }
 
-function applySyncDocument(doc: Record<string, unknown> | null | undefined): ProjectionOutcome {
+function applySyncDocument(doc: Record<string, unknown> | null | undefined, pending?: PendingHistory): ProjectionOutcome {
+  const projection = latestProjection = Symbol();
   const previousAccess = copyAccess;
   copyAccess = undefined;
   if (!doc || typeof doc !== "object") {
@@ -370,8 +373,10 @@ function applySyncDocument(doc: Record<string, unknown> | null | undefined): Pro
   appliedNativeProjection = null;
   setNativeAccountProjection(null);
   setNativeProfiles("", null);
-  withSuppressedUp(() => applySyncDocLocally(doc, !previousAccess));
-  settingsSyncState.legacyBadgeProfile = mainProfileId(doc) !== null;
+  const revision = sessionOwner().revision;
+  const current = () => projection === latestProjection && sessionOwner().revision === revision;
+  withSuppressedUp(() => applySyncDocLocally(doc, !previousAccess, current, pending));
+  if (current()) settingsSyncState.legacyBadgeProfile = mainProfileId(doc) !== null;
   return "applied";
 }
 
@@ -463,7 +468,7 @@ function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, u
   if (rosterChanged) window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
 }
 
-function applySyncDocLocally(doc: Record<string, unknown>, firstReview: boolean): void {
+function applySyncDocLocally(doc: Record<string, unknown>, firstReview: boolean, current: () => boolean, pending?: PendingHistory): void {
   const vortx = (doc.vortx && typeof doc.vortx === "object" ? doc.vortx : {}) as Record<string, unknown>;
 
   // Settings read-down: metadata API keys (doc.apiKeys) + the app/dashboard per-profile appearance,
@@ -494,6 +499,9 @@ function applySyncDocLocally(doc: Record<string, unknown>, firstReview: boolean)
     }
   }
 
+  // A synchronous Settings or Library listener may already have installed another
+  // document. Never attribute the remainder of this receive to its replacement.
+  if (!current()) return;
   // Add-ons: the app summary (vortx.addons: [{transportUrl,name}]) + the web Stremio import (doc.addons).
   // Membership union first (never drops a local add-on), then apply the synced ORDER (vortx order wins,
   // Cinemeta stays pinned first).
@@ -530,6 +538,7 @@ function applySyncDocLocally(doc: Record<string, unknown>, firstReview: boolean)
   // Owner library (vortx.library: [{id,name,type,poster,t,d,lastWatched,v,...}]). The app emits t/d in
   // seconds (the dashboard + now the web app derive Continue Watching from each item's progress).
   const libraryChanged = mergeLibrary(vortx.library);
+  if (!current()) return;
 
   // Apply markers before live rows. Native clients interpret removed.byProfile as
   // whole-title dismissals, so played-episode finishes travel in a separate sibling.
@@ -543,19 +552,22 @@ function applySyncDocLocally(doc: Record<string, unknown>, firstReview: boolean)
     if (mergeContinueWatchingTombstonesForScope(pid, markers)) cwChanged = true;
   }
 
-  // Continue Watching for the OWNER: derive from the synced library items' t/d progress, plus any explicit
-  // vortx.continueWatching the app emits. cwEntriesFrom is shared with the per-profile hydration below.
-  if (mergeContinueWatching([...cwEntriesFrom(vortx.continueWatching), ...cwEntriesFrom(vortx.library)])) cwChanged = true;
-
   // Profiles roster + per-profile (byProfile) library/CW. Without this the webapp only ever showed the
   // local "You" profile and never the user's real synced roster, and secondary profiles had empty
   // libraries. Ports the dashboard normalizeDoc essentials (roster + tombstones + profileEdits overlay)
   // and writes each profile's library/CW into its own scoped store keys. Read-only: never deletes.
   const roster = rosterFromDoc(vortx, doc);
   reviewCopyAccess(vortx, doc, roster);
+  // Roster and library notifications can synchronously install a different grant.
+  if (pending) pending.grant = copyAccess;
+  const afterAdmission = pending?.confirm;
   if (!copyAccess) createdHere.clear(); // A sparse or ambiguous claim cannot preserve device provenance.
   const admitted = new Set([...(copyAccess?.allowed ?? []), ...createdHere]);
   const rosterChanged = mergeSyncedProfiles(roster, admitted);
+  if (!current()) return;
+  // The local owner ID may now represent a different main. Bind the received
+  // progress proof only after the current roster and its grants are installed.
+  if (mergeContinueWatching([...cwEntriesFrom(vortx.continueWatching), ...cwEntriesFrom(vortx.library)], afterAdmission)) cwChanged = true;
   // First paint can use a cached roster before its permissions arrive. Refresh even if
   // the names and IDs were unchanged, once the current viewer is positively admitted.
   const grantArrived = firstReview && !!copyAccess && admitted.has(activeProfileId());
@@ -570,8 +582,9 @@ function applySyncDocLocally(doc: Record<string, unknown>, firstReview: boolean)
       // before its live rows, in addition to webProgress.removed above, so either surface can dismiss safely.
       if (mergeContinueWatchingTombstonesForScope(pid, tombstonesFrom(rec.removed))) byProfileChanged = true;
       if (mergeLibraryForScope(pid, rec.library)) byProfileChanged = true;
+      if (!current()) return;
       const cwSrc = Array.isArray(rec.continueWatching) ? rec.continueWatching : rec.library;
-      if (mergeContinueWatchingForScope(pid, cwEntriesFrom(cwSrc))) byProfileChanged = true;
+      if (mergeContinueWatchingForScope(pid, cwEntriesFrom(cwSrc), afterAdmission)) byProfileChanged = true;
     }
   }
 
@@ -581,11 +594,11 @@ function applySyncDocLocally(doc: Record<string, unknown>, firstReview: boolean)
   // merges into the base scope (not a phantom scope keyed by the owner's profile id). Merging it back means
   // what you watched on one browser shows on another even before the apps round-trip it into vortx.library.
   if (webProg) {
-    if (Array.isArray(webProg.owner) && mergeContinueWatching(cwEntriesFrom(webProg.owner))) cwChanged = true;
+    if (Array.isArray(webProg.owner) && mergeContinueWatching(cwEntriesFrom(webProg.owner), afterAdmission)) cwChanged = true;
     const wpBy = webProg.byProfile && typeof webProg.byProfile === "object" ? (webProg.byProfile as Record<string, unknown>) : null;
     if (wpBy) {
       for (const pid of Object.keys(wpBy)) {
-        if (mergeContinueWatchingForScope(pid, cwEntriesFrom(wpBy[pid]))) byProfileChanged = true;
+        if (mergeContinueWatchingForScope(pid, cwEntriesFrom(wpBy[pid]), afterAdmission)) byProfileChanged = true;
       }
     }
   }
@@ -817,12 +830,20 @@ function requestAccountPull(state: ReceiveState, fullRead = false): Promise<void
 
 function recordAccountProjection(state: ReceiveState, contents: Record<string, unknown>, version?: number): void {
   const recovering = !!state.readProblem || (state.projection !== undefined && state.projection !== "applied");
-  const projection = applySyncDocument(contents);
+  // A failed receive still blocks every profile until a later projection succeeds.
+  // Defer only confirmation of the exact winning rows, never a replay of the document.
+  const proofs: PendingHistory | undefined = recovering ? { confirm: [] } : undefined;
+  const projection = applySyncDocument(contents, proofs);
   state.readProblem = undefined;
   state.empty = undefined;
   state.projection = projection;
   state.receivedVersion = version;
-  if (projection === "applied") state.appliedVersion = version;
+  if (projection === "applied") {
+    state.appliedVersion = version;
+    if (proofs && copyAccess && proofs.grant === copyAccess && isCurrentReceiver(state)) {
+      for (const confirm of proofs.confirm) confirm();
+    }
+  }
   if (recovering && projection === "applied" && copyAccess && typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
   }
@@ -1968,13 +1989,18 @@ registerCwSyncPusher((hint) => {
   scheduleIntentPush(state, WEBPROGRESS_PUSH_DELAY);
 }, () => {
   const state = settingsSyncState, session = currentSession(), selected = selectedStorageProfile();
+  // Legacy mains reuse the same local ID. Keep the binding from playback
+  // start, even when a roster update leaves the player on screen.
+  const legacySlot = () => session && selected && !selected.nativeScope
+    ? localProfiles().find(row => row.id === selected.id)?.recommendationSlot : undefined;
+  const originalSlot = legacySlot();
   const guest = !selected && !session && sessionOwner().mode === "guest" ? temporaryGuestProfile() : null;
   return () => {
     if (state !== settingsSyncState || !sameAccountScope(state.session, session)) return false;
     if (!selected) return !!guest && sessionOwner().mode === "guest" && temporaryGuestProfile() === guest;
     const live = selectedStorageProfile();
     return live?.id === selected.id && live.owner === selected.owner && live.nativeScope === selected.nativeScope &&
-      live.binding === selected.binding && live.kids === selected.kids;
+      live.binding === selected.binding && live.kids === selected.kids && legacySlot() === originalSlot;
   };
 });
 if (typeof window !== "undefined") {

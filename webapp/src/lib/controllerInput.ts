@@ -79,6 +79,7 @@ export function initControllerInput(): void {
     now: () => performance.now(),
     context: () => (surface !== undefined ? "player" : "browse"),
     isEnabled: enabled,
+    shortcutTarget: () => surface && surface !== covered ? surface : null,
     onAction: (event) => {
       // Back wins over a simultaneous confirmation. No second button may act through a closing menu.
       if (!pending || event.action === "back") pending = event;

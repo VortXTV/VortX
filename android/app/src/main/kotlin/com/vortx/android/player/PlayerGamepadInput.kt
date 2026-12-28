@@ -9,14 +9,19 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewTreeObserver
+import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.vortx.android.MainActivity
 import com.vortx.android.R
+import com.vortx.android.ui.tv.TvActivity
 
 internal fun shoulderTarget(
     next: Boolean, positionMs: Long, durationMs: Long, chapters: List<PlayerChapter>,
@@ -95,7 +100,8 @@ internal class PlayerGamepadInput(
     }
     private val pads = mutableMapOf<Int, PlayerGamepadButtons>()
     private val handler = Handler(Looper.getMainLooper())
-    var family = ControllerGlyphFamily.GENERIC
+    private var lastDevice: Int? = null
+    var family by mutableStateOf(ControllerGlyphFamily.GENERIC)
         private set
     private val repeat = object : Runnable {
         override fun run() {
@@ -115,9 +121,18 @@ internal class PlayerGamepadInput(
         pads.values.mapNotNull { it.next }.minOrNull()?.let { handler.postAtTime(repeat, it) }
     }
 
+    fun observeFamily(event: KeyEvent) {
+        if (enabled && event.isFromSource(InputDevice.SOURCE_GAMEPAD)) observeFamily(event.device)
+    }
+
+    private fun observeFamily(device: InputDevice?) {
+        if (device == null) return
+        lastDevice = device.id
+        family = ControllerGlyphFamily.forUsbDevice(device.vendorId, device.productId)
+    }
+
     fun key(event: KeyEvent): Boolean {
         if (!enabled || !event.isFromSource(InputDevice.SOURCE_GAMEPAD)) return false
-        event.device?.let { family = ControllerGlyphFamily.forUsbDevice(it.vendorId, it.productId) }
         val button = playerGamepadButton(event.keyCode, fromGamepad = true) ?: return false
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
         val pad = pads.getOrPut(event.deviceId) { PlayerGamepadButtons() }
@@ -135,7 +150,7 @@ internal class PlayerGamepadInput(
             return
         }
         if (event.actionMasked != MotionEvent.ACTION_MOVE) return
-        event.device?.let { family = ControllerGlyphFamily.forUsbDevice(it.vendorId, it.productId) }
+        observeFamily(event.device)
         val pad = pads.getOrPut(event.deviceId) { PlayerGamepadButtons() }
         val now = SystemClock.uptimeMillis()
         val triggers = playerGamepadTriggerValues { event.getAxisValue(it) }
@@ -147,7 +162,13 @@ internal class PlayerGamepadInput(
         pads.values.forEach { it.suspendInput() }
     }
 
-    override fun onInputDeviceRemoved(deviceId: Int) { pads.remove(deviceId) }
+    override fun onInputDeviceRemoved(deviceId: Int) {
+        pads.remove(deviceId)
+        if (deviceId == lastDevice) {
+            lastDevice = null
+            family = ControllerGlyphFamily.GENERIC
+        }
+    }
     override fun onInputDeviceChanged(deviceId: Int) { pads[deviceId]?.suspendInput() }
     override fun onInputDeviceAdded(deviceId: Int) = Unit
 }
@@ -155,17 +176,20 @@ internal class PlayerGamepadInput(
 /** Keep trigger timers and activity observation within this player's ownership and foreground lifetime. */
 @Composable
 internal fun rememberPlayerGamepadInput(host: Activity?, enabled: Boolean): PlayerGamepadInput {
-    val activity = host as? MainActivity
+    val activity = (host as? ComponentActivity)?.takeIf { it is MainActivity || it is TvActivity }
     val pad = remember(activity, enabled) {
         PlayerGamepadInput(enabled && activity != null) {
             activity != null && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                activity.hasWindowFocus()
+                activity.hasWindowFocus() && (activity !is TvActivity || activity.acceptsPlaybackKeys())
         }
     }
     DisposableEffect(activity, pad) {
         if (!enabled || activity == null) return@DisposableEffect onDispose {}
         val motion: (MotionEvent) -> Unit = pad::motion
-        activity.playerGamepadMotion = motion
+        when (activity) {
+            is MainActivity -> activity.playerGamepadMotion = motion
+            is TvActivity -> activity.playerGamepadMotion = motion
+        }
         val input = activity.getSystemService(InputManager::class.java)
         input?.registerInputDeviceListener(pad, null)
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) pad.suspendInput() }
@@ -174,7 +198,10 @@ internal fun rememberPlayerGamepadInput(host: Activity?, enabled: Boolean): Play
         val focus = ViewTreeObserver.OnWindowFocusChangeListener { focused -> if (!focused) pad.suspendInput() }
         tree.addOnWindowFocusChangeListener(focus)
         onDispose {
-            if (activity.playerGamepadMotion === motion) activity.playerGamepadMotion = null
+            when (activity) {
+                is MainActivity -> if (activity.playerGamepadMotion === motion) activity.playerGamepadMotion = null
+                is TvActivity -> if (activity.playerGamepadMotion === motion) activity.playerGamepadMotion = null
+            }
             input?.unregisterInputDeviceListener(pad)
             activity.lifecycle.removeObserver(observer)
             if (tree.isAlive) tree.removeOnWindowFocusChangeListener(focus)
@@ -187,13 +214,18 @@ internal fun rememberPlayerGamepadInput(host: Activity?, enabled: Boolean): Play
 internal data class GamepadContext(
     val live: Boolean, val position: Long, val duration: Long, val chapters: List<PlayerChapter>,
     val previous: Boolean, val next: Boolean, val sources: Boolean,
-    val backMs: Long, val forwardMs: Long,
+    val backMs: Long, val forwardMs: Long, val audio: Boolean = false, val skip: Boolean = false,
 ) {
     val canSeek: Boolean get() = !live && duration > 0
     fun shoulder(ahead: Boolean) = shoulderTarget(ahead, position, duration, chapters, previous, next, live)
 
-    fun hints(family: ControllerGlyphFamily, text: (Int, Array<out Any>) -> String): List<Pair<String, String>> = buildList {
+    fun hints(
+        family: ControllerGlyphFamily, keys: PlaybackKeys = PlaybackKeys.Default,
+        text: (Int, Array<out Any>) -> String,
+    ): List<Pair<String, String>> = buildList {
+        val custom = keys.overrides.entries.mapNotNull { (key, value) -> key.button?.let { it to value } }.toMap()
         fun row(button: ControllerButton, label: Int, vararg args: Any) {
+            if (button in custom) return
             val glyph = ControllerGlyphs.glyph(button, family)
             val detail = if (glyph.spoken == "${glyph.label} button") glyph.label else "${glyph.label} · ${glyph.spoken}"
             add(text(label, args) to detail)
@@ -212,6 +244,13 @@ internal data class GamepadContext(
                 is ControllerShoulderTarget.Chapter -> row(button, if (ahead) R.string.pad_chapter_next else R.string.pad_chapter_previous)
                 ControllerShoulderTarget.Episode -> row(button, if (ahead) R.string.pad_episode_next else R.string.pad_episode_previous)
                 ControllerShoulderTarget.None -> Unit
+            }
+        }
+        for ((button, binding) in custom) {
+            val glyph = ControllerGlyphs.glyph(button, family).label
+            hintLabel(binding.tap)?.let { add(text(it, emptyArray()) to text(R.string.playback_keys_short_value, arrayOf(glyph))) }
+            binding.hold?.let { action ->
+                hintLabel(action)?.let { add(text(it, emptyArray()) to text(R.string.playback_keys_long_value, arrayOf(glyph))) }
             }
         }
         row(ControllerButton.B, R.string.pad_back)

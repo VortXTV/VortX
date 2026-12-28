@@ -71,7 +71,7 @@ internal class PlayerAdvisories {
     @Composable
     fun Banner(
         video: Playable, state: PlayerState, owner: PlaybackOwnerToken?, allowed: Boolean,
-        tv: Boolean, chrome: Boolean, skipOwnsBack: Boolean, modifier: Modifier,
+        tv: Boolean, chrome: Boolean, skipOwnsBack: Boolean, cancelShortcuts: () -> Unit, modifier: Modifier,
     ) {
         if (owner == null || !PlaybackOwnerEpoch.isCurrent(owner) || video.isTrailer || video.isLive) return
         val context = video.playbackContext ?: return
@@ -104,13 +104,14 @@ internal class PlayerAdvisories {
             delay(snapshot.settings.seconds * 1_000L)
             panel = null
         }
-        BackHandler(enabled = !skipOwnsBack) { panel = null }
-        DisposableEffect(snapshot, target, skipOwnsBack) {
-            if (!skipOwnsBack) dismiss = { panel = null }
+        val dismissNotice = { cancelShortcuts(); panel = null }
+        BackHandler(enabled = !skipOwnsBack, onBack = dismissNotice)
+        DisposableEffect(snapshot, target, skipOwnsBack, cancelShortcuts) {
+            if (!skipOwnsBack) dismiss = dismissNotice
             onDispose { dismiss = null }
         }
         val rows = snapshot.settings.present(video.contentAdvisories?.get(target).orEmpty(), snapshot.guides[target].orEmpty())
-        AdvisoryBanner(rows, tv, chrome, skipOwnsBack, modifier) { panel = null }
+        AdvisoryBanner(rows, tv, chrome, skipOwnsBack, modifier, dismissNotice)
     }
 }
 

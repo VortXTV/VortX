@@ -39,7 +39,7 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(videoReplay|replayMenu|sceneCare|sceneMenu|postPlayView)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(videoReplay|replayMenu|sceneCare|sceneMenu|postPlayView|playbackShortcuts)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   // Pure helper modules the player imports unmocked (e.g. ./subtitleCues, ./subtitleFile, ./subtitleTiming, and the timing

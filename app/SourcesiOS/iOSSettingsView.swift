@@ -880,6 +880,7 @@ struct iOSSettingsView: View {
             PushLink("VortX account & sync") { SyncSettingsView() }
             // Optional imports and services that enrich VortX (Stremio, Trakt, SIMKL, Nuvio).
             PushLink("Integrations") { IntegrationsSettingsView() }
+            ServiceHealthView.SettingsLink()
             PushLink("Import from Stremio") { StremioImportView() }
             PushLink("Metadata (TMDB, MDBList, fanart)") { MetadataKeysView() }
             PushLink("Debrid services") { DebridKeysView() }
@@ -1013,6 +1014,7 @@ struct iOSSettingsView: View {
             PushLink("Skip database key") { SkipKeysView() }
             if PlayerActionSettings.canEdit {
                 PushLink("Customize player controls") { PlayerActionSettings() }
+                PushLink("Keyboard shortcuts") { PlayerShortcutSettings() }
             }
             PushLink("Seek bar style") { SeekBarStylePicker() }
             PushLink("Your preview server") { HostedPreviewSettings() }
@@ -2468,11 +2470,7 @@ struct iOSSettingsView: View {
             } label: {
                 Label("What's New", systemImage: "sparkles")
             }
-            PushLink {
-                WatchStatsView()
-            } label: {
-                Label("Watch Stats", systemImage: "chart.bar.xaxis")
-            }
+            WatchStatsLink()
         }
     }
 
@@ -2573,6 +2571,7 @@ private enum SettingsSearchSection: String, SettingsSectionItem {
         case .profiles: return ["profile", "avatar", "pin", "switch profile", "add profile", "profiles & tools", "backup", "verify", "finish"]
         case .language: return ["app language", "system default", "localization", "translation"]
         case .account: return ["vortx account", "sync", "sign in", "integrations", "stremio", "trakt", "simkl",
+                               "service health", "connection", "tracker", "quota", "add-on status",
                                "import", "metadata", "tmdb", "mdblist", "fanart", "debrid", "real-debrid",
                                "poster artwork", "erdb", "ratings", "iptv", "live tv", "playlist",
                                "media server", "plex", "jellyfin", "emby", "api key",
@@ -2584,6 +2583,7 @@ private enum SettingsSearchSection: String, SettingsSectionItem {
                                 "hide recaps on series pages", "skip recaps during autoplay",
                                 "device playback check", "recommendations", "format test", "undo", "hardware decoder",
                                 "customize player controls", "customise player controls", "player controls", "toolbar",
+                                "keyboard shortcuts", "short press", "long press", "key bindings",
                                 "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
                                 "skip intro button timing", "intro timing", "intro prompt", "intro offset", "intro delay",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",
@@ -2624,7 +2624,7 @@ private enum SettingsSearchSection: String, SettingsSectionItem {
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
         case .backup: return ["backup", "restore", "export library", "import library", "watch history", "csv", "json"]
-        case .about: return ["version", "player", "what's new", "update", "libmpv", "mpvkit"]
+        case .about: return ["version", "player", "what's new", "update", "libmpv", "mpvkit", "watch stats", "history calendar", "watch history", "viewing history"]
         case .engine: return ["data engine", "vortx core", "engine", "home rows", "diagnostics"]
         }
     }

@@ -2,6 +2,7 @@ import type { Addon, MetaItem } from "./types";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { canDisplaySavedPosters, sessionOwner } from "./vault";
 import { CINEMETA_URL, loadAddon, type CommunityReview } from "./addon";
+import { AddonHttpError, measureAddonReadiness } from "./serviceHealth";
 import * as profileStore from "./profiles";
 import { BADGE_KEYS } from "./sourceBadgeSettings";
 import { nativeAddonIdentity, nativeLibraryMovieTail, nativeWatchHistory, watchOrderUnresolved, type NativeMediaItem, type NativeSyncProjection } from "./nativeSyncProjection";
@@ -224,12 +225,15 @@ export function isReviewedCommunityAddon(addon: Addon): boolean { return reviewe
  *  show its own error); a user add-on failing is dropped from this session's list. */
 export async function loadInstalledAddons(checked?: Addon): Promise<Addon[]> {
   const urls = installedUrls();
+  const ready = measureAddonReadiness(urls.length);
   const results = await Promise.allSettled(urls.map(url =>
     checked?.transportUrl === url && reviewed.has(checked) ? checked : loadAddon(url)));
   const addons: Addon[] = [];
   for (const r of results) {
     if (r.status === "fulfilled") addons.push(r.value);
+    else if (ready && r.reason instanceof AddonHttpError) ready.failed(r.reason.status);
   }
+  ready?.finish(addons.length);
   return addons;
 }
 
@@ -498,7 +502,7 @@ export function homeProfile(accountId?: string) {
       return { progress, time: libraryTiming(progress, profile ? nativeWatchHistory(profile) : null) };
     },
     history(): CWEntry[] {
-      const known = homeProgress.get(key(CW_KEY));
+      const known = profile ? undefined : viewerProgress(key(CW_KEY));
       const rows = profile ? rawCW(target) : readCWKey(key(CW_KEY), key(CW_TOMBSTONE_KEY))
         .filter(row => known?.get(row.resumeId) === progressProof(row));
       return foldContinueWatching(rows, cwIdentity);
@@ -747,18 +751,43 @@ function readCWKey(key: string, tombstoneKey: string): CWEntry[] {
 
 // Legacy progress from multiple viewers may share a browser key. Only confirmed
 // plays and accepted sync entries in this session may explain recommendations.
-const homeProgress = new Map<string, Map<string, string>>();
+const homeProgress = new Map<string, { viewer: string; proofs: Map<string, string> }>();
 function progressProof(row: CWEntry): string {
-  return JSON.stringify([row.type, row.id, row.updatedAt]);
+  // A tied timestamp can leave a different viewer’s title or position on disk.
+  return canonicalJSONHashSync(JSON.stringify([row.type, row.id, row.updatedAt, row.name, row.position, row.duration]), "history-row-v1");
 }
+
+function progressViewer(key: string) {
+  const { session, mode, revision } = sessionOwner();
+  if (mode === "blocked" || profileStore.hasNativeProfiles() || !canDisplaySavedPosters(revision)) return null;
+  if (!session) {
+    const selected = profileStore.selectedStorageProfile();
+    return selected && !selected.kids && key === scopedBaseKey(CW_KEY, selected.owner ? "" : selected.id)
+      ? JSON.stringify([revision, selected.id]) : null;
+  }
+  // Incoming progress may be for an inactive overlay. The base key belongs to
+  // the admitted main, whose account identity can change under one local ID.
+  const id = key === CW_KEY ? profileStore.profiles()[0]?.id : key.slice(CW_KEY.length + 1);
+  const slot = id ? profileStore.movieCountSlot(id) : null;
+  return slot == null ? null : JSON.stringify([revision, session.account.id, id, slot]);
+}
+
+function viewerProgress(key: string) {
+  const known = homeProgress.get(key);
+  return known && known.viewer === progressViewer(key) ? known.proofs : undefined;
+}
+
 function rememberHomeProgress(key: string, rows: CWEntry[]): void {
-  const proofs = homeProgress.get(key) ?? new Map<string, string>();
+  const viewer = progressViewer(key);
+  if (!viewer) return;
+  const previous = homeProgress.get(key);
+  const proofs = previous?.viewer === viewer ? previous.proofs : new Map<string, string>();
   for (const row of rows.slice(0, 40)) {
     proofs.delete(row.resumeId);
     proofs.set(row.resumeId, progressProof(row));
     if (proofs.size > 40) proofs.delete(proofs.keys().next().value!);
   }
-  homeProgress.set(key, proofs);
+  homeProgress.set(key, { viewer, proofs });
 }
 
 /** Files have a separate, device-only collection. Nothing in a file becomes a playback,
@@ -779,7 +808,7 @@ export function openWatchHistory(id: string, binding?: string, mounted: () => bo
     // Continue Watching is partial progress. Avoid scanning it for a film rail.
     if (completedOnly) return native ?? { entries: [], skipped: 0, retired: new Map<string, number>() };
     const entries = [...(native?.entries ?? [])];
-    const known = homeProgress.get(key(CW_KEY));
+    const known = profile ? undefined : viewerProgress(key(CW_KEY));
     for (const row of rawCW(target)) {
       // Shared historical browser keys have no owner evidence after reload.
       if (row.nativeAccepted || (!profile && known?.get(row.resumeId) !== progressProof(row))) continue;
@@ -1215,11 +1244,11 @@ function persistCW(key: string, entries: CWEntry[], played?: CWEntry): void {
  *  overlay profile, mirroring how mergeLibrary always targets the base key. Union by canonical resumeId; a fresher
  *  local entry (newer updatedAt) is never clobbered. Only in-progress entries (0 < position/duration <
  *  0.95) are kept. Returns whether anything changed (so the caller can trigger a re-render). */
-export function mergeContinueWatching(entries: CWEntry[]): boolean {
-  return mergeContinueWatchingAt(CW_KEY, CW_TOMBSTONE_KEY, entries);
+export function mergeContinueWatching(entries: CWEntry[], afterAdmission?: (() => void)[]): boolean {
+  return mergeContinueWatchingAt(CW_KEY, CW_TOMBSTONE_KEY, entries, afterAdmission);
 }
 
-function mergeContinueWatchingAt(key: string, tombstoneKey: string, entries: CWEntry[]): boolean {
+function mergeContinueWatchingAt(key: string, tombstoneKey: string, entries: CWEntry[], afterAdmission?: (() => void)[]): boolean {
   const tombstones = readCWTombstones(tombstoneKey);
   const incoming = entries.filter(
     (entry) =>
@@ -1233,7 +1262,6 @@ function mergeContinueWatchingAt(key: string, tombstoneKey: string, entries: CWE
       !isTombstoned(entry, tombstones),
   );
   if (!incoming.length) return false;
-  rememberHomeProgress(key, incoming);
   const existing = readCWKey(key, tombstoneKey);
   const byResume = new Map<string, CWEntry>();
   let changed = false;
@@ -1255,14 +1283,26 @@ function mergeContinueWatchingAt(key: string, tombstoneKey: string, entries: CWE
   for (const entry of incoming) merge(entry, true);
   // Canonical variants already present on disk collapse on the next real merge too.
   if (byResume.size < existing.length) changed = true;
-  if (!changed) return false;
   const next = [...byResume.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 40);
-  try {
-    localStorage.setItem(key, JSON.stringify(next));
-  } catch {
-    /* best-effort */
+  if (changed) {
+    try { localStorage.setItem(key, JSON.stringify(next)); }
+    catch { return false; }
   }
-  return true;
+  // Confirm only exact received winners. A stale projection must neither displace
+  // this visit's newer proof nor vouch for a different viewer's on-disk row.
+  const winners = new Map(next.map(row => [row.resumeId, row]));
+  const accepted = new Set<CWEntry>();
+  for (const entry of incoming) {
+    const winner = winners.get(entry.resumeId);
+    if (winner && (entry === winner || (entry.updatedAt === winner.updatedAt &&
+        progressProof(entry) === progressProof(winner)))) accepted.add(winner);
+  }
+  if (accepted.size) {
+    const confirm = () => rememberHomeProgress(key, [...accepted]);
+    if (afterAdmission) afterAdmission.push(confirm);
+    else confirm();
+  }
+  return changed;
 }
 
 // --- Per-profile (scoped) hydration -------------------------------------------------------------
@@ -1302,9 +1342,9 @@ export function mergeLibraryForScope(scope: string, items: unknown): boolean {
 }
 
 /** Merge a profile's synced continue-watching into its scoped key (union by resumeId, fresher wins). */
-export function mergeContinueWatchingForScope(scope: string, entries: CWEntry[]): boolean {
+export function mergeContinueWatchingForScope(scope: string, entries: CWEntry[], afterAdmission?: (() => void)[]): boolean {
   const key = scopedBaseKey(CW_KEY, scope);
-  return mergeContinueWatchingAt(key, scopedBaseKey(CW_TOMBSTONE_KEY, scope), entries);
+  return mergeContinueWatchingAt(key, scopedBaseKey(CW_TOMBSTONE_KEY, scope), entries, afterAdmission);
 }
 
 /** Merge remote timestamped removals before live hydration, then prune any now-covered local rows. */

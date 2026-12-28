@@ -51,6 +51,10 @@ private enum TVSettingsCategoryPolicyTests {
             require(SettingsSearchSection.matchingSections(for: term) == [.playback],
                     "intro prompt settings are discoverable with \(term)")
         }
+        for term in ["Service Health", "add-on status", "tracker", "quota"] {
+            require(SettingsSearchSection.matchingSections(for: term).contains(.account),
+                    "service health is discoverable with \(term)")
+        }
         require(SettingsSearchSection.matchingSections(for: "export log") == [.advanced],
                 "diagnostic export stays searchable")
         require(SettingsSearchSection.matchingSections(for: "subtitle") == [.audioSubtitle, .subtitle],

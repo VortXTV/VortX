@@ -612,6 +612,7 @@ struct SettingsView: View {
                     Label("Integrations", systemImage: "square.stack.3d.up")
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
+                ServiceHealthView.SettingsLink()
                 NavigationLink { StremioImportView() } label: {
                     Label("Import from Stremio", systemImage: "square.and.arrow.down.on.square")
                 }
@@ -794,6 +795,10 @@ struct SettingsView: View {
                  : String(localized: "Direct and debrid streams open in your chosen player automatically. Torrents and the built-in player are unaffected."))
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             if PlayerActionSettings.canEdit {
+                NavigationLink { PlayerShortcutSettings() } label: {
+                    Label("Remote and keyboard shortcuts", systemImage: "keyboard")
+                }
+                .buttonStyle(ChipButtonStyle(selected: false))
                 NavigationLink { PlayerActionSettings() } label: {
                     Label("Customize player controls", systemImage: "slider.horizontal.3")
                 }
@@ -1873,6 +1878,7 @@ struct SettingsView: View {
                 Label("What's New", systemImage: "sparkles")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            WatchStatsLink()
         }
         .task { updates.checkIfStale() }   // automatic network checks share the once-daily gate
         .onChange(of: updates.manualOutcome) { oldOutcome, outcome in

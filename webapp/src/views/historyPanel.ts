@@ -1,3 +1,4 @@
+import { mountHistoryStats, statsMount } from "./historyStats";
 import { openWatchHistory } from "../lib/store";
 import { historyByteLimit, historyFile, type HistoryEntry } from "../lib/watchHistoryFile";
 import { onSessionAuthority } from "../lib/vault";
@@ -5,6 +6,7 @@ import { onSessionAuthority } from "../lib/vault";
 export function historyPanel() {
   return `
     <div data-history-panel>
+      ${statsMount}
       <div class="settings-actions">
         <button class="chip" data-history-json>Export JSON</button>
         <button class="chip" data-history-csv>Export CSV</button>
@@ -43,14 +45,16 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
   const input = get<HTMLInputElement>("input"), status = get<HTMLParagraphElement>("status"),
     list = get<HTMLOListElement>("list"), results = get<HTMLDivElement>("results");
   const confirm = get("confirm"), cancel = get("cancel"), view = get("view"), record = get("record");
-  const search = get<HTMLInputElement>("search"), buttons = root.querySelectorAll<HTMLButtonElement>("button");
+  const search = get<HTMLInputElement>("search"), buttons = () => root.querySelectorAll<HTMLButtonElement>("button");
   const lifetime = new AbortController();
   const archive = openWatchHistory(id, binding, () => input.isConnected && !lifetime.signal.aborted);
   let draft: (() => Promise<void>) | null = null;
   let visible: HistoryEntry[] = [];
   let revision = 0, page = 0;
+  let clearStats: (() => void) | undefined;
   const reset = () => {
     revision++;
+    clearStats?.();
     draft = null;
     confirm.hidden = cancel.hidden = true;
     input.value = search.value = list.textContent = "";
@@ -64,7 +68,7 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
     reset();
     get("counts").hidden = true;
     get("rewatches").setAttribute("aria-pressed", "false");
-    buttons.forEach(button => { button.disabled = true; });
+    buttons().forEach(button => { button.disabled = true; });
     status.textContent = "Watch history is unavailable. Check your profile and reopen Settings.";
   };
   if (!archive) { invalidate(); return () => {}; }
@@ -86,6 +90,7 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
     record.textContent = on ? "Remembering completions on this device" : "Remember future completions on this device";
   };
   try { setRecording(); } catch { invalidate(); return () => {}; }
+  clearStats = mountHistoryStats(root, archive, lifetime.signal, () => { reset(); status.textContent = ""; });
   const changed = () => {
     if (!current()) return;
     reset();
@@ -199,7 +204,7 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
   async function apply(action: () => Promise<void>) {
     reset();
     const ticket = revision;
-    buttons.forEach(button => { button.disabled = true; });
+    buttons().forEach(button => { button.disabled = true; });
     try {
       await action();
       if (ticket === revision && current()) status.textContent = "Watch history updated on this device.";
@@ -207,7 +212,7 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
       if (ticket === revision && current()) status.textContent = "Could not save. Check profile and browser storage, then try again.";
     } finally {
       if (current()) {
-        buttons.forEach(button => { button.disabled = false; });
+        buttons().forEach(button => { button.disabled = false; });
         try { setRecording(); } catch { invalidate(); }
       }
     }

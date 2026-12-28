@@ -408,6 +408,7 @@ internal fun PlayerChrome(
     shareLink: String? = null,
     isTvPlayer: Boolean = false,
     keyboardEpisodeShortcutsAvailable: Boolean = false,
+    shortcutContext: GamepadContext? = null,
     gamepadHints: List<Pair<String, String>>? = null,
     controlStore: PlayerControlStore = rememberPlayerControlStore(captionSettings.viewer),
     modifier: Modifier = Modifier,
@@ -468,6 +469,7 @@ internal fun PlayerChrome(
         PlayerShortcut.SHARE -> PlayerHandoff.canRouteExternally(playable)
         else -> true
     }
+    val editableKeys = controlStore.editable && playable.privateSession == null
     val layout by key(controlStore) { controlStore.layout.collectAsState() }
     val header = layout.toolbar(::available)
     fun activate(action: PlayerShortcut, open: (ControlSheet) -> Unit) {
@@ -1619,7 +1621,7 @@ internal fun PlayerChrome(
                     }
                     add(
                         SheetOption(
-                            label = "Keyboard Shortcuts",
+                            label = if (editableKeys) stringResource(R.string.playback_keys_title) else "Keyboard Shortcuts",
                             selected = false,
                             detail = "›",
                             opens = ControlSheet.KEYBOARD_SHORTCUTS,
@@ -1944,7 +1946,10 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = stepBack,
             )
-            ControlSheet.KEYBOARD_SHORTCUTS -> ControlSelectionSheet(
+            ControlSheet.KEYBOARD_SHORTCUTS -> if (editableKeys) {
+                PlaybackKeyEditor(isTvPlayer, controlStore, controllerEnabled = gamepadHints != null,
+                    pipAvailable = onEnterPip != null, playback = shortcutContext, onDismiss = stepBack)
+            } else ControlSelectionSheet(
                 title = "Keyboard Shortcuts",
                 options = listOf(
                     SheetOption("Back to Player Settings", false, dismissOnPick = false,

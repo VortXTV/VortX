@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
 import android.media.tv.TvContract
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.CompositionLocalProvider
@@ -74,6 +75,14 @@ class TvActivity : ComponentActivity() {
     override fun onUserInteraction() {
         super.onUserInteraction()
         previewInput.tryEmit(Unit)
+    }
+
+    // The player observes only trigger axes. Keep normal D-pad and stick navigation with Android.
+    internal var playerGamepadMotion: ((MotionEvent) -> Unit)? = null
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        playerGamepadMotion?.invoke(event)
+        return super.dispatchGenericMotionEvent(event)
     }
 
     private val deepLinks = ActivityDeepLinkDelivery()

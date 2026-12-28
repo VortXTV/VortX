@@ -1,5 +1,8 @@
 package com.vortx.android.integrations
 
+import com.vortx.android.diagnostics.DeviceServiceHealth
+import com.vortx.android.diagnostics.HealthService
+import com.vortx.android.diagnostics.healthCredential
 import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.engine.NativeLibraryMirrorOrigin
 import android.content.Context
@@ -726,10 +729,13 @@ object TraktAuth {
     ) {
         val connectionState: CredentialConnectionState
             get() {
+                val check = DeviceServiceHealth.history.begin(HealthService.TRAKT)
                 val snapshot = store.confirmedSnapshot(ACCESS_KEY, REFRESH_KEY, EXPIRY_KEY, CREATED_KEY)
                 if (snapshot.availability == PersistentCredentialAvailability.UNAVAILABLE) {
                     return CredentialConnectionState.STORAGE_UNAVAILABLE
                 }
+                check?.finish(healthCredential(!snapshot.values[ACCESS_KEY].isNullOrBlank(),
+                    snapshot.values[EXPIRY_KEY]?.toLongOrNull(), nowSeconds()), timed = false)
                 return if (parseStoredTuple(snapshot.values) != null) {
                     CredentialConnectionState.CONNECTED
                 } else {

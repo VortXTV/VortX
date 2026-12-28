@@ -104,6 +104,7 @@ enum SettingsSearchSection: CaseIterable, Hashable {
         switch self {
         case .profiles: return ["profile", "avatar", "pin", "switch profile", "add profile"]
         case .account: return ["vortx account", "sync", "sign in", "integrations", "stremio", "trakt", "simkl",
+                               "service health", "connection", "tracker", "quota", "add-on status",
                                "import", "metadata", "tmdb", "mdblist", "fanart", "debrid", "real-debrid",
                                "poster artwork", "erdb", "ratings", "iptv", "live tv", "playlist",
                                "media server", "plex", "jellyfin", "emby", "api key",
@@ -115,6 +116,7 @@ enum SettingsSearchSection: CaseIterable, Hashable {
                                 "hide recaps on series pages", "skip recaps during autoplay",
                                 "device playback check", "recommendations", "format test", "undo", "hardware decoder",
                                 "customize player controls", "customise player controls", "player controls", "toolbar",
+                                "keyboard shortcuts", "short press", "long press", "key bindings", "remote", "siri remote",
                                 "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
                                 "skip intro button timing", "intro timing", "intro prompt", "intro offset", "intro delay",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews",
@@ -147,7 +149,7 @@ enum SettingsSearchSection: CaseIterable, Hashable {
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
         case .backup: return ["backup", "restore", "export library", "import library"]
-        case .about: return ["version", "player", "what's new", "update", "libmpv", "mpvkit"]
+        case .about: return ["version", "player", "what's new", "update", "libmpv", "mpvkit", "watch stats", "history calendar", "watch history", "viewing history"]
         }
     }
 }

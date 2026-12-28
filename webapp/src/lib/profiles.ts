@@ -124,11 +124,14 @@ function nativeRecommendationSlot(scope: string, profile: BoundViewer, roster: B
 
 // A roster can drop and later reuse an identical binding, even across page loads.
 const failedRetirements = new Set<string>();
+const shortcutModes = (base: string) => [base + ".web", base + ".tv", base + ".native"];
+const localShortcutKeys = (slot: unknown[]) =>
+  shortcutModes("vortx.web.playback-shortcuts." + canonicalJSONHashSync(slot, "playback-shortcuts-v1"));
 function retireNativeRecommendations(scope: string, roster: Profile[]) {
   const prefix = recommendationPrefix(scope);
   const keep = new Set(roster.flatMap(row => row.recommendationSlot
     ? [row.recommendationSlot, row.recommendationSlot + ".choices", row.recommendationSlot + ".advisories", row.recommendationSlot + ".post-play", row.recommendationSlot + ".shortlist",
-      row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot)] : []));
+      row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot), ...shortcutModes(row.recommendationSlot + ".shortcuts")] : []));
   try {
     for (let index = localStorage.length - 1; index >= 0; index--) {
       const key = localStorage.key(index);
@@ -395,7 +398,7 @@ function preferenceKeys(account: string, id: string, owner: boolean): string[] {
   const slot = [account, id, null, owner ? "captions" : "captions." + id];
   const keys = ["home.hidden", "playback-choices", "advisories", "player-posters", "scene-care", "post-play", "source-shortlist"].map(name =>
     "vortx.web." + name + "." + canonicalJSONHashSync(slot, name + "-v1"));
-  return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), localGlossaryKey(account, id), ...movieCountKeys(account, id)];
+  return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), localGlossaryKey(account, id), ...movieCountKeys(account, id), ...localShortcutKeys(slot)];
 }
 
 export function localRecommendationSlot(id: string): string | null {
@@ -404,7 +407,8 @@ export function localRecommendationSlot(id: string): string | null {
     return key && !failedRetirements.has(key) && !failedRetirements.has(key + ".choices") && !failedRetirements.has(key + ".reading") &&
       !failedRetirements.has(key + ".scenes") && !failedRetirements.has(key + ".advisories") && !failedRetirements.has(key + ".draws") &&
       !failedRetirements.has(key + ".posters") && !failedRetirements.has(key + ".post-play") &&
-      !failedRetirements.has(key + ".shortlist") && !failedRetirements.has(nativeAgendaKey(key)) ? key : null;
+      !failedRetirements.has(key + ".shortlist") && !failedRetirements.has(nativeAgendaKey(key)) &&
+      !shortcutModes(key + ".shortcuts").some(mode => failedRetirements.has(mode)) ? key : null;
   }
   try {
     const live: Profile[] = JSON.parse(localStorage.getItem(KEY) ?? "null");
@@ -624,6 +628,11 @@ function forgetLocalPlayback(id: string): void {
     try { localStorage.removeItem("vortx.source-checks." + checks); } catch { /* Keep clearing other profile data. */ }
     // Mirror viewerLocal with the non-owner slot from captionStyleProfile.
     const slot = [session?.account.id ?? null, id, null, `captions.${id}`];
+    for (const key of localShortcutKeys(slot)) {
+      if (!owns()) return;
+      try { localStorage.removeItem(key); }
+      catch { try { localStorage.setItem(key, "retired"); } catch { /* Other modes may still be removable. */ } }
+    }
     const choices = "vortx.web.playback-choices." + canonicalJSONHashSync(slot, "playback-choices-v1");
     if (!owns()) return;
     try { localStorage.removeItem(choices); } catch { /* Continue with the remaining keys. */ }

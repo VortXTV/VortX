@@ -329,3 +329,18 @@ test("controller Back clears episode search, closes label editing and cancels a 
   assert.equal(clicks.at(-1), "Cancel");
   assert.deepEqual(state.calls, []);
 });
+
+test("controller Back retreats from the shortcut choice before leaving Settings", () => {
+  reset({ route: "settings" });
+  const main = document.getElementById("main");
+  main.innerHTML = '<div id="playback-shortcuts"><button data-shortcut-op="back">Back</button></div>';
+  const panel = document.getElementById("playback-shortcuts");
+  const button = panel.querySelector("button");
+  button.addEventListener("click", () => { panel.hidden = true; });
+  button.focus();
+  browser.controllerNavigate("back");
+  assert.equal(panel.hidden, true);
+  assert.equal(state.route, "settings");
+  browser.controllerNavigate("back");
+  assert.equal(state.route, "home");
+});

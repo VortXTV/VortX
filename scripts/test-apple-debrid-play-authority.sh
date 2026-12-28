@@ -48,7 +48,7 @@ sed 's/static let shared = InstalledDebridAccess()/static let shared = Installed
   app/SourcesShared/InstalledDebridAccess.swift > "$dir/access.swift"
 grep -q 'FixtureSettings.slots' "$dir/access.swift"
 xcrun swiftc -j 2 -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
-  "$dir/production.swift" app/SourcesShared/CloudSourceOrder.swift "$dir/access.swift" app/Tests/DebridPlayAuthorityTests.swift -o "$dir/check"
+  "$dir/production.swift" app/SourcesShared/ServiceHealthHistory.swift app/SourcesShared/CloudSourceOrder.swift "$dir/access.swift" app/Tests/DebridPlayAuthorityTests.swift -o "$dir/check"
 printf 'Receipts: %s\n' "$dir"
 "$dir/check" | tee "$dir/runtime.log"
 

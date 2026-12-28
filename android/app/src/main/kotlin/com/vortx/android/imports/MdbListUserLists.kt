@@ -1,8 +1,17 @@
 package com.vortx.android.imports
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import com.vortx.android.diagnostics.DeviceServiceHealth
+import com.vortx.android.diagnostics.HealthService
+import com.vortx.android.diagnostics.ServiceHealthHistory
+import com.vortx.android.diagnostics.healthReply
+import com.vortx.android.diagnostics.healthTransportFailure
 import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -68,6 +77,13 @@ internal data class MdbListItemEntry(
 internal class MdbListHttpResponse(val status: Int, headers: Map<String, String>, val body: String) {
     private val lowered = headers.mapKeys { it.key.lowercase() }
     fun header(name: String): String? = lowered[name.lowercase()]
+}
+
+/** One anonymous observation lifetime covers the whole scheduled refresh and every row and page. */
+internal class MdbListRefreshHealth(
+    val permit: ServiceHealthHistory.Permit? = DeviceServiceHealth.history.permit(HealthService.MDBLIST),
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<MdbListRefreshHealth>
 }
 
 /** The one seam between this file and the network. A transport failure throws an IOException. */
@@ -152,8 +168,8 @@ internal object MdbListUserLists {
             is MdbListResult.Failure -> return usable
         }
         val url = myListsUrl(key) ?: return MdbListResult.Failure(MdbListFailure.INVALID_KEY)
-        val response = getOrNull(url, transport) ?: return MdbListResult.Failure(MdbListFailure.NETWORK)
-        failureFor(response)?.let { return MdbListResult.Failure(it) }
+        val (response, failure) = getOrNull(url, transport) ?: return MdbListResult.Failure(MdbListFailure.NETWORK)
+        failure?.let { return MdbListResult.Failure(it) }
         val lists = parseMyLists(response.body) ?: return MdbListResult.Failure(MdbListFailure.BAD_RESPONSE)
         return MdbListResult.Success(MdbListMyLists(lists, quotaFrom(response)))
     }
@@ -179,15 +195,15 @@ internal object MdbListUserLists {
         for (pageNumber in 1..MAX_PAGES) {
             if (!isSelected()) break
             val url = itemsUrl(listId, key, limit, cursor) ?: return MdbListResult.Failure(MdbListFailure.BAD_RESPONSE)
-            val response = getOrNull(url, transport)
-            if (response == null) {
+            val result = getOrNull(url, transport)
+            if (result == null) {
                 if (entries.isEmpty()) return MdbListResult.Failure(MdbListFailure.NETWORK)
                 partialFailure = MdbListFailure.NETWORK
                 break
             }
+            val (response, failure) = result
             requests = pageNumber
             quota = quotaFrom(response) ?: quota
-            val failure = failureFor(response)
             if (failure != null) {
                 if (failure == MdbListFailure.INVALID_KEY || failure == MdbListFailure.FORBIDDEN) {
                     return MdbListResult.Failure(failure)
@@ -221,12 +237,25 @@ internal object MdbListUserLists {
         return MdbListResult.Success(MdbListItemsResult(entries.take(bounded), quota, requests, partialFailure))
     }
 
-    private suspend fun getOrNull(url: String, transport: MdbListTransport): MdbListHttpResponse? = try {
-        transport.get(url)
-    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        null
+    private suspend fun getOrNull(
+        url: String, transport: MdbListTransport,
+    ): Pair<MdbListHttpResponse, MdbListFailure?>? {
+        val observation = currentCoroutineContext()[MdbListRefreshHealth]?.permit?.begin()
+        return try {
+            val response = transport.get(url)
+            val failure = failureFor(response)
+            if (observation != null && currentCoroutineContext().isActive) {
+                val spent = failure == MdbListFailure.DAILY_LIMIT ||
+                    (failure == null && response.header("X-RateLimit-Remaining")?.let(::headerLong) == 0L)
+                observation.finish(healthReply(response.status, dailyLimit = spent))
+            }
+            response to failure
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (currentCoroutineContext().isActive) observation?.finish(healthTransportFailure(error))
+            null
+        }
     }
 
     // Classification

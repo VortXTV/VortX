@@ -300,6 +300,24 @@ private enum MDBListUserListsTests {
             expect(complete?.count == expectedEntries.count && ImportedCatalogs.shared.published.first?.items.map(\.imdbID) == complete,
                    "a partial refresh keeps the last complete row")
         }
+        for clearAt in [0, 1, 2] {
+            defaults.set("[101,102]", forKey: MDBListUserLists.shownListsKey)
+            let transport = FixtureTransport([response(my)] + pages + [pages[1]])
+            let model = MDBListMyListsModel(transport: transport, defaults: defaults)
+            let history = ServiceHealthHistory.shared
+            let owner = UUID()
+            history.activate(owner)
+            transport.beforeReply = { [weak transport] _ in
+                if transport?.requests.count == clearAt { history.clear(for: owner) }
+            }
+            model.refreshNow()
+            if clearAt == 0 { history.clear(for: owner) }
+            await settled(model)
+            expect(transport.requests.count == 4, "clearing service activity leaves list refresh intact")
+            expect(history.rows(for: owner).first { $0.service == .mdblist }?.state == .unknown,
+                   "clear before or during a refresh fences subsequent list requests (step \(clearAt))")
+            history.activate(nil)
+        }
         for hidden in [101, 102] {
             defaults.set("[101,102]", forKey: MDBListUserLists.shownListsKey)
             let transport = FixtureTransport([response(my)] + pages + [pages[1]])

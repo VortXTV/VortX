@@ -14,9 +14,11 @@ import kotlinx.coroutines.flow.asStateFlow
 // Share the local-only file and adult profile boundary used by saved sound presets.
 private fun toolbarKey(viewerKey: String) = "toolbar.v1.$viewerKey"
 
+private fun shortcutsKey(viewerKey: String) = "shortcuts.v1.$viewerKey"
+
 internal fun forgetPlayerControls(file: SharedPreferences, profile: String, owner: String?) {
     val key = CaptionViewer.key(owner, profile) ?: return
-    file.edit().remove(toolbarKey(key)).apply()
+    file.edit().remove(toolbarKey(key)).remove(shortcutsKey(key)).apply()
 }
 
 internal class PlayerControlStore(
@@ -36,6 +38,34 @@ internal class PlayerControlStore(
 
     private val value = MutableStateFlow(read())
     val layout = value.asStateFlow()
+
+    private val shortcutKey = viewer?.takeIf { key != null }?.let { shortcutsKey(it.key) }
+
+    private fun readKeys(): PlaybackKeys {
+        if (shortcutKey == null) return PlaybackKeys.Default
+        val raw = try { file.getString(shortcutKey, null) } catch (_: ClassCastException) { null }
+        return PlaybackKeys.decode(raw)
+    }
+
+    private val bindings = MutableStateFlow(readKeys())
+    val keys = bindings.asStateFlow()
+
+    fun currentKeys(expected: PlaybackKeys) = ContinueWatchingOwnerGate.serialized {
+        editable && viewer == currentViewer() && bindings.value == expected && readKeys() == expected
+    }
+
+    fun reloadKeys(): PlaybackKeys? = ContinueWatchingOwnerGate.serialized {
+        if (!editable || viewer != currentViewer()) null else readKeys().also { bindings.value = it }
+    }
+
+    fun saveKeys(next: PlaybackKeys, expected: PlaybackKeys = bindings.value): Boolean = ContinueWatchingOwnerGate.serialized {
+        if (shortcutKey == null || next.conflicts.isNotEmpty() || !currentKeys(expected)) return@serialized false
+        val edit = file.edit()
+        if (next == PlaybackKeys.Default) edit.remove(shortcutKey) else edit.putString(shortcutKey, next.encode())
+        edit.apply()
+        bindings.value = next
+        true
+    }
 
     fun retire() { retired = true }
 

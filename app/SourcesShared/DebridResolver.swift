@@ -587,7 +587,9 @@ enum DebridResolve {
     static func decodePage<T: Decodable>(_ session: URLSession, _ req: URLRequest, emptyArrayOn204: Bool,
                                          isolation: isolated (any Actor)? = #isolation) async throws -> (T, Int?) {
         try await InstalledServiceRequest.check()
-        let (bytes, response) = try await session.bytes(for: req, delegate: nil)
+        let (bytes, response) = try await ServiceHealthHistory.shared.debridResponse(host: req.url?.host) {
+            try await session.bytes(for: req, delegate: nil)
+        }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         let limit = 16 * 1024 * 1024
         var data = Data()
@@ -1692,7 +1694,10 @@ actor RealDebridResolver: DebridResolving {
     }
     private func formVoid(_ urlString: String, _ fields: [String: String]) async throws {
         try await InstalledServiceRequest.check()
-        let (_, resp) = try await session.data(for: formRequest(urlString, fields))   // selectFiles is 204, no body
+        let request = formRequest(urlString, fields)
+        let (_, resp) = try await ServiceHealthHistory.shared.debridResponse(host: request.url?.host) { [session] in
+            try await session.data(for: request)
+        }   // selectFiles is 204, no body
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 || code == 403 { throw DebridError.invalidKey }
         guard (200...299).contains(code) else { throw DebridError.providerError("HTTP \(code)") }
@@ -2155,6 +2160,7 @@ actor DebridCoordinator {
         installedServiceID: UUID? = nil,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
+        let health = ServiceHealthHistory.shared.debridPermit(revision: revision)
         let origins = InstalledServiceRequest.origins.union([installedServiceID].compactMap { $0 })
         guard let started = await taskRegistry.start(
             owner: capture.scope,
@@ -2163,7 +2169,7 @@ actor DebridCoordinator {
             operation: {
                 try await InstalledServiceRequest.$origins.withValue(origins) {
                     try await InstalledServiceRequest.check()
-                    let result = try await operation()
+                    let result = try await ServiceHealthHistory.$debrid.withValue(health) { try await operation() }
                     try await InstalledServiceRequest.check()
                     return result
                 }
@@ -3496,7 +3502,9 @@ extension TorBoxResolver {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         try Task.checkCancellation()
-        let (bytes, response) = try await session.bytes(for: request)
+        let (bytes, response) = try await ServiceHealthHistory.shared.debridResponse(host: url.host) { [request, session] in
+            try await session.bytes(for: request)
+        }
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               response.expectedContentLength <= 1_048_576 else { throw DebridError.notReady }
         var data = Data()

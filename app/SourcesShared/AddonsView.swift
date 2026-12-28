@@ -52,10 +52,19 @@ final class AddonHealthStore: ObservableObject {
         for url in transportUrls where status[url] == nil || status[url] == .unknown {
             status[url] = .checking
         }
+        // Only installed add-ons belong in device status. Store previews use probeOne.
+        let observation = ServiceHealthHistory.shared.begin(.addons)
         Task { [weak self] in
-            await withTaskGroup(of: (String, AddonHealth).self) { group in
+            await withTaskGroup(of: (String, Check).self) { group in
                 for url in transportUrls { group.addTask { (url, await Self.check(url)) } }
-                for await (url, health) in group { self?.status[url] = health }
+                var batch = ServiceHealthHistory.Manifests()
+                for await (url, check) in group {
+                    self?.status[url] = check.status
+                    if let outcome = check.outcome { batch.include(outcome) }
+                }
+                if batch.total == transportUrls.count {
+                    ServiceHealthHistory.shared.finish(observation, batch.result, manifests: batch)
+                }
             }
         }
     }
@@ -66,20 +75,24 @@ final class AddonHealthStore: ObservableObject {
     func probeOne(_ transportUrl: String) {
         guard status[transportUrl] == nil || status[transportUrl] == .unknown else { return }
         status[transportUrl] = .checking
-        Task { let health = await Self.check(transportUrl); status[transportUrl] = health }
+        Task { let health = await Self.check(transportUrl); status[transportUrl] = health.status }
     }
 
-    nonisolated private static func check(_ transportUrl: String) async -> AddonHealth {
-        guard let url = URL(string: transportUrl) else { return .down }
+    private typealias Check = (status: AddonHealth, outcome: ServiceHealthHistory.Outcome?)
+
+    nonisolated private static func check(_ transportUrl: String) async -> Check {
+        guard let url = URL(string: transportUrl) else { return (.down, .requestFailed) }
         // Installed private add-ons must not be marked down merely because they use LAN/Tailscale.
         // Reuse bounded manifest transport and its per-hop origin checks, not automatic URLSession redirects.
         let start = Date()
         do {
             _ = try await AddonURLGuard.fetch(url, context: .manifest, access: .addon(origin: url), timeout: timeout)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
-            return ms <= okThresholdMs ? .ok(ms: ms) : .slow(ms: ms)
+            return (ms <= okThresholdMs ? .ok(ms: ms) : .slow(ms: ms), .responded)
+        } catch AddonURLGuard.Rejection.privateAddress {
+            return (.down, .blocked)
         } catch {
-            return .down
+            return (.down, .transport(error))
         }
     }
 

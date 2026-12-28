@@ -353,6 +353,7 @@ actor TraktService {
     ) async throws -> (Data, Int) {
         try Task.checkCancellation()
         guard let url = URL(string: TraktAuth.apiBase + path) else { throw TraktServiceError.badURL }
+        let health = ServiceHealthHistory.shared.begin(.trakt)
         let token = try await auth.validToken(for: expectedSession)
         try Task.checkCancellation()
         var request = URLRequest(url: url)
@@ -363,12 +364,15 @@ actor TraktService {
         request.setValue("2", forHTTPHeaderField: "trakt-api-version")
         request.setValue(TraktAuth.clientID, forHTTPHeaderField: "trakt-api-key")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let timing = health?.startingNow()
         let result = try await perform(
-            request,
+            request, timing: timing,
             maxResponseBytes: maxResponseBytes
         )
+        let received = ContinuousClock.now
         try Task.checkCancellation()
         guard await auth.sessionID == expectedSession else { throw TraktAuthError.sessionChanged }
+        ServiceHealthHistory.shared.finish(timing, result.1 == 420 ? .rateLimited : .http(result.1), at: received)
         if result.1 == 401 {
             await auth.signOut(ifCurrent: expectedSession, rejectedToken: token)
         }
@@ -414,6 +418,7 @@ actor TraktService {
         beforeDispatch: (@Sendable () throws -> Void)? = nil
     ) async throws -> (Data, Int) {
         let transport = transport
+        let health = ServiceHealthHistory.shared.begin(.trakt)
         let viewer = try await TrackerViewer.traktWrite(path: path, method: method)
         let result: (Data, Int, String?) = try await auth.performSessionBoundWrite(
             expectedSession: expectedSession
@@ -441,6 +446,7 @@ actor TraktService {
                     throw AuthenticatedHTTPTransportError.requestNotSent
                 }
             }
+            let timing = health?.startingNow()
             do {
                 let response = try await transport.send(
                     request,
@@ -448,10 +454,12 @@ actor TraktService {
                     maxResponseBytes: AuthenticatedHTTPTransport.controlResponseLimit,
                     reportNotSent: beforeDispatch != nil
                 )
+                ServiceHealthHistory.shared.finish(timing, response.statusCode == 420 ? .rateLimited : .http(response.statusCode))
                 return (response.data, response.statusCode, response.statusCode == 401 ? token : nil)
             } catch AuthenticatedHTTPTransportError.requestNotSent {
                 throw AuthenticatedHTTPTransportError.requestNotSent
             } catch {
+                ServiceHealthHistory.shared.finish(timing, .transport(error))
                 throw TraktServiceError.transport("Trakt request failed.")
             }
         }
@@ -463,7 +471,7 @@ actor TraktService {
     }
 
     private func perform(
-        _ request: URLRequest,
+        _ request: URLRequest, timing: ServiceHealthHistory.Request?,
         maxResponseBytes: Int
     ) async throws -> (Data, Int) {
         do {
@@ -474,6 +482,7 @@ actor TraktService {
             )
             return (response.data, response.statusCode)
         } catch {
+            ServiceHealthHistory.shared.finish(timing, .transport(error))
             throw TraktServiceError.transport("Trakt request failed.")
         }
     }

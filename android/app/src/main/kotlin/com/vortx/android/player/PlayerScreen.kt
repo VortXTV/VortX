@@ -68,6 +68,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -1016,6 +1017,7 @@ fun PlayerScreen(
     val engine = builtEngine
     val advisories = com.vortx.android.advisories.rememberPlayerAdvisories()
     val gamepad = rememberPlayerGamepadInput(hostActivity, controllerEnabled)
+    val playbackKeys = remember(hostActivity) { PlaybackKeyInput() }
     DisposableEffect(playbackSessionKey, engine) {
         onDispose { cancelAddonSubtitlePreparation() }
     }
@@ -3532,6 +3534,7 @@ fun PlayerScreen(
     // Once the TV player is mounted, Back clears its visible chrome before leaving playback.
     // Child sheets handle their own Back. The earlier exit handler still covers startup.
     BackHandler(enabled = isTvPlayer && !playerExitRequested) {
+        playbackKeys.cancel()
         if (controlsVisible && !controlsLocked && !pip.isInPip && !effectiveError && !keyboardOverlayOpen()) {
             controlsVisible = false
         } else {
@@ -4054,24 +4057,21 @@ fun PlayerScreen(
         return GamepadContext(currentPlayable.isLive, state.positionMs, state.durationMs, chapters,
             previous = hasEpisode(false), next = hasEpisode(true),
             sources = currentOnSwitchSource != null && sourceOptions.isNotEmpty(),
-            backMs = backStepMs, forwardMs = seekStepMs)
+            backMs = backStepMs, forwardMs = seekStepMs, audio = state.audioTracks.isNotEmpty(),
+            skip = visibleSkip != null && !autoSkipCountdown.isSuppressed(visibleSkip))
     }
-    gamepad.bindPlayback(engine, allowed = {
-        !sidebarFocused && !keyboardOverlayOpen() && !controlsLocked && !effectiveError && !pip.isInPip && !playerExitRequested &&
-            !sourceSwitchState.isSwitching && !engine.state.value.hasEnded && !engine.state.value.hasError &&
-            originalPlaybackOwner?.isActive == true && engineHolder.get() === engine
-    }) { event ->
+    fun performControllerAction(action: ControllerAction, multiplier: Int = 1) {
         fun shortcut() {
-            val shortcut = event.action.keyboardEquivalent() ?: return
+            val shortcut = action.keyboardEquivalent() ?: return
             performKeyboardShortcut(shortcut, AndroidKeyEvent.KEYCODE_UNKNOWN)
         }
-        when (event.action) {
+        when (action) {
             ControllerAction.SOURCES -> if (gamepadContext().sources) {
                 showControls()
                 controlSheet.value = ControlSheet.SOURCES
             }
             ControllerAction.PREVIOUS, ControllerAction.NEXT -> {
-                when (val target = gamepadContext().shoulder(event.action == ControllerAction.NEXT)) {
+                when (val target = gamepadContext().shoulder(action == ControllerAction.NEXT)) {
                     is ControllerShoulderTarget.Chapter -> {
                         showControls()
                         userSeekLocalTo((target.seconds * 1000).roundToLong())
@@ -4083,10 +4083,48 @@ fun PlayerScreen(
             ControllerAction.SEEK_BACK, ControllerAction.SEEK_FORWARD ->
                 if (!currentPlayable.isLive && engine.state.value.durationMs > 0L) {
                     showControls()
-                    val step = if (event.action == ControllerAction.SEEK_FORWARD) seekStepMs else -backStepMs
-                    userSeekLocalBy(step * event.multiplier)
+                    val step = if (action == ControllerAction.SEEK_FORWARD) seekStepMs else -backStepMs
+                    userSeekLocalBy(step * multiplier)
                 }
             else -> shortcut()
+        }
+    }
+    gamepad.bindPlayback(engine, allowed = {
+        (!isTvPlayer || (!showStartupCover && !awaitingQuality && evidenceActive())) &&
+            !sidebarFocused && !keyboardOverlayOpen() && !controlsLocked && !effectiveError && !pip.isInPip && !playerExitRequested &&
+            !sourceSwitchState.isSwitching && !engine.state.value.hasEnded && !engine.state.value.hasError &&
+            originalPlaybackOwner?.isActive == true && engineHolder.get() === engine
+    }) { event -> performControllerAction(event.action, event.multiplier) }
+
+    val controlStore = rememberPlayerControlStore(captionSettings.viewer)
+    BindPlaybackKeys(
+        playbackKeys, hostActivity, engine, playbackSessionKey, sourceSwitchState.revision, controlStore, controllerEnabled,
+        enabled = currentPlayable.privateSession == null,
+        allowed = {
+            !sidebarFocused && !keyboardOverlayOpen() && !controlsLocked && !pip.isInPip && !showStartupCover &&
+                !awaitingQuality && evidenceActive() && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                sourceSwitchState.playable === currentPlayable && !castManager.state.value.isConnected &&
+                currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded()
+        },
+    ) { action ->
+        when (action) {
+            PlaybackAction.PLAY, PlaybackAction.PAUSE -> {
+                showControls()
+                userSetPlaying(action == PlaybackAction.PLAY)
+            }
+            PlaybackAction.REWIND, PlaybackAction.FAST_FORWARD -> {
+                showControls()
+                userEdgeSeek(action == PlaybackAction.FAST_FORWARD)
+            }
+            else -> {
+                action.controller?.let { performControllerAction(it) }
+                action.keyboard?.let { shortcut ->
+                    if (action !in listOf(PlaybackAction.BACK, PlaybackAction.FORWARD) ||
+                        (!currentPlayable.isLive && engine.state.value.durationMs > 0L)) {
+                        performKeyboardShortcut(shortcut, AndroidKeyEvent.KEYCODE_UNKNOWN)
+                    }
+                }
+            }
         }
     }
 
@@ -4104,10 +4142,15 @@ fun PlayerScreen(
             .pointerInput(touchGuard) { guardPictureContacts(touchGuard) { gestureHud = null } }
             .focusRequester(rootFocus)
             .playerSheetBackKeys(controlSheet.page.takeIf { it.sheet != ControlSheet.NONE })
+            .onFocusChanged { if (!it.hasFocus) playbackKeys.cancel() }
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
-                if (!keyboardOverlayOpen() && !pip.isInPip && problem?.key(native) == true) return@onPreviewKeyEvent true
-                if (advisories.key(native)) return@onPreviewKeyEvent true
+                if ((!keyboardOverlayOpen() && !pip.isInPip && problem?.key(native) == true) || advisories.key(native)) {
+                    playbackKeys.cancel()
+                    return@onPreviewKeyEvent true
+                }
+                gamepad.observeFamily(native)
+                playbackKeys.key(native)?.let { return@onPreviewKeyEvent it }
                 if (gamepad.key(native)) return@onPreviewKeyEvent true
                 val key = native.deviceId to native.keyCode
                 // Pair a handled down with its up, even if that down opened a sheet or changed focus.
@@ -4835,10 +4878,14 @@ fun PlayerScreen(
             // TV-only chrome opt-ins (both default off on the phone host, leaving its chrome unchanged).
             shareLink = shareLink,
             isTvPlayer = isTvPlayer,
+            controlStore = controlStore,
+            shortcutContext = if (controlSheet.value == ControlSheet.KEYBOARD_SHORTCUTS) gamepadContext() else null,
             keyboardEpisodeShortcutsAvailable = !isLocalSession && currentOnSwitchEpisode != null,
             gamepadHints = when {
                 !controllerEnabled -> null
-                controlSheet.value == ControlSheet.GAMEPAD_SHORTCUTS -> gamepadContext().hints(gamepad.family) { id, args ->
+                controlSheet.value == ControlSheet.GAMEPAD_SHORTCUTS -> gamepadContext().hints(
+                    gamepad.family, if (currentPlayable.privateSession == null) controlStore.keys.value else PlaybackKeys.Default,
+                ) { id, args ->
                     context.getString(id, *args)
                 }
                 else -> emptyList()
@@ -4851,6 +4898,7 @@ fun PlayerScreen(
                 allowed = evidenceActive() && !pip.isInPip && !overlayOpen && !controlsLocked && !showStartupCover &&
                     canObserveLocalBuffering(partyUi?.phase, partyPanelOpen),
                 tv = isTvPlayer, chrome = controlsVisible, skipOwnsBack = isTvPlayer && !controlsVisible && visibleSkip != null,
+                cancelShortcuts = playbackKeys::cancel,
                 modifier = Modifier.align(Alignment.TopStart))
         }
 

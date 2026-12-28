@@ -285,35 +285,41 @@ function back(canExit = true): boolean {
     navigate({ name: detail.querySelector("[data-mix-return]") ? "library" : "home" });
     return true;
   }
-  const arrange = el("settings-order-editor");
-  if (arrange && !arrange.closest("[hidden]") && arrange.contains(document.activeElement)) {
-    arrange.querySelector<HTMLButtonElement>('[data-section-op="done"]')?.click();
-    return true;
+  // Several Settings editors can coexist. The focused one (or its opener)
+  // owns Back before any other expanded section or route navigation.
+  const main = el("main");
+  const badges = main?.querySelector<HTMLElement>('[data-badge-editor]:not([hidden])');
+  const editors = [
+    [el("playback-shortcuts"), '[data-shortcut-op="back"]'],
+    [el("settings-order-editor"), '[data-section-op="done"]'],
+    [el("service-health"), "[data-health-close]"],
+    [el("history-stats"), "[data-stats-back]"],
+    [el("playback-check"), "[data-check-close]"],
+    [el("profile-copy"), "[data-copy-cancel]"],
+    [el("series-mixes"), '[data-mix="cancel"]'],
+    [main?.querySelector<HTMLElement>("[data-episode-reset]:not([hidden])"), '[data-action="cancel-episode-reset"]'],
+    [main?.querySelector<HTMLElement>("[data-player-editor]:not([hidden])"), '[data-organize="done"]'],
+    [badges, badges?.querySelector('[data-badge-op="cancel"]:not([hidden])') ? '[data-badge-op="cancel"]:not([hidden])' : '[data-badge-op="done"]'],
+  ] as const;
+  let fallback: HTMLElement | undefined;
+  for (const [panel, selector] of editors) {
+    if (!panel || panel.closest("[hidden]")) continue;
+    const dismiss = panel.querySelector<HTMLElement>(selector);
+    if (!dismiss || dismiss.closest("[hidden]")) continue;
+    if (panel.contains(document.activeElement) ||
+        (panel.id && panel.id === document.activeElement?.getAttribute?.("aria-controls"))) {
+      dismiss.click();
+      return true;
+    }
+    fallback ??= dismiss;
   }
   const filters = el("discover-editor");
   if (filters && !filters.hidden && parseRoute().name === "discover") {
     filters.querySelector<HTMLElement>('[data-discover="cancel"]')?.click();
     return true;
   }
-  const review = el("main")?.querySelector<HTMLElement>("#playback-check:not([hidden]) [data-check-close]");
-  if (review && !review.closest("[hidden]")) { review.click(); return true; }
-  const copy = el("profile-copy");
-  const cancelCopy = copy?.querySelector<HTMLButtonElement>("[data-copy-cancel]");
-  if (cancelCopy && !copy?.closest("[hidden]")) { cancelCopy.click(); return true; }
-  const mixCancel = el("series-mixes")?.querySelector<HTMLElement>('[data-mix="cancel"]');
-  if (mixCancel) { mixCancel.click(); return true; }
-  const cancelReset = el("main")?.querySelector<HTMLElement>('[data-episode-reset]:not([hidden]) [data-action="cancel-episode-reset"]');
-  if (cancelReset && !cancelReset.closest("[hidden]")) { cancelReset.click(); return true; }
-  const controls = el("main")?.querySelector<HTMLElement>('[data-player-editor]:not([hidden]) [data-organize="done"]');
-  if (controls && !controls.closest("[hidden]")) { controls.click(); return true; }
-  const badges = el("main")?.querySelector<HTMLElement>('[data-badge-editor]:not([hidden])');
-  const dismiss = badges?.querySelector<HTMLElement>('[data-badge-op="cancel"]:not([hidden])') ??
-    badges?.querySelector<HTMLElement>('[data-badge-op="done"]');
-  if (dismiss && !dismiss.closest("[hidden]")) { dismiss.click(); return true; }
-  if (arrange && !arrange.closest("[hidden]")) {
-    arrange.querySelector<HTMLButtonElement>('[data-section-op="done"]')?.click();
-    return true;
-  }
+
+  if (fallback) { fallback.click(); return true; }
   if (parseRoute().name === "live") {
     const close = el("live-programme")?.querySelector<HTMLElement>('[data-action="live-close"]') ?? el("live-clear");
     if (close && !close.hidden) { close.click(); return true; }

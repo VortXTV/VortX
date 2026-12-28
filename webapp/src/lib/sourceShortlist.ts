@@ -102,6 +102,7 @@ export function movieSeconds(meta: MetaItem): number | undefined {
 }
 
 const mediaFile = /\.(?:mp4|m4v|webm|mov|mkv)$/i;
+const supplement = /(?:^|[^a-z0-9])(?:samples?|trailers?|extras?|bonus)(?![a-z0-9])/i;
 const pack = /(?:^|[^a-z0-9])(?:packs?|complete|(?:cd|dis[ck]|vol(?:ume)?)\s*\d+|\d+\s+of\s+\d+|season[s]?\s*(?:\d+|pack)|s\d{1,3}e\d{1,4}\s*(?:[-+]|e)\s*(?:s\d+)?e?\d+)(?![a-z0-9])/i;
 const episodeName = /(?:^|[^a-z0-9])(?:s[ ._-]*\d{1,3}[ ._-]*e[ ._-]*\d+|\d{1,2}x\d{1,4}|(?:e|ep|episode)[ ._-]*\d+)(?![a-z0-9])/i;
 const fields = new Set(["name", "title", "description", "url", "infoHash", "fileIdx", "behaviorHints", "subtitles"]);
@@ -132,6 +133,7 @@ function directPath(row: Stream): string | undefined {
     const height = resolutionOf(row);
     for (const name of [leaf, filename]) {
       if (!name) continue;
+      if (name.length > 4096 || supplement.test(name.split(/[\\/]/).pop() ?? "")) return;
       const tagged = resolutionOf({ name });
       if (tagged && height !== tagged) return;
     }

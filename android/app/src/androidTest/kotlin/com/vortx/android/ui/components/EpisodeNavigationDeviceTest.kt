@@ -8,6 +8,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.vortx.android.model.Episode
 import com.vortx.android.ratings.EpisodeScores
 import org.junit.Assert.*
+import com.vortx.android.RemoteInputRule
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,6 +16,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class EpisodeNavigationDeviceTest {
     @get:Rule val compose = createComposeRule()
+    @get:Rule val remote = RemoteInputRule()
     private val rows = (1..1200).map { Episode("provider-$it", "Secret $it", 2, it, "Hidden ending") }
     private val visit = mutableStateOf(EpisodeVisit(Any(), Any(), "series", 2))
     private val order = mutableStateOf(EpisodeOrder.ASCENDING)
@@ -24,6 +26,7 @@ class EpisodeNavigationDeviceTest {
     private fun mount(tv: Boolean, admitted: Boolean = true) {
         val navigation = EpisodeNavigation(rows, 2, true, watched = setOf("provider-14"),
             scores = mapOf(14 to EpisodeScores(8.8)))
+        if (tv) remote.enable()
         compose.setContent {
             EpisodeNavigationControls(navigation, visit.value, order.value, tv,
                 isCurrent = { browses++; admitted },
@@ -53,7 +56,7 @@ class EpisodeNavigationDeviceTest {
 
     @Test fun tvFinderMountsOnlyVisibleCardsAndVisitChangeRetiresTheQuery() {
         mount(tv = true)
-        compose.onNodeWithText("Find episode").performClick()
+        remote.select(compose.onNodeWithText("Find episode"))
         waitForText("Episodes 1–100")
         val shown = compose.onAllNodesWithText("Preview hidden", substring = true).fetchSemanticsNodes()
         assertTrue(shown.size < 100)
@@ -61,7 +64,7 @@ class EpisodeNavigationDeviceTest {
         waitForText("S2 E14 · Secret 14")
         compose.runOnIdle { visit.value = EpisodeVisit(Any(), Any(), "series", 2) }
         compose.onNode(hasSetTextAction()).assertDoesNotExist()
-        compose.onNodeWithText("Find episode").performClick()
+        remote.select(compose.onNodeWithText("Find episode"))
         waitForText("Episodes 1–100")
         compose.onNode(hasSetTextAction()).performKeyInput { pressKey(Key.Escape) }
         compose.onNode(hasSetTextAction()).assertDoesNotExist()

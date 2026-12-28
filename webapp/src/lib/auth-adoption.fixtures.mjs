@@ -45,7 +45,7 @@ export class Locks {
 export class Node {
   dataset = {}; value = ""; textContent = ""; hidden = false; disabled = false; className = ""; isConnected = true;
   listeners = new Map(); nodes = new Map(); parent;
-  classList = { add() {}, remove() {}, toggle() {} }; style = { setProperty() {}, removeProperty() {} };
+  classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } }; style = { setProperty() {}, removeProperty() {} };
   addEventListener(name, fn) { this.listeners.set(name, fn); }
   removeEventListener(name, fn) { if (this.listeners.get(name) === fn) this.listeners.delete(name); }
   removeAttribute() {} focus() {} setAttribute() {}

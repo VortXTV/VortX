@@ -327,7 +327,7 @@ func manyEpisodesAreOneTitle() {
     #expect(stats.topTitles.first?.plays == 227)
 }
 
-@Test("Native marks count once per episode, before yearly grouping, without multiplying a series total")
+@Test("Native records track distinct episodes without inferring time or plays from marks")
 func scopedHistoryUnits() {
     func unit(_ video: String?, _ seconds: UInt64, _ year: Int, type: String = "series",
               id: String = "shared", plays: UInt64 = 1) -> WatchStats.HistoryUnit {
@@ -349,12 +349,13 @@ func scopedHistoryUnits() {
     #expect(all.episodesCount == 3)
     #expect(all.seriesCount == 1)
     #expect(all.moviesCount == 1)
-    #expect(all.totalWatchSeconds == 11_100)
-    #expect(all.topTitles.map(\.rowID) == ["movie:shared", "series:shared"])
-    #expect(all.longestBinge?.seconds == 3900)
+    #expect(all.totalWatchSeconds == 0)
+    #expect(rows.allSatisfy { $0.watchSeconds == 0 })
+    #expect(rows.first(where: \.isMovie)?.plays == 0)
+    #expect(all.longestBinge?.seconds == 0)
     let thisYear = summary(rows.filter { $0.lastWatched.map { WatchStats.calendar.component(.year, from: $0) } == 2026 })
     #expect(thisYear.episodesCount == 2)
-    #expect(thisYear.totalWatchSeconds == 9900)
+    #expect(thisYear.totalWatchSeconds == 0)
     #expect(summary(WatchStats.historyRecords(units.reversed())).totalWatchSeconds == all.totalWatchSeconds)
     let titleMark = summary(WatchStats.historyRecords([unit(nil, 1500, 2026)]))
     #expect(titleMark.episodesCount == 0)

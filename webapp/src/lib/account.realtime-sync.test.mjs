@@ -1658,4 +1658,52 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.deepEqual(doc.webProgress.finished.owner, intent.tombstones);
     assert.equal(doc.webProgress.removed, undefined);
   });
+
+  await t.test("first successful retry after offline admits just-received history",async () => {
+   await clean();
+   const s=makeSession();
+   const doc=legacyDoc();
+   const [main]=doc.vortx.profiles;
+   main.locked=false; main.pinHash=""; main.settings.isKids=false;
+   doc.vortx.continueWatching=[{id:"tt333",type:"movie",v:"tt333",name:"Synthetic",t:200,d:1000,lastWatched:1700000000000}];
+   const server=await serverFor(s,doc);
+   await admit(vault,s,account);
+   server.failGet();
+   stop=account.startAccountSync();
+   await until(()=>account.accountSyncStatus().unavailable===true,"failed first read");
+   await account.retryAccountSync();
+   assert.equal(account.accountSyncStatus().appliedVersion,20);
+   assert.equal(account.accountSyncStatus().unavailable,undefined);
+   const stats=()=>store.openWatchHistory(profiles.activeProfileId())?.openStats()?.read()?.entries?.length;
+   const retried=stats();
+   assert.equal(store.continueWatching().find(entry => entry.id === "tt333")?.position,200);
+   await account.retryAccountSync();
+   assert.equal(stats(),1,"subsequent retry permitted");
+   assert.equal(retried,1,"first successful retry should suffice");
+  });
+
+  await t.test("reentrant replacement must not adopt the prior main's recovery proofs",async () => {
+   await clean();
+   const s=makeSession();
+   const legacy=(id,rows)=>({vortx:{profiles:[{id,main:true,name:id,locked:false,pinHash:"",settings:{isKids:false}}],continueWatching:rows}});
+   const row={id:"tt001",type:"movie",v:"tt001",name:"Synthetic",t:200,d:1000,lastWatched:1700000000000};
+   const server=await serverFor(s,legacy("main-a",[row]));
+   await admit(vault,s,account);
+   server.failGet();
+   stop=account.startAccountSync();
+   await until(()=>account.accountSyncStatus().unavailable===true,"failed first read");
+   let rebound=false;
+   const rebind=()=>{
+     if(profiles.activeProfile().name!=="main-a")return;
+     window.removeEventListener("vortx:profile-changed",rebind);
+     rebound=account.applySyncDoc(legacy("main-b",[]));
+   };
+   window.addEventListener("vortx:profile-changed",rebind);
+   await account.retryAccountSync();
+   assert.equal(account.accountSyncStatus().appliedVersion,20);
+   assert.ok(rebound);
+   assert.equal(profiles.activeProfile().name,"main-b");
+   const records=store.openWatchHistory(profiles.activeProfileId())?.openStats()?.read().entries;
+   assert.equal(records?.length,0,"a new grant cannot certify the prior grant's accepted row");
+  });
 });

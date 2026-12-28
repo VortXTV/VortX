@@ -12,3 +12,11 @@ export function readPlayerVolume(eventValue?: string | null): { volume?: number;
     return null;
   }
 }
+
+export function changeVolume(video: HTMLVideoElement, delta: number): void {
+  const current = Number.isFinite(video.volume) ? video.volume : 1;
+  const next = Math.min(1, Math.max(0, current + delta));
+  video.volume = next;
+  if (delta > 0 && video.muted) video.muted = false;
+  if (next === 0) video.muted = true;
+}

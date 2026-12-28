@@ -7,6 +7,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import org.junit.Assert.*
+import com.vortx.android.RemoteInputRule
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -14,6 +15,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PostPlayDeviceTest {
     @get:Rule val compose = createComposeRule()
+    @get:Rule val remote = RemoteInputRule()
     private val first = MetaItem("tt10001", MediaType.MOVIE, "Next film")
     private val second = MetaItem("tmdb:2", MediaType.MOVIE, "Related film")
     private var opened: MetaItem? = null
@@ -21,6 +23,7 @@ class PostPlayDeviceTest {
 
     private fun mount(tv: Boolean) {
         val picks = listOf(PostPlayPick(first, true), PostPlayPick(second, false))
+        if (tv) remote.enable()
         compose.setContent {
             PostPlayStrip(picks, tv, opening = false, onOpen = { opened = it }, onDismiss = { dismissed = true })
         }

@@ -16,6 +16,12 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +51,19 @@ fun DiagnosticsSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier)
     var logging by remember { mutableStateOf(DiagnosticsLog.probeEnabled) }
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    val viewer = rememberHealthViewer()
+    var healthOpen by remember(viewer) { mutableStateOf(false) }
+    var restoreFocus by remember(viewer) { mutableStateOf(false) }
+    val healthFocus = remember { FocusRequester() }
+    val input = LocalInputModeManager.current
+    val scroll = rememberScrollState()
+    if (viewer != null && healthOpen) {
+        ServiceHealthScreen(viewer, tv = false, onBack = {
+            restoreFocus = input.inputMode == InputMode.Keyboard
+            healthOpen = false
+        }, modifier = modifier)
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -61,9 +80,19 @@ fun DiagnosticsSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier)
                 .fillMaxSize()
                 .padding(padding)
                 .padding(VortXTheme.spacing.edge)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(scroll),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
+            if (viewer != null) {
+                DiagnosticsActionRow(
+                    label = stringResource(R.string.health_title), detail = stringResource(R.string.health_hint),
+                    enabled = !busy, onClick = { healthOpen = true }, icon = VortXIcons.clock,
+                    modifier = Modifier.focusRequester(healthFocus),
+                )
+                LaunchedEffect(restoreFocus) {
+                    if (restoreFocus) { healthFocus.requestFocus(); restoreFocus = false }
+                }
+            }
             SettingsSection(
                 title = "Diagnostic log",
                 footer = "Titles, links, keys and account details are scrubbed from every line before it is " +
@@ -104,17 +133,18 @@ fun DiagnosticsSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier)
 }
 
 @Composable
-private fun DiagnosticsActionRow(label: String, detail: String, enabled: Boolean, onClick: () -> Unit) {
+private fun DiagnosticsActionRow(label: String, detail: String, enabled: Boolean, onClick: () -> Unit,
+                                 icon: ImageVector = VortXIcons.download, modifier: Modifier = Modifier) {
     val colors = VortXTheme.colors
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = VortXTheme.spacing.sm, vertical = VortXTheme.spacing.xs),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(VortXIcons.download, contentDescription = null, tint = if (enabled) colors.accent else colors.textTertiary)
+        Icon(icon, contentDescription = null, tint = if (enabled) colors.accent else colors.textTertiary)
         Column(modifier = Modifier.fillMaxWidth()) {
             Text(
                 label,

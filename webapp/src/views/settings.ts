@@ -8,6 +8,7 @@ import { badgeStyleControls, badgeColours, blockHeldActivation, markControls, wi
 import { themeControls, wireThemeControls } from "./themeControls";
 import { hiddenPicksPanel, wireHiddenPicks } from "./hiddenPicks";
 import { historyPanel, wireHistoryPanel } from "./historyPanel";
+import { serviceHealthControls, wireServiceHealth } from "./serviceHealth";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
 import { previewEditor } from "../lib/hostedPreview";
@@ -75,6 +76,7 @@ import { connectedControllerFamily } from "../lib/controllerInput";
 import { markFocus, restoreFocus } from "../lib/focusKeep";
 import { isDesktop } from "../lib/desktop";
 import { wirePlayerEditors } from "../lib/playerActions";
+import { wireShortcutEditor } from "./playbackShortcuts";
 import { wireSettingsSearch } from "./settingsSearch";
 import { copyButton, copyPanel, wireProfileCopy } from "./profileCopy";
 import type { Addon } from "../lib/types";
@@ -180,6 +182,7 @@ let closeHiddenPicks: (() => void) | undefined;
 let playbackCheck: ReturnType<typeof wirePlaybackCheck>;
 let closeHistory: (() => void) | undefined;
 let closeProfileCopy: (() => void) | undefined;
+let closeServiceHealth: (() => void) | undefined;
 let installed: Addon[] = [];
 
 if (typeof window !== "undefined") {
@@ -232,6 +235,8 @@ export function disposeSettingsHistory(): void {
   refreshSettingsSearch = undefined;
   closeAdvisorySettings?.();
   closeAdvisorySettings = advisoryEditor = undefined;
+  closeServiceHealth?.();
+  closeServiceHealth = undefined;
   closeProfileCopy?.();
   closeProfileCopy = undefined;
   installed = [];
@@ -308,6 +313,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
         sample(style), captionRows(captions, row))}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${offlineSection()}
+      ${unavailable || active.kids ? "" : group("service-health", "Service health", serviceHealthControls)}
       ${unavailable || active.kids ? "" : group("hidden-titles", "Not interested", hiddenPicksPanel(),
         "Hidden titles stay out of Top Picks and More Like This for this profile on this device. Restore any of your last 100 choices here.")}
       ${unavailable || active.kids ? "" : group("history", "Watch history", historyPanel(),
@@ -328,10 +334,14 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   const actionViewer = unavailable || active.kids ? null : viewerLocal("player-actions");
   wirePlayerEditors(target, isDesktop(), () => !!actionViewer && actionViewer.id === active.id &&
     actionViewer.binding === active.nativeBinding && actionViewer.current());
+  const shortcutViewer = unavailable || active.kids ? null : viewerLocal("playback-shortcuts");
+  wireShortcutEditor(target, shortcutViewer?.id === active.id && shortcutViewer.binding === active.nativeBinding ? shortcutViewer : null,
+    isDesktop(), connectedControllerFamily, s.controllerEnabled);
   wireMarkControls(target, markEditor, look);
   checkTheme = wireThemeControls(target, active);
   closeHiddenPicks = wireHiddenPicks(target, active.id, active.nativeBinding);
   closeHistory = wireHistoryPanel(target, active.id, active.nativeBinding);
+  closeServiceHealth = wireServiceHealth(target, active, accountSyncStatus);
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable, !!active.kids]);
   const layout = unavailable || active.kids ? null : viewerLocal("settings-order");
   refreshSettingsSearch = wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles(),
@@ -607,6 +617,11 @@ function playbackSection(
       '<button type="button" class="chip" data-action="native-player-controls" aria-expanded="false" hidden>Native player</button>',
       "Choose which actions appear on the player and move the rest to More.") +
     '<div class="pa-editor" data-player-editor hidden></div>' +
+    row("Playback shortcuts",
+      '<button type="button" class="chip" data-action="playback-shortcuts" aria-label="Customize playback shortcuts" aria-controls="playback-shortcuts" aria-expanded="false">Customize</button>' +
+      '<button type="button" class="chip" data-action="native-shortcuts" aria-label="Native player shortcuts" aria-controls="playback-shortcuts" aria-expanded="false" hidden>Native player</button>',
+      protect ? "Unavailable for this profile." : "Choose what a short or long press does during playback.") +
+    '<div id="playback-shortcuts" class="pa-editor" role="group" aria-label="Playback shortcuts" hidden></div>' +
     row("Device playback check",
       '<button type="button" class="chip" data-action="playback-check" aria-expanded="false" aria-controls="playback-check">Run check</button>',
       "Review display and format hints. Choose or undo local player changes. No downloads or reports.") +

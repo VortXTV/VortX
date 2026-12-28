@@ -243,3 +243,37 @@ test("the app starts the controller glue and loads its focus ring styles", () =>
   const css = readFileSync(new URL("../styles/controller.css", import.meta.url), "utf8");
   assert.match(css, /\.controller-focus a:focus,[\s\S]*outline: 3px solid var\(--accent-bright\)/);
 });
+
+test("mounted controller shortcuts cannot follow a release through Back, replacement, blur or a missing button", async t => {
+  const { bindControllerShortcuts } = await import("./gamepad.ts");
+  const target = {}, p = pad();
+  const detach = bindControllerShortcuts(target, key => key === "x"
+    ? { short: "playPause", long: "seekForward", current: () => true } : undefined);
+  t.after(() => {
+    detach(); state.open = false; state.enabled = false;
+    state.listeners.forEach(fn => fn()); runFrames();
+  });
+  state.enabled = true;
+  state.open = true;
+  state.surface = target;
+  state.events = [];
+  state.calls = [];
+  pads = [p];
+  state.listeners.forEach(fn => fn()); runFrames();
+  tap(p, 2, true); runFrames();
+  tap(p, 2, false); runFrames();
+  assert.deepEqual(state.events.map(e => e.action), ["playPause"]);
+  tap(p, 2, true); runFrames();
+  tap(p, 1, true); tap(p, 2, false); runFrames();
+  assert.deepEqual(state.calls, ["back"]);
+  tap(p, 1, false); runFrames();
+  for (const mode of ["replacement", "blur", "missing"]) {
+    tap(p, 2, true); runFrames();
+    if (mode === "replacement") { state.surface = {}; runFrames(); state.surface = target; }
+    if (mode === "blur") { fire("blur"); fire("focus"); }
+    if (mode === "missing") p.buttons[2] = undefined;
+    runFrames(45);
+    tap(p, 2, false); runFrames();
+    assert.equal(state.events.length, 1, mode);
+  }
+});

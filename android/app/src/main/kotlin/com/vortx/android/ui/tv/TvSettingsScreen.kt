@@ -105,6 +105,8 @@ import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.MatchFrameRateSetting
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
+import com.vortx.android.player.PlaybackKeyEditor
+import com.vortx.android.player.PlayerInputSettings
 import com.vortx.android.player.PlayerControlEditor
 import com.vortx.android.player.rememberPlayerControlStore
 import com.vortx.android.player.PerformanceMode
@@ -120,6 +122,8 @@ import com.vortx.android.player.SubtitleStyle
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.stats.WatchStatsScreen
+import com.vortx.android.stats.rememberWatchStatsViewer
 import com.vortx.android.tv.TopShelfSettings
 import com.vortx.android.ui.settings.SettingsMenu
 import com.vortx.android.ui.settings.SettingsOrderControls
@@ -177,6 +181,9 @@ fun TvSettingsScreen(
     val debridServicesFocus = remember { FocusRequester() }
     val addonsFocus = remember { FocusRequester() }
     val profilesFocus = remember { FocusRequester() }
+    val statsFocus = remember { FocusRequester() }
+    var restoreStatsFocus by remember { mutableStateOf(false) }
+    var statsEntry by remember { mutableStateOf<(() -> Boolean)?>(null) }
     val importedFocus = remember { FocusRequester() }
     LaunchedEffect(importedReturnSignal) {
         if (importedReturnSignal > 0) {
@@ -453,6 +460,15 @@ fun TvSettingsScreen(
         return
     }
 
+    if (route == TvSettingsRoute.WATCH_STATS) {
+        TvAmbientBlocker()
+        WatchStatsScreen(
+            onBack = { statsEntry = null; route = TvSettingsRoute.ROOT; restoreStatsFocus = true },
+            modifier = modifier, tv = true, entryCurrent = statsEntry ?: { false },
+        )
+        return
+    }
+
     if (route == TvSettingsRoute.WATCH_HISTORY) {
         BackHandler { route = TvSettingsRoute.ROOT }
         WatchHistoryTransferScreen(repo, modifier)
@@ -544,6 +560,12 @@ fun TvSettingsScreen(
     val controlStore = rememberPlayerControlStore(captions.viewer)
     var editingControls by remember(controlStore) { mutableStateOf(false) }
     if (editingControls) PlayerControlEditor(tv = true, store = controlStore) { editingControls = false }
+    var editingKeys by remember(controlStore) { mutableStateOf(false) }
+    if (editingKeys) PlaybackKeyEditor(true, controlStore, PlayerInputSettings.controllerEnabled(appContext)) {
+        editingKeys = false
+    }
+    val keyEditorLabel = stringResource(R.string.playback_keys_title)
+    val keySearchTerms = stringResource(R.string.playback_keys_search)
     val controlEditorLabel = stringResource(R.string.player_controls_edit)
     val controlSearchTerms = stringResource(R.string.player_controls_search)
     val autoRetryLabel = stringResource(R.string.player_auto_retry)
@@ -773,7 +795,7 @@ fun TvSettingsScreen(
 
             section(SettingsSlot.PLAYBACK, stringResource(R.string.settings_order_playback), show(
                     "playback", "player", checkTitle, "still watching", "seek", "volume", "default volume",
-                    controlEditorLabel, controlSearchTerms, "customize player controls", "reorder player controls",
+                    keyEditorLabel, keySearchTerms, controlEditorLabel, controlSearchTerms, "customize player controls", "reorder player controls",
                     autoRetryLabel, "auto retry", "auto-retry", "automatic retry", "failed stream",
                     "gamepad", "game controller", "skip forward", "skip back", "chapter",
                     "audio description", "hearing", "sdh", "forced", "track priorities", "subtitle language",
@@ -790,6 +812,11 @@ fun TvSettingsScreen(
                         label = controlEditorLabel,
                         detail = stringResource(R.string.player_controls_detail),
                         onClick = { editingControls = true },
+                    )
+                    if (controlStore.editable) TvSettingsNavigationRow(
+                        label = keyEditorLabel,
+                        detail = stringResource(R.string.playback_keys_detail),
+                        onClick = { editingKeys = true },
                     )
                     TvToggleRow(
                         label = autoRetryLabel,
@@ -1078,6 +1105,22 @@ fun TvSettingsScreen(
                 }
             }
 
+            rememberWatchStatsViewer()?.let { viewer ->
+                val detail = stringResource(R.string.stats_entry)
+                section(SettingsSlot.STATS, stringResource(R.string.settings_order_stats),
+                    show(detail, "watch stats", "history", "calendar", "year", "episode")) { title ->
+                    TvSettingsSection(title) {
+                        TvSettingsNavigationRow(label = stringResource(R.string.stats_open), detail = detail,
+                            focusRequester = statsFocus, onClick = {
+                                if (viewer.current()) {
+                                    statsEntry = viewer.current
+                                    route = TvSettingsRoute.WATCH_STATS
+                                }
+                            })
+                    }
+                }
+            }
+
             section(SettingsSlot.HISTORY, stringResource(R.string.settings_order_history), show("watch history", "export", "import", "csv", "json", "progress")) { title ->
                 TvSettingsSection(title) {
                     TvSettingsNavigationRow(
@@ -1140,6 +1183,19 @@ fun TvSettingsScreen(
                 item(key = section.slot.id) { section.body(section.title) }
             }
             if (trimmedQuery.isEmpty()) item { TvSettingsFootnote() }
+        }
+        LaunchedEffect(restoreStatsFocus) {
+            if (restoreStatsFocus) {
+                val position = visible.indexOfFirst { it.slot == SettingsSlot.STATS }
+                if (position >= 0) {
+                    settingsListState.scrollToItem(position + 3)
+                    for (attempt in 1..3) {
+                        withFrameNanos { }
+                        if (runCatching { statsFocus.requestFocus() }.getOrDefault(false)) break
+                    }
+                }
+                restoreStatsFocus = false
+            }
         }
         LaunchedEffect(restoreProfilesFocus) {
             if (restoreProfilesFocus) {
@@ -1208,6 +1264,7 @@ internal enum class TvSettingsRoute {
     SOURCES,
     USENET_SERVERS,
     NZB_INDEXERS,
+    WATCH_STATS,
     WATCH_HISTORY,
     BACKUP,
     DIAGNOSTICS;

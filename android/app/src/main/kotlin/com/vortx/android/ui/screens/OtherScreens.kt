@@ -84,6 +84,7 @@ import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.model.MetaItem
 import com.vortx.android.player.AudioOutputMode
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.stats.rememberWatchStatsViewer
 import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomLibraryPickHeader
@@ -826,7 +827,10 @@ fun SettingsScreen(
             stringResource(R.string.xperience_settings_detail), it)
     }
     row(SettingsSlot.BACKUP, VortXIcons.download, stringResource(R.string.settings_order_backup), "Settings to a file", onBackupClick)
-    row(SettingsSlot.STATS, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_stats), "Your year in review", onWatchStatsClick)
+    rememberWatchStatsViewer()?.let { viewer ->
+        row(SettingsSlot.STATS, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_stats),
+            stringResource(R.string.stats_entry), { if (viewer.current()) onWatchStatsClick() })
+    }
     onDiagnosticsClick?.let {
         row(SettingsSlot.DIAGNOSTICS, VortXIcons.download, stringResource(R.string.settings_order_diagnostics),
             if (DiagnosticsLog.probeEnabled) "Logging on" else "Logging off", it)

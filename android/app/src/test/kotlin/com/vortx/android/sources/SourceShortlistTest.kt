@@ -278,12 +278,12 @@ class SourceShortlistTest {
 
     @Test fun directLeafCanVetoButNeverSupplyFormatOrCacheEvidence() {
         val tier = hd.copy(codec = "HEVC", range = "HDR10")
-        for (tag in listOf("AV1.SDR", "AV1", "H.264", "HEVC.SDR", "CAM", "WORKPRINT")) {
+        for (tag in listOf("AV1.SDR", "AV1", "H.264", "HEVC.SDR", "CAM", "WORKPRINT", "SAMPLE", "Trailer", "Extras", "Bonus")) {
             val file = "Movie.1080p.$tag.mkv"
             assertTrue(tag, index(direct.copy(filename = file)).rows.isEmpty())
             assertTrue(tag, index(direct.copy(url = "https://example.invalid/$file")).rows.isEmpty())
         }
-        val url = "https://example.invalid/AV1.SDR/Movie.1080p.x265.HDR10.cached.mkv"
+        val url = "https://example.invalid/AV1.SDR/Sample/Movie.1080p.x265.HDR10.cached.mkv"
         assertTrue(tier.accepts(index(direct.copy(url = url)).rows.single()))
         val bare = index(direct.copy(title = "Movie 1080p English", url = url)).rows.single()
         assertNull(bare.codec)

@@ -1,4 +1,5 @@
 import { hasArchive, displayStream } from "./archiveSource";
+import { AddonHttpError, healthGeneration, measureService } from "./serviceHealth";
 import { castEvidence } from "./castMatches";
 import { familySource, recommendationFacts, recommendationIndex } from "./familyPicker";
 import type {
@@ -63,7 +64,7 @@ interface ResourceRead {
   signal?: AbortSignal;
 }
 
-async function resourceJson<T>(url: string, current: () => boolean, read?: ResourceRead, until?: number): Promise<T> {
+async function resourceJson<T>(url: string, current: () => boolean, read?: ResourceRead, until?: number, generation?: symbol): Promise<T> {
   if (read?.signal?.aborted) throw new ProviderError("Request cancelled");
   const controller = new AbortController();
   // A resumed promise can run ahead of its overdue timer on a busy browser event loop.
@@ -72,10 +73,16 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
   const expired = () => controller.signal.aborted || performance.now() >= deadline;
   // A slot can be granted before an overdue timer runs. Only fetch dispatch spends provider time.
   let dispatched = false;
+  const health = measureService("addons", generation);
+  let responseStatus: number | undefined;
+  let cancelled = false;
   const timeoutIssue = () => new ProviderError(dispatched
     ? "Request timed out" : "VortX was busy. Try again to send this request.");
   const check = () => {
-    if (!current()) throw new ProviderError("Request cancelled");
+    if (!current()) {
+      cancelled = true;
+      throw new ProviderError("Request cancelled");
+    }
     if (expired()) throw timeoutIssue();
   };
   const abort = () => controller.abort();
@@ -100,12 +107,14 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
     admitted = true;
     check();
     dispatched = true;
+    health?.dispatched();
     const response = await fetch(url, {
       signal: controller.signal, headers: { Accept: "application/json" },
       cache: read?.privateCatalog ? "no-store" : read?.refind ? "reload" : "default",
       ...(read?.privateCatalog ? { redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" } as const : {}),
     });
     check();
+    responseStatus = response.status;
     if (read?.privateCatalog && response.redirected) throw new ProviderError("Unexpected catalogue redirect");
     if (!response.ok) throw new ProviderError(`HTTP ${response.status}`);
     if (response.status === 206 || response.headers.has("content-range")) throw new ProviderError("Incomplete response");
@@ -120,9 +129,14 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
       throw new ProviderError("Invalid response");
     }
     if (expired()) throw timeoutIssue();
+    health?.finish(response.status);
     return result;
   } catch (error) {
     const timeout = expired();
+    if (dispatched && !cancelled && !read?.signal?.aborted) {
+      health?.finish(timeout ? "timeout" : responseStatus === undefined ? "unanswered" :
+        responseStatus >= 200 && responseStatus < 300 ? "invalid" : responseStatus, current);
+    }
     controller.abort();
     if (timeout) throw timeoutIssue();
     throw error;
@@ -149,18 +163,34 @@ function addonBaseDir(transportUrl: string): string {
 }
 
 /** A bounded fetch + JSON parse. Throws on non-2xx or timeout so callers can fall back per add-on. */
-async function fetchJson<T>(url: string, controller = new AbortController(),
+async function fetchJson<T>(url: string, generation?: symbol, controller = new AbortController(),
   read: (text: string) => T = JSON.parse,
-  options?: Pick<RequestInit, "redirect" | "credentials" | "referrerPolicy">): Promise<T> {
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  options?: Pick<RequestInit, "redirect" | "credentials" | "referrerPolicy">,
+  reportable?: () => boolean): Promise<T> {
+  const health = measureService("addons", generation);
+  let timedOut = false;
+  let responseStatus: number | undefined;
+  const timer = setTimeout(() => {
+    if (controller.signal.aborted) return;
+    timedOut = true;
+    // Aborting releases the shared request's waiters synchronously.
+    health?.finish("timeout", reportable);
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
   try {
     const res = await fetch(url, { ...options, signal: controller.signal, headers: { Accept: "application/json" } });
-    if (!res.ok) {
-      throw new Error(`Add-on request failed (${res.status})`);
-    }
+    responseStatus = res.status;
+    if (!res.ok) throw new AddonHttpError(res.status);
     const text = await readProviderText(res, controller.signal);
-    try { return read(text); }
-    catch { throw new Error("Invalid add-on response"); }
+    try {
+      const result = read(text);
+      if (!controller.signal.aborted) health?.finish(res.status, reportable);
+      return result;
+    } catch { throw new Error("Invalid add-on response"); }
+  } catch (error) {
+    if (!timedOut && !controller.signal.aborted) health?.finish(responseStatus === undefined ? "unanswered" :
+      responseStatus >= 200 && responseStatus < 300 ? "invalid" : responseStatus, reportable);
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -674,31 +704,31 @@ interface DetailRequest extends MetadataRead {
 interface MetadataFlight {
   owner?: (transport: string) => boolean;
   controller: AbortController;
-  waiting: Set<(text: string | null) => void>;
+  waiting: Map<(text: string | null) => void, () => boolean>;
 }
 const metadataFlights = new Map<string, MetadataFlight>();
 
-function startMetadata(key: string, url: string, owner: MetadataRead["owner"]): MetadataFlight {
+function startMetadata(key: string, url: string, owner: MetadataRead["owner"], generation: symbol): MetadataFlight {
   const controller = new AbortController();
-  const flight: MetadataFlight = { controller, owner, waiting: new Set() };
+  const flight: MetadataFlight = { controller, owner, waiting: new Map() };
   if (owner) metadataFlights.set(key, flight);
   const finish = (body: string | null) => {
     if (metadataFlights.get(key) === flight) metadataFlights.delete(key);
-    for (const resolve of flight.waiting) resolve(body);
+    for (const resolve of flight.waiting.keys()) resolve(body);
     flight.waiting.clear();
   };
   // Retire waiters even when a transport ignores abort. Their grant decides whether to fall back.
   controller.signal.addEventListener("abort", () => finish(null), { once: true });
-  void fetchJson<string>(url, controller, text => text, {
+  void fetchJson<string>(url, generation, controller, text => text, {
     redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
-  }).then(finish, () => finish(null));
+  }, () => [...flight.waiting.values()].some(active => active())).then(finish, () => finish(null));
   return flight;
 }
 
 /** Only the pending response text is shared. Each consumer parses its own tree, validates the
  *  title and walks its own remaining providers. No response, failure or address is persisted. */
-async function readMetadata(addon: Addon, url: string, type: string, id: string, request?: DetailRequest) {
-  if (!request) return fetchJson<MetaResponse>(url);
+async function readMetadata(addon: Addon, url: string, type: string, id: string, generation: symbol, request?: DetailRequest) {
+  if (!request) return fetchJson<MetaResponse>(url, generation);
   const { transportUrl, manifest } = addon;
   const key = JSON.stringify([transportUrl, manifest.id, manifest.version, type, id, globalThis.navigator?.languages]);
   const pending = request.owner && metadataFlights.get(key);
@@ -707,9 +737,9 @@ async function readMetadata(addon: Addon, url: string, type: string, id: string,
   // can supply it instead. Never queue speculative work behind foreground readers.
   if (request.focused && (!pending || pending.controller.signal.aborted)) {
     if (!availableReaders || transportUrl !== CINEMETA_URL || !request.owner?.(transportUrl)) return null;
-    return resourceJson<MetaResponse>(url, request.current, { signal: request.signal, privateCatalog: true, focusedTitle: true });
+    return resourceJson<MetaResponse>(url, request.current, { signal: request.signal, privateCatalog: true, focusedTitle: true }, undefined, generation);
   }
-  const flight = pending && !pending.controller.signal.aborted ? pending : startMetadata(key, url, request.owner);
+  const flight = pending && !pending.controller.signal.aborted ? pending : startMetadata(key, url, request.owner, generation);
   const { signal } = request;
   const text = await new Promise<string | null>(resolve => {
     function done(value: string | null) {
@@ -724,7 +754,7 @@ async function readMetadata(addon: Addon, url: string, type: string, id: string,
         flight.controller.abort();
       }
     }
-    flight.waiting.add(done);
+    flight.waiting.set(done, () => request.current() && (!request.owner || request.owner(transportUrl)));
     if (signal?.aborted) cancel();
     else signal?.addEventListener("abort", cancel, { once: true });
   });
@@ -806,6 +836,7 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
     seen.add(base);
     return true;
   });
+  const generation = healthGeneration("addons");
   for (const [index, addon] of candidates.entries()) {
     const transport = addon.transportUrl;
     const current = () => !detail || (!detail.signal?.aborted && detail.current() &&
@@ -814,7 +845,7 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
     const base = addonBaseDir(transport);
     try {
       const url = `${base}/meta/${encodeURIComponent(type)}/${encodeId(id)}.json`;
-      const data = await readMetadata(addon, url, type, id, detail);
+      const data = await readMetadata(addon, url, type, id, generation, detail);
       if (!current()) return null;
       if (!data?.meta) continue;
       if (!detail) return data.meta;
@@ -878,6 +909,7 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
     seen.add(addon.transportUrl);
     candidates.push({ addon, requestID });
   }
+  const generation = healthGeneration("addons");
   let pending = candidates.length;
   const read = async ({ addon, requestID }: typeof candidates[number]): Promise<StreamGroup | null> => {
     const { transportUrl, manifest: { name: addonName } } = addon;
@@ -888,12 +920,12 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
     try {
       const url = (video: string) => `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(video)}.json`;
       const deadline = requestID === id ? undefined : performance.now() + REQUEST_TIMEOUT_MS;
-      let data = await resourceJson<StreamResponse>(url(requestID), active, listing, deadline);
+      let data = await resourceJson<StreamResponse>(url(requestID), active, listing, deadline, generation);
       // Some installations advertise both IDs but only populate the catalog one.
       if (requestID !== id && Array.isArray(data?.streams) && !data.streams.length && active() &&
           supportsResource(addon, "stream", type, id)) {
         recovering = true;
-        data = await resourceJson<StreamResponse>(url(id), active, listing, deadline);
+        data = await resourceJson<StreamResponse>(url(id), active, listing, deadline, generation);
       }
       if (!Array.isArray(data?.streams)) throw new ProviderError("Invalid response");
       const streams = data.streams.map(displayStream).filter(isStreamRow);

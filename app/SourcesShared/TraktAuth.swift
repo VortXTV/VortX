@@ -590,6 +590,32 @@ actor TraktAuth {
     /// True only when a complete token set and its session identity are stored.
     var isSignedIn: Bool { sessionID != nil }
 
+    /// Passive, actor-isolated status for Settings. Failure and a pending publication are
+    /// distinct from a confirmed missing credential. Trakt can refresh an aged access token, so its date alone cannot prove expiry.
+    var serviceHealthStatus: (present: Bool, expiresAt: Date?)? {
+        let capture = ownerCapture()
+        guard pendingCredentialBoundaries == 0 else { return nil }
+        let result = readCredentialTuple(ownerNamespace: capture.namespace)
+        guard CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+        switch result {
+        case .failure: return nil
+        case .none:
+            guard CredentialPublicationOutbox.permitsPassiveRead(
+                account: TraktTokenSlots.publication(capture.namespace), read: credentials.certifiedRead),
+                CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+            return (false, nil)
+        case .authority(let active):
+            guard active.values.count == 4, !active.values[0].isEmpty,
+                  !active.values[1].isEmpty, Int(active.values[2]) != nil,
+                  let session = active.values.last, !session.isEmpty,
+                  CredentialPublicationOutbox.permitsPassiveRead(
+                    account: TraktTokenSlots.publication(capture.namespace),
+                    sessionID: session, read: credentials.certifiedRead),
+                  CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+            return (true, nil)
+        }
+    }
+
     /// Drop all stored Trakt credentials after any already-authorized provider write finishes.
     @discardableResult
     func signOut() async -> Bool {

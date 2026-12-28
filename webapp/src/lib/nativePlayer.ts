@@ -4,6 +4,7 @@ import type { PlayerBrowse } from "./playerBrowse";
 import { showPostPlay } from "./postPlayView";
 import { mountPlayerBrowser } from "./playerBrowseView";
 import { mountActionBar, playerPanelBack } from "./playerActions";
+import { mountShortcuts } from "./playbackShortcuts";
 import { playbackChoices } from "./playbackChoices";
 import { viewerLocal } from "./viewerLocal";
 import { infoKey, openInfo } from "./playbackInfo";
@@ -93,6 +94,7 @@ let statusTimer: ReturnType<typeof setInterval> | null = null;
 let keyHandler: ((event: KeyboardEvent) => void) | null = null;
 let offKeySeek: (() => void) | null = null;
 let wiredHost: HTMLElement | null = null;
+let shortcutLauncher: (() => HTMLElement | null) | undefined;
 let gamepadHandler: ((event: ControllerInputEvent) => boolean) | null = null;
 let browser: ReturnType<typeof mountPlayerBrowser> | undefined;
 let postPlay: ReturnType<typeof showPostPlay>;
@@ -352,6 +354,7 @@ function teardown(keepProblem = false): void {
   browser?.dispose();
   browser = undefined;
   gamepadHandler = null;
+  shortcutLauncher = undefined;
   stopMonitoring();
   removeKeyHandler();
   if (clockTimer !== null) clearInterval(clockTimer);
@@ -386,6 +389,7 @@ export function releaseNative(): void {
 
 /** Close the native session and hide the overlay. */
 export async function closeNative(): Promise<void> {
+  const launcher = shortcutLauncher?.();
   ++session;
   teardown();
   // The shared host can belong to a web player as soon as stop is queued.
@@ -394,6 +398,9 @@ export async function closeNative(): Promise<void> {
     host.innerHTML = "";
     host.classList.add("hidden");
     host.setAttribute("aria-hidden", "true");
+  }
+  if (launcher?.isConnected && !launcher.closest("[hidden], .hidden, [disabled], [inert], [aria-hidden=true]")) {
+    launcher.focus({ preventScroll: true });
   }
   await stopTorrent();
 }
@@ -408,7 +415,7 @@ async function togglePause(host: HTMLElement, current: () => boolean): Promise<v
   const button = host.querySelector<HTMLButtonElement>('[data-native-action="pause"]');
   if (button) {
     button.textContent = paused ? "Play" : "Pause";
-    button.setAttribute("aria-label", `${paused ? "Play" : "Pause"} (Space/K)`);
+    button.setAttribute("aria-label", (paused ? "Play" : "Pause") + (button.getAttribute("data-shortcut-hint") ?? " (Space/K)"));
   }
   revealChrome(host); // paused, the overlay stays; playing again, the wait before it hides starts again
 }
@@ -441,7 +448,7 @@ function wireBackOnly(host: HTMLElement, ownsPlayback?: () => boolean): void {
 }
 
 function wireControls(host: HTMLElement, mounted: () => boolean, current: () => boolean,
-  seekBy: (seconds: number) => void, showInfo: (from?: HTMLElement) => void, onNextEpisode?: () => void): void {
+  seekBy: (seconds: number) => void, showInfo: (from?: HTMLElement) => void, onNextEpisode?: () => void) {
   wiredHost = host;
   host.onclick = (event) => {
     if (!mounted()) return;
@@ -489,12 +496,22 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     cancel();
     if (allowed(event) && !event.defaultPrevented && !editingKey(event) && !modified(event)) seekBy(seconds);
   };
+  const shortcuts = mountShortcuts(host, "native", viewerLocal("playback-shortcuts"),
+    () => mounted() && current() && !pending && !problem?.panel() && !info && !browser?.panel() && !controlsMenu?.active(),
+    action => {
+      if (action === "playPause") void togglePause(host, current);
+      else if (action === "seekBack" || action === "seekForward") seekBy(action === "seekBack" ? -SEEK_STEP_SECONDS : SEEK_STEP_SECONDS);
+      else if (action === "info") showInfo();
+      else if (action === "next") onNextEpisode?.();
+      else if (action === "sources") browser?.open("sources", true);
+    });
   document.addEventListener("keyup", release);
   document.addEventListener("focusin", cancel);
   document.addEventListener("visibilitychange", cancel);
   globalThis.addEventListener?.("blur", cancel);
   globalThis.addEventListener?.("pagehide", cancel);
   offKeySeek = () => {
+    shortcuts?.dispose();
     cancel();
     document.removeEventListener("keyup", release);
     document.removeEventListener("focusin", cancel);
@@ -527,6 +544,11 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     const isEscape = event.key === "Escape" || event.code === "Escape";
     revealChrome(host);
     if (modified(event)) return;
+    let shortcut: string | undefined;
+    if (shortcuts && !isEscape && allowed(event) && !infoKey(event)) {
+      shortcut = keyboardShortcutKey(event);
+      if (shortcuts.key(event, shortcut)) return;
+    }
     if (infoKey(event) || (event.key.toLowerCase() === "i" || event.code === "KeyI") && allowed(event)) {
       if (!event.repeat) showInfo();
       event.preventDefault();
@@ -534,7 +556,7 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
       return;
     }
     if (!isEscape && !allowed(event)) return;
-    const shortcut = keyboardShortcutKey(event);
+    shortcut ??= keyboardShortcutKey(event);
     if (event.repeat && discrete.has(shortcut)) return;
     let handled = true;
     switch (shortcut) {
@@ -570,6 +592,7 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
   // Capture prevents the app-level Escape listener from closing the player a second time. Returning early
   // for focused native controls still lets their own browser activation and keyboard behavior proceed.
   document.addEventListener("keydown", keyHandler, true);
+  return shortcuts;
 }
 
 /** Play a torrent stream in native mpv inside the desktop shell. */
@@ -674,7 +697,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     });
     refresh?.();
   };
-  wireControls(host, ownsControls, canControl, seekBy, showInfo, options.onNextEpisode ? advance : undefined);
+  const shortcuts = wireControls(host, ownsControls, canControl, seekBy, showInfo, options.onNextEpisode ? advance : undefined);
   if (!("privatePlayback" in options && options.privatePlayback)) {
     problem = mountPlaybackProblem(host, {
       desktop: () => ({
@@ -769,6 +792,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   revealChrome(host);
 
   if (options.canControl) gamepadHandler = ({ action, repeat, multiplier }) => {
+    shortcuts?.cancel();
     if (!canControl() || document.hidden || (isTypingTarget(document.activeElement) &&
         !document.activeElement?.matches("input[data-scene]") && !browser?.panel()?.contains(document.activeElement))) return false;
     if (seasonFiles?.dialog()?.gamepad({ action, repeat })) return true;
@@ -810,6 +834,19 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     revealChrome(host);
     return true;
   };
+
+  if (gamepadHandler) shortcuts?.bindPad(gamepadHandler);
+  // A keyboard launch can leave the button behind the overlay focused. Do not steal focus if
+  // the viewer moved it while the native file was starting, or if an editor or dialog owns it.
+  if (shortcuts && launcher instanceof HTMLElement && document.activeElement === launcher &&
+      !host.contains(launcher) && launcher.matches("button, a, [role=button]") && shortcuts.canFocus()) {
+    const transport = host.querySelector<HTMLElement>(".native-transport")!;
+    transport.tabIndex = -1;
+    transport.setAttribute("role", "group");
+    transport.setAttribute("aria-label", "Playback controls");
+    shortcutLauncher = () => host.contains(document.activeElement) && shortcuts.canFocus() ? launcher : null;
+    transport.focus({ preventScroll: true });
+  }
 
   const ownsMonitor = () => {
     if (retired || mine !== session) return false;

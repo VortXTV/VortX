@@ -1270,6 +1270,7 @@ struct TVPlayerView: View {
     @State private var torrentWarmupsUsed = 0           // bounded warm-up rounds before the error overlay
     @State private var playSpeed = 1.0                  // mpv playback speed (sticky for the session)
     private let playbackSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    @State private var shortcutHelpIndex = 0
     @State private var showStats = false                // live playback info overlay
     /// The game controller buttons the focus engine leaves free (Start, the triggers, the shoulders, X, Y and
     /// Select), started and stopped with the player. Nothing arrives while the controller switch is off.
@@ -1429,6 +1430,8 @@ struct TVPlayerView: View {
                 onPress: { handleRemotePress($0) },
                 onRecommendationSelect: handleRecommendationSelect,
                 onKeyboardAction: handlePlayerKeyboardAction,
+                shortcutLoad: shortcutLoad, remoteShortcutsAvailable: remoteShortcutsAvailable,
+                shortcutBinding: shortcutBinding,
                 onSwipe: { if !showWatchParty && !showPlaybackProblem && !playerEditorPresented { noteInteraction(); if !stillWatching && !showStreamQR && !loadFailed { showControls() } } },
                 accessibilityItems: remoteAccessibilityItems,
                 accessibilityFocusedID: remoteAccessibilityFocusedID,
@@ -3727,6 +3730,48 @@ struct TVPlayerView: View {
     }
 
     // MARK: - Remote handling (all input arrives here from the UIKit catcher)
+
+    private var shortcutLoad: PlayerLoadToken? {
+        guard privatePlayback == nil, watchPartyScenePhase == .active, !leftPlayback, !showWatchParty, !showPlaybackProblem, !showStats,
+              acceptsPlayerCommand(), timingLinePicker == nil, subtitleTiming.earTool == nil,
+              infuseCaptionRequest == nil, subtitleAlignmentPresentation == nil, engineSurfaceTransfer == nil,
+              upNextRemaining == nil, !isCreditsUpNext, !UIAccessibility.isVoiceOverRunning,
+              !UIAccessibility.isSwitchControlRunning, TVPlaybackIdleTimer.lease.owns(playbackIdleTimerOwner)
+        else { return nil }
+        return coordinator.player?.activeLoadToken
+    }
+
+    private var remoteShortcutsAvailable: Bool {
+        guard controlsHidden else { return false }
+        if let segment = skipPillSegment, autoSkipRemaining(for: segment) != nil { return false }
+        return true
+    }
+
+    private func shortcutBinding(_ key: PlayerShortcutKey) -> PlayerShortcutBinding? {
+        guard !key.remote || remoteShortcutsAvailable, let load = shortcutLoad, let visit = PlayerShortcutVisit.current,
+              let pair = visit.load().overrides[key], playbackMutationTarget.stillOwnsCurrentContext(core: core)
+        else { return nil }
+        // A pad's Menu can arrive a second time as a Play/Pause press. Admit the physical down
+        // before arming its timer, at the same point as the uncustomized remote route.
+        if key == .remotePlayPause,
+           !controllerEcho.admitsRemotePress(.playPause, controllerEnabled: gameController.isEnabled,
+                                              padMenuButtonDown: PlayerControllerPad.menuButtonDown(),
+                                              now: ProcessInfo.processInfo.systemUptime) {
+            return PlayerShortcutBinding(pair: .init(short: nil, long: nil)) { _, _ in }
+        }
+        return PlayerShortcutBinding(pair: pair) { action, repeating in
+            guard shortcutLoad == load, !key.remote || remoteShortcutsAvailable,
+                  PlayerShortcutVisit.current == visit, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+                  visit.load().overrides[key] == pair else { return }
+            if key.remote, action == .seekBackward || action == .seekForward {
+                guard isSeekable, !isCurrentLiveStream, duration.isFinite, duration > 0 else { return }
+                noteInteraction()
+                hiddenSeek(action == .seekBackward ? -seekStepSeconds : seekStepSeconds)
+            } else {
+                _ = handlePlayerKeyboardAction(action, isRepeat: repeating)
+            }
+        }
+    }
 
     private func handlePlayerKeyboardAction(_ action: PlayerKeyboardAction, isRepeat: Bool) -> Bool {
         guard !leftPlayback, !showWatchParty, !showPlaybackProblem, !playerEditorPresented else { return false }
@@ -6080,11 +6125,28 @@ struct TVPlayerView: View {
             rows.append(OptionRow(label: "Sleep", isHeader: true))
             rows.append(sleepControlRow)
         }
-        rows.append(OptionRow(label: String(localized: "Keyboard shortcuts"), isHeader: true))
-        rows.append(OptionRow(label: String(localized: "Space or K: play/pause · J/L: seek · C: subtitles"), isHeader: true))
-        rows.append(OptionRow(label: String(localized: "P/N: previous/next episode · S: skip · Esc: back"), isHeader: true))
-        rows.append(OptionRow(label: String(localized: "A: audio menu · T: subtitle menu · I: playback info"), isHeader: true))
-        rows.append(OptionRow(label: String(localized: "V: cycle aspect ratio · [ / ]: playback speed"), isHeader: true))
+        if privatePlayback == nil, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+           let layout = PlayerShortcutVisit.current?.load(), !layout.overrides.isEmpty {
+            rows.append(OptionRow(label: PlayerShortcutHelp.title, isHeader: true))
+            // The remote scrolls only between selectable rows. Keep a long guide reachable
+            // even when there is no other option below the final shortcut.
+            let hints = PlayerShortcutHelp.lines(layout)
+            if !hints.isEmpty {
+                let index = shortcutHelpIndex % hints.count
+                rows.append(OptionRow(label: hints[index], isHeader: true, isStatus: true))
+                rows.append(OptionRow(accessibilityID: "player.shortcut.next",
+                                      label: String(localized: "Show next shortcut"),
+                                      detail: "\(index + 1) / \(hints.count)") {
+                    shortcutHelpIndex = (index + 1) % hints.count
+                })
+            }
+        } else {
+            rows.append(OptionRow(label: String(localized: "Keyboard shortcuts"), isHeader: true))
+            rows.append(OptionRow(label: String(localized: "Space or K: play/pause · J/L: seek · C: subtitles"), isHeader: true))
+            rows.append(OptionRow(label: String(localized: "P/N: previous/next episode · S: skip · Esc: back"), isHeader: true))
+            rows.append(OptionRow(label: String(localized: "A: audio menu · T: subtitle menu · I: playback info"), isHeader: true))
+            rows.append(OptionRow(label: String(localized: "V: cycle aspect ratio · [ / ]: playback speed"), isHeader: true))
+        }
         if shareLink != nil {
             rows.append(OptionRow(label: isTorrentPlayback ? "Magnet link  ·  QR for your phone"
                                                            : "Stream link  ·  QR for your phone") {
@@ -6624,9 +6686,9 @@ struct TVPlayerView: View {
         guard admitsSourcePanelRow(row), let target = sourceTargetMeta else { return }
         let stream = row.stream
         let movieAttempt = movieFiles.begin(stream, movie: !isEpisodePlaybackContext && target.type == "movie", providerBase: row.origin.engineBase)
+        let panelBeforeClaim = panelOwner
         sourceResolutionTask?.cancel()
         sourceResolutionTask = nil
-        let panelBeforeClaim = panelOwner
         sourceSwitchGeneration &+= 1
         panelHistory.claimSelection(from: panelBeforeClaim, to: panelOwner)
         let generation = sourceSwitchGeneration
@@ -18208,6 +18270,9 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
     var onPress: (UIPress.PressType) -> Void
     var onRecommendationSelect: (String, PlayerBrowsePolicy.RecommendationPress.Action) -> Void
     var onKeyboardAction: (PlayerKeyboardAction, Bool) -> Bool
+    var shortcutLoad: PlayerLoadToken?
+    var remoteShortcutsAvailable: Bool
+    var shortcutBinding: (PlayerShortcutKey) -> PlayerShortcutBinding?
     var onSwipe: () -> Void
     var accessibilityItems: [AccessibilityItem]
     var accessibilityFocusedID: String?
@@ -18252,6 +18317,7 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
         vc.onPress = onPress
         vc.onRecommendationSelect = onRecommendationSelect
         vc.onKeyboardAction = onKeyboardAction
+        vc.updateShortcuts(load: shortcutLoad, remote: remoteShortcutsAvailable, resolve: shortcutBinding)
         vc.onSwipe = onSwipe
         vc.onAccessibilityFocus = onAccessibilityFocus
         vc.onAccessibilityActivate = onAccessibilityActivate
@@ -18323,6 +18389,15 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
         var onKeyboardAction: ((PlayerKeyboardAction, Bool) -> Bool)?
         var onSwipe: (() -> Void)?
         private var capturedKeyboardPresses: [UIPress: UIKeyboardHIDUsage] = [:]
+        private let shortcuts = PlayerShortcutInput<UIPress>()
+        private var shortcutLoad: PlayerLoadToken?
+        private var remoteShortcutsAvailable = false
+        private var shortcutBinding: ((PlayerShortcutKey) -> PlayerShortcutBinding?)?
+        private var claimedShortcuts: Set<UIPress> = []
+        // UIKit can transfer a key-up to the system keyboard. Keep only weak ownership of
+        // cancelled sequences so a late release is swallowed without blocking a fresh key-down.
+        private let retiredShortcuts = NSHashTable<UIPress>.weakObjects()
+        private var repeatShortcut: UIPress?
         private var remoteInput = MainThreadHangPolicy.RemoteInput()
         var onAccessibilityFocus: ((String) -> Void)?
         var onAccessibilityActivate: ((String) -> Void)?
@@ -18429,7 +18504,7 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
                 element.decrementAction = item.isAdjustable ? { [weak self] in
                     self?.onAccessibilityAdjust?(item.id, -1)
                 } : nil
-                element.escapeAction = { [weak self] in self?.onAccessibilityEscape?() }
+                element.escapeAction = { [weak self] in self?.cancelShortcuts(); self?.cancelRecommendationPress(); self?.onAccessibilityEscape?() }
                 if item.recommendation {
                     element.accessibilityCustomActions = [
                         UIAccessibilityCustomAction(name: String(localized: "Not interested")) { [weak self] _ in
@@ -18458,6 +18533,33 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             }
         }
 
+        fileprivate func updateShortcuts(load: PlayerLoadToken?, remote: Bool,
+                                         resolve: @escaping (PlayerShortcutKey) -> PlayerShortcutBinding?) {
+            if load != shortcutLoad {
+                cancelShortcuts()
+            } else if !remote && remoteShortcutsAvailable {
+                for press in claimedShortcuts.filter({ $0.key == nil }) {
+                    shortcuts.end(press, cancelled: true)
+                    claimedShortcuts.remove(press)
+                    retiredShortcuts.add(press)
+                }
+                if repeatShortcut != nil { stopRepeat() }
+            }
+            shortcutLoad = load
+            remoteShortcutsAvailable = remote
+            shortcutBinding = resolve
+        }
+
+        private func cancelShortcuts() {
+            shortcuts.cancelAll()
+            for press in claimedShortcuts {
+                capturedKeyboardPresses[press] = nil
+                retiredShortcuts.add(press)
+            }
+            claimedShortcuts.removeAll()
+            if repeatShortcut != nil { stopRepeat() }
+        }
+
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             acceptsRepeat = true
@@ -18467,6 +18569,7 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
         override func viewWillDisappear(_ animated: Bool) {
             cancelRecommendationPress()
             acceptsRepeat = false
+            cancelShortcuts()
             stopRepeat()
             super.viewWillDisappear(animated)
         }
@@ -18475,6 +18578,8 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             cancelRecommendationPress()
             onRecommendationSelect = nil
             acceptsRepeat = false
+            cancelShortcuts()
+            shortcutBinding = nil
             stopRepeat()
             onPress = nil
             onKeyboardAction = nil
@@ -18500,6 +18605,7 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             guard let entry else { return }
             // The press that asked for the keyboard must not repeat: its release goes to the keyboard, never here.
             textEntryOpen = true
+            cancelShortcuts()
             stopRepeat()
             // Present once this SwiftUI update has finished.
             DispatchQueue.main.async { [weak self] in self?.beginTextEntry(entry) }
@@ -18692,15 +18798,43 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             holdTask = nil
         }
 
+        private func captureShortcut(_ press: UIPress, key: PlayerShortcutKey) -> Bool {
+            guard acceptsRepeat, !textEntryOpen, !yieldsFocusToTextEntry, view.window?.isKeyWindow == true,
+                  view.isFocused, shortcutLoad != nil, !key.remote || remoteShortcutsAvailable else { return false }
+            if claimedShortcuts.contains(press) { return true }
+            guard let binding = shortcutBinding?(key) else { return false }
+            claimedShortcuts.insert(press)
+            if let keyboard = press.key { capturedKeyboardPresses[press] = keyboard.keyCode }
+            _ = shortcuts.press(press, repeating: false, binding: binding)
+            if key.remote, binding.pair.long == nil, binding.pair.short?.repeats == true {
+                startRepeat(press.type, shortcut: press)
+            }
+            return true
+        }
+
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             var unhandled: Set<UIPress> = []
             let modifiers: UIKeyModifierFlags = [.command, .alternate, .control, .shift]
             for press in presses {
+                if retiredShortcuts.contains(press) { continue }
+                if press.type == .menu || press.key?.keyCode == .keyboardEscape { cancelShortcuts() }
                 if let key = press.key {
                     guard key.modifierFlags.intersection(modifiers).isEmpty else {
+                        cancelShortcuts()
                         unhandled.insert(press)
                         continue
                     }
+                    if let held = claimedShortcuts.first(where: {
+                        $0.key?.keyCode == key.keyCode && shortcuts.ticket(for: $0) != nil
+                    }) {
+                        claimedShortcuts.insert(press)
+                        capturedKeyboardPresses[press] = key.keyCode
+                        _ = shortcuts.press(held, repeating: true, binding: nil)
+                        continue
+                    }
+                    let id = key.keyCode == .keyboardSpacebar ? PlayerShortcutKey.space
+                        : PlayerShortcutKey(character: key.charactersIgnoringModifiers)
+                    if let id, captureShortcut(press, key: id) { continue }
                     if let action = Self.keyboardAction(key) {
                         let isRepeat = capturedKeyboardPresses.values.contains(key.keyCode)
                         if (isRepeat && !action.repeats) || onKeyboardAction?(action, isRepeat) == true {
@@ -18716,6 +18850,16 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
                     continue
                 }
                 if heldSelect != nil { cancelRecommendationPress() }
+                if press.key == nil {
+                    let key: PlayerShortcutKey?
+                    switch press.type {
+                    case .playPause: key = .remotePlayPause
+                    case .leftArrow: key = .remoteLeft
+                    case .rightArrow: key = .remoteRight
+                    default: key = nil
+                    }
+                    if let key, captureShortcut(press, key: key) { continue }
+                }
                 let received = ProcessInfo.processInfo.systemUptime
                 switch press.type {
                 case .select, .menu, .playPause:
@@ -18736,7 +18880,8 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
         }
 
         override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            let remaining = presses.filter { capturedKeyboardPresses[$0] == nil }
+            let remaining = presses.filter { capturedKeyboardPresses[$0] == nil &&
+                !claimedShortcuts.contains($0) && !retiredShortcuts.contains($0) }
             if !remaining.isEmpty { super.pressesChanged(Set(remaining), with: event) }
         }
 
@@ -18748,15 +18893,23 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
 
         override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             if let heldSelect, presses.contains(heldSelect) { cancelRecommendationPress() }
-            let remaining = unclaimedPresses(ending: presses)
+            let remaining = unclaimedPresses(ending: presses, cancelled: true)
             if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
         }
 
-        private func unclaimedPresses(ending presses: Set<UIPress>) -> Set<UIPress> {
+        private func unclaimedPresses(ending presses: Set<UIPress>, cancelled: Bool = false) -> Set<UIPress> {
             // Forward only releases the focus engine owns. Forwarding a consumed remote Menu release
             // can otherwise send the app to the system Home Screen after the player handles Back.
             let modifiers: UIKeyModifierFlags = [.command, .alternate, .control, .shift]
             return Set(presses.filter { press in
+                if retiredShortcuts.contains(press) { retiredShortcuts.remove(press); return false }
+                if claimedShortcuts.remove(press) != nil {
+                    capturedKeyboardPresses[press] = nil
+                    if repeatShortcut === press { stopRepeat() }
+                    let modified = press.key.map { !$0.modifierFlags.intersection(modifiers).isEmpty } ?? false
+                    shortcuts.end(press, cancelled: cancelled || modified || !view.isFocused || !acceptsRepeat)
+                    return false
+                }
                 if capturedKeyboardPresses.removeValue(forKey: press) != nil { return false }
                 if let key = press.key,
                    Self.keyboardAction(key) != nil || !key.modifierFlags.intersection(modifiers).isEmpty {
@@ -18774,9 +18927,10 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             })
         }
 
-        private func startRepeat(_ type: UIPress.PressType) {
+        private func startRepeat(_ type: UIPress.PressType, shortcut: UIPress? = nil) {
             stopRepeat()
             guard acceptsRepeat else { return }
+            repeatShortcut = shortcut
             repeatType = type; repeatCount = 0
             let generation = UUID()
             repeatGeneration = generation
@@ -18796,12 +18950,17 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             }
             repeatCount += 1
             if repeatCount > 120 { stopRepeat(); return }                // ~14s safety cap
-            onPress?(type)
+            if let repeatShortcut {
+                _ = shortcuts.press(repeatShortcut, repeating: true, binding: nil)
+            } else {
+                onPress?(type)
+            }
         }
 
         private func stopRepeat() {
             // Retire admission before invalidation, so a queued old tick cannot act on a new hold.
             repeatGeneration = nil
+            repeatShortcut = nil
             let timer = repeatTimer
             repeatTimer = nil
             repeatType = nil
@@ -18810,6 +18969,7 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
 
         override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
             super.didUpdateFocus(in: context, with: coordinator)
+            if (context.nextFocusedItem as? UIView) !== view { cancelShortcuts() }
             // Keep focus on the catcher: if it drifts off (e.g. a directional press moves focus to nil),
             // re-request. preferredFocusEnvironments gives the system an explicit target (our view), so
             // focus returns reliably with no competitor to fight.

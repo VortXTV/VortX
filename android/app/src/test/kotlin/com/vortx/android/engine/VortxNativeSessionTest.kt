@@ -1835,6 +1835,42 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun statsRejectRestrictedAndRetiredHistoryBeforePublication() = runBlocking {
+        for (kids in listOf(true, false)) {
+            val runtime = Runtime()
+            val store = Store()
+            open(runtime, store).close()
+            val state = JSONObject(checkNotNull(store.value))
+            val policy = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner").getJSONObject("parental")
+            if (kids) policy.put("kids", true) else policy.put("maturityCeiling", 12)
+            store.value = state.toString()
+            open(runtime, store).use { session ->
+                val model = WatchStatsModel(NativeCatalogRepository { session })
+                val before = runtime.playbackReads
+                model.load()
+                assertEquals(before, runtime.playbackReads)
+                assertNull(model.state.value.stats)
+                assertNotNull(model.state.value.error)
+            }
+        }
+        open().use { original ->
+            open().use { replacement ->
+                var mounted = original
+                val repo = NativeCatalogRepository { mounted }
+                val model = WatchStatsModel(repo)
+                model.load()
+                assertNotNull(model.state.value.stats)
+                mounted = replacement
+                model.selectYear(null)
+                assertNull(model.state.value.stats)
+                val snapshot = repo.watchStatsSnapshot()
+                replacement.dispatch(listOf(JSONObject().put("type", "report_progress")
+                    .put("videoId", "other").put("positionMs", 4000)))
+                assertTrue(runCatching { repo.withWatchStatsSnapshot(snapshot) { true } }.isFailure)
+            }
+        }
+    }
+
     @Test fun `native stats keeps each unit date until the viewer selects a year`() = runBlocking {
         val runtime = Runtime()
         open(runtime).use { session ->
@@ -1855,13 +1891,19 @@ class VortxNativeSessionTest {
             assertNull(model.state.value.error)
             assertEquals(listOf(2025, 2024), model.state.value.availableYears)
             val all = model.state.value.stats!!
-            assertEquals(115.0, all.topTitles.single().seconds, 0.0)
+            assertEquals(0.0, all.topTitles.single().seconds, 0.0)
+            assertEquals(2, all.recordCount)
+            assertEquals(1, all.markCount)
+            assertEquals(2, model.state.value.calendar!!.activeDays(null))
             assertEquals(1, all.episodesCount)
             model.selectYear(2024)
-            assertEquals(100.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
+            assertEquals(1, model.state.value.stats!!.markCount)
+            assertEquals(0.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
             model.selectYear(2025)
             assertEquals(0, model.state.value.stats!!.episodesCount)
-            assertEquals(15.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
+            assertEquals(0, model.state.value.stats!!.markCount)
+            assertEquals(1, model.state.value.stats!!.recordCount)
+            assertEquals(0.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
             model.selectYear(null)
             assertEquals(all, model.state.value.stats)
             assertEquals(reads, runtime.playbackReads)

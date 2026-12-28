@@ -168,6 +168,7 @@ enum SettingsBackup {
         "vortx.streams.localBadgePack.v1.", // Exported only by the badge editor, without its owner or profile key.
         // Local folder names and source choices belong to one viewer on this installation.
         "vortx.local.homeLayout.v1.",
+        "vortx.local.playerShortcuts.v1.", // Physical inputs and bindings belong to this device.
         "vortx.local.movieWatchCounts.v1.",
         "vortx.local.seriesMixes.v1.",
         "vortx.streams.focusLookup.v1.",

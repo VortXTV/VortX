@@ -8,7 +8,8 @@ import { mountPlaybackProblem } from "./playbackProblem";
 import { observeHlsInfo, webInfoReader } from "./webPlaybackInfo";
 import type Hls from "hls.js";
 import { animationScale } from "./animationScale";
-import { readPlayerVolume, VOL_KEY } from "./playerVolume";
+import { mountShortcuts } from "./playbackShortcuts";
+import { changeVolume, readPlayerVolume, VOL_KEY } from "./playerVolume";
 import { mountReceiver, observeOutput, type ReceiverSource } from "./playerReceiver";
 import { liveDVR, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import { icon } from "./icons";
@@ -139,6 +140,7 @@ export interface PlayerControlsCtx {
   title: string;
   skipStep: number;
   canSeek?: () => boolean;
+  shortcutsAllowed?: () => boolean;
   onShowSources?: () => boolean;
   onResumeFailedSource?: () => boolean;
   speedMemory?: SpeedMemory;
@@ -192,6 +194,7 @@ export interface PlayerControlsCtx {
 export interface PlayerController {
   readonly host: HTMLElement;
   readonly video: HTMLVideoElement;
+  shortcutKey?: (event: KeyboardEvent, shortcut: string) => boolean;
   gamepadTarget(): HTMLElement | null;
   gamepad(event: ControllerInputEvent): boolean;
   isPrompting(): boolean;
@@ -453,8 +456,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const bigPlayButton = $("pl-bigplay")!;
     playButton.innerHTML = m;
     bigPlayButton.innerHTML = video.paused ? PLAY : PAUSE;
-    playButton.setAttribute("aria-label", `${label} (Space/K)`);
-    bigPlayButton.setAttribute("aria-label", `${label} (Space/K)`);
+    const hint = playButton.getAttribute("data-shortcut-hint") ?? " (Space/K)";
+    playButton.setAttribute("aria-label", label + hint);
+    bigPlayButton.setAttribute("aria-label", label + hint);
     stage.classList.toggle("is-paused", video.paused);
   };
   $("pl-play")!.addEventListener("click", togglePlay);
@@ -578,7 +582,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const off = video.muted || video.volume === 0;
     const muteButton = $("pl-mute")!;
     muteButton.innerHTML = off ? icon("volume-x") || "🔇" : video.volume < 0.5 ? icon("volume-1") || "🔉" : icon("volume-2") || "🔊";
-    muteButton.setAttribute("aria-label", `${off ? "Unmute" : "Mute"} (M)`);
+    muteButton.setAttribute("aria-label", (off ? "Unmute" : "Mute") + (muteButton.getAttribute("data-shortcut-hint") ?? " (M)"));
     if (ctx.privatePlayback) return;
     try {
       // Persist the user's real intent, NOT an autoplay auto-mute: while auto-muted, save muted:false so the
@@ -1471,6 +1475,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     });
   let postPlay: ReturnType<typeof showPostPlay>;
   const dismissSurface = (): boolean => {
+    shortcuts?.cancel();
     if (seasonDialog) { seasonDialog.back(); return true; }
     if (postPlay?.dismiss()) return true;
     if (problem?.back()) return true;
@@ -2547,7 +2552,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,[data-action="player-subtitle-file"]') &&
     (onDemand() || !btn.matches("#pl-ff,#pl-rew,#pl-next")) && btn.getBoundingClientRect().width > 0);
 
-  const gamepad = ({ action, multiplier, repeat }: ControllerInputEvent): boolean => {
+  const gamepad = ({ action, multiplier, repeat }: Pick<ControllerInputEvent, "action" | "multiplier" | "repeat">): boolean => {
     const root = gamepadTarget();
     if (!root || !(ctx.canSeek?.() ?? true)) return false;
     if (seasonDialog) return seasonDialog.gamepad({ action, repeat });
@@ -2622,6 +2627,18 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return true;
   };
 
+  const shortcuts = ctx.privatePlayback ? undefined : mountShortcuts(stage,
+    document.documentElement.classList.contains("tv") ? "tv" : "web", viewerLocal("playback-shortcuts"),
+    () => gamepadTarget() === stage && ownsVideo() && ctx.shortcutsAllowed?.() !== false,
+    action => {
+      if (action === "mute") $("pl-mute")!.click();
+      else if (action === "volumeUp" || action === "volumeDown") changeVolume(video, action === "volumeUp" ? 0.1 : -0.1);
+      else if (action === "back10" || action === "forward10") seekBy(action === "back10" ? -10 : 10);
+      else if (action === "episode") { if (onDemand() && ctx.hasNextEpisode) $("pl-next")?.click(); }
+      else if (action !== "none") gamepad({ action, multiplier: 1, repeat: false });
+    });
+  shortcuts?.bindPad(stage);
+
   // initial paint
   syncSpeed();
   renderPlay();
@@ -2634,8 +2651,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   return {
     host, video,
+    shortcutKey: shortcuts?.key,
     gamepadTarget,
-    gamepad,
+    gamepad(event) { shortcuts?.cancel(); return gamepad(event); },
     isPrompting: stillWatching.isPrompting,
     holdKey,
     stepSpeed,
@@ -2708,6 +2726,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       disposed = true;
       menuBack = undefined;
       postPlay?.dismiss(false);
+      shortcuts?.dispose();
       problem?.dispose();
       info?.dismiss(false);
       hlsInfo?.dispose();

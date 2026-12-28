@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -35,6 +36,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import com.vortx.android.ui.screens.ServiceHealthScreen
+import com.vortx.android.ui.screens.rememberHealthViewer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.R
@@ -64,6 +68,15 @@ internal fun TvDiagnosticsScreen(onBack: () -> Unit, modifier: Modifier = Modifi
     BackHandler { onBack() }
     val appContext = LocalContext.current.applicationContext
     val backFocus = remember { FocusRequester() }
+    val healthFocus = remember { FocusRequester() }
+    val listState = rememberLazyListState()
+    val viewer = rememberHealthViewer()
+    var healthOpen by remember(viewer) { mutableStateOf(false) }
+    var restoreFocus by remember(viewer) { mutableStateOf(false) }
+    if (viewer != null && healthOpen) {
+        ServiceHealthScreen(viewer, tv = true, onBack = { healthOpen = false; restoreFocus = true }, modifier = modifier)
+        return
+    }
     var logging by remember { mutableStateOf(DiagnosticsLog.probeEnabled) }
     // A TV has no share sheet: like Apple TV, a phone on the same network scans a one-time link.
     val exportServer = remember { DiagnosticExportServer(body = DiagnosticsLog::exportBody) }
@@ -89,6 +102,7 @@ internal fun TvDiagnosticsScreen(onBack: () -> Unit, modifier: Modifier = Modifi
     }
 
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(TvDimens.edge),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -102,6 +116,10 @@ internal fun TvDiagnosticsScreen(onBack: () -> Unit, modifier: Modifier = Modifi
                     style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                 )
             }
+        }
+        if (viewer != null) item {
+            TvDiagnosticRow(label = stringResource(R.string.health_title), value = stringResource(R.string.health_hint),
+                onClick = { healthOpen = true }, modifier = Modifier.focusRequester(healthFocus))
         }
         item {
             TvDiagnosticRow(label = "Diagnostic logging", value = if (logging) "On" else "Off", onClick = {
@@ -131,8 +149,12 @@ internal fun TvDiagnosticsScreen(onBack: () -> Unit, modifier: Modifier = Modifi
         }
     }
 
-    LaunchedEffect(Unit) {
-        runCatching { backFocus.requestFocus() }
+    LaunchedEffect(viewer) {
+        val returning = restoreFocus && viewer != null
+        restoreFocus = false
+        listState.scrollToItem(if (returning) 2 else 0)
+        val destination = if (returning) healthFocus else backFocus
+        destination.requestFocus()
     }
 }
 
@@ -140,11 +162,11 @@ internal fun TvDiagnosticsScreen(onBack: () -> Unit, modifier: Modifier = Modifi
 /// and scroll the list. Selecting it is a no-op; the focus ring is the only affordance.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun TvDiagnosticRow(label: String, value: String, onClick: () -> Unit = {}) {
+private fun TvDiagnosticRow(label: String, value: String, onClick: () -> Unit = {}, modifier: Modifier = Modifier) {
     val colors = VortXTheme.colors
     Surface(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = colors.control,

@@ -34,6 +34,7 @@ import type { MixVisit } from "./views/seriesMixes";
 import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
 import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
 import { disposeSettingsHistory, handleSettingsClick, renderSettings } from "./views/settings";
+import { startServiceHealth } from "./views/serviceHealth";
 import { handleLoginClick, renderLogin, disposeLogin } from "./views/login";
 import { renderApprove, handleApproveClick, disposeApprove } from "./views/approve";
 import { initLocalTheme } from "./lib/localTheme";
@@ -422,6 +423,7 @@ async function start(): Promise<void> {
   initSavedPosters();
   focusLookup = bindFocusLookup(() => addons);
   initCardMenu(); // right-click / long-press context menu on poster cards
+  startServiceHealth();
   initTvPlatform(); // D-pad + OK + BACK remote input on webOS/Tizen; no-op in the browser
   startEpisodeAlerts(el("episode-reminder")!);
   initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on

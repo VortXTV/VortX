@@ -5,6 +5,7 @@
 // (the :root gold theme in app.css is just the default; every control reads var(--accent*) / var(--bg) /
 // surfaces, so writing overrides onto documentElement re-themes everything for free).
 
+import { forgetMDBListHealth } from "./serviceHealth";
 import { contrastRatio, hexColor, mixToward, parseHexColor, TEXT_CONTRAST_FLOOR, type Rgb } from "./themeFile";
 import { BADGE_DEFAULTS, badgeSettings, type BadgeSettings } from "./sourceBadgeSettings";
 import { AUTO_TIMING_DEFAULT } from "./subtitleTimingContract";
@@ -444,6 +445,7 @@ export function applySettingsSnapshot(snapshot: Partial<Settings>): Settings {
 export function updateSettings(patch: Partial<Settings>): Settings {
   const previous = getSettings("permissions");
   const next = { ...previous, ...patch };
+  if (previous.mdblistKey !== next.mdblistKey) forgetMDBListHealth();
   Object.assign(next, badgeSettings(next));
   cache = next;
   try {

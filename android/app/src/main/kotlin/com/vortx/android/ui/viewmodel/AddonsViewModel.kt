@@ -1,5 +1,9 @@
 package com.vortx.android.ui.viewmodel
 
+import com.vortx.android.diagnostics.DeviceServiceHealth
+import com.vortx.android.diagnostics.HealthService
+import com.vortx.android.diagnostics.HealthViewer
+import com.vortx.android.diagnostics.ServiceHealthHistory
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vortx.android.data.AddonAccountReadiness
@@ -15,7 +19,9 @@ import com.vortx.android.engine.AddonSearchEdit
 import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.model.InstalledAddon
 import com.vortx.android.ui.UiState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -24,6 +30,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /// Add-on management (DESIGN-SYSTEM.md §4 "Add-ons"): the installed list read live from
@@ -62,6 +69,7 @@ class AddonsViewModel(
         replay = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
+    private var installedFor: HealthViewer? = null
     private var lastHealthUrls: List<String>? = null
     private var pendingHealthUrls: List<String>? = null
     private var activeHealthUrls: List<String>? = null
@@ -96,12 +104,33 @@ class AddonsViewModel(
                 if (pendingHealthUrls == request.urls) pendingHealthUrls = null
                 activeHealthUrls = request.urls
                 try {
-                    when {
-                        request.urls.isEmpty() -> healthStore.refresh(emptyList())
+                    val completed = when {
+                        request.urls.isEmpty() -> { healthStore.refresh(emptyList()); true }
                         request.force -> healthStore.refresh(request.urls, force = true)
                         !request.retryWhenRateLimited -> healthStore.refresh(request.urls)
-                        else -> while (!healthStore.refresh(request.urls)) {
-                            delay(healthStore.bulkRetryDelayMillis().coerceAtLeast(1L))
+                        else -> {
+                            while (!healthStore.refresh(request.urls)) {
+                                delay(healthStore.bulkRetryDelayMillis().coerceAtLeast(1L))
+                            }
+                            true
+                        }
+                    }
+                    if (completed && request.observation != null) {
+                        val results = healthStore.status.value
+                        withContext(Dispatchers.Default) {
+                            var responding = 0
+                            var slow = 0
+                            var longest = 0L
+                            for (result in results.values) {
+                                val latency = when (result) {
+                                    is AddonHealth.Online -> result.latencyMillis
+                                    is AddonHealth.Slow -> { slow++; result.latencyMillis }
+                                    else -> continue
+                                }
+                                responding++
+                                longest = maxOf(longest, latency)
+                            }
+                            if (isActive) request.observation.addons(results.size, responding, slow, longest)
                         }
                     }
                 } finally {
@@ -132,6 +161,7 @@ class AddonsViewModel(
                     val published = snapshot.publishIfCurrent {
                         if (generation == managementGeneration) {
                             managementSnapshot = snapshot
+                            installedFor = DeviceServiceHealth.viewer()
                             _state.value = UiState.Success(snapshot.addons)
                             _loadingManagement.value = false
                             probeHealth(snapshot.addons)
@@ -343,7 +373,8 @@ class AddonsViewModel(
 
     private fun emitHealthRefresh(request: HealthRefreshRequest) {
         pendingHealthUrls = request.urls
-        if (!healthRefreshRequests.tryEmit(request) && pendingHealthUrls == request.urls) {
+        val observed = if (installedFor == DeviceServiceHealth.viewer()) request else request.copy(observation = null)
+        if (!healthRefreshRequests.tryEmit(observed) && pendingHealthUrls == request.urls) {
             pendingHealthUrls = null
         }
     }
@@ -357,6 +388,8 @@ class AddonsViewModel(
         val urls: List<String>,
         val force: Boolean,
         val retryWhenRateLimited: Boolean = false,
+        val observation: ServiceHealthHistory.Attempt? =
+            DeviceServiceHealth.history.begin(HealthService.ADDONS),
     )
 
     internal suspend fun editAddonSearch(snapshot: AddonManagementSnapshot, addon: InstalledAddon): AddonSearchEdit? {

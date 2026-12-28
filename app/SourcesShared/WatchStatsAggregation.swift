@@ -89,7 +89,8 @@ struct WatchStats {
         let updatedAt: UInt64
     }
 
-    /// Deduplicate before filtering by year, then preserve each unit's own date and runtime.
+    /// A marker records a date and, at most, one distinct episode. No mark,
+    /// playhead, runtime or imported counter proves how long someone watched.
     static func historyRecords(_ history: [HistoryUnit]) -> [WatchRecord] {
         struct Key: Hashable {
             let type: String
@@ -105,11 +106,9 @@ struct WatchStats {
         }
         return latest.map { key, row in
             // Episode counts are unique. A title-only mark cannot establish an episode.
-            let plays = row.type == "series" ? (key.episode == nil ? 0 : 1)
-                : max(1, clampPlayCount(Int(clamping: row.timesWatched)))
-            let seconds = max(Double(row.offsetMs), Double(row.durationMs) * Double(plays)) / 1000
+            let episodes = key.episode == nil ? 0 : 1
             return WatchRecord(id: row.id, type: row.type, name: row.name, poster: row.poster,
-                               watchSeconds: clampSeconds(seconds), plays: plays,
+                               watchSeconds: 0, plays: episodes,
                                lastWatched: row.updatedAt > 0 ? Date(timeIntervalSince1970: Double(row.updatedAt)) : nil)
         }
     }

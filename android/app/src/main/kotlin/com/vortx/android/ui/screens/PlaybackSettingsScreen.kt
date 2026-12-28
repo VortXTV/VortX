@@ -61,6 +61,7 @@ import com.vortx.android.player.PlayerTimeLabel
 import com.vortx.android.player.PlayerTimeLabelSettings
 import com.vortx.android.player.PlayerVolumeSettings
 import com.vortx.android.player.SeekStepSetting
+import com.vortx.android.player.PlaybackKeyEditor
 import com.vortx.android.player.PlayerControlEditor
 import com.vortx.android.player.rememberPlayerControlStore
 import com.vortx.android.player.PlayerInputSettings
@@ -208,6 +209,8 @@ fun PlaybackSettingsScreen(
     val controlStore = rememberPlayerControlStore(captions.viewer)
     var editingControls by remember(controlStore) { mutableStateOf(false) }
     if (editingControls) PlayerControlEditor(tv, controlStore) { editingControls = false }
+    var editingKeys by remember(controlStore) { mutableStateOf(false) }
+    if (editingKeys) PlaybackKeyEditor(tv, controlStore, controllerEnabled) { editingKeys = false }
 
     if (editingCaptions && captions.available) {
         CaptionEditor(
@@ -338,6 +341,13 @@ fun PlaybackSettingsScreen(
                     Column(Modifier.fillMaxWidth()) {
                         Text(stringResource(R.string.player_controls_edit), style = VortXTheme.type.body)
                         Text(stringResource(R.string.player_controls_detail), style = VortXTheme.type.label)
+                    }
+                }
+                if (controlStore.editable) GlassButton(onClick = { editingKeys = true },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = VortXTheme.spacing.sm)) {
+                    Column(Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.playback_keys_title), style = VortXTheme.type.body)
+                        Text(stringResource(R.string.playback_keys_detail), style = VortXTheme.type.label)
                     }
                 }
                 ToggleRow(

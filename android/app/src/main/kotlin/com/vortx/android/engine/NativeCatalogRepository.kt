@@ -3519,31 +3519,34 @@ internal class NativeCatalogRepository(
         }
     }
 
-    fun watchStatsSnapshot(): NativeWatchStatsSnapshot {
+    fun watchStatsSnapshot(
+        admits: (VortxNativeSession, String) -> Boolean = { _, _ -> true },
+        checkActive: () -> Unit = {},
+    ): NativeWatchStatsSnapshot {
         val current = session()
-        return current.withCurrentRead { read ->
-            val library = library(read)
-            val index = NativeResumeIndex(library)
-            val records = NativeWatchStatsProjection.records(playback(read, current), library, index)
-            val visible = if (parental(read)) {
-                val items = records.distinctBy { it.type to it.id }.map { MetaItem(it.id, MediaType.fromId(it.type), it.name) }
-                val allowed = visibleLocal(items, read, current).map { it.type.id to it.id }.toSet()
-                records.filter { (it.type to it.id) in allowed }
-            } else records
-            val genres = synchronized(this) {
-                detailCache.values.filter { it.first == read.owner }.associate {
-                    (it.second.type.id to index.key(it.second.id)) to it.second.genres
-                }
-            }
-            NativeWatchStatsSnapshot(read.owner, visible, genres)
+        // The playback projection and state are already detached JSON. Release the session
+        // monitor before indexing a large history and recheck this exact revision on publication.
+        val captured = current.withCurrentRead { read ->
+            check(!parental(read) && admits(current, read.owner.profileID))
+            checkActive()
+            Triple(read, playback(read, current), current.updates.value)
         }
+        val read = captured.first
+        val library = library(read)
+        val index = NativeResumeIndex(library)
+        val records = NativeWatchStatsProjection.records(captured.second, library, index, checkActive)
+        val genres = synchronized(this) {
+            detailCache.values.filter { it.first == read.owner }.associate {
+                (it.second.type.id to index.key(it.second.id)) to it.second.genres
+            }
+        }
+        return NativeWatchStatsSnapshot(current, captured.third, read.owner, records, genres)
     }
     fun <T> withWatchStatsSnapshot(snapshot: NativeWatchStatsSnapshot, publish: () -> T): T {
-        val current = session()
+        val current = snapshot.session
         return synchronized(current) {
-            // The snapshot was already admitted in withCurrentRead. An owner or profile change
-            // advances the session revision. Changing year never needs to serialize state again.
-            check(sessionProvider() === current && current.retainsPlaybackOwner(snapshot.owner))
+            check(sessionProvider() === current && current.retainsPlaybackOwner(snapshot.owner) &&
+                current.updates.value == snapshot.update)
             publish()
         }
     }

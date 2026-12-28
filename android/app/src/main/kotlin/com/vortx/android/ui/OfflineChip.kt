@@ -70,7 +70,7 @@ private fun NetworkCapabilities.isValidated(): Boolean =
         hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
 
 @OptIn(ExperimentalCoroutinesApi::class)
-private fun offlineFlow(context: Context): Flow<Boolean> {
+internal fun offlineFlow(context: Context): Flow<Boolean> {
     val raw = callbackFlow {
         val manager = context.getSystemService(ConnectivityManager::class.java)
             ?: run {

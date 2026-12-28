@@ -1,8 +1,9 @@
+import { mountHistoryStats, statsMount } from "./historyStats";
 import { bindMovieWatchBadges } from "./movieWatchBadges";
 import { bindPosterOwner, capturePosterViewer } from "../lib/posterOwner";
 import {
   browserLibraryItems, continueWatching, hasNativeAccountProjection, nativeLibraryItems,
-  nativeWatchlistItems, profileLocalKey, type CWEntry,
+  nativeWatchlistItems, openWatchHistory, profileLocalKey, type CWEntry,
 } from "../lib/store";
 import { continueWatchingIdentityKeys } from "../lib/continue-watching-dedupe";
 import type { LibraryTiming } from "../lib/libraryTime";
@@ -198,9 +199,14 @@ export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: M
   }).join("");
   const note = native ? `<p>Account Watchlist changes sync automatically and stay queued offline. Save keeps a separate browser-local bookmark; native Account Library membership is managed in VortX.</p>` : "";
   const mixSection = '<section class="rail-section" id="series-mixes" aria-labelledby="mix-title" hidden></section>';
-  host.innerHTML = `<div class="board">${viewer && hasTitles ? finishControls() : ""}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
+  host.innerHTML = `<div class="board">${viewer ? statsMount : ""}${viewer && hasTitles ? finishControls() : ""}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, capturePosterViewer());
+  const identity = viewer?.current()?.identity;
+  if (board && identity?.[1]) {
+    const archive = openWatchHistory(identity[1], identity[2] ?? undefined, () => board.isConnected && !lifetime.signal.aborted);
+    mountHistoryStats(board, archive, lifetime.signal);
+  }
   const badges = board && viewer ? bindMovieWatchBadges(board) : undefined;
   if (badges) lifetime.signal.addEventListener("abort", badges.dispose, { once: true });
   for (const mount of bind) mount();

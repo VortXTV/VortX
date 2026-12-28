@@ -63,14 +63,14 @@ test("only conflicting media leaves veto formats, and a locator never grants a b
   const { shortlistIndex, sourceTier, tierMatches } = await api();
   const marked = "Movie 1080p English H.264 AAC HDR10";
   const collect = row => shortlistIndex().collect(params([row])).rows;
-  for (const tag of ["AV1.SDR", "AV1", "VP9", "H.264.SDR", "CAM", "WORKPRINT"]) {
+  for (const tag of ["AV1.SDR", "AV1", "VP9", "H.264.SDR", "CAM", "WORKPRINT", "SAMPLE", "Trailer", "Extras", "Bonus"]) {
     const id = "Movie.1080p." + tag;
     assert.deepEqual(collect(file(id, marked)), [], "URL " + tag);
     const named = file("neutral", marked);
     named.behaviorHints.filename = id + ".mp4";
     assert.deepEqual(collect(named), [], "filename " + tag);
   }
-  const good = file("AV1.SDR/Movie.1080p.x264.HDR10.cached", marked);
+  const good = file("AV1.SDR/Sample/Movie.1080p.x264.HDR10.cached", marked);
   good.url += "&note=CAM";
   assert.ok(tierMatches(collect(good)[0], {...sourceTier("1080p"), codec:"H.264", range:"HDR10"}));
   const [bare] = collect({...good, name:"Movie 1080p English AAC"});
