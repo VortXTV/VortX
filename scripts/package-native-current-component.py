@@ -25,7 +25,7 @@ import zipfile
 CHUNK, MIB = 1024 * 1024, 1024 * 1024
 GIT = Path("/usr/bin/git")  # Do not execute a producer-controlled/PATH-selected command.
 PROFILE = "original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate"
-PROFILE_MANIFEST_SHA256 = "4d6dcb2fd7024b276c3f092ffd04c1c1f0ca95afa5bc0032a3a18f12d0a209f9"
+PROFILE_MANIFEST_SHA256 = "7e21f6d780b71845e2332a4d21dfbc2ac60cfeddc37aeb9828fe751eda0fe5c8"
 NATIVE_UPGRADES_PROFILE = "native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8"
 SHADERC_WRAPPER_VERSION = "2026.1.0"
 SHADERC_REMOTE_URL = "https://github.com/mpvkit/libshaderc-build/releases/download/2026.1.0/Libshaderc_combined.xcframework.zip"
@@ -4019,8 +4019,8 @@ def subtitle_builds_receipt(body, zip_bodies, subtitle_archive_sources):
     return value
 
 
-DOVI_POLICY_SHA = '03e67d7f29bdcafb6801f12ce58f275967b35babdbf1179b8028d83d28c79f2f'
-DOVI_BOOTSTRAP_OPERATOR_SHA = '9f60cb054664cf41782a89ad6325540545bbc2f730b604d9e99bd4faeba55e44'
+DOVI_POLICY_SHA = '65be733179a2e8eacb6cb489df1d4bfdfe4f91a427a76c33c51ccfe38844dc81'
+DOVI_BOOTSTRAP_OPERATOR_SHA = '22c606910d40df673a6966c9f70a042b4129fc11cc2a09b6b5c879560ae2fd3c'
 # These functions are embedded independently in the producer and consumer.
 # Neither maintained reader imports or executes the native producer helper.
 DOVI_PROFILE = 'native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8'
@@ -4583,7 +4583,7 @@ def dv_fat(body, expected):
     return result
 
 
-DOVI_INSTALLED_HELPERS = {'Sources/BuildScripts/dovi-source-build.py': '2e22527acfe50d50f92b39b4a8a5c5e633452f3cd2cc1913287654e5957b9554', 'Sources/BuildScripts/dovi-source-map.json': '7662a50dee5cf02f35f5da56bed11808fa0e6a7f04c46ddbff05bab8557a30d3', 'Sources/BuildScripts/dovi-source-policy.json': '03e67d7f29bdcafb6801f12ce58f275967b35babdbf1179b8028d83d28c79f2f'}
+DOVI_INSTALLED_HELPERS = {'Sources/BuildScripts/dovi-source-build.py': '8ff510d8b0af581098af561b3a5fc924af508c885e88ddce12f759d298839ba0', 'Sources/BuildScripts/dovi-source-map.json': '7662a50dee5cf02f35f5da56bed11808fa0e6a7f04c46ddbff05bab8557a30d3', 'Sources/BuildScripts/dovi-source-policy.json': '65be733179a2e8eacb6cb489df1d4bfdfe4f91a427a76c33c51ccfe38844dc81'}
 PLACEBO_INSTALLED_HELPERS = {'Sources/BuildScripts/placebo-source-build.py': 'ed2b5b2c2fd45b6c03b6cf0ea5fc707b080f05bdb6f40dd270594ae2acdca617'}
 
 def dovi_builds_receipt(body, zip_bodies, vendor_tar, native_archive, native_group, package_text):

@@ -353,7 +353,7 @@ def command(root, pins):
 
 
 def verify_library(library, blobs):
-    """Require only mapped files and their parent directories, without invoking Git."""
+    """Verify raw blobs outside the checkout, without consulting its Git configuration or filters."""
     pending = {item['path']: item for item in blobs}
     need(len(pending) == len(blobs) > 0, 'duplicate or empty library map')
     directories = {parent.as_posix() for name in pending for parent in Path(name).parents}
@@ -375,8 +375,7 @@ def verify_library(library, blobs):
             need(item is not None and stat.S_ISREG(mode) and not mode & 0o111,
                  'unexpected or unsafe library entry')
             body = read(path, item['size'])
-            header = b'blob ' + str(len(body)).encode() + bytes([0])
-            need(len(body) == item['size'] and hashlib.sha1(header + body).hexdigest() == item['sha'],
+            need(len(body) == item['size'] and E.git_object_id('blob', body) == item['sha'],
                  'official library body')
 
     visit(library)

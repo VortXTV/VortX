@@ -49,8 +49,21 @@ class HostOperatorTests(unittest.TestCase):
         self.root = self.dist / 'dovi-inputs'
         self.bundle = self.workspace / 'bundle'
         self.bundle.mkdir()
-        self.popen = self.enterContext(patch.object(subprocess, 'Popen', autospec=True))
-        self.popen.side_effect = AssertionError('unexpected process')
+        # Only the system's repository-independent raw blob reader can run.
+        # Keep all build commands mocked, including unexpected child launches.
+        popen = subprocess.Popen
+        self.popen = Mock(spec=popen, side_effect=AssertionError('unexpected process'))
+
+        def guarded(argv, *args, **kwargs):
+            if argv == ['/usr/bin/git', 'hash-object', '--no-filters', '-t', 'blob', '--stdin']:
+                self.assertEqual(kwargs['cwd'], '/')
+                self.assertFalse(kwargs.get('shell'))
+                self.assertEqual(kwargs['env'], {'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1',
+                                 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C'})
+                return popen(argv, *args, **kwargs)
+            return self.popen(argv, *args, **kwargs)
+
+        self.enterContext(patch.object(subprocess, 'Popen', guarded))
 
     def fixture(self, files=None):
         files = files or [('build.sh', b'# inert'), ('src/lib.rs', b'// inert')]
@@ -72,8 +85,7 @@ class HostOperatorTests(unittest.TestCase):
                               'dolby_vision/src/lib.rs': b'// fixture'}
         blobs = []
         for name, raw in self.library_files.items():
-            header = b'blob ' + str(len(raw)).encode() + bytes([0])
-            blobs.append(dict(path=name, size=len(raw), sha=hashlib.sha1(header + raw).hexdigest()))
+            blobs.append(dict(path=name, size=len(raw), sha=HOST.E.git_object_id('blob', raw)))
         mapping = json.dumps({'commit': HOST.E.DOVI_SOURCE_COMMIT, 'tree': HOST.POLICY['sourceTree'],
                               'blobs': blobs}).encode()
         bodies = {'library-Cargo.lock': lock, 'std-Cargo.lock': lock, 'cargo-c-Cargo.lock': lock,
@@ -295,6 +307,18 @@ class HostOperatorTests(unittest.TestCase):
         result = HOST.plan(self.work, spec)
         self.assertEqual(result['bootstrapInputsSHA256'], digest((self.root / 'bootstrap-inputs.json').read_bytes()))
         self.assertFalse((self.root / 'bootstrap-admission.json').exists())
+        self.popen.assert_not_called()
+
+    def test_library_checks_raw_bytes_against_an_independent_known_git_blob(self):
+        root = self.workspace / 'library'
+        HOST.write(root / '.git/fixture-only', b'ignored metadata')
+        path = root / 'README.md'
+        HOST.write(path, b'fixture')
+        blobs = [dict(path='README.md', size=7, sha='001f1993905d81b471eeaa840432cf35aedaea61')]
+        HOST.verify_library(root, blobs)
+        path.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'official library body'):
+            HOST.verify_library(root, blobs)
         self.popen.assert_not_called()
 
     def test_missing_changed_executable_or_aliased_library_files_and_metadata(self):

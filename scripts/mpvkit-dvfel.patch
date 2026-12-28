@@ -4871,8 +4871,8 @@ new file mode 100644
 +        handle.write("\n")
 +
 +
-+DOVI_POLICY_SHA = '03e67d7f29bdcafb6801f12ce58f275967b35babdbf1179b8028d83d28c79f2f'
-+DOVI_BOOTSTRAP_OPERATOR_SHA = '9f60cb054664cf41782a89ad6325540545bbc2f730b604d9e99bd4faeba55e44'
++DOVI_POLICY_SHA = '65be733179a2e8eacb6cb489df1d4bfdfe4f91a427a76c33c51ccfe38844dc81'
++DOVI_BOOTSTRAP_OPERATOR_SHA = '22c606910d40df673a6966c9f70a042b4129fc11cc2a09b6b5c879560ae2fd3c'
 +# These functions are embedded independently in the producer and consumer.
 +# Neither maintained reader imports or executes the native producer helper.
 +DOVI_PROFILE = 'native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8'
@@ -6802,7 +6802,7 @@ new file mode 100644
 @@ -0,0 +1,245 @@
 +{
 +  "abiProbeSourceSHA256": "86f693b998a5f2451cc3075d36b3171d870960972ce9cf7029813b80cfce4b38",
-+  "bootstrapOperatorSHA256": "9f60cb054664cf41782a89ad6325540545bbc2f730b604d9e99bd4faeba55e44",
++  "bootstrapOperatorSHA256": "22c606910d40df673a6966c9f70a042b4129fc11cc2a09b6b5c879560ae2fd3c",
 +  "cApiFeatures": [
 +    "capi",
 +    "serde"

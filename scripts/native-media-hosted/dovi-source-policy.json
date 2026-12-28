@@ -1,6 +1,6 @@
 {
   "abiProbeSourceSHA256": "86f693b998a5f2451cc3075d36b3171d870960972ce9cf7029813b80cfce4b38",
-  "bootstrapOperatorSHA256": "9f60cb054664cf41782a89ad6325540545bbc2f730b604d9e99bd4faeba55e44",
+  "bootstrapOperatorSHA256": "22c606910d40df673a6966c9f70a042b4129fc11cc2a09b6b5c879560ae2fd3c",
   "cApiFeatures": [
     "capi",
     "serde"
