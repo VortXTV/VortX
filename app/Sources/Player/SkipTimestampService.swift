@@ -246,7 +246,15 @@ enum SkipTimestampService {
             if let title = media.imdbId, title != imdbId { return nil }
             if let coordinates = media.coordinates, coordinates.season != season || coordinates.episode != episode { return nil }
             guard media.cacheable else { return nil }
-            return .init(fetchedAt: Date(), spans: media.spans, introEstimateMs: media.introEstimateMs)
+            // Keep anonymous exact timings usable under the ordinary policy. Only an explicit
+            // title and, for series, both coordinates can independently confirm the mounted file.
+            var spans = media.spans
+            if media.imdbId == imdbId && (episode == nil || media.coordinates != nil) {
+                for index in spans.indices where spans[index].releaseMatched == true {
+                    spans[index].identityConfirmed = true
+                }
+            }
+            return .init(fetchedAt: Date(), spans: spans, introEstimateMs: media.introEstimateMs)
         }
     }
 
@@ -267,7 +275,8 @@ enum SkipTimestampService {
             return SegmentCandidate(kind: kind, start: start, end: end, source: .crowdAPI,
                                     confidence: min(span.confidence ?? confidence, confidence),
                                     releaseMatched: direct && span.releaseMatched == true && duration > 0 &&
-                                        start >= 0 && end <= duration && span.endMs != nil)
+                                        start >= 0 && end <= duration && span.endMs != nil,
+                                    identityConfirmed: direct && span.identityConfirmed == true)
         }
     }
 
@@ -413,6 +422,7 @@ struct StoredSpan: Codable, Equatable {
     let endMs: Int?
     var confidence: Double? = nil
     var releaseMatched: Bool? = nil   // Absent in older rows. Never upgrade an estimate on replay.
+    var identityConfirmed: Bool? = nil   // Older caches cannot provide strict corroboration.
 }
 
 /// Tiny disk cache for crowd skip timestamps: hits live 14 days, misses 1 day (the database grows,
@@ -481,7 +491,7 @@ actor SkipTimestampStore {
 
     /// Isolate damaged cache rows. A direct cache hit must still carry the evidence we accepted on the wire.
     private struct DiskRow: Decodable {
-        private enum Key: String, CodingKey { case fetchedAt, spans, introEstimateMs, storyAware, kind, startMs, endMs, confidence, releaseMatched }
+        private enum Key: String, CodingKey { case fetchedAt, spans, introEstimateMs, storyAware, kind, startMs, endMs, confidence, releaseMatched, identityConfirmed }
         let entry: Entry?
 
         init(from decoder: Decoder) {
@@ -506,7 +516,8 @@ actor SkipTimestampStore {
                         let end = try row.decodeIfPresent(Int32.self, forKey: .endMs)
                         let confidence = try row.skipDBConfidence(forKey: .confidence)
                         spans.append(StoredSpan(kind: kind, startMs: Int(start), endMs: end.map(Int.init),
-                                                confidence: confidence, releaseMatched: try? row.decode(Bool.self, forKey: .releaseMatched)))
+                                                confidence: confidence, releaseMatched: try? row.decode(Bool.self, forKey: .releaseMatched),
+                                                identityConfirmed: try? row.decode(Bool.self, forKey: .identityConfirmed)))
                     } catch { continue }
                 }
                 guard items.currentIndex == 0 || !spans.isEmpty else { entry = nil; return }

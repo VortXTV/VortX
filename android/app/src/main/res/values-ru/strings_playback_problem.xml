@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playback_problem_start">Записать проблему</string>
+    <string name="playback_problem_hint">В меню плеера «Ещё» или «Сведения о воспроизведении» выберите «Записать проблему». Отметьте момент сбоя, затем остановите запись и изучите отчёт. Он хранится отдельно от журнала диагностики.</string>
+    <string name="playback_problem_consent">Записывать время, позицию, буферизацию, состояние плеера и известный режим декодирования до 30 минут? Звук, видео, названия, ссылки и данные аккаунта не собираются. Ничего не отправляется. Отчёт хранится в памяти до удаления, выхода из плеера, смены проигрывателя или сворачивания приложения.</string>
+    <string name="playback_problem_confirm">Начать запись</string>
+    <string name="playback_problem_active">Идёт запись проблемы</string>
+    <string name="playback_problem_progress">Запись · %1$s · Отметки %2$d</string>
+    <string name="playback_problem_mark">● %1$s · Отметить</string>
+    <string name="playback_problem_full">● %1$s · Достигнут лимит отметок</string>
+    <string name="playback_problem_add">Отметить сейчас</string>
+    <string name="playback_problem_marked">Отметка %1$d на %2$s</string>
+    <string name="playback_problem_stop">Остановить и проверить</string>
+    <string name="playback_problem_discard">Удалить запись</string>
+    <string name="playback_problem_keyboard">В момент сбоя нажмите «Отметить» или клавишу R.</string>
+    <string name="playback_problem_remote">В момент сбоя выберите «Отметить», нажмите красную кнопку на пульте или клавишу R.</string>
+    <string name="playback_problem_report">Отчёт о воспроизведении</string>
+    <string name="playback_problem_summary">Длительность %1$s · Отметки %2$d. Время отсчитывается от начала записи. Отчёт удаляется при выходе из плеера или сворачивании приложения.</string>
+    <string name="playback_problem_copy">Скопировать хронологию</string>
+    <string name="playback_problem_copied">Хронология скопирована в буфер обмена.</string>
+    <string name="playback_problem_copy_failed">Скопировать не удалось. Хронологию можно просмотреть здесь.</string>
+    <string name="playback_problem_marks">Ваши отметки</string>
+    <string name="playback_problem_timeline">Хронология</string>
+    <string name="playback_problem_loading">Запуск</string>
+    <string name="playback_problem_playing">Воспроизведение</string>
+    <string name="playback_problem_paused">Пауза</string>
+    <string name="playback_problem_buffering">Буферизация</string>
+    <string name="playback_problem_stalled">Позиция не меняется</string>
+    <string name="playback_problem_seeking">Перемотка</string>
+    <string name="playback_problem_ended">Завершено</string>
+    <string name="playback_problem_error">Ошибка воспроизведения</string>
+    <string name="playback_problem_bookmark">Отмечено</string>
+    <string name="playback_problem_recovered">Воспроизведение возобновилось</string>
+    <string name="playback_problem_position">Позиция %1$s</string>
+    <string name="playback_problem_ahead">В буфере %1$d мс</string>
+</resources>

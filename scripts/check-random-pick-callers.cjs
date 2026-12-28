@@ -152,11 +152,11 @@ function contracts(files) {
   need(trailerBody('beginTrailerAction').startsWith(
     'guard presenter.request == nil, fencedMeta?.hasSamePresentation(as: m) == true else { return nil } ' +
     'let owner = PlaybackMutationTarget.capture(core: core) guard owner.stillOwnsCurrentContext(core: core) else { return nil } ' +
-    'retireTrailerAction() randomPlayIntent?.revoke() return TrailerAction(id: trailerActionID, presentation: presenter.requestGeneration, owner: owner, meta: m)'),
+    'retireTrailerAction() randomPlayIntent?.revoke() return TrailerAction(id: trailerActionID, presentation: presenter.requestGeneration, owner: owner, meta: m, stationRevision: LiveStationPrivacy.shared.revision)'),
     'manual trailer must revoke pending content Play before returning its admitted action');
   need(trailerBody('retireTrailerAction').startsWith('trailerActionID = UUID() trailerActionTask?.cancel() trailerActionTask = nil') &&
     trailerSource.includes('.onDisappear {\n            heroAccess = nil\n            retireTrailerAction()'), 'TV trailer dismissal retires the outstanding action');
-  need(trailerBody('ownsTrailerAction').startsWith('!Task.isCancelled && action.id == trailerActionID && presenter.request == nil ' +
+  need(trailerBody('ownsTrailerAction').startsWith('action.stationRevision == LiveStationPrivacy.shared.revision && !Task.isCancelled && action.id == trailerActionID && presenter.request == nil ' +
     '&& action.presentation == presenter.requestGeneration && action.owner.stillOwnsCurrentContext(core: core) ' +
     '&& fencedMeta?.hasSamePresentation(as: action.meta) == true }'), 'TV trailer must still own the viewer, title and presentation');
   const task = 'trailerActionTask = Task { @MainActor in guard ownsTrailerAction(action) else { return } ';
@@ -247,6 +247,7 @@ const mutations = [
   ['app/SourcesTV/DetailView.swift', 'heroAccess = nil\n            retireTrailerAction()', 'heroAccess = nil', 'dismissed trailer still running'],
   ['app/SourcesTV/DetailView.swift', 'heroAccess = nil\n            retireTrailerAction()', 'retireTrailerAction()', 'dismissed detail retains hero access'],
   ['app/SourcesTV/DetailView.swift', 'action.presentation == presenter.requestGeneration', 'true', 'trailer outlives another presentation'],
+  ['app/SourcesTV/DetailView.swift', 'action.stationRevision == LiveStationPrivacy.shared.revision', 'true', 'trailer outlives the active station context'],
   ['app/SourcesTV/DetailView.swift', 'let action = beginTrailerAction(m) else { return }', 'let action = staleAction else { return }', 'extra skips trailer claim'],
   ['app/SourcesTV/DetailView.swift', 'startTrailerAction(m, external: false)', '', 'primary trailer bypasses shared handler'],
   ['app/SourcesTV/DetailView.swift', 'startTrailerAction(m, external: true)', '', 'external trailer bypasses shared handler'],

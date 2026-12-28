@@ -14,15 +14,8 @@ private val languages = Locale.getISOLanguages().toSet()
 private val sizeClaim = Regex("[0-9]{1,6}(?:\\.[0-9]{1,3})? ?(?:GB|MB)")
 private val qualityClaim = Regex("4K|[0-9]{3,4}p")
 private val audioClaim = Regex("(?:ATMOS|TRUEHD|DTS-HD MA|DTS-HD|DTS|DD[+]?|AAC)(?: [57]\\.1)?")
-private val videoCodecs = setOf("avc1", "avc3", "h264", "av01", "av1", "hevc", "hev1", "hvc1", "dvhe", "dvh1",
-    "vp8", "vp9", "vp09", "mpeg2video", "mpeg4")
-private val numericStats = mapOf(
-    "Frame rate" to Regex("[0-9]{1,4}[.,][0-9]{3} fps"),
-    "Video bitrate" to Regex("[0-9]{1,8} kbps"),
-    "Sample rate" to Regex("[0-9]{1,7} Hz"),
-    "Dropped frames" to Regex("[0-9]{1,10}"),
-    "Buffer ahead" to Regex("[0-9]{1,8}[.,][0-9]s"),
-)
+private val pcmFormats = setOf("8-bit PCM", "16-bit PCM", "24-bit PCM", "32-bit PCM", "Float PCM", "Double PCM")
+private val encodedFormats = setOf("AC3", "EAC3", "EAC3 (JOC)", "TrueHD", "DTS", "DTS-HD", "IEC 61937")
 
 // Never echo a track title, a label in place of a language code, or an arbitrary tag suffix.
 private fun language(raw: String?): String? {
@@ -92,6 +85,26 @@ internal fun selectedFilePlaybackInfo(
     return if (missing == null) details else listOf(MISSING_PARTS to missing.toString()) + details
 }
 
+internal suspend fun readVisiblePlaybackInfo(
+    active: () -> Boolean, read: suspend () -> List<Pair<String, String>>?,
+): List<Pair<String, String>>? {
+    if (!active()) return null
+    return try {
+        read()?.takeIf { active() }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    } catch (_: UnsatisfiedLinkError) {
+        null
+    }
+}
+
+internal fun PlayerState.matchesPlaybackInfo(now: PlayerState): Boolean =
+    !now.hasError && !now.hasEnded && now.engineFallbackReason == null && now.seekLoad == seekLoad &&
+        now.startupEvidence == startupEvidence && now.metadata == metadata &&
+        now.audioTracks == audioTracks && now.subtitleTracks == subtitleTracks
+
 /** Recheck the same physical mount and tracks around the live reads. Transport ticks alone are harmless. */
 internal fun samplePlaybackInfo(
     active: () -> Boolean,
@@ -105,10 +118,7 @@ internal fun samplePlaybackInfo(
 ): List<Pair<String, String>> {
     fun valid(): Boolean {
         if (!active()) return false
-        val now = current()
-        return !now.hasError && !now.hasEnded && now.engineFallbackReason == null &&
-            now.startupEvidence == state.startupEvidence && now.metadata == state.metadata &&
-            now.audioTracks == state.audioTracks && now.subtitleTracks == state.subtitleTracks
+        return state.matchesPlaybackInfo(current())
     }
     if (!valid()) return emptyList()
     val data = state.metadata
@@ -133,8 +143,8 @@ internal fun samplePlaybackInfo(
     return buildList {
         add("Source claims" to (claims?.claims() ?: UNKNOWN))
         val size = if (data.width > 0 && data.height > 0) "${data.width} × ${data.height}" else null
-        add("Video input" to listOfNotNull(size, data.dynamicRange.description()).joinToString(" · ").ifEmpty { UNKNOWN })
-        data.filterOutputRange?.let { add("Video after filters" to (it.description() ?: UNKNOWN)) }
+        add("Video input" to if (size == null) UNKNOWN else listOfNotNull(size, data.dynamicRange.description()).joinToString(" · "))
+        if (size != null) data.filterOutputRange?.let { add("Video after filters" to (it.description() ?: UNKNOWN)) }
         add("Display mode" to (mode ?: UNKNOWN))
         // Current display brightness headroom can also be driven by another surface.
         if (ratio != null) add("Display HDR/SDR ratio" to String.format(Locale.US, "%.2f×", ratio))
@@ -174,6 +184,12 @@ internal fun samplePlaybackInfo(
         add("Dolby Vision content mapping" to UNKNOWN)
         val codec = when (data.audioCodec?.lowercase(Locale.ROOT)) {
             "audio/eac3-joc", "eac3-joc" -> "EAC3 (JOC)"
+            "audio/ac4", "ac4" -> "AC4"
+            "audio/vnd.dts.hd", "dts-hd" -> "DTS-HD"
+            "audio/vnd.dts.uhd" -> "DTS-UHD"
+            "audio/vorbis", "vorbis" -> "Vorbis"
+            "audio/mpeg-l2", "mp2" -> "MP2"
+            "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_f64le" -> "PCM"
             else -> PlaybackMetadata.codecLabel(data.audioCodec)
         }
         val audio = if (!audioSelected) UNKNOWN else listOfNotNull(
@@ -182,23 +198,18 @@ internal fun samplePlaybackInfo(
         ).joinToString(" · ").ifEmpty { UNKNOWN }
         add("Audio input" to audio)
         add("Player audio output" to output.outputLabel)
+        output.output?.let { reading ->
+            val allowed = if (reading.encoded) encodedFormats else pcmFormats
+            reading.formatLabel?.takeIf { it in allowed }?.let { add("Output format" to it) }
+            if (!reading.encoded && reading.pcmChannels != null) {
+                playbackLayout(reading.layout, reading.pcmChannels)?.let { add("Output layout" to it) }
+                reading.sampleRate?.takeIf { it > 0 }?.let { add("Output sample rate" to "$it Hz") }
+            }
+        }
         add("Expected Android route" to output.routeLabel)
         add(ACTIVE_ANDROID_ROUTE to output.activeRouteLabel)
+        addAll(playbackInfoMeasurements(readings, size != null, audioSelected, data.audioChannels))
         val subtitle = if (size != null || audioSelected) state.subtitleTracks.singleOrNull { it.selected } else null
         add("Selected subtitle track" to (language(subtitle?.lang) ?: UNKNOWN))
-        for ((label, value) in readings) {
-            if (label == "Sample rate" && !audioSelected) continue
-            if (size == null && label in listOf("Frame rate", "Video bitrate", "Dropped frames")) continue
-            if (label == "Video codec" && size != null) {
-                // Show the engine's code alone. It never contributes to an HDR or layer reading.
-                val code = value.substringBefore(' ').substringBefore('.').lowercase(Locale.ROOT)
-                if (code in videoCodecs) add(label to code)
-            }
-            if (label == "Hardware decode" && size != null && value in listOf("mediacodec", "mediacodec-copy"))
-                add(label to value)
-            if (label == "Audio output" && audioSelected && value in listOf("audiotrack", "opensles"))
-                add("Audio driver" to value)
-            if (numericStats[label]?.matches(value) == true) add(label to value)
-        }
     }
 }

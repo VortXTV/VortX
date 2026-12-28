@@ -213,6 +213,11 @@ struct XperiencePreparedExport: Sendable {
     private var attachment = UUID()
     private(set) var policy = PlaybackTitleQueuePolicy()
     private(set) var appendCalls = 0
+    var hiddenIDs = Set<String>()
+    var hasEligibleViewer: Bool { CoreBridge.shared.owner != nil }
+    func permitsPlaylistCandidates(_ candidates: [PlaybackTitleQueuePolicy.Candidate]) -> Bool {
+        hasEligibleViewer && candidates.allSatisfy { $0.hasPlaybackIdentity && !hiddenIDs.contains($0.contentID) }
+    }
     var admissionProblem = "The playlist will not fit. Nothing changed."
     func configure(candidates: [PlaybackTitleQueuePolicy.Candidate]) {
         owner = CoreBridge.shared.owner
@@ -220,6 +225,7 @@ struct XperiencePreparedExport: Sendable {
         policy = .init()
         precondition(policy.restorePending(candidates.map { .init(id: UUID(), candidate: $0) }))
         appendCalls = 0
+        hiddenIDs = []
     }
     func capturePlaylistImportTarget() -> PlaylistImportTarget? {
         guard let owner, CoreBridge.shared.nativePlaylistReceiptOwnerIsCurrent(owner) else { return nil }
@@ -234,10 +240,11 @@ struct XperiencePreparedExport: Sendable {
         return .init(candidates: policy.durableEntries.map(\.candidate),
             remainingCapacity: PlaybackTitleQueuePolicy.capacity - policy.count)
     }
-    func appendCandidates(_ candidates: [PlaybackTitleQueuePolicy.Candidate], target: PlaylistImportTarget) -> Bool {
+    func appendCandidates(_ candidates: [PlaybackTitleQueuePolicy.Candidate], target: PlaylistImportTarget,
+                          placement: PlaybackTitleQueuePolicy.Placement = .last) -> Bool {
         appendCalls += 1
         guard current(target) else { return false }
-        return policy.appendCandidates(candidates)
+        return policy.appendCandidates(candidates, placement: placement)
     }
 }
 

@@ -69,15 +69,32 @@ function isTextInput(node: EventTarget | null): boolean {
   return node.isContentEditable;
 }
 
+function miniControls() {
+  const player = el("player");
+  return player?.classList.contains("pl-mini") ? el("pl-mini-controls") : null;
+}
+
 /** The focus scope for the current surface. Player open -> [] (yield entirely). A chooser, preview or Detail overlay ->
  *  just the overlay (so the D-pad can't wander onto the surface behind it). Otherwise the persistent
  *  shell: brand, main content, and the tabbar. */
 function scopeRoots(): HTMLElement[] {
-  if (isPlayerOpen()) return [];
+  if (isPlayerOpen() && !miniControls()) return [];
+  const intro = el("cinema-intro");
+  if (intro) return [intro];
+  const recordings = el("live-recordings");
+  if (recordings) return [recordings];
+  const comments = el("trakt-reader");
+  if (comments) return [comments];
+  const menu = el("card-menu");
+  if (menu) return [menu];
   const chooser = el("source-badge-chooser");
   if (chooser) return [chooser];
   const preview = el("discover-preview");
   if (preview) return [preview];
+  const trailer = el("featured-expanded");
+  if (trailer) return [trailer];
+  const multiview = el("live-multiview");
+  if (multiview) return [multiview];
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) return [detail];
   const roots: HTMLElement[] = [];
@@ -87,10 +104,12 @@ function scopeRoots(): HTMLElement[] {
   if (brand) roots.push(brand);
   if (main) roots.push(main);
   if (tabbar) roots.push(tabbar);
+  const mini = miniControls();
+  if (mini) roots.push(mini);
   return roots;
 }
 
-const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /** Is `node` laid out and not hidden? Rect-based so it also works for the position:fixed tabbar/brandbar
  *  (which have no offsetParent). Off-screen-but-scrollable rail cards intentionally still count. */
@@ -200,6 +219,62 @@ function move(dir: Dir): void {
   if (!roots.length) return;
   const current = ensureSeated(roots);
   if (!current) return;
+  if (current.matches('#library-music [data-music="seek"]') && (dir === "left" || dir === "right")) {
+    const seek = current as HTMLInputElement;
+    seek.value = String(Math.max(0, Math.min(Number(seek.max), Number(seek.value) + (dir === "left" ? -5 : 5))));
+    seek.dispatchEvent(new Event("input"));
+    return;
+  }
+  // Left and right move the caret. Traverse every field in reading order, including
+  // adjacent columns, with just the two remaining remote or controller directions.
+  const index = current.closest<HTMLElement>("#discover-index");
+  if (index && (dir === "up" || dir === "down")) {
+    const title = index.querySelector<HTMLElement>('[data-browse="title"]');
+    const person = index.querySelector<HTMLElement>('[data-browse="person"]');
+    const role = index.querySelector<HTMLElement>('[data-browse="role"][aria-pressed="true"]');
+    const target = dir === "down" ? current === title ? person : current === person ? role : null
+      : current === person ? title : current.dataset.browse === "role" ? person : null;
+    if (target) { focusEl(target); return; }
+  }
+  const filters = current.closest<HTMLElement>("#discover-editor");
+  if (filters && (dir === "up" || dir === "down")) {
+    const save = filters.querySelector<HTMLElement>('[data-discover="save"]:not([disabled])');
+    const shelf = filters.querySelector<HTMLElement>('[data-discover="shelf"]:not([disabled]):not([hidden])');
+    const name = filters.querySelector<HTMLElement>('[data-filter="name"]');
+    if (current === name && dir === "down" && save) { focusEl(save); return; }
+    if (current === save && dir === "up" && name) { focusEl(name); return; }
+    if (current === save && dir === "down" && shelf) { focusEl(shelf); return; }
+    if (current === shelf && dir === "up" && save) { focusEl(save); return; }
+    const fields = [...filters.querySelectorAll<HTMLElement>(".discover-taste input, .discover-fields input")];
+    const index = fields.indexOf(current);
+    const entry = filters.querySelector<HTMLElement>('[data-value][aria-pressed="true"]');
+    const target = index >= 0 ? (dir === "up" ? fields[index - 1] : fields[index + 1] ?? entry)
+      : dir === "up" && current.hasAttribute("data-value") ? fields[fields.length - 1] : null;
+    if (target) { focusEl(target); return; }
+  }
+  // A long comment needs several remote presses before the next control.
+  if ((dir === "up" || dir === "down") && (current.hasAttribute("data-trakt-body") || current.hasAttribute("data-detail-reader"))) {
+    const distance = Math.max(1, Math.floor(current.clientHeight * 0.8));
+    const end = current.scrollHeight - current.clientHeight;
+    if (dir === "up" ? current.scrollTop > 0 : current.scrollTop < end - 1) {
+      current.scrollTop += dir === "up" ? -distance : distance;
+      return;
+    }
+  }
+  const mini = miniControls();
+  if (mini?.contains(current)) {
+    // Keep adjacent compact controls predictable, even over dense poster rails.
+    const row = Array.from(mini.querySelectorAll<HTMLElement>("button"));
+    const i = row.indexOf(current);
+    if (dir === "left" || dir === "right") {
+      const delta = (dir === "right" ? 1 : -1) * (getComputedStyle(mini).direction === "rtl" ? -1 : 1);
+      const button = row[i + delta];
+      if (button) { button.focus({ preventScroll: true }); return; }
+    } else if (dir === "down") {
+      const tab = document.querySelector<HTMLElement>(".tab.active");
+      if (tab) { focusEl(tab); return; }
+    }
+  }
   const from = current.getBoundingClientRect();
   const candidates = focusablesIn(roots);
   let best: HTMLElement | null = null;
@@ -221,23 +296,136 @@ function move(dir: Dir): void {
  *  playerControls.ts and main.ts, extended with the top-level exit a TV Back button needs. `canExit` is false in
  *  a browser tab, where Home has nowhere further back; the return says whether anything happened. */
 function back(canExit = true): boolean {
-  if (isPlayerOpen()) {
+  if (isPlayerOpen() && !miniControls()) {
     if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
     return true;
   }
+  const intro = el("cinema-intro")?.querySelector<HTMLElement>('[data-cinema="cancel"]');
+  if (intro) { intro.click(); return true; }
+  const tripClose = '[data-trip="toggle"][aria-expanded="true"]';
+  const recordingsBack = el("live-recordings")?.querySelector<HTMLElement>(tripClose) ??
+    el("live-recordings")?.querySelector<HTMLElement>('[data-record="close"]');
+  if (recordingsBack) { recordingsBack.click(); return true; }
+  const comments = el("trakt-reader")?.querySelector<HTMLElement>("[data-trakt-close]");
+  if (comments) { comments.click(); return true; }
+  const menu = el("card-menu") ?? el("card-trailer-status");
+  if (menu) { menu.click(); return true; }
   const keep = el("source-badge-chooser")?.querySelector<HTMLElement>('[data-choice="keep"]');
   if (keep) { keep.click(); return true; }
   const previewBack = el("discover-preview")?.querySelector<HTMLElement>('[data-preview="back"]');
   if (previewBack) { previewBack.click(); return true; }
+  const trailerBack = el("featured-expanded")?.querySelector<HTMLElement>("[data-trailer-back]");
+  if (trailerBack) { trailerBack.click(); return true; }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
-    navigate({ name: "home" });
+    const cancelMarks = detail.querySelector<HTMLButtonElement>("[data-cancel-prefix]");
+    if (cancelMarks) { cancelMarks.click(); return true; }
+    const numbering = detail.querySelector<HTMLButtonElement>("[data-numbering-back]");
+    if (numbering && !detail.querySelector(".trailer-overlay")) { numbering.click(); return true; }
+    const trip = detail.querySelector<HTMLButtonElement>(tripClose);
+    if (trip && !detail.querySelector(".trailer-overlay")) { trip.click(); return true; }
+    const guide = detail.querySelector<HTMLButtonElement>('[data-action="advisory-edit"][aria-expanded="true"]') ??
+      detail.querySelector<HTMLButtonElement>('[data-action="advisory-reveal"][aria-pressed="true"]');
+    if (guide && !detail.querySelector(".trailer-overlay")) { guide.click(); return true; }
+    const reader = detail.querySelector<HTMLButtonElement>("#detail-reader-back");
+    if (reader && !detail.querySelector(".trailer-overlay")) { reader.click(); return true; }
+    const chart = detail.querySelector<HTMLButtonElement>('[data-action="season-chart"][aria-expanded="true"]');
+    if (chart) {
+      const trailer = detail.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
+      (trailer ?? chart).click();
+      return true;
+    }
+    const shuffle = detail.querySelector<HTMLButtonElement>('[data-shuffle="toggle"][aria-expanded="true"]');
+    const clear = detail.querySelector<HTMLButtonElement>(".episode-clear:not([hidden])");
+    const labels = detail.querySelector<HTMLButtonElement>('[data-action="episode-options"][aria-expanded="true"]');
+    const back = detail.querySelector<HTMLButtonElement>("[data-cast-return]") ??
+      detail.querySelector<HTMLButtonElement>("[data-on-demand-episode]");
+    if (shuffle || clear || labels || back) {
+      const trailer = detail.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
+      (trailer ?? shuffle ?? clear ?? labels ?? back)?.click();
+      return true;
+    }
+    navigate({ name: detail.querySelector("[data-on-demand-return]") ? "live" :
+      detail.querySelector("[data-mix-return], [data-queue-return]") ? "library" : "home" });
     return true;
+  }
+  // Several Settings editors can coexist. The focused one (or its opener)
+  // owns Back before any other expanded section or route navigation.
+  const main = el("main");
+  const badges = main?.querySelector<HTMLElement>('[data-badge-editor]:not([hidden])');
+  const editors = [
+    [el("playback-shortcuts"), '[data-shortcut-op="back"]'],
+    [el("portable-setup"), '[data-setup="cancel"]'],
+    [el("simple-view-preview"), '[data-view="cancel"]'],
+    [el("settings-order-editor"), '[data-section-op="done"]'],
+    [el("forget-comment-id"), "[data-health-keep]"],
+    [el("service-health"), "[data-health-close]"],
+    [el("release-calendar"), '[data-cal="close"]'],
+    [el("video-shelf"), "[data-video-back]"],
+    [el("history-stats"), "[data-stats-back]"],
+    [el("playback-check"), "[data-check-close]"],
+    [el("profile-copy"), "[data-copy-cancel]"],
+    [el("search-refinements"), '[data-refine="close"]'],
+    [el("library-music"), '[data-music="close"]'],
+    [el("playback-queue"), '[data-queue="cancel"]'],
+    [el("series-mixes"), '[data-mix="cancel"]'],
+    [main?.querySelector<HTMLElement>(".trip-planner"), tripClose],
+    [main?.querySelector<HTMLElement>("[data-episode-reset]:not([hidden])"), '[data-action="cancel-episode-reset"]'],
+    [main?.querySelector<HTMLElement>("[data-player-editor]:not([hidden])"), '[data-organize="done"]'],
+    [badges, badges?.querySelector('[data-badge-op="cancel"]:not([hidden])') ? '[data-badge-op="cancel"]:not([hidden])' : '[data-badge-op="done"]'],
+  ] as const;
+  let fallback: HTMLElement | undefined;
+  for (const [panel, selector] of editors) {
+    if (!panel || panel.closest("[hidden]")) continue;
+    const dismiss = panel.querySelector<HTMLElement>(selector);
+    if (!dismiss || dismiss.closest("[hidden]")) continue;
+    if (panel.contains(document.activeElement) ||
+        (panel.id && panel.id === document.activeElement?.getAttribute?.("aria-controls"))) {
+      dismiss.click();
+      return true;
+    }
+    fallback ??= dismiss;
+  }
+  const index = el("discover-index");
+  if (index && !index.hidden && parseRoute().name === "discover") {
+    index.querySelector<HTMLElement>('[data-browse="cancel"]')?.click();
+    return true;
+  }
+  const filters = el("discover-editor");
+  if (filters && !filters.hidden && parseRoute().name === "discover") {
+    filters.querySelector<HTMLElement>('[data-discover="cancel"]')?.click();
+    return true;
+  }
+
+  const clear = el("discover-filters")?.querySelector<HTMLElement>('[data-browse="clear"]');
+  if (clear && !clear.hidden && parseRoute().name === "discover") { clear.click(); return true; }
+  if (fallback) { fallback.click(); return true; }
+  const restore = miniControls()?.querySelector<HTMLButtonElement>("#pl-mini-restore");
+  if (restore) { restore.click(); return true; }
+  if (parseRoute().name === "offline") {
+    const cancel = el("main")?.querySelector<HTMLElement>("[data-offline-cancel]:not([hidden]), [data-offline-stop]");
+    if (cancel) cancel.click();
+    else navigate({ name: "library" });
+    return true;
+  }
+  if (parseRoute().name === "live") {
+    const wallBack = el("live-multiview")?.querySelector<HTMLElement>('[data-wall="back"]');
+    if (wallBack) { wallBack.click(); return true; }
+    const close = el("live-programme")?.querySelector<HTMLElement>('[data-action="live-close"]') ?? el("live-clear");
+    if (close && !close.hidden) { close.click(); return true; }
   }
   if (parseRoute().name !== "home") {
     navigate({ name: "home" });
     return true;
   }
+  const edit = el("edit-catalogs");
+  if (edit?.getAttribute("aria-expanded") === "true") {
+    const cancel = el("catalog-dashboard")?.querySelector<HTMLElement>("[data-genre-cancel]");
+    (cancel ?? edit).click();
+    return true;
+  }
+  const folder = el("main")?.querySelector<HTMLElement>('[data-home-folder][aria-expanded="true"]');
+  if (folder) { folder.click(); return true; }
   if (!canExit) return false;
   exitApp();
   return true;
@@ -265,6 +453,8 @@ function exitApp(): void {
 function onKeydown(e: KeyboardEvent): void {
   if (!active) return;
   const editing = isTextInput(document.activeElement);
+  if (editing && (e.isComposing || e.keyCode === 229) &&
+      (document.activeElement?.classList.contains("episode-query") || document.activeElement?.closest("#discover-editor, #discover-index"))) return;
 
   // BACK first, on every surface (including over the player).
   if (
@@ -277,13 +467,13 @@ function onKeydown(e: KeyboardEvent): void {
   ) {
     e.preventDefault();
     e.stopPropagation();
-    // One press dismisses one player surface, even when the remote repeats while held.
-    if (!e.repeat || !isPlayerOpen()) back();
+    // A held Back dismisses only one layer, even if the first press changed the route.
+    if (!e.repeat) back();
     return;
   }
 
   // While the player is open it owns the arrows / OK (seek, volume, play-pause); we only kept BACK above.
-  if (isPlayerOpen()) return;
+  if (isPlayerOpen() && !miniControls()) return;
 
   switch (e.key) {
     case "ArrowUp":
@@ -303,12 +493,8 @@ function onKeydown(e: KeyboardEvent): void {
       if (editing) return; // native submit / on-screen keyboard
       e.preventDefault();
       e.stopPropagation();
-      // TV capture clicks before the list can cancel a held OK. A redraw or Back to top can move focus.
-      if (e.repeat) {
-        const action = (document.activeElement as HTMLElement | null)?.dataset?.action;
-        if (el("source-badge-chooser") || document.activeElement?.closest(".source-results") ||
-            action === "toggle-sources" || action === "show-filtered" || action === "play-stream") return;
-      }
+      // OK activates once per press. A redraw can move focus or restore it to a switch.
+      if (e.repeat) return;
       (document.activeElement as HTMLElement | null)?.click();
       return;
     default:
@@ -325,8 +511,10 @@ const CONTROLLER_DIRECTIONS: Readonly<Record<string, Dir>> = { moveUp: "up", mov
  *  a poster left behind when its title page opened over it) only seats focus, so it never presses something hidden.
  *  Returns whether the press was used. */
 export function controllerNavigate(action: string): boolean {
+  // At the end of a rail the controller produces neither a DOM key nor a focus change.
+  if (el("featured")?.classList.contains("preview-playing")) window.dispatchEvent(new Event("vortx:controller-input"));
   if (action === "back") return back(active);
-  if (isPlayerOpen()) return false;
+  if (isPlayerOpen() && !miniControls()) return false;
   const roots = scopeRoots();
   if (!roots.length) return false;
   const dir = CONTROLLER_DIRECTIONS[action];

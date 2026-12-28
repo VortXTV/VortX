@@ -93,6 +93,7 @@ expected = {
         "queued visibility action rejects switched and ABA profile before any mutation",
         "visibility acknowledges full installed list and retained row can turn back on",
         "reorder needs the displayed revision and a complete permutation of installed rows",
+        "offlineTraktPreviewRechecksOwnerAndDoesNotReplayHistory",
         "portableHistoryCannotMakeAValidGenericAccountTooLargeToSync",
         "portableHistoryUsesOneVerifiedCheckpointAndRejectsStalePreviews",
         "portableHistoryRejectsCrossKeyTypeConflictsBeforeWritingAnyRows",

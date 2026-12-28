@@ -94,6 +94,19 @@ export function isEpisodeFinishKey(key: string): boolean {
   return typeof key === "string" && key.startsWith(EPISODE_PREFIX) && key.length > EPISODE_PREFIX.length;
 }
 
+/** A finished episode absent from a new listing makes the series count uncertain.
+ *  Look only at the exact parent encoded by episodeFinishKeys, including opaque IDs. */
+export function episodeFinishForSeries(key: string, series: string): boolean {
+  if (!isEpisodeFinishKey(key)) return false;
+  const title = canonicalProviderId(series, "series", true);
+  const unit = key.slice(EPISODE_PREFIX.length);
+  if (!unit.startsWith("[")) return !!title && unit !== title && canonicalProviderId(unit, "series", true) === title;
+  try {
+    const pair = JSON.parse(unit);
+    return !!title && Array.isArray(pair) && pair.length === 2 && pair[0] === title;
+  } catch { return false; }
+}
+
 export function episodeFinishKeys(identity: ContinueWatchingIdentity, resumeId: string): Set<string> {
   const keys = new Set<string>();
   if (normalizeType(identity.type) !== "series") return keys;

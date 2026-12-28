@@ -335,6 +335,14 @@ export function rankScore(s: Stream, sourceOrder?: readonly unknown[], prefer: r
   return score(s) + preferLift(s, prefer) + tierWeight(sourceTypeOf(s), sourceOrder);
 }
 
+/** The same weights used by Watch, without exposing preference text or provider data. */
+export function rankingFactors(row: Stream, settings: Settings) {
+  const preferred = preferLift(row, preferWords(settings.preferKeywords));
+  const tier = tierWeight(sourceTypeOf(row), settings.sourceOrder);
+  const quality = score(row);
+  return { preferred, tier, quality, total: tier + quality + preferred };
+}
+
 // ---- Remembered usenet releases ----------------------------------------------------------------
 // A usenet link this browser could not load at all is listed after every other source (in both ranking
 // modes) and labelled; it is never hidden, so a list of only those still offers one.
@@ -509,6 +517,21 @@ export function playbackFallbacks(
   return knownDeadLast([...decodable, ...undecodable], releases);
 }
 
+export interface WatchShortlist {
+  considered: number;
+  ranked: number;
+}
+
+/** Record just the final pool sizes at the existing decision point. The optimistic
+ *  format policy and the first-on-tie winner scan stay independent of the display. */
+function rankedWebChoice(pool: Stream[], sourceOrder: readonly unknown[] | undefined, prefer: string[],
+  evidence?: WeakMap<Stream, WatchShortlist>): Stream {
+  const ranked = webReadyPool(pool);
+  const winner = highest(ranked, sourceOrder, prefer);
+  evidence?.set(winner, { considered: pool.length, ranked: ranked.length });
+  return winner;
+}
+
 /** The single best playable stream across all groups, for the one-press "Watch". In a browser, prefers a
  *  web-ready source (decodable audio, no HEVC, a browser-muxable container) so Watch doesn't auto-pick a
  *  DTS-HD/TrueHD or MKV remux that plays silently or renders a black <video>; falls back to the ranked best
@@ -518,10 +541,11 @@ export function best(
   sourceOrder?: readonly unknown[],
   releases: ReleaseSnapshot = EMPTY_RELEASES,
   preferKeywords = "",
+  evidence?: WeakMap<Stream, WatchShortlist>,
 ): Stream | undefined {
   const all = groups.flatMap((g) => g.streams).filter(isPlayable);
   if (!all.length) return undefined;
-  return highest(webReadyPool(preferNotDead(all, releases)), sourceOrder, preferWords(preferKeywords));
+  return rankedWebChoice(preferNotDead(all, releases), sourceOrder, preferWords(preferKeywords), evidence);
 }
 
 function highest(pool: Stream[], sourceOrder?: readonly unknown[], prefer: readonly string[] = []): Stream {
@@ -554,15 +578,16 @@ export function pickPreferred(
   sourceOrder?: readonly unknown[],
   releases: ReleaseSnapshot = EMPTY_RELEASES,
   preferKeywords = "",
+  evidence?: WeakMap<Stream, WatchShortlist>,
 ): Stream | undefined {
-  if (!maxRes) return best(groups, sourceOrder, releases, preferKeywords);
+  if (!maxRes) return best(groups, sourceOrder, releases, preferKeywords, evidence);
   const all = preferNotDead(groups.flatMap((g) => g.streams).filter(isPlayable), releases);
   if (!all.length) return undefined;
   const eligible = all.filter((s) => {
     const r = resolutionOf(s);
     return r === null || r <= maxRes;
   });
-  return highest(webReadyPool(eligible.length ? eligible : all), sourceOrder, preferWords(preferKeywords));
+  return rankedWebChoice(eligible.length ? eligible : all, sourceOrder, preferWords(preferKeywords), evidence);
 }
 
 /** Enriched label for the Watch button, from the EXACT stream best() plays ("4K - HDR - Remux"). The
@@ -611,6 +636,7 @@ export function variantOptions(
   wanted: string,
   releases: ReleaseSnapshot = EMPTY_RELEASES,
   preferKeywords = "",
+  focused?: Stream,
 ): QualityOption[] {
   const playable = groups.flatMap((g) => g.streams).filter((s) => !hasArchive(s) && tierOf(s) === wanted);
   const prefer = preferWords(preferKeywords);
@@ -618,6 +644,8 @@ export function variantOptions(
   // with a Prefer word stands for its flavor over a plainer one.
   const rank = (s: Stream): number =>
     score(s) + preferLift(s, prefer) + (releases.verdict(s) === "dead" ? DEAD_RELEASE_SINK : 0);
+  // A focused choice may represent its flavor only while it is still eligible and not known dead.
+  const held = focused && releases.verdict(focused) !== "dead" ? focused : undefined;
   const bestByKey: Record<string, { score: number; stream: Stream }> = {};
   for (const s of playable) {
     const t = qualityText(s);
@@ -631,7 +659,8 @@ export function variantOptions(
     else if (t.includes("dts-hd") || t.includes("dts hd")) tags.push("DTS-HD");
     const key = tags.length ? tags.join(" · ") : "Standard";
     const sc = rank(s);
-    if (bestByKey[key] && bestByKey[key].score >= sc) continue;
+    const prior = bestByKey[key];
+    if (prior && (prior.stream === held || (s !== held && prior.score >= sc))) continue;
     bestByKey[key] = { score: sc, stream: s };
   }
   return Object.entries(bestByKey)
@@ -739,6 +768,11 @@ function releaseClass(t: string): { tag: string; points: number } {
   if (DVD_RIP_RE.test(t)) return { tag: "", points: -200 };
   return { tag: "", points: 0 };
 }
+/** The shortlist must keep the same quality floor even when different releases share a badge. */
+export function releaseClassScore(stream: Stream): number {
+  return releaseClass(qualityText(stream)).points;
+}
+
 /** No letter on either side: "AAC2.0" and "HE-AAC" read AAC, a name such as Isaac does not. */
 const AAC_RE = /(?<![a-z])aac(?![a-z])/;
 /** A whole token, as the Hide AV1 filter reads it: "SVT-AV1" is AV1, the dav1d decoder's name is not. */
@@ -854,7 +888,7 @@ export function displaySeeders(s: Stream): number | null {
   return displaySeedersIn(withoutRowNoise(measurementText(s)));
 }
 
-// ---- Source list sort (Best / Size / Seeders) -----------------------------------------------------
+// ---- Source list sort (Add-on / Best / Size / Seeders) -----------------------------------------------------
 
 /** Even a whole season pack is a few terabytes at most; a bigger number in provider text is not a file size. */
 const SIZE_SORT_CEILING_GB = 10_000;
@@ -872,7 +906,18 @@ export function seedersForSort(s: Stream): number {
 
 /** The rows in the chosen order: Best keeps the ranked order; Size and Seeders sort largest first, keeping the
  *  ranked order between equals. Returns a new array, so each row keeps its own add-on and index. */
-export function sortedSourceRows<T extends { stream: Stream }>(rows: readonly T[], sort: SourceSort | string): T[] {
+export function sortedSourceRows<T extends { stream: Stream }>(
+  rows: readonly T[], sort: SourceSort | string, supplied?: readonly RankedGroup[],
+): T[] {
+  if ((sort === "addon" || sort === "best") && supplied) {
+    // Keep the original indexes used by click validation. Only the requested positions
+    // come from this projection, so sorting cannot introduce hidden or revoked rows.
+    const positions = new Map<Stream, number>();
+    let next = 0;
+    for (const group of supplied) for (const stream of group.streams) positions.set(stream, next++);
+    return [...rows].sort((a, b) =>
+      (positions.get(a.stream) ?? next) - (positions.get(b.stream) ?? next));
+  }
   const key = sort === "size" ? sizeForSort : sort === "seeders" ? seedersForSort : null;
   if (!key) return [...rows];
   return rows
@@ -1038,6 +1083,51 @@ function conflictingEpisode(text: string, episode: Video): boolean {
   return false;
 }
 
+/** A signed source may expire during a long pause or the optional cinema intro.
+ * Check every declared deadline so a later one cannot conceal an earlier one. */
+export function sourceExpired(url: URL, now = Date.now()): boolean {
+  for (const [name, value] of url.searchParams) {
+    if (/^(?:expires?|expiry|exp)$/i.test(name) && /^\d+$/.test(value)) {
+      const expires = Number(value);
+      if ((expires < 1e12 ? expires * 1000 : expires) <= now) return true;
+    } else if (/^x-(?:amz|goog)-expires$/i.test(name)) {
+      const key = name.slice(0, -7).toLowerCase() + "date";
+      const starts = [...url.searchParams].filter(([field]) => field.toLowerCase() === key);
+      const stamp = starts[0]?.[1]?.match(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/);
+      if (starts.length !== 1 || !stamp || !/^\d{1,6}$/.test(value) || +value < 1 || +value > 604800) return true;
+      const issued = Date.parse(stamp[1] + "-" + stamp[2] + "-" + stamp[3] + "T" + stamp[4] + ":" + stamp[5] + ":" + stamp[6] + "Z");
+      if (!Number.isFinite(issued) || issued + Number(value) * 1000 <= now) return true;
+    }
+  }
+  return false;
+}
+
+/** A deliberate resume names the video but not a release. Refuse contradictory file labels
+ *  without requiring an add-on to supply language or binge metadata for a first selection. */
+export function matchesResumeFile(row: Stream, episode: Video | null): boolean {
+  return matchesDirectFile(row, episode, "incoming");
+}
+
+// A played link supplies file identity only. It is never reopened after the episode ends.
+export function matchesDirectFile(row: Stream, episode: Video | null, use: "played" | "incoming"): boolean {
+  if ("archive" in row || !linkAvailability(row) || !isWebReady(row)) return false;
+  try {
+    const url = new URL(row.url!);
+    if (url.username || url.password || (use === "incoming" && sourceExpired(url))) return false;
+    const members = [decodeURIComponent(url.pathname)];
+    for (const [name, value] of url.searchParams) {
+      if (/^(?:file(?:name)?|name|path)$/i.test(name)) members.push(value);
+    }
+    const text = reportedText(row, "\n") + "\n" + members.join("\n").toLowerCase();
+    if (members.some(member => /\.(?:torrent|nzb|rar|zip|7z|tar|tgz)$/i.test(member.trim())) ||
+        bounded(text, "sample|trailer|preview|extras?|bonus|pack")) return false;
+    for (const match of text.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/g)) {
+      if (Number(match[1]) !== episode?.season) return false;
+    }
+    return episode ? !conflictingEpisode(text, episode) : !EPISODE_LABEL.test(text);
+  } catch { return false; }
+}
+
 // Extra evidence is only usable for this exact member. A pack label alone, a
 // different range, an alternative episode or a second file is insufficient.
 function exactAudioMember(stream: Stream, episode: Video, language: string, path: string): boolean {
@@ -1075,6 +1165,35 @@ function exactAudioMember(stream: Stream, episode: Video, language: string, path
 /** Only unambiguous, instant rows can be considered for automatic playback. A cache
  *  marker on a raw torrent never turns it into a ready HTTP file. */
 export function continuityFacts(stream: Stream, episode?: Video | null): { language: string; tier: "direct" | "cached" } | null {
+  return continuityEvidence(stream, episode, false);
+}
+
+// Only a genuinely absent declaration can use an observed track. Keep every veto
+// in the normal parser, including conflicting fields outside the technical tags.
+export function englishDirectEvidence(stream: Stream, episode: Video, path: string, seriesPrefix?: string): "declared" | "absent" | null {
+  // A filename often occurs in both the description and the hints. Remove the
+  // verified title only from copies of that exact file, never from other claims.
+  const file = seriesPrefix && stream.behaviorHints?.filename?.toLowerCase();
+  const audioText = (text: string) => file && seriesPrefix
+    ? text.replaceAll(file, () => file.slice(seriesPrefix.length)) : text;
+  const facts = continuityEvidence(stream, episode, true, audioText);
+  if (!facts || facts.tier !== "direct" || (facts.language && facts.language !== "en")) return null;
+  const text = audioText(reportedText(stream, "\n") + "\n" + path.toLowerCase());
+  const outsideName = [stream.title, stream.description, stream.behaviorHints?.filename, path].join("\n").toLowerCase();
+  if (DEBRID_TAG_RE.test(outsideName) || DEBRID_SERVICE_NAME_RE.test(outsideName) ||
+      UNSUPPORTED_LANGUAGE.test(text) || SUBTITLE_LABEL.test(text) || isMultiLanguage(text) ||
+      bounded(text, "dub|dubbed|subbed|subs?|und|unknown|commentary|multi|dual|fr|es|de|ja|zh|hi|it|ru|pt|ko|ar") ||
+      bounded(text, "nl|nld|dut|pl|pol|tr|tur|th|tha|vi|vie|ind|sv|swe|da|dan|fi|fin|nor|nb|nn|cy|cym|wel") ||
+      audioLanguageCodes(text).some(code => code !== "en") ||
+      /[\u{1f1e6}-\u{1f1ff}]/u.test(text.replace(/🇬🇧|🇺🇸/gu, ""))) return null;
+  for (const [tag] of text.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
+    if (AUDIO_ISO_CODES[tag] && AUDIO_ISO_CODES[tag] !== "en") return null;
+  }
+  return facts.language ? "declared" : "absent";
+}
+
+function continuityEvidence(stream: Stream, episode: Video | null | undefined, allowAbsent: boolean,
+  audioText?: (text: string) => string) {
   if (hasArchive(stream)) return null;
   const text = qualityText(stream);
   const tier = instantTier(stream, text);
@@ -1086,7 +1205,7 @@ export function continuityFacts(stream: Stream, episode?: Video | null): { langu
   for (const match of measures.matchAll(HEIGHT)) if (isHeight(measures, match)) sizes.add(match[1]);
   if (bounded(text, "4k") || bounded(text, "uhd")) sizes.add("2160");
   if (sizes.size > 1) return null;
-  const tags = streamTechnicalTags(stream, withoutRowNoise);
+  const tags = streamTechnicalTags(stream, audioText ? text => withoutRowNoise(audioText(text)) : withoutRowNoise);
   if (isMultiLanguage(tags) || bounded(tags, "(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado")) return null;
   if (bounded(text, "dub|dubbed") && isMultiLanguage(text)) return null;
   // A second language outside the row parser's supported set is still a conflict.
@@ -1102,6 +1221,7 @@ export function continuityFacts(stream: Stream, episode?: Video | null): { langu
       if (!languages.length) languages.push(track.language);
     } else if (conflictingEpisode(text, episode) || conflictingEpisode(path, episode)) return null;
   }
+  if (allowAbsent && !languages.length) return { language: "", tier };
   if (languages.length !== 1) return null;
   for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
     const code = AUDIO_ISO_CODES[token];
@@ -1140,6 +1260,8 @@ export interface SourceRowFacts {
   /** Legacy cross-client parsing includes direct links. Display rows require account evidence instead. */
   showsCached: boolean;
   linkLabel?: "Web link" | "Instant per add-on";
+  /** Optional player guidance. Never part of a saved badge. */
+  reason?: string;
 }
 
 /** The viewer's audio languages first, in the viewer's own order, then the rest in sorted order. */
@@ -1367,7 +1489,7 @@ const audioLabels = LANGUAGE_TOKENS.flatMap(([code, tokens]) => tokens
 const SUBTITLE_LABEL = boundedPattern("(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado|中字|字幕|简体|繁體");
 const AUDIO_LABEL = boundedPattern("audio|dubbed");
 
-function statedAudio(stream: Stream): Set<string> {
+export function statedAudio(stream: Stream): ReadonlySet<string> {
   const languages = new Set<string>();
   for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
     if (typeof field !== "string") continue;
@@ -1401,7 +1523,7 @@ export interface UnknownEffects {
  *  Returns groups with the same shape but pruned `streams`. Filters that only make sense for torrents
  *  (dead-torrent, direct-links-only) still run so the surfaced/greyed torrent list honours them too. */
 export function applyStreamFilters(groups: StreamGroup[], s: Settings,
-  local?: SourcePreferences, effects?: UnknownEffects): StreamGroup[] {
+  local?: SourcePreferences, effects?: UnknownEffects, rejected?: WeakMap<Stream, string>): StreamGroup[] {
   // Pattern mode reads each field as one pattern; otherwise they are comma separated plain words. Any one
   // Hide word hides a source and any one Require word keeps it, as the Apple and Android apps read the same
   // synced words (the Require field is "Only words" there).
@@ -1412,36 +1534,40 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
   const needPattern = patterns ? userPattern(s.requireWords) : null;
   const viewerLang = s.preferredAudioOnly ? rowViewerLanguage(s.audioLang ?? "") : "";
   const supportedLanguage = !!viewerLang && LANGUAGE_TOKENS.some(([code]) => code === viewerLang);
+  const exclude = (stream: Stream, reason: string) => {
+    rejected?.set(stream, reason);
+    return false;
+  };
   const filterOne = (stream: Stream): boolean => {
-    if (hasArchive(stream)) return false;
+    if (hasArchive(stream)) return exclude(stream, "Archive unavailable");
     const t = qualityText(stream);
-    if (s.directLinksOnly && isTorrent(stream)) return false;
-    if (s.instantOnly && !linkAvailability(stream)) return false;
-    if (s.hideDeadTorrents && isDeadTorrent(stream)) return false;
-    if (s.hdrOnly && !isHDRish(t)) return false;
-    if (s.hideAV1 && isAV1(t)) return false;
-    if (s.safetyFilter !== "off" && CAM_RE.test(t)) return false;
-    if (s.safetyFilter === "strict" && FAKE_RE.test(t)) return false;
+    if (s.directLinksOnly && isTorrent(stream)) return exclude(stream, "Direct links only");
+    if (s.instantOnly && !linkAvailability(stream)) return exclude(stream, "No instant link reported");
+    if (s.hideDeadTorrents && isDeadTorrent(stream)) return exclude(stream, "Hidden by the torrent filter");
+    if (s.hdrOnly && !isHDRish(t)) return exclude(stream, "HDR required");
+    if (s.hideAV1 && isAV1(t)) return exclude(stream, "AV1 hidden");
+    if (s.safetyFilter !== "off" && CAM_RE.test(t)) return exclude(stream, "Hidden by the safety filter");
+    if (s.safetyFilter === "strict" && FAKE_RE.test(t)) return exclude(stream, "Hidden by the strict safety filter");
     if (s.maxQuality) {
       const r = resolutionOf(stream);
-      if (r !== null && r > s.maxQuality) return false;
+      if (r !== null && r > s.maxQuality) return exclude(stream, "Above your quality limit");
     }
     if (s.maxFileSizeGB) {
       const gb = local?.hideUnknownSize ? statedSizeGB(stream) ?? 0 : sizeGB(measurementText(stream));
-      if (gb > 0 && gb > s.maxFileSizeGB) return false;
+      if (gb > 0 && gb > s.maxFileSizeGB) return exclude(stream, "Above your file size limit");
     }
     if (s.minResolution) {
       const r = resolutionOf(stream);
-      if (r !== null && r < s.minResolution) return false; // a floor on stated quality; unstated is kept
+      if (r !== null && r < s.minResolution) return exclude(stream, "Below your minimum quality"); // a floor on stated quality; unstated is kept
     }
     const languages = local?.hideUnknownAudio ? statedAudio(stream) : null;
     if (supportedLanguage && (languages
       ? languages.size === 1 && !languages.has(viewerLang)
-      : singleForeignAudio(stream, t, viewerLang))) return false;
-    if (hide.length && hide.some((w) => t.includes(w))) return false;
-    if (need.length && !need.some((w) => t.includes(w))) return false;
-    if (hidePattern?.test(t)) return false;
-    if (needPattern && !needPattern.test(t)) return false;
+      : singleForeignAudio(stream, t, viewerLang))) return exclude(stream, "Only another audio language reported");
+    if (hide.length && hide.some((w) => t.includes(w))) return exclude(stream, "Matches a Hide rule");
+    if (need.length && !need.some((w) => t.includes(w))) return exclude(stream, "No required term found");
+    if (hidePattern?.test(t)) return exclude(stream, "Matches a Hide rule");
+    if (needPattern && !needPattern.test(t)) return exclude(stream, "Required pattern missing");
 
     // Measure each enabled check against the same playable set. A row missing
     // two fields counts against both, but leaves the result only once.
@@ -1456,6 +1582,9 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
       if (audio) effects.audio++;
       if (keep) effects.after++;
     }
+    if (!keep && rejected) rejected.set(stream, [
+      quality && "Quality unknown", size && "File size unknown", audio && "Audio language unknown",
+    ].filter(Boolean).join(" · "));
     return keep;
   };
   return groups.map((g) => ({ ...g, streams: g.streams.filter(filterOne) }));

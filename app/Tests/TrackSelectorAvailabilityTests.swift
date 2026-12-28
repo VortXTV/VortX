@@ -21,6 +21,8 @@ struct TrackPreferences {
     let subtitleLanguages: [String]
     let forcedPolicy: ForcedPolicy
     let rejectTerms: [String]
+    var hearing: TrackHearingPreference = .auto
+    var originalAudio = false
 
     static let subtitlesOnlyPreferred = false
     static let current = TrackPreferences(

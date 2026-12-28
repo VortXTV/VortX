@@ -2,7 +2,8 @@ package com.vortx.android.player
 
 import com.vortx.android.engine.VortxJniBindings
 import com.vortx.android.engine.VortxNativeRuntime
-import com.vortx.android.singularity.LanguageIndexClient
+import com.vortx.android.model.TrackPreferences
+import com.vortx.android.player.subtitles.SubtitlePoolClient.PooledSubtitle
 import java.security.MessageDigest
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -14,17 +15,12 @@ import org.json.JSONTokener
 internal object AutomaticCaptionChoice {
     const val FEATURE = "subtitleChoice"
     private const val LIMIT = 128
-    private val code = Regex("[a-zA-Z]{2,3}(?:-[a-zA-Z]{4})?(?:-(?:[a-zA-Z]{2}|[0-9]{3}))?")
     private val separators = Regex("[^\\p{L}\\p{N}]+")
 
-    private fun language(raw: String): String? {
-        if (raw.length > 16) return null
-        val tag = raw.replace('_', '-').lowercase(Locale.ROOT)
-        if (!code.matches(tag)) return null
-        val primary = tag.substringBefore('-')
-        val base = LanguageIndexClient.foldLanguage(primary)?.takeIf { it.length == 2 && it != "un" } ?: return null
-        return base + tag.removePrefix(primary)
-    }
+    private fun language(raw: String): String? = RegionalTrackLanguage.parse(raw)?.takeIf { it.base.length == 2 }?.tag
+
+    private fun AddonSubtitle.languageTag() =
+        RegionalTrackLanguage.read(lang, releaseName)?.takeIf { it.base.length == 2 }
 
     fun isForced(offer: AddonSubtitle): Boolean =
         offer.forced || "forced" in offer.releaseName.orEmpty().lowercase(Locale.ROOT).split(separators)
@@ -54,11 +50,57 @@ internal object AutomaticCaptionChoice {
 
     /** Use the same language identities at the player boundary as inside the chooser. */
     fun firstLanguageMatch(offers: List<AddonSubtitle>, languages: List<String>): AddonSubtitle? {
-        val ordered = languages.take(32).mapNotNull { language(it)?.substringBefore('-') }
-        return offers.minByOrNull { offer ->
-            val code = language(offer.lang)?.substringBefore('-')
-            ordered.indexOf(code).takeIf { it >= 0 } ?: Int.MAX_VALUE
-        }?.takeIf { language(it.lang)?.substringBefore('-') in ordered }
+        val desired = languages.take(32).mapNotNull(RegionalTrackLanguage::parse)
+        return offers.minByOrNull { desired.priority(it.languageTag()) }
+            ?.takeIf { desired.priority(it.languageTag()) != RegionalTrackLanguage.NO_MATCH }
+    }
+
+    /** Reorder only the already admitted inventory. Keep its exact object for owner and mount checks. */
+    fun localDialogue(offers: List<AddonSubtitle>, languages: List<String>, preferences: TrackPreferences): AddonSubtitle? {
+        if (languages.size !in 1..32 || preferences.rejectTerms.size > 64) return null
+        val desired = languages.mapNotNull(RegionalTrackLanguage::parse)
+        val prefer = preferences.preferSdh
+        val avoid = preferences.regional.avoidSdh
+        var best: AddonSubtitle? = null
+        var bestTag: RegionalTrackLanguage? = null
+        var priority = RegionalTrackLanguage.NO_MATCH
+        var bestAccessible = false
+        for (offer in offers) {
+            val title = offer.releaseName.orEmpty()
+            if (title.length > 512 || isForced(offer)) continue
+            val tag = offer.languageTag() ?: continue
+            val rank = desired.priority(tag)
+            if (rank == RegionalTrackLanguage.NO_MATCH || rank > priority) continue
+            val accessible = isSdhLabel(title)
+            if (preferences.rejectTerms.any {
+                it.isNotEmpty() && title.contains(it, true) && !((prefer || avoid) && accessible && it.equals("sdh", true))
+            }) continue
+            if (rank == priority && (bestTag != tag || !prefer && !avoid || bestAccessible == prefer || accessible != prefer)) continue
+            best = offer
+            bestTag = tag
+            priority = rank
+            bestAccessible = accessible
+        }
+        return best
+    }
+
+    fun installedDialogue(offers: List<AddonSubtitle>, languages: List<String>, preferences: TrackPreferences): AddonSubtitle? {
+        val first = localDialogue(offers, languages, preferences) ?: return null
+        val tag = first.languageTag()?.tag ?: return null
+        val rejected = if (preferences.regional.avoidSdh && isSdhLabel(first.releaseName))
+            preferences.rejectTerms.filterNot { it.equals("sdh", true) } else preferences.rejectTerms
+        // A bare fallback such as "en" must not reopen "en-US". Keep the selected SDH
+        // role too, since choosing among installed releases must preserve an explicit Avoid.
+        val accessible = isSdhLabel(first.releaseName)
+        val matching = offers.filter { it.languageTag()?.tag == tag && isSdhLabel(it.releaseName) == accessible }
+        return choose(matching, first, tag, preferences.preferSdh, rejected)
+    }
+
+    fun pooledDialogue(offers: List<PooledSubtitle>, languages: List<String>, contentKey: String): PooledSubtitle? {
+        val desired = languages.mapNotNull(RegionalTrackLanguage::parse)
+        return offers.asSequence().filter { it.contentKey == contentKey }
+            .minByOrNull { desired.priority(RegionalTrackLanguage.parse(it.lang)) }
+            ?.takeIf { desired.priority(RegionalTrackLanguage.parse(it.lang)) != RegionalTrackLanguage.NO_MATCH }
     }
 
     private fun resolve(query: String): String =
@@ -90,15 +132,15 @@ internal object AutomaticCaptionChoice {
         if (wanted.isEmpty()) return null
         fun candidate(index: Int): Candidate? {
             val offer = offers[index]
-            val tag = language(offer.lang) ?: return null
+            val tag = offer.languageTag()?.tag ?: return null
             val title = offer.releaseName.orEmpty()
             if (title.length > 512) return null
             val tokens = title.lowercase(Locale.ROOT).split(separators)
-            val sdh = "sdh" in tokens
+            val sdh = isSdhLabel(title)
             if (rejected.any { it.isNotEmpty() && !(preferSdh && sdh && it.equals("sdh", true)) && title.contains(it, true) }) {
                 return null
             }
-            return Candidate(index, tag, offer.forced || "forced" in tokens, sdh || "cc" in tokens)
+            return Candidate(index, tag, offer.forced || "forced" in tokens, sdh)
         }
 
         // The first full dialogue fixes the variant. Only an explicit preference may move a

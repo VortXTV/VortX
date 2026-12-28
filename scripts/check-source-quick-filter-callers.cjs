@@ -89,7 +89,8 @@ function contract(s) {
   has(between(s.model, 'func beginRefresh()', 'private func resetSettlementDeadline('),
     ['quickFilterWork?.cancel()', 'quickFilterSession.beginRefresh()'], 'same-title refresh retires displayed results');
   const retired = s.model.slice(s.model.indexOf('func sourceIndexLifecycleDidClose('));
-  has(retired, ['retireQuickFilters()'], 'index closure retires the filter scan');
+  has(retired, ['retireQuickFilters(preservingOrder: true)'], 'index closure retires the filter scan without resetting the displayed sort');
+  has(display, ['capture == snapshot?.capture else {\n            retireQuickFilters(preservingOrder: true)'], 'cache retirement preserves only the sort request');
   const deadlineOwner = s.model.includes('private func pageIdentity(') ? 'pageIdentity' : 'outputIdentity';
   has(between(s.model, 'if identityChanged {', 'resetSettlementDeadline(for: ' + deadlineOwner + '(for: next))'),
     ['retireQuickFilters()'], 'title change retires the filter scan');
@@ -97,7 +98,7 @@ function contract(s) {
   has(cleanup, ['quickFilterWork?.cancel()'], 'dismissal cancels the filter scan');
   if (display.includes('private var waitingExpiryTask:'))
     has(cleanup, ['waitingExpiryTask?.cancel()'], 'dismissal cancels the pending expiry');
-  has(display, ['quickFilterSession.invalidate()', 'quickFilterIdentity = nil', 'quickFilterProfileID = nil',
+  has(display, ['quickFilterSession.invalidate(preservingOrder: preservingOrder)', 'quickFilterIdentity = nil', 'quickFilterProfileID = nil',
     'quickFilterCacheCapture = nil'], 'retired source projection cannot be repopulated by a late cache event');
   const cache = between(s.model, 'Publishers.CombineLatest(debridCache.$cachedHashes', '        var events:');
   has(cache, ['debridCache.$cachedUsenetURLs', '.removeDuplicates', '.receive(on: DispatchQueue.main)',
@@ -111,7 +112,8 @@ function contract(s) {
   has(producer, ['self.cacheGeneration == generation', 'self.usenetGeneration == generation',
     'CredentialScopeRegistry.shared.isCurrent(capture)', 'self.lastQueriedCapture = capture',
     'self.lastUsenetQueriedCapture = capture'], 'successful owner-fenced cache producers');
-  has(s.policy, ['guard selection.isActive else { return groups }', String.raw`rows.map(\.stream)`,
+  has(s.policy, ['let visible = wantsBest ? bestGroups ?? groups : groups',
+    'guard selection.isActive else { return visible }', 'return visible.compactMap { group in', String.raw`rows.map(\.stream)`,
     'row.cacheHash.map(cachedHashes.contains) == true', 'row.cacheURLs.contains(where: cachedUsenetURLs.contains)',
     'if ranges.isEmpty { ranges.insert(.unknown) }', 'if codecs.isEmpty { codecs.insert(.unknown) }',
     'let occurrence = used[key, default: 0]', 'used[key] = occurrence + 1',
@@ -134,7 +136,8 @@ function contract(s) {
   need(!/SourceSearch\.document|searchLabel\(/.test(identity), 'the rank rebuild builds no search words');
   const projected = between(s.policy, 'func project(', '    /// The actual model');
   need(!/\.sort(?:ed)?\(/.test(projected), 'projection preserves admitted source order');
-  has(s.policy, ['struct Session: Sendable', 'groups = index.project(selection,', 'mutating func invalidate() { self = Session() }',
+  has(s.policy, ['struct Session: Sendable', 'groups = index.project(selection,', 'mutating func invalidate(preservingOrder: Bool = false)',
+    'let requested = preservingOrder && manualBest', 'self = Session()\n            manualBest = requested',
     'guard scopeIsCurrent, !selection.confirmedCacheOnly || cacheIsCurrent else { return [] }'], 'actual tested session preserves All without cache availability');
   has(s.controls, ['Cache: Confirmed', 'Reported range:', 'Reported codec:', 'Reset quick filters',
     'All ranges', 'All codecs', 'provider-reported, not verified', 'Play and Quality are unchanged',
@@ -151,16 +154,20 @@ function contract(s) {
     'quickFilters.search.text', 'change(quickFilters.searching($0))', 'change(quickFilters.searching(""))',
     'visibleGroups.reduce(0)', 'Every word must match', 'Clear search'], 'iPhone, iPad and Mac list search and count');
   has(s.tv, ['let groups = sourceList.groups', 'let best = sourceList.best',
-    'let visible = sourceList.quickFilterGroups.filter', 'for row in g.rows {', 'rows.append(row)',
+    'let visible = sourceList.quickFilterGroups.filter', 'let ordered = order?.promoted(sourceRows', 'rows.append(contentsOf: ordered.prefix(count))',
     'private typealias SourceRow = SourceQuickFilterPolicy.Row',
     'SourceQuickFilterControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters)',
     'filterBarOwnsUpEscape(groupsCount: groups.count, hasQuickFilters: true)',
     'sourceRowOwnsUpEscape(at: index, groupsCount: groups.count, hasQuickFilters: true)',
     'No sources match these list filters.'], 'TV source projection/focus wiring');
   has(s.tv, ['TVSourceSearchControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters, sort: $sourceSort)',
-    'if sourceSort == .best {', String.raw`SourceSortPolicy.sorted(visible.flatMap(\.rows), by: sourceSort,`,
-    'SourcePreferences.shared.defaultSourceSort = sourceSort.rawValue',
-    'sourceSort = SourceSortPolicy.Mode(key: SourcePreferences.shared.defaultSourceSort)'], 'TV search and sort order rows only');
+    'if sourceSort == .addon || sourceSort == .best {', String.raw`SourceSortPolicy.sorted(visible.flatMap(\.rows), by: sourceSort,`,
+    '@State private var sourceSort: SourceSortPolicy.Mode = .addon',
+    'sourceSort == .addon ? group.addonRows : group.rows'], 'TV search and sort order rows only');
+  has(list, ['@State private var sortMode: SourceSort = .addon', 'case .addon:   sorted = group.addonRows'], 'phone and Mac provider display order');
+  has(rebuild, ['supplied: assembled, addonOrder: addonOrder'], 'pre-score provider positions');
+  need(!s.tv.includes('SourcePreferences.shared.defaultSourceSort') &&
+       !list.includes('SourcePreferences.shared.defaultSourceSort'), 'source list sorting is scoped to this visit');
   has(s.tvSearch, ['next.search = SourceSearch.Query(text)', 'next.search = .empty',
     'let change: @MainActor (SourceQuickFilterPolicy.Selection) -> Void', 'Search sources'], 'TV search field is a list filter');
   const tags = between(s.ranking, 'static func flavorTags(', '    /// The parsed file size');
@@ -179,6 +186,9 @@ function contract(s) {
 }
 contract(sources);
 const mutations = [
+  ['policy', 'let visible = wantsBest ? bestGroups ?? groups : groups', 'let visible = groups'],
+  ['policy', 'guard selection.isActive else { return visible }', 'guard selection.isActive else { return groups }'],
+  ['policy', 'return visible.compactMap { group in', 'return groups.compactMap { group in'],
   ['model', 'reportedTags: StreamRanking.flavorTags', 'reportedTags: { _ in [] }'],
   ['model', 'quickFilterSession.beginRefresh()', ''],
   ['model', 'deinit {', 'func deferredCleanup() {'],
@@ -199,7 +209,9 @@ const mutations = [
   ['model', 'quickFilterProfileID != profileID', 'false'],
   ['model', 'let snapshot = debridCache?.confirmedCacheSnapshot', 'let snapshot = nil'],
   ['model', 'cacheIsCurrent: quickFilterCacheCapture.map { CredentialScopeRegistry.shared.isCurrent($0) } == true', 'cacheIsCurrent: true'],
-  ['model', 'quickFilterSession.invalidate()', ''],
+  ['model', 'quickFilterSession.invalidate(preservingOrder: preservingOrder)', ''],
+  ['model', 'retireQuickFilters(preservingOrder: true)', 'retireQuickFilters()'],
+  ['policy', 'let requested = preservingOrder && manualBest', 'let requested = true'],
   ['model', 'quickFilterSession.displayed(', 'quickFilterOwner.map { _ in [] } ?? quickFilterSession.displayed('],
   ['model', 'previous: previousQuickFilterIndex', 'previous: nil'],
   ['cache', 'lastQueriedCapture == capture && lastTorrentAccess.isCurrent ? cachedHashes : []', 'cachedHashes'],
@@ -232,7 +244,10 @@ const mutations = [
   ['memory', 'guard isEnabled(defaults: defaults) else { return }', ''],
   ['memory', 'let pills = selection.pills', 'let pills = selection'],
   ['search', 'enum SourceSearch {', 'enum SourceSearch { static let ranking = StreamRanking.self'],
-  ['tv', 'if sourceSort == .best {', 'if true {'],
+  ['tv', 'if sourceSort == .addon || sourceSort == .best {', 'if true {'],
+  ['tv', 'sourceSort == .addon ? group.addonRows : group.rows', 'group.rows'],
+  ['ios', 'case .addon:   sorted = group.addonRows', 'case .addon:   sorted = group.rows'],
+  ['model', 'supplied: assembled, addonOrder: addonOrder', 'supplied: ranked, addonOrder: []'],
   ['tvSearch', 'next.search = SourceSearch.Query(text)', 'next.search = .empty'],
   ['backup', '"vortx.streams.savedQuickFilters.",', ''],
   ['playbackMemory', 'SourceQuickFilterMemoryKeys.savedPrefix,', ''],

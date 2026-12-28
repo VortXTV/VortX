@@ -170,7 +170,7 @@ struct Issue164TraktContractTests {
         require(appearsInOrder(
             in: coordinator,
             [
-                "traktSessionID: TraktAuth.storedSessionID",
+                "traktSessionID: selected.trakt",
                 "TraktAuth.storedSessionID == captured",
                 "guard await provider.isConnected()",
                 "guard let ref = await makeRef(",
@@ -182,7 +182,9 @@ struct Issue164TraktContractTests {
         require(syncEngine.contains("let sessionID: TraktSessionID")
                     && syncEngine.contains("snapshot.sessionID == sessionID")
                     && syncEngine.contains("pendingPushes.filter { $0.sessionID == stateSessionID }")
-                    && occurrences(of: "expectedSession: sessionID", in: syncEngine) >= 5,
+                    && syncEngine.contains("expectedSession: review.session")
+                    && syncEngine.contains("push.watchProfileID == viewer.profileID")
+                    && syncEngine.contains("state.stateSessionID == sessionID"),
                 "legacy and cross-account pending pushes must fail closed")
         require(appearsInOrder(
             in: provider,
@@ -201,14 +203,22 @@ struct Issue164TraktContractTests {
         require(appearsInOrder(
             in: ratingsStore,
             [
-                "let sessionID = TraktAuth.storedSessionID",
-                "Self.persistLocked(state)",
-                "mirror(entry, gen: gen, sessionID: sessionID)",
+                "owner.session == .trakt(sessionID)",
+                "TraktAuth.storedSessionID == sessionID",
+                "Self.persistLocked(staged)",
+                "TrackerViewer.$origin.withValue(owner.viewer)",
+                "TrackerDestination.$attempt.withValue",
             ]
         )
                     && occurrences(of: "expectedSession: sessionID", in: ratingsStore) == 2
-                    && ratingsStore.contains("sessionID: sessionID,"),
-                "rating writes and their transient retries must retain the pre-request session")
+                    && ratingsStore.contains("state.generation == generation")
+                    && ratingsStore.contains("updated.core.replace(entry, pushed: delivered")
+                    && service.contains("attempt.change.confirms(status, data)")
+                    && simklService.contains("attempt.change.confirms(response.statusCode, response.data)")
+                    && service.contains("allowRefresh: playback && TraktPlaybackRetry.profileID == nil")
+                    && auth.contains("if allowRefresh {")
+                    && auth.contains("!existing.isExpired(leeway: 0)"),
+                "rating writes and retries require a durably claimed edit, existing credential and a verified response")
         require(occurrences(of: "let sessionID = TraktAuth.storedSessionID", in: checkinModel) >= 3
                     && occurrences(of: "expectedSession: sessionID", in: checkinModel) == 3,
                 "check-in, replace, and cancel must capture and transport-bind one session")
@@ -291,7 +301,7 @@ struct Issue164TraktContractTests {
                     && occurrences(of: "guard await auth.sessionID == expectedSession", in: simklService) >= 2
                     && simklService.contains("auth.signOut(ifCurrent: expectedSession)"),
                 "SIMKL reads and automatic auth loss must remain tied to their captured session")
-        require(coordinator.contains("simklSessionID: SIMKLAuth.storedSessionID")
+        require(coordinator.contains("simklSessionID: selected.simkl")
                     && coordinator.contains("connected.append((provider, .simkl(captured)))")
                     && simklService.contains("guard case .simkl(let sessionID) = session,"),
                 "the coordinator and provider must transport the captured SIMKL session end to end")
@@ -455,19 +465,25 @@ struct Issue164TraktContractTests {
                     && simklRatings.contains("file: \"ratings.json\"")
                     && simklWatched.contains("file: \"watched.json\""),
                 "watched, ratings, queue, and activity-fingerprint persistence must use protected snapshots")
-        let queueEnqueue = segment(in: syncEngine, from: "func enqueue(_ push: PendingPush)", to: "/// Re-attempt every queued push")
-        let queueDrain = segment(in: syncEngine, from: "private func drainQueue(", to: "/// Send one queued push")
-        require(queueEnqueue.contains("Self.persistLocked(state)")
-                    && appearsInOrder(in: queueDrain, [
-                        "let queue = capturedQueue.filter { !$0.isWatch }",
-                        "if await send(push, expectedSession: expectedSession) == false",
-                        "let failedSnapshot = stillFailing",
-                        "cache.withLock { state in",
-                        "state.generation == gen",
-                        "state.stateSessionID == expectedSession",
-                        "TraktAuth.storedSessionID == expectedSession",
-                        "state.pendingPushes.removeAll { queue.contains($0) && !failedSnapshot.contains($0) }",
-                        "Self.persistLocked(state)",
+        let queueEnqueue = segment(in: syncEngine, from: "func enqueue(_ push: PendingPush)", to: "enum WatchReceipt")
+        let reviewed = segment(in: syncEngine, from: "func retry(_ review: PendingReview)", to: "// MARK: - Protected persistence")
+        let refresh = segment(in: syncEngine, from: "func refreshIfStale()", to: "func refreshNow()")
+        require(queueEnqueue.contains("Self.persistLocked(candidate)")
+                    && !refresh.contains("retry(") && !syncEngine.contains("drainQueue(")
+                    && !simklRatings.contains("refresh.unpushed")
+                    && appearsInOrder(in: reviewed, [
+                        "await review.viewer.isCurrent()",
+                        "cache.withLock({ state in",
+                        "state.generation == review.generation",
+                        "state.reviewToken == review.token",
+                        "state.stateSessionID == review.session",
+                        "TraktAuth.storedSessionID == review.session",
+                        "state.reviewToken = UUID()",
+                        "TrackerViewer.$origin.withValue(viewer)",
+                        "for push in review.watches",
+                        "await TrackerViewer.traktWrite(",
+                        "self.deliverWatch(push, item: item, viewer: viewer",
+                        "expectedSession: review.session, queuedGeneration: review.generation",
                     ])
                     && watchedCommit.contains("try storage.save(prepared.data)")
                     && syncEngine.contains("try? Self.storage?.reset()")
@@ -716,7 +732,10 @@ struct Issue164TraktContractTests {
             from: "func planToWatch(expectedSession:",
             to: "private static func entry("
         )
-        require(planToWatch.contains("out += try await list(")
+        require(appearsInOrder(in: planToWatch, [
+                    "for type in SIMKLListType.allCases", "out += try await ServiceHealthHistory.$batch.withValue(permit)",
+                    "try await list(type: type, status: .planToWatch, expectedSession: expectedSession)", "return out"
+                ])
                     && !planToWatch.contains("catch")
                     && !planToWatch.contains("continue"),
                 "SIMKL plan-to-watch must fail as a whole instead of publishing mixed partial data")

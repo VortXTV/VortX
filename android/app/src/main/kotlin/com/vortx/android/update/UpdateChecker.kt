@@ -2,6 +2,7 @@ package com.vortx.android.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.util.Log
 import androidx.core.content.FileProvider
 import com.vortx.android.BuildConfig
@@ -60,6 +61,7 @@ object UpdateChecker {
     /** Apple's exact keys, shared with every platform in the same prefs file. */
     const val LAST_CHECKED_KEY = "stremiox.update.lastChecked"
     private const val UPDATE_OBSERVATIONS_PREFS = "vortx_update_observations"
+    private const val INCLUDE_BETAS_KEY = "include_public_betas"
     const val DISMISSED_KEY = "stremiox.update.dismissedVersion"
 
     private const val TAG = "UpdateChecker"
@@ -88,9 +90,12 @@ object UpdateChecker {
         val build: Int,
         val name: String,
         val notes: String,
+        val isPrerelease: Boolean = false,
     ) {
         /** Stable key distinguishing betas that share [version]; the Later/Skip + once-per-launch memory. */
         val key: String get() = "$version.$build"
+
+        fun isReady(phase: InstallPhase): Boolean = phase is InstallPhase.Ready && phase.releaseKey == key
     }
 
     /** Progress of the secure download/verify pipeline started by [prepareInstall]. */
@@ -112,6 +117,14 @@ object UpdateChecker {
     }
 
     /**
+     * The Settings banner only reopens the current offer. A stale tap cannot revive a dismissed
+     * build, bypass a changed preference or start a download.
+     */
+    fun review(release: Release) = synchronized(offeredSpecLock) {
+        if (_available.value == release && offeredSpec?.key == release.key) _prompt.value = release
+    }
+
+    /**
      * In-session suppression memory: builds surfaced as the popup THIS process ("Later"-ed or shown) and the
      * session-scoped Later set. All access is locked because startup checks, manual checks, and UI actions
      * can overlap (SEC-08). Nothing here persists: relaunch forgets Later, which is the point of SEC-07.
@@ -123,6 +136,9 @@ object UpdateChecker {
 
         /** Whether the banner/dialog for this build may appear during this process. */
         fun shouldSurface(key: String): Boolean = synchronized(lock) { key !in laterKeys }
+
+        fun shouldSurface(release: UpdatePolicy.VerifiedRelease, includeBetas: Boolean, dismissed: String?): Boolean =
+            (!release.isPrerelease || includeBetas) && release.key != dismissed && shouldSurface(release.key)
 
         /**
          * Claim the once-per-launch popup for this build; true only the FIRST time, and never after the user
@@ -164,6 +180,24 @@ object UpdateChecker {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    internal fun noticeSettings(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(UPDATE_OBSERVATIONS_PREFS, Context.MODE_PRIVATE)
+
+    /** Both Android editions already show eligible public betas. Never overwrite an explicit choice on upgrade. */
+    internal fun includeBetaNotices(settings: SharedPreferences): Boolean = try {
+        settings.getBoolean(INCLUDE_BETAS_KEY, true)
+    } catch (_: ClassCastException) {
+        false
+    }
+
+    /** Serialize changes with publication of a completed poll. Enabling waits for the next regular check. */
+    internal fun setIncludeBetaNotices(settings: SharedPreferences, include: Boolean) {
+        synchronized(offeredSpecLock) {
+            settings.edit().putBoolean(INCLUDE_BETAS_KEY, include).apply()
+            if (!include && offeredSpec?.isPrerelease == true) clearSignals()
+        }
+    }
+
     /**
      * Start polling. Idempotent: the first call kicks an immediate check then an hourly re-check for the
      * process's life; later calls only run one more immediate check (so a returning surface re-checks
@@ -187,7 +221,7 @@ object UpdateChecker {
      * SEC-07 "Later": suppress this build for THE REST OF THIS PROCESS ONLY. Nothing is persisted, so the
      * reminder returns on the next launch until the user updates or explicitly skips the version.
      */
-    fun later() {
+    fun later() = synchronized(offeredSpecLock) {
         _prompt.value?.let { surface.later(it.key) }
         clearSignals()
     }
@@ -196,7 +230,7 @@ object UpdateChecker {
      * SEC-07 "Skip This Version": durable suppression of exactly this build key under [DISMISSED_KEY], the
      * explicit opt-out. A NEWER build always resurfaces; this one stays silent until then.
      */
-    fun skipVersion(context: Context) {
+    fun skipVersion(context: Context) = synchronized(offeredSpecLock) {
         _prompt.value?.let { release ->
             prefs(context).edit().putString(DISMISSED_KEY, release.key).apply()
         }
@@ -267,7 +301,7 @@ object UpdateChecker {
         checkMutex.withLock {
             val manifestText = fetchManifest() ?: return@withLock
             // Only a successful fetch stamps the clock, so a network blip does not silence notices.
-            context.applicationContext.getSharedPreferences(UPDATE_OBSERVATIONS_PREFS, Context.MODE_PRIVATE)
+            noticeSettings(context)
                 .edit().putLong(LAST_CHECKED_KEY, System.currentTimeMillis()).apply()
 
             when (val decision = UpdatePolicy.evaluateFeed(
@@ -275,6 +309,7 @@ object UpdateChecker {
                 currentBuild = BuildConfig.VERSION_CODE,
                 currentFlavor = BuildConfig.FLAVOR,
                 expectedApplicationId = BuildConfig.APPLICATION_ID,
+                currentVersion = BuildConfig.VERSION_NAME,
             )) {
                 is UpdatePolicy.UpdateDecision.None -> clearSignals()
                 is UpdatePolicy.UpdateDecision.Malformed -> {
@@ -287,20 +322,17 @@ object UpdateChecker {
         }
     }
 
-    private fun offer(context: Context, spec: UpdatePolicy.VerifiedRelease) {
+    private fun offer(context: Context, spec: UpdatePolicy.VerifiedRelease) = synchronized(offeredSpecLock) {
         val dismissed = prefs(context).getString(DISMISSED_KEY, null)
-        if (spec.key == dismissed || !surface.shouldSurface(spec.key)) {
-            // Skipped durably, or Later-ed earlier this process: no banner, no popup, until something changes.
+        if (!surface.shouldSurface(spec, includeBetaNotices(noticeSettings(context)), dismissed)) {
             clearSignals()
-            return
+            return@synchronized
         }
-        synchronized(offeredSpecLock) { offeredSpec = spec }
+        offeredSpec = spec
         val release = spec.toRelease()
         _available.value = release
-        // Raise the popup once per launch per build.
-        if (surface.claimPopup(spec.key)) {
-            _prompt.value = release
-        }
+        // Keep an open review current. Never leave an unrelated popup over a replaced offer.
+        _prompt.value = release.takeIf { surface.claimPopup(spec.key) || _prompt.value?.key == spec.key }
         // A staged artifact from an older offer is no longer the thing we verified metadata for.
         val phase = _installPhase.value
         if (phase is InstallPhase.Ready && phase.releaseKey != spec.key) {
@@ -308,8 +340,8 @@ object UpdateChecker {
         }
     }
 
-    private fun clearSignals() {
-        synchronized(offeredSpecLock) { offeredSpec = null }
+    private fun clearSignals() = synchronized(offeredSpecLock) {
+        offeredSpec = null
         _available.value = null
         _prompt.value = null
     }
@@ -319,6 +351,7 @@ object UpdateChecker {
         build = build,
         name = name.ifBlank { "Update" },
         notes = notes,
+        isPrerelease = isPrerelease,
     )
 
     // ------------------------------------------------------------------

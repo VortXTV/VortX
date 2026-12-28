@@ -20,7 +20,7 @@ enum MacCommands {
 final class MacSearchBridge: ObservableObject {
     static let shared = MacSearchBridge()
     private init() {}
-    @Published var pending: String?
+    @Published var pending: SearchHistoryStore.Submission?
 }
 #endif
 #endif
@@ -130,6 +130,7 @@ struct VortXiOSApp: App {
 
     private func startCore() {
         CoreBridge.shared.start()
+        Task { @MainActor in ServiceHealthSession.shared.start() }
         NSLog("%@", "[StremioX-iOS] stremio-core schema version = \(CoreBridge.shared.schemaVersion)")
     }
 
@@ -153,6 +154,7 @@ struct VortXiOSApp: App {
 
         var body: some View {
             iOSRootView(launchReady: launchReady)
+                .modifier(MovieWatchScope(playerActive: core.playerActive))
                 // ScenePhase's initial value does not necessarily emit a change on cold launch. Starting here
                 // closes that gap; UpdateChecker makes repeated root/scene calls idempotent and single-flight.
                 .onAppear { UpdateChecker.shared.startMonitoring() }
@@ -228,7 +230,7 @@ struct VortXiOSApp: App {
                     // adoptBackgroundEvents, but that only fires when iOS wakes us to deliver FINISHED events,
                     // not on an ordinary user-tapped launch.)
                     DownloadManager.shared.reconnectInFlightDownloads()
-                    if core.library == nil { core.loadLibrary() }   // so the F5 sweep below has data to work with
+                    if core.library == nil { core.loadLibrary() }
                     // Account-owns-everything launch wiring (additive, fail-soft):
                     //  - hydrate the engine from the VortX account's owned add-ons when it boots degraded
                     //    (no stream add-on), so a logged-out / post-update device never shows zero;
@@ -245,17 +247,7 @@ struct VortXiOSApp: App {
                         }
                     }
                 }
-                .task(id: core.library?.catalog.count ?? 0) {
-                    // F5 library-wide sweep: once the library is loaded, schedule the next-episode alert for
-                    // EVERY series in it, not just the ones the user opens (alerts are on by default). Re-runs
-                    // when the library count changes; each series holds a single pending request, so the whole
-                    // sweep stays under iOS's 64 pending-notification cap.
-                    let series = (core.library?.catalog ?? []).filter { $0.type == "series" }
-                    guard NewEpisodeNotifications.isEnabled, !series.isEmpty else { return }
-                    let names = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-                    let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-                    await NewEpisodeNotifications.sweepLibrary(seriesIDs: series.map(\.id), seriesNames: names, metaBases: bases)
-                }
+                .modifier(EpisodeReminderLifecycle())
                 // macOS: present the player full-window at the scene ROOT (above the dimmed app), not as a
                 // separate floating window. The overlay is applied HERE, INSIDE the environmentObjects
                 // below, so those objects wrap the overlay's ZStack and the hoisted player (a sibling of
@@ -273,6 +265,7 @@ struct VortXiOSApp: App {
                 // sheet. See MacRootProfileCoverOverlay / MacProfileCoverHost in PlatformModifiers.
                 .modifier(MacRootProfileCoverOverlay())
                 #endif
+                .modifier(BrowseAppearanceRoot())
                 .environmentObject(account)
                 .environmentObject(core)
                 .environmentObject(ThemeManager.shared)
@@ -306,10 +299,15 @@ struct VortXiOSApp: App {
             case .background: TerminationReceipt.note(phase: TerminationReceiptPolicy.phaseBackground)
             @unknown default: break
             }
-            #if os(iOS) && !VORTX_NO_EMBEDDED_SERVER
-            // The in-process server starts before the shell, so handle suspension here as well.
-            if phase == .active { VortxNativeServer.startIfNeeded() }
-            if phase == .background { VortxNativeServer.stopOnBackground() }
+            #if os(iOS)
+            if phase == .active {
+                ApplePlaybackLifecycle.shared.foreground()
+                #if !VORTX_NO_EMBEDDED_SERVER
+                VortxNativeServer.startIfNeeded()
+                #endif
+                ApplePlaybackLifecycle.shared.resumeAfterStartup()
+            }
+            if phase == .background { ApplePlaybackLifecycle.shared.background() }
             #endif
             startShellIfReady(phase)
         }
@@ -410,7 +408,7 @@ final class MacSearchBridge: ObservableObject {
     static let shared = MacSearchBridge()
     private init() {}
     /// The query awaiting consumption; the consuming screen runs it and resets this to nil.
-    @Published var pending: String?
+    @Published var pending: SearchHistoryStore.Submission?
 }
 
 /// Hosts the original traffic-light buttons above full-size content without reviving the collapsed

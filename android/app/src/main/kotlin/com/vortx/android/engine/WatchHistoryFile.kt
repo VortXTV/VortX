@@ -19,7 +19,7 @@ internal object WatchHistoryFile {
         val type: String, val metaId: String, val videoId: String, val title: String,
         val watchedAt: Long, val watched: Boolean, val offsetMs: Long, val durationMs: Long, val timesWatched: Int,
     )
-    data class Selection(val entries: List<Entry>, val skipped: Int)
+    data class Selection(val entries: List<Entry>, val skipped: Int, val duplicates: Int = 0)
     class Limit : IllegalArgumentException()
 
     private const val MAGIC = "vortx.watch-history"
@@ -42,7 +42,11 @@ internal object WatchHistoryFile {
         id.split(':').none { it.isEmpty() || it in reserved } &&
         id.substringBefore(':').lowercase() !in schemes
 
-    private fun validTitle(value: String): Boolean {
+    fun validUnit(type: String, metaId: String, videoId: String): Boolean =
+        validId(metaId) && validId(videoId) && (videoId == metaId ||
+            (type == "series" && videoId.startsWith("$metaId:") && coordinates.matches(videoId.substring(metaId.length + 1))))
+
+    fun validTitle(value: String): Boolean {
         if (value.isBlank() || value.toByteArray().size > 1024 || '\u0000' in value || "://" in value) return false
         val text = value.trimStart()
         val colon = text.indexOf(':')
@@ -53,9 +57,7 @@ internal object WatchHistoryFile {
 
     private fun Entry.checked(now: Long): Entry {
         require(type == "movie" || type == "series")
-        require(validId(metaId) && validId(videoId))
-        require(videoId == metaId || (type == "series" && videoId.startsWith("$metaId:") &&
-            coordinates.matches(videoId.substring(metaId.length + 1))))
+        require(validUnit(type, metaId, videoId))
         require(validTitle(title) && watchedAt in 1..(now + 86400L))
         require(durationMs in 0..MAX_MS && offsetMs in 0..MAX_MS && (durationMs == 0L || offsetMs <= durationMs))
         require(timesWatched in 0..1_000_000 && (watched || offsetMs > 0))
@@ -95,10 +97,27 @@ internal object WatchHistoryFile {
     }
 
     /** Apply only the destination profile's links. A file cannot declare its own aliases. */
-    fun linkedRows(entries: List<Entry>, index: NativeResumeIndex): List<Entry> {
+    fun linkedRows(entries: List<Entry>, index: NativeResumeIndex, traktLibrary: JSONObject? = null): List<Entry> {
+        if (traktLibrary != null) {
+            // Direct links must already be stable. A chain or cycle could hide
+            // a retirement recorded under the final unit or its parent.
+            val aliases = traktLibrary.optJSONObject("resumeVault")?.optJSONObject("aliases")
+            if (aliases != null) for (raw in aliases.keys()) {
+                val target = aliases.getString(raw)
+                require(target.isNotBlank() && index.key(target) == target)
+            }
+            for (entry in entries) {
+                val unit = index.key(entry.videoId)
+                require(index.key(unit) == unit)
+            }
+        }
         val table = Table(index)
         entries.forEach(table::add)
-        return table.finish().entries
+        val rows = table.finish().entries
+        // Each tracker row already combines all plays of one exact unit.
+        // Collapsing two of these via a local alias would discard evidence.
+        require(traktLibrary == null || rows.size == entries.size)
+        return rows
     }
 
     fun project(projection: JSONObject, now: Long = Instant.now().epochSecond, library: JSONObject? = null): Selection {
@@ -217,6 +236,11 @@ internal object WatchHistoryFile {
         return out.toByteArray()
     }
 
+    private fun seconds(date: String): Long {
+        require(timestamp.matches(date))
+        return LocalDateTime.parse(date.dropLast(1)).toEpochSecond(ZoneOffset.UTC)
+    }
+
     /** Parse incrementally and stop at the first excessive byte, row or field. An invalid tail
      * invalidates the whole preview. The caller owns the stream and no row is applied here.
      */
@@ -228,9 +252,7 @@ internal object WatchHistoryFile {
         var rows = 0
         fun add(values: List<String>) {
             if (++rows > MAX_ROWS) throw Limit()
-            val date = values[4]
-            require(timestamp.matches(date))
-            val at = LocalDateTime.parse(date.dropLast(1)).toEpochSecond(ZoneOffset.UTC)
+            val at = seconds(values[4])
             fun number(i: Int): Long {
                 val n = values[i]
                 require(n.isNotEmpty() && n.all { it in '0'..'9' })
@@ -243,6 +265,58 @@ internal object WatchHistoryFile {
         require(cursor.end)
         return table.finish().also { require(it.entries.isNotEmpty()) }
     }
+
+    /** Offline Trakt history v1 is an explicit import option. The standard reader
+     * still accepts only portable files. Validate the entire array before preview. */
+    fun readTrakt(input: InputStream, now: Long = Instant.now().epochSecond): Selection {
+        val cursor = Cursor(input)
+        cursor.take('\uFEFF')
+        cursor.space()
+        require(cursor.take('['))
+        val claims = mutableMapOf<Long, String>()
+        val counted = mutableSetOf<Long>()
+        val seconds = mutableSetOf<String>()
+        val identified = mutableSetOf<String>()
+        val plays = mutableMapOf<String, Int>()
+        val table = Table()
+        var rows = 0
+        var duplicates = 0
+        var skipped = 0
+        do {
+            if (++rows > MAX_ROWS) throw Limit()
+            cursor.space()
+            val event = cursor.traktEvent(now, claims)
+            cursor.space()
+            if (event == null) { skipped++; continue }
+            val (id, entry) = event
+            val second = entry.videoId + "|" + entry.watchedAt
+            if (id != null && !counted.add(id)) { duplicates++; continue }
+            // Distinct IDs are separate plays. Never count an ID-less copy
+            // of a play in that same second as an extra completion.
+            val distinct = seconds.add(second) || (id != null && second in identified)
+            if (id != null) identified.add(second)
+            if (!distinct) { duplicates++; continue }
+            plays[entry.videoId] = (plays[entry.videoId] ?: 0) + 1
+            table.add(entry)
+        } while (cursor.take(','))
+        require(cursor.take(']'))
+        cursor.space()
+        require(cursor.end)
+        val units = table.finish().entries.map { it.copy(timesWatched = plays.getValue(it.videoId)) }
+            .sortedWith(compareByDescending<Entry> { it.watchedAt }.thenBy { it.videoId })
+        return Selection(units, skipped, duplicates)
+    }
+
+    private data class Subject(
+        var title: String? = null, var imdb: String? = null, var season: Long? = null, var number: Long? = null,
+    )
+    private val imdb = Regex("tt[0-9]{6,12}")
+    private val slug = Regex("[A-Za-z0-9_-]{1,256}")
+    private val tag = Regex("[a-z][a-z0-9_]{0,31}")
+    private val unsafe = Regex(
+        """[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]|[<>\\]|//|www\.|(?:https?|magnet|file|data|javascript|mailto|vortx|stremiox):\S|\b(?:bearer\s+\S|(?:auth(?:orization)?|access|session|cookie|(?:(?:access|refresh|auth|id)[_-]?)?token|password|(?:client[_-]?)?secret|(?:api[_-]?)?key|credentials?)\s*[:=])|[a-z0-9_-]{32,}|\S+@\S+\.\S+""",
+        RegexOption.IGNORE_CASE,
+    )
 
     private class Cursor(input: InputStream) {
         private val reader = InputStreamReader(object : FilterInputStream(input) {
@@ -345,6 +419,99 @@ internal object WatchHistoryFile {
                     append(next())
                 }
             }
+        }
+
+        private fun isNull(): Boolean {
+            if (!take('n')) return false
+            require(take('u') && take('l') && take('l'))
+            return true
+        }
+
+        private fun integer(range: LongRange = 1L..9_007_199_254_740_991L): Long? =
+            if (isNull()) null else number().toLong().also { require(it in range) }
+
+        private fun subject(episode: Boolean = false): Subject? {
+            if (isNull()) return null
+            require(take('{'))
+            val value = Subject()
+            space()
+            if (!take('}')) obj { key ->
+                when (key) {
+                    "title" -> if (!isNull()) value.title = quoted().also {
+                        require(it.toByteArray().size <= 1024 && !unsafe.containsMatchIn(it))
+                    }
+                    "ids" -> if (!isNull()) {
+                        require(take('{'))
+                        space()
+                        if (!take('}')) obj { id ->
+                            when (id) {
+                                "imdb" -> if (!isNull()) value.imdb = quoted().also { require(it.isEmpty() || imdb.matches(it)) }
+                                    .takeIf { text -> text.any { it in '1'..'9' } }
+                                "slug" -> if (!isNull()) require(slug.matches(quoted()))
+                                "trakt", "tmdb", "tvdb", "tvrage" -> integer()
+                                else -> error("Unknown history identifier")
+                            }
+                        }
+                    }
+                    "year" -> { require(!episode); integer(0L..9999L) }
+                    "season" -> { require(episode); value.season = integer(0L..9999L) }
+                    "number" -> { require(episode); value.number = integer(1L..99999L) }
+                    else -> error("Unknown history subject field")
+                }
+            }
+            return value
+        }
+
+        fun traktEvent(now: Long, claims: MutableMap<Long, String>): Pair<Long?, Entry>? {
+            require(take('{'))
+            var id: Long? = null
+            var type: String? = null
+            var action: String? = null
+            var time: Long? = null
+            var fraction = ""
+            var movie: Subject? = null
+            var show: Subject? = null
+            var episode: Subject? = null
+            obj { key ->
+                when (key) {
+                    "id" -> id = integer()
+                    "type" -> type = quoted().also { require(tag.matches(it)) }
+                    "action" -> if (!isNull()) action = quoted().also { require(tag.matches(it)) }
+                    "watched_at" -> {
+                        val raw = quoted()
+                        time = seconds(raw).also { require(it in 1..(now + 86400L)) }
+                        fraction = raw.dropLast(1).substringAfter('.', "").trimEnd('0')
+                    }
+                    "movie" -> movie = subject()
+                    "show" -> show = subject()
+                    "episode" -> episode = subject(episode = true)
+                    else -> error("Unknown history event field")
+                }
+            }
+            val at = requireNotNull(time)
+            val kind = requireNotNull(type)
+            require((movie == null && kind != "movie") || (show == null && episode == null))
+            require(kind != "episode" || movie == null)
+            // Validate all event IDs at source precision, including unavailable rows.
+            id?.let { key ->
+                val claim = listOf(kind, movie?.imdb, show?.imdb, episode?.season, episode?.number, at, fraction).joinToString("|")
+                val prior = claims.put(key, claim)
+                require(prior == null || prior == claim)
+            }
+            if (action != null && action !in listOf("watch", "scrobble", "checkin")) return null
+            val reference = when (kind) {
+                "movie" -> movie
+                "episode" -> show
+                else -> null
+            } ?: return null
+            val meta = reference.imdb ?: return null
+            val title = reference.title?.takeIf { it.isNotBlank() && it.trim() != meta } ?: return null
+            val unit = if (kind == "movie") meta else {
+                val season = episode?.season ?: return null
+                val number = episode?.number ?: return null
+                "$meta:$season:$number"
+            }
+            return id to Entry(if (kind == "movie") "movie" else "series", meta, unit, title, at, true, 0, 0, 1).checked(now)
         }
 
         fun json(add: (List<String>) -> Unit) {

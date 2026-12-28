@@ -432,7 +432,7 @@ private enum TrickplayUploadPolicyTests {
               let localStart = source.range(of: "func configure(localCacheKey: String?)"),
               let communityStart = source.range(of: "func configureCommunity("),
               let communityEnd = source.range(
-                of: "private var communityResolveTriedFor",
+                of: "private var showToken =",
                 range: communityStart.upperBound..<source.endIndex
               ) else {
             fatalError("cannot verify ScrubThumbnails capture-session wiring")
@@ -464,7 +464,7 @@ private enum TrickplayUploadPolicyTests {
             source.contains("private var permitsCommunityUpload: Bool")
                 && source.contains("guard permitsCommunityUpload,")
                 && !source.contains("guard CommunityTrickplay.isEnabled,\n              let key = communityKey"),
-            "provisional duration can retain local frames and fetch, but no progressive, final, or retirement POST may be admitted"
+            "provisional duration can retain local frames, but no progressive, final, or retirement POST may be admitted"
         )
     }
 

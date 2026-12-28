@@ -122,7 +122,8 @@ class ProfileSelectionWiringTest {
         }
         assertTrue(app.contains("manager.sessionUiState.combine(manager.pickerAccountRevision)"))
         assertTrue(app.contains("if (confirmedOwner != null) applicationScope.launch { retryDownloadRecovery(manager) }"))
-        assertTrue(app.contains("if (current is SessionOwnerSnapshot.SignedOutLocal) retireWatchNextAfterSignOut(manager, current)"))
+        assertTrue(app.contains("if (current is SessionOwnerSnapshot.SignedOutLocal) {\n" +
+            "                    retireWatchNextAfterSignOut(manager, current)"))
 
         for (path in listOf("notifications/NewEpisodeSweepWorker.kt", "notifications/NewEpisodeNotifyWorker.kt")) {
             val workerSource = source(path)

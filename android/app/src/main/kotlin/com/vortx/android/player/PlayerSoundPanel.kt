@@ -6,6 +6,15 @@ import kotlinx.coroutines.CancellationException
 
 internal const val ACTIVE_ANDROID_ROUTE = "Active Android audio route"
 
+internal enum class SoundPath { ENCODED, DECODED, UNKNOWN }
+
+internal fun soundPath(output: AudioOutputReading?) = when {
+    output == null -> SoundPath.UNKNOWN
+    output.encoded && output.pcmChannels == null -> SoundPath.ENCODED
+    !output.encoded && output.pcmChannels in 1..32 -> SoundPath.DECODED
+    else -> SoundPath.UNKNOWN
+}
+
 internal data class SoundPanelFacts(
     val route: AudioRouteKind? = null,
     val output: AudioOutputReading? = null,
@@ -26,11 +35,10 @@ internal data class SoundPanelFacts(
         AudioRouteKind.UNKNOWN, null -> "Unavailable"
     }
 
-    val outputLabel: String get() = when {
-        output?.encoded == true -> "Encoded audio"
-        output?.pcmChannels == 1 -> "PCM · 1 channel"
-        output?.pcmChannels != null -> "PCM · ${output.pcmChannels} channels"
-        else -> "Unavailable"
+    val outputLabel: String get() = when (soundPath(output)) {
+        SoundPath.ENCODED -> "Encoded audio"
+        SoundPath.DECODED -> if (output?.pcmChannels == 1) "PCM · 1 channel" else "PCM · ${output?.pcmChannels} channels"
+        SoundPath.UNKNOWN -> "Unavailable"
     }
 
     val delayLabel: String get() {

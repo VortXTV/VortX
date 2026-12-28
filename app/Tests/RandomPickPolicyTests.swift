@@ -46,6 +46,34 @@ enum RandomPickPolicyTests {
         expect(RandomPickPolicy.releaseDate(video("bad", released: "2025-02-29")) == nil, "strict date")
         expect(RandomPickPolicy.eligibleEpisodes([], now: now).isEmpty, "empty metadata")
 
+        let regular = [video("one", 1, 1), video("two", 1, 2), video("three", 1, 3), video("four", 2, 1)]
+        let rows = regular + [video("special", 0, 1), video("zero", 1, 0), video("later", 1, 4, released: "2999-12-24"),
+                              video("hidden", 1, 5), video("ambiguous", 1, 6), video("ambiguous", 2, 8),
+                              video("broken", 1, 7, released: "2026-02-30"), video("no-season", nil, 8)]
+        let season = RandomPickPolicy.Shuffle(season: 1, avoidRepeats: true)
+        let series = RandomPickPolicy.Shuffle(season: nil, avoidRepeats: false)
+        func candidates(_ pick: RandomPickPolicy.Shuffle, _ watched: Set<String>?) -> [CoreVideo] {
+            pick.episodes(rows, watched: watched, excluded: ["hidden"], now: now)
+        }
+        expect(candidates(season, ["two"]) == [regular[0], regular[2]], "season, specials, watched, hidden, ambiguity, dates")
+        expect(candidates(series, ["two"]) == regular, "the whole series can include completed episodes")
+        expect(candidates(season, nil).isEmpty, "missing viewer history never proves unwatched")
+        expect(candidates(season, ["one", "two", "three"]).isEmpty, "do not silently fall back to repeats")
+        expect(candidates(.init(season: 0, avoidRepeats: false), []).isEmpty, "specials cannot be targeted")
+        var shuffle = RandomPickPolicy.Session()
+        var random = Generator()
+        let viewer = UUID()
+        func draw(_ items: [CoreVideo], viewerID: UUID? = nil, current: String? = nil) -> String? {
+            shuffle.selectEpisode(items, type: "series", options: season, currentID: current,
+                                  profileID: viewerID ?? viewer, scope: "title", using: &random)?.record.identity.id
+        }
+        let cycle = (0..<3).compactMap { _ in draw(candidates(season, [])) }
+        expect(Set(cycle) == ["one", "two", "three"], "a bag cycles only after every eligible ID")
+        expect(draw(candidates(season, [])) != cycle.last, "the bag boundary cannot repeat immediately")
+        shuffle.clear()
+        expect(draw([regular[0], regular[1]], current: "two") == "one", "prefer a different episode to resume")
+        expect(draw([regular[0]], viewerID: UUID()) == "one", "other viewers cannot inherit exclusions")
+        expect(draw([]) == nil && shuffle.ticket == nil, "no eligible rows clears the old ticket")
         let state = CoreLibState(timeOffset: 99, duration: 100, videoId: "old", timesWatched: 2)
         let saved = CoreCWItem(id: "same", type: "movie", name: "Saved", poster: nil, state: state)
         let otherType = CoreCWItem(id: "same", type: "series", name: "Series", poster: nil, state: state)

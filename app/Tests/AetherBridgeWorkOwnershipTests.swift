@@ -9,6 +9,9 @@ struct VortXAetherTrack {
 enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, failed(String) }
 @MainActor final class VortXAetherPlayer {
     static var latest: VortXAetherPlayer!
+    static var builtFeatures: [String] { ["DolbyVisionStillReshaping"] }
+    var scrubEnabled = false
+    func scrubImage(at seconds: Double) async -> CGImage? { nil }
     init() throws { Self.latest = self }
     let view = NSView()
     var onState: ((VortXAetherState) -> Void)?
@@ -82,6 +85,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var videoFormat = "sdr", sourceVideoFormat = "sdr", audioDelivery = "pcm", videoRoute = "fake"
     var keepsPlayingInBackground = true
     var sourceDolbyVisionProfile: Int?
+    var playbackReadings: [String: Any] = [:]
     var videoDecoder: String?, audioDecoder: String?
     var isDolbyVisionPresented = false
 }
@@ -220,10 +224,13 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
             bridge.onFirstFrame = { events.record(true) }
             bridge.authoriseNextLoad? { flag.allowed }
             let pending = issue(bridge, sourceA); _ = await started.value()
+            fake.playbackReadings = ["dropped": 3]
+            check(bridge.playbackReadings?["dropped"] as? Int == 3, "the admitted bridge exposes playback measurements")
             fake.onTime?(1)
             let sought = Receipt<Bool>()
             bridge.seek(to: 25, exact: false) { sought.record(true) }
             flag.allowed = false
+            check(bridge.playbackReadings?.isEmpty == true, "revocation hides playback measurements before load completion")
             fake.currentTime = 25
             fake.onTime?(2); fake.onState?(.ended); fake.onFirstFrame?()
             let leaked = events.results.count != 1 || bridge.currentTime != 0

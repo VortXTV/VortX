@@ -24,9 +24,6 @@ private enum TVSearchResultGroup: String, CaseIterable {
     }
 }
 
-// SearchHistoryStore moved to SourcesShared/SearchHistoryStore.swift so the iOS/Mac search screen
-// can reuse it (#90 ported to touch + Mac). Same per-profile, sync-backed store.
-
 /// The search field's text, split so the view carrying `.searchable` does not redraw while the user types.
 ///
 /// tvOS 27 Continuity Keyboard: when the view that owns `.searchable` re-renders, SwiftUI re-sends the field
@@ -74,11 +71,13 @@ struct SearchView: View {
     @EnvironmentObject private var vortxSync: VortXSyncManager   // VortX-primary front door: a VortX sign-in unlocks the tabs even with no Stremio account connected
 
     var body: some View {
-        Group {
+        ZStack {
+            // Search can briefly be smaller than the screen as the keyboard or a pushed
+            // detail closes. Keep the canvas independent of the field and result bounds.
+            Theme.Palette.canvas.viewerBackground().ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
             // TVSearchHost takes no inputs, so redraws of this gate (account or sync state) do not reach it.
             if account.isSignedIn || vortxSync.isSignedIn { TVSearchHost() } else { CoreEmptyState.signedOut }
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
     }
 }
 
@@ -107,7 +106,7 @@ private struct TVSearchSuggestions: View {
 
     var body: some View {
         ForEach(core.searchSuggestionTitles(for: live.text), id: \.self) { title in
-            Text(title).searchCompletion(title)
+            Text(verbatim: title.addonDisplayText).searchCompletion(title)
         }
     }
 }
@@ -119,16 +118,21 @@ private struct TVSearchContent: View {
     @ObservedObject var submitted: TVSearchFieldModel.LiveSubmit
     @VisibleCore private var core   // observed only while this tab is on screen (EngineObservation.swift)
     @EnvironmentObject private var profiles: ProfileStore
+    @Environment(\.dismissSearch) private var dismissSearch
     @ObservedObject private var collectionsHub = CollectionsHubModel.shared
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @State private var showOpenLink = false
     @State private var searchTask: Task<Void, Never>?
     @State private var searchDebouncePending = false
-    @State private var history: [String] = []
+    @State private var recentSearches = SearchHistoryStore()
+    private var history: [String] { recentSearches.terms }
     /// Actors and crew whose name matches the query, opened onto their Person page.
     @State private var people: [TMDBClient.PersonResult] = []
+    @State private var personHint: TitleSearchPersonHint?
     @AppStorage(PlaybackSettings.Key.directLinksOnly) private var directLinksOnly = false
 
+    @State private var liveStation: LiveStationChoice?
+    @State private var stationMatches: String?
     private var query: String { live.text }
 
     var body: some View {
@@ -138,7 +142,10 @@ private struct TVSearchContent: View {
             }
             if !isTyping {
                 HStack(spacing: Theme.Space.sm) {
-                    Button { showOpenLink = true } label: {
+                    Button {
+                        dismissSearch()
+                        showOpenLink = true
+                    } label: {
                         Label(directLinksOnly ? "Play a direct link" : "Play a link or magnet", systemImage: "link")
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
@@ -153,6 +160,16 @@ private struct TVSearchContent: View {
                 }
                 .focusSection()
             }
+            if hasSearchQuery && !searchDebouncePending {
+                let term = query
+                TitleSearchRefinementLink(query: term)
+                LiveStationShelf(source: .search(term), matched: { stationMatches = $0 ? term : nil }) { choice in
+                    dismissSearch()
+                    liveStation = choice
+                }
+                .id(term)
+                .padding(.horizontal, -Theme.Space.screenEdge)
+            }
             resultGrid
             if hasSearchQuery && !searchDebouncePending {
                 SearchCatalogActions(query: query)
@@ -162,6 +179,10 @@ private struct TVSearchContent: View {
         .padding(.horizontal, Theme.Space.screenEdge)
         .padding(.top, Theme.Space.lg)
         .padding(.bottom, Theme.Space.xl)
+        .liveTVProfileBinding()
+        .navigationDestination(item: $liveStation) { choice in
+            LiveChannelPage(choice: choice, title: choice.channel.guideName)
+        }
         .onChange(of: submitted.count) { _, _ in
             searchTask?.cancel()
             searchDebouncePending = false
@@ -171,41 +192,51 @@ private struct TVSearchContent: View {
         .onAppear {
             collectionsHub.load()
             core.loadSearchSuggestions()
-            history = SearchHistoryStore.load(profileID: profiles.activeID)
+            refreshRecentSearches()
+            // Leaving before the debounce expired cancelled the task. Resume only that
+            // unfinished query after the viewer check, keeping settled results in place.
+            if searchDebouncePending { scheduleSearch(query) }
         }
         .onChange(of: live.text) { _, value in scheduleSearch(value) }
         // People lookups follow the typing, debounced; a newer query cancels the older one.
         .task(id: query.trimmingCharacters(in: .whitespacesAndNewlines)) {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            personHint = nil
             guard trimmed.count >= 2 else { people = []; return }
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
+            var hint = TitleSearchPersonHint(query: trimmed)
             let found = await TMDBClient.searchPeople(query: trimmed)
             guard !Task.isCancelled else { return }
             people = found
+            hint.accept(found)
+            personHint = hint
         }
-        .onChange(of: profiles.activeID) { _, id in
-            history = SearchHistoryStore.load(profileID: id)
-        }
+        .onChange(of: profiles.activeID) { _, _ in refreshRecentSearches() }
+        .onChange(of: profiles.needsPicker) { _, _ in refreshRecentSearches() }
+        .onReceive(core.homeProfilePublished) { _ in refreshRecentSearches() }
+        .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)
+            .merge(with: NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote))
+            .receive(on: DispatchQueue.main)) { _ in refreshRecentSearches() }
         .onDisappear { searchTask?.cancel() }
     }
 
     private var historySection: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.md) {
+        let owner = recentSearches.viewer
+        return VStack(alignment: .leading, spacing: Theme.Space.md) {
             Text("Recent Searches").sectionTitleStyle()
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(history, id: \.self) { term in
                         Button {
-                            field.replace(with: term)
+                            if recentSearches.isCurrent(owner) { field.replace(with: term) }
                         } label: {
                             Label(term, systemImage: "clock")
                         }
                         .buttonStyle(ChipButtonStyle(selected: false))
                     }
                     Button {
-                        SearchHistoryStore.clear(profileID: profiles.activeID)
-                        history = []
+                        recentSearches.clear(for: owner)
                     } label: {
                         Label("Clear", systemImage: "trash")
                     }
@@ -220,9 +251,15 @@ private struct TVSearchContent: View {
 
     @ViewBuilder private var resultGrid: some View {
         let collections = matchingCollections
-        let sections = resultSections(collections: collections)
+        // The provider-bound station shelf above replaces only unbound linear
+        // cards from Other. Preserve the remaining result and collection order.
+        let sections = resultSections(collections: collections).compactMap { section -> (group: TVSearchResultGroup, items: [CoreMeta])? in
+            guard section.group == .other else { return section }
+            let cards = section.items.filter { !LiveGuideChannel.isLinearType($0.type) }
+            return cards.isEmpty ? nil : (section.group, cards)
+        }
         if !hasSearchQuery || (sections.isEmpty && people.isEmpty) {
-            emptyState
+            if stationMatches != query || !hasSearchQuery { emptyState }
         } else {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 ForEach(sections, id: \.group) { section in
@@ -253,14 +290,24 @@ private struct TVSearchContent: View {
 
     /// "People": the cast card the detail page uses, so a focused headshot lifts and opens the same Person page.
     private var peopleRow: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+        let owner = recentSearches.viewer, term = query
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("People").sectionTitleStyle()
+            if let hint = personHint, let match = hint.current(for: query) {
+                NavigationLink {
+                    if let person = hint.current(for: query), person.id == match.id {
+                        PersonView(personID: person.id, name: person.name, profileURL: person.profileURL)
+                    }
+                } label: { Text("Did you mean \(match.name)?") }
+                .buttonStyle(ChipButtonStyle())
+                .accessibilityHint("Opens their filmography")
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(people) { person in
                         CastMemberCard(member: .init(id: person.id, name: person.name,
                                                      character: person.department, profileURL: person.profileURL))
-                            .simultaneousGesture(TapGesture().onEnded { _ in saveToHistory(query) })
+                            .simultaneousGesture(TapGesture().onEnded { _ in recentSearches.add(term, for: owner) })
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge)
@@ -272,7 +319,8 @@ private struct TVSearchContent: View {
     }
 
     private func resultRow(group: TVSearchResultGroup, items: [CoreMeta], collections: [HubTarget]) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+        let owner = recentSearches.viewer, term = query
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text(group.title).sectionTitleStyle()
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
@@ -281,14 +329,14 @@ private struct TVSearchContent: View {
                             collectionTile(target)
                         }
                         .buttonStyle(CardFocusStyle())
-                        .simultaneousGesture(TapGesture().onEnded { _ in saveToHistory(query) })
+                        .simultaneousGesture(TapGesture().onEnded { _ in recentSearches.add(term, for: owner) })
                         .accessibilityLabel(Text(LocalizedStringKey(target.title)))
                         .accessibilityHint("Opens this collection")
                     }
                     ForEach(items) { item in
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                    menu: .catalog)
-                            .simultaneousGesture(TapGesture().onEnded { _ in saveToHistory(query) })
+                            .simultaneousGesture(TapGesture().onEnded { _ in recentSearches.add(term, for: owner) })
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge)
@@ -371,12 +419,13 @@ private struct TVSearchContent: View {
 
     private func scheduleSearch(_ value: String) {
         searchTask?.cancel()
-        core.prepareSearch(value)
+        let current = core.prepareSearch(value)
         core.suggestSearch(value)
         searchDebouncePending = value.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2
         searchTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
+            guard current() else { searchDebouncePending = false; return }
             core.suggestSearch(value)
             searchNow(value)
             searchDebouncePending = false
@@ -387,10 +436,12 @@ private struct TVSearchContent: View {
         core.search(value)
     }
 
-    private func saveToHistory(_ value: String) {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2 else { return }
-        SearchHistoryStore.add(trimmed, profileID: profiles.activeID)
-        history = SearchHistoryStore.load(profileID: profiles.activeID)
+    private func refreshRecentSearches() {
+        guard recentSearches.refresh() else { return }
+        searchTask?.cancel()
+        searchDebouncePending = false
+        people = []
+        personHint = nil
+        if !query.isEmpty { field.replace(with: "") }
     }
 }

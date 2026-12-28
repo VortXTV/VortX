@@ -13,7 +13,11 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 const mocks = {
   "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.tvFocusFixture.meta(id);
     export const fetchStreams=(a,t,id)=>globalThis.tvFocusFixture.streams(id);
-    export const fetchSimilar=async()=>globalThis.tvFocusFixture.similar ?? []; export const fetchSubtitles=async()=>[];`,
+    export async function fetchSimilar(_title, _addons, request) {
+      const items = await (globalThis.tvFocusFixture.similar ?? []);
+      request?.admitted?.({ current: () => true, aliases: id => [id] });
+      return items;
+    } export const fetchSubtitles=async()=>[];`,
   "../lib/player": `export const play=async(url)=>{globalThis.tvFocusFixture.played.push(url);}; export const currentPlayToken=()=>1; export const setSkipSegments=()=>{};
     export const close=()=>{}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
@@ -23,14 +27,15 @@ const mocks = {
       const owner=globalThis.tvFocusFixture.account;
       return ()=>owner===globalThis.tvFocusFixture.account;
     };
-    export const cwPosition=()=>0; export const cwProgressForEpisodes=ids=>ids.map(()=>0); export const cwResumeId=()=>null;
+    export const cwPosition=()=>0; export const completedMovieIds=()=>null; export const completedEpisodeIds=(series,ids)=>new Set(ids.filter(id=>globalThis.tvFocusFixture.finished?.[series]?.includes(id)));
+    export const cwProgressForEpisodes=ids=>ids.map(id=>globalThis.tvFocusFixture.progress?.[id]??0); export const cwResumeId=()=>globalThis.tvFocusFixture.resume??null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
   "../lib/settings": `const base={useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en"};
     export const getSettings=()=>({...base,...(globalThis.tvFocusSettings??{})});
     export const updateSettings=(patch)=>{globalThis.tvFocusSettings={...(globalThis.tvFocusSettings??{}),...patch};};`,
-  "../lib/trailer": `export const resolveBackendTrailer=async()=>null; export const userTrailerLang=()=>"en";`,
+  "../lib/trailer": `export const resolveBackendTrailer=async()=>globalThis.tvFocusFixture.trailer ?? null; export const userTrailerLang=()=>"en";`,
   "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
   "./board": `export const posterCard=()=>"";`,
 };
@@ -220,6 +225,7 @@ for (const tv of [true, false]) {
   test(`source query keeps editing focus and exact explicit playback on ${tv ? "TV" : "web"}`, async () => {
     let calls = 0;
     const host = await overlay({ tv, streams: async () => { calls++; return SOURCES; } });
+    globalThis.tvFocusSettings.showSourceExplanations = true;
     try {
       await openDetail(host, [], "movie", "tt1"); await flush();
       await press(host, '[data-action="toggle-sources"]');
@@ -265,7 +271,7 @@ for (const tv of [true, false]) {
 
 test("all search terms narrow the list after saved Any and Hide, with independent counts even in Show them", async () => {
   const host = await overlay({ tv: false });
-  globalThis.tvFocusSettings = { requireWords: "2160p, 1080p", hideWords: "HDR10" };
+  globalThis.tvFocusSettings = { requireWords: "2160p, 1080p", hideWords: "HDR10", showSourceExplanations: true };
   try {
     await openDetail(host, [], "movie", "tt1"); await flush();
     await press(host, '[data-action="toggle-sources"]');
@@ -281,7 +287,7 @@ test("all search terms narrow the list after saved Any and Hide, with independen
     assert.ok(host.querySelector(".stream .qtag-filtered"));
     await press(host, '[data-action="play-best"]');
     assert.deepEqual(globalThis.tvFocusFixture.played, ["https://media.invalid/a/0"]);
-    globalThis.tvFocusSettings = { requireWords: "[", hideWords: "2160p|720p", keywordsAreRegex: true };
+    globalThis.tvFocusSettings = { requireWords: "[", hideWords: "2160p|720p", keywordsAreRegex: true, showSourceExplanations: true };
     await openDetail(host, [], "movie", "tt2"); await flush();
     await press(host, '[data-action="toggle-sources"]');
     assert.match(host.textContent, /Invalid patterns are ignored/);
@@ -319,6 +325,44 @@ test("a query resets paging, survives a refresh and cannot reach a replacement e
     cleanUp(host);
   }
 });
+
+for (const tv of [true, false]) {
+  test(`late series results leave episode sources and focus in place (tv=${tv})`, async () => {
+    const many = titled("a", Array.from({ length: 817 }, (_, i) => `Episode ${i} 1080p`));
+    const host = await overlay({ tv, streams: async () => [many] });
+    const fixture = globalThis.tvFocusFixture;
+    fixture.meta = async id => ({ id, type: "series", name: "Show", videos: [
+      { id: id + ":1:1", season: 1, episode: 1, title: "Episode 1" },
+    ] });
+    let trailer, similar;
+    fixture.trailer = new Promise(resolve => { trailer = resolve; });
+    fixture.similar = new Promise(resolve => { similar = resolve; });
+    try {
+      await openDetail(host, [], "series", "tt1"); await flush();
+      await press(host, '[data-action="open-episode"][data-video-id="tt1:1:1"]');
+      await press(host, '[data-action="toggle-sources"]');
+      const field = search(host, "1080p");
+      const stream = host.querySelector(".stream");
+      assert.ok(stream);
+      if (tv) stream.focus();
+      for (const arrive of [() => trailer("https://media.invalid/trailer.mp4"), () => similar([movie("tt2")])]) {
+        arrive(); await flush();
+        assert.ok(host.querySelector(".stream") === stream, "the episode list was not replaced");
+        assert.ok(host.querySelector("input.source-query") === field);
+        assert.equal(field.value, "1080p");
+        assert.ok(document.activeElement === (tv ? stream : field));
+        assert.equal(host.querySelector(".trailer-chip"), null);
+        assert.equal(host.querySelector(".detail-rail"), null);
+      }
+      await press(host, '[data-action="close-episode"]');
+      assert.ok(host.querySelector(".trailer-chip"));
+      assert.ok(host.querySelector(".detail-rail"));
+      assert.deepEqual(fixture.played, []);
+    } finally {
+      cleanUp(host);
+    }
+  });
+}
 
 test("a late metadata repaint restores the field and selection without applying a detached edit", async () => {
   const host = await overlay({ tv: false });
@@ -542,7 +586,7 @@ test("top three keeps duplicate installations and split sections independent, in
   const a = titled("first", titles), b = titled("second", titles);
   for (const group of [a, b]) {
     group.transportUrl = "https://private.invalid/secret";
-    group.addonName = "Studio & Co";
+    group.addonName = group === a ? "Studio & Co" : "Studio &amp; Co";
   }
   const host = await overlay({ streams: async () => [a, b] });
   try {
@@ -836,4 +880,849 @@ test("a late desktop result leaves a trailer playing, then offers the retained f
   } finally {
     cleanUp(host);
   }
+});
+
+async function spoilerList(tv, preferences = {}) {
+  const requests = [];
+  const host = await overlay({ tv, streams: async id => { requests.push(id); return SOURCES; } });
+  globalThis.tvFocusSettings = preferences;
+  Object.assign(globalThis.tvFocusFixture, {
+    finished: { tt1111111: ["tt1111111:1:2"], tt2222222: ["tt1111111:1:1"] },
+    progress: { "tt1111111:1:1": .75 },
+    meta: async id => ({ id, type: "series", name: "Show", videos: [1, 2, 3].map(episode => ({
+      id: id + ":1:" + episode, season: 1, episode, title: "Twist " + episode, overview: "Revelation " + episode,
+      released: "2024-05-08", thumbnail: "https://art.invalid/twist-" + episode + ".jpg",
+    })) }),
+  });
+  await openDetail(host, [], "series", "tt1111111"); await flush();
+  const [first, finished, last] = host.querySelectorAll(".episode");
+  return { host, first, finished, last, requests };
+}
+
+for (const tv of [true, false]) {
+  test("only completed episodes expose spoilers before deliberate focus on " + (tv ? "TV" : "web"), async () => {
+    const { host, first, finished, last, requests } = await spoilerList(tv);
+    try {
+      const hidden = /Twist 1|Revelation 1|twist-1.jpg/;
+      assert.doesNotMatch(first.innerHTML, hidden);
+      assert.match(first.textContent, /S1E1.*2024-05-08/s);
+      assert.match(first.textContent, /reveal/i);
+      assert.match(first.innerHTML, /width:75%/);
+      assert.match(finished.innerHTML, /Twist 2/);
+      assert.match(finished.innerHTML, /twist-2.jpg/);
+      assert.match(finished.innerHTML, /Revelation 2/);
+      first.focus();
+      first.dispatchEvent(new FakeEvent("focus", { relatedTarget: null }));
+      assert.doesNotMatch(first.innerHTML, hidden, "initial seating must not reveal");
+      const hero = host.querySelector(".btn-primary");
+      hero.focus();
+      hero.dispatchEvent(keydown(tv ? "ArrowDown" : "Tab"));
+      first.focus();
+      first.dispatchEvent(new FakeEvent("focus", { relatedTarget: hero }));
+      assert.match(first.innerHTML, /twist-1.jpg/);
+      assert.match(first.textContent, /Twist 1/);
+      assert.match(first.textContent, /Revelation 1/);
+      assert.doesNotMatch(last.textContent, /Twist 3/);
+      first.dispatchEvent(new FakeEvent("blur"));
+      assert.doesNotMatch(first.innerHTML, hidden);
+      first.dispatchEvent(new FakeEvent("pointermove", { pointerType: "mouse" }));
+      assert.match(first.textContent, /Revelation 1/);
+      first.dispatchEvent(new FakeEvent("pointerleave", { pointerType: "mouse" }));
+      assert.doesNotMatch(first.innerHTML, hidden);
+      assert.deepEqual(requests, []);
+      assert.deepEqual(globalThis.tvFocusFixture.played, []);
+    } finally { cleanUp(host); }
+  });
+}
+
+test("a touch press reveals one episode, the next opens sources, and neither starts the video", async () => {
+  const { host, first, last, requests } = await spoilerList(false);
+  const click = event => void handleDetailClick(event.target);
+  host.addEventListener("click", click);
+  const tap = async card => {
+    card.dispatchEvent(new FakeEvent("pointerdown", { pointerType: "touch" }));
+    const prior = document.activeElement;
+    card.focus();
+    card.dispatchEvent(new FakeEvent("focus", { relatedTarget: prior }));
+    card.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1, pointerType: "touch" }));
+    await flush();
+  };
+  try {
+    await tap(first);
+    assert.deepEqual(requests, []);
+    assert.match(first.textContent, /Twist 1/);
+    await tap(last);
+    assert.deepEqual(requests, []);
+    assert.doesNotMatch(first.innerHTML, /Twist 1|twist-1.jpg/);
+    assert.match(last.innerHTML, /twist-3.jpg/);
+    await tap(last);
+    assert.deepEqual(requests, ["tt1111111:1:3"]);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally { cleanUp(host); }
+});
+
+test("turning spoiler-safe mode off shows episode details and keeps the same source action", async () => {
+  const { host, first, requests } = await spoilerList(false, { spoilerSafe: false });
+  try {
+    assert.match(first.innerHTML, /twist-1.jpg/);
+    assert.match(first.textContent, /Revelation 1/);
+    await handleDetailClick(first);
+    assert.deepEqual(requests, ["tt1111111:1:1"]);
+  } finally { cleanUp(host); }
+});
+
+const navigationEpisodes = () => [
+  { id: "special", season: 0, episode: 14, title: "The special" },
+  ...Array.from({ length: 1243 }, (_, i) => ({
+    id: "provider-" + (i+1), season: 1, episode: i+1,
+    title: i === 13 ? "Café de la gare" : i === 113 ? "L’Île" : "Volume " + (i+1),
+    description: i === 13 ? "L'été à Lisbonne" : "A secret ending",
+    rating: i === 13 ? 8.4 : i === 113 ? 9.8 : 6,
+  })),
+  { id: "provider-special-key", season: 2, episode: 14, title: "The finale", released: "2999-12-01" },
+];
+function filterEpisodes(field, text) {
+  field.focus();
+  field.value = text;
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+}
+
+test("episode navigation pages a long season, sorts only the projection and keeps the exact source key", async () => {
+  const requests = [];
+  const host = await overlay({ streams: async id => { requests.push(id); return SOURCES; } });
+  globalThis.tvFocusSettings = { spoilerSafe: false };
+  const videos = navigationEpisodes();
+  Object.assign(globalThis.tvFocusFixture, {
+    progress: { "provider-14": .66 },
+    meta: async id => ({ id, type: "series", name: "Show", videos }),
+  });
+  try {
+    await openDetail(host, [], "series", "tt1111111"); await flush();
+    const cards = () => host.querySelectorAll(".episode");
+    const first = () => cards()[0].dataset.videoId;
+    const field = host.querySelector(".episode-query");
+    assert.equal(cards().length, 100);
+    assert.equal(first(), "provider-1");
+    assert.match(field.getAttribute("aria-label"), /episode/i);
+    const page = host.querySelector('[data-episode-page="10"]');
+    assert.match(page.textContent, /1001.+1100/);
+    page.focus(); page.click();
+    assert.equal(first(), "provider-1001");
+    assert.equal(document.activeElement.dataset.episodePage, "10");
+    host.querySelector('[data-episode-order="descending"]').click();
+    assert.equal(first(), "provider-1243");
+    host.querySelector('[data-episode-order="rating"]').click();
+    assert.equal(first(), "provider-114");
+    assert.match(cards()[0].textContent, /9\.8/);
+    assert.match(cards()[1].innerHTML, /width:66%/);
+    assert.equal(host.querySelector(".btn-primary").dataset.videoId, "provider-1");
+    assert.deepEqual(videos.slice(0, 3).map(v => v.id), ["special", "provider-1", "provider-2"]);
+    filterEpisodes(field, "14");
+    assert.equal(first(), "provider-14", "an exact jump outranks a higher-rated substring");
+    assert.ok(cards().some(card => card.dataset.videoId === "provider-114"));
+    for (const text of ["#14", "CAFE DE", "ÉTÉ À LIS", "s01e014", "1x14"]) {
+      filterEpisodes(field, text);
+      assert.equal(first(), "provider-14", text);
+      assert.equal(document.activeElement, field);
+      assert.match(cards()[0].innerHTML, /width:66%/);
+    }
+    filterEpisodes(field, "S0E14");
+    assert.equal(first(), "special");
+    filterEpisodes(field, "s02E999");
+    assert.equal(cards().length, 0);
+    assert.match(host.querySelector(".episode-status").textContent, /no matching episodes/i);
+    host.querySelector(".episode-clear").click();
+    assert.equal(field.value, "");
+    assert.equal(first(), "provider-114");
+    host.querySelector('[data-episode-order="episode"]').click();
+    assert.equal(first(), "provider-1");
+    filterEpisodes(field, "S02E014");
+    assert.equal(first(), "provider-special-key");
+    assert.equal(cards().length, 1);
+    field.dispatchEvent(keydown("Enter"));
+    assert.equal(document.activeElement, cards()[0]);
+    assert.deepEqual(requests, []);
+    await handleDetailClick(cards()[0]); await flush();
+    assert.deepEqual(requests, ["provider-special-key"]);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+    await press(host, '[data-action="close-episode"]');
+    assert.equal(host.querySelector(".episode-query").value, "");
+    assert.equal(first(), "provider-special-key");
+    filterEpisodes(field, "S1E14");
+    assert.equal(first(), "provider-special-key");
+  } finally { cleanUp(host); }
+});
+
+test("covered metadata cannot influence episode search or order, and stale navigation cannot follow a viewer or season", async () => {
+  const requests = [];
+  const host = await overlay({ streams: async id => { requests.push(id); return SOURCES; } });
+  const videos = navigationEpisodes();
+  const f = globalThis.tvFocusFixture;
+  Object.assign(f, {
+    finished: { tt1111111: ["provider-14"] },
+    meta: async id => ({ id, type: "series", name: "Show", videos }),
+  });
+  try {
+    await openDetail(host, [], "series", "tt1111111"); await flush();
+    const field = host.querySelector(".episode-query");
+    assert.ok(field);
+    const retired = host.querySelector(".episode");
+    for (const text of ["ile", "SECRET ENDING", "finale"]) {
+      filterEpisodes(field, text);
+      assert.equal(host.querySelector(".episode"), null);
+    }
+    filterEpisodes(field, "café");
+    assert.equal(host.querySelector(".episode").dataset.videoId, "provider-14");
+    field.dispatchEvent(keydown("Escape"));
+    assert.equal(field.value, "");
+    host.querySelector('[data-episode-order="rating"]').click();
+    assert.equal(host.querySelector(".episode").dataset.videoId, "provider-14");
+    assert.doesNotMatch(host.innerHTML, /L’Île|9\.8|secret ending/i);
+    await handleDetailClick(retired);
+    assert.deepEqual(requests, []);
+    filterEpisodes(field, "14");
+    await press(host, '[data-action="select-season"][data-season="2"]');
+    assert.equal(host.querySelector(".episode-query").value, "");
+    assert.equal(host.querySelector('[data-episode-order="rating"]'), null);
+    filterEpisodes(field, "nothing left");
+    assert.equal(host.querySelector(".episode").dataset.videoId, "provider-special-key");
+    const old = host.querySelector(".episode-query"), oldRow = host.querySelector(".episode");
+    await openDetail(host, [], "series", "tt2222222"); await flush();
+    filterEpisodes(old, "S1E14");
+    await handleDetailClick(oldRow);
+    assert.equal(host.querySelector(".episode-query").value, "");
+    assert.equal(host.querySelector('[data-episode-order="rating"]'), null);
+    assert.doesNotMatch(host.innerHTML, /Café|Lisbonne/);
+    const current = host.querySelector(".episode-query");
+    f.account = 2;
+    filterEpisodes(current, "S1E14");
+    assert.equal(host.querySelector(".episodes-section"), null);
+    assert.deepEqual(requests, []);
+  } finally { cleanUp(host); }
+});
+
+test("episode touch scrolling consumes the synthetic click even on visible cards", async () => {
+  const { host, first, requests } = await spoilerList(false, { spoilerSafe: false });
+  host.addEventListener("click", event => void handleDetailClick(event.target));
+  try {
+    const touch = (type, clientY) => first.dispatchEvent(new FakeEvent(type, {
+      pointerType: "touch", pointerId: 7, clientX: 14, clientY, bubbles: true, detail: 1,
+    }));
+    touch("pointerdown", 200); touch("pointermove", 60); touch("pointerup", 60); touch("click", 60);
+    await flush();
+    assert.deepEqual(requests, []);
+    touch("pointerdown", 80); touch("pointercancel", 80); touch("click", 80);
+    await flush();
+    assert.deepEqual(requests, []);
+    touch("pointerdown", 70); touch("pointerup", 70); touch("click", 70);
+    await flush();
+    assert.deepEqual(requests, ["tt1111111:1:1"]);
+  } finally { cleanUp(host); }
+});
+
+test("late title updates preserve the episode controls, search and caret without exposing the wrong card", async () => {
+  const host = await overlay();
+  const trailer = Promise.withResolvers(), similar = Promise.withResolvers();
+  Object.assign(globalThis.tvFocusFixture, {
+    trailer: trailer.promise, similar: similar.promise,
+    meta: async id => ({ id, type: "series", name: "Show", videos: navigationEpisodes() }),
+  });
+  try {
+    await openDetail(host, [], "series", "tt1111111"); await flush();
+    const order = host.querySelector('[data-episode-order="descending"]');
+    order.focus(); order.click();
+    trailer.resolve("https://video.invalid/trailer"); await flush();
+    const restored = host.querySelector('[data-episode-order="descending"]');
+    assert.ok(document.activeElement === restored, "the remote stays on Descending");
+    assert.equal(restored.getAttribute("aria-pressed"), "true");
+    const field = host.querySelector(".episode-query");
+    filterEpisodes(field, "S1E14");
+    field.selectionStart = 2; field.selectionEnd = 4;
+    const prototype = Object.getPrototypeOf(field);
+    prototype.setSelectionRange = function (start, end) { this.selectionStart = start; this.selectionEnd = end; };
+    try {
+      similar.resolve([{ id: "another", type: "series", name: "Another" }]); await flush();
+      const nextField = host.querySelector(".episode-query");
+      assert.ok(document.activeElement === nextField);
+      assert.equal(nextField.value, "S1E14");
+      assert.equal(nextField.selectionStart, 2);
+      assert.equal(nextField.selectionEnd, 4);
+      assert.equal(host.querySelector(".episode").dataset.videoId, "provider-14");
+      assert.doesNotMatch(host.innerHTML, /Café|Lisbonne/);
+    } finally { delete prototype.setSelectionRange; }
+  } finally { cleanUp(host); }
+});
+
+test("Escape clears a filtered Detail from any episode control and a held key stays in Detail", async () => {
+  const host = await overlay({ tv: false });
+  globalThis.tvFocusFixture.meta = async id => ({ id, type: "series", name: "Show", videos: navigationEpisodes() });
+  try {
+    await openDetail(host, [], "series", "tt1111111"); await flush();
+    const field = host.querySelector(".episode-query");
+    for (const selector of ["[data-episode-page]", "[data-episode-order]", ".episode-clear", ".episode", ".episode-query"]) {
+      filterEpisodes(field, "1");
+      const node = host.querySelector(selector);
+      node.focus();
+      const escape = keydown("Escape");
+      node.dispatchEvent(escape);
+      assert.equal(escape.defaultPrevented, true, selector);
+      assert.equal(field.value, "");
+      assert.ok(document.activeElement === field);
+      const held = keydown("Escape", { repeat: true });
+      field.dispatchEvent(held);
+      assert.equal(held.defaultPrevented, true);
+      const back = keydown("Escape");
+      field.dispatchEvent(back);
+      assert.equal(back.defaultPrevented, false, "a fresh press reaches Detail's Back action");
+    }
+  } finally { cleanUp(host); }
+});
+
+test("episode search leaves composing Escape to the IME and an ordinary Escape on the grid clears the filter", async () => {
+  const { host } = await spoilerList(false);
+  try {
+    const field = host.querySelector(".episode-query");
+    filterEpisodes(field, "#3");
+    const composing = keydown("Escape", { isComposing: true });
+    field.dispatchEvent(composing);
+    assert.equal(composing.propagationStopped, true);
+    assert.equal(composing.defaultPrevented, false);
+    const space = keydown(" ", { repeat: true });
+    field.dispatchEvent(space);
+    assert.equal(space.defaultPrevented, false, "held text input is not a button activation");
+    assert.equal(field.value, "#3");
+    const result = host.querySelector(".episode");
+    result.focus();
+    const escape = keydown("Escape");
+    result.dispatchEvent(escape);
+    assert.equal(escape.defaultPrevented, true);
+    assert.equal(field.value, "");
+    assert.equal(document.activeElement, field);
+    assert.equal(host.querySelectorAll(".episode").length, 3);
+  } finally { cleanUp(host); }
+});
+
+const chartToggle = '[data-action="season-chart"]';
+const chartCell = (season, episode) => `[data-action="chart-jump"][data-season="${season}"][data-episode="${episode}"]`;
+
+async function chartFixture(videos, tv = false, extra = {}) {
+  const requests = [];
+  const host = await overlay({ tv, streams: async id => { requests.push(id); return SOURCES; } });
+  const f = globalThis.tvFocusFixture;
+  Object.assign(f, { meta: async id => ({ id, type: "series", name: "Show", videos }), ...extra });
+  host.addEventListener("click", event => void handleDetailClick(event.target));
+  await openDetail(host, [], "series", "tt1111111"); await flush();
+  return { host, f, requests };
+}
+
+test("season chart counts only listed completions, withholds private scores and excludes ambiguous identities", async () => {
+  const videos = [
+    { id: "s", season: 0, episode: 3, rating: 8.8 },
+    { id: "done", season: 1, episode: 4, imdbRating: "8.43" },
+    { id: "new", season: 1, episode: 8, title: "Plot twist", thumbnail: "https://art.invalid/spoiler", rating: 9.7 },
+    { id: "blank", season: 1, episode: 41, rating: 11 },
+    { id: "later", season: 1, episode: 42, rating: 8.1, released: "2999-01-01" },
+    { id: "bad", season: 1, episode: 43, rating: 8.2, released: "2024-02-31" },
+    { id: "live", season: 1, episode: 44, rating: 8.5, live: true },
+    { id: "partial", episode: 45 }, { id: "partial2", season: 4 },
+    { id: "dup", season: 1, episode: 46 }, { id: "dup", season: 2, episode: 47 },
+    { id: "dupa", season: 1, episode: 48 }, { id: "dupb", season: 1, episode: 48 },
+  ];
+  const { host, requests } = await chartFixture(videos, false, {
+    progress: { new: 1 }, finished: { tt1111111: ["done", "blank", "later", "bad"], other: ["new"] },
+  });
+  try {
+    assert.equal(host.querySelector(".episode-chart"), null);
+    await press(host, chartToggle);
+    const chart = host.querySelector(".episode-chart");
+    assert.equal(chart.querySelectorAll(".chart-season").length, 2);
+    assert.equal(chart.querySelectorAll("[data-action=chart-jump]").length, 6);
+    assert.match(chart.textContent, /Specials\s*0 of 1 watched/);
+    assert.match(chart.textContent, /Season 1\s*2 of 3 watched/);
+    assert.match(chart.textContent, /listed episodes/i);
+    assert.match(chart.querySelector(chartCell(1, 4)).getAttribute("aria-label"), /watched.*8\.4 out of 10/);
+    assert.match(chart.querySelector(chartCell(1, 8)).textContent, /Hidden/);
+    assert.match(chart.querySelector(chartCell(1, 41)).textContent, /Unrated/);
+    for (const [episode, status] of [[42, "Unaired"], [43, "Unknown"]]) {
+      const cell = chart.querySelector(chartCell(1, episode));
+      assert.equal(cell.disabled, true);
+      assert.ok(cell.textContent.includes(status));
+      await handleDetailClick(cell);
+      assert.ok(host.contains(chart));
+    }
+    assert.doesNotMatch(chart.innerHTML, /9\.7|8\.8|8\.1|8\.2|Plot twist|art\.invalid|data-video-id|<img/);
+    assert.deepEqual(requests, []);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+  } finally { cleanUp(host); }
+});
+
+for (const tv of [false, true]) {
+  test(`season chart keeps search separate, restores Back and jumps to the exact distant episode without fetching (tv=${tv})`, async () => {
+    const trailer = Promise.withResolvers();
+    const { host, f, requests } = await chartFixture(navigationEpisodes(), tv, { trailer: trailer.promise });
+    try {
+      host.querySelector('[data-episode-order="descending"]').click();
+      filterEpisodes(host.querySelector(".episode-query"), "S0E14");
+      await press(host, chartToggle);
+      assert.equal(document.activeElement, host.querySelector(chartToggle));
+      assert.equal(host.querySelectorAll(".chart-season").length, 3);
+      assert.ok(host.querySelectorAll("[data-action=chart-jump]").length < 30);
+      assert.equal(host.querySelector(".episode-query"), null);
+      const escape = keydown("Escape");
+      host.querySelector(chartCell(0, 14)).dispatchEvent(escape);
+      assert.equal(escape.defaultPrevented, true);
+      assert.equal(document.activeElement, host.querySelector(chartToggle));
+      assert.equal(host.querySelector(".episode-query").value, "S0E14");
+      assert.equal(host.querySelector('[data-episode-order="descending"]').getAttribute("aria-pressed"), "true");
+      await press(host, chartToggle);
+      const pages = host.querySelectorAll('[data-action="chart-page"][data-season="1"]');
+      assert.ok(pages.length > 2 && pages.length <= 7);
+      const stale = host.querySelector(chartCell(1, 1));
+      pages.at(-1).click();
+      assert.equal(document.activeElement.getAttribute("aria-pressed"), "true");
+      assert.ok(host.querySelector(chartCell(1, 1243)));
+      await handleDetailClick(stale);
+      const last = host.querySelector(chartCell(1, 1243));
+      last.focus();
+      trailer.resolve("https://video.invalid/trailer"); await flush();
+      assert.equal(document.activeElement, host.querySelector(chartCell(1, 1243)));
+      const next = document.activeElement;
+      const touch = (type, clientY) => next.dispatchEvent(new FakeEvent(type, {
+        pointerType: "touch", pointerId: 7, clientX: 14, clientY, bubbles: true, detail: 1,
+      }));
+      touch("pointerdown", 200); touch("pointermove", 60); touch("pointerup", 60); touch("click", 60);
+      assert.ok(host.contains(next));
+      next.click();
+      assert.equal(host.querySelector(".episode-chart"), null);
+      assert.equal(host.querySelector(".episode-query").value, "");
+      assert.equal(document.activeElement.dataset.videoId, "provider-1243");
+      assert.ok(document.activeElement.classList.contains("episode"));
+      assert.doesNotMatch(document.activeElement.innerHTML, /Volume|secret ending/);
+      assert.equal(host.querySelector('[data-episode-page="12"]').getAttribute("aria-pressed"), "true");
+      assert.deepEqual(requests, []);
+      assert.deepEqual(f.played, []);
+      await press(host, chartToggle);
+      await press(host, chartCell(0, 14));
+      assert.equal(document.activeElement.dataset.videoId, "special");
+      assert.ok(host.querySelector('[data-action="select-season"][data-season="0"]').classList.contains("selected"));
+      assert.deepEqual(requests, []);
+    } finally { cleanUp(host); }
+  });
+}
+
+test("season chart pages many seasons, rechecks spoiler policy and retires with its viewer", async () => {
+  const videos = Array.from({ length: 321 }, (_, i) => ({ id: "v" + i, season: i + 1, episode: 2, vote_average: 9.6 }));
+  const { host, f, requests } = await chartFixture(videos, true);
+  try {
+    globalThis.tvFocusSettings = { spoilerSafe: false };
+    await press(host, chartToggle);
+    assert.ok(host.querySelectorAll(".chart-season").length <= 10);
+    assert.match(host.querySelector(chartCell(1, 2)).textContent, /9\.6/);
+    const pages = host.querySelectorAll('[data-action="chart-page"]:not([data-season])');
+    assert.ok(pages.length > 2 && pages.length <= 7);
+    globalThis.tvFocusSettings = { spoilerSafe: true };
+    pages.at(-1).click();
+    const last = host.querySelector(chartCell(321, 2));
+    assert.match(last.textContent, /Hidden/);
+    assert.doesNotMatch(host.querySelector(".episode-chart").innerHTML, /9\.6/);
+    f.account = 9;
+    last.click();
+    assert.equal(host.querySelector(".episodes-section"), null);
+    assert.deepEqual(requests, []);
+    assert.deepEqual(f.played, []);
+  } finally { cleanUp(host); }
+});
+
+test("season chart stays off schedules and listings without unambiguous numbered episodes", async () => {
+  for (const row of [{ season: 1 }, { episode: 1 }, { season: 1, episode: 1, isLive: true }]) {
+    const { host } = await chartFixture([{ id: "unknown", ...row }]);
+    try { assert.equal(host.querySelector(chartToggle), null); }
+    finally { cleanUp(host); }
+  }
+});
+
+test("season chart keeps the exact sparse card marked through a delayed repaint and clears it on a new sort", async () => {
+  const trailer = Promise.withResolvers();
+  const videos = [
+    { id: "partial", season: 1 },
+    ...Array.from({ length: 99 }, (_, i) => ({ id: "row-" + i, season: 1, episode: i + 1 })),
+    { id: "distant", season: 1, episode: 99999, rating: 8.3, title: "Keep private" },
+    { id: "later", season: 2, episode: 1, released: "2999-01-01", rating: 8.2 },
+  ];
+  const { host, requests } = await chartFixture(videos, false, { trailer: trailer.promise });
+  try {
+    await press(host, chartToggle);
+    assert.match(host.querySelector(".episode-chart").textContent, /0 watched · No available episodes/);
+    host.querySelectorAll('[data-action="chart-page"][data-season="1"]').at(-1).click();
+    assert.match(host.querySelector(chartCell(1, 99999)).getAttribute("aria-label"), /unwatched, score hidden/i);
+    await press(host, chartCell(1, 99999));
+    const marked = () => host.querySelector('.episode[aria-current="true"]');
+    assert.equal(marked()?.dataset.videoId, "distant");
+    assert.equal(host.querySelectorAll(".episode").length, 1, "the incomplete neighbour still occupies a list slot");
+    trailer.resolve("https://video.invalid/trailer"); await flush();
+    assert.equal(marked()?.dataset.videoId, "distant");
+    assert.equal(document.activeElement, marked());
+    assert.doesNotMatch(marked().innerHTML, /Keep private|8\.3/);
+    host.querySelector('[data-episode-order="descending"]').click();
+    assert.equal(marked(), null);
+    assert.deepEqual(requests, []);
+  } finally { cleanUp(host); }
+});
+
+test("season chart Escape dismisses an overlaid trailer first and a held key stays in Detail", async () => {
+  const { host } = await chartFixture([{ id: "first", season: 1, episode: 1 }]);
+  try {
+    await press(host, chartToggle);
+    const trailer = document.createElement("div");
+    trailer.className = "trailer-overlay";
+    trailer.innerHTML = '<button data-action="close-trailer">Close</button>';
+    host.querySelector(".detail").appendChild(trailer);
+    trailer.querySelector("button").dispatchEvent(keydown("Escape"));
+    assert.equal(host.querySelector(".trailer-overlay"), null);
+    const back = host.querySelector(chartToggle);
+    assert.equal(back.getAttribute("aria-expanded"), "true");
+    back.dispatchEvent(keydown("Escape", { repeat: true }));
+    assert.ok(host.contains(back));
+  } finally { cleanUp(host); }
+});
+
+test("season chart repaints with current finish markers and no score geometry for a newly covered episode", async () => {
+  const trailer = Promise.withResolvers();
+  const { host, f, requests } = await chartFixture([
+    { id: "first", season: 1, episode: 1, rating: 8.4 },
+    { id: "second", season: 1, episode: 2, rating: 7.6 },
+  ], false, { trailer: trailer.promise, finished: { tt1111111: ["first"] } });
+  try {
+    await press(host, chartToggle);
+    const first = () => host.querySelector(chartCell(1, 1));
+    const second = () => host.querySelector(chartCell(1, 2));
+    assert.match(first().textContent, /8\.4/);
+    assert.match(second().textContent, /Hidden/);
+    first().focus();
+    f.finished.tt1111111 = ["second"];
+    trailer.resolve("https://video.invalid/trailer"); await flush();
+    assert.equal(document.activeElement, first());
+    assert.match(first().textContent, /Hidden/);
+    assert.doesNotMatch(first().innerHTML, /8\.4|84%/);
+    assert.match(second().textContent, /7\.6/);
+    assert.match(second().innerHTML, /76%/);
+    assert.deepEqual(requests, []);
+  } finally { cleanUp(host); }
+});
+
+test("season chart retains a non-playing remote stop per unavailable row and no extra stop on playable rows", async () => {
+  const videos = Array.from({ length: 6 }, (_, i) => ({
+    id: "later-" + i, season: i + 1, episode: 4, released: i === 5 ? undefined : i % 2 ? "2024-02-31" : "2999-01-01",
+    rating: 9.2, title: "A revelation",
+  }));
+  const { host, requests, f } = await chartFixture(videos, true);
+  try {
+    await press(host, chartToggle);
+    const rows = host.querySelectorAll(".chart-season");
+    assert.equal(rows.length, 6);
+    for (const [i, row] of rows.entries()) {
+      const stop = row.querySelector('[tabindex="0"]');
+      if (i === 5) { assert.equal(stop, null); continue; }
+      assert.ok(stop);
+      assert.match(stop.getAttribute("aria-label"), /episode 4, (Unknown|Unaired)/);
+      assert.doesNotMatch(stop.getAttribute("aria-label"), /9\.2|revelation/);
+      assert.equal(row.querySelector(".chart-cell").disabled, true);
+      stop.focus();
+      stop.click();
+      assert.equal(document.activeElement, stop);
+      assert.ok(host.contains(row));
+    }
+    assert.deepEqual(requests, []);
+    assert.deepEqual(f.played, []);
+  } finally { cleanUp(host); }
+});
+
+for (const tv of [true, false]) {
+  test(`source guidance retains keyboard focus, rejects detached toggles and restores every format on ${tv ? "TV" : "web"}`, async () => {
+    const group = titled("a", ["Movie H264 AAC", "Movie", "Movie HEVC"]);
+    group.streams[0].url += ".mp4";
+    const host = await overlay({tv, streams:async()=>[group]});
+    try {
+      await openDetail(host, [], "movie", "tt54"); await flush();
+      await press(host, '[data-action="toggle-sources"]');
+      const selector = '[data-action="source-compatible"]';
+      const previous = host.querySelector(selector);
+      await press(host, selector);
+      assert.equal(document.activeElement,host.querySelector(selector));
+      assert.equal(host.querySelectorAll(".stream").length,1);
+      await handleDetailClick(previous);
+      assert.equal(host.querySelectorAll(".stream").length,1,"a replaced control had no effect");
+      await press(host,selector);
+      assert.equal(host.querySelectorAll(".stream").length,3);
+      assert.equal(document.activeElement,host.querySelector(selector));
+      assert.deepEqual(tvFocusFixture.played,[]);
+    } finally { cleanUp(host); }
+  });
+}
+
+for (const tv of [true, false]) {
+  test("episode finder and series shuffle respect viewer status and source intent (TV " + tv + ")", async () => {
+    const videos = [
+      { id: "special", season: 0, episode: 1 },
+      { id: "done", season: 1, episode: 1, released: "2024-06-02" },
+      { id: "opaque", season: 1, episode: 2, released: "2024-06-01", title: "Hidden twist" },
+      { id: "upcoming", season: 1, episode: 3, released: "2999-01-01" },
+      { id: "live", season: 1, episode: 4, live: true },
+      { id: "ambiguous", season: 1, episode: 5, parentId: "other" },
+      { id: "never", season: 1, episode: 6, isReleased: false },
+      { id: "other-season", season: 2, episode: 1 },
+    ];
+    const { host, f, requests } = await chartFixture(videos, tv, {
+      finished: { tt1111111: ["done"] }, progress: { opaque: .8 },
+    });
+    const find = key => host.querySelector('[data-shuffle="' + key + '"]');
+    const order = which => host.querySelector('[data-episode-order="' + which + '"]');
+    try {
+      assert.ok(order("unwatched"));
+      order("unwatched").click();
+      assert.equal(host.querySelector(".episode").dataset.videoId, "opaque");
+      assert.equal(host.querySelectorAll(".episode").at(-1).dataset.videoId, "done");
+      order("newest").click();
+      assert.equal(host.querySelector(".episode").dataset.videoId, "upcoming");
+      order("oldest").click();
+      assert.equal(host.querySelector(".episode").dataset.videoId, "opaque");
+      assert.equal(host.querySelector(".btn-primary").dataset.videoId, "done");
+      assert.doesNotMatch(host.textContent, /Hidden twist/);
+      find("toggle").click();
+      assert.equal(find("toggle").getAttribute("aria-expanded"), "true");
+      assert.equal(find("avoid").getAttribute("aria-pressed"), "true");
+      assert.match(find("open").textContent, /S1 E2/);
+      assert.ok(find("again").hidden, "do not offer a guaranteed repeat");
+      find("scope").click();
+      assert.equal(find("again").hidden, false);
+      assert.match(find("scope").textContent, /Whole series/);
+      assert.match(find("open").textContent, /S2 E1/);
+      find("again").click();
+      assert.match(find("open").textContent, /S1 E2/);
+      find("private").click();
+      assert.doesNotMatch(host.textContent, /Hidden twist/);
+      assert.deepEqual(requests, []);
+      const old = find("open");
+      old.click(); old.click(); await flush();
+      assert.deepEqual(requests, ["opaque"]);
+      assert.deepEqual(f.played, []);
+      assert.equal(host.querySelector('[data-action="private-playback"]').getAttribute("aria-pressed"), "true");
+      await press(host, '[data-action="close-episode"]');
+      find("toggle").click();
+      assert.equal(find("private").getAttribute("aria-pressed"), "false");
+      f.account = "replacement";
+      find("open").click();
+      assert.deepEqual(requests, ["opaque"]);
+    } finally { cleanUp(host); }
+  });
+}
+
+test("a pending private shuffle cannot request sources after navigation to another title", async t => {
+  const before = globalThis.location;
+  t.after(() => { globalThis.location = before; });
+  globalThis.location = { hash: "#/detail/series/tt1111111" };
+  const episodes = [1, 2].map(episode => ({ id: "opaque-" + episode, season: 1, episode }));
+  const { host, f, requests } = await chartFixture(episodes, true, { finished: { tt1111111: ["opaque-1"] } });
+  const find = key => host.querySelector('[data-shuffle="' + key + '"]');
+  try {
+    find("toggle").click();
+    find("private").click();
+    const confirmation = find("open");
+    assert.match(confirmation.textContent, /S1 E2/);
+    location.hash = "#/detail/series/tt2222222";
+    confirmation.click();
+    await flush();
+    assert.deepEqual(requests, []);
+    assert.deepEqual(f.played, []);
+  } finally { cleanUp(host); }
+});
+
+test("series shuffle rechecks manual watch status before opening and cancels without a listing", async () => {
+  const videos = [1, 2].map(episode => ({ id: "opaque-" + episode, season: 1, episode }));
+  const { host, f, requests } = await chartFixture(videos, true, { finished: { tt1111111: ["opaque-1"] } });
+  const find = key => host.querySelector('[data-shuffle="' + key + '"]');
+  try {
+    assert.ok(find("toggle"));
+    find("toggle").click();
+    assert.match(find("open").textContent, /S1 E2/);
+    f.finished.tt1111111.push("opaque-2");
+    find("open").click();
+    assert.deepEqual(requests, []);
+    assert.ok(find("open").hidden);
+    assert.match(host.querySelector(".shuffle-note").textContent, /no unwatched/i);
+    find("avoid").click();
+    assert.equal(find("open").hidden, false);
+    find("again").focus();
+    find("again").dispatchEvent(keydown("Escape"));
+    assert.equal(find("toggle").getAttribute("aria-expanded"), "false");
+    assert.equal(document.activeElement, find("toggle"));
+    assert.deepEqual(requests, []);
+  } finally { cleanUp(host); }
+});
+
+test("episode finder restores the exact sorted page and covered return seat without changing Resume", async () => {
+  const videos = Array.from({ length: 215 }, (_, i) => ({
+    id: "number-" + i, season: 1, episode: i + 1, title: "Hidden title " + i,
+    released: new Date(Date.UTC(2020, 0, 1 + i)).toISOString(),
+  }));
+  const { host, requests } = await chartFixture(videos, true, { resume: videos[12].id });
+  const find = css => host.querySelector(css);
+  try {
+    const latest = '[data-episode-order="newest"]';
+    find(latest).click();
+    assert.equal(find(".btn-primary").dataset.videoId, videos[12].id);
+    find('[data-episode-page="2"]').click();
+    const target = find('.episode[data-video-id="number-12"]');
+    await handleDetailClick(target); await flush();
+    await press(host, '[data-action="close-episode"]');
+    assert.equal(find(latest).getAttribute("aria-pressed"), "true");
+    assert.equal(document.activeElement.dataset.videoId, videos[12].id);
+    assert.ok(document.activeElement.classList.contains("episode"));
+    assert.ok(document.activeElement.querySelector(".pb-concealed"));
+    assert.equal(find('[data-episode-page="2"]').getAttribute("aria-pressed"), "true");
+    assert.deepEqual(requests, [videos[12].id]);
+  } finally { cleanUp(host); }
+});
+
+test("series shuffle rejects raw episode vetoes without losing the provider's manual route", async () => {
+  const flags = [
+    { behaviorHints: { isReleased: false } }, { behaviorHints: { isSpecial: true } },
+    { behaviorHints: { parentId: "other" } }, { behaviorHints: { isTrailer: true } },
+    { behaviorHints: { scheduled: true } }, { seriesID: "other" }, { partNumber: 2 },
+    { behaviorHints: { videoId: "wrong" } }, { behaviorHints: { metaID: "other" } },
+    { behaviorHints: { partNumber: 1 } }, { behaviorHints: { type: "movie" } },
+    { parentID: "other" }, { videoID: "wrong" },
+    { seriesID: "tt1111111", behaviorHints: { parentId: "tt1111111", isReleased: true, isSpecial: false } },
+  ];
+  const videos = flags.map((flag, i) => ({ id: "opaque-pick-" + (i + 1), season: 1, episode: i + 1, ...flag }));
+  const { host, requests, f } = await chartFixture(videos, true);
+  try {
+    host.querySelector('[data-shuffle="toggle"]').click();
+    assert.ok(host.querySelector('[data-shuffle="again"]').hidden, "only the complete episode can be proposed");
+    assert.equal(host.querySelector('[data-shuffle="open"]').textContent, "Open S1 E" + videos.length);
+    assert.deepEqual(requests, []);
+    assert.equal(host.querySelectorAll(".episode").length, videos.length);
+    await press(host, '.episode[data-video-id="opaque-pick-3"]');
+    assert.deepEqual(requests, ["opaque-pick-3"]);
+    assert.deepEqual(f.played, []);
+  } finally { cleanUp(host); }
+});
+
+test("Detail headings, source badges and speech agree without changing the selected stream", async () => {
+  const stream = { url: "https://media.invalid/one?x=1&amp;y=2", name: "Night &amp;amp; Day 1080p",
+    description: "Caf&eacute;&#10;A &lt;button&gt; \u202eB" };
+  const host = await overlay({ streams: async () => [{ transportUrl: "one", addonName: "Rock &amp; Roll", streams: [stream] }] });
+  globalThis.tvFocusFixture.meta = async id => ({ ...movie(id), name: "Wind &amp; Rain",
+    logo: "https://image.invalid/logo.png", description: "Snow &amp; Sun", genres: ["Rock &amp; Roll"] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    assert.equal(host.querySelector("h1 img")?.getAttribute("alt"), "Wind & Rain");
+    assert.equal(document.title, "Wind & Rain · VortX");
+    assert.equal(host.querySelector(".desc").textContent, "Snow & Sun");
+    assert.match(host.querySelector(".meta-facts").textContent, /Rock & Roll/);
+    await press(host, '[data-action="toggle-sources"]');
+    assert.deepEqual(focused(host), { action: "toggle-sources" });
+    const row = host.querySelector('[data-action="play-stream"]');
+    assert.equal(row.querySelector(".badge").textContent, "ROCK & ROLL");
+    assert.equal(row.querySelector(".stream-name").textContent, "Night & Day 1080p");
+    assert.equal(row.querySelector(".stream-desc").textContent, "Café\nA <button> B");
+    assert.equal(row.querySelector("button"), null);
+    assert.match(row.getAttribute("aria-label"), /Rock & Roll.*Night & Day 1080p.*Café A <button> B/);
+    await press(host, '[data-action="play-stream"]');
+    assert.deepEqual(globalThis.tvFocusFixture.played, [stream.url]);
+    assert.equal(stream.name, "Night &amp;amp; Day 1080p");
+  } finally { cleanUp(host); }
+});
+
+test("mixed-direction source speech omits unsupported claims before isolating numbers", async () => {
+  const stream = { url: "https://media.invalid/one", name: "Night 1080p", description: "العربية seeders&#58; 12" };
+  const host = await overlay({ streams: async () => [{ transportUrl: "one", addonName: "Local", streams: [stream] }] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    const row = host.querySelector('[data-action="play-stream"]');
+    assert.match(row.querySelector(".stream-desc").textContent, /12/);
+    assert.match(row.getAttribute("aria-label"), /العربية/);
+    assert.doesNotMatch(row.getAttribute("aria-label"), /seeders|12/i);
+  } finally { cleanUp(host); }
+});
+
+test("source pagination rejects unsafe names before and after decoding", async () => {
+  const source = titled("one", Array.from({ length: 45 }, (_, i) => "Film " + i + " 1080p"));
+  source.addonName = "token&equals;synthetic";
+  const host = await overlay({ streams: async () => [source] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    assert.equal(host.querySelector('[data-action="source-more"]').textContent, "Show more from this add-on");
+    assert.doesNotMatch(host.querySelector(".stream").getAttribute("aria-label"), /synthetic/);
+  } finally { cleanUp(host); }
+});
+
+for (const tv of [false, true]) test((tv ? "TV" : "browser") + " Usenet order is stable, manual and keeps the selected file", async () => {
+  const { webReleaseMemory } = await import("./usenetReleaseMemory.ts");
+  const groups = [
+    titled("a", ["Usenet 1080p 1 GB", "Direct 1080p 5 GB", "Usenet ⚡ 1080p 800 MB", "NZB 1080p"]),
+    titled("b", ["Usenet 1080p 1 GB", "Usenet ⚡ 1080p 4 GB", "Direct 720p"]),
+  ];
+  const before = JSON.stringify(groups);
+  let lookups = 0;
+  const host = await overlay({ tv, streams: async () => { lookups++; return groups; } });
+  const rows = () => host.querySelectorAll(".stream").map(row => row.dataset.base + row.dataset.index);
+  const sort = async value => {
+    await press(host, '[data-action="usenet-sort"][data-sort="' + value + '"]');
+    assert.deepEqual(focused(host), { action: "usenet-sort", sort: value });
+    assert.equal(document.activeElement.getAttribute("aria-pressed"), "true");
+  };
+  webReleaseMemory.recordPlayed(groups[1].streams[0]);
+  webReleaseMemory.recordDead(groups[1].streams[1]);
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    const watch = host.querySelector('[data-action="play-best"]').textContent;
+    await press(host, '[data-action="toggle-sources"]');
+    const original = ["a0", "a1", "a2", "a3", "b0", "b1", "b2"];
+    assert.deepEqual(rows(), original);
+    assert.equal(host.querySelectorAll('[data-action="usenet-sort"]').length, 5);
+    await sort("largest");
+    assert.deepEqual(rows(), ["b2", "a1", "a0", "b0", "a2", "b1", "a3"]);
+    await sort("smallest");
+    assert.deepEqual(rows(), ["a2", "a1", "a0", "b0", "b2", "b1", "a3"]);
+    await sort("availability");
+    assert.deepEqual(rows(), ["a2", "a1", "a0", "a3", "b0", "b1", "b2"]);
+    await sort("status");
+    assert.deepEqual(rows(), ["b0", "a1", "a0", "a2", "a3", "b1", "b2"]);
+    assert.equal(host.querySelector('[data-action="play-best"]').textContent, watch);
+    await sort("original");
+    assert.deepEqual(rows(), original);
+    await sort("smallest");
+    assert.equal(lookups, 1);
+    assert.deepEqual(tvFocusFixture.played, []);
+    assert.equal(JSON.stringify(groups), before);
+    await press(host, '[data-action="play-stream"]');
+    assert.deepEqual(tvFocusFixture.played, [groups[0].streams[2].url]);
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    assert.deepEqual(rows(), original);
+  } finally { webReleaseMemory.forgetAll(); cleanUp(host); }
+});
+
+test("Usenet order ignores raw NZBs, ordinary links and private playback history", async () => {
+  const { webReleaseMemory } = await import("./usenetReleaseMemory.ts");
+  const links = titled("a", ["Usenet 1080p", "Usenet 720p"]);
+  const host = await overlay({ streams: async id => id === "tt1" ? [links] : [
+    { ...links, streams: [{ name: "NZB", url: "https://media.invalid/show.nzb?token=private" },
+      { name: "Usenet", url: "https://media.invalid/news", nzbUrl: "https://media.invalid/raw" }] }, ...SOURCES,
+  ] });
+  webReleaseMemory.recordPlayed(links.streams[1]);
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="private-playback"]');
+    await press(host, '[data-action="usenet-sort"][data-sort="status"]');
+    assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.index), ["0", "1"]);
+    assert.doesNotMatch(host.textContent, /Played fine/);
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    assert.equal(host.querySelector('[data-action="usenet-sort"]'), null);
+  } finally { webReleaseMemory.forgetAll(); cleanUp(host); }
 });

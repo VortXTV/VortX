@@ -843,6 +843,15 @@ internal class VortxNativeSession private constructor(
     // retires that authority even if the same profile is selected again before the UI observes it.
     private val addonViewerIdentity = MutableStateFlow(Any())
     internal val addonViewer: StateFlow<Any> get() = addonViewerIdentity
+    private val searchIdentity = MutableStateFlow(Any())
+    internal val searchChanges: StateFlow<Any> get() = searchIdentity
+
+    /** Search preferences are device-only. Leave unrelated Home, detail and player slots alive. */
+    @Synchronized internal fun retireSearch() {
+        searchIdentity.value = Any()
+        for (name in listOf("search", "search-page", "home-bingecat-search")) slots.remove(name)?.close()
+    }
+
     private val playlistRevisions = MutableStateFlow(0L)
     // Read-only receipt identity: profile changes, including an ABA, advance this epoch.
     // Same-profile peer merges may invalidate mutation/resource revisions without replacing it.
@@ -854,6 +863,7 @@ internal class VortxNativeSession private constructor(
     private fun enterCheckpointUncertainty() {
         if (checkpointUncertain) return
         checkpointUncertain = true
+        retireSearch()
         addonViewerIdentity.value = Any()
         retireXperienceObservations()
         signalPlaylistInvalidation()
@@ -1206,6 +1216,11 @@ internal class VortxNativeSession private constructor(
         check(acceptsSourceOwner(owner)) { "Native owner changed" }
         return action()
     }
+
+    /** A source lookup already admitted its entire presentation once. Keep the normal
+     * Session → account → mount lock order and reject a callback that retires its own owner. */
+    internal fun sourceIndexAllowed(owner: VortxNativeOwner, predicate: () -> Boolean): Boolean =
+        withSourceOwner(owner) { predicate() && acceptsSourceOwner(owner) }
 
     @Synchronized internal fun playbackOwner(): VortxNativeOwner {
         val owner = admittedOwner
@@ -2076,6 +2091,7 @@ internal class VortxNativeSession private constructor(
                 beforeOwnerChange()
             } finally {
                 retireSlots()
+                searchIdentity.value = Any()
                 signalPlaylistInvalidation()
             }
         }
@@ -2184,9 +2200,19 @@ internal class VortxNativeSession private constructor(
     }
     @Synchronized private fun current(name: String, slot: Slot): Boolean =
         (if (slot.providerJob != null) acceptsSourceOwner(slot.owner) else accepts(slot.owner)) && slots[name] === slot
-    @Synchronized private fun bridge(name: String, slot: Slot): VortxResourceBridge {
+    @Synchronized private fun bridge(name: String, slot: Slot, admits: (() -> Boolean)? = null): VortxResourceBridge {
         check(current(name, slot)) { "Native request superseded" }
-        return VortxResourceBridge(transport).also { slot.bridges += it }
+        // The bridge serializes a request before scheduling its worker. Recheck at the actual
+        // handoff too, including legs that waited behind the search concurrency limit.
+        val guarded = if (admits == null) transport else object : VortxResourceTransport by transport {
+            override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                synchronized(this@VortxNativeSession) {
+                    check(slots[name] === slot && retainsPlaybackOwner(slot.owner) && admits()) { "Search changed" }
+                }
+                return transport.load(requestJson, cancellation)
+            }
+        }
+        return VortxResourceBridge(guarded).also { slot.bridges += it }
     }
     @Synchronized private fun retire(slot: Slot, bridge: VortxResourceBridge) {
         bridge.close()
@@ -2242,11 +2268,12 @@ internal class VortxNativeSession private constructor(
 
     /** A new request replaces only its own consumer slot. Close/profile/account changes fence all slots. */
     suspend fun load(name: String, owner: VortxNativeOwner,
-                     requests: List<Pair<VortxResourceRequest, List<VortxResourceAddon>>>): List<VortxResourceSnapshot> {
+                     requests: List<Pair<VortxResourceRequest, List<VortxResourceAddon>>>,
+                     admits: (() -> Boolean)? = null): List<VortxResourceSnapshot> {
         val slot = begin(name, owner)
         var completed = false
         try {
-            val bridge = bridge(name, slot)
+            val bridge = bridge(name, slot, admits)
             val result = requests.map { (request, addons) ->
                 check(current(name, slot)) { "Native request superseded" }
                 bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", request, addons).also {
@@ -2267,12 +2294,13 @@ internal class VortxNativeSession private constructor(
     suspend fun loadIncrementally(name: String, owner: VortxNativeOwner,
                                   requests: List<Pair<VortxResourceRequest, List<VortxResourceAddon>>>,
                                   publishUnavailable: Boolean = false,
+                                  admits: (() -> Boolean)? = null,
                                   onUpdate: suspend (List<VortxResourceSnapshot>, Boolean, UUID) -> Unit) {
         val slot = begin(name, owner)
         var completed = false
         try {
             collectNativeResourceBatch(requests.size, publishUnavailable = publishUnavailable, load = { index ->
-                val bridge = bridge(name, slot)
+                val bridge = bridge(name, slot, admits)
                 val (request, addons) = requests[index]
                 try {
                     bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", request, addons).also {
@@ -2290,11 +2318,45 @@ internal class VortxNativeSession private constructor(
         } finally { finish(name, slot, revoke = !completed) }
     }
 
+    /** A single background metadata leg. No completed receipt, registry edit, source context or
+     * binding exists until the ordinary foreground batch takes and budgets the bridge response. */
+    internal suspend fun focusedMovieRead(owner: VortxNativeOwner, leg: NativeProviderLeg,
+            current: () -> Boolean, started: () -> Unit): VortxResourceSnapshot {
+        require(leg.request.resource == VortxResourceRequest.Resource.META && leg.request.type == "movie" &&
+            leg.request.extra.isEmpty() && movieDescriptionAddon(listOf(leg.addon)) != null)
+        val name = "focused-movie"
+        var reply: VortxResourceSnapshot? = null
+        providerScope { batch ->
+            val slot = synchronized(this) {
+                check(batch.isActive && current())
+                begin(name, owner, batch)
+            }
+            try {
+                providerAdmission.run(leg.request.resource, background = true) { permit ->
+                    val bridge = bridge(name, slot)
+                    try {
+                        check(current())
+                        started()
+                        reply = bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", leg.request,
+                            listOf(leg.addon), budgetMs = nativeProviderBudgetMs(leg.request.resource),
+                            maxResponseBytes = MOVIE_FOCUS_BYTES, permit = permit).also {
+                            check(current() && this@VortxNativeSession.current(name, slot) && bridge.accepts(it))
+                        }
+                    } finally { retire(slot, bridge) }
+                }
+            } finally { finish(name, slot, revoke = true) }
+        }
+        return checkNotNull(reply)
+    }
+
     /** Source/metadata fanout has one publication lease, but one fresh native budget per provider. */
     suspend fun loadProviders(name: String, owner: VortxNativeOwner, legs: List<NativeProviderLeg>,
                               remainingPeerMs: (() -> Long?)? = null,
                               issueInitialReceipt: Boolean = false,
                               background: Boolean = false,
+                              focused: FocusedMovieLookup? = null,
+                              advanceStream: VortxResourceAddon? = null,
+                              admits: (() -> Boolean)? = null,
                               onUpdate: suspend (NativeProviderUpdate, UUID) -> Unit) = providerScope { batch ->
         val slot = begin(name, owner, batch)
         val decision = if (remainingPeerMs != null) Mutex() else null
@@ -2312,11 +2374,18 @@ internal class VortxNativeSession private constructor(
                 }
                 onUpdate(NativeProviderUpdate(emptyList(), 0, legs.size), slot.ticket)
             }
-            collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, load = { leg ->
+            collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, advanceStream = advanceStream, load = load@{ leg ->
+                if (focused != null && leg.request.resource == VortxResourceRequest.Resource.META) {
+                    val response = focused.take(this, owner, leg)
+                    if (response != null) {
+                        check(current(name, slot)) { "Native request superseded" }
+                        return@load response
+                    }
+                }
                 providerAdmission.run(leg.request.resource, background) { permit ->
                     // Once a usable description arrives, only the already active peer
                     // can improve it. Do not start a queued read during its grace period.
-                    val bridge = if (decision == null) bridge(name, slot) else decision.withLock {
+                    val bridge = if (decision == null) bridge(name, slot, admits) else decision.withLock {
                         check(!peerOnly) { "Metadata already selected" }
                         bridge(name, slot)
                     }

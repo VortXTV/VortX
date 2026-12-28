@@ -1,7 +1,7 @@
 import { hasArchive } from "./archiveSource";
 import type { StreamGroup, SubtitleTrack } from "./addon";
 import type { Addon, Stream } from "./types";
-import { baseLanguage } from "./subtitleLanguageFilter";
+import { baseLanguage, captionLanguage, sdhCaption } from "./subtitleLanguageFilter";
 import { WEB_MAX_PER_LANGUAGE, WEB_MAX_TRACKS } from "./subtitleTimingContract";
 
 // Preserve the identity of the installed provider without putting its address in a menu row.
@@ -66,12 +66,13 @@ export function streamSubtitleChoices(row: Stream | undefined, groups: readonly 
     const text = [raw.label, raw.name, raw.subtitleFileName].find(value =>
       typeof value === "string" && value.length <= 128 && value.trim() && !/[\p{Cc}\p{Cf}\/\\?@=]/u.test(value) &&
       new TextEncoder().encode(value).length <= 128);
-    const language = raw.lang.toUpperCase();
-    const description = [language, text, raw.forced === true && !/\bforced\b/i.test(text ?? "") ? "Forced" : ""]
+    const lang = captionLanguage(raw.lang, text);
+    const sdh = (raw.sdh === true || raw.hearingImpaired === true) && !sdhCaption({ label: text });
+    const description = [lang.toUpperCase(), text, sdh ? "SDH" : "", raw.forced === true && !/\bforced\b/i.test(text ?? "") ? "Forced" : ""]
       .filter(Boolean).join(" · ");
     const count = (counts.get(description) ?? 0) + 1;
     counts.set(description, count);
-    offered.push({ id, lang: raw.lang, url: raw.url, label: count === 1 ? description : description + " " + count,
+    offered.push({ id, lang, url: raw.url, label: count === 1 ? description : description + " " + count,
       ...(raw.forced === true ? { forcedLines: true } : {}) });
     if (offered.length >= WEB_MAX_TRACKS) break;
   }

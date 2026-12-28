@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="detail_read_open">Full details</string>
+    <string name="detail_read_episode">Episode details</string>
+    <string name="detail_read_episode_code">S%1$d · E%2$d</string>
+    <string name="detail_read_close">Close</string>
+    <string name="detail_read_options">Page settings</string>
+    <string name="detail_read_save">Save</string>
+    <string name="detail_read_cancel">Cancel</string>
+    <string name="detail_read_hide_text">Hide synopses</string>
+    <string name="detail_read_hide_cast">Hide cast and guests</string>
+    <string name="detail_read_original">Prefer original-language artwork</string>
+    <string name="detail_read_order">Section order</string>
+    <string name="detail_read_scope">For this profile on this device. Episode spoiler protection still applies.</string>
+    <string name="detail_read_story">Overview</string>
+    <string name="detail_read_providers">Where to watch</string>
+    <string name="detail_read_cast">Cast and crew</string>
+    <string name="detail_read_episodes">Episodes</string>
+    <string name="detail_read_related">Related titles</string>
+    <string name="detail_read_up">Move up</string>
+    <string name="detail_read_down">Move down</string>
+    <string name="detail_read_position">%1$d. %2$s</string>
+    <string name="detail_read_failed">Couldn’t save these changes. Reopen the page to try again.</string>
+    <string name="detail_read_guests">Episode cast and guests</string>
+    <string name="detail_read_directors">Directed by %1$s</string>
+    <string name="detail_read_writers">Written by %1$s</string>
+    <string name="detail_read_person">Open person</string>
+    <string name="detail_read_appearance">Find %1$s in episode list</string>
+    <string name="detail_read_budget">Budget</string>
+    <string name="detail_read_revenue">Box office</string>
+    <string name="detail_read_previous">Previous</string>
+    <string name="detail_read_next">Next</string>
+    <string name="detail_read_page">Page %1$d of %2$d</string>
+    <string name="detail_read_empty">No further details to show.</string>
+</resources>

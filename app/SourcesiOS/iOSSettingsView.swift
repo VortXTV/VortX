@@ -1,5 +1,4 @@
 import SwiftUI
-import UserNotifications
 import UniformTypeIdentifiers
 import CoreTransferable
 #if os(iOS)
@@ -62,9 +61,16 @@ struct iOSSettingsView: View {
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @State private var serverOnline: Bool?
     @State private var serverStatusOwner = StreamingServerConnectionPolicy.StatusOwner()
-    /// Settings search query. Empty shows the full settings tree; a non-empty query filters the sections
-    /// below to those whose title or any of their row keywords contain it (case-insensitive substring).
+    /// Blank shows the local arrangement. Search always starts from the complete section inventory.
     @State private var settingsQuery = ""
+    @Environment(\.simpleViewOptions) private var simpleViewOptions
+    @Environment(\.simpleViewVisit) private var simpleViewVisit
+    @State private var showAllSettings = false
+    #if os(macOS)
+    @AppStorage(SettingsSectionLayout<MacSettingsCategory>.key) private var sectionLayout = SettingsSectionLayout<MacSettingsCategory>()
+    #else
+    @AppStorage(SettingsSectionLayout<SettingsSearchSection>.key) private var sectionLayout = SettingsSectionLayout<SettingsSearchSection>()
+    #endif
     @State private var editingProfile: UserProfile?
     @State private var pendingDelete: UserProfile?   // context-menu delete confirmation target
     // Diagnostic-log export over the LAN: the sheet flag + the started (url, qr) payload. Identical to the
@@ -122,8 +128,14 @@ struct iOSSettingsView: View {
     @AppStorage(PlaybackSettings.Key.customMpvOptions) private var customMpvOptions = ""
     @AppStorage(VXProbe.defaultsKey) private var probeLogging = false   // gated diagnostic logging + heartbeat
     @AppStorage(PerformanceMode.overrideKey) private var perfMode = "auto"
+    @AppStorage(BrowseRendering.lightKey) private var lightweightBrowsing = false
+    @AppStorage(BrowseRendering.ambientKey) private var ambientEffects = "auto"
+    @AppStorage(BrowseRendering.delayKey) private var trailerDelay = "auto"
+    @AppStorage(BrowseRendering.framingKey) private var trailerFraming = "fill"
+    @AppStorage(BrowseRendering.focalKey) private var trailerFocal = "center"
     @AppStorage(AudioOutputMode.key) private var audioOutput = AudioOutputMode.auto.rawValue
-    @AppStorage(PlaybackSettings.Key.videoUpscaling) private var videoUpscaling = PlaybackSettings.videoUpscaling.rawValue
+    @AppStorage(PlaybackSettings.Key.videoUpscaling) private var videoUpscaling = PerformanceMode.isConstrainedDevice
+        ? VideoUpscaling.performance.rawValue : VideoUpscaling.standard.rawValue
     // Streaming/seek cache budget, stored as a raw byte count (0 = Off, -1 = Unlimited). @AppStorage is
     // Int-typed; Int is 64-bit on every Apple device this runs on, so the byte budgets are exact.
     @AppStorage(DiskCacheSetting.key) private var diskCacheBytes = 0   // Off by default, matching DiskCacheSetting.storedBytes; the cache is opt-in
@@ -155,6 +167,7 @@ struct iOSSettingsView: View {
     @AppStorage("vortx.mergeHomeDiscover") private var mergeHomeDiscover = true
     // Compact source rows (#117): parsed quality line instead of the raw release name. SAME key as tvOS.
     @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
+    @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
     // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key tvOS and Android bind.
     @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
@@ -202,9 +215,6 @@ struct iOSSettingsView: View {
     @AppStorage(ControllerActionTable.settingKey) private var controllerEnabled = ControllerActionTable.settingDefault
     @State private var controllerFamily: ControllerGlyphFamily?
     @AppStorage("vortx.stillWatchingAfterEpisodes") private var stillWatchingAfterEpisodes = 4
-    /// Auto-delete watched downloads: when ON, a completed download whose title crosses the watched
-    /// threshold is removed to reclaim space. Default OFF. Read by DownloadManager at its watched-state tick.
-    @AppStorage(DownloadManager.autoDeleteWatchedDefaultsKey) private var autoDeleteWatched = false
     /// Default player volume 0-100 (D5): the level a new playback starts at. The in-player volume slider
     /// writes this same key, so the last level persists; this picker sets it explicitly. Read by PlayerScreen.
     #if os(iOS)
@@ -214,7 +224,6 @@ struct iOSSettingsView: View {
     // Empty string == built-in libmpv player; otherwise an ExternalPlayer.Target id to auto-open in.
     @AppStorage(ExternalPlayer.defaultKey) private var defaultExternalPlayer = ""
     @AppStorage("stremiox.seekStep") private var seekStep = "10"   // skip-button step in seconds; String to match the player + the picker tags
-    @AppStorage(NewEpisodeNotifications.enabledKey) private var notifyNewEpisodes = true
     @AppStorage("stremiox.autoLandscapeInPlayer") private var autoLandscapeInPlayer = true
     // Stremio mirror (account-owns-everything): default OFF = VortX keeps its own copy of each category
     // and a Stremio removal never removes it from VortX; ON = VortX tracks Stremio for that category.
@@ -267,17 +276,37 @@ struct iOSSettingsView: View {
             macSettingsShell
             #else
             Form {
-                // Search field pinned at the top: typing filters the sections below (additive, the whole
-                // tree stays intact and returns the moment the field is cleared).
+                // Keep both search and layout recovery outside the arranged sections.
                 styledSettingsSection(searchSection)
+                styledSettingsSection(Section {
+                    SettingsSectionControls(layout: $sectionLayout, showAll: $showAllSettings, searching: isSearching)
+                })
                 // When a search matches nothing, say so instead of leaving a blank form.
                 if isSearching && !hasAnySettingsMatch {
                     styledSettingsSection(noSettingsMatchRow)
                 }
                 // Build one section at a time. A single Form tuple of every branch can
                 // exhaust the main thread stack as SwiftUI resolves its type on iPhone.
-                ForEach(SettingsSearchSection.allCases.filter(sectionMatches), id: \.self) { section in
-                    settingsSection(section)
+                ForEach(touchVisibleSettingsSections, id: \.self) { section in
+                    if simpleViewOptions.simple, !showAllSettings, !isSearching, let owner = simpleViewVisit {
+                        NavigationLink(value: SimpleSettingsRoute(section: section, owner: owner)) {
+                            HStack {
+                                Text(section.title)
+                                if sectionLayout.pinned.contains(section) {
+                                    Image(systemName: "pin.fill").accessibilityLabel("Pinned")
+                                }
+                            }
+                            .frame(minHeight: simpleViewOptions.controlHeight(44))
+                        }
+                    } else {
+                        settingsSection(section)
+                    }
+                }
+            }
+            .navigationDestination(for: SimpleSettingsRoute.self) { route in
+                SimpleSettingsPage(owner: route.owner, title: route.section.title,
+                                   available: touchVisibleSettingsSections.contains(route.section)) {
+                    settingsSection(route.section)
                 }
             }
             // Grouped form style renders proper inset section cards + headers and a centered column
@@ -290,12 +319,23 @@ struct iOSSettingsView: View {
             // The row's layout insets and background share one gutter owner on every platform.
             .listRowSpacing(0)
             #endif
-            .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).ignoresSafeArea())
+            .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).viewerBackground().ignoresSafeArea())
             .frame(maxWidth: usesWideSettingsLayout ? 1120 : .infinity, alignment: .center)
             .padding(.horizontal, usesWideSettingsLayout ? Theme.Space.sm : 0)
             .phonePartyTitle(String(localized: "Settings"))
             #endif
         }
+            .onValueChange(of: simpleViewVisit) { _ in
+                settingsQuery = ""
+                showAllSettings = false
+            }
+            .onValueChange(of: simpleViewOptions.simple) { _ in
+                settingsQuery = ""
+                showAllSettings = false
+            }
+            .onValueChange(of: showAllSettings) { _ in
+                if simpleViewOptions.simple { settingsQuery = "" }
+            }
             // The whole Form follows the app accent (#49): toggles, segmented selections, picker
             // checkmarks, stepper +/- glyphs, navigation chevrons, and any selected row tint inherit
             // this instead of the system blue/grey, matching how tvOS SettingsView colors its
@@ -502,9 +542,23 @@ struct iOSSettingsView: View {
     private func sectionMatches(_ id: SettingsSearchSection) -> Bool {
         let q = trimmedSettingsQuery
         guard !q.isEmpty else { return true }
-        if id.title.lowercased().contains(q) { return true }
+        if id.title.lowercased().contains(q) || id.searchTitle.lowercased().contains(q) { return true }
         return id.keywords.contains { $0.contains(q) }
     }
+
+    #if os(iOS)
+    private struct SimpleSettingsRoute: Hashable {
+        let section: SettingsSearchSection
+        let owner: SimpleViewVisit
+    }
+
+    private var touchVisibleSettingsSections: [SettingsSearchSection] {
+        if isSearching { return SettingsSearchSection.allCases.filter(sectionMatches) }
+        let sectionLayout = simpleViewOptions.settingsLayout(self.sectionLayout, showingAll: showAllSettings,
+                                                             keep: [.language, .playback, .audioSubtitle])
+        return sectionLayout.sections(showingAll: showAllSettings)
+    }
+    #endif
 
     /// True when at least one section matches the current query (drives the empty-state row).
     private var hasAnySettingsMatch: Bool {
@@ -512,7 +566,7 @@ struct iOSSettingsView: View {
     }
 
     /// The search field pinned at the top of Settings. Typing filters the sections below; the clear button
-    /// (and clearing the text) restores the full tree. Styled on the same glass list row as every section.
+    /// (and clearing the text) restores the local layout. Styled like every other section.
     @ViewBuilder private var searchSection: some View {
         Section {
             HStack(spacing: Theme.Space.sm) {
@@ -554,6 +608,9 @@ struct iOSSettingsView: View {
     private var macSettingsShell: some View {
         HStack(spacing: 0) {
             macSettingsCategoryRail
+                .onValueChange(of: macVisibleCategories) { _ in
+                    macSettingsCategory = selectedSettingsCategory
+                }
             Rectangle()
                 .fill(Theme.Palette.hairline)
                 .frame(width: 1)
@@ -562,7 +619,7 @@ struct iOSSettingsView: View {
                 if isSearching && !hasAnySettingsMatch {
                     styledSettingsSection(noSettingsMatchRow)
                 } else {
-                    ForEach(macVisibleSettingsSections, id: \.title) { section in
+                    ForEach(macVisibleSettingsSections, id: \.self) { section in
                         settingsSection(section)
                     }
                 }
@@ -574,7 +631,7 @@ struct iOSSettingsView: View {
             .safeAreaInset(edge: .top, spacing: 0) { macSettingsSearchField }
             .onDisappear { macSettingsSearchFocused = false }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).ignoresSafeArea())
+            .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).viewerBackground().ignoresSafeArea())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.Palette.canvas.ignoresSafeArea())
@@ -617,7 +674,29 @@ struct iOSSettingsView: View {
         .padding(.vertical, Theme.Space.sm)
     }
 
+    private var macVisibleCategories: [MacSettingsCategory] {
+        let sectionLayout = simpleViewOptions.settingsLayout(self.sectionLayout, showingAll: showAllSettings,
+                                                             keep: [.playback, .subtitles])
+        return sectionLayout.sections(showingAll: showAllSettings)
+    }
+
+    private var selectedSettingsCategory: MacSettingsCategory {
+        let category = sectionLayout.selection(macSettingsCategory, showingAll: showAllSettings)
+        let visible = macVisibleCategories
+        return visible.contains(category) ? category : visible.first ?? .profile
+    }
+
     private var macSettingsCategoryRail: some View {
+        ScrollView {
+            macSettingsCategoryList
+        }
+        .frame(minWidth: 200, idealWidth: 224, maxWidth: 248, maxHeight: .infinity, alignment: .leading)
+        .vortxGlassStrip(edge: .trailing)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Settings categories")
+    }
+
+    private var macSettingsCategoryList: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("SETTINGS")
@@ -631,8 +710,10 @@ struct iOSSettingsView: View {
             .padding(.horizontal, Theme.Space.md)
             .padding(.top, Theme.Space.md)
 
+            SettingsSectionControls(layout: $sectionLayout, showAll: $showAllSettings, searching: isSearching)
+                .padding(.horizontal, Theme.Space.sm)
             VStack(spacing: 4) {
-                ForEach(MacSettingsCategory.allCases) { category in
+                ForEach(macVisibleCategories) { category in
                     Button {
                         macSettingsSearchFocused = false
                         macSettingsCategory = category
@@ -642,12 +723,16 @@ struct iOSSettingsView: View {
                             Image(systemName: category.symbol)
                                 .frame(width: 18)
                             Text(category.title)
-                                .font(.system(size: 14, weight: macSettingsCategory == category ? .semibold : .medium))
+                                .font(.system(size: simpleViewOptions.comfortable ? 16 : 14,
+                                              weight: macSettingsCategory == category ? .semibold : .medium))
                             Spacer(minLength: 0)
+                            if sectionLayout.pinned.contains(category) {
+                                Image(systemName: "pin.fill").accessibilityHidden(true)
+                            }
                         }
                         .foregroundStyle(macSettingsCategory == category ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
                         .padding(.horizontal, Theme.Space.sm)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: simpleViewOptions.controlHeight(36))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background {
                             RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
@@ -656,6 +741,7 @@ struct iOSSettingsView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(category.title)
+                    .accessibilityValue(sectionLayout.pinned.contains(category) ? String(localized: "Pinned") : "")
                     .accessibilityAddTraits(macSettingsCategory == category ? [.isSelected] : [])
                 }
             }
@@ -668,17 +754,13 @@ struct iOSSettingsView: View {
                 .padding(.horizontal, Theme.Space.md)
                 .padding(.bottom, Theme.Space.md)
         }
-        .frame(minWidth: 200, idealWidth: 224, maxWidth: 248, maxHeight: .infinity, alignment: .leading)
-        .vortxGlassStrip(edge: .trailing)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Settings categories")
     }
 
     private var macVisibleSettingsSections: [SettingsSearchSection] {
         if isSearching {
             return SettingsSearchSection.allCases.filter(sectionMatches)
         }
-        return macSettingsCategory.sections
+        return selectedSettingsCategory.sections
     }
 
     #endif
@@ -737,7 +819,7 @@ struct iOSSettingsView: View {
                         }
                     }
                     Button {
-                        editingProfile = UserProfile(name: "", avatar: "🎬", accentID: theme.accentID)
+                        editingProfile = ProfilePreferenceCopy.newDraft()
                     } label: {
                         Label("Add Profile", systemImage: "plus")
                     }
@@ -847,6 +929,7 @@ struct iOSSettingsView: View {
             PushLink("VortX account & sync") { SyncSettingsView() }
             // Optional imports and services that enrich VortX (Stremio, Trakt, SIMKL, Nuvio).
             PushLink("Integrations") { IntegrationsSettingsView() }
+            ServiceHealthView.SettingsLink()
             PushLink("Import from Stremio") { StremioImportView() }
             PushLink("Metadata (TMDB, MDBList, fanart)") { MetadataKeysView() }
             PushLink("Debrid services") { DebridKeysView() }
@@ -893,6 +976,9 @@ struct iOSSettingsView: View {
     @ViewBuilder private var playbackSection: some View {
         let installedExternalPlayers = discoveredPlayers ?? []
         Section {
+            if PlayerActionSettings.canEdit {
+                PushLink("Device playback check") { PlaybackCheckView() }
+            }
             if PlaybackSettings.directLinksOnlyForced {
                 // This build does not bundle the torrent engine: read-only, no toggle.
                 HStack {
@@ -907,10 +993,10 @@ struct iOSSettingsView: View {
                     .tint(Theme.Palette.accent)
             }
             Picker("Audio output", selection: $audioOutput) {
-                ForEach(AudioOutputMode.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
+                ForEach(AudioOutputMode.settingsChoices, id: \.rawValue) { Text($0.label).tag($0.settingsTag(selected: audioOutput)) }
             }
             .accessibilityHint(String(localized: "Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture) and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv."))
-            Picker("Video upscaling", selection: $videoUpscaling) {
+            Picker("Video upscaling", selection: $videoUpscaling.manualPlaybackEdit(.scaling)) {
                 ForEach(VideoUpscaling.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
             }
             if VortXCacheShedPolicy.diskCacheSizeSelectionAvailable {
@@ -935,6 +1021,9 @@ struct iOSSettingsView: View {
             }
             Text("Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture) and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv.")
                 .font(.caption).foregroundStyle(.secondary)
+            #if VORTX_AETHER_ENGINE
+            AetherPlaybackOptions()
+            #endif
             Toggle("Dolby Vision for MKV (Beta)", isOn: dvRemuxBinding)
                 .tint(Theme.Palette.accent)
             Text("Plays Dolby Vision .mkv from debrid via an in-app remux. Experimental; falls back automatically if it fails.")
@@ -963,18 +1052,28 @@ struct iOSSettingsView: View {
             if autoSkipDelaySeconds > 0, let choices = AutoSkipKindToggles(core: core) {
                 choices.id(profiles.activeID).tint(Theme.Palette.accent)
             }
+            if let timing = IntroPromptControl(core: core) {
+                timing.id(profiles.activeID)
+            }
+            CinemaIntroSettings()
             Picker("Skip timestamps source", selection: $skipProvider) {
                 Text("TheIntroDB").tag("theintrodb")
                 Text("SkipDB").tag("skipdb")
                 Text("Both").tag("both")
             }
             PushLink("Skip database key") { SkipKeysView() }
+            if PlayerActionSettings.canEdit {
+                PushLink("Customize player controls") { PlayerActionSettings() }
+                PushLink("Keyboard shortcuts") { PlayerShortcutSettings() }
+            }
             PushLink("Seek bar style") { SeekBarStylePicker() }
+            PushLink("Seek previews") { SeekPreviewSettings() }
             PushLink("Your preview server") { HostedPreviewSettings() }
             Toggle("Community scrub previews", isOn: $communityTrickplay)
                 .tint(Theme.Palette.accent)
-            Text("Share and reuse scrub-preview thumbnails across the community, so previews appear instantly without each device regenerating them. Only the generated thumbnails are shared, never any account data.")
+            Text("Contribute captured thumbnails and title timing to the community when sharing is enabled. This player only shows your own frames or verified previews from your server.")
                 .font(.caption).foregroundStyle(.secondary)
+            NetworkUseSettings()
             Toggle("Autoplay trailers", isOn: $autoplayTrailers)
                 .tint(Theme.Palette.accent)
             if autoplayTrailers {
@@ -987,6 +1086,27 @@ struct iOSSettingsView: View {
                 }
                 Toggle("Teasers only", isOn: $trailerAutoplayTeasersOnly)
                     .tint(Theme.Palette.accent)
+                Picker("Trailer delay", selection: $trailerDelay) {
+                    Text("Auto").tag("auto")
+                    Text("1 second").tag("1")
+                    Text("3 seconds").tag("3")
+                    Text("5 seconds").tag("5")
+                    Text("10 seconds").tag("10")
+                }
+                Picker("Preview framing", selection: $trailerFraming) {
+                    Text("Fit").tag("fit")
+                    Text("Fill").tag("fill")
+                    Text("Zoom").tag("zoom")
+                }
+                if trailerFraming != "fit" {
+                    Picker("Focal point", selection: $trailerFocal) {
+                        Text("Center").tag("center")
+                        Text("Top").tag("top")
+                        Text("Bottom").tag("bottom")
+                        Text("Left").tag("left")
+                        Text("Right").tag("right")
+                    }
+                }
                 Text("Oldest and Latest use the trailer's publication date. If no trailer matches, the artwork stays visible. You can still play trailers manually.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -999,6 +1119,7 @@ struct iOSSettingsView: View {
                     Text(lang.name).tag(lang.code)
                 }
             }
+            PlayerSoundSettingsLink(core: core)
             // Default player volume (D5): the level a new playback starts at. The in-player volume slider
             // writes the same key, so this also reflects the last level used. Coarse 0/25/50/75/100 steps,
             // plus the exact current level as its own row when the in-player slider left it off-step (e.g.
@@ -1026,6 +1147,11 @@ struct iOSSettingsView: View {
                 .tint(Theme.Palette.accent)
             Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
                 .font(.caption).foregroundStyle(.secondary)
+            if let choices = EpisodeEndSettings(core: core) {
+                choices.id(profiles.activeID)
+            }
+            WholeEpisodeSettingsLink(core: core)
+            PostPlaySettings()
             Toggle("Still watching prompt", isOn: $stillWatchingPromptEnabled)
                 .tint(Theme.Palette.accent)
             Text("Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.")
@@ -1072,16 +1198,19 @@ struct iOSSettingsView: View {
             Toggle("Keep playing in background", isOn: $keepPlayingInBackground)
                 .tint(Theme.Palette.accent)
             #endif
-            if !installedExternalPlayers.isEmpty {
+            if !installedExternalPlayers.isEmpty || defaultExternalPlayer == VidHubHandoff.id {
                 Picker("Play in", selection: $defaultExternalPlayer) {
                     Text("Built-in player").tag("")
+                    if defaultExternalPlayer == VidHubHandoff.id, !installedExternalPlayers.contains(where: { $0.isVidHub }) {
+                        Text("VidHub (unavailable)").tag(VidHubHandoff.id)
+                    }
                     ForEach(installedExternalPlayers) { Label($0.name, systemImage: $0.icon).tag($0.id) }
                 }
             }
         } header: {
             Text("Playback")
                 .onAppear {
-                    if discoveredPlayers == nil { discoveredPlayers = ExternalPlayer.installed }
+                    discoveredPlayers = ExternalPlayer.installed
                 }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
@@ -1092,7 +1221,9 @@ struct iOSSettingsView: View {
                 Text(AudioOutputMode(rawValue: audioOutput)?.detail ?? "")
                 Text(VideoUpscaling(rawValue: videoUpscaling)?.detail ?? "")
                 Text(diskCacheFooter)
-                if !installedExternalPlayers.isEmpty {
+                if defaultExternalPlayer == VidHubHandoff.id {
+                    Text(VidHubHandoff.explanation)
+                } else if !installedExternalPlayers.isEmpty {
                     Text("Direct and debrid streams open straight in your chosen player, which then handles playback and resume. Torrents, header-protected sources, and trailers always use the built-in player.")
                 }
             }
@@ -1108,6 +1239,8 @@ struct iOSSettingsView: View {
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
+            Text("To mark a playback issue, choose Record a problem in Player settings. The local report works with logging off.")
+                .font(.caption).foregroundStyle(.secondary)
             // Gated diagnostic logging: turning it on starts the once-a-second heartbeat immediately
             // (no relaunch); the same key can also be set with VORTX_PROBE=1 at launch.
             Toggle("Diagnostic logging", isOn: $probeLogging)
@@ -1260,8 +1393,6 @@ struct iOSSettingsView: View {
 
     /// Direct Links Only writes the flat key; turning it OFF cold-starts the embedded server so
     /// torrents work again without a relaunch (guarded out of the Lite build that ships no server).
-    /// Toggling new-episode alerts: enabling asks the system for permission, and `setEnabled` writes the
-    /// stored key (which this @AppStorage mirrors), so the switch settles to the real authorization state.
     /// Picker rows for default volume: the coarse 0/25/50/75/100 steps, plus the exact current level when the
     /// in-player fine slider left `stremiox.playerVolume` off-step (e.g. 60), so the picker can show the real
     /// value instead of snapping it to a wrong neighbour.
@@ -1282,21 +1413,11 @@ struct iOSSettingsView: View {
         )
     }
 
-    private var notifyNewEpisodesBinding: Binding<Bool> {
-        Binding(
-            get: { notifyNewEpisodes },
-            set: { value in Task { await NewEpisodeNotifications.setEnabled(value) } }
-        )
-    }
-
     @ViewBuilder private var notificationsSection: some View {
         Section {
-            Toggle("New episode alerts", isOn: notifyNewEpisodesBinding)
-                .tint(Theme.Palette.accent)
+            EpisodeReminderSettings()
         } header: {
             Text("Notifications")
-        } footer: {
-            Text("Get a notification when a new episode of a series you open is about to air. Scheduled on-device for upcoming episodes, so no background tracking is needed.")
         }
     }
 
@@ -1307,12 +1428,9 @@ struct iOSSettingsView: View {
             #if os(macOS)
             MacDownloadLocationSettings()
             #endif
-            Toggle("Auto-delete watched downloads", isOn: $autoDeleteWatched)
-                .tint(Theme.Palette.accent)
+            DownloadTripSettingsControls()
         } header: {
             Text("Downloads")
-        } footer: {
-            Text("When on, a completed download is removed automatically once you finish watching it, to reclaim space. Off by default, so downloads stay until you delete them.")
         }
     }
 
@@ -1350,6 +1468,7 @@ struct iOSSettingsView: View {
             // direct-singleton pattern the rest of this section uses.
             SourceFilterChipsView(prefs: sourcePrefs)
                 .listRowInsets(settingsRowInsets)
+            FocusedSourceSetting()
             Toggle("Use add-on ranking order", isOn: $sourcePrefs.useAddonOrder)
                 .tint(Theme.Palette.accent)
 
@@ -1443,6 +1562,7 @@ struct iOSSettingsView: View {
             Toggle("Compact source rows", isOn: $compactStreamLabels).tint(Theme.Palette.accent)
             Text("Show each source as its parsed quality line (resolution, format, size) instead of the raw release name.")
                 .font(.footnote).foregroundStyle(.secondary)
+            Toggle("Show source explanations", isOn: $showSourceExplanations).tint(Theme.Palette.accent)
             // Remember filters: device-local, per profile; turning it off forgets what was kept.
             Toggle("Remember filters", isOn: Binding(get: { rememberQuickFilters }, set: { (on: Bool) in
                 rememberQuickFilters = on
@@ -1462,7 +1582,7 @@ struct iOSSettingsView: View {
             Text("Streams")
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
-                Text("When on, streams appear in the order your add-ons return them. Useful if you use a ranking add-on like AIOStreams. When off, the app's own ranking applies.")
+                Text("Turn this on to let your add-ons choose the order for automatic playback. Sources opens in Add-on order either way. Choose Best on a title to see VortX’s ranking.")
                 if !sourcePrefs.useAddonOrder {
                     Text("Sources matching the top type are ranked first within each quality tier. Debrid and Usenet are always instant; Torrent streams require peer availability.")
                 }
@@ -2038,6 +2158,7 @@ struct iOSSettingsView: View {
 
     @ViewBuilder private var appearanceSection: some View {
         Section {
+            SimpleViewLink()
             ContinueWatchingSettingsView()
             WatchPartySettingsToggle()
             BrowseAmbientSettings()
@@ -2063,6 +2184,7 @@ struct iOSSettingsView: View {
             }
             PushLink("Streaming services") { iOSReorderServicesView() }
             PushLink("Discover & region") { iOSDiscoverSettingsView() }
+            PushLink("Hidden recommendations") { HiddenRecommendationsSettings() }
             // The full "Upcoming" calendar (next air / release dates of library + watchlisted titles).
             NavigationLink("Upcoming") { iOSUpcomingScreen() }
             // Fold Search into Discover (one combined surface with a search field above the browse) so the
@@ -2117,6 +2239,19 @@ struct iOSSettingsView: View {
             }
             .disabled(theme.imported != nil)
 
+            Toggle("Lightweight browsing", isOn: $lightweightBrowsing)
+                .tint(Theme.Palette.accent)
+            Text("Uses smaller artwork, waits for cards to settle and turns off ambient effects on this device.")
+                .font(.caption).foregroundStyle(.secondary)
+            if !lightweightBrowsing {
+                Picker("Ambient effects", selection: $ambientEffects) {
+                    Text("Auto").tag("auto")
+                    Text("Always").tag("always")
+                    Text("Off").tag("off")
+                }
+                Text("Auto turns off artwork motion, tint and blur on battery or in Low Power Mode. Trailer and player settings stay the same.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             LabeledContent("Performance") {
                 VortXSegmented(options: [.init(value: "auto", title: "Auto"), .init(value: "full", title: "Full"),
                                          .init(value: "reduced", title: "Reduced")],
@@ -2181,14 +2316,8 @@ struct iOSSettingsView: View {
                 #else
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 #endif
-            if let preference = AddonSubtitleHearingToggle(core: core) {
+            if let preference = ProfileTrackSettings(core: core) {
                 preference.id(profiles.activeID).tint(Theme.Palette.accent)
-                Text("When full subtitles are on, prefer files marked SDH or CC for this profile on this device.")
-                    #if os(macOS)
-                    .font(.footnote).foregroundStyle(Theme.Palette.textSecondary)
-                    #else
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                    #endif
             }
             // Subtitle timing design S1 and 5.10: the contract's name and description, nothing else.
             Toggle(SubtitleTimingContract.S_NAME.text, isOn: $autoSubtitleTiming)
@@ -2199,7 +2328,7 @@ struct iOSSettingsView: View {
                 #else
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 #endif
-            Toggle("Recognize image subtitles", isOn: $recogniseImageSubtitles)
+            Toggle("Recognize image subtitles", isOn: $recogniseImageSubtitles.manualPlaybackEdit(.recognition))
                 .tint(Theme.Palette.accent)
         } header: {
             Text("Audio & Subtitles")
@@ -2407,6 +2536,7 @@ struct iOSSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            UpdateNoticeSettings(updates: updates)
             Button { updates.checkNow() } label: {
                 Label(updates.isManualCheckInProgress ? "Checking for Updates…" : "Check for Updates",
                       systemImage: updates.isManualCheckInProgress ? "arrow.triangle.2.circlepath" : "arrow.clockwise")
@@ -2423,11 +2553,7 @@ struct iOSSettingsView: View {
             } label: {
                 Label("What's New", systemImage: "sparkles")
             }
-            PushLink {
-                WatchStatsView()
-            } label: {
-                Label("Watch Stats", systemImage: "chart.bar.xaxis")
-            }
+            WatchStatsLink()
         }
     }
 
@@ -2487,11 +2613,20 @@ struct iOSSettingsView: View {
 /// case-insensitive substring of any title or row label. Keywords are stored lowercased so matching
 /// is a plain `contains` with no per-keystroke re-casing. Kept in sync with the sections `iOSSettingsView`
 /// actually renders (the tvOS `SettingsView` keeps its own equivalent list).
-private enum SettingsSearchSection: CaseIterable, Hashable {
+private enum SettingsSearchSection: String, SettingsSectionItem {
     case profiles, language, account, stremioMirror, playback, downloads, notifications, streams,
          community, server, tabBar, appearance, audioSubtitle, subtitle, advanced, backup, about, engine
 
-    var title: String {
+    var mayHide: Bool {
+        switch self {
+        case .profiles, .account, .backup: return false
+        default: return true
+        }
+    }
+
+    var title: String { NSLocalizedString(searchTitle, comment: "Settings section") }
+
+    var searchTitle: String {
         switch self {
         case .profiles: return "Profiles"
         case .language: return "Language"
@@ -2519,16 +2654,26 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
         case .profiles: return ["profile", "avatar", "pin", "switch profile", "add profile", "profiles & tools", "backup", "verify", "finish"]
         case .language: return ["app language", "system default", "localization", "translation"]
         case .account: return ["vortx account", "sync", "sign in", "integrations", "stremio", "trakt", "simkl",
+                               "service health", "connection", "tracker", "quota", "add-on status",
                                "import", "metadata", "tmdb", "mdblist", "fanart", "debrid", "real-debrid",
                                "poster artwork", "erdb", "ratings", "iptv", "live tv", "playlist",
                                "media server", "plex", "jellyfin", "emby", "api key",
                                "xperience", "nuvio", "collections.json", "import collections"]
         case .stremioMirror: return ["mirror", "two-way sync", "add-ons", "library", "continue watching"]
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
-                                "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
+                                "up next", "autoplay next episode", "show episode title", "show episode description",
+                                "show episode artwork", "show countdown", "compact up next",
+                                "filler", "recap", "filler and recap episodes",
+                                "hide filler on series pages", "skip filler during autoplay",
+                                "hide recaps on series pages", "skip recaps during autoplay",
+                                "device playback check", "recommendations", "format test", "undo", "hardware decoder",
+                                "customize player controls", "customise player controls", "player controls", "toolbar",
+                                "keyboard shortcuts", "short press", "long press", "key bindings",
+                                "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
+                                "skip intro button timing", "intro timing", "intro prompt", "intro offset", "intro delay",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",
-                                "trickplay", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
-                                "trailer language", "default volume",
+                                "trickplay", "save data", "network usage", "metered", "mobile", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
+                                "trailer language", "trailer delay", "preview framing", "focal point", "default volume",
                                 "auto-add watched", "automatically retry failed sources", "landscape", "background playback", "keep playing", "play in",
                                 "external player", "still watching", "idle", "time label", "time left", "ends at",
                                 "clock", "hold to speed up", "hold speed"] + PlayerControllerCopy.searchTerms
@@ -2539,24 +2684,26 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
             #else
             return terms
             #endif
-        case .notifications: return ["new episode alerts", "episode", "notification"]
-        case .streams: return ["quality preset", "smart source selection", "add-on ranking", "source type",
+        case .notifications: return ["new episode alerts", "episode", "notification", "reminder", "quiet hours", "daily limit"]
+        case .streams: return ["look up sources on focus", "quick view", "quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
                                "badge style", "plain", "tinted", "badge colours",
-                               "compact source rows", "remember filters", "pinned sources", "resolution"]
+                               "compact source rows", "show source explanations", "remember filters", "pinned sources", "resolution"]
         case .community: return ["contribute", "anonymized data", "singularity", "privacy"]
         case .server: return ["server", "configure server", "server log", "restart", "embedded", "node", "lan", "share",
                               "engine", "external engine", "act as the engine", "engine host", "pair a device",
                               "paired devices", "revoke", "seek anywhere", "use a mac", "mac as engine",
                               "pair a mac"]
         case .tabBar: return ["tab", "discover tab", "live tv tab", "library tab", "search tab"]
-        case .appearance: return ["watch party", "party chat", "invitations", "editorial home rows", "collections on home", "collections on discover",
+        case .appearance: return ["simple view and layout", "simple mode", "typeface", "interface font",
+                                  "comfortable sizing", "background gradient", "top navigation in compact windows",
+                                  "watch party", "party chat", "invitations", "editorial home rows", "collections on home", "collections on discover",
                                   "refresh collections", "streaming services", "discover & region",
                                   "combine discover", "budget & box office", "spoiler", "blur", "poster style",
                                   "theme file", "import theme",
                                   "hide poster labels", "accent", "background", "oled", "dolby vision", "hdr",
                                   "match frame rate", "frame rate", "judder", "24p", "refresh rate",
-                                  "text size", "performance",
+                                  "text size", "performance", "lightweight browsing", "ambient effects",
                                   "top shelf", "tv home screen", "home screen", "continue watching",
                                   "quick view", "quick-view", "title preview"]
         case .audioSubtitle: return ["audio language", "fallback audio", "subtitle language", "fallback subtitle",
@@ -2564,7 +2711,8 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
         case .backup: return ["backup", "restore", "export library", "import library", "watch history", "csv", "json"]
-        case .about: return ["version", "player", "what's new", "update", "libmpv", "mpvkit"]
+        case .about: return ["version", "player", "what's new", "update notices", "stable only", "include betas",
+                             "review update", "release notes", "libmpv", "mpvkit", "watch stats", "history calendar", "watch history", "viewing history"]
         case .engine: return ["data engine", "vortx core", "engine", "home rows", "diagnostics"]
         }
     }
@@ -2573,20 +2721,27 @@ private enum SettingsSearchSection: CaseIterable, Hashable {
 #if os(macOS)
 /// Desktop-only grouping for the existing Settings sections. The grouping changes the route a user takes
 /// through the UI, never the section identities or the flat keys they bind.
-private enum MacSettingsCategory: String, CaseIterable, Identifiable {
+private enum MacSettingsCategory: String, Identifiable, SettingsSectionItem {
     case profile, account, playback, sources, appearance, subtitles, maintenance
 
     var id: String { rawValue }
 
+    var mayHide: Bool {
+        switch self {
+        case .profile, .account, .maintenance: return false
+        default: return true
+        }
+    }
+
     var title: String {
         switch self {
-        case .profile: return "Profile"
-        case .account: return "Account & Sync"
-        case .playback: return "Playback"
-        case .sources: return "Sources & Server"
-        case .appearance: return "Appearance"
-        case .subtitles: return "Audio & Subtitles"
-        case .maintenance: return "Advanced"
+        case .profile: return String(localized: "Profile")
+        case .account: return String(localized: "Account & Sync")
+        case .playback: return String(localized: "Playback")
+        case .sources: return String(localized: "Sources & Server")
+        case .appearance: return String(localized: "Appearance")
+        case .subtitles: return String(localized: "Audio & Subtitles")
+        case .maintenance: return String(localized: "Advanced")
         }
     }
 
@@ -2812,106 +2967,6 @@ private struct ServerLogView: View {
     }
 }
 #endif
-
-/// New-episode alerts (F5). Schedules a one-shot local notification at the air time of each upcoming
-/// episode of a series the user opens, so a show they follow pings the moment its next episode drops,
-/// with no polling and no background task (the system delivers scheduled local notifications on its own).
-/// Keyed by episode id, so re-opening a show refreshes its alerts instead of duplicating them. Our own
-/// native take on Stremio's library-notification idea, built on Apple's local notification scheduling.
-enum NewEpisodeNotifications {
-    static let enabledKey = "stremiox.notifyNewEpisodes"
-
-    /// On by default: an unset key reads as enabled, so a followed show pings out of the box and the first
-    /// schedule asks for permission in context. Once the user flips the toggle, the stored value wins.
-    static var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: enabledKey) == nil ? true : UserDefaults.standard.bool(forKey: enabledKey)
-    }
-
-    /// Turn alerts on or off. Enabling asks the system for permission; a denial flips the stored flag back
-    /// off so the toggle reflects the real authorization. Disabling clears every pending alert. Returns the
-    /// effective state so a caller's toggle can settle to the truth.
-    @discardableResult
-    @MainActor static func setEnabled(_ on: Bool) async -> Bool {
-        guard on else {
-            UserDefaults.standard.set(false, forKey: enabledKey)
-            UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
-            return false
-        }
-        let granted = (try? await UNUserNotificationCenter.current()
-            .requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-        UserDefaults.standard.set(granted, forKey: enabledKey)
-        return granted
-    }
-
-    /// Ask for permission the first time there is something to schedule (alerts are on by default, so the
-    /// prompt lands in context). Returns whether we may post. A denial is respected, we schedule nothing.
-    @discardableResult
-    static func ensureAuthorized() async -> Bool {
-        guard isEnabled else { return false }
-        let center = UNUserNotificationCenter.current()
-        switch await center.notificationSettings().authorizationStatus {
-        case .authorized, .provisional, .ephemeral: return true
-        case .notDetermined: return (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-        default: return false
-        }
-    }
-
-    /// Schedule a single alert at the air time of the SOONEST not-yet-aired episode of a series within the
-    /// next 45 days. Keyed by series id, so each series holds exactly one pending request (re-scheduling
-    /// replaces it), which keeps even a large library sweep comfortably under iOS's 64 pending-request cap.
-    /// No-op when alerts are off, or when the series has nothing upcoming.
-    static func scheduleUpcoming(seriesId: String, seriesName: String, videos: [CoreVideo]) {
-        guard isEnabled else { return }
-        let now = Date()
-        let horizon = now.addingTimeInterval(45 * 86_400)
-        let center = UNUserNotificationCenter.current()
-        let identifier = "stremiox.nextep.\(seriesId)"
-        let next = videos
-            .compactMap { v -> (CoreVideo, Date)? in v.releasedDate.map { (v, $0) } }
-            .filter { $0.1 > now && $0.1 < horizon }
-            .min { $0.1 < $1.1 }
-        guard let (v, air) = next else {
-            center.removePendingNotificationRequests(withIdentifiers: [identifier])   // nothing upcoming -> clear any stale one
-            return
-        }
-        let content = UNMutableNotificationContent()
-        content.title = seriesName
-        let epLabel = v.season.map { "S\($0)E\(v.episodeNumber)" } ?? "Episode \(v.episodeNumber)"
-        content.body = "New episode is out: \(epLabel)"
-        content.sound = .default
-        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: air)
-        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
-        center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
-    }
-
-    /// Convenience for the open-series hook: ensure permission, then schedule that one series.
-    static func scheduleUpcomingAuthorized(seriesId: String, seriesName: String, videos: [CoreVideo]) async {
-        guard await ensureAuthorized() else { return }
-        scheduleUpcoming(seriesId: seriesId, seriesName: seriesName, videos: videos)
-    }
-
-    /// Library-wide sweep: schedule the next-episode alert for EVERY series in the library, not just the
-    /// ones the user opens. Each series' meta is fetched straight from the installed meta add-ons (never the
-    /// engine, so the open detail page's meta slot is untouched), capped and off the main thread, so a show
-    /// the user follows pings even if they never reopen its page.
-    static func sweepLibrary(seriesIDs: [String], seriesNames: [String: String], metaBases: [String]) async {
-        guard await ensureAuthorized(), !metaBases.isEmpty else { return }
-        for id in seriesIDs.prefix(60) {
-            guard let meta = await fetchSeriesMeta(id: id, bases: metaBases) else { continue }
-            scheduleUpcoming(seriesId: id, seriesName: meta.name.isEmpty ? (seriesNames[id] ?? meta.name) : meta.name,
-                             videos: meta.videos ?? [])
-        }
-    }
-
-    /// One series' full meta, fetched directly over the add-on protocol from the first meta add-on that
-    /// answers. Never touches the engine. nil if none decode.
-    /// The implementation moved to the OS-agnostic `SeriesMetaFetcher` (SourcesShared) so the shared
-    /// `ReleaseCalendarModel` reuses the EXACT same fetch and the tvOS targets, which don't compile this
-    /// SourcesiOS file, can reach it. This thin shim keeps the existing callers unchanged; behavior is identical.
-    static func fetchSeriesMeta(id: String, bases: [String]) async -> CoreMetaItem? {
-        await SeriesMetaFetcher.fetch(id: id, bases: bases)
-    }
-}
 
 private struct iOSUpcomingScreen: View {
     @StateObject private var releaseCalendar = ReleaseCalendarModel()

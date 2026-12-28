@@ -1,0 +1,38 @@
+<resources>
+    <string name="source_guide_setting">Show source explanations</string>
+    <string name="source_guide_filter">Compatible video only</string>
+    <string name="source_guide_show_all">Show all video formats</string>
+    <string name="source_guide_empty">No reported video formats match. Choose Show all video formats to include uncertain sources.</string>
+    <string name="source_guide_checking">Checking video support…</string>
+    <string name="source_guide_scope">Estimates use listed video formats. Playback and sound are unconfirmed.</string>
+    <plurals name="source_guide_providers">
+        <item quantity="one">%1$d provider</item>
+        <item quantity="other">%1$d providers</item>
+    </plurals>
+    <string name="source_guide_watch">Watch Now choice</string>
+    <string name="source_guide_match">Likely video match</string>
+    <string name="source_guide_unknown">Video support uncertain</string>
+    <string name="source_guide_decoder">No Android decoder listed</string>
+    <string name="source_guide_size">Above reported decoder limits</string>
+    <string name="source_guide_display">Display does not list this HDR mode</string>
+    <string name="source_guide_server">Original on your server</string>
+    <string name="source_guide_direct">Direct link</string>
+    <string name="source_guide_usenet">Usenet lookup required</string>
+    <string name="source_guide_torrent">Torrent needs resolution</string>
+    <string name="source_guide_reported">Reported cached</string>
+    <string name="source_guide_cache">Account cache confirmed</string>
+    <string name="source_guide_addon">Watch uses add-on order</string>
+    <string name="source_guide_preferred">Matches a Prefer rule</string>
+    <string name="source_guide_avoid">Lower score from Avoid</string>
+    <string name="source_guide_audio">Preferred audio listed</string>
+    <string name="source_guide_other_audio">Lower score for other audio</string>
+    <string name="source_guide_no_audio">Audio language uncertain</string>
+    <string name="source_guide_captions">Subtitles listed</string>
+    <string name="source_guide_started">Last played here</string>
+    <string name="source_guide_played">Played here recently</string>
+    <string name="source_guide_stalled">Recently stalled</string>
+    <string name="source_guide_short">Recent playback length mismatch</string>
+    <string name="source_guide_failed">Playback failed recently</string>
+    <string name="source_guide_open_failed">Could not open recently</string>
+    <string name="source_guide_retry">Retry sources</string>
+</resources>

@@ -9,15 +9,34 @@ public enum PlaybackState: Equatable { case idle, loading, playing, paused, seek
 public enum VideoFormat { case sdr, hdr10, hdr10Plus, hlg, dolbyVision }
 public enum VideoGravity { case resizeAspect, resizeAspectFill, resize }
 public enum AudioDelivery: String { case pcm }
+public enum SpatialSpeakerLayout: String { case l512 = "5.1.2", l514 = "5.1.4", l712 = "7.1.2", l714 = "7.1.4", l916 = "9.1.6" }
+public enum ObjectAudioRendering: Equatable { case off, render(SpatialSpeakerLayout) }
 public struct LoadOptions {
+    public var preferDualLayerDolbyVision = false
+    public var foldsDolbyVisionFEL = true
+    public var objectAudioRendering: ObjectAudioRendering = .off
+    public var rendersDTSXObjectAudio = true
+    public var generatesBackgroundScrubPreviews = true
     public var httpHeaders: [String:String] = [:]
     public var autoplay = true
     public var isLive = false
     public var audioDelaySeconds = 0.0
     public init() {}
 }
+public struct LiveTelemetry {
+    public var droppedFrameCount: Int?, instantBitrateMbps: Double?, observedFps: Double?, forwardBufferSeconds: Double?
+    public var networkTransferredBytes: Int64?, networkThroughputMbps: Double?, accumulatedFrameDelaySeconds: Double?
+    public var demuxerBytesFetched: Int64 = 0, softwareCacheSourceEpoch: UInt64?, producerRestartCount = 0
+    public init(drops: Int) { self.droppedFrameCount = drops }
+}
+public struct DecodedVideoFormat {
+    public struct Frame { public let pixelFormat: String? = "yuv420p10le" }
+    public let frame = Frame(), pixelBufferFormat = "x420"
+    public init() {}
+}
 public struct TrackInfo: Equatable {
     public var id: Int; public var name: String; public var language: String? = nil
+    public var sampleRate = 48000, channelLayout: String? = "stereo"
     public var codec = "aac"; public var channels = 2; public var isDefault = true; public var isForced = false
     public init(id: Int, name: String) { self.id = id; self.name = name }
 }
@@ -62,6 +81,21 @@ public final class AetherPlayerView: NSView {}
 }
 @MainActor public final class AetherEngine {
     public static var latest: AetherEngine!
+    public enum OptionalComponent: String, CaseIterable {
+        case dualLayerDolbyVision = "DualLayerDolbyVision", dolbyVisionFelCurves = "DolbyVisionFelCurves"
+        case dolbyVisionStillReshaping = "DolbyVisionStillReshaping"
+        case trueHDObjectAudio = "TrueHDObjectAudio", dtsxObjectAudio = "DTSXObjectAudio"
+        public var traitName: String { rawValue }
+        @MainActor public var isBuiltIn: Bool { AetherEngine.builtFeatures.contains(rawValue) }
+    }
+    public static var builtFeatures = Set<String>()
+    public private(set) var lastOptions = LoadOptions()
+    public var supportsCacheBackedStills = true
+    public private(set) var scrubRequests: [Double] = []
+    public func vodScrubThumbnail(atSeconds seconds: Double, maxWidth: Int) async -> CGImage? {
+        scrubRequests.append(seconds)
+        return nil
+    }
     public let clock = PlaybackClock()
     @Published public var state = PlaybackState.idle
     @Published public var duration = 0.0
@@ -84,14 +118,18 @@ public final class AetherPlayerView: NSView {}
     public var volume: Float = 1
     public var softwareDisplaySize: CGSize?
     public var nativePlayerLayer: AVPlayerLayer?
+    public var currentAVPlayer: AVPlayer?, currentAVPlayerItem: AVPlayerItem?
     public var sourceVideoPixelAspectRatio = 1.0
     public var sourceVideoWidth: Int32 = 1920, sourceVideoHeight: Int32 = 1080
+    public var sourceContainerFormat: String?, sourceVideoCodecName: String?
+    public var decodedVideoFormat: DecodedVideoFormat?, liveTelemetry: LiveTelemetry?
     public var sourceVideoFrameRate: Double? = 24
     public var videoFormat = VideoFormat.sdr, sourceVideoFormat = VideoFormat.sdr
     public var sourceDVProfile: Int?
     public var activeVideoDecoder: String?, activeAudioDecoder: String?
     public var audioDelivery = AudioDelivery.pcm
     public var videoRoute = "synthetic"
+    public var softwareHostFramesEnqueued = 0
     /// 7.82.0: on by default; on iOS it also picks the native AVPlayer's background policy (AE#1080).
     public var backgroundPlaybackEnabled = true
     private let seekSubject = PassthroughSubject<SeekEvent,Never>()
@@ -100,6 +138,7 @@ public final class AetherPlayerView: NSView {}
     public init() throws { Self.latest = self }
     public func bind(view: AetherPlayerView) {}
     public func load(url: URL, startPosition: Double?, options: LoadOptions) async throws {
+        lastOptions = options
         audioDelaySeconds = options.audioDelaySeconds
         state = .loading; hasFirstFrameReadyForDisplay = false; clock.currentTime = startPosition ?? 0
     }

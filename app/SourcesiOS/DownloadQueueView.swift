@@ -108,6 +108,7 @@ struct DownloadQueueView: View {
                     }
                     .buttonStyle(ChipButtonStyle(profileTinted: true))
                 }
+                DownloadDiskButton()
                 concurrencyCard(active: downloading.count, queued: queued.count)
 
                 if isEmpty {
@@ -263,6 +264,7 @@ struct DownloadQueueView: View {
                 .foregroundStyle(Theme.Palette.textPrimary)
                 .lineLimit(2)
             subtitle(record)
+            if record.state == .downloading { DownloadRateLabel(record: record) }
             if record.state == .downloading || record.state == .paused {
                 ProgressView(value: record.fractionComplete)
                     .tint(Theme.Palette.accent)
@@ -360,7 +362,7 @@ struct DownloadQueueView: View {
                     return
                 }
                 #endif
-                manager.cancel(id: record.id)
+                manager.cancelPending(record)
             }
         }
     }

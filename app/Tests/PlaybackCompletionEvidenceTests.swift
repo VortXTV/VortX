@@ -57,14 +57,40 @@ private enum PlaybackCompletionEvidenceTests {
                == .premature(position: 600, duration: 1_320),
                "real backward seek replaces prior tail; invalid retirement duration cannot erase evidence")
 
-        for (live, trailer) in [(true, false), (false, true)] {
+        for trailer in [false, true] {
             var special = Evidence()
             special.begin(owner: 1, mountGeneration: 0)
             special.recordDuration(600, owner: 1)
             special.recordPosition(1, owner: 1)
-            expect(special.consumeEOF(owner: 1, isLive: live, isTrailer: trailer) == .allowCompletion,
-                   "live reconnect and trailer semantics stay unchanged")
+            expect(special.consumeEOF(owner: 1, isLive: true, isTrailer: trailer) == .allowCompletion,
+                   "live reconnect stays independent of finite trailer recovery")
         }
+        // A full trailer can drain the last buffered packet cleanly before the file ends.
+        // The duration clear arrives as the decoder retires. No stale EOF can spend another retry.
+        var full = Evidence()
+        full.begin(owner: 21, mountGeneration: 0)
+        full.recordDuration(97.931, owner: 21)
+        full.recordPosition(60.25, owner: 21)
+        full.recordDuration(0, owner: 21)
+        expect(full.consumeEOF(owner: 21, isLive: false, isTrailer: true)
+               == .premature(position: 60.25, duration: 97.931), "a half-played full trailer must recover")
+        expect(full.consumeEOF(owner: 21, isLive: false, isTrailer: true) == .ignore,
+               "repeated EOF must not reload the trailer twice")
+        full.begin(owner: 22, mountGeneration: 0)
+        full.recordPosition(60.5, owner: 22)
+        expect(full.consumeEOF(owner: 21, isLive: false, isTrailer: true) == .ignore,
+               "a stale EOF must not dismiss the resumed trailer")
+        expect(full.consumeEOF(owner: 22, isLive: false, isTrailer: true) == .allowCompletion,
+               "a new trailer with unknown duration does not inherit the last duration")
+        full.recordDuration(97.931, owner: 22)
+        full.recordPosition(97.2, owner: 22)
+        expect(full.consumeEOF(owner: 22, isLive: false, isTrailer: true) == .allowCompletion,
+               "a genuine trailer end never retries")
+        full.begin(owner: 23, mountGeneration: 0)
+        full.recordDuration(400, owner: 23)
+        full.recordPosition(397, owner: 23)
+        expect(full.consumeEOF(owner: 23, isLive: false, isTrailer: true)
+               == .premature(position: 397, duration: 400), "a long trailer uses only the decoder tail tolerance")
         for duration in [10.0, 100.0, 1_320.0, 10_000.0] {
             let tolerance = min(30, max(2, duration * 0.01))
             var boundary = Evidence()

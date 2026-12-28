@@ -284,3 +284,34 @@ test("an external Apply blocks stale Accent and Background actions before and af
   assert.equal(get('[data-action="set-accent"]').disabled, false);
   assert.equal(get('[data-action="set-bg"]').disabled, false);
 });
+
+test("lightweight browsing and trailer controls keep focus, remain device-local and never enable media", () => {
+  const root = document.documentElement;
+  const autoplay = getSettings().trailerAutoplayAllowed;
+  const sound = getSettings().trailerAutoplaySound;
+  const change = (selector, key, expected) => {
+    const button = get(selector);
+    assert.ok(button);
+    assert.equal(button.closest(".settings-row").querySelector(".settings-scope").textContent, "This browser");
+    button.focus();
+    button.click();
+    assert.equal(document.activeElement, get(selector));
+    assert.equal(getSettings()[key], expected);
+    assert.equal(getSettings().trailerAutoplayAllowed, autoplay);
+    assert.equal(getSettings().trailerAutoplaySound, sound);
+  };
+  change('[data-action="toggle-lightweight"]', "lightweightBrowsing", true);
+  change('[data-action="set-ambient"][data-ambient="off"]', "ambientEffects", "off");
+  change('[data-action="set-trailer-delay"][data-delay="10"]', "trailerDelay", 10);
+  change('[data-action="set-trailer-framing"][data-framing="fit"]', "trailerFraming", "fit");
+  change('[data-action="set-trailer-focus"][data-focus="right"]', "trailerFocus", "right");
+  assert.equal(root.getAttribute("data-lightweight"), "true");
+  assert.equal(root.getAttribute("data-ambient"), "off");
+  const search = get("#settings-search");
+  for (const [term, action] of [["low impact", "toggle-lightweight"], ["battery", "set-ambient"],
+    ["zoom", "set-trailer-framing"], ["preview position", "set-trailer-focus"]]) {
+    search.value = term;
+    search.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    assert.equal(get('[data-action="' + action + '"]').closest(".settings-section").hidden, false);
+  }
+});

@@ -26,9 +26,11 @@ typealias PlayerLoadToken = Int
 }
 @MainActor enum HDRDisplayMode {
     static var applied: [AVDisplayCriteria] = []
+    static var nativeDisplaySwitchSettled = true
+    static var acceptsCriteria = true
     static func applyNativePreferredCriteria(_ criteria: AVDisplayCriteria, in window: Int?) -> Bool {
         applied.append(criteria)
-        return true
+        return acceptsCriteria
     }
 }
 @MainActor final class FixturePlayer {
@@ -175,9 +177,27 @@ typealias PlayerLoadToken = Int
             && HDRDisplayMode.applied.count == 1 && failed.phase == .retired)
         failed.invalidateLoadToken()
 
+        // Exercise the same deadline while the display manager never reports a switch end.
+        HDRDisplayMode.nativeDisplaySwitchSettled = false
+        let wedged = PreflightFixtureEngine(), wedgedAsset = AVAsset(), wedgedItem = AVPlayerItem()
+        start(wedged, wedgedAsset, wedgedItem)
+        await flush()
+        wedgedAsset.finish(criteria)
+        await flush()
+        check("a pending HDMI negotiation keeps the independent deadline armed",
+              wedged.player.currentItem == nil && wedged.nativePreAttachDeadlineTask != nil)
+        let preDeadlineApplyCount = HDRDisplayMode.applied.count
+
         // The real ten-second independent production timer must fire despite AVAsset ignoring cancellation.
         try? await Task.sleep(for: .seconds(10.25))
         await flush()
+        check("a missing display signal cannot block native playback indefinitely",
+              wedged.player.currentItem === wedgedItem && wedged.player.replacements == 1
+                && wedged.nativePreAttachTask == nil && wedged.nativePreAttachDeadlineTask == nil
+                && DiagnosticsLog.messages.contains { $0.contains("reason=display-deadline") })
+        HDRDisplayMode.nativeDisplaySwitchSettled = true
+        try? await Task.sleep(for: .milliseconds(75))
+        check("a late switch end cannot issue another attach", wedged.player.replacements == 1)
         let attachedSample = ProcessInfo.processInfo.systemUptime
         let elapsed = clock.elapsed(phase: slow.phase, uptime: attachedSample, activeTime: attachedSample)
         check("uncooperative metadata is bounded by independent deadline", slow.player.currentItem === slowItem)
@@ -195,7 +215,7 @@ typealias PlayerLoadToken = Int
         await flush()
         check("late ignored-cancel completion cannot attach again", slow.player.replacements == replacementsBeforeLate)
         check("late ignored-cancel completion cannot change criteria", slow.nativeDisplayCriteria == nil
-            && HDRDisplayMode.applied.count == 1)
+            && HDRDisplayMode.applied.count == preDeadlineApplyCount)
 
         let waiting = PreflightFixtureEngine()
         waiting.nextVideoRemuxInput = PreflightFixtureEngine.BufferedInput()
@@ -248,7 +268,52 @@ typealias PlayerLoadToken = Int
         check("the running server still owns its reader after preparation completes",
               reading.coldLocalRemuxPreparation == nil && reading.mountedNextVideo === active && active.retirements == 0)
 
-        for engine in [slow, loaded, replaced, stopped, failed] { engine.invalidateLoadToken() }
+        // A native DV MP4 can be ready while the HDMI output is still negotiating. Neither
+        // the decoder nor its clock may start under the previous display mode.
+        HDRDisplayMode.nativeDisplaySwitchSettled = false
+        let switching = PreflightFixtureEngine(), switchingAsset = AVAsset(), switchingItem = AVPlayerItem()
+        switching.playbackRequested = false
+        switchingItem.status = .ready
+        start(switching, switchingAsset, switchingItem)
+        await flush()
+        switchingAsset.finish(criteria)
+        await flush()
+        check("accepted native DV criteria hold attachment during HDMI negotiation",
+              switching.nativeDisplayCriteria === criteria && switching.player.currentItem == nil
+                && switching.phase == .preparing(generation: 1))
+        HDRDisplayMode.nativeDisplaySwitchSettled = true
+        try? await Task.sleep(for: .milliseconds(150))
+        check("settled native DV attaches once with the original pause intent",
+              switching.player.currentItem === switchingItem && switching.player.replacements == 1
+                && switching.readyPlayCalls == 0 && switching.nativePreAttachTask == nil
+                && switching.nativePreAttachDeadlineTask == nil)
+
+        HDRDisplayMode.nativeDisplaySwitchSettled = false
+        let abandoned = PreflightFixtureEngine(), abandonedAsset = AVAsset()
+        start(abandoned, abandonedAsset, AVPlayerItem())
+        await flush()
+        abandonedAsset.finish(criteria)
+        await flush()
+        abandoned.invalidateLoadToken()
+        abandoned.activeLoadToken = 1
+        abandoned.itemGeneration += 1
+        HDRDisplayMode.nativeDisplaySwitchSettled = true
+        try? await Task.sleep(for: .milliseconds(150))
+        check("a superseded same-token generation cannot attach on a later switch end",
+              abandoned.player.replacements == 0)
+
+        HDRDisplayMode.nativeDisplaySwitchSettled = false
+        HDRDisplayMode.acceptsCriteria = false
+        let refused = PreflightFixtureEngine(), refusedAsset = AVAsset(), refusedItem = AVPlayerItem()
+        start(refused, refusedAsset, refusedItem)
+        await flush()
+        refusedAsset.finish(criteria)
+        await flush()
+        check("refused criteria do not wait for an unrelated display switch", refused.player.currentItem === refusedItem)
+        HDRDisplayMode.acceptsCriteria = true
+        HDRDisplayMode.nativeDisplaySwitchSettled = true
+
+        for engine in [slow, loaded, replaced, stopped, failed, switching, abandoned, refused, wedged] { engine.invalidateLoadToken() }
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILURE(S)")
         exit(failures == 0 ? 0 : 1)
     }

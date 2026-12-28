@@ -26,6 +26,66 @@ class NativeProviderRetryVaultTest {
 
     @After fun unbind() = NativeProviderAccess.unbindForTest()
 
+    @Test fun aMissingVaultCannotBeSeededByStatusAndAnOldDisconnectCannotClearItsSuccessor() {
+        val slot = "native.providers.account." + original.id
+        var legacy = 0
+        val store = FakeCredentialStore()
+        val ownerVault = NativeProviderVault(store) { legacy++; JSONObject() }
+        NativeProviderAccess.bind(ownerVault, object : NativeProviderAdmission {
+            override fun <T> withCurrent(expected: SessionOwnerSnapshot.Account?, action: (SessionOwnerSnapshot.Account) -> T): T? =
+                if (expected == null || current == expected) action(current) else null
+        }) { error("Unexpected vault write callback") }
+        val service = com.vortx.android.sync.ProviderRetryOutbox.Provider.TRAKT
+        val ledger = NativeProviderAccess.trackerActions(original, "viewer", 4, service)
+        assertNull(ledger.apply(TrackerActionLedger.Inspect()) { true })
+        assertNull(NativeProviderAccess.trackerEpoch(original, service))
+        assertNull(store.string(slot))
+        assertEquals(0, legacy)
+        val first = modern()
+        store.set(slot, first.encoded())
+        val epoch = checkNotNull(NativeProviderAccess.trackerEpoch(original, service))
+        var clears = 0
+        fun disconnect(showing: Long = epoch, visible: Boolean = true) = runCatching {
+            coordinator.invalidateForOwner(original, showing, { visible }) { clears++ }
+        }.isSuccess
+        assertFalse(disconnect(visible = false))
+        current = original.copy(generation = original.generation + 1)
+        assertFalse(disconnect())
+        current = original
+        first.edit(tuple)
+        store.set(slot, first.encoded())
+        assertFalse(disconnect())
+        val replacement = checkNotNull(NativeProviderAccess.trackerEpoch(original, service))
+        assertTrue(disconnect(replacement))
+        assertEquals(1, clears)
+        first.edit(tuple + ("traktExpiry" to "200"))
+        store.set(slot, first.encoded())
+        assertNull(NativeProviderAccess.trackerEpoch(original, service))
+        val expired = checkNotNull(NativeProviderAccess.trackerEpoch(original, service, requireValid = false))
+        assertTrue(disconnect(expired))
+        assertEquals(2, clears)
+        store.clear(slot)
+        assertFalse(disconnect(replacement))
+        assertNull(store.string(slot))
+        assertEquals(0, legacy)
+    }
+
+    @Test fun unboundOrOtherProfileProofNeverAuthorizesTheSameCredential() {
+        backing.raw = modern().encoded()
+        bind()
+        fun proof(profile: String?) = checkNotNull(capture()).use {
+            checkNotNull((if (profile != null) it.forProfile(profile) else it).copyProof())
+        }
+        val first = proof("owner")
+        assertArrayEquals(first, proof("owner"))
+        assertFalse(first.contentEquals(proof(null)))
+        assertFalse(first.contentEquals(proof("other")))
+        assertTrue(runCatching { proof("") }.isFailure)
+        checkNotNull(capture()).use {
+            assertTrue(runCatching { it.forProfile("owner").forProfile("other") }.isFailure)
+        }
+    }
+
     @Test fun exactCredentialBindsExistingCoordinatorWithoutAllowingMutationOrRefresh() {
         val value = modern()
         backing.raw = value.encoded()

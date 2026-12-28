@@ -119,6 +119,7 @@ object AddonSimilarClient {
                 val out = ArrayList<RankedItem>(metas.length())
                 for (i in 0 until metas.length()) {
                     val meta = metas.optJSONObject(i) ?: continue
+                    if (!meta.permitsRecommendation(type)) continue
                     val id = meta.optStringOrNull("id")?.takeIf { it.startsWith("tt") } ?: continue
                     val name = meta.optStringOrNull("name") ?: continue
                     val resolvedType = MediaType.fromId(meta.optString("type", type.id))
@@ -129,6 +130,7 @@ object AddonSimilarClient {
                             type = resolvedType,
                             name = name,
                             poster = meta.optStringOrNull("poster"),
+                            background = meta.optStringOrNull("background").catalogueArtworkUrl(),
                             year = meta.optStringOrNull("releaseInfo")?.take(4)?.takeIf { it.length == 4 },
                         ),
                         popularity = pop,

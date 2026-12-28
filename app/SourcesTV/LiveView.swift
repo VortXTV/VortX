@@ -9,7 +9,7 @@ import SwiftUI
 /// no VOD chrome) and plays through the player's live-tuned path. The TV guide (`TVLiveGuideView`) shows the
 /// same channels against time, from the schedules their add-ons publish.
 ///
-/// Above the add-on rows sit the profile's own: Favourites (in the order they were added) and Recent channels
+/// Above the add-on rows sit the profile's own: Favourites (in the viewer’s chosen order) and Recent channels
 /// (the last ten played), with a chip that flips back to the previous channel. A reminder that falls due shows
 /// as a banner at the top. Hold Select on a channel to add or remove the favourite.
 ///
@@ -21,6 +21,8 @@ struct LiveView: View {
     @EnvironmentObject private var account: StremioAccount
     @EnvironmentObject private var vortxSync: VortXSyncManager   // VortX-primary front door: a VortX sign-in unlocks the tabs even with no Stremio account connected
     @StateObject private var focusOwner = FocusedItemOwner()   // owned, not observed: focus re-renders only the hero
+    @ObservedObject private var historyViewer = RecommendationFeedback.shared
+    @ObservedObject private var historyParty = WatchPartyLobby.shared
     @ObservedObject private var live = LiveTVPreferences.shared
     @State private var opened: LiveStationChoice?   // the Previous chip and a reminder's Watch open their channel
     private var focusModel: FocusedItemModel { focusOwner.model }
@@ -33,18 +35,35 @@ struct LiveView: View {
                 BrowseHeroBackdrop(model: focusModel, detailsBottom: 520)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
-                        if !core.liveBoardRows.isEmpty {
-                            let board = LiveStationBoard(core.liveBoardRows)
+                        if !core.liveBoardRows.isEmpty, let board = LiveStationAccess().catalogue?.visible {
                             LiveReminderBanner(canWatch: { board.byKey[$0] != nil }, onWatch: watch)
                                 .padding(.horizontal, Theme.Space.screenEdge)
-                            chips(board)
-                            ForEach(memoryRows(board)) { row in
-                                CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                chips(board).padding(.vertical, Theme.Space.sm)
+                            }
+                            if board.channels.isEmpty {
+                                Text(LiveStationPrivacy.restrictsListings || LiveStationPrivacy.settingsLocked
+                                    ? String(localized: "No channels are available. Main can review channel locks and playlist settings.")
+                                    : String(localized: "All channels are hidden. Use Manage channels to show them again."))
+                                    .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                                    .padding(.horizontal, Theme.Space.screenEdge)
+                            }
+                            let history = LiveStationHistory()
+                            ForEach(memoryRows(board, history: history)) { row in
+                                CoreChannelRowView(row: row, focusModel: focusModel,
+                                    onOpen: row.id == LiveTVPreferences.recentsKey ? history.action(open) : open)
                             }
                             ForEach(board.rows) { row in
                                 CoreChannelRowView(row: row, focusModel: focusModel, onOpen: open)
                             }
+                        } else if !core.liveBoardRows.isEmpty {
+                            LiveStationRepairButton()
+                            Text("The channel list has changed. Open Live TV to choose a channel.")
+                                .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                                .padding(.horizontal, Theme.Space.screenEdge)
                         } else if account.isSignedIn || vortxSync.isSignedIn {
+                            if LiveStationPrivacy.current?.restrictsListings == true { LiveStationLockButton() }
+                            LiveOnDemandLink().padding(.horizontal, Theme.Space.screenEdge)
                             emptyState
                         } else {
                             CoreEmptyState.signedOut
@@ -63,13 +82,14 @@ struct LiveView: View {
                     .ignoresSafeArea()   // absolute top-left, clear of the hero title below
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(TVTabStackAnchor(tab: 6))
             .navigationDestination(item: $opened) { choice in LiveChannelPage(choice: choice) }
         }
         .liveTVProfileBinding()
         // Widen the Home board so live catalogs (ordered after an add-on's movie/series catalogs, hence
         // outside the default window) hydrate here; re-run when add-ons finish loading async.
         .onAppear { core.ensureLiveCatalogsLoaded(); seed() }
-        .onChange(of: core.liveBoardRows.first?.id) { seed() }
+        .onChange(of: LiveStationAccess().catalogue?.id) { focusModel.resetFocus(); seed() }
         .onChange(of: core.addons.count) { core.ensureLiveCatalogsLoaded() }
     }
 
@@ -80,26 +100,35 @@ struct LiveView: View {
                 Label("TV guide", systemImage: "calendar")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            .disabled(board.channels.isEmpty)
+            LiveMultiviewButton()
+            LiveOnDemandLink()
+            LiveChannelManagementButton()
+            LiveStationTransferButton()
+            #if !CINEMA_UI_SMOKE_RENDERER
+            LiveRecordingsButton()
+            #endif
             // Keep the selected value stable when playback reorders the rail.
-            if let key = live.previousKey, let previous = board.byKey[key] {
-                let open = self.open
+            let history = LiveStationHistory()
+            if let key = live.previousKey, history.keys.contains(key), let previous = board.byKey[key] {
+                let open = history.action(self.open, previous: true)
                 Button { open(previous) } label: {
-                    Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
+                    Label { Text("Previous: \(previous.channel.guideName)") } icon: { Image(systemName: "arrow.uturn.backward") }
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
-                .accessibilityLabel(Text("Previous channel, \(previous.name)"))
+                .accessibilityLabel(Text("Previous channel, \(previous.channel.guideName)"))
             }
         }
         .padding(.horizontal, Theme.Space.screenEdge)
     }
 
     private var channelsByKey: [String: LiveStationBoard.Listing] {
-        LiveStationBoard(core.liveBoardRows).byKey
+        LiveStationAccess().catalogue?.visible.byKey ?? [:]
     }
 
-    private func memoryRows(_ board: LiveStationBoard) -> [LiveStationBoard.Rail] {
-        let favourites = board.saved(live.favourites)
-        let recents = board.saved(live.recents)
+    private func memoryRows(_ board: LiveStationBoard, history: LiveStationHistory) -> [LiveStationBoard.Rail] {
+        let favourites = board.favourites(live.favourites)
+        let recents = board.saved(history.keys)
         var rows: [LiveStationBoard.Rail] = []
         if !favourites.isEmpty {
             rows.append(.init(id: LiveTVPreferences.favouritesKey, title: String(localized: "Favourites"), items: favourites))
@@ -127,7 +156,10 @@ struct LiveView: View {
 
     /// First render shows the first channel's art, so the hero is never an empty canvas.
     private func seed() {
-        focusModel.seedIfEmpty(core.liveBoardRows.first?.items.first?.focusedHero)
+        let item = LiveStationAccess().catalogue?.visible.rows.first?.items.first
+        if let item, !item.channel.isEventListing, !LiveAgendaCaption.protected(item.meta.name), !LiveAgendaCaption.protected(item.name) {
+            focusModel.seedIfEmpty(item.meta.stationHero(title: item.channel.tileName))
+        }
     }
 
     /// When no installed add-on exposes a live catalog, point the user at Add-ons rather than a blank page.
@@ -148,18 +180,26 @@ struct CoreChannelRowView: View {
     let row: LiveStationBoard.Rail
     var focusModel: FocusedItemModel? = nil
     let onOpen: (LiveStationBoard.Listing) -> Void
+    var onReachEnd: (() -> Void)?
     @EnvironmentObject private var theme: ThemeManager
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            RailHeader(title: row.title)
+            RailHeader(title: LiveAgendaCaption.safe(row.title))
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
+                    let access = LiveStationAccess()
                     ForEach(row.items) { item in
                         ChannelTile(meta: item.meta, channel: item.channel, onOpen: { onOpen(item) },
                                     onFocus: focusModel.map { model in
-                                        { model.focus(item.meta.focusedHero) }
+                                        {
+                                            guard access.accepts(item.channel) else { return }
+                                            if item.channel.isEventListing || LiveAgendaCaption.protected(item.meta.name) || LiveAgendaCaption.protected(item.name) {
+                                                model.resetFocus()
+                                            } else { model.focus(item.meta.stationHero(title: item.channel.tileName)) }
+                                        }
                                     })
+                            .onAppear { if item.id == row.items.last?.id { onReachEnd?() } }
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge)
@@ -185,7 +225,10 @@ struct ChannelTile: View {
     private let side: CGFloat = kPosterWidth   // square, matching the poster column width
 
     /// Logo first (the channel mark), else poster; both are channel-identifying art.
-    private var artURL: URL? { URL(string: meta.logo ?? meta.poster ?? "") }
+    private var artURL: URL? {
+        guard !channel.isEventListing, !LiveAgendaCaption.protected(meta.name) else { return nil }
+        return URL(string: meta.logo ?? meta.poster ?? "")
+    }
 
     var body: some View {
         Button(action: onOpen) { tileLabel }
@@ -215,7 +258,7 @@ struct ChannelTile: View {
                 RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Theme.Palette.hairline, lineWidth: 0.5)
             )
-            Text(meta.name)
+            Text(verbatim: channel.tileName)
                 .font(.system(size: 18, weight: .medium))
                 .lineLimit(1).truncationMode(.tail)
                 .foregroundStyle(Theme.Palette.textSecondary)

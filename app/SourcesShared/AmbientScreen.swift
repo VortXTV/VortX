@@ -128,6 +128,9 @@ final class AmbientIdleMonitor: ObservableObject {
     }
 }
 
+#endif
+
+#if os(iOS) || os(tvOS)
 /// A zero-size view that puts an observer on its window: every remote press and touch counts as activity.
 /// The observer never recognises anything, so presses reach the focused control exactly as before.
 struct AmbientActivityProbe: UIViewRepresentable {
@@ -192,6 +195,9 @@ struct AmbientActivityProbe: UIViewRepresentable {
     }
 }
 
+#endif
+
+#if os(tvOS)
 /// The ambient screen itself: one full-screen picture at a time, drifting slowly, cross-fading between slides
 /// and dimming in steps. Select on a Continue Watching slide resumes it; any other press only closes the screen.
 struct AmbientScreen: View {
@@ -307,10 +313,12 @@ struct AmbientScreen: View {
     /// Use the same readiness and visibility checks as Home, even for a retained recommendation.
     private func forYou() -> [AmbientFeed.Candidate] {
         let store = ForYouStore.shared
-        guard let active = profiles.activeID, store.ready, store.profileID == active else { return [] }
+        guard let active = profiles.activeID, store.ready, store.profileID == active,
+              let mask = RecommendationFeedback.shared.mask else { return [] }
         return AmbientFeed.recommendations(retained: TopShelfRecommendationStore.load(), profileID: active.uuidString,
                                            hidden: HomeRailPreferences.shared.isHidden(.forYou),
                                            watchedIDs: WatchedIndex.shared.ids, now: Date())
+            .filter { mask.allows(type: $0.type, id: $0.id) }
     }
 
     private func refreshToday() {

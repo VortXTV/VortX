@@ -2,7 +2,11 @@ package com.vortx.android.home
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.vortx.android.data.DiscoverDraws
 import com.vortx.android.model.Catalog
+import com.vortx.android.profile.ProfileCopyGroup
+import com.vortx.android.profile.ProfilePreferenceCopy
+import com.vortx.android.profile.UserProfile
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 
@@ -90,7 +94,7 @@ internal object HomeCatalogLayoutPolicy {
     fun presentation(catalog: Catalog, layout: HomeCatalogLayout): HomeCatalogPresentation =
         if (
             layout == HomeCatalogLayout.WALL &&
-            catalog.id != HomeRail.CONTINUE_CATALOG_ID &&
+            !isHomeWatchRail(catalog.id) && !isHomeProjectedShelf(catalog.id) &&
             HomeRail.forCatalog(catalog) == HomeRail.ADDON_CATALOGS
         ) {
             HomeCatalogPresentation.WALL
@@ -152,6 +156,68 @@ internal object HomeRailPolicy {
 
 class HomeRailPreferences private constructor(context: Context) {
     internal val taste = HomeTaste.local(context)
+    private val layoutFile = context.applicationContext.getSharedPreferences("vortx_home_layout", Context.MODE_PRIVATE)
+    // This file is excluded from both Android backup and device transfer.
+    internal val recommendations = RecommendationMemory(
+        read = { try { layoutFile.getString(it, null) } catch (_: ClassCastException) { null } },
+        write = { key, value -> layoutFile.edit().putString(key, value).apply() },
+    )
+
+    internal val discoverDraws = DiscoverDraws(
+        load = { try { layoutFile.getString(it, null) } catch (_: ClassCastException) { null } },
+        write = { key, value -> layoutFile.edit().putString(key, value).apply() },
+    )
+
+    internal fun retainRecommendations(account: String, epoch: Long, profiles: List<com.vortx.android.profile.UserProfile>) {
+        val keys = layoutFile.all.keys
+        if (keys.none { it.startsWith(RecommendationOwner.PREFIX) || it.startsWith(DiscoverDraws.PREFIX) }) return
+        val active = profiles.filterNot { it.isKids }.mapTo(hashSetOf()) {
+            RecommendationOwner.slot(account, epoch, it.id)
+        }
+        recommendations.retain(keys, active)
+        discoverDraws.retain(keys, active, account)
+    }
+
+    internal val homeLayout = HomeLayoutStore(
+        current = {
+            // Same non-kids, authenticated profile access as Home. This never reads history or changes consent.
+            taste.choice()?.viewer?.let { HomeLayoutStore.Owner(it.account, it.profile, it.epoch, it.access) }
+        },
+        load = { try { layoutFile.getString(it, null) } catch (_: ClassCastException) { null } },
+        persist = { key, value -> layoutFile.edit().putString(key, value).apply() },
+    )
+
+    internal val continueShelf = ContinueShelfStore(
+        current = homeLayout::owner,
+        readText = { try { layoutFile.getString(it, null) } catch (_: ClassCastException) { null } },
+        write = { key, value -> layoutFile.edit().putString(key, value).apply() },
+    )
+
+    /** Only a fresh, still unreachable profile may be staged here. Existing Home edits use HomeLayoutStore. */
+    internal fun createWithLayout(
+        account: String, draft: UserProfile,
+        preview: ProfilePreferenceCopy, groups: Set<ProfileCopyGroup>,
+        create: (UserProfile) -> UserProfile,
+    ) {
+        val key = HomeLayout.ownerKey(account, draft.id)
+        preview.create(draft, groups, { layoutFile.getString(key, null) },
+            { value -> layoutFile.edit().putString(key, value).commit() }, create)
+    }
+
+    // Local-only storage, excluded from automatic backup and device transfer.
+    internal val moviePlays = MoviePlayCounts(
+        read = { try { layoutFile.getString(it, null) } catch (_: ClassCastException) { null } },
+        write = { key, value -> layoutFile.edit().putString(key, value).apply() },
+    )
+
+    internal fun hasMoviePlaySetting(slot: String) = layoutFile.contains(MoviePlayCounts.storageKey(slot))
+
+    internal fun retainMoviePlays(account: String, epoch: Long, profiles: List<com.vortx.android.profile.UserProfile>) {
+        moviePlays.retain(layoutFile.all.keys, profiles.filterNot { it.isKids }.mapTo(hashSetOf()) {
+            RecommendationOwner.slot(account, epoch, it.id)
+        })
+    }
+
     private val prefs = context.applicationContext.getSharedPreferences(
         com.vortx.android.profile.ProfileStore.PREFS_FILE,
         Context.MODE_PRIVATE,

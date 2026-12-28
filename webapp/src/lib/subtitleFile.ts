@@ -28,6 +28,11 @@ export interface OwnSubtitleFile {
   readonly vtt: string;
 }
 
+// A saved key, a track label or an add-on cannot confer the right to export text.
+// Only the exact in-memory object returned by a local file read carries this evidence.
+const picked = new WeakMap<OwnSubtitleFile, Readonly<{ format: string; encoding: string; issue: string }>>();
+export function pickedSubtitle(file: OwnSubtitleFile) { return picked.get(file); }
+
 export type SubtitleFileResult =
   | { readonly ok: true; readonly sub: OwnSubtitleFile }
   | { readonly ok: false; readonly reason: "unreadable" | "tooBig" };
@@ -47,8 +52,8 @@ let sessionOnlyKeys = 0;
  *  (a declared size over the bound is refused before any byte is read). Unreadable: an odd declared size, a
  *  read that fails, an empty file, bytes that are not text (an archive or a picture), or text that is not
  *  SRT, WebVTT, ASS or SSA with at least one usable cue. */
-export async function readSubtitleFile(file: SubtitleFileInput): Promise<SubtitleFileResult> {
-  if (!(file.size >= 0)) return UNREADABLE;
+export async function readSubtitleFile(file: SubtitleFileInput, signal?: AbortSignal): Promise<SubtitleFileResult> {
+  if (signal?.aborted || !(file.size >= 0)) return UNREADABLE;
   if (file.size > VIEWER_FILE_MAX_BYTES) return TOO_BIG;
   let bytes: Uint8Array<ArrayBuffer>;
   try {
@@ -57,17 +62,27 @@ export async function readSubtitleFile(file: SubtitleFileInput): Promise<Subtitl
     return UNREADABLE;
   }
   if (bytes.byteLength > VIEWER_FILE_MAX_BYTES) return TOO_BIG;
-  if (bytes.byteLength === 0) return UNREADABLE;
-  const text = decodeSubtitleBytes(bytes);
-  const parsed = text === null ? null : parseSubtitle(text, file.name);
-  if (!parsed) return UNREADABLE;
+  if (signal?.aborted || bytes.byteLength === 0) return UNREADABLE;
+  let encoding = "";
+  const check = { complete: true };
+  const text = decodeSubtitleBytes(bytes, value => { encoding = value; });
+  const parsed = text === null ? null : parseSubtitle(text, file.name, check);
+  if (!parsed || !text) return UNREADABLE;
+  const issue = !encoding.startsWith("UTF-") || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ufffd]/.test(text)
+    ? "Check the encoding and reopen a clean UTF-8 file to export."
+    : !check.complete || bytes.length !== file.size ? "Check missing or invalid cue times before exporting." : "";
+  parsed.cues.forEach(Object.freeze);
+  Object.freeze(parsed.cues);
+  const key = await ownFileKey(bytes);
+  if (signal?.aborted) return UNREADABLE;
   const sub: OwnSubtitleFile = Object.freeze({
-    key: await ownFileKey(bytes),
+    key,
     lang: "",
     label: fileLabel(file.name, parsed.format),
     cues: parsed.cues,
     vtt: cuesToVtt(parsed.cues),
   });
+  picked.set(sub, Object.freeze({ format: parsed.format.toUpperCase(), encoding, issue }));
   return Object.freeze({ ok: true, sub });
 }
 

@@ -37,7 +37,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-private fun ConnectivityManager.validatedNetwork() = runCatching {
+internal fun ConnectivityManager.validatedNetwork() = runCatching {
     activeNetwork?.takeIf { network ->
         val capabilities = getNetworkCapabilities(network) ?: return@takeIf false
         capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&

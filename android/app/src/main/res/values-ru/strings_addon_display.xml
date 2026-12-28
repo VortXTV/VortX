@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="addon_unnamed">Дополнение</string>
+    <string name="addon_search_label">Поиск дополнений</string>
+    <string name="addon_manifest_label">Адрес манифеста</string>
+    <string name="addon_action_named">%1$s · %2$s</string>
+    <string name="addon_open_pairing">Открыть страницу сопряжения в браузере</string>
+    <string name="addon_open_configuration">Открыть настройки в браузере</string>
+    <string name="addon_browser_failed">Не удалось открыть страницу. Попробуйте отсканировать код телефоном.</string>
+    <string name="addon_pairing_invalid">Ссылка для сопряжения недоступна. Начните сопряжение заново.</string>
+    <string name="addon_qr_unavailable">QR-код недоступен.</string>
+    <string name="addon_pairing_qr">QR-код для установки дополнений</string>
+    <string name="addon_pairing_help">Отсканируйте код телефоном или откройте страницу сопряжения на этом устройстве. Вставьте там адрес манифеста, чтобы установить дополнение здесь и синхронизировать его с аккаунтом.</string>
+    <string name="addon_configuration_help">Отсканируйте код телефоном или откройте настройки на этом устройстве. Добавьте настроенную ссылку через установку по QR-коду.</string>
+    <string name="addon_turn_on_label">Включить %1$s</string>
+    <string name="addon_turn_off_label">Отключить %1$s</string>
+    <string name="addon_remove_label">Удалить %1$s</string>
+    <string name="addon_reorder_label">Изменить позицию %1$s</string>
+    <string name="addon_show_sources">Показать источники из %1$s</string>
+    <string name="addon_expand_sources">Развернуть источники из %1$s</string>
+    <string name="addon_collapse_sources">Свернуть источники из %1$s</string>
+    <string name="addon_configure_failed">Не удалось открыть настройки. Убедитесь, что дополнение установлено и браузер доступен.</string>
+    <string name="addon_back">Назад</string>
+    <string name="addon_pairing_owner">Вернитесь в раздел дополнений и начните сопряжение в профиле, который управляет собственными дополнениями.</string>
+    <string name="addon_pairing_start">Начинаем сопряжение…</string>
+    <string name="addon_pairing_start_failed">Не удалось начать сопряжение. Проверьте подключение и повторите попытку.</string>
+    <string name="addon_pairing_ended">Сопряжение завершено.</string>
+    <string name="addon_pairing_installed">Установлено</string>
+    <string name="addon_pairing_failed">Ошибка</string>
+    <string name="addon_configuration_qr">QR-код для настройки дополнения</string>
+    <string name="addon_action_done">Готово</string>
+    <string name="addon_reorder">Порядок</string>
+    <string name="addon_reorder_title">Порядок дополнений</string>
+    <string name="addon_move_up">Переместить вверх</string>
+    <string name="addon_move_down">Переместить вниз</string>
+    <string name="addon_install">Установить</string>
+    <string name="addon_installing">Установка…</string>
+    <string name="addon_change_url">Изменить адрес</string>
+</resources>

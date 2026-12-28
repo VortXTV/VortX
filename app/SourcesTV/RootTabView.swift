@@ -77,9 +77,11 @@ struct PlaybackRequest: Identifiable {
     /// position from here as playback proceeds. Takes precedence over `startFromZero` (a caller sets one).
     var startAtSeconds: Double? = nil
     var trackerResume: AcceptedTrackerResume? = nil
+    var privatePlayback: PrivatePlaybackSession? = nil
     /// Identity for a queue-admitted launch. The queue token is not a source URL or a watch receipt;
     /// TVPlayerView uses it only to acknowledge accepted first-frame/completion ownership.
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
+    var seriesMixLaunch: SeriesMixStart.Launch? = nil
     var downloadedPlayback: AppleDownloadedPlayback? = nil
     var liveNavigation: LiveChannelNavigation? = nil
 
@@ -101,9 +103,12 @@ final class PlayerPresenter: ObservableObject {
     @Published private(set) var playbackCloseAttempt: PlaybackMeta?
     private var receiptState = EpisodeReturnReceiptState<UUID, PlaybackMeta>()
 
+    // A private close has no episode receipt. Avoid jumping to an older ordinary resume point.
+    private(set) var closedPrivatePlayback = false
     private(set) var requestGeneration = UUID()
     @Published var request: PlaybackRequest? {
         didSet {
+            closedPrivatePlayback = request == nil && oldValue?.privatePlayback != nil
             if request?.id != oldValue?.id { requestGeneration = UUID() }
             if request?.torrent == true && PlaybackSettings.torrentsDisabled {
                 request = nil
@@ -220,7 +225,7 @@ struct RootView: View {
     @StateObject private var ambient = AmbientIdleMonitor()
     @Environment(\.scenePhase) private var scenePhase
     @State private var ambientResume: AmbientResumeRoute?
-    @State private var episodeSources: FailedEpisodeSources?
+    @State private var episodeSources: PlayerDestination?
     @State private var pendingAmbientResume: (slide: AmbientSlide, access: RandomPickUIAccess)?
 
     private struct LinkHold: Equatable {
@@ -255,7 +260,7 @@ struct RootView: View {
         case queueEditor(UUID)
         /// Select on an ambient Continue Watching slide: the title page, playing as Library Play does.
         case ambientResume(AmbientResumeRoute)
-        case episodeSources(FailedEpisodeSources)
+        case episodeSources(PlayerDestination)
 
         var partyPage: WatchPartyPage? {
             guard case let .deepLink(target, _) = self else { return nil }
@@ -287,6 +292,8 @@ struct RootView: View {
                     }
                 }
             RootTabView(launchReady: shellVisible)
+                .modifier(PosterTrailerHost(enabled: shellVisible && presentedShellCover == nil && !shellCoverDismissing))
+                .environment(\.tvShellCovered, presentedShellCover != nil || shellCoverDismissing || ambient.phase == .showing)
                 .trailerAutoplayCovered(!shellVisible || presentedShellCover != nil || shellCoverDismissing)
                 .environment(\.ambientShowing, ambient.phase == .showing)
                 // Keep profile/account boundary invalidation mounted while the player covers the shell.
@@ -332,7 +339,7 @@ struct RootView: View {
                         case .queueEditor:
                             PlaybackTitleQueueEditor()
                         case .episodeSources(let request):
-                            NavigationStack { FailedEpisodeSourcePage(request: request) }
+                            NavigationStack { request.page }
                         case .ambientResume(let route):
                             NavigationStack {
                                 DetailView(type: route.type, id: route.contentID,
@@ -369,9 +376,14 @@ struct RootView: View {
                              initialPreparedChoice: req.preparedChoice,
                              startFromZero: req.startFromZero, startAtSeconds: req.startAtSeconds,
                              trackerResume: req.trackerResume,
+                             privatePlayback: req.privatePlayback,
                              playbackQueueToken: req.playbackQueueToken,
                              onPlaybackIdentityCommitted: {
                                  presenter.recordCommittedPlayback($0, requestID: req.id)
+                             },
+                             onSeriesMixStarted: { started in
+                                 guard presenter.request?.id == req.id else { return }
+                                 req.seriesMixLaunch?.accept(started)
                              },
                              // Tear down the engine Player on a genuine exit so a stale Player from this session
                              // cannot absorb the next title's TimeChanged ticks (matches iOS onClose). onClose is
@@ -387,12 +399,24 @@ struct RootView: View {
                              },
                              onClose: {
                                  guard presenter.request?.id == req.id else { return }
-                                 core.unloadEnginePlayer()
+                                 if req.privatePlayback == nil { core.unloadEnginePlayer() }
                                  presenter.close(requestID: req.id)
                              })
                     .environment(\.chooseEpisodeSources, { request in
                         guard presenter.request?.id == req.id, episodeSources == nil, request.canPresent else { return false }
-                        episodeSources = request
+                        episodeSources = .sources(request)
+                        return true
+                    })
+                    .environment(\.offerPostPlay, { request in
+                        guard presenter.request?.id == req.id, req.seriesMixLaunch == nil,
+                              episodeSources == nil, router.detailTarget == nil, ambientResume == nil,
+                              request.canPresent else { return false }
+                        episodeSources = .postPlay(request)
+                        return true
+                    })
+                    .environment(\.choosePlayerTitle, { request in
+                        guard presenter.request?.id == req.id, episodeSources == nil, request.canPresent else { return false }
+                        episodeSources = .title(request)
                         return true
                     })
                     .id(req.id)   // clean player teardown per request
@@ -721,6 +745,7 @@ struct RootView: View {
 /// player no longer depends on the shell being a custom bar, it locks focus on its own catcher while up,
 /// so the native tab bar can't steal the remote.
 struct RootTabView: View {
+    @Environment(\.simpleViewOptions) private var simpleViewOptions
     let launchReady: Bool
 
     @Environment(\.scenePhase) private var scenePhase
@@ -734,6 +759,8 @@ struct RootTabView: View {
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
     @State private var showSeedingNag = false
     @State private var selection = 0
+    @StateObject private var navigation = TVTabNavigation()
+    @Environment(\.tvShellCovered) private var shellCovered
     @State private var homePartyActivation = UUID()
     @ObservedObject private var partyLobby = WatchPartyLobby.shared
     private var showsPartyTab: Bool { launchReady && partyLobby.eligible }
@@ -806,7 +833,9 @@ struct RootTabView: View {
             get: { selection },
             set: { newValue in
                 if newValue == selection, let key = scrollKey(for: newValue) {
-                    TabScrollToTop.shared.bump(key)
+                    // Focus may fall onto the selected tab while a destination changes
+                    // controls. Keep the originating rail and its saved focus in place.
+                    if !navigation.hasDestination(tab: selection) { TabScrollToTop.shared.bump(key) }
                 } else {
                     selection = newValue
                 }
@@ -845,7 +874,7 @@ struct RootTabView: View {
                     .tabItem { Label("Library", systemImage: "books.vertical.fill") }.tag(2)
             }
             if !hideSearchTab {
-                NavigationStack { SearchView() }.id(resetTokens[4])
+                NavigationStack { SearchView().background(TVTabStackAnchor(tab: 4)) }.id(resetTokens[4])
                     .environment(\.engineObservationActive, engineVisible(4))
                     .tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(4)
             }
@@ -874,6 +903,12 @@ struct RootTabView: View {
         // entire tab above the notices so Home retains its full scrolling viewport.
         VStack(spacing: 0) {
             browsingTabs
+                .modifier(ViewerTypography())
+                .padding(.horizontal, simpleViewOptions.tvHorizontalInset)
+                .padding(.vertical, simpleViewOptions.tvVerticalInset)
+                .environment(\.tvTabNavigation, navigation)
+                .environment(\.tvShellCovered, shellCovered || updates.prompt != nil || showSeedingNag)
+                .disablePosterTrailers(updates.prompt != nil || showSeedingNag)
                 .trailerAutoplayCovered(updates.prompt != nil || showSeedingNag)
             offlineBanner
             if launchReady, presenter.request == nil {
@@ -900,24 +935,17 @@ struct RootTabView: View {
             offlineLaunchRouted = true
             // Never route to a hidden tab (#117 x #120): a user who hid Library keeps the offline
             // chip but stays on Home, the same fallback every other healer uses.
-            guard verdict, selection == 0, !hideLibraryTab else { return }
+            guard verdict, selection == 0, !navigation.hasDestination(tab: 0), !hideLibraryTab else { return }
             selection = 2   // Library (tag 2): Downloads section + the cached library grid
         }
-        // Back/Menu floor, depth-aware. SwiftUI routes the exit command to the NEAREST .onExitCommand in the
-        // focused view's ancestry BEFORE UIKit's default NavigationStack pop, so this shell-level handler
-        // fires from ANY push depth on a non-Home tab (55ceff8 assumed pushed pages kept a deeper Menu
-        // responder; none exists, and the system pop never outranks a SwiftUI handler). When the active
-        // tab's stack has a page pushed, pop exactly one level (the same UINavigationController pop the
-        // system default performs on the Home tab, where this handler is nil); only at the tab's ROOT does
-        // Menu route to Home (the Beta-10 floor; the .onChange below then resets the tab we left). Home
-        // keeps nil so Menu at the Home root still suspends to tvOS.
-        .onExitCommand(perform: selection == 0 ? nil : {
-            if let nav = focusedNavigationController(), nav.viewControllers.count > 1 {
-                nav.popViewController(animated: true)
-            } else {
-                selection = 0
-            }
-        })
+        // Back/Menu floor, depth-aware. A closer exit handler (search, grid, overlay)
+        // still runs first. Only a true Home root leaves Menu to the tvOS shell.
+        .onExitCommand(perform: navigation.exitAction(
+            tab: selection,
+            available: launchReady && !shellCovered && presenter.request == nil
+                && updates.prompt == nil && !showSeedingNag && scenePhase == .active,
+            returnHome: { selection = 0 }
+        ))
         // Automatic update popup on the shell (never over the player, which replaces this view). Appears once
         // per launch when a newer build exists, and again when the hourly re-check finds a still-newer one.
         .sheet(item: updatePromptBinding, onDismiss: {
@@ -968,6 +996,7 @@ struct RootTabView: View {
         .onChange(of: updates.forcePresentationNonce) { _, _ in presentUpdateIfReady(force: true) }
         // Reset the tab being LEFT to its root, so returning to it lands on the root page.
         .onChange(of: selection) { old, new in
+            navigation.reset(tab: old)
             if old >= 0, old < resetTokens.count { resetTokens[old] += 1 }
             presentUpdateIfReady()
             let name = Self.tabName(new)
@@ -1024,34 +1053,6 @@ struct RootTabView: View {
             .accessibilityElement(children: .combine)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
-    }
-
-    /// The UIKit navigation controller backing the ACTIVE tab's `NavigationStack`, resolved from the
-    /// focused item's responder chain (SwiftUI's NavigationStack is UINavigationController-backed on
-    /// tvOS). Focus always lives inside the visible tab, so a dormant tab's stack can never resolve.
-    /// Returns nil when the focused item is not inside a navigation controller (tab bar focused,
-    /// mid-transition, or a future OS changing internals); the caller treats nil as "at root", so the
-    /// worst case is the old go-Home behavior, never a crash or a dead Menu press.
-    private func focusedNavigationController() -> UINavigationController? {
-        let windows = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-        guard let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first else { return nil }
-        // The focused item can be a non-view SwiftUI focus proxy: climb the focus-environment chain to
-        // the first real UIView / UIViewController, then walk the responder chain to the enclosing stack.
-        var environment: (any UIFocusEnvironment)? = UIFocusSystem.focusSystem(for: window)?.focusedItem
-        var responder: UIResponder?
-        while let env = environment {
-            if let view = env as? UIView { responder = view; break }
-            if let vc = env as? UIViewController { responder = vc; break }
-            environment = env.parentFocusEnvironment
-        }
-        while let r = responder {
-            if let nav = r as? UINavigationController { return nav }
-            if let vc = r as? UIViewController, let nav = vc.navigationController { return nav }
-            responder = r.next
-        }
-        return nil
     }
 
     /// The focused / selected tab pill is system white by default; recolor it to the active accent

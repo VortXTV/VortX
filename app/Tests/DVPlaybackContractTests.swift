@@ -267,7 +267,7 @@ private struct StartupWiringRule {
         StartupWiringRule(
             name: "remux-only automatic stall waiting", usesServer: false,
             start: "player.automaticallyWaitsToMinimizeStalling =\n            VortXRemuxForwardBufferPolicy",
-            end: "player.allowsExternalPlayback",
+            end: "DiagnosticsLog.log(",
             exactSection: """
             player.automaticallyWaitsToMinimizeStalling =
                 VortXRemuxForwardBufferPolicy.automaticallyWaitsToMinimizeStalling(
@@ -296,7 +296,7 @@ private struct StartupWiringRule {
                         VortXRemuxForwardBufferPolicy.automaticallyWaitsToMinimizeStalling(
                             mount: .remoteRemux)
             """,
-            end: "player.allowsExternalPlayback",
+            end: "DiagnosticsLog.log(",
             exactSection: """
             #endif
             player.automaticallyWaitsToMinimizeStalling =
@@ -421,6 +421,54 @@ enum DVPlaybackContractTests {
 }
 
 @MainActor func run() {
+
+// MARK: - Native Dolby Vision decoder configuration and sample-entry repair
+
+typealias NativeDV = DVPlaybackPolicy.NativeDVConfiguration
+func record(_ profile: UInt8, compatibility: UInt8 = 0, flags: UInt8 = 5) -> Data {
+    Data([1, 0, profile << 1, 6 << 3 | flags, compatibility << 4] + Array(repeating: 0, count: 19))
+}
+let nativeP5 = NativeDV(dvcC: record(5), dvvC: nil)
+let nativeP7 = NativeDV(dvcC: record(7, compatibility: 6, flags: 7), dvvC: nil)
+let nativeP81 = NativeDV(dvcC: nil, dvvC: record(8, compatibility: 1))
+let nativeP84 = NativeDV(dvcC: nil, dvvC: record(8, compatibility: 4))
+let nativeBox = Data([0, 0, 0, 32]) + Data("dvcC".utf8) + record(5)
+let slicedBox = (Data([0xff, 0xfe]) + nativeBox).dropFirst(2)
+check("native DV: payload and standalone atom parse identically even with nonzero Data startIndex",
+      nativeP5?.profile == 5 && nativeP5?.level == 6 && nativeP5?.compatibilityID == 0
+          && nativeP5?.hasRPU == true && nativeP5?.hasBaseLayer == true
+          && nativeP5?.hasEnhancementLayer == false && nativeP7?.hasEnhancementLayer == true
+          && NativeDV(dvcC: slicedBox, dvvC: nil) == nativeP5)
+var badVersion = record(7)
+badVersion[0] = 2
+var badBox = nativeBox
+badBox[3] = 31
+check("native DV: partial, ambiguous or mismatched records cannot establish a profile",
+      NativeDV(dvcC: record(5).prefix(5), dvvC: nil) == nil
+          && NativeDV(dvcC: record(5), dvvC: record(8)) == nil
+          && NativeDV(dvcC: nil, dvvC: nativeBox) == nil
+          && NativeDV(dvcC: badBox, dvvC: nil) == nil
+          && NativeDV(dvcC: badVersion, dvvC: nil) == nil
+          && NativeDV(dvcC: nil, dvvC: nil) == nil)
+func repair(_ entry: String, _ record: NativeDV?, hint: Bool = true) -> Bool {
+    DVPlaybackPolicy.nativeDVRequiresRemux(
+        sampleEntry: entry, configuration: record, contentIsDolbyVision: hint)
+}
+check("native DV: healthy dvh1 P5 retains native decoding and cannot be relabelled HDR10",
+      !repair("dvh1", nativeP5)
+          && nativeP5?.fallbackInfo == .init(profile: 5, baseLayerHDR10Compatible: false)
+          && repair("hvc1", nativeP5, hint: false))
+check("native DV: a P7 record in dvh1 or hvc1 needs the existing conversion",
+      repair("dvh1", nativeP7) && repair("hvc1", nativeP7) && nativeP7?.fallbackInfo == .unknown)
+check("native DV: P8.1 and P8.4 stay direct and a native profile cannot pre-tag a later playback surface",
+      !repair("hvc1", nativeP81) && !repair("hvc1", nativeP84)
+          && nativeP81?.fallbackInfo == .unknown
+          && nativeP84?.fallbackInfo == .unknown
+          && NativeDV(dvcC: nil, dvvC: record(8, compatibility: 1, flags: 4))?.fallbackInfo == .unknown)
+check("native DV: retain in-band repair without converting ordinary HEVC or guessing a missing profile",
+      repair("dvhe", nil) && repair("hev1", nil) && !repair("hev1", nil, hint: false)
+          && !repair("hvc1", nil) && !repair("dvh1", nil)
+          && !repair("dvh1", NativeDV(dvcC: record(7, flags: 2), dvvC: nil)))
 
 // MARK: - Native Dolby Vision pre-attach ordering
 

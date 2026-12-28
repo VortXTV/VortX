@@ -2,6 +2,24 @@ import AVFoundation
 import CoreMedia
 import Foundation
 
+/// AVFoundation uses one notification for both audible and legible changes. Only the
+/// acknowledgement of our exact audio pick may leave the caption transaction untouched.
+struct AVAudioCaptionSnapshot {
+    let audio: Int?
+    let subtitle: Int?
+    let group: ObjectIdentifier?
+    let generation: UInt64
+    let mount: UInt64
+    let revision: UInt64
+    let alignment: UInt64
+
+    func matches(audio: Int?, subtitle: Int?, group: ObjectIdentifier?, generation: UInt64, mount: UInt64,
+                 revision: UInt64, alignment: UInt64) -> Bool {
+        self.audio == audio && self.subtitle == subtitle && self.group == group && self.generation == generation &&
+            self.mount == mount && self.revision == revision && self.alignment == alignment
+    }
+}
+
 /// Uses AVFoundation's selected WebVTT rendition and cue clock, but renders through the app's existing
 /// styled overlay. Never selects a track, downloads subtitles, or changes global accessibility settings.
 @MainActor
@@ -67,13 +85,16 @@ final class AVNativeSubtitleOverlayBridge: NSObject, AVPlayerItemLegibleOutputPu
         let outputID = ObjectIdentifier(output)
         let hasNativeSamples = !nativeSamples.isEmpty
         let movable = !hasNativeSamples && Self.canMove(strings)
-        let text = hasNativeSamples ? "" : strings.map(\.string).joined(separator: "\n")
+        let hasText = !hasNativeSamples && strings.contains { $0.length > 0 }
+        // Each attributed cue has its own drawing state. A drawing-only sign may overlap dialogue.
+        let text = hasText ? strings.map { PlainCaptionText.display($0.string) }
+            .filter { !$0.isEmpty }.joined(separator: "\n") : ""
         // AVFoundation delivers every delegate message on the .main queue installed above. Keep the
         // renderer handoff synchronous; an asynchronous hop could let a stale cue race item teardown.
         MainActor.assumeIsolated {
             guard active, outputID == ObjectIdentifier(self.output), item != nil else { return }
             guard !hasNativeSamples else { invalidate(); return } // Never hide an unsupported bitmap stream.
-            if !text.isEmpty {
+            if hasText {
                 // Suppress BEFORE drawing: exactly one renderer owns this selected rendition.
                 self.output.suppressesPlayerRendering = true
             }

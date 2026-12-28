@@ -11,6 +11,19 @@ class SourceBadgeFactsTest {
     private val torrent = StreamSource("handle", "Provider", "Movie 2026 1080p WEB-DL DV H.265",
         description = "Seeders: 12", isTorrent = true, infoHash = "a".repeat(40))
 
+    @Test fun sampleAndTypedFilenamesUseTheRowReaderWithoutTransportOrCountAuthority() {
+        val sample = badgePreviewFacts("Example.2026.2160p.Remux.DV.HEVC.Atmos.7.1.English.18.4 GB.mkv", true)
+        assertEquals("4K", sample.quality)
+        assertTrue("DV" in sample.pills && "ATMOS 7.1" in sample.pills)
+        assertTrue("HEVC" in sample.facts && "Direct" in sample.facts && "18.4 GB" in sample.facts)
+        assertFalse(sample.showsCached)
+        val typed = badgePreviewFacts("File.1080p.WEB.AAC.Seeders: 50.mkv", false)
+        assertEquals("1080p", typed.quality)
+        assertNull(typed.seeders)
+        assertFalse("Direct" in typed.facts)
+        assertTrue(badgePreviewFacts("File.CAM.720p.mkv", false).pills.contains("CAM"))
+    }
+
     @Test fun onlySupportedUncachedSwarmsAnnounceCounts() {
         for (source in listOf(
             torrent.copy(description = "⚡ Seeders: 12"), torrent.copy(description = "[RD+] Seeders: 12"),
@@ -84,6 +97,15 @@ class SourceBadgeFactsTest {
             .contains("SourceBadgeList(tv = false, playbackPending = autoWatch || playback is Playback.Ready)"))
         assertTrue(File(root, "tv/TvSourceList.kt").readText()
             .contains("SourceBadgeList(tv = true, playbackPending = playbackPending)"))
+    }
+
+    @Test fun aSavedLayoutIsAvailableBeforeTheLegacyArtDelayOnAllThreeLists() {
+        val wrapper = File("src/main/kotlin/com/vortx/android/ui/badges/SourceBadgeSettings.kt").readText()
+            .substringAfter("fun SourceBadgeList(").substringBefore("fun SourceBadgeChooser(")
+        val firstFrame = wrapper.substringBefore("withFrameNanos")
+        assertTrue(firstFrame.contains("if (styled && session.localPack != null)"))
+        assertTrue(firstFrame.contains("rememberBadgeArt(session.prefs, tv, session.localPack)"))
+        assertTrue(firstFrame.contains("!playbackPending && !session.blocked"))
     }
 
     @Test fun malformedAndMissingEvidenceNeverTurnsIntoARealCount() {

@@ -3,6 +3,47 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p app/build
 continuity_test_dir=$(mktemp -d app/build/continuity-tests.XXXXXX)
+python3 - <<'PYTHON'
+from pathlib import Path
+for path, start, take, generation in [
+    ("app/Sources/PlayerScreen.swift", "private func goToEpisode(", "let retainedPreparedEpisode = takePreparedEpisode(", "nextEpisodePreparationGeneration"),
+    ("app/SourcesTV/TVPlayerView.swift", "private func play(episode v:", "let preparedEpisode: PreloadedEpisode?", "preloadGeneration")
+]:
+    text = Path(path).read_text()
+    advance = text.split(start, 1)[1].split(take, 1)[0]
+    assert "flight.join(" in advance and "inheritedBudget: resolutionBudget" in advance, path
+    assert "if inheritedBudget == nil," in advance and "nextSourceJoin?.isWaiting != true" in advance, path
+    for action in ["private func watchCredits()", "private func viewerPause(", "private func issueSeek(",
+                   "private func seekBy(" if "PlayerScreen" in path else "private func seek("]:
+        body = text.split(action, 1)[1].split("\n    }", 1)[0]
+        assert "nextSourceJoin?.withdraw()" in body, (path, action)
+    # Drag release and the TV debounce can be later than the source handoff.
+    if "PlayerScreen" in path:
+        start = text.split("onEditingChanged: { editing in", 1)[1].split("scrubbing = editing", 1)[0]
+        assert "nextSourceJoin?.withdraw()" in start.split("if editing {", 1)[1], path
+    else:
+        start = text.split("private func scrubBy(", 1)[1].split("scrubbing = true", 1)[0]
+        assert "nextSourceJoin?.withdraw()" in start.split("scrubOwner = owner", 1)[1], path
+    eof = text.split("ScrobbleCoordinator.shared.playbackStopped(m, position: max(currentTime, suppressedResumeFloor ?? 0), duration: historyDuration", 1)[1]
+    if "PlayerScreen" in path:
+        assert "if stillWatchingPrompt && pendingStillWatchingEpisodeId != nil { return }" in eof.split("if sleepAtEpisodeEnd {", 1)[0], path
+    else:
+        assert "if stillWatching && stillWatchingPendingAdvance { return }" in eof.split("pendingBoundaryAdvanceAfterPlay = true", 1)[0], path
+    phase = text.split("of: watchPartyScenePhase)", 1)[1].split("watchPartyPanelModel?.setChatForeground", 1)[0]
+    assert "withdraw()" in phase and "presentStillWatching(" in phase, path
+    assert "inheritedBudget ?? EpisodeResolutionBudget(" in advance and "resolutionBudget.canAdmit(" in advance, path
+    assert "defer { sourceJoin?.finish() }" in text and text.count("nextSourceJoin?.cancel()") >= 3, path
+    captures = text.split("let sourceJoin: EpisodeSourceJoin?", 1)[1].split("nextSourceJoin = sourceJoin", 1)[0]
+    for required in (generation, "sourceOwner.isCurrent", "SeriesSourceSticky.admits(choice)",
+                     "WatchedRelease.isSuccessor(", "activeLoadToken == load", "playbackSessionID ==",
+                     "viewer.stillOwnsCurrentContext", "curURL == route", "sourceSwitchGeneration =="):
+        assert required in captures, (path, required)
+    if "SourcesTV" in path:
+        manual = text.split("await EpisodeSourceCollection.collect(seriesID: m.libraryId, videoID: m.videoId,", 1)[1].split("retainEpisodeSources(", 1)[0]
+        assert "refind: true" in manual, "TV manual re-find must bypass reuse"
+PYTHON
+xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors app/SourcesShared/EpisodeSourceJoin.swift app/Tests/EpisodeSourceJoinTests.swift -o "$continuity_test_dir/episode-source-join"
+"$continuity_test_dir/episode-source-join"
 # Mechanical extraction: execute the real Foundation-only production policy, not a copied mirror.
 sed -n '/^enum ChosenReleaseContinuityPolicy {/,/^}$/p' app/SourcesShared/StreamRanking.swift > "$continuity_test_dir/ChosenReleasePolicy.swift"
 xcrun swiftc -parse-as-library -warnings-as-errors "$continuity_test_dir/ChosenReleasePolicy.swift" app/Tests/ChosenReleaseContinuityTests.swift -o "$continuity_test_dir/chosen-release"

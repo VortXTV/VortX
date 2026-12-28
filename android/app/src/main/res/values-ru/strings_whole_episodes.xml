@@ -1,0 +1,22 @@
+<resources>
+    <string name="whole_episode_title">Пересказы и филлеры</string>
+    <string name="whole_episode_guide">Помечайте целые серии на странице сериала. Их можно скрыть из списка или пропускать при автовоспроизведении. Любую серию можно вернуть в список и запустить вручную. Пропуск не отмечает серию как просмотренную. Настройки действуют для этого профиля на этом устройстве.</string>
+    <string name="whole_episode_reveal">Показать все серии</string>
+    <string name="whole_episode_hide_again">Снова скрыть отмеченные серии</string>
+    <string name="whole_episode_label">Метка серии</string>
+    <string name="whole_episode_recap">Пересказ</string>
+    <string name="whole_episode_filler">Филлер</string>
+    <string name="whole_episode_unlabelled">Без метки</string>
+    <string name="whole_episode_number">Сезон %1$d · Серия %2$d</string>
+    <string name="whole_episode_exact">Помечайте только серии, полностью состоящие из пересказа или филлера. Если в серии есть сюжетные сцены, оставьте её без метки, даже если в начале есть пересказ.</string>
+    <string name="whole_episode_hide">%1$s · Скрывать в списке</string>
+    <string name="whole_episode_omit">%1$s · Пропускать при автовоспроизведении</string>
+    <string name="whole_episode_clear">Удалить метки этого сериала</string>
+    <string name="whole_episode_reset">Сбросить настройки и удалить все метки</string>
+    <string name="whole_episode_clear_confirm">Удалить все метки этого сериала для этого профиля на этом устройстве? Другие сериалы и история просмотров останутся без изменений.</string>
+    <string name="whole_episode_reset_confirm">Удалить все метки серий для этого профиля на этом устройстве и снова показывать и воспроизводить все серии? История просмотров останется без изменений.</string>
+    <string name="whole_episode_error">Не удалось сохранить настройки. Закройте окно и повторите попытку.</string>
+    <string name="whole_episode_remove">Удалить</string>
+    <string name="whole_episode_save">Сохранить</string>
+    <string name="whole_episode_read_error">Не удалось прочитать локальные настройки серий. Показаны все серии.</string>
+</resources>

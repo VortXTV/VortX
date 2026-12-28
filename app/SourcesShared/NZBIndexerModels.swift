@@ -258,6 +258,73 @@ private struct NZBIndexerSecureDocument: Codable, Sendable {
     }
 }
 
+/// Only closed, numeric facts from an answer already received. Unsupported or ambiguous
+/// headers stay absent. A retry time is advice, not evidence that an allowance resets then.
+struct NZBQuota: Equatable, Sendable {
+    let observed: Date
+    let remaining: Int?
+    let limit: Int?
+    let reset: Date?
+    let retryAfter: Date?
+    let limited: Bool
+
+    init?(response: HTTPURLResponse, at now: Date = Date()) {
+        func field(_ name: String) -> String? {
+            guard let value = response.value(forHTTPHeaderField: name), value.utf8.count <= 64 else { return nil }
+            return value.trimmingCharacters(in: .whitespaces)
+        }
+        func number(_ name: String) -> Int? {
+            guard let text = field(name), (1...10).contains(text.utf8.count),
+                  text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return Int(text)
+        }
+        func validDate(_ date: Date) -> Date? {
+            (0...31_622_400).contains(date.timeIntervalSince(now)) ? date : nil
+        }
+        // Never combine counters with a different header family's window or units.
+        let relative = field("RateLimit-Remaining") != nil || field("RateLimit-Reset") != nil ||
+            field("RateLimit-Limit") != nil
+        let prefix = relative ? "RateLimit-" : "X-RateLimit-"
+        let left = number(prefix + "Remaining")
+        let total = number(prefix + "Limit").flatMap { $0 > 0 ? $0 : nil }
+        let consistent = left.map { $0 <= (total ?? Int.max) } ?? true
+        remaining = consistent ? left : nil
+        limit = consistent ? total : nil
+        reset = number(prefix + "Reset").flatMap { seconds in
+            validDate(relative ? now.addingTimeInterval(Double(seconds)) : Date(timeIntervalSince1970: Double(seconds)))
+        }
+        limited = response.statusCode == 429
+        if limited, let raw = field("Retry-After") {
+            if let seconds = number("Retry-After") {
+                retryAfter = validDate(now.addingTimeInterval(Double(seconds)))
+            } else {
+                let format = DateFormatter()
+                format.locale = Locale(identifier: "en_US_POSIX")
+                format.timeZone = TimeZone(secondsFromGMT: 0)
+                format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+                retryAfter = format.date(from: raw).flatMap(validDate)
+            }
+        } else { retryAfter = nil }
+        observed = now
+        guard limited || remaining != nil || limit != nil || reset != nil else { return nil }
+    }
+}
+
+/// Preview-only field selection. No saved config, title history, or real release is an input.
+struct NZBFormatPreview {
+    var provider = true
+    var title = true
+    var description = true
+
+    var lines: [String] {
+        var result: [String] = []
+        if provider { result.append(String(localized: "Example indexer")) }
+        if title { result.append(String(localized: "Harbour Lights · S01E02")) }
+        if description { result.append(String(localized: "1080p · HEVC · 4.2 GB")) }
+        return result
+    }
+}
+
 // MARK: - Automatic search activity
 
 /// Count one logical search after fallback and deduplication. Keep only counters and the
@@ -269,6 +336,12 @@ private struct NZBIndexerSecureDocument: Codable, Sendable {
         var completed = 0
         var results = 0
         var failures = 0
+        var quota: NZBQuota?
+
+        mutating func observe(_ value: NZBQuota?) {
+            guard let value, quota.map({ $0.observed <= value.observed }) ?? true else { return }
+            quota = value
+        }
     }
     private struct Entry {
         let scope: NZBIndexerStore.Scope
@@ -301,7 +374,28 @@ private struct NZBIndexerSecureDocument: Codable, Sendable {
     }
 
     func record(scope: NZBIndexerStore.Scope, revision: Int, id: String, results: Int?,
-                isCurrent: @MainActor @Sendable () -> Bool) {
+                isCurrent: @MainActor @Sendable () -> Bool, quota: NZBQuota? = nil) {
+        update(scope: scope, revision: revision, id: id, isCurrent: isCurrent) { counts in
+            counts.observe(quota)
+            if let results {
+                counts.completed += 1
+                counts.results += results
+            } else {
+                counts.failures += 1
+            }
+        }
+    }
+
+    func observe(_ quota: NZBQuota?, scope: NZBIndexerStore.Scope, revision: Int, id: String,
+                 isCurrent: @MainActor @Sendable () -> Bool) {
+        guard let quota else { return }
+        update(scope: scope, revision: revision, id: id, isCurrent: isCurrent) { counts in
+            counts.observe(quota)
+        }
+    }
+
+    private func update(scope: NZBIndexerStore.Scope, revision: Int, id: String,
+                        isCurrent: @MainActor @Sendable () -> Bool, change: (inout Counts) -> Void) {
         // This is the original search's lifecycle and document check, run again after the response.
         guard !Task.isCancelled, isCurrent(), Self.permits(scope) else { return }
         var updated = entries
@@ -311,12 +405,7 @@ private struct NZBIndexerSecureDocument: Codable, Sendable {
         } else {
             entry = Entry(scope: scope, revision: revision, id: id)
         }
-        if let results {
-            entry.counts.completed += 1
-            entry.counts.results += results
-        } else {
-            entry.counts.failures += 1
-        }
+        change(&entry.counts)
         if updated.count >= 128 { updated.removeFirst() }
         updated.append(entry)
         entries = updated

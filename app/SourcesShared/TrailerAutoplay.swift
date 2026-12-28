@@ -27,7 +27,7 @@ struct TrailerAutoplay: Hashable, Sendable {
             let tokens = name.split { !$0.isLetter && !$0.isNumber }
             let words = Set(tokens)
             let phrase = " " + tokens.joined(separator: " ") + " "
-            guard !teasersOnly || kind == "teaser" || words.contains("teaser") else { return false }
+            guard !teasersOnly || (kind == "trailer" && words.contains("teaser")) else { return false }
             guard words.isDisjoint(with: ["short", "shorts", "vertical", "social", "tiktok", "reel", "reels", "promo",
                                           "promotional", "spot", "tickets", "ticket", "9x16", "advert",
                                           "advertisement", "commercial"]),

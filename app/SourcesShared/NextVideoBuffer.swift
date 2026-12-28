@@ -67,6 +67,34 @@ final class NextVideoInput {
     }
 }
 
+enum VideoDelivery {
+    // A redirect may resolve to a signed CDN link with a shorter lifetime
+    // than its parent. Never start with cached bytes we know cannot continue.
+    static func expiry(_ url: URL) -> Date? {
+        let fields = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        return fields.compactMap { item -> Date? in
+            let name = item.name.lowercased()
+            switch name {
+            case "expires", "expire", "expiry", "exp", "e":
+                guard let value = item.value, let stamp = Int64(value), stamp > 0 else { return .distantPast }
+                return Date(timeIntervalSince1970: stamp > 10_000_000_000 ? Double(stamp) / 1000 : Double(stamp))
+            case "x-amz-expires", "x-goog-expires":
+                let key = name == "x-amz-expires" ? "x-amz-date" : "x-goog-date"
+                let times = fields.filter { $0.name.lowercased() == key }
+                let parser = DateFormatter()
+                parser.locale = Locale(identifier: "en_US_POSIX")
+                parser.timeZone = TimeZone(secondsFromGMT: 0)
+                parser.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+                guard let value = item.value, let lifetime = Int(value), (1...604800).contains(lifetime),
+                      times.count == 1, let raw = times[0].value, raw.utf8.count == 16,
+                      let issued = parser.date(from: raw) else { return .distantPast }
+                return issued.addingTimeInterval(TimeInterval(lifetime))
+            default: return nil
+            }
+        }.min()
+    }
+}
+
 #if CINEMA_UI_SMOKE_RENDERER
 // The offline screenshot target excludes every live network path.
 @MainActor
@@ -80,6 +108,7 @@ final class NextVideoPreloader {
     func open(_ ready: Ready?, episode: String, source: URL) -> URL? { nil }
     func openingInput(matching transport: URL?) -> NextVideoInput? { nil }
     func didLoad(_ url: URL?) {}
+    func pauseSpeculation() {}
     func invalidate() {}
     func discardOpening() {}
     func stop() {}
@@ -223,7 +252,7 @@ final class NextVideoBuffer: Sendable {
 
     private init(source: URL, delivery: URL, file: File, start: Data, end: Data, stream: Stream?) {
         self.delivery = delivery
-        self.expires = Self.deliveryExpiry(delivery)
+        self.expires = VideoDelivery.expiry(delivery)
         self.file = file
         self.start = start
         self.end = end
@@ -274,32 +303,6 @@ final class NextVideoBuffer: Sendable {
             if offset == length { return movie && media }
         }
         return false
-    }
-
-    // A redirect may resolve to a signed CDN link with a shorter lifetime
-    // than its parent. Never start with cached bytes we know cannot continue.
-    private static func deliveryExpiry(_ url: URL) -> Date? {
-        let fields = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        return fields.compactMap { item -> Date? in
-            let name = item.name.lowercased()
-            switch name {
-            case "expires", "expiry", "exp", "e":
-                guard let value = item.value, let stamp = Int64(value), stamp > 0 else { return .distantPast }
-                return Date(timeIntervalSince1970: Double(stamp > 10_000_000_000 ? stamp / 1000 : stamp))
-            case "x-amz-expires", "x-goog-expires":
-                let key = name == "x-amz-expires" ? "x-amz-date" : "x-goog-date"
-                let times = fields.filter { $0.name.lowercased() == key }
-                let parser = DateFormatter()
-                parser.locale = Locale(identifier: "en_US_POSIX")
-                parser.timeZone = TimeZone(secondsFromGMT: 0)
-                parser.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-                guard let value = item.value, let lifetime = Int(value), (1...604800).contains(lifetime),
-                      times.count == 1, let raw = times[0].value, raw.utf8.count == 16,
-                      let issued = parser.date(from: raw) else { return .distantPast }
-                return issued.addingTimeInterval(TimeInterval(lifetime))
-            default: return nil
-            }
-        }.min()
     }
 
     fileprivate func deliveryLifetime(from start: Date) -> TimeInterval? {
@@ -677,10 +680,16 @@ final class NextVideoPreloader {
         return candidate
     }
 
-    func invalidate() {
-        handoff = nil
+    /// Stop only unfinished reads. Keep a completed buffer or a claimed handoff and
+    /// never reopen a spent request merely because the network changed back.
+    func pauseSpeculation() {
         task?.cancel()
         task = nil
+    }
+
+    func invalidate() {
+        handoff = nil
+        pauseSpeculation()
         ready = nil
         attempt = nil
     }

@@ -41,25 +41,32 @@ final class TVPlayerSourceRanking {
         let revision: UInt64
         let groups: [CoreStreamSourceGroup]
         let scoring: StreamRanking.PanelScoring
+        let sourcePanelOrder: [String]
+        let explicitAudio: String?
         private let eligible: [[Eligibility]]
         let playableCount: Int
         let earlyQualityPair: [CoreStream]
 
         @MainActor
         init(target: TVSourcePanelPolicy.Target, revision: UInt64, groups: [CoreStreamSourceGroup],
-             scoring: StreamRanking.PanelScoring, sourcePlayable: (CoreStream) -> Bool) {
+             scoring: StreamRanking.PanelScoring, sourcePanelOrder: [String], explicitAudio: String?,
+             debridCachedHashes: Set<String>, sourcePlayable: (CoreStream) -> Bool) {
             self.target = target
             self.revision = revision
             self.groups = groups
             self.scoring = scoring
+            self.sourcePanelOrder = sourcePanelOrder
+            self.explicitAudio = explicitAudio
 
             // Most lists advertise more than one resolution in the first few rows. Bound
             // cold label parsing here; the worker answers the long single-label case.
             var inspected = 0, first: (label: String, stream: CoreStream)?, pair: [CoreStream] = [], count = 0
+            let accepts = StreamRanking.manualFilter(debridCachedHashes: debridCachedHashes)
             eligible = groups.map { group in
                 group.streams.map { stream in
                     let source = sourcePlayable(stream)
-                    if source { count += 1 }
+                    let manual = source && accepts(stream)
+                    if manual { count += 1 }
                     let quality = (stream.playableURL != nil || (source && stream.needsMovieFile)) && !stream.isYouTubeTrailer
                     if quality && pair.isEmpty && inspected < 16 {
                         inspected += 1
@@ -68,7 +75,7 @@ final class TVPlayerSourceRanking {
                             if label != first.label { pair = [first.stream, stream] }
                         } else { first = (label, stream) }
                     }
-                    return Eligibility(source: source, quality: quality)
+                    return Eligibility(source: manual, quality: quality)
                 }
             }
             playableCount = count
@@ -84,45 +91,42 @@ final class TVPlayerSourceRanking {
             return false
         }
 
-        /// Match the former stable sort and prefix exactly, keeping at most five
-        /// candidates per provider. Equal scores never displace an earlier row.
+        /// Quality keeps its ranked winners. Manual choices use each provider's own response.
         func prepare() -> Prepared? {
-            let perAddon = 5, limit = 60
-            var count = 0, sources: [CoreStreamSourceGroup] = []
+            var available: [CoreStreamSourceGroup] = []
+            var count = 0
             var winners: [String: (stream: CoreStream, rank: Int)] = [:]
             for (i, group) in groups.enumerated() {
-                var best: [(stream: CoreStream, rank: Int)] = []
+                var rows: [CoreStream] = []
                 for (index, stream) in group.streams.enumerated() {
                     guard !Task.isCancelled else { return nil }
                     let member = eligible[i][index]
-                    let qualityRank = member.quality ? scoring.rank(stream, quality: true) : nil
-                    if let rank = qualityRank {
+                    if member.quality {
+                        let rank = scoring.rank(stream, quality: true)
                         let label = StreamRanking.qualityLabel(stream)
                         if winners[label].map({ $0.rank < rank }) ?? true { winners[label] = (stream, rank) }
                     }
-                    if member.source && count < limit {
-                        let reuse = scoring.sameAudio ? qualityRank : nil
-                        let rank = reuse ?? scoring.rank(stream, quality: false)
-                        let index = best.firstIndex { $0.rank < rank } ?? best.count
-                        guard index < perAddon else { continue }
-                        if best.count == perAddon { best.removeLast() }
-                        best.insert((stream, rank), at: index)
+                    // Diagnostic banners can carry a URL. Parse labels on the worker before taking quotas.
+                    if member.source && !StreamRanking.isNonVideo(stream) {
+                        rows.append(stream)
+                        count += 1
                     }
                 }
-                guard !best.isEmpty else { continue }
-                let picks = best.prefix(limit - count).map(\.stream)
-                sources.append(.init(id: group.id, addon: group.addon, streams: picks))
-                count += picks.count
+                if !rows.isEmpty { available.append(.init(id: group.id, addon: group.addon, streams: rows)) }
             }
+            let ordered = scoring.manualSources(available, language: explicitAudio)
+            guard !Task.isCancelled else { return nil }
+            let sources = SourceQuickFilterPolicy.playerWindow(ordered, order: sourcePanelOrder)
             let quality = winners.sorted { $0.value.rank > $1.value.rank }
                 .map { (label: $0.key, stream: $0.value.stream) }
-            return Prepared(sources: sources, quality: quality)
+            return Prepared(sources: sources, quality: quality, playableCount: count)
         }
     }
 
     struct Prepared: Sendable {
         let sources: [CoreStreamSourceGroup]
         let quality: [(label: String, stream: CoreStream)]
+        let playableCount: Int
     }
 
     private var input: Request?
@@ -133,6 +137,7 @@ final class TVPlayerSourceRanking {
 
     private var qualityPair: [CoreStream] = []
     var offersQuality: Bool { qualityPair.count == 2 }
+    var preparedCount: Int? { result?.playableCount }
     var isPreparing: Bool { work != nil }
     var ownerExpired: Bool { owner?.isCurrent == false }
 

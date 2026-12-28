@@ -29,7 +29,7 @@ struct TVSourceSearchControls: View {
             Button { showSort = true } label: {
                 Label("Sort: \(sort.label)", systemImage: "arrow.up.arrow.down")
             }
-            .buttonStyle(ChipButtonStyle(selected: sort != .best))
+            .buttonStyle(ChipButtonStyle(selected: sort != .addon))
             .accessibilityLabel("Sort sources, \(sort.label)")
             .accessibilityHint("Orders this list only. Watch still plays the best source.")
             .confirmationDialog("Sort sources", isPresented: $showSort, titleVisibility: .visible) {
@@ -78,6 +78,7 @@ struct TVSourceSearchControls: View {
 
     private func sortChoiceLabel(_ mode: SourceSortPolicy.Mode) -> String {
         switch mode {
+        case .addon: return "Add-on (original order)"
         case .best: return "Best (ranked order)"
         case .size: return "Size (largest first)"
         case .seeders: return "Seeders (most first)"

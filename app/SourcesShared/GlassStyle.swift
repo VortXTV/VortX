@@ -135,6 +135,7 @@ enum VortXGlass {
     static let navigationTint = 0.24
     static let sourceTint = 0.24
     static let playerControlTint = 0.22
+    static let playerPanelShade = 0.60
     static let episodeShade = 0.64
     static let seekRemaining = 0.52
     static let seekBuffered = 0.78
@@ -1387,13 +1388,16 @@ extension View {
         vortxGlass(in: shape, fillAlpha: VortXGlass.fieldFillAlpha, shadow: .toast, role: .toast)
     }
 
-    /// A high-alpha large modal / side-panel glass that stays legible over bright, moving video. Pass a
-    /// docked `edge` to throw the shadow inward from that edge (edge-docked player / side panels); omit it
-    /// for a centered modal.
+    /// A separate face keeps the same neutral shade across bright frames and profile accents.
+    func vortxPlayerPanel<S: InsettableShape>(in shape: S, dockedTo edge: Edge? = nil) -> some View {
+        modifier(VortXGlassModifier(shape: shape, fillAlpha: VortXGlass.playerPanelShade, highlightTop: 0.14,
+                                    shadow: edge.map { VortXGlass.Shadow.panelDocked($0) } ?? .panel,
+                                    role: .panel, tone: .scrim,
+                                    faceTint: Color.black.opacity(VortXGlass.playerPanelShade)))
+    }
+
+    /// General panels outside playback keep the normal profile tint.
     func vortxGlassPanel<S: InsettableShape>(in shape: S, dockedTo edge: Edge? = nil) -> some View {
-        // SCRIM: this preset exists specifically for the panel that floats over a bright hero backdrop or the
-        // player, which is why its alpha is the highest in the ladder. Its contract is "text stays legible
-        // over moving video", so it must darken what is behind it, not lift it.
         vortxGlass(in: shape, fillAlpha: VortXGlass.panelFillAlpha,
                    shadow: edge.map { VortXGlass.Shadow.panelDocked($0) } ?? .panel,
                    tone: .scrim, role: .panel)

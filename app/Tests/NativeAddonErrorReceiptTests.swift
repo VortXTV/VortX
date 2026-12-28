@@ -76,6 +76,7 @@ actor VortxNativeSession {
         }
     }
     private func presentationState() throws -> VortxJSON { try scope.validateSnapshot(stateJSON()) }
+    private func activePresentationProfileID() throws -> String { try lease.withActive { profile } }
     func changeProfile() { profile = "synthetic-new-profile"; invalidateScreens() }
     func changeConfiguration() { invalidateScreens() }
     func revokeLeaseOnly() { lease.revoke() }
@@ -104,6 +105,8 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
     private var sizes: [Int] = []
     func observedSizes() -> [Int] { condition.withLock { sizes } }
     private var calls = 0
+    private var starts: [VortxResourceRequest.Resource: [Int]] = [:]
+    func started(_ resource: VortxResourceRequest.Resource) -> [Int] { condition.withLock { starts[resource] ?? [] } }
     private var budgets: [UInt64] = []
     private var resources: [VortxResourceRequest.Resource] = []
     private let mixed: Bool
@@ -123,6 +126,7 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
         guard input.addons.count == 1, let addon = input.addons.first,
               let ordinal = Int(addon.id.dropFirst("source-".count)) else { throw VortxNativeError.invalidResponse }
         condition.lock(); calls += 1; budgets.append(input.budgetMs); resources.append(input.request.resource)
+        starts[input.request.resource, default: []].append(ordinal)
         sizes.append(requestJSON.utf8.count)
         if let trial = input.streamRows { trials.append((input.request.resource, trial)) }
         while holding { condition.wait() }
@@ -317,6 +321,28 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
         expect(await session.streamRowCounts.groups.isEmpty, "\(boundary) late successes cannot publish row counts")
         expect(updates.snapshots().count == incumbentUpdates, "\(boundary) late success and error cannot publish after retirement")
     }
+    @MainActor private static func firstProviderWindow() async throws {
+        let transport = FixtureTransport(held: true, mixed: false)
+        let session = VortxNativeSession(transport: transport)
+        let providers: [VortxResourceAddon] = registry.prefix(12).enumerated().map { index, addon in
+            let resources: [VortxJSON] = index < 10 ? [.string("catalog")] : [.string("meta"), .string("stream")]
+            return .init(id: addon.id, transportUrl: addon.transportUrl, manifest: .object(["resources": .array(resources)]))
+        }
+        let pending = Task { try await session.loadMeta(request: meta, stream: stream, addons: providers) }
+        let filled = await waitUntil { transport.count() >= 10 }
+        let firstMeta = transport.started(.meta), firstStreams = transport.started(.stream)
+        transport.release()
+        let result = try await pending.value
+        expect(filled && firstMeta.count == 2 && firstStreams.count == 8, "independent metadata and stream windows stay bounded")
+        expect(Set(firstMeta) == [11, 12], "catalogue-only installations do not block the first metadata window")
+        expect(Set(firstStreams).isSuperset(of: [11, 12]), "catalogue-only installations do not block the first stream window")
+        let order = providers.map { VortxJSON.string($0.transportUrl) }
+        for key in ["metaItems", "streams"] {
+            expect(result[key]?.array?.compactMap { $0["request"]?["base"] } == order, "reply rows retain installation order for \(key)")
+        }
+        expect(transport.count() == 24 && transport.started(.meta).sorted() == Array(1...12) &&
+               transport.started(.stream).sorted() == Array(1...12), "all original calls run once, even when a declaration was incomplete")
+    }
     @MainActor private static func metadataOnlyAndNoSources() async throws {
         ReceiptSink.shared.reset()
         let transport = FixtureTransport(mixed: false)
@@ -412,6 +438,7 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
             try dtoProjectionAndFormatter()
             try await settledRegistryAndReceipts()
             try await metadataOnlyAndNoSources()
+            try await firstProviderWindow()
             for boundary in ["cancellation", "profile", "configuration", "lease", "account"] { try await staleCompletion(boundary) }
             try await newOwnerCompletion()
             try await streamRows()

@@ -1,5 +1,8 @@
 package com.vortx.android.integrations
 
+import com.vortx.android.diagnostics.DeviceServiceHealth
+import com.vortx.android.diagnostics.HealthService
+import com.vortx.android.diagnostics.healthCredential
 import com.vortx.android.sync.SessionOwnerSnapshot
 import android.content.Context
 import android.util.Log
@@ -110,6 +113,11 @@ object SIMKLAuth {
         tokenMutations.invalidate {
             tokenStore?.clear()
         }
+        publishSessionBoundary()
+    }
+
+    internal fun disconnect(expected: SessionOwnerSnapshot.Account, epoch: Long, current: () -> Boolean) {
+        tokenMutations.invalidateForOwner(expected, epoch, current) { checkNotNull(tokenStore).clear() }
         publishSessionBoundary()
     }
 
@@ -291,10 +299,13 @@ object SIMKLAuth {
     ) {
         val connectionState: CredentialConnectionState
             get() {
+                val check = DeviceServiceHealth.history.begin(HealthService.SIMKL)
                 val snapshot = store.confirmedSnapshot(ACCESS_KEY, EXPIRY_KEY)
                 if (snapshot.availability == PersistentCredentialAvailability.UNAVAILABLE) {
                     return CredentialConnectionState.STORAGE_UNAVAILABLE
                 }
+                check?.finish(healthCredential(!snapshot.values[ACCESS_KEY].isNullOrBlank(),
+                    snapshot.values[EXPIRY_KEY]?.toLongOrNull(), nowSeconds()), timed = false)
                 return if (validStoredToken(snapshot.values) != null) {
                     CredentialConnectionState.CONNECTED
                 } else {

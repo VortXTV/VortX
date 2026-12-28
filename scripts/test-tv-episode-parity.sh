@@ -25,6 +25,9 @@ assert(view.includes('pendingFocusEpisode == request'), 'deferred focus must rej
 assert(view.includes('request.scope == episodeScope'), 'deferred focus must reject account/profile/title changes');
 assert(view.includes('TVDetailEpisodeListFocusPolicy.rowOwnsUpEscape(at: index, columns: Self.episodeColumns)'), 'only row zero owns Up escape');
 assert(view.includes('Button(action: reverseEpisodeOrder)'), 'episode order must be reachable on the remote');
+const card = view.slice(view.indexOf('private func episodeRow('), view.indexOf('private func markEpisodeWatched('));
+assert(card.includes('Button("Find an episode")') && card.includes('onSeasonPickerFocus?()')
+       && card.includes('finderFocusRequest &+= 1'), 'a deep row can return to search without hundreds of Up presses');
 assert(view.includes('CoreEpisodeStreams(meta: meta, video: v, season: v.season ?? season, episodes: playbackEpisodes,'),
        'select the displayed video with the chronological launch queue');
 assert(!view.includes('DragGesture'), 'TV list must retain native remote navigation');
@@ -71,8 +74,18 @@ writeFileSync(`${process.argv[2]}/ProductionTVEpisodeFocus.swift`, `import Found
     var videos: [CoreVideo] = []
     var orderedEpisodes: [CoreVideo] = []
     var episodeIDs: [String] = []
+    var hiddenEpisodeIDs: Set<String> = []
     var eligibleEpisodeIDs: Set<String> = []
-    var newestFirst = false
+    var selectedEpisodes: [CoreVideo] = []
+    var episodeNavigation = EpisodeNavigator()
+    var episodeNavigationLifetime = UUID()
+    var episodeSections: [EpisodeNavigator.Section] = []
+    var canRankEpisodes = false
+    var spoilerSafe = true
+    var hideDetailSynopsis = false
+    let meta = FixtureMeta(id: "show", type: "series")
+    ${declaration('private struct EpisodeRatingsState: Equatable {')}
+    var episodeRatings = EpisodeRatingsState()
     var lastFocusedEpisode: String?
     var watched: Set<String> = []
     var resumeVideoId: String?
@@ -85,7 +98,10 @@ writeFileSync(`${process.argv[2]}/ProductionTVEpisodeFocus.swift`, `import Found
     var didApplyInitial = false
     ${declaration('private var playbackEpisodes:').replace('private var', 'var')}
     ${declaration('private func reverseEpisodeOrder()')}
+    ${declaration('private func setEpisodeOrder(')}
     ${declaration('private func recomputeEpisodes()')}
+    ${declaration('private func refreshEpisodePage()')}
+    ${declaration('private func retireEpisodeNavigation()')}
     ${declaration('private var upNextEpisodeID:').replace('private var', 'var')}
     ${declaration('private struct EpisodeFocusRequest: Equatable {')}
     ${declaration('private func focusRequestIsCurrent(')}
@@ -100,6 +116,7 @@ NODE
 xcrun swiftc -D VORTX_NATIVE_DATA_ENGINE -parse-as-library -swift-version 6 \
   -strict-concurrency=complete -warnings-as-errors \
   app/SourcesShared/EpisodeRailInitialPositionPolicy.swift \
+  app/SourcesShared/EpisodeNavigator.swift app/SourcesShared/EpisodeDetailPage.swift \
   app/SourcesTV/TVEpisodeInitialPositionPolicy.swift app/SourcesShared/ProfileMutationPresentation.swift \
   "$receipt/ProductionTVWatchedAction.swift" "$receipt/ProductionTVEpisodeFocus.swift" \
   app/Tests/TVEpisodeParityTests.swift \

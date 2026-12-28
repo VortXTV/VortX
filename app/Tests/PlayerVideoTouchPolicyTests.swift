@@ -151,6 +151,18 @@
         check(levels(spdif: "ac3").isEmpty && levels(spdif: nil).isEmpty, "no passthrough or unknown route")
         check(levels(volume: 70).isEmpty && levels(audible: false).isEmpty, "quiet and muted levels are never raised")
 
+        let capped = FakeVolumeEngine()
+        capped.exclusiveSoundOutput = true
+        check(!capped.setMacVolumeLevel(110, owner: 8), "exclusive output does not offer software boost")
+        capped.exclusiveSoundOutput = false
+        capped.soundCeiling = 100
+        check(capped.macVolumeLevels.isEmpty && !capped.setMacVolumeLevel(110, owner: 8) && capped.writes.isEmpty,
+              "unity ceiling blocks even a stale explicit boost")
+        capped.soundCeiling = 110
+        check(capped.macVolumeLevels == [110] && !capped.setMacVolumeLevel(120, owner: 8), "only authorized boost levels appear")
+        check(capped.setMacVolumeLevel(110, owner: 8), "explicitly permitted headroom")
+        capped.soundCeiling = 45
+        check(capped.setMacVolumeLevel(100, owner: 8) && capped.volume == 45, "revocation respects a lowered ceiling")
         let engine = FakeVolumeEngine()
         check(!engine.setMacVolumeLevel(110, owner: 7), "stale menu cannot boost a replacement")
         engine.bitstream = "ac3"

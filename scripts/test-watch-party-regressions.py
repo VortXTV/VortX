@@ -161,9 +161,9 @@ def verify_player_entries(sources):
         raise RuntimeError("the actions must scroll with the full-height Apple TV rails")
     actions = home[unique(home, b"private struct TVHomeActions: View {"):].split(b"\n}\n", 1)[0]
     order = [unique(actions, s) for s in (
-        b"HStack(", b"HomeSurpriseButton(", b"if isActive, lobby.eligible, let activation",
+        b"HStack(", b"if isActive, lobby.eligible, let activation",
         b"Button { activation.wrappedValue = UUID() }", b'Label("Watch Party", systemImage: "person.2.fill")',
-        b".focusSection()")]
+        b"HomeCatalogueEditorLink()", b"HomeSurpriseButton(", b".focusSection()")]
     if order != sorted(order) or any(view in home for view in (
             b"WatchPartyEntry(", b"WatchPartyShellBar(", b"WatchPartyShellStatus(", b"WatchPartyBrowseStatus(")):
         raise RuntimeError("Apple TV Home needs adjacent actions above the rows and a single shell presentation")
@@ -258,10 +258,13 @@ def verify_player_entries(sources):
             raise RuntimeError("host chapter, restart and skip need an immediate encrypted update")
     for source, model, dismiss in ((player, b'watchPartyPanelModel', b'invalidateWatchPartyOwner'),
                                    (tv, b'watchPartyModel', b'invalidateWatchParty')):
-        unique(source, b'segment: ' + model + b'?.isFollowing == true ? nil : skip')
-        unique(source, b'guard ' + model + b'?.isFollowing != true, autoSkipDelaySeconds > 0')
+        unique(source, b'segment: !allowed || ' + model + b'?.isFollowing == true ? nil : skip')
+        unique(source, b'guard ' + model + b'?.isFollowing != true, delay > 0, ownsSkipCountdown,')
+        owner = source[unique(source, b'private var ownsSkipCountdown: Bool {'):].split(b'\n    }', 1)[0]
+        unique(owner, b'if partyLobby.connected || ' + model + b'?.connected == true {\n'
+                      b'            return ' + model + b'?.isHost == true && ' + model + b'?.canUseRoom == true')
         apply = source[unique(source, b'private func applyWatchPartyControl('):].split(b'\n    }', 1)[0]
-        if not (unique(apply, b'WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration)') <
+        if not (unique(apply, b'WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration, timing: timing)') <
                 unique(apply, b'watchedDwell.reset()') < unique(apply, b'issueSeek(to: target,')):
             raise RuntimeError("both Apple players must validate local duration and reset dwell before a party seek")
         timer = source[unique(source, b'private func armSleep(minutes: Int?, atEpisodeEnd: Bool)'):].split(b'\n    }', 1)[0]

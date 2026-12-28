@@ -77,10 +77,13 @@ const valueChangeObservation=read('app/SourcesShared/ValueChangeObservation.swif
 // The typecheck sees the real Mac pointer owner; the runtime harness above counts calls with a stand-in.
 const pointerOwner=read('app/Sources/Player/MacPlayerPointer.swift');
 if(!methods.includes('controlsVisible = false }\n                #if os(macOS)\n                MacPlayerPointer.hideWithChrome()\n                #endif'))throw Error('Auto-hide no longer takes the pointer through its owner');
+const sceneMute=read('app/Sources/Player/PlayerSceneCare.swift').match(/^    private\(set\) var muted = false$/m);
+if(!sceneMute)throw Error('Missing Scene Care mute state');
 const sdkFixture=valueChangeObservation+'\n'+pointerOwner+'\n'+
 'enum Theme { enum Palette { static let textPrimary=Color.white; static let accent=Color.orange }; enum Motion { static let state=Animation.easeOut(duration: 0.18) } }\n'+
 '@propertyWrapper struct ReducedMotion: DynamicProperty { var wrappedValue: Bool { false } }\n'+slider+'\n'+
 '@MainActor struct ModifierProbe: View {\n'+
+'private struct SceneCareProbe {\n'+sceneMute[0]+'\n}\nprivate var sceneCare=SceneCareProbe()\n'+
 ['controlsVisible=true','isLocked=false','playerMuted=false','playerVolume=50.0','hasStartedPlaying=false','isPaused=false','scrubbing=false','editingVolume=false',
 'panel: Int?','grabbedFrame: Int?','touchOptionsVisible=false','skipEditActive=false','loadFailed=false','playbackExited=false','showExternalChooser=false','showShare=false',
 'externalLinkDead=false','subtitleLoadFailed=false','stillWatchingPrompt=false','hideTask: Task<Void,Never>?'].map(v=>'@State private var '+v).join('\n')+'\n'+

@@ -167,7 +167,7 @@ struct SubtitleLinePickerView: View {
             } else if picker.waitsForPause {
                 Text(SubtitleTimingContract.T_LINE_PROMPT.text)
                     .font(Theme.Typography.body)
-                    .foregroundStyle(Theme.Palette.textSecondary)
+                    .foregroundStyle(Color.white.opacity(0.94))
                 pauseControl
             } else if let list = picker.list {
                 searchControl
@@ -255,7 +255,7 @@ struct SubtitleLinePickerView: View {
                     .lineLimit(1)
             }
             .font(Theme.Typography.body)
-            .foregroundStyle(Theme.Palette.textSecondary)
+            .foregroundStyle(Color.white.opacity(0.94))
             .accessibilityElement(children: .combine)
             .accessibilityLabel(SubtitleTimingContract.T_LINE_SEARCH.text)
             .accessibilityValue(picker.query)
@@ -263,7 +263,7 @@ struct SubtitleLinePickerView: View {
         #else
         HStack(spacing: Theme.Space.xs) {
             Image(systemName: "magnifyingglass")
-                .foregroundStyle(Theme.Palette.textSecondary)
+                .foregroundStyle(Color.white.opacity(0.94))
                 .accessibilityHidden(true)
             TextField(SubtitleTimingContract.T_LINE_SEARCH.text, text: $query)
                 .textFieldStyle(.plain)
@@ -280,7 +280,7 @@ struct SubtitleLinePickerView: View {
                     query = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Theme.Palette.textSecondary)
+                        .foregroundStyle(Color.white.opacity(0.94))
                         .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
@@ -305,7 +305,7 @@ struct SubtitleLinePickerView: View {
                     if findsNothing {
                         Text(SubtitleTimingContract.T_LINE_NO_MATCH.text)
                             .font(Theme.Typography.body)
-                            .foregroundStyle(Theme.Palette.textSecondary)
+                            .foregroundStyle(Color.white.opacity(0.94))
                             .padding(.horizontal, Theme.Space.md)
                             .padding(.vertical, Theme.Space.xs)
                     }
@@ -400,7 +400,7 @@ struct SubtitleEarTimingBar: View {
         }
         .padding(.horizontal, Theme.Space.md)
         .padding(.vertical, Theme.Space.sm)
-        .vortxGlassControl(in: Capsule())
+        .vortxPlayerPanel(in: Capsule())
         .environment(\.colorScheme, .dark)
         .transition(.opacity)
     }

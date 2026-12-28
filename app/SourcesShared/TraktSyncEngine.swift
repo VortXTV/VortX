@@ -5,8 +5,7 @@ import os
 /// history + watchlist into a LOCAL cache (Application Support JSON) and exposes the watched id set
 /// (imdb `tt…` AND `tmdb:<id>` forms) so `WatchedIndex` can UNION it into the read path behind the
 /// opt-in `traktImportWatched` toggle.
-/// It also owns an offline RETRY QUEUE for pushes (watchlist / watched) that failed while offline, drained
-/// on the next refresh.
+/// Refresh is read-only. Only a confirmed review can retry a watch that demonstrably did not land.
 ///
 /// EPISODE GRAIN: explicitly paginated `/sync/watched/shows?extended=progress` pages carry the
 /// per-season / per-episode breakdown. The default response no longer includes that progress.
@@ -45,7 +44,8 @@ final class TraktSyncEngine: Sendable {
         /// ids are opaque add-on strings, and Trakt speaks season/number, so mapping through the numbers keeps
         /// us from ever parsing a video id's format.
         var watchedEpisodeKeys: Set<String> = []
-        /// Persisted retry queue of pushes that failed (offline). Drained on refresh.
+        /// The review token is consumed under the same lock as the durable queue.
+        var reviewToken = UUID()
         var pendingPushes: [PendingPush] = []
         // A staged stop may be seen by refresh while token or viewer checks are suspended.
         var sendingWatches: [PendingPush] = []
@@ -248,7 +248,7 @@ final class TraktSyncEngine: Sendable {
 
     // MARK: - Refresh (sign-in + foreground, throttled)
 
-    /// Pull the watched history + drain the retry queue, at most once per `refreshInterval`. A no-op when
+    /// Pull watched history and ratings, at most once per `refreshInterval`. A no-op when
     /// Trakt is unconfigured / not connected. On a successful pull that changes the set, it nudges
     /// `WatchedIndex` to rebuild so imported badges appear without waiting for an engine event.
     func refreshIfStale() {
@@ -270,7 +270,7 @@ final class TraktSyncEngine: Sendable {
                     // Only stamp lastRefresh when no disconnect/reset happened mid-refresh. A reset bumps
                     // generation and nulls lastRefresh; re-stamping it here would make refreshIfStale early-
                     // return for up to refreshInterval, silently delaying the reconnected account's first
-                    // watched pull and queue drain. Leaving it nil on a stale generation lets the next call
+                    // watched pull. Leaving it nil on a stale generation lets the next call
                     // pull immediately.
                     if state.generation == gen,
                        state.stateSessionID == sessionID,
@@ -287,19 +287,14 @@ final class TraktSyncEngine: Sendable {
                 if force { self.refreshNow() }
             }
             guard TraktAuth.storedSessionID == sessionID else { return }
-            await self.drainQueue(expectedSession: sessionID, gen: gen)
             await self.pullWatched(expectedSession: sessionID, gen: gen)
-            // Ratings convergence runs AFTER the drain on purpose: the drain clears each pushed rating's
-            // pending flag, so a rating made offline is already mirrored (and no longer immune) by the time
-            // the read-back below could look at it. Pulling first would see it still pending, skip it, and
-            // simply defer convergence to the next cycle. Correct either way, just a cycle slower.
             await self.pullRatings(expectedSession: sessionID)
         }
     }
 
     /// Force an immediate refresh, bypassing the `refreshInterval` staleness throttle. Called when the user
     /// just turned import ON. The subtlety it exists for: while the import toggle is OFF, `refreshIfStale`
-    /// still runs on every `WatchedIndex` rebuild (it drains the offline push queue and pulls ratings) and
+    /// still runs on every `WatchedIndex` rebuild (it also pulls ratings) and
     /// STAMPS `lastRefresh`, even though its `pullWatched` no-op's on the toggle. So by the time the user
     /// flips import on, the throttle is almost always armed, and a plain `refreshIfStale` would early-return
     /// and defer the FIRST watched pull by up to `refreshInterval` - the just-enabled Trakt badges would not
@@ -540,10 +535,7 @@ final class TraktSyncEngine: Sendable {
         let watchEventID: UUID?
         /// Ratings only: the 1...10 score to send. nil for every other kind, and for `ratingRemove`.
         var rating: Int?
-        /// Ratings only: when the user actually rated, so a push that drains days later still lands on
-        /// Trakt with its ORIGINAL stamp. Sending the drain time instead would make Trakt's `rated_at`
-        /// newer than the local entry's and let the next read-back adopt a value the user had since
-        /// changed on another device. Also the key `TraktRatingsStore.markPushed` matches on.
+        /// Original timestamp of a legacy rating. Retained for compatibility, never replay authority.
         var ratedAtEpoch: Double?
 
         init(
@@ -574,17 +566,9 @@ final class TraktSyncEngine: Sendable {
 
         var isWatch: Bool { kind == .watched || kind == .unconfirmedWatch }
 
-        /// True for the two ratings kinds. Used to collapse superseded ratings pushes in `enqueue`.
-        var isRating: Bool { kind == .ratingSet || kind == .ratingRemove }
-
-        /// Same title (and same movie-vs-show shape) as another push, ignoring the value.
-        func sameTitle(as other: PendingPush) -> Bool {
-            isSeries == other.isSeries && imdb == other.imdb && tmdb == other.tmdb
-        }
     }
 
-    /// A legacy row has no event identity. Resolve exact duplicates once before taking a drain
-    /// snapshot. A durable hold or a contradictory payload under one event ID always wins.
+    /// Resolve exact duplicates before review. An existing hold or contradictory event always wins.
     private static func uniqueWatches(_ pushes: [PendingPush]) -> [PendingPush] {
         var result: [PendingPush] = []
         for push in pushes {
@@ -601,50 +585,33 @@ final class TraktSyncEngine: Sendable {
         return result
     }
 
-    /// The shared 200-row limit is also the retention boundary for uncertain stops.
-    /// At capacity retire the oldest inactive hold without ever requeueing it. A send
-    /// owns its slot both before the claim is saved and while awaiting a receipt.
+    /// At the storage limit refuse a new claim. Never forget another interrupted action to make room.
     private static func appendPending(_ push: PendingPush, to state: inout State) -> Bool {
-        if state.pendingPushes.count >= queueCap {
-            let sending = state.sendingWatches
-            func inactive(_ row: PendingPush) -> Bool {
-                !row.isWatch || !sending.contains { $0.heldWatch == row.heldWatch }
-            }
-            if let index = state.pendingPushes.firstIndex(where: { $0.kind == .unconfirmedWatch && inactive($0) }) {
-                state.pendingPushes.remove(at: index)
-            } else if !push.isWatch, let index = state.pendingPushes.firstIndex(where: inactive) {
-                // Preserve the existing FIFO fallback for watchlist and rating changes.
-                state.pendingPushes.remove(at: index)
-            } else {
-                return false
-            }
-        }
+        guard state.pendingPushes.count < queueCap else { return false }
         state.pendingPushes.append(push)
         return true
     }
 
-    /// Record a push that failed to send, to retry on the next refresh. Bounded + deduped + persisted.
-    ///
-    /// RATINGS COLLAPSE: a rating is LAST-WRITE-WINS state, not an event, so only the newest queued
-    /// rating per title is kept. Without this, rating 7 then 8 while offline queues both, and a drain
-    /// where the 7 fails and the 8 succeeds would retry the 7 afterwards and clobber the 8 on Trakt with
-    /// a value the user had already replaced. Definitive watches use their own delivery path.
+    static let pendingChanged = Notification.Name("vortx.trakt.pending.changed")
+
+    private func notifyPendingChanged() {
+        DispatchQueue.main.async { NotificationCenter.default.post(name: Self.pendingChanged, object: nil) }
+    }
+
+    /// Watchlist failures have no proof of non-application. Keep them for review, never as replay authority.
     func enqueue(_ push: PendingPush) {
-        guard let sessionID = push.sessionID,
-              TraktAuth.storedSessionID == sessionID else {
-            DiagnosticsLog.log("trakt-queue", "push dropped reason=stale-session")
-            return
+        guard let sessionID = push.sessionID, push.watchProfileID != nil,
+              push.kind == .watchlistAdd || push.kind == .watchlistRemove,
+              Self.usablePendingAction(push) else { return }
+        let saved = cache.withLock { state in
+            guard state.stateSessionID == sessionID, TraktAuth.storedSessionID == sessionID,
+                  !state.pendingPushes.contains(push) else { return false }
+            var candidate = state
+            guard Self.appendPending(push, to: &candidate), Self.persistLocked(candidate) else { return false }
+            state.pendingPushes = candidate.pendingPushes
+            return true
         }
-        cache.withLock { state in
-            guard state.stateSessionID == sessionID,
-                  TraktAuth.storedSessionID == sessionID else { return }
-            if push.kind == .watched && state.pendingPushes.contains(push.heldWatch) { return }
-            if push.isRating {
-                state.pendingPushes.removeAll { $0.isRating && $0.sameTitle(as: push) }
-            }
-            if !state.pendingPushes.contains(push), !Self.appendPending(push, to: &state) { return }
-            Self.persistLocked(state)
-        }
+        if saved { notifyPendingChanged() }
     }
 
     enum WatchReceipt: String, Sendable {
@@ -703,6 +670,7 @@ final class TraktSyncEngine: Sendable {
             cache.withLock { state in
                 if state.generation == generation { state.sendingWatches.removeAll { $0 == push } }
             }
+            notifyPendingChanged()
         }
 
         let result: WatchReceipt
@@ -758,138 +726,84 @@ final class TraktSyncEngine: Sendable {
         guard response.action == .scrobble, let id = response.id, id > 0,
               (0...100).contains(response.progress) else { return false }
         if push.isSeries {
-            guard response.movie == nil else { return false }
-            if let season = response.episode?.season, season != push.season { return false }
-            if let number = response.episode?.number, number != push.episode { return false }
+            guard response.movie == nil, let episode = response.episode,
+                  episode.season == push.season, episode.number == push.episode else { return false }
         } else if response.episode != nil || response.show != nil {
             return false
         }
-        // Episode IDs identify the episode itself. Only a show ID can be compared with the request.
-        let ids = push.isSeries ? response.show?.ids : response.movie?.ids
-        if let imdb = ids?.imdb, let expected = push.imdb, !expected.isEmpty, imdb != expected { return false }
-        if let tmdb = ids?.tmdb, let expected = push.tmdb, tmdb != expected { return false }
-        return true
+        // An episode id never proves the show. Require a positive match and reject every contradiction.
+        guard let ids = push.isSeries ? response.show?.ids : response.movie?.ids else { return false }
+        if let imdb = ids.imdb, let expected = push.imdb, !expected.isEmpty, imdb != expected { return false }
+        if let tmdb = ids.tmdb, let expected = push.tmdb, tmdb != expected { return false }
+        return (push.imdb?.isEmpty == false && ids.imdb == push.imdb) ||
+               (push.tmdb != nil && ids.tmdb == push.tmdb)
     }
 
-    /// Re-attempt every queued push; keep the ones that still fail. Runs inside `refreshIfStale`.
-    private func drainQueue(expectedSession: TraktSessionID, gen: Int) async {
-        let capturedQueue: [PendingPush]? = cache.withLock { state in
-            guard state.generation == gen,
-                  state.stateSessionID == expectedSession,
-                  TraktAuth.storedSessionID == expectedSession else { return nil }
-            return state.pendingPushes
+    /// The prompt shows counts only. Its immutable selection cannot grow while it is on screen.
+    struct PendingReview: Sendable {
+        fileprivate let session: TraktSessionID
+        fileprivate let viewer: TrackerViewer
+        fileprivate let generation: Int
+        fileprivate let token: UUID
+        fileprivate let watches: [PendingPush]
+        let uncertain: Int
+        var pending: Int { watches.count }
+    }
+
+    @MainActor func review(viewer: TrackerViewer, session: TraktSessionID) -> PendingReview? {
+        guard viewer.isCurrent() else { return nil }
+        return cache.withLock { state in
+            guard !state.snapshotPersistenceBlocked, state.stateSessionID == session,
+                  TraktAuth.storedSessionID == session else { return nil }
+            let visible = state.pendingPushes.filter { row in
+                row.sessionID == session && row.watchProfileID == viewer.profileID &&
+                    !state.sendingWatches.contains { $0.heldWatch == row.heldWatch }
+            }
+            let eligible = visible.filter {
+                $0.kind == .watched && $0.watchEventID != nil && Self.usablePendingAction($0) &&
+                    ($0.tmdb ?? 1) <= Int32.max && ($0.season ?? 0) <= 9999 && ($0.episode ?? 1) <= 99999 &&
+                    ($0.imdb.map { (9...12).contains($0.utf8.count) && $0.dropFirst(2).contains(where: { $0 != "0" }) } ?? true)
+            }
+            return PendingReview(session: session, viewer: viewer, generation: state.generation,
+                                 token: state.reviewToken, watches: eligible, uncertain: visible.count - eligible.count)
         }
-        guard let capturedQueue else { return }
-        let queue = capturedQueue.filter { !$0.isWatch }
-        var stillFailing: [PendingPush] = []
-        for push in capturedQueue {
-            if push.kind == .unconfirmedWatch { continue }
-            if push.kind == .watched {
-                guard let profileID = push.watchProfileID, Self.usablePendingAction(push),
-                      let viewer = await TraktPlaybackRetry.$profileID.withValue(profileID, operation: {
-                          try? await TrackerViewer.traktWrite(path: "/scrobble/stop")
-                      }) else { continue }
-                let ids = TraktIDs(imdb: push.imdb?.isEmpty == false ? push.imdb : nil, tmdb: push.tmdb)
-                let item: TraktScrobbleItem
-                if push.isSeries {
-                    guard let season = push.season, let number = push.episode else { continue }
-                    item = .episodeInShow(show: TraktShow(ids: ids), episode: TraktEpisode(season: season, number: number))
-                } else {
-                    item = .movie(TraktMovie(ids: ids))
-                }
-                await TraktPlaybackRetry.$profileID.withValue(profileID) {
-                    await TrackerViewer.$origin.withValue(viewer) {
-                        _ = await self.deliverWatch(push, item: item, viewer: viewer,
-                                                   expectedSession: expectedSession, queuedGeneration: gen)
+    }
+
+    /// Only watched events persist a pre-dispatch claim. All older, identity-less or uncertain rows stay held.
+    /// Reusing the same event id, lease and durable claim prevents two taps from sending the same play.
+    @discardableResult
+    func retry(_ review: PendingReview) async -> Int {
+        guard !review.watches.isEmpty, await review.viewer.isCurrent(),
+              cache.withLock({ state in
+                  guard state.generation == review.generation, state.reviewToken == review.token,
+                        state.stateSessionID == review.session, TraktAuth.storedSessionID == review.session,
+                        !Task.isCancelled else { return false }
+                  state.reviewToken = UUID()
+                  return true
+              }) else { return 0 }
+        let viewer = review.viewer
+        return await TraktPlaybackRetry.$profileID.withValue(viewer.profileID) {
+            await TrackerViewer.$origin.withValue(viewer) {
+                var confirmed = 0
+                for push in review.watches {
+                    guard !Task.isCancelled, await viewer.isCurrent(),
+                          TraktAuth.storedSessionID == review.session,
+                          (try? await TrackerViewer.traktWrite(path: "/scrobble/stop")) != nil else { break }
+                    let ids = TraktIDs(imdb: push.imdb?.isEmpty == false ? push.imdb : nil, tmdb: push.tmdb)
+                    let item: TraktScrobbleItem
+                    if push.isSeries {
+                        guard let season = push.season, let number = push.episode else { continue }
+                        item = .episodeInShow(show: TraktShow(ids: ids), episode: TraktEpisode(season: season, number: number))
+                    } else {
+                        item = .movie(TraktMovie(ids: ids))
+                    }
+                    if await self.deliverWatch(push, item: item, viewer: viewer,
+                                               expectedSession: review.session, queuedGeneration: review.generation) == .confirmed {
+                        confirmed += 1
                     }
                 }
-                continue
+                return confirmed
             }
-            if await send(push, expectedSession: expectedSession) == false { stillFailing.append(push) }
-        }
-        guard !queue.isEmpty else { return }
-        let failedSnapshot = stillFailing
-        cache.withLock { state in
-            // A disconnect/reset while we were sending bumps generation and wipes the queue. Writing our
-            // pre-reset survivors back here would resurrect the wiped queue and let a push drain into the
-            // NEXT account that signs in on this device (the cross-account contamination reset() prevents).
-            // Drop the stale result; the live (empty) queue stands.
-            guard state.generation == gen,
-                  state.stateSessionID == expectedSession,
-                  TraktAuth.storedSessionID == expectedSession else { return }
-            // Remove acknowledged non-watch actions from the current queue. A failed
-            // row may already have been replaced or evicted while the drain was waiting.
-            state.pendingPushes.removeAll { queue.contains($0) && !failedSnapshot.contains($0) }
-            Self.persistLocked(state)
-        }
-    }
-
-    /// Send one queued push through `TraktService`. Returns true on success (or when the push carries no
-    /// usable id, so it is dropped rather than retried forever).
-    private func send(_ push: PendingPush, expectedSession: TraktSessionID) async -> Bool {
-        // A legacy, signed-out, or old-account row is terminally dropped. Retrying it later could only
-        // move one account's media state through another account's credentials.
-        guard let sessionID = push.sessionID,
-              sessionID == expectedSession,
-              TraktAuth.storedSessionID == sessionID else { return true }
-        // Disk admission already quarantines these. This extra fence also prevents an unusable
-        // in-memory caller value from becoming a different action or a successful no-send deletion.
-        guard Self.usablePendingAction(push) else { return false }
-        let ids = TraktIDs(imdb: (push.imdb?.isEmpty == false) ? push.imdb : nil, tmdb: push.tmdb)
-        guard ids.imdb != nil || ids.tmdb != nil else { return true }
-        let items: TraktSyncItems = push.isSeries
-            ? TraktSyncItems(shows: [TraktShow(ids: ids)])
-            : TraktSyncItems(movies: [TraktMovie(ids: ids)])
-        do {
-            switch push.kind {
-            case .watchlistAdd:
-                _ = try await TraktService.shared.addToWatchlist(
-                    items,
-                    expectedSession: sessionID
-                )
-            case .watchlistRemove:
-                _ = try await TraktService.shared.removeFromWatchlist(
-                    items,
-                    expectedSession: sessionID
-                )
-            case .watched, .unconfirmedWatch:
-                return false // handled separately so a bulk merge cannot resurrect a settled stop
-            case .ratingSet:
-                guard let rating = push.rating else { return false }
-                // Send the ORIGINAL rated_at, not "now": the local shadow's newer-wins merge compares
-                // against this stamp, and a drain-time stamp would make Trakt look newer than the local
-                // entry it came from.
-                let stamp = push.ratedAtEpoch.map { TraktRatedAt.string(from: Date(timeIntervalSince1970: $0)) }
-                let items = push.isSeries
-                    ? TraktRatingItems(shows: [TraktRatedShow(ids: ids, rating: rating, ratedAt: stamp)])
-                    : TraktRatingItems(movies: [TraktRatedMovie(ids: ids, rating: rating, ratedAt: stamp)])
-                _ = try await TraktService.shared.addRatings(
-                    items,
-                    expectedSession: sessionID
-                )
-                guard TraktAuth.storedSessionID == sessionID else { return true }
-                // Trakt now has this exact value: clear the entry's pending flag so read-back convergence
-                // can apply to it again. No-op if the user has since re-rated (markPushed matches on the
-                // value + stamp that were actually sent).
-                TraktRatingsStore.shared.markPushed(imdb: push.imdb, tmdb: push.tmdb, isSeries: push.isSeries,
-                                                    rating: rating, ratedAtEpoch: push.ratedAtEpoch,
-                                                    sessionID: sessionID)
-            case .ratingRemove:
-                let items = push.isSeries
-                    ? TraktRatingItems(shows: [TraktRatedShow(ids: ids)])
-                    : TraktRatingItems(movies: [TraktRatedMovie(ids: ids)])
-                _ = try await TraktService.shared.removeRatings(
-                    items,
-                    expectedSession: sessionID
-                )
-                guard TraktAuth.storedSessionID == sessionID else { return true }
-                TraktRatingsStore.shared.markPushed(imdb: push.imdb, tmdb: push.tmdb, isSeries: push.isSeries,
-                                                    rating: nil, ratedAtEpoch: push.ratedAtEpoch,
-                                                    sessionID: sessionID)
-            }
-            return true
-        } catch {
-            return false
         }
     }
 
@@ -964,7 +878,7 @@ final class TraktSyncEngine: Sendable {
             if push.isSeries {
                 guard let season = push.season, let episode = push.episode,
                       season >= 0, episode > 0 else { return false }
-            }
+            } else if push.season != nil || push.episode != nil { return false }
             return push.rating == nil && push.ratedAtEpoch == nil
         case .watchlistAdd, .watchlistRemove:
             // Actual watchlist callers queue title-level intent but may copy episode coordinates.

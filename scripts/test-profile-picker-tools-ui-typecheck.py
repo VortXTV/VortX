@@ -20,7 +20,7 @@ WHOLE = [
         'VortxAccountFileAccess', 'ChipButtonStyle', 'ReducedMotion', 'VisualEffects',
         'ValueChangeObservation', 'ProfilePickerToolsTransferPolicy', 'ProfilePickerToolsTransferPhonePage',
         'ProfilePickerToolsTVTransfer', 'ProfilePickerToolsTVTransferLive', 'ProfilePickerToolsLANTransfer',
-        'VXLocalLANAddress', 'ConnectivityMonitor')
+        'VXLocalLANAddress', 'NetworkUse', 'ConnectivityMonitor')
 ] + ['app/Tests/ProfilePickerToolsUITypecheckFixture.swift']
 # Exact non-View declaration/header seams from actual source, not mirrored API types.
 RECIPE = [

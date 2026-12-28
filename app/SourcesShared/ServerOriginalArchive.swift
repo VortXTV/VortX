@@ -9,6 +9,8 @@ struct ServerSavedOriginal: Codable, Equatable, Sendable, Identifiable {
     let season, episode, resolution, version: Int?
     let bytes: Int64
     let saved: Date
+    var offlineDuration: Double? = nil
+    var offlineRemoved: Bool? = nil
     fileprivate var inode: UInt64 = 0
     fileprivate var modified: Date?
     var filename: String { "\(id.uuidString).\(container)" }
@@ -87,6 +89,23 @@ struct ServerOriginalArchive: Sendable {
         return directory
     }
 
+    /// Private saves are grouped by owner before the binding-specific archive. Validate both
+    /// directories before reading, creating or retiring any binding under that owner.
+    func scope(_ slot: String, create: Bool = false) throws -> Self {
+        Self(root: try folder(slot, create: create))
+    }
+
+    func removeScope(_ slot: String) -> Bool {
+        guard let location = try? folder(slot, create: false) else { return false }
+        // A reused ID cannot observe a partially cleared directory if deletion is interrupted.
+        let retired = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try files.moveItem(at: location, to: retired)
+            try? files.removeItem(at: retired)
+            return true
+        } catch { return false }
+    }
+
     private func selection(_ copy: ServerSavedOriginal) -> String {
         // The edition already binds the server, user, item, version, part, path and grant.
         let fields = [copy.viewer, copy.edition, copy.library, copy.video, copy.container, String(copy.bytes),
@@ -157,7 +176,7 @@ struct ServerOriginalArchive: Sendable {
         let files: [String: ServerOriginalStamp]
     }
 
-    func interrupted(viewer: String) -> Interrupted? {
+    func interrupted(viewer: String, includeUnindexedVideos: Bool = false) -> Interrupted? {
         guard let directory = try? folder(viewer, create: false),
               let names = try? files.contentsOfDirectory(atPath: directory.path) else { return nil }
         var matches = [String: ServerOriginalStamp]()
@@ -169,15 +188,25 @@ struct ServerOriginalArchive: Sendable {
                 guard UUID(uuidString: stem)?.uuidString == stem else { continue }
             case "resume":
                 guard Self.digest(stem) else { continue }
-            default: continue
+            default:
+                // A crash between moving the verified file and committing the receipt leaves
+                // an unindexed movie. Reclaim it only by request in the dedicated player archive.
+                if !Self.isVideoStaging(name) {
+                    guard includeUnindexedVideos, ["mp4", "mov", "m4v"].contains(url.pathExtension),
+                          UUID(uuidString: stem)?.uuidString == stem,
+                          !files.fileExists(atPath: directory.appendingPathComponent(stem + ".json").path)
+                    else { continue }
+                }
             }
             matches[name] = ServerOriginalStamp(url)
         }
         return matches.isEmpty ? nil : Interrupted(viewer: viewer, files: matches)
     }
 
-    func clear(_ expected: Interrupted, viewer: String) throws {
-        guard expected.viewer == viewer, let snapshot = interrupted(viewer: viewer), snapshot == expected
+    func clear(_ expected: Interrupted, viewer: String, includeUnindexedVideos: Bool = false) throws {
+        guard expected.viewer == viewer,
+              let snapshot = interrupted(viewer: viewer, includeUnindexedVideos: includeUnindexedVideos),
+              snapshot == expected
         else { throw ServerOriginalFailure.changed }
         let directory = try folder(viewer, create: false)
         for (name, stamp) in snapshot.files {
@@ -189,25 +218,42 @@ struct ServerOriginalArchive: Sendable {
 
     func staging(_ copy: ServerSavedOriginal) throws -> URL {
         guard valid(copy) else { throw ServerOriginalFailure.changed }
-        let directory = try folder(copy.viewer, create: true)
+        return try offlineStaging(viewer: copy.viewer, id: copy.id, estimate: copy.bytes)
+    }
+
+    private static func isVideoStaging(_ name: String) -> Bool {
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 3 && parts[1] == "part" && ["mp4", "mov", "m4v"].contains(parts[2])
+            && UUID(uuidString: String(parts[0]))?.uuidString == String(parts[0])
+    }
+
+    /// A playing file may have no size hint. The response length is checked before the first write.
+    /// A recognizable suffix lets AVFoundation check playability and protection on the local file.
+    func offlineStaging(viewer: String, id: UUID, estimate: Int64?, container: String? = nil) throws -> URL {
+        let directory = try folder(viewer, create: true)
         // Only the single writer calls this. Reclaim obsolete staging before measuring free space.
-        for name in try files.contentsOfDirectory(atPath: directory.path) where name.hasSuffix(".part") {
+        for name in try files.contentsOfDirectory(atPath: directory.path) {
             let stem = String(name.dropLast(5))
+            guard (name.hasSuffix(".part") && UUID(uuidString: stem)?.uuidString == stem) || Self.isVideoStaging(name) else { continue }
             let path = directory.appendingPathComponent(name)
-            if UUID(uuidString: stem)?.uuidString == stem, ServerOriginalStamp(path) != nil {
+            if ServerOriginalStamp(path) != nil {
                 try? files.removeItem(at: path)
             }
         }
         // Reserve room for a complete independent staging file. Never truncate a confirmed prefix.
         let volume = try files.attributesOfFileSystem(forPath: directory.path)
         guard let free = (volume[.systemFreeSize] as? NSNumber)?.int64Value,
-              copy.bytes <= free - 200 * 1024 * 1024 else { throw ServerOriginalFailure.storage }
-        return directory.appendingPathComponent(copy.id.uuidString + ".part")
+              (estimate ?? 1) > 0, (estimate ?? 1) <= free - 200 * 1024 * 1024 else { throw ServerOriginalFailure.storage }
+        let name = id.uuidString + ".part" + (container.map { "." + $0 } ?? "")
+        guard container == nil || Self.isVideoStaging(name) else { throw ServerOriginalFailure.changed }
+        return directory.appendingPathComponent(name)
     }
 
     func commit(_ copy: ServerSavedOriginal, staging: URL, expected: ServerOriginalStamp? = nil) throws -> ServerSavedOriginal {
         let directory = try folder(copy.viewer, create: false)
-        guard valid(copy), staging == directory.appendingPathComponent(copy.id.uuidString + ".part"),
+        let temporary = directory.appendingPathComponent(copy.id.uuidString + ".part")
+        guard valid(copy), staging == temporary ||
+              (Self.isVideoStaging(staging.lastPathComponent) && staging == temporary.appendingPathExtension(copy.container)),
               expected == nil || ServerOriginalStamp(staging) == expected,
               let witness = facts(staging, bytes: copy.bytes) else { throw ServerOriginalFailure.changed }
         var receipt = copy
@@ -257,6 +303,47 @@ struct ServerOriginalArchive: Sendable {
               let copy = try? JSONDecoder().decode(ServerSavedOriginal.self, from: data),
               copy.id == id, copy.viewer == viewer, valid(copy) else { return nil }
         return copy
+    }
+
+    /// Player saves keep the recovery flag in their own receipt. The file and
+    /// its identity never move. No server edition receives this authority.
+    enum PlayerChange { case remove, restore, delete }
+
+    func playerReceipts(viewer: String) -> [ServerSavedOriginal] {
+        guard let directory = try? folder(viewer, create: false),
+              let names = try? files.contentsOfDirectory(atPath: directory.path) else { return [] }
+        return names.compactMap { name in
+            guard name.hasSuffix(".json"), let id = UUID(uuidString: String(name.dropLast(5))),
+                  name == id.uuidString + ".json",
+                  let copy = read(id, viewer: viewer, directory: directory),
+                  copy.offlineDuration != nil else { return nil }
+            return copy
+        }
+    }
+
+    func playerFile(_ copy: ServerSavedOriginal, viewer: String) -> (file: URL, intact: Bool)? {
+        guard copy.offlineDuration != nil, let directory = try? folder(viewer, create: false),
+              read(copy.id, viewer: viewer, directory: directory) == copy,
+              ServerOriginalStamp(directory.appendingPathComponent(copy.id.uuidString + ".json")) != nil
+        else { return nil }
+        return (directory.appendingPathComponent(copy.filename), exactFile(copy, directory: directory) != nil)
+    }
+
+    func changePlayerFile(_ copy: ServerSavedOriginal, viewer: String, action: PlayerChange) throws {
+        guard let checked = playerFile(copy, viewer: viewer),
+              (copy.offlineRemoved == true) == (action != .remove) else { throw ServerOriginalFailure.changed }
+        let receipt = checked.file.deletingLastPathComponent().appendingPathComponent(copy.id.uuidString + ".json")
+        var info = stat()
+        let missing = lstat(checked.file.path, &info) != 0 && errno == ENOENT
+        guard checked.intact || (missing && action != .restore) else { throw ServerOriginalFailure.changed }
+        if action == .delete {
+            if !missing { try files.removeItem(at: checked.file) }
+            try files.removeItem(at: receipt)
+        } else {
+            var next = copy
+            next.offlineRemoved = action == .remove ? true : nil
+            try JSONEncoder().encode(next).write(to: receipt, options: .atomic)
+        }
     }
 
     func copies(viewer: String) -> [ServerSavedOriginal] {

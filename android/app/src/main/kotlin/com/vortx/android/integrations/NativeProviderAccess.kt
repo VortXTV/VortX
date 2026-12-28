@@ -125,6 +125,19 @@ internal class NativeProviderVault(private val secure: CredentialStoreAccess, pr
         return check.availability == PersistentCredentialAvailability.AVAILABLE && check.values[slot] == after
     }
 
+    /** A status read cannot initialize a missing vault or import legacy credentials. */
+    fun existingTrackerCredentials(owner: SessionOwnerSnapshot.Account): NativeProviderCredentials? {
+        val snapshot = secure.confirmedSnapshot(key(owner))
+        if (snapshot.availability != PersistentCredentialAvailability.AVAILABLE) return null
+        val raw = snapshot.values[key(owner)] ?: return null
+        return ProviderRetryCredentialProof.parseExisting(owner.id, raw)?.credentials
+    }
+
+    fun trackerAction(owner: SessionOwnerSnapshot.Account, profile: String, value: NativeProviderCredentials,
+                      provider: com.vortx.android.sync.ProviderRetryOutbox.Provider,
+                      command: TrackerActionLedger.Command, current: () -> Boolean): TrackerActionLedger.Status? =
+        TrackerActionLedger.apply(secure, owner, profile, value, provider, command, current)
+
     fun resumeDecision(owner: SessionOwnerSnapshot.Account, value: NativeProviderCredentials, pair: ResumeDecision,
                        change: ResumeDecision.Change?, nowSeconds: () -> Long = { System.currentTimeMillis() / 1000L },
                        current: () -> Boolean): ResumeDecision.Review? {
@@ -436,6 +449,57 @@ internal object NativeProviderAccess {
             if (selected !== guard.bindingIdentity || !guard.matches(value)) null else action()
         }
     }
+
+    /** Local tracker reads use a confirmed existing slot. They never load a replacement or
+     * initialize a missing record, including on releases without the offline retry vault. */
+    private fun <T> existingTracker(owner: SessionOwnerSnapshot.Account,
+                                    read: (NativeProviderVault, NativeProviderCredentials) -> T?): T? = try {
+        AccountFileProviderWriters.withWriter<T?>(null) {
+            val selected = binding ?: return@withWriter null
+            selected.admission.withOrdinaryCurrent(owner) { captured ->
+                synchronized(storeLock) {
+                    if (binding !== selected || owner != captured) return@synchronized null
+                    val value = selected.vault.existingTrackerCredentials(owner) ?: return@synchronized null
+                    read(selected.vault, value)
+                }
+            }
+        }
+    } catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: Exception) { null }
+
+    fun disconnectTracker(owner: SessionOwnerSnapshot.Account, keys: Set<String>, epoch: Long,
+                          current: () -> Boolean, mutation: () -> Unit): Boolean =
+        existingTracker(owner) { vault, value ->
+            if (keys.isEmpty() || keys.any { value.value(it).isNullOrBlank() } ||
+                vault.revision(owner, value) != epoch || !current()) return@existingTracker false
+            mutation()
+            true
+        } == true
+
+    fun trackerEpoch(owner: SessionOwnerSnapshot.Account, provider: com.vortx.android.sync.ProviderRetryOutbox.Provider,
+                     requireValid: Boolean = true) = existingTracker(owner) { vault, value ->
+        val trakt = provider == com.vortx.android.sync.ProviderRetryOutbox.Provider.TRAKT
+        val keys = NativeProviderCredentials.GROUPS[if (trakt) 0 else 1]
+        if (keys.any { value.value(it).isNullOrBlank() }) return@existingTracker null
+        val expiry = value.value(if (trakt) "traktExpiry" else "simklExpiry")?.toLongOrNull() ?: return@existingTracker null
+        val now = System.currentTimeMillis() / 1000L
+        if (trakt) {
+            val created = value.auxiliary("traktCreated")?.toLongOrNull()?.takeIf { it < expiry } ?: now
+            if (expiry <= 0 || requireValid && traktTokenExpired(expiry, expiry - created, now)) return@existingTracker null
+        } else if (expiry != 0L && expiry <= now) return@existingTracker null
+        vault.revision(owner, value)
+    }
+
+    fun trackerActions(owner: SessionOwnerSnapshot.Account, profile: String, expectedRevision: Long,
+                       provider: com.vortx.android.sync.ProviderRetryOutbox.Provider) =
+        TrackerActionLedger.Access(ProviderSubmissionReceipt.digest(owner.id, owner.generation, profile, provider.name,
+            expectedRevision)) { command, current ->
+            if (!current()) return@Access null
+            existingTracker(owner) { vault, value ->
+                if (!current() || vault.revision(owner, value) != expectedRevision) null
+                else vault.trackerAction(owner, profile, value, provider, command, current)
+            }
+        }
 
     fun resumeDecisions(owner: SessionOwnerSnapshot.Account, expectedRevision: Long, profile: String) =
         ResumeDecision.Access { pair, change, current ->

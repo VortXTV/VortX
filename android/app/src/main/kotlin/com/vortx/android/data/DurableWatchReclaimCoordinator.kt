@@ -62,6 +62,16 @@ internal class PlayerResourceReleaseGate {
     private var fired = false
     private val releaseCallbacks = LinkedHashMap<Any, () -> Unit>()
     private var parked: ParkedDecoder? = null
+    private val downloadReaders = mutableMapOf<String, AutoCloseable>()
+
+    /** Keep local playback (including private playback) protected across engine changes. */
+    fun retainDownload(id: String): Boolean = synchronized(lock) {
+        if (fired || sessionDisposed) return@synchronized false
+        if (id !in downloadReaders) {
+            downloadReaders[id] = com.vortx.android.downloads.DownloadReaders.acquire(id) ?: return@synchronized false
+        }
+        true
+    }
 
     /** A bound decoder handed from one generation of this mount to the next (the next episode's prefetch carry). */
     private class ParkedDecoder(val generation: Any, val decoder: Any, val release: () -> Unit)
@@ -141,6 +151,8 @@ internal class PlayerResourceReleaseGate {
     private fun releaseIfReady() {
         if (!fired && sessionDisposed && boundLeases == 0 && boundDecoders == 0 && pendingConstructions == 0) {
             fired = true
+            downloadReaders.values.forEach { it.close() }
+            downloadReaders.clear()
             releaseCallbacks.values.forEach { it() }
         }
     }

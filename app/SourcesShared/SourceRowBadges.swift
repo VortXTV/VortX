@@ -2,7 +2,7 @@ import SwiftUI
 
 /// How a source row pill reads. One definition for the Apple TV, iPhone, iPad and Mac rows.
 enum SourceRowBadgeStyle: Sendable {
-    /// Add-on name, TORRENT, range and audio: textSecondary on the badge glass, as raised chrome.
+    /// Add-on name, TORRENT, range and audio. Player cards and TV use the brighter ink.
     case neutral
     /// PLAYED and CACHED: cream text on the accent tint, no edge. Cream clears 4.5:1 on that tint, where the
     /// accent text it replaces did not.
@@ -22,6 +22,7 @@ struct SourceRowBadge: View {
     static let qualityEdgeWidth: CGFloat = 1.5
     #else
     static let qualityEdgeWidth: CGFloat = 1
+    @Environment(\.isPlayerSourceCard) private var playerCard
     #endif
 
     var body: some View {
@@ -34,7 +35,7 @@ struct SourceRowBadge: View {
             #if os(tvOS)
             let ink = Theme.Palette.textPrimary
             #else
-            let ink = Theme.Palette.textSecondary
+            let ink = playerCard ? Theme.Palette.textPrimary : Theme.Palette.textSecondary
             #endif
             label.foregroundStyle(ink)
                 .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
@@ -88,11 +89,27 @@ private struct SourceBadgePaletteKey: EnvironmentKey {
     static let defaultValue: SourceBadgeColours? = nil
 }
 
+private struct SourceBadgeLayoutKey: EnvironmentKey {
+    static let defaultValue: SourceBadgeLayout? = nil
+}
+
+private struct PlayerSourceCardKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 private struct SourceBadgeHighlightedKey: EnvironmentKey {
     static let defaultValue = false
 }
 
 extension EnvironmentValues {
+    var sourceBadgeLayout: SourceBadgeLayout? {
+        get { self[SourceBadgeLayoutKey.self] }
+        set { self[SourceBadgeLayoutKey.self] = newValue }
+    }
+    var isPlayerSourceCard: Bool {
+        get { self[PlayerSourceCardKey.self] }
+        set { self[PlayerSourceCardKey.self] = newValue }
+    }
     var sourceBadgeHighlighted: Bool {
         get { self[SourceBadgeHighlightedKey.self] }
         set { self[SourceBadgeHighlightedKey.self] = newValue }
@@ -177,6 +194,7 @@ struct SourceBadgePlate: View {
     @Environment(\.displayScale) private var scale
     @Environment(\.isFocused) private var focused
     @Environment(\.sourceBadgeHighlighted) private var highlighted
+    @Environment(\.isPlayerSourceCard) private var playerCard
     #if os(tvOS)
     private let bh: CGFloat = 30, bf: CGFloat = 15
     #else
@@ -230,7 +248,8 @@ struct SourceBadgePlate: View {
         // Paint the plate against which this ink was validated, including the cached accent mix.
         .background(SourceBadgeColours.colour(look.plate))
         #else
-        .background(cached ? edge.opacity(look.opacity) : SourceBadgeColours.colour(look.plate))
+        // The player card has a different tint from the detail surface used to compute cached ink.
+        .background(cached && !playerCard ? edge.opacity(look.opacity) : SourceBadgeColours.colour(look.plate))
         #endif
         .overlay(alignment: .leading) {
             if warning { SourceWarningStripes(font: bf).fill(edge).frame(width: bf * 0.48).clipped() }
@@ -279,9 +298,37 @@ struct SourceBadgePlate: View {
     }
 }
 
+/// A custom row already presents the admitted facts. Do not print them a second
+/// time below it in a different order, or suppress a remembered release with them.
+struct SourceBadgeStandardDetail: ViewModifier {
+    var duplicate = true
+    var release: String?
+    @Environment(\.sourceBadgeLayout) private var layout
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if layout == nil || !duplicate { content }
+        else if let release { SourceRowBadge(text: release.uppercased(), spoken: release) }
+    }
+}
+
+struct SourceBadgeItem: View {
+    let badge: SourceBadge
+    let palette: SourceBadgeColours?
+
+    var body: some View {
+        if let palette {
+            SourceBadgePlate(badge: badge, palette: palette)
+        } else if badge.spec.category == "cached" {
+            SourceRowBadge(text: "⚡ CACHED", style: .status, spoken: badge.spoken)
+        } else {
+            SourceRowBadge(text: badge.label, style: badge.spec.category == "quality" ? .quality : .neutral, spoken: badge.spoken)
+        }
+    }
+}
+
 struct SourceBadgeLines: View {
     let row: SourceBadgeRow
-    let palette: SourceBadgeColours
+    let palette: SourceBadgeColours?
     let pinned: Bool
     var lastPlayed = false
 
@@ -323,8 +370,10 @@ struct SourceBadgeLines: View {
     private func pieces(_ pieces: [SourceBadgeRow.Piece], facts: Bool) -> some View {
         ForEach(pieces.indices, id: \.self) { index in
             switch pieces[index] {
-            case .badge(let badge): SourceBadgePlate(badge: badge, palette: palette)
-            case .addon(let name): SourceRowBadge(text: name.uppercased()).lineLimit(1)
+            case .badge(let badge): SourceBadgeItem(badge: badge, palette: palette)
+            case .addon(let name):
+                let label = name.addonDisplayText
+                SourceRowBadge(text: label.uppercased(), spoken: label).lineLimit(1)
             case .release(let release): SourceRowBadge(text: release.uppercased(), spoken: release)
             case .torrent: SourceRowBadge(text: "TORRENT")
             case .keep(let text):

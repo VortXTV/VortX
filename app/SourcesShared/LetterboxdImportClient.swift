@@ -124,6 +124,7 @@ enum ListImport {
     static func importList(from urlString: String) async -> Result<ImportedListCatalog, ImportedListError> {
         guard let detected = detect(urlString) else { return .failure(.unsupportedURL) }
 
+        let client = await AddonClient.forTitleSearch()
         let raw: RawList
         switch detected.provider {
         case .mdblist:
@@ -136,7 +137,7 @@ enum ListImport {
         }
 
         guard !raw.entries.isEmpty else { return .failure(.empty) }
-        let items = await resolve(Array(raw.entries.prefix(maxItems)))
+        let items = await resolve(Array(raw.entries.prefix(maxItems)), client: client)
         guard !items.isEmpty else { return .failure(.empty) }
 
         let title = (raw.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
@@ -157,8 +158,9 @@ enum ListImport {
 
     /// Resolve raw entries to engine-safe items, in list order, de-duplicated by id. Bounded concurrency so a
     /// large Letterboxd list does not open 150 sockets at once.
-    static func resolve(_ entries: [RawListEntry]) async -> [ImportedListItem] {
-        let resolved = await boundedMap(entries, concurrency: 6) { await resolveOne($0) }
+    /// Callers capture the viewer's title-search permission before any provider request.
+    static func resolve(_ entries: [RawListEntry], client: AddonClient) async -> [ImportedListItem] {
+        let resolved = await boundedMap(entries, concurrency: 6) { await resolveOne($0, client: client) }
         var seen = Set<String>()
         var out: [ImportedListItem] = []
         for item in resolved.compactMap({ $0 }) where seen.insert(item.id).inserted {
@@ -171,7 +173,7 @@ enum ListImport {
     /// converted to IMDb through the keyless edge (`CommunityTrickplay.resolveIMDbID`, cached), then a
     /// Cinemeta title search. Every branch yields a `tt…` id where possible so the poster is the deterministic
     /// metahub image and the card taps through the engine. Returns nil when nothing resolves (item dropped).
-    static func resolveOne(_ entry: RawListEntry) async -> ImportedListItem? {
+    private static func resolveOne(_ entry: RawListEntry, client: AddonClient) async -> ImportedListItem? {
         let type = entry.typeHint ?? (entry.tmdbType == "tv" ? "series" : "movie")
 
         if let tt = normalizedTT(entry.imdbID) {
@@ -181,7 +183,7 @@ enum ListImport {
            let tt = await CommunityTrickplay.resolveIMDbID(rawId: "tmdb:\(tmdb)", seriesHint: type == "series") {
             return ImportedListItem(id: tt, type: type, name: entry.title ?? tt, poster: metahubPoster(tt))
         }
-        if let title = entry.title, !title.isEmpty, let hit = await searchCinemeta(title: title, type: type) {
+        if let title = entry.title, !title.isEmpty, let hit = await searchCinemeta(title: title, type: type, client: client) {
             let poster = hit.poster ?? (hit.id.hasPrefix("tt") ? metahubPoster(hit.id) : nil)
             return ImportedListItem(id: hit.id, type: hit.type, name: hit.name, poster: poster)
         }
@@ -190,8 +192,8 @@ enum ListImport {
 
     /// Best Cinemeta search hit for a title: an exact case-insensitive name match when present, else the
     /// first (Cinemeta ranks by relevance). Fail-soft to nil.
-    private static func searchCinemeta(title: String, type: String) async -> MetaPreview? {
-        guard let hits = try? await AddonClient().search(type: type, query: title), !hits.isEmpty else { return nil }
+    private static func searchCinemeta(title: String, type: String, client: AddonClient) async -> MetaPreview? {
+        guard let hits = try? await client.search(type: type, query: title), !hits.isEmpty else { return nil }
         let exact = hits.first { $0.name.compare(title, options: .caseInsensitive) == .orderedSame }
         return exact ?? hits.first
     }

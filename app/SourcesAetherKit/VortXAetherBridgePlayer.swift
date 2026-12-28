@@ -19,6 +19,7 @@ private enum AetherSeekScope {
 public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     private let player: VortXAetherPlayer
     private var loadTask: Task<Void, Never>?
+    private var scrubTask: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
     private var subtitleGeneration: UInt64 = 0
     private var loadGeneration = 0
@@ -41,6 +42,27 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
 
     public static func makePlayer() throws -> VortXAetherBridging {
         VortXAetherBridgePlayer(player: try VortXAetherPlayer())
+    }
+
+    public static func installedPlaybackFeatures() -> [String] { VortXAetherPlayer.builtFeatures }
+
+    public func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
+                                  completion: @escaping (VortXAetherBridgeImage) -> Void) {
+        scrubTask?.cancel()
+        guard player.scrubEnabled, acceptsCallbacks, current() else { return }
+        let generation = loadGeneration
+        scrubTask = Task { @MainActor [weak self] in
+            // Coalesce rapid scrubbing and let the existing thumbnail cache answer first.
+            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+            guard let self, generation == loadGeneration, acceptsCallbacks, current(),
+                  let image = await player.scrubImage(at: seconds), !Task.isCancelled,
+                  generation == loadGeneration, acceptsCallbacks, current() else { return }
+            #if os(macOS)
+            completion(NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)))
+            #else
+            completion(UIImage(cgImage: image))
+            #endif
+        }
     }
 
     private init(player: VortXAetherPlayer) {
@@ -175,6 +197,8 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     /// Retires the physical session synchronously, including one whose load already
     /// completed. No callback may cross the gap before a replacement load enters.
     public func cancelLoad() {
+        scrubTask?.cancel()
+        scrubTask = nil
         nextLoadAdmission = nil
         nextAudioDelay = nil
         cancelSubtitlePreparation()
@@ -335,6 +359,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     public var videoFrameRate: NSNumber? { acceptsCallbacks ? (player.videoFrameRate.map { NSNumber(value: $0) }) : nil }
     public var videoDynamicRange: String { acceptsCallbacks ? (player.videoDynamicRange) : "unknown" }
     public var mediaChapters: [[String: Any]] { acceptsCallbacks ? (player.mediaChapters) : [] }
+    public var playbackReadings: [String: Any] { acceptsCallbacks ? player.playbackReadings : [:] }
     public var videoFormat: String { acceptsCallbacks ? (player.videoFormat) : "unknown" }
     public var sourceVideoFormat: String { acceptsCallbacks ? (player.sourceVideoFormat) : "unknown" }
     public var sourceDolbyVisionProfile: NSNumber? { acceptsCallbacks ? (player.sourceDolbyVisionProfile.map { NSNumber(value: $0) }) : nil }

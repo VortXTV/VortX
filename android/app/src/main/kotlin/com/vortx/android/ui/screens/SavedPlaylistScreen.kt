@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -32,26 +33,34 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.R
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.player.queue.PlaybackQueueState
 import com.vortx.android.player.queue.PlaybackQueueStore
+import com.vortx.android.playlists.PlaylistEntryAction
 import com.vortx.android.playlists.SavedPlaylistCatalog
 import com.vortx.android.playlists.SavedPlaylistDetail
 import com.vortx.android.playlists.SavedPlaylistDraftCatalog
 import com.vortx.android.playlists.SavedPlaylistDraftHandle
 import com.vortx.android.playlists.SavedPlaylistDraftSummary
 import com.vortx.android.playlists.SavedPlaylistDraftView
+import com.vortx.android.playlists.SavedPlaylistEntryView
 import com.vortx.android.playlists.SavedPlaylistHandle
 import com.vortx.android.playlists.SavedPlaylistImportResult
 import com.vortx.android.playlists.SavedPlaylistStatus
 import com.vortx.android.playlists.SavedPlaylistStore
 import com.vortx.android.playlists.SavedPlaylistSummary
 import com.vortx.android.playlists.SavedPlaylistWriteResult
+import com.vortx.android.playlists.edited
+import com.vortx.android.ui.episodes.episodeBookChanges
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
@@ -60,13 +69,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Owner-bound profile playlist library. Gateway-backed projections are always queried off the UI thread. */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun SavedPlaylistScreen(
     store: SavedPlaylistStore,
     queue: PlaybackQueueStore,
     owner: ContinueWatchingOwner,
     ownerIsCurrent: Boolean,
+    visibleQueue: PlaybackQueueState?,
+    policyEpoch: Long,
     onOpenQueue: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -74,16 +85,24 @@ internal fun SavedPlaylistScreen(
     val ownerCurrentState by rememberUpdatedState(ownerIsCurrent)
     val changes by store.changes.collectAsStateWithLifecycle()
     val queueState by queue.state.collectAsStateWithLifecycle()
-    val queueReady = queueState.ready && queueState.owner == owner
+    val episodeRevision by episodeBookChanges.collectAsStateWithLifecycle()
+    val queueReady = ownerIsCurrent && queueState.ready && queueState.owner == owner
     val localOrder = queueReady && queueState.order.active
+    val canSaveQueue = queueReady && !localOrder && visibleQueue?.let {
+        it.ready && it.owner == owner && it.revision == queueState.revision &&
+            it.order.epoch == queueState.order.epoch && it.entries == queueState.entries
+    } == true
+    val nextAdded = stringResource(R.string.playlist_next_added)
+    val entryUnavailable = stringResource(R.string.playlist_entry_unavailable)
+    var saving by remember(owner, store) { mutableStateOf(false) }
     var adding by remember(owner, store) { mutableStateOf(false) }
     var catalog by remember(owner, store) { mutableStateOf<SavedPlaylistCatalog?>(null) }
     var drafts by remember(owner, store) { mutableStateOf<SavedPlaylistDraftCatalog?>(null) }
     var loadError by remember(owner, store) { mutableStateOf<String?>(null) }
     var selectedHandle by remember(owner, store) { mutableStateOf<SavedPlaylistHandle?>(null) }
-    var selectedDetail by remember(owner, store) { mutableStateOf<SavedPlaylistDetail?>(null) }
+    var selectedDetail by remember(owner, store, policyEpoch, episodeRevision) { mutableStateOf<SavedPlaylistDetail?>(null) }
     var selectedDraftHandle by remember(owner, store) { mutableStateOf<SavedPlaylistDraftHandle?>(null) }
-    var selectedDraft by remember(owner, store) { mutableStateOf<SavedPlaylistDraftView?>(null) }
+    var selectedDraft by remember(owner, store, policyEpoch, episodeRevision) { mutableStateOf<SavedPlaylistDraftView?>(null) }
     var draftViewGeneration by remember(owner, store) { mutableStateOf(0L) }
     var newName by remember(owner, store) { mutableStateOf("") }
     var editedName by remember(owner, store) { mutableStateOf("") }
@@ -92,7 +111,9 @@ internal fun SavedPlaylistScreen(
     var statusMessage by remember(owner, store) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(store, owner) { store.requestReload() }
-    LaunchedEffect(store, owner, changes, selectedHandle, selectedDraftHandle) {
+    var preview by remember(owner, store, selectedDetail?.handle) { mutableStateOf<List<SavedPlaylistEntryView>?>(null) }
+    LaunchedEffect(store, owner, ownerIsCurrent, changes, policyEpoch, episodeRevision, selectedHandle, selectedDraftHandle) {
+        if (!ownerIsCurrent) return@LaunchedEffect
         val snapshot = withContext(Dispatchers.IO) {
             Triple(store.catalog(owner), store.drafts(owner), store.loadError(owner))
         }
@@ -127,10 +148,29 @@ internal fun SavedPlaylistScreen(
         SavedPlaylistWriteResult.Superseded -> "The profile changed before the edit completed. Reopen Saved playlists to continue."
     }
 
+    fun backFromDetail() {
+        draftViewGeneration = Math.incrementExact(draftViewGeneration)
+        selectedHandle = null
+        selectedDetail = null
+        selectedDraftHandle = null
+        selectedDraft = null
+    }
+
     fun commit(intent: SavedPlaylistStore.WriteIntent) {
+        if (saving || adding || !ownerCurrentState) return
+        val target = selectedHandle
+        saving = true
         scope.launch {
-            val result = store.commit(intent)
-            if (ownerCurrentState) statusMessage = writeResultText(result)
+            try {
+                val result = store.commit(intent)
+                if (ownerCurrentState && target == selectedHandle) {
+                    statusMessage = writeResultText(result)
+                    if (target != null && result !is SavedPlaylistWriteResult.Superseded) backFromDetail()
+                    else if (result is SavedPlaylistWriteResult.Superseded) preview = null
+                }
+            } finally {
+                saving = false
+            }
         }
     }
 
@@ -139,9 +179,10 @@ internal fun SavedPlaylistScreen(
         if (intent == null) statusMessage = failureMessage else commit(intent)
     }
 
-    fun importToQueue(handle: SavedPlaylistHandle) {
-        if (!ownerCurrentState || adding) return
-        val intent = store.captureImport(owner, handle)
+    fun importToQueue(handle: SavedPlaylistHandle, nextID: String? = null) {
+        if (!ownerCurrentState || adding || saving || selectedHandle != handle || preview != null) return
+        val intent = if (nextID == null) store.captureImport(owner, handle)
+            else store.capturePlayNext(owner, handle, nextID)
         if (intent == null) {
             statusMessage = "This playlist cannot be added to the current queue. Nothing changed."
             return
@@ -150,8 +191,9 @@ internal fun SavedPlaylistScreen(
         scope.launch {
             try {
                 val result = store.importIntoQueue(intent)
-                if (ownerCurrentState) statusMessage = when (result) {
-                    SavedPlaylistImportResult.LOCAL_QUEUE_WRITE_ADMITTED -> "Added to your playback queue. Playback did not start."
+                if (ownerCurrentState && selectedHandle == handle) statusMessage = when (result) {
+                    SavedPlaylistImportResult.LOCAL_QUEUE_WRITE_ADMITTED -> if (nextID != null) nextAdded
+                        else "Added to your playback queue. Playback did not start."
                     SavedPlaylistImportResult.REJECTED -> "The queue could not accept every title. Nothing was added."
                     SavedPlaylistImportResult.SUPERSEDED -> "The profile or queue changed. Nothing was added."
                 }
@@ -161,18 +203,11 @@ internal fun SavedPlaylistScreen(
         }
     }
 
-    fun backFromDetail() {
-        draftViewGeneration = Math.incrementExact(draftViewGeneration)
-        selectedHandle = null
-        selectedDetail = null
-        selectedDraftHandle = null
-        selectedDraft = null
-    }
-
     BackHandler(enabled = true) {
         when {
             deleteConfirmationTarget != null -> deleteConfirmationTarget = null
             replaceConfirmationTarget != null -> replaceConfirmationTarget = null
+            preview != null -> preview = null
             selectedHandle != null || selectedDraftHandle != null -> backFromDetail()
             else -> onBack()
         }
@@ -193,14 +228,34 @@ internal fun SavedPlaylistScreen(
                 },
                 navigationIcon = {
                     IconButton(onClick = {
-                        if (selectedHandle != null || selectedDraftHandle != null) backFromDetail() else onBack()
+                        if (preview != null) preview = null
+                        else if (selectedHandle != null || selectedDraftHandle != null) backFromDetail() else onBack()
                     }) { NavigationBackIcon(contentDescription = "Back") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
             )
         },
         bottomBar = {
-            if (ownerIsCurrent) {
+            if (ownerIsCurrent && preview != null) {
+                val rows = requireNotNull(preview)
+                val detail = selectedDetail as? SavedPlaylistDetail.Supported
+                Column(Modifier.fillMaxWidth().padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm)) {
+                    Text(stringResource(if (rows.isEmpty()) R.string.playlist_clear_hint else R.string.playlist_save_hint),
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                        GlassButton(enabled = !saving && detail != null, onClick = {
+                            if (detail != null && selectedHandle == detail.handle && preview === rows) {
+                                val intent = store.captureEntryOrder(owner, detail.handle, rows.map { it.entryID })
+                                if (intent == null) preview = null
+                                commitCaptured(intent, entryUnavailable)
+                            }
+                        }) { Text(stringResource(R.string.playlist_save_edits)) }
+                        TextButton(enabled = !saving, onClick = { preview = null }) {
+                            Text(stringResource(R.string.playlist_cancel_edits))
+                        }
+                    }
+                }
+            } else if (ownerIsCurrent) {
                 statusMessage?.let { message ->
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(
@@ -236,9 +291,19 @@ internal fun SavedPlaylistScreen(
                 onReplace = { replaceConfirmationTarget = detail },
                 onDelete = { deleteConfirmationTarget = detail },
                 onImport = { importToQueue(detail.handle) },
+                onPlayNext = { id -> importToQueue(detail.handle, id) },
+                preview = preview,
+                onEdit = { id, action ->
+                    if (ownerCurrentState && selectedHandle == detail.handle && !adding && !saving) {
+                        statusMessage = null
+                        preview = (preview ?: detail.entries).edited(id, action).takeUnless { it == detail.entries }
+                    }
+                },
                 onOpenQueue = onOpenQueue,
                 localOrder = localOrder,
-                queueReady = queueReady && !adding,
+                busy = adding || saving,
+                canReplace = canSaveQueue,
+                queueReady = queueReady && !adding && !saving,
             )
             detail is SavedPlaylistDetail.ReadOnlyFuture -> Column(
                 Modifier.fillMaxSize().padding(padding).padding(VortXTheme.spacing.edge),
@@ -295,15 +360,15 @@ internal fun SavedPlaylistScreen(
                 scaffoldPadding = padding,
                 newName = newName,
                 onNameChange = { newName = it },
-                queueReady = queueReady && !adding && !localOrder,
+                queueReady = canSaveQueue && !adding && !saving,
                 localOrder = localOrder,
                 onOpenQueue = onOpenQueue,
-                queueCount = queueState.savedEntries.size.takeIf { queueState.owner == owner },
+                queueCount = visibleQueue?.entries?.size?.takeIf { canSaveQueue },
                 loadError = loadError,
                 statusText = ::statusText,
                 onRefresh = { store.requestReload() },
                 onSaveQueue = {
-                    if (ownerCurrentState) {
+                    if (ownerCurrentState && canSaveQueue && queue.state.value === queueState) {
                         commitCaptured(store.captureCreateFromQueue(owner, renderedCatalog.creationHandle, newName),
                             "The queue could not be saved as a playlist. Nothing changed.")
                     }
@@ -356,17 +421,17 @@ internal fun SavedPlaylistScreen(
     }
     replaceConfirmationTarget?.let { target ->
         val renderedQueue = queueState
-        val count = renderedQueue.savedEntries.size
+        val count = visibleQueue?.entries?.size ?: 0
         AlertDialog(
             onDismissRequest = { replaceConfirmationTarget = null },
             title = { Text("Replace playlist from queue?") },
             text = { Text(when {
-                !queueReady || localOrder -> "The queue has changed. Review it before replacing this playlist."
+                !canSaveQueue -> "The queue has changed. Review it before replacing this playlist."
                 count == 0 -> "The queue is empty. Replacing will clear every title from this playlist."
                 else -> "This will replace the playlist with $count upcoming titles in queue order."
             }) },
             confirmButton = {
-                TextButton(enabled = queueReady && !localOrder && !adding, onClick = {
+                TextButton(enabled = canSaveQueue && !adding && !saving, onClick = {
                     replaceConfirmationTarget = null
                     if (!ownerCurrentState || queue.state.value !== renderedQueue) return@TextButton
                     commitCaptured(store.captureReplaceFromQueue(owner, target.handle), "The queue could not replace this playlist. Nothing changed.")
@@ -457,8 +522,13 @@ private fun SupportedPlaylistDetail(
     onReplace: () -> Unit,
     onDelete: () -> Unit,
     onImport: () -> Unit,
+    onPlayNext: (String) -> Unit,
+    preview: List<SavedPlaylistEntryView>?,
+    onEdit: (String, PlaylistEntryAction) -> Unit,
     onOpenQueue: () -> Unit,
     localOrder: Boolean,
+    busy: Boolean,
+    canReplace: Boolean,
     queueReady: Boolean,
 ) {
     LazyColumn(
@@ -468,31 +538,46 @@ private fun SupportedPlaylistDetail(
     ) {
         item {
             Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                Text("${detail.entries.size} titles · ${statusText(detail.status)}", color = VortXTheme.colors.textSecondary)
-                OutlinedTextField(value = editedName, onValueChange = onNameChange,
+                Text("${(preview ?: detail.entries).size} titles · ${statusText(detail.status)}", color = VortXTheme.colors.textSecondary)
+                OutlinedTextField(value = editedName, onValueChange = onNameChange, enabled = preview == null && !busy,
                     label = { Text("Playlist name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                     verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                 ) {
-                    GlassButton(onClick = onRename, enabled = editedName.isNotBlank() && editedName != detail.name) { Text("Save name") }
-                    TextButton(onClick = onReplace, enabled = queueReady && !localOrder) { Text("Replace from queue") }
-                    TextButton(onClick = onDelete) { Text("Delete") }
+                    GlassButton(onClick = onRename, enabled = !busy && preview == null && editedName.isNotBlank() && editedName != detail.name) { Text("Save name") }
+                    TextButton(onClick = onReplace, enabled = !busy && preview == null && canReplace) { Text("Replace from queue") }
+                    TextButton(onClick = onDelete, enabled = !busy && preview == null) { Text("Delete") }
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                    GlassButton(onClick = onImport, enabled = queueReady) { Text("Add all to queue") }
-                    TextButton(onClick = onOpenQueue, enabled = queueReady) { Text("Open queue") }
+                    GlassButton(onClick = onImport, enabled = queueReady && preview == null && detail.entries.isNotEmpty()) { Text("Add all to queue") }
+                    TextButton(onClick = onOpenQueue, enabled = queueReady && preview == null) { Text("Open queue") }
                 }
                 Text("Open the queue to shuffle, repeat or choose Play. Adding titles does not start playback.",
                     color = VortXTheme.colors.textSecondary)
                 if (localOrder) Text("Turn off shuffle and repeat to replace this playlist with the remaining queue.")
             }
         }
-        items(detail.entries, key = { it.entryID }) { entry ->
+        val rows = preview ?: detail.entries
+        itemsIndexed(rows, key = { _, entry -> entry.entryID }) { index, entry ->
+            val rowTitle = "${index + 1}. ${entry.title}"
+            val label = listOfNotNull(rowTitle, entry.episodeLabel).joinToString(" · ")
             Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
-                Text(entry.title, style = VortXTheme.type.body)
+                Text(rowTitle, style = VortXTheme.type.cardTitle, modifier = Modifier.semantics { heading() })
                 entry.episodeLabel?.let { Text(it, color = VortXTheme.colors.textSecondary) }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+                    @Composable
+                    fun action(text: Int, enabled: Boolean, click: () -> Unit) {
+                        val title = stringResource(text)
+                        TextButton(onClick = click, enabled = enabled,
+                            modifier = Modifier.semantics { contentDescription = "$title · $label" }) { Text(title) }
+                    }
+                    action(R.string.playlist_play_next, queueReady && preview == null) { onPlayNext(entry.entryID) }
+                    action(R.string.playlist_move_up, !busy && index > 0) { onEdit(entry.entryID, PlaylistEntryAction.UP) }
+                    action(R.string.playlist_move_down, !busy && index < rows.lastIndex) { onEdit(entry.entryID, PlaylistEntryAction.DOWN) }
+                    action(R.string.playlist_remove, !busy) { onEdit(entry.entryID, PlaylistEntryAction.REMOVE) }
+                }
             }
         }
     }

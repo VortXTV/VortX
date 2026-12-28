@@ -45,6 +45,9 @@ use std::os::unix::fs::PermissionsExt;
 
 use crate::child_supervisor::SupervisedChild;
 
+pub(crate) mod replay;
+pub(crate) mod sound;
+
 /// The latest resume position accepted from the web client (one week), so a malformed value cannot
 /// reach mpv's command line.
 const MAX_START_SECONDS: f64 = 7.0 * 24.0 * 60.0 * 60.0;
@@ -97,9 +100,11 @@ pub enum PlayerState {
 struct Player {
     supervisor: Arc<Mutex<Option<SupervisedChild>>>,
     generation: u64,
+    embedded: bool,
     // A single IPC sample spans multiple property reads. A seek on this same file invalidates it.
     seek_revision: u64,
     seeks_pending: usize,
+    replay: Arc<replay::State>,
     ipc_path: PathBuf,
     /// Owns and removes the securely-created Unix IPC directory. Windows named pipes have no
     /// filesystem directory, so this remains None there.
@@ -224,6 +229,156 @@ pub fn status() -> PlayerState {
         .unwrap_or(PlayerState::Failed {
             reason: "status lock poisoned".to_owned(),
         })
+}
+
+/// Zero denotes the in-page video. A separate player window must never pin the shell.
+pub(crate) fn owns_window(generation: u64) -> bool {
+    PLAYER.lock().is_ok_and(|guard| match guard.as_ref() {
+        None => generation == 0 && !matches!(status(), PlayerState::Playing),
+        Some(player) => {
+            player.embedded
+                && player.generation == generation
+                && matches!(status(), PlayerState::Playing)
+        }
+    })
+}
+
+/// Read one fixed set of properties over a short-lived connection. A caller can
+/// name its session, never a property, transport address or command. In particular
+/// the device name, file path, user metadata and mpv replies stay in this process.
+pub(crate) fn details_for(session: &str, meters: bool) -> Option<Value> {
+    let owner = || {
+        let guard = PLAYER.lock().ok()?;
+        let current = guard.as_ref()?;
+        (current.generation.to_string() == session && current.seeks_pending == 0)
+            .then(|| (current.seek_revision, current.ipc_path.clone()))
+    };
+    let captured = owner()?;
+    let deadline = Instant::now() + Duration::from_millis(700);
+    let mut stream = try_connect(&captured.1).ok()?;
+    configure_ipc_deadline_mode(&stream).ok()?;
+    let mut details = json!({});
+    let mut position = None;
+    let live = [
+        "time-pos",
+        "demuxer-cache-state",
+        "cache-speed",
+        "estimated-vf-fps",
+        "mistimed-frame-count",
+        "vo-delayed-frame-count",
+        "avsync",
+    ];
+    for (id, key) in [
+        "file-format",
+        "video-format",
+        "video-params",
+        "video-out-params",
+        "hwdec-current",
+        "container-fps",
+        "current-vo",
+        "display-fps",
+        "audio-codec-name",
+        "audio-params",
+        "current-ao",
+        "audio-out-params",
+        "video-bitrate",
+        "audio-bitrate",
+        "frame-drop-count",
+        "decoder-frame-drop-count",
+        "demuxer-cache-duration",
+    ]
+    .into_iter()
+    .chain(live.into_iter().filter(|_| meters))
+    .chain(["seeking"])
+    .enumerate()
+    {
+        let request = json!({"command":["get_property", key], "request_id":id});
+        write_ipc_request(&mut stream, format!("{request}\n").as_bytes(), deadline).ok()?;
+        let (reply, _) = read_reply(&mut stream, deadline).ok()?;
+        if reply["request_id"] != id {
+            return None;
+        }
+        let data = &reply["data"];
+        if key == "seeking" {
+            if reply["error"] != "success" || data != false {
+                return None;
+            }
+        } else if reply["error"] == "success" {
+            match key {
+                "time-pos" => position = data.as_f64(),
+                "demuxer-cache-state" => details[key] = cache_sample(data, position),
+                _ => {
+                    if let Some(value) = playback_property(key, data) {
+                        details[key] = value;
+                    }
+                }
+            }
+        }
+    }
+    (owner()? == captured).then_some(details)
+}
+
+// Only the range containing the active position can describe the current buffer.
+// Keep the position, other ranges and any future cache fields inside this process.
+fn cache_sample(data: &Value, position: Option<f64>) -> Value {
+    let mut sample = json!({});
+    for key in ["raw-input-rate", "fw-bytes"] {
+        if let Some(value) = data[key].as_u64().filter(|&v| v <= (1 << 53) - 1) {
+            sample[key] = json!(value);
+        }
+    }
+    if let (Some(time), Some(ranges)) = (position, data["seekable-ranges"].as_array()) {
+        for range in ranges {
+            if let (Some(start), Some(end)) = (range["start"].as_f64(), range["end"].as_f64()) {
+                if 0.0 <= start && start <= time && time <= end && end <= MAX_START_SECONDS {
+                    sample["start"] = range["start"].clone();
+                    sample["end"] = range["end"].clone();
+                    break;
+                }
+            }
+        }
+    }
+    sample
+}
+
+/// All text comes from an allowlist, including the few subfields we expose
+/// from nested properties. Never forward an opaque object from the IPC peer.
+fn playback_property(key: &str, data: &Value) -> Option<Value> {
+    let fields: &[&str] = match key {
+        "video-params" | "video-out-params" => &["w", "h", "gamma", "primaries"],
+        "audio-params" | "audio-out-params" => {
+            &["channel-count", "samplerate", "format", "channels"]
+        }
+        _ => &[],
+    };
+    if !fields.is_empty() {
+        let mut result = json!({});
+        for field in fields {
+            if let Some(value) = playback_property(field, &data[*field]) {
+                result[*field] = value;
+            }
+        }
+        return Some(result);
+    }
+    let allowed = match key {
+        "avsync" => return (data.as_f64()?.abs() <= 60.0).then(|| data.clone()),
+        "file-format" => "matroska matroska,webm mkv webm mov,mp4,m4a,3gp,3g2,mj2 mov mp4 mpegts mpeg avi ogg flac mp3",
+        "video-format" => "av1 h264 hevc h265 vp8 vp9 mpeg1video mpeg2video mpeg4 vc1 prores theora",
+        "gamma" => "bt.1886 bt.709 srgb gamma2.2 gamma2.4 pq hlg st2084 smpte2084",
+        "primaries" => "bt.709 bt.2020 bt.601-525 bt.601-625 display-p3 dci-p3",
+        "hwdec-current" => "no videotoolbox videotoolbox-copy vaapi vaapi-copy vdpau vdpau-copy nvdec nvdec-copy cuda cuda-copy d3d11va d3d11va-copy dxva2 dxva2-copy vulkan vulkan-copy drm drm-copy",
+        "current-vo" => "gpu gpu-next libmpv opengl vulkan drm x11 wayland dmabuf-wayland xv direct3d null",
+        "audio-codec-name" => "aac aac_latm ac3 eac3 truehd dts flac opus mp3 mp2 vorbis alac pcm_s16le pcm_s24le pcm_s32le pcm_f32le",
+        "current-ao" => "coreaudio coreaudio_exclusive avfoundation audiounit alsa pipewire pulse jack wasapi sdl openal oss null",
+        "format" => "u8 u8p s16 s16p s32 s32p s64 s64p float floatp double doublep spdif-ac3 spdif-eac3 spdif-dts spdif-dts-hd spdif-truehd",
+        "channels" => "mono stereo 2.1 3.0 4.0 4.1 5.0 5.0(side) 5.1 5.1(side) 6.1 7.1 7.1(wide)",
+        _ => return (data.as_f64()? >= 0.0).then(|| data.clone()),
+    };
+    let token = data.as_str()?;
+    allowed
+        .split_ascii_whitespace()
+        .any(|v| v == token)
+        .then(|| data.clone())
 }
 
 /// The platform-tagged mpv path under `resources/` (mirrors server.rs's `node_binary_name()` and the
@@ -381,9 +536,10 @@ pub fn play(
     wid: Option<isize>,
     server_authority: Option<&str>,
     start: Option<f64>,
+    policy: sound::Policy,
 ) -> Result<u64, String> {
     run_lifecycle(&PLAYER_LIFECYCLE, || {
-        play_locked(resource_dir, url, wid, server_authority, start)
+        play_locked(resource_dir, url, wid, server_authority, start, policy)
     })
 }
 
@@ -393,6 +549,7 @@ fn play_locked(
     wid: Option<isize>,
     server_authority: Option<&str>,
     start: Option<f64>,
+    policy: sound::Policy,
 ) -> Result<u64, String> {
     // A new play request always owns the single-player slot, even when policy rejects the new URL.
     // This prevents a prior native child continuing behind a webview fallback.
@@ -409,7 +566,7 @@ fn play_locked(
         }
     }
 
-    play_native(resource_dir, url, wid, server_authority, start)
+    play_native(resource_dir, url, wid, server_authority, start, policy)
 }
 
 #[cfg(target_os = "windows")]
@@ -419,6 +576,7 @@ fn play_native(
     _wid: Option<isize>,
     _server_authority: Option<&str>,
     _start: Option<f64>,
+    _policy: sound::Policy,
 ) -> Result<u64, String> {
     Err("secure native playback on Windows requires bounded named-pipe IPC support".to_owned())
 }
@@ -430,6 +588,7 @@ fn play_native(
     wid: Option<isize>,
     server_authority: Option<&str>,
     start: Option<f64>,
+    policy: sound::Policy,
 ) -> Result<u64, String> {
     let loopback =
         server_authority.is_some_and(|authority| is_loopback_torrent_url(url, authority));
@@ -461,7 +620,7 @@ fn play_native(
             reason: reason.clone(),
         });
     })?;
-    let supervisor = spawn_mpv(&mpv_bin, &ipc_path, wid, start).map_err(|e| {
+    let supervisor = spawn_mpv(&mpv_bin, &ipc_path, wid, start, policy).map_err(|e| {
         let reason = format!("failed to launch mpv: {e}");
         set_state(PlayerState::Failed {
             reason: reason.clone(),
@@ -476,8 +635,10 @@ fn play_native(
         Player {
             supervisor: Arc::clone(&supervisor),
             generation,
+            embedded: wid.is_some(),
             seek_revision: 0,
             seeks_pending: 0,
+            replay: Arc::new(replay::State::with_sound(policy)),
             ipc_path: ipc_path.clone(),
             _ipc_directory: ipc_directory,
         },
@@ -559,8 +720,11 @@ fn spawn_mpv(
     ipc_path: &Path,
     wid: Option<isize>,
     start: Option<f64>,
+    policy: sound::Policy,
 ) -> std::io::Result<SupervisedChild> {
-    let mut cmd = SupervisedChild::command(mpv_bin, &mpv_args(ipc_path, wid, start))?;
+    let mut args = mpv_args(ipc_path, wid, start);
+    args.extend(policy.args());
+    let mut cmd = SupervisedChild::command(mpv_bin, &args)?;
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
     SupervisedChild::spawn(cmd)
@@ -610,21 +774,6 @@ fn wait_for_ipc(ipc_path: &Path) -> Result<(), String> {
     }
 }
 
-/// Send one app-owned command to the running player. Kept private so Tauri cannot expose arbitrary
-/// mpv option/config/script mutation to the webview.
-fn command(value: &Value) -> Result<Value, String> {
-    let ipc_path = {
-        let guard = PLAYER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.as_ref() {
-            Some(p) => p.ipc_path.clone(),
-            None => return Err("no player is running".to_owned()),
-        }
-    };
-    send_ipc(&ipc_path, value)
-}
-
 /// Pause or resume the active player through a fixed command shape.
 pub fn set_paused(paused: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
@@ -634,7 +783,7 @@ pub fn set_paused(paused: bool) -> Result<(), String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        command(&json!({ "command": ["set_property", "pause", paused] })).map(|_| ())
+        replay::set_paused(paused)
     }
 }
 
@@ -652,24 +801,7 @@ pub fn seek_relative(seconds: f64) -> Result<(), String> {
         if !seconds.is_finite() || seconds.abs() > MAX_RELATIVE_SEEK_SECONDS {
             return Err("relative seek must be finite and within 24 hours".to_owned());
         }
-        // Keep the command bound to this generation, without holding the player lock across IPC.
-        let (generation, path) = {
-            let mut guard = PLAYER
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let player = guard.as_mut().ok_or("no player is running")?;
-            player.seek_revision = player.seek_revision.wrapping_add(1);
-            player.seeks_pending += 1;
-            (player.generation, player.ipc_path.clone())
-        };
-        let result = send_ipc(&path, &json!({ "command": ["seek", seconds, "relative"] }));
-        let mut guard = PLAYER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(player) = guard.as_mut().filter(|p| p.generation == generation) {
-            player.seeks_pending -= 1;
-        }
-        result.map(|_| ())
+        replay::seek_relative(seconds)
     }
 }
 
@@ -680,6 +812,10 @@ pub fn stop() {
 }
 
 fn stop_locked() {
+    // Revoke controls before the last progress read, which can block on a slow peer.
+    if let Some(player) = PLAYER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        player.replay.revoke();
+    }
     // Capture the exact position before tearing mpv down, so quitting (or switching titles) records an
     // accurate resume point. Done while PLAYER still holds the running child, so the IPC read succeeds.
     #[cfg(not(target_os = "windows"))]
@@ -767,6 +903,7 @@ fn spawn_player_monitor(
             };
             if let Some((stream, events)) = playback.as_mut() {
                 events.poll(stream);
+                replay::observe(generation, events);
             }
             if let Some((clean, reason)) = exit {
                 let state = if clean && playback.is_some_and(|(_, events)| events.natural_end()) {
@@ -839,6 +976,11 @@ struct PlaybackEvents {
     phase: FilePhase,
     expected: Option<u64>,
     closed: bool,
+    restarted: bool,
+    scene_position: Option<f64>,
+    scene_seek: bool,
+    scene_muted: bool,
+    scene_unmuted: bool,
 }
 
 impl PlaybackEvents {
@@ -846,6 +988,27 @@ impl PlaybackEvents {
         use FilePhase::*;
         let id = message.get("playlist_entry_id").and_then(Value::as_u64);
         self.phase = match (message.get("event").and_then(Value::as_str), &self.phase) {
+            (Some("seek"), _) => {
+                // A position queued earlier in this same poll belongs to the old visit.
+                self.scene_position = None;
+                self.scene_seek = true;
+                return;
+            }
+            (Some("property-change"), _) => {
+                match message["name"].as_str() {
+                    Some("time-pos") => self.scene_position = message["data"].as_f64(),
+                    Some("mute") if message["data"] == true => self.scene_muted = true,
+                    Some("mute") if self.scene_muted && message["data"] == false => {
+                        self.scene_unmuted = true;
+                    }
+                    _ => (),
+                }
+                return;
+            }
+            (Some("playback-restart"), _) => {
+                self.restarted = true;
+                return;
+            }
             (Some("start-file"), Waiting) => id.filter(|&id| id > 0).map_or(Invalid, Loading),
             (Some("file-loaded"), Loading(id)) => Loaded(*id),
             (Some("end-file"), Loaded(active))
@@ -932,7 +1095,14 @@ fn send_and_observe(
     ipc_path: &Path,
     value: &Value,
 ) -> Result<(Value, IpcStream, PlaybackEvents), String> {
-    let deadline = Instant::now() + IPC_IO_TIMEOUT;
+    send_and_observe_until(ipc_path, value, Instant::now() + IPC_IO_TIMEOUT)
+}
+
+fn send_and_observe_until(
+    ipc_path: &Path,
+    value: &Value,
+    deadline: Instant,
+) -> Result<(Value, IpcStream, PlaybackEvents), String> {
     let mut stream = try_connect(ipc_path)?;
     configure_ipc_deadline_mode(&stream)?;
     let mut line = serde_json::to_string(value).map_err(|e| format!("encode command: {e}"))?;
@@ -1093,6 +1263,7 @@ mod tests {
                 None,
                 Some(TEST_AUTHORITY),
                 Some(bad),
+                sound::Policy::default(),
             )
             .unwrap_err();
             assert!(error.contains("invalid start"), "got: {error}");
@@ -1101,7 +1272,109 @@ mod tests {
     use std::process::Command;
     use std::sync::mpsc;
 
-    static TEST_GUARD: Mutex<()> = Mutex::new(());
+    pub(super) static TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn playback_info_is_session_bound_and_never_returns_private_properties() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("details");
+        let listener = UnixListener::bind(&path).unwrap();
+        let player = Player {
+            supervisor: Arc::new(Mutex::new(None)),
+            generation: 123,
+            embedded: false,
+            seek_revision: 0,
+            seeks_pending: 0,
+            replay: Arc::default(),
+            ipc_path: path,
+            _ipc_directory: Some(directory),
+        };
+        assert!(PLAYER.lock().unwrap().replace(player).is_none());
+        assert!(details_for("122", true).is_none());
+        let server = std::thread::spawn(move || {
+            for (metering, replace) in [(false, false), (true, false), (true, true)] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(IPC_IO_TIMEOUT)).unwrap();
+                let mut input = BufReader::new(socket.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if input.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["command"][0], "get_property");
+                    let value = match request["command"][1].as_str().unwrap() {
+                        "video-params" => {
+                            json!({"w":1920, "h":1080, "gamma":"pq", "path":"private"})
+                        }
+                        "audio-out-params" => {
+                            json!({"channel-count":2, "samplerate":48000, "format":"float", "device":"private"})
+                        }
+                        "video-format" => json!("hevc"),
+                        "current-ao" => json!("coreaudio"),
+                        "audio-bitrate" => json!(-1),
+                        "frame-drop-count" => json!(0),
+                        "demuxer-cache-state" => {
+                            assert!(metering);
+                            json!({"fw-bytes":1200000,"raw-input-rate":1250000,"path":"private",
+                                "seekable-ranges":[{"start":2,"end":5}, {"start":40,"end":30},
+                                {"start":10,"end":48.5,"title":"private"}]})
+                        }
+                        "time-pos" => json!(25.0),
+                        "avsync" => json!(-0.012),
+                        "vo-delayed-frame-count" => json!(2),
+                        "mistimed-frame-count" => json!(3),
+                        "estimated-vf-fps" => json!(24.0),
+                        "seeking" => json!(false),
+                        "audio-device" | "path" | "filename" | "metadata" => {
+                            panic!("private property")
+                        }
+                        _ => json!("https://private.invalid"),
+                    };
+                    if replace {
+                        PLAYER.lock().unwrap().as_mut().unwrap().seek_revision += 1;
+                    }
+                    writeln!(
+                        socket,
+                        "{}",
+                        json!({"error":"success", "data":value, "request_id":request["request_id"]})
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let basic = details_for("123", false).unwrap();
+        assert!(basic.get("avsync").is_none());
+        assert!(basic.get("demuxer-cache-state").is_none());
+        let details = details_for("123", true).unwrap();
+        assert_eq!(
+            details["demuxer-cache-state"],
+            json!({"fw-bytes":1200000,"raw-input-rate":1250000,"start":10,"end":48.5})
+        );
+        assert!(details.get("time-pos").is_none());
+        assert_eq!(details["avsync"], -0.012);
+        assert_eq!(details["vo-delayed-frame-count"], 2);
+        assert_eq!(details["mistimed-frame-count"], 3);
+        assert_eq!(details["estimated-vf-fps"], 24.0);
+        assert_eq!(details["video-params"]["w"], 1920);
+        assert_eq!(details["audio-out-params"]["format"], "float");
+        assert_eq!(details["frame-drop-count"], 0);
+        assert_eq!(details["current-ao"], "coreaudio");
+        assert_eq!(details["video-format"], "hevc");
+        assert!(details.get("audio-bitrate").is_none());
+        assert!(!details.to_string().contains("private"));
+        assert!(
+            details_for("123", true).is_none(),
+            "a seek invalidated the sample"
+        );
+        server.join().unwrap();
+        PLAYER.lock().unwrap().take();
+    }
 
     fn spawn_dummy_player(generation: u64) -> (Player, u32) {
         #[cfg(not(target_os = "windows"))]
@@ -1126,8 +1399,10 @@ mod tests {
             Player {
                 supervisor: Arc::new(Mutex::new(Some(SupervisedChild::unsupervised(child)))),
                 generation,
+                embedded: false,
                 seek_revision: 0,
                 seeks_pending: 0,
+                replay: Arc::default(),
                 ipc_path: ipc_directory.path().join("mpv.sock"),
                 _ipc_directory: Some(ipc_directory),
             },
@@ -1227,7 +1502,15 @@ mod tests {
             "ftp://example.com/x",
             "javascript:alert(1)",
         ] {
-            let err = play(&dir, bad, None, Some(TEST_AUTHORITY), None).unwrap_err();
+            let err = play(
+                &dir,
+                bad,
+                None,
+                Some(TEST_AUTHORITY),
+                None,
+                sound::Policy::default(),
+            )
+            .unwrap_err();
             assert!(
                 err.contains("non-http(s)"),
                 "expected non-http rejection for {bad}, got: {err}"
@@ -1247,6 +1530,7 @@ mod tests {
             None,
             Some(TEST_AUTHORITY),
             None,
+            sound::Policy::default(),
         )
         .unwrap_err();
         assert!(err.contains("attested bundled mpv runtime"), "got: {err}");
@@ -1266,6 +1550,7 @@ mod tests {
             None,
             None,
             None,
+            sound::Policy::default(),
         )
         .unwrap_err();
         assert!(
@@ -1520,8 +1805,15 @@ mod tests {
             "http://127.0.0.1:11470/0123456789abcdef0123456789abcdef01234567/0",
             "https://cdn.example.com/movie.mkv",
         ] {
-            let error =
-                play(&std::env::temp_dir(), url, None, Some(TEST_AUTHORITY), None).unwrap_err();
+            let error = play(
+                &std::env::temp_dir(),
+                url,
+                None,
+                Some(TEST_AUTHORITY),
+                None,
+                sound::Policy::default(),
+            )
+            .unwrap_err();
             assert!(error.contains("bounded named-pipe IPC"), "got: {error}");
         }
         assert!(set_paused(true)
@@ -1562,6 +1854,8 @@ mod tests {
                     Err(e) => panic!("waiting for {expected}: {e}"),
                 }
             };
+            // An accepted socket can inherit the listener's nonblocking mode on macOS.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(IPC_IO_TIMEOUT)).unwrap();
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -1580,8 +1874,10 @@ mod tests {
         let player = Player {
             supervisor: Arc::new(Mutex::new(None)),
             generation,
+            embedded: false,
             seek_revision: 0,
             seeks_pending: 0,
+            replay: Arc::default(),
             ipc_path: path,
             _ipc_directory: Some(directory),
         };
@@ -1783,8 +2079,10 @@ mod tests {
             Player {
                 supervisor: Arc::clone(&supervisor),
                 generation,
+                embedded: false,
                 seek_revision: 0,
                 seeks_pending: 0,
+                replay: Arc::default(),
                 ipc_path: ipc_directory.path().join("mpv.sock"),
                 _ipc_directory: Some(ipc_directory),
             },

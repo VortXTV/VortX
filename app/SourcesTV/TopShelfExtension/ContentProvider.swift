@@ -48,7 +48,8 @@ final class ContentProvider: TVTopShelfContentProvider {
     /// invokes it exactly once.
     override func loadTopShelfContent(completionHandler: @escaping ((any TVTopShelfContent)?) -> Void) {
         let result = TopShelfSnapshot.readResult()
-        let rendered = render(TopShelfSnapshot.presentation(for: result))
+        // tvOS owns refresh timing. Choose only among the validated local files.
+        let rendered = render(TopShelfSnapshot.presentation(for: result, visit: Int.random(in: 0...Int.max)))
         let output = rendered.content == nil ? "static" : "dynamic"
         // One bounded line per invocation; only closed enums and already-bounded counts. `layout` is what
         // was handed to the system, which is rows when the file asked for a spotlight its wide images can
@@ -88,8 +89,8 @@ final class ContentProvider: TVTopShelfContentProvider {
             return Rendered(content: TVTopShelfSectionedContent(sections: sections), shown: .rows,
                             continueWatching: continueWatching.count, recommended: recommended.count)
         case let .spotlight(entries):
-            // The details style is the one that shows the summary and genre beside the two buttons.
-            let carousel = TVTopShelfCarouselContent(style: .details, items: entries.map(carouselItem))
+            // Keep the artwork clear of a synopsis. tvOS owns the buttons and the time between titles.
+            let carousel = TVTopShelfCarouselContent(style: .actions, items: entries.map(carouselItem))
             return Rendered(content: carousel, shown: .spotlight,
                             continueWatching: entries.filter { $0.kind == .continueWatching }.count,
                             recommended: entries.filter { $0.kind == .recommended }.count)

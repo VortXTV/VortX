@@ -16,13 +16,21 @@ interface DownloadCaptionRenderer {
 }
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
-@OptIn(UnstableApi::class)
-internal fun SubtitleStyle.asMedia3Style(): CaptionStyleCompat {
+internal fun SubtitleStyle.asMedia3Style(): CaptionStyleCompat = asMedia3Style(null)
+
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
+internal fun SubtitleStyle.asMedia3Style(face: Typeface?): CaptionStyleCompat {
     val edgeType = when (edge) {
         CaptionEdge.OFF -> CaptionStyleCompat.EDGE_TYPE_NONE
         CaptionEdge.STRONG -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+        CaptionEdge.SHADOW -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
         CaptionEdge.DEFAULT -> if (isModern) CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW else CaptionStyleCompat.EDGE_TYPE_OUTLINE
     }
+    val typeface = when {
+        face == null || !adjustments.localFont -> if (adjustments.bold) Typeface.DEFAULT_BOLD else null
+        adjustments.bold -> Typeface.create(face, Typeface.BOLD)
+        else -> face
+    }
     return CaptionStyleCompat(foregroundColorArgb, backgroundColorArgb, Color.TRANSPARENT,
-        edgeType, Color.BLACK, if (adjustments.bold) Typeface.DEFAULT_BOLD else null)
+        edgeType, Color.BLACK, typeface)
 }

@@ -16,13 +16,13 @@ struct TVSourceRowBadgeLine: View {
     let compact: Bool
 
     @Environment(\.sourceBadgePalette) private var palette
+    @Environment(\.sourceBadgeLayout) private var layout
 
     var body: some View {
         if let palette {
-            SourceBadgeLines(row: SourceBadgeRow(quality: facts.quality, addon: addon, torrent: isTorrent,
-                cached: facts.showsCached, pills: facts.pills, facts: facts.facts,
-                device: compact ? "appleTvCompact" : "appleTv", release: release, languageCodes: facts.languageCodes),
-                palette: palette, pinned: pinned, lastPlayed: lastPlayed)
+            badges(palette)
+        } else if layout != nil {
+            badges(nil)
         } else if compact {
             HStack(spacing: 8) { pills(withFacts: false) }
         } else {
@@ -41,6 +41,13 @@ struct TVSourceRowBadgeLine: View {
         }
     }
 
+    private func badges(_ palette: SourceBadgeColours?) -> some View {
+        return SourceBadgeLines(row: SourceBadgeRow(quality: facts.quality, addon: addon, torrent: isTorrent,
+            cached: facts.showsCached, pills: facts.pills, facts: facts.facts,
+            device: compact ? "appleTvCompact" : "appleTv", release: release, languageCodes: facts.languageCodes, layout: layout),
+            palette: palette, pinned: pinned, lastPlayed: lastPlayed)
+    }
+
     /// The pills in their fixed order. On a row with facts (a normal row) every pill keeps its whole width, so
     /// the facts move when the line is out of room, except the add-on name: it is the one pill of unbounded
     /// length, so it alone truncates when the pills by themselves are wider than the row, and the line never
@@ -48,13 +55,15 @@ struct TVSourceRowBadgeLine: View {
     @ViewBuilder private func pills(withFacts: Bool) -> some View {
         if pinned {
             Image(systemName: "pin.fill").font(.system(size: 18, weight: .bold))
+                .accessibilityLabel("Pinned source")
                 .foregroundStyle(Theme.Palette.accent)
         }
         // #134: the exact source this title/episode last played, so returning to the page shows which
         // file the viewer chose instead of the list looking reset to source 0.
         if lastPlayed { SourceRowBadge(text: "✓ PLAYED", style: .status).modifier(fit(.whole, withFacts)) }
         if withFacts, let quality = facts.quality { SourceRowBadge(text: quality, style: .quality).fixedSize() }
-        SourceRowBadge(text: addon.uppercased()).modifier(fit(.truncates, withFacts))
+        let label = addon.addonDisplayText
+        SourceRowBadge(text: label.uppercased(), spoken: label).modifier(fit(.truncates, withFacts))
         if isTorrent { SourceRowBadge(text: "TORRENT").modifier(fit(.whole, withFacts)) }
         // Cache chip: instant from the user's debrid account (coordinator-confirmed raw torrent) OR the
         // add-on already advertises the source as cached. Never on the viewer's own media server.

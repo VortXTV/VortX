@@ -67,6 +67,71 @@ enum PlayerMidPlaybackStallPolicy {
     }
 }
 
+/// A late FILE_LOADED means demuxing just finished. Give this exact fallback one
+/// short decode window, without extending an unopened or already expired load.
+struct PlayerLateOpenGrace<Owner: Equatable> {
+    static var seconds: TimeInterval { 6 }
+    private var owner: Owner?
+    private var openedAt: TimeInterval?
+
+    mutating func opened(owner: Owner, now: TimeInterval) {
+        guard self.owner != owner else { return }
+        self.owner = owner
+        openedAt = now
+    }
+
+    mutating func take(owner: Owner, now: TimeInterval) -> Bool {
+        guard self.owner == owner, let openedAt,
+              (0...3).contains(now - openedAt) else { return false }
+        self.openedAt = nil
+        return true
+    }
+}
+
+/// Alongside the uninterrupted freeze timer, catch a stream that plays for
+/// seconds at a time between long buffering periods. Sample on the existing
+/// six-second tick. A seek, change of owner or gap starts a fresh window.
+struct PlayerRepeatedBufferingWindow<Owner: Equatable> {
+    private var owner: Owner?
+    private var rate = 0.0
+    private var samples: [(at: TimeInterval, position: Double, buffering: Bool)] = []
+
+    mutating func reset() {
+        samples.removeAll(keepingCapacity: true)
+        owner = nil
+    }
+
+    mutating func observe(owner: Owner, now: TimeInterval, position: Double,
+                          rate: Double, buffering: Bool) -> Bool {
+        guard now.isFinite, position.isFinite, position >= 0, rate.isFinite, rate > 0 else {
+            reset()
+            return false
+        }
+        if let last = samples.last {
+            let elapsed = now - last.at
+            let moved = position - last.position
+            if owner != self.owner || rate != self.rate || elapsed <= 0
+                || elapsed > PlayerMidPlaybackStallPolicy.pollIntervalSeconds * 1.5
+                || moved < 0 || moved > elapsed * rate + 2 {
+                reset()
+            }
+        }
+        self.owner = owner
+        self.rate = rate
+        samples.append((now, position, buffering))
+        if samples.count > 7 { samples.removeFirst() }
+        guard samples.count == 7, let first = samples.first, buffering,
+              now - first.at >= 35, samples.filter(\.buffering).count >= 4 else { return false }
+        // One continuous freeze belongs to the ordinary timer. Require some
+        // movement after a buffering observation, not just a healthy start.
+        guard let firstWait = samples.first(where: \.buffering),
+              position - firstWait.position >= 0.25,
+              position - first.position < (now - first.at) * rate / 3 else { return false }
+        reset()
+        return true
+    }
+}
+
 /// The engine-side admission contract for a post-first-frame AVPlayer replacement.  A replacement is much
 /// more invasive than a seek nudge: it tears down AVFoundation's item-local decoder, media selections and
 /// display route.  It is therefore available only for a proven surface freeze on a healthy *local* HLS mount
@@ -451,8 +516,8 @@ struct PlayerRecoveryAudioChoice: Equatable {
     }
 
     private static func variant(_ language: String) -> String? {
-        let parts = normalized(language).split(whereSeparator: { $0 == "-" || $0 == "_" })
-        return parts.count > 1 ? parts.dropFirst().joined(separator: "-") : nil
+        guard let tag = TrackLanguage(language), tag.isVariant else { return nil }
+        return tag.code
     }
 
     static func requiresTitle(_ title: String) -> Bool {

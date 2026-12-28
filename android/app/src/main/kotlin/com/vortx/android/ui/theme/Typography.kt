@@ -46,10 +46,10 @@ data class VortXTypeScale(
     val eyebrow: TextStyle,
 )
 
-fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
+fun vortxTypeScale(colors: VortXColors, family: FontFamily? = null): VortXTypeScale = VortXTypeScale(
     hero = TextStyle(
         shadow = VortXGlass.inkShadow,
-        fontFamily = VortXSerif,
+        fontFamily = family ?: VortXSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 34.sp,
         lineHeight = 38.sp,
@@ -58,7 +58,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
     ),
     screenTitle = TextStyle(
         shadow = VortXGlass.inkShadow,
-        fontFamily = VortXSerif,
+        fontFamily = family ?: VortXSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 28.sp,
         lineHeight = 32.sp,
@@ -67,7 +67,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
     ),
     sectionTitle = TextStyle(
         shadow = VortXGlass.inkShadow,
-        fontFamily = VortXSans,
+        fontFamily = family ?: VortXSans,
         fontWeight = FontWeight.SemiBold,
         fontSize = 20.sp,
         lineHeight = 25.sp,
@@ -76,7 +76,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
     ),
     cardTitle = TextStyle(
         shadow = VortXGlass.inkShadow,
-        fontFamily = VortXSans,
+        fontFamily = family ?: VortXSans,
         fontWeight = FontWeight.SemiBold,
         fontSize = 16.sp,
         lineHeight = 20.sp,
@@ -84,7 +84,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
     ),
     body = TextStyle(
         shadow = VortXGlass.inkShadow,
-        fontFamily = VortXSans,
+        fontFamily = family ?: VortXSans,
         fontWeight = FontWeight.Normal,
         fontSize = 16.sp,
         lineHeight = 24.sp, // 1.5x
@@ -92,7 +92,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
     ),
     label = TextStyle(
         shadow = VortXGlass.inkShadow,
-        fontFamily = VortXSans,
+        fontFamily = family ?: VortXSans,
         fontWeight = FontWeight.Medium,
         fontSize = 14.sp,
         lineHeight = 18.sp,
@@ -100,7 +100,7 @@ fun vortxTypeScale(colors: VortXColors): VortXTypeScale = VortXTypeScale(
     ),
     eyebrow = TextStyle(
         shadow = VortXGlass.inkShadow,
-        fontFamily = VortXSans,
+        fontFamily = family ?: VortXSans,
         fontWeight = FontWeight.Bold,
         fontSize = 12.sp,
         lineHeight = 15.sp,
@@ -115,14 +115,17 @@ val LocalVortXTypeScale = staticCompositionLocalOf { vortxTypeScale(vortxColors(
 /// M3's [Typography] object is still populated (see Theme.kt) so stock M3 components (buttons, text
 /// fields) inherit sane defaults; screens that want the exact §2 roles read [LocalVortXTypeScale] via
 /// the `VortXTheme.type` accessor in Theme.kt instead of `MaterialTheme.typography`.
-fun materialTypography(colors: VortXColors): Typography {
-    val scale = vortxTypeScale(colors)
+fun materialTypography(
+    colors: VortXColors,
+    scale: VortXTypeScale = vortxTypeScale(colors),
+    family: FontFamily? = null,
+): Typography {
     val standard = Typography()
     return Typography(
-        bodyLarge = standard.bodyLarge.copy(shadow = VortXGlass.inkShadow),
-        bodySmall = standard.bodySmall.copy(shadow = VortXGlass.inkShadow),
-        titleSmall = standard.titleSmall.copy(shadow = VortXGlass.inkShadow),
-        labelMedium = standard.labelMedium.copy(shadow = VortXGlass.inkShadow),
+        bodyLarge = standard.bodyLarge.copy(shadow = VortXGlass.inkShadow, fontFamily = family ?: standard.bodyLarge.fontFamily),
+        bodySmall = standard.bodySmall.copy(shadow = VortXGlass.inkShadow, fontFamily = family ?: standard.bodySmall.fontFamily),
+        titleSmall = standard.titleSmall.copy(shadow = VortXGlass.inkShadow, fontFamily = family ?: standard.titleSmall.fontFamily),
+        labelMedium = standard.labelMedium.copy(shadow = VortXGlass.inkShadow, fontFamily = family ?: standard.labelMedium.fontFamily),
         headlineLarge = scale.hero,
         headlineMedium = scale.screenTitle,
         titleLarge = scale.sectionTitle,

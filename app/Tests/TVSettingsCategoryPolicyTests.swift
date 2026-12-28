@@ -41,12 +41,34 @@ private enum TVSettingsCategoryPolicyTests {
                 "search normalizes case and whitespace across categories")
         require(SettingsSearchSection.matchingSections(for: "add profile") == [.profiles],
                 "profile actions stay searchable")
+        require(SettingsSearchSection.matchingSections(for: "Show source explanations") == [.streams],
+                "the opt-in source explanations switch is searchable")
+        for term in ["save data", "network usage", "metered"] {
+            require(SettingsSearchSection.matchingSections(for: term) == [.playback],
+                    "network choices are discoverable with \(term)")
+        }
+        for term in ["quiet hours", "daily limit", "reminder"] {
+            require(SettingsSearchSection.matchingSections(for: term) == [.notifications],
+                    "episode alerts are discoverable with \(term)")
+        }
+        for term in ["Skip Intro button timing", "intro prompt", "intro offset", "intro delay"] {
+            require(SettingsSearchSection.matchingSections(for: term) == [.playback],
+                    "intro prompt settings are discoverable with \(term)")
+        }
+        for term in ["Service Health", "add-on status", "tracker", "quota"] {
+            require(SettingsSearchSection.matchingSections(for: term).contains(.account),
+                    "service health is discoverable with \(term)")
+        }
         require(SettingsSearchSection.matchingSections(for: "export log") == [.advanced],
                 "diagnostic export stays searchable")
         require(SettingsSearchSection.matchingSections(for: "subtitle") == [.audioSubtitle, .subtitle],
                 "related sections stay visible together")
         require(SettingsSearchSection.matchingSections(for: "restore") == [.backup],
                 "backup restore stays searchable")
+        for term in ["Update notices", "Stable only", "Include betas", "Review update", "Release notes"] {
+            require(SettingsSearchSection.matchingSections(for: term) == [.about],
+                    "About remains discoverable with \(term)")
+        }
         for term in ["top shelf", "  TopShelf  ", "TOP-SHELF", "TV Home Screen",
                      "  App Group  ", "APP GROUPS", "sideLoad", "Signing", "Top Shelf extension"] {
             require(SettingsSearchSection.matchingSections(for: term) == [.appearance],
@@ -109,12 +131,18 @@ private enum TVSettingsCategoryPolicyTests {
                 "global search renders results from the complete policy")
         require(settings.contains("ForEach(category.sections, id: \\.self)"),
                 "category content reuses the typed section route")
-        let shelf = settings.components(separatedBy: "private var topShelfSettings: some View").last ?? ""
+        let shelf = settings.components(separatedBy: "private var topShelfSettings: some View {").dropFirst().first?
+            .components(separatedBy: "\n    }").first ?? ""
+        let missingShelf = settings.components(separatedBy: "private var missingShelfExtension: some View {").dropFirst().first?
+            .components(separatedBy: "\n    }").first ?? ""
         require(shelf.components(separatedBy: "choiceRow(").first?.contains("TopShelfStatusHeader()") == true
                     && settings.contains("Top Shelf · Apple TV Home") && settings.contains("Refresh TV Home screen"),
                 "Top Shelf has a status and Refresh above the visibility controls")
-        require(shelf.contains("if Self.isLite") && shelf.contains("missingShelfExtension")
-                    && shelf.contains("same App Group"),
+        require(shelf.contains("if Self.shipsTopShelf {") && shelf.contains("if Self.isLite {")
+                    && shelf.contains("VortX Lite does not include it.")
+                    && shelf.contains("} else {\n                missingShelfExtension")
+                    && missingShelf.contains("missing the Top Shelf extension")
+                    && missingShelf.contains("installer that preserves the extension and shared storage"),
                 "Lite and a missing extension have distinct, actionable explanations")
         let categoryRows = settings.components(separatedBy: "private var settingsCategories: some View").last?
             .components(separatedBy: "private func settingsCategoryPage").first ?? ""

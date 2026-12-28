@@ -14,7 +14,8 @@ function sampleURL(): string {
 }
 
 /** This short-lived element never enters the player, account, add-on or progress pipelines. */
-export function playbackSample(host: HTMLElement, owner: { id: string; nativeBinding?: string }) {
+export function playbackSample(host: HTMLElement, owner: { id: string; nativeBinding?: string },
+  report?: (message: string, completed?: HTMLVideoElement) => void) {
   const button = host.querySelector<HTMLButtonElement>('[data-action="playback-sample"]');
   const restart = host.querySelector<HTMLButtonElement>('[data-action="restart-sample"]');
   const status = host.querySelector<HTMLElement>("#playback-sample-status");
@@ -32,10 +33,11 @@ export function playbackSample(host: HTMLElement, owner: { id: string; nativeBin
     document.getElementById("player")?.classList.contains("hidden") !== false && viewer.current();
   let running: { stop: () => void; rewind: () => void } | undefined;
   const start = () => {
+    report?.("Running the local H.264 sample…");
     const video = document.createElement("video");
     let url: string;
     try { url = sampleURL(); }
-    catch { status.textContent = "The local video sample is unavailable."; return; }
+    catch { status.textContent = "The local video sample is unavailable."; report?.(status.textContent); return; }
 
     const stop = (): void => finish("Video test stopped.");
     const fail = () => finish("This browser could not play the local H.264 sample. Try another browser or device.");
@@ -52,7 +54,7 @@ export function playbackSample(host: HTMLElement, owner: { id: string; nativeBin
     const search = host.querySelector("#settings-search");
     const off = onSessionAuthority(stop);
     const timer = setTimeout(() => finish("The video test timed out. Try again."), 9000);
-    const finish = (message: string): void => {
+    const finish = (message: string, completed = false): void => {
       if (running?.stop !== stop) return;
       running = undefined;
       clearTimeout(timer);
@@ -68,6 +70,8 @@ export function playbackSample(host: HTMLElement, owner: { id: string; nativeBin
       video.removeEventListener("error", fail);
       video.removeEventListener("timeupdate", progress);
       video.removeEventListener("ended", ended);
+      try { if (ready()) report?.(message, completed ? video : undefined); }
+      catch { /* An optional readout must never prevent media cleanup. */ }
       try { video.pause(); } catch { /* The browser may lack a working media element. */ }
       video.removeAttribute("src");
       try { video.load(); } catch { /* Still release the blob. */ }
@@ -90,7 +94,7 @@ export function playbackSample(host: HTMLElement, owner: { id: string; nativeBin
     const ended = () => {
       if (!ready()) return stop();
       if (!advanced || !Number.isFinite(video.currentTime) || video.currentTime < 3.9) return fail();
-      finish("The local sample finished. If you saw the square move, this browser can play this video. Audio, network and add-ons were not tested.");
+      finish("The local sample finished. If you saw the square move, this browser can play this video. Audio, network and add-ons were not tested.", true);
     };
     const rewind = () => {
       if (restart.hidden || !ready()) return stop();

@@ -35,6 +35,9 @@ function block(path, marker) {
   }
   throw new Error(`Unbalanced ${marker} in ${path}`);
 }
+fs.writeFileSync(`${out}/NZBReleaseSize.swift`, `import SwiftUI
+${block('app/SourcesShared/SourceProviderRecoveryControls.swift', 'struct NZBReleaseSize: View {')}
+`);
 const tvRow = block('app/SourcesTV/DetailView.swift', '    private func streamLabel(');
 fs.writeFileSync(`${out}/TVStreamLabel.swift`, `import SwiftUI
 // The Apple TV detail view's row label as written; the harness supplies the view's compactLabels setting.
@@ -50,12 +53,12 @@ ${block('app/SourcesiOS/iOSDetailView.swift', 'struct iOSStreamLabel: View {')}
 `);
 NODE
 shared=(
-  "$dir/Fixtures.swift" app/Tests/SourceRowViewStubs.swift
+  "$dir/Fixtures.swift" "$dir/NZBReleaseSize.swift" app/Tests/SourceRowViewStubs.swift
   app/SourcesShared/RankingMemo.swift app/SourcesShared/StreamRanking.swift app/SourcesShared/SourceTitleMatch.swift
   app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/SourceSettlementPolicy.swift
   app/Sources/Player/AudioLanguagePolicy.swift app/SourcesShared/FlowLayout.swift
   app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeRules.swift app/SourcesShared/SourceBadgeColours.swift
-  app/SourcesShared/SourceRowBadges.swift app/SourcesShared/UsenetReleaseMemory.swift
+  app/SourcesShared/AddonDisplayText.swift app/SourcesShared/SourceRowBadges.swift app/SourcesShared/UsenetReleaseMemory.swift
 )
 check() {
   local sdk=$1 target=$2

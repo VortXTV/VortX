@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import Network
+import os
 
 /// Process-wide connectivity signal (#120): ONE `NWPathMonitor` on a utility queue, published on the
 /// main thread for the SwiftUI shells on every platform (iOS, iPadOS, macOS, tvOS). Until this class,
@@ -45,6 +46,26 @@ final class ConnectivityMonitor: ObservableObject {
     /// a fresh online callback cannot authorize the switch while the banner settles.
     var hasConfirmedOfflinePath: Bool { launchOffline != nil && isOffline && lastRawOffline }
 
+    /// Sample the existing path directly. A delayed banner must never opt the viewer
+    /// into extra work during a handover or before the first confirmed path.
+    var permitsSourceRetry: Bool {
+        firstVerdictSeen && !isOffline && !lastRawOffline && monitor.currentPath.status == .satisfied
+    }
+
+    private let sourceRetryPathEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
+    func captureSourceRetryPath() -> (@Sendable () -> Bool)? {
+        let epoch = sourceRetryPathEpoch
+        let current = epoch.withLock { $0 }
+        guard permitsSourceRetry else { return nil }
+        return { epoch.withLock { $0 == current } }
+    }
+
+    var permitsSourceFocus: Bool {
+        let path = monitor.currentPath
+        return firstVerdictSeen && !lastRawOffline && path.status == .satisfied &&
+            !path.isExpensive && !path.isConstrained && !path.usesInterfaceType(.cellular)
+    }
+
     /// Fires on the main thread when the debounced state transitions from offline to online.
     let didBecomeOnline = PassthroughSubject<Void, Never>()
 
@@ -70,16 +91,35 @@ final class ConnectivityMonitor: ObservableObject {
     /// current truth rather than the 2-second-old one. Main-thread only.
     private var lastRawOffline = false
 
-    private init() {}
+    private static let networkModeKey = "vortx.networkUse.v1"
+    @Published private(set) var networkUse: NetworkUse
+
+    private init() {
+        networkUse = NetworkUse(mode: .init(stored: UserDefaults.standard.string(forKey: Self.networkModeKey)))
+    }
+
+    func setNetworkMode(_ mode: NetworkUse.Mode) {
+        guard mode != networkUse.mode else { return }
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.networkModeKey)
+        networkUse.mode = mode
+    }
 
     /// Start watching. Called once from each app's `@main` init (main thread); later calls no-op.
     func start() {
         guard !started else { return }
         started = true
-        monitor.pathUpdateHandler = { [weak self] path in
-            VXLocalLANAddress.update(from: path)
+        monitor.pathUpdateHandler = { [weak self, sourceRetryPathEpoch] path in
             let offline = path.status != .satisfied
-            DispatchQueue.main.async { self?.apply(offline: offline) }
+            if offline { sourceRetryPathEpoch.withLock { $0 &+= 1 } }
+            VXLocalLANAddress.update(from: path)
+            // Cost changes matter even when the offline banner never moves.
+            let cost = NetworkUse.Cost(online: !offline, constrained: path.isConstrained,
+                                       expensive: path.isExpensive, cellular: path.usesInterfaceType(.cellular))
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if networkUse.cost != cost { networkUse.cost = cost }
+                apply(offline: offline)
+            }
         }
         monitor.start(queue: queue)
     }

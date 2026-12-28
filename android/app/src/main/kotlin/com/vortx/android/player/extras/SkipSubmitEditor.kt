@@ -121,6 +121,7 @@ fun SkipSubmitEditor(
     mountedDurationMs: () -> Long,
     emberAccent: Color,
     current: () -> Boolean,
+    onCancel: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -251,7 +252,7 @@ fun SkipSubmitEditor(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                PanelButton("Cancel", emberAccent, filled = false, modifier = Modifier) { onDismiss() }
+                PanelButton("Cancel", emberAccent, filled = false, modifier = Modifier) { onCancel() }
                 PanelButton("Submit", emberAccent, filled = true, enabled = issue == null) { submit() }
             }
         }

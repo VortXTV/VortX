@@ -47,10 +47,15 @@ import com.vortx.android.config.RemoteConfig
 import com.vortx.android.config.RemoteConfigDefaults
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.TrackPreferencesStore
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlayerVolumeSettings
+import com.vortx.android.player.CaptionViewer
+import com.vortx.android.player.rememberSoundSettings
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.mayAutoplayTrailer
+import com.vortx.android.ui.components.leadingScrim
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.prefs.VisualEffects
 import com.vortx.android.ui.prefs.currentVisualEffects
 import com.vortx.android.ui.theme.VortXMotion
@@ -66,9 +71,7 @@ import com.vortx.android.ui.theme.rememberReducedMotion
 /// available (via the existing [rememberHeroTrailerPlayable] -> [TrailerCoordinator] path).
 ///
 /// PARITY + ISOLATION:
-///   * Non-focusable, hit-testing-free (like Apple's hero): the rails below own D-pad focus, so pressing up
-///     from the top row still lands on the tab bar. No focusable buttons live in the band (Apple's Home hero
-///     deliberately carries none, so it never competes with the rails for focus).
+///   * Only a moving preview offers an explicit expansion control. It never requests focus.
 ///   * Crossfade animates ALPHA only (compositor-friendly), Ken Burns animates scale/translation only -- no
 ///     layout animation, matching DESIGN-SYSTEM.md.
 ///   * Ambient motion is gated on the Apple-parity "Autoplay trailers" setting
@@ -77,61 +80,103 @@ import com.vortx.android.ui.theme.rememberReducedMotion
 ///     reduced-motion signal ([rememberReducedMotion]): reduced motion pins a still frame, no pan, no clip.
 ///   * The TV layout shares just the ambient player and its lifecycle with the phone billboard.
 @Composable
-internal fun TvAmbientHero(item: MetaItem?, modifier: Modifier = Modifier, trailerVisible: Boolean = true) {
+internal fun TvAmbientHero(
+    item: MetaItem?,
+    previewFocus: TvPreviewFocus,
+    modifier: Modifier = Modifier,
+    trailerVisible: Boolean = true,
+) {
     val colors = VortXTheme.colors
     val reducedMotion = rememberReducedMotion()
     // Settings > Effects and performance: animated, still (no crossfade, no pan) or no focus art.
-    val backdrop = currentVisualEffects().backdrop
-    val stillBackdrop = reducedMotion || backdrop != VisualEffects.Backdrop.ANIMATED
+    val effects = currentVisualEffects()
+    val backdrop = effects.backdrop
+    val stillBackdrop = reducedMotion || !effects.ambientMotion || backdrop != VisualEffects.Backdrop.ANIMATED
 
     // A crossfade for both the backdrop and the overlay, keyed on the focused item so art and text swap in
     // lockstep. Instant under reduced motion or a still backdrop; the standard hero cross-fade otherwise.
     val heroSpec: FiniteAnimationSpec<Float> =
         if (stillBackdrop) snap() else tween(VortXMotion.HERO_MS, easing = VortXMotion.easing)
 
+    val chrome = remember(previewFocus, item?.type, item?.id) { HeroTrailerChrome() }
     Box(modifier = modifier.background(colors.canvas).clipToBounds()) {
         // 1) Backdrop layer: the still art (with Ken Burns) plus the base legibility scrims, crossfaded.
         if (backdrop != VisualEffects.Backdrop.OFF) {
             Crossfade(targetState = item, animationSpec = heroSpec, label = "tvHeroBackdrop") { current ->
-                TvHeroBackdropLayer(current, stillBackdrop)
+                TvHeroBackdropLayer(current, stillBackdrop || chrome.playing)
             }
         }
 
-        if (trailerVisible) HeroTrailerLayer(item, reducedMotion, phone = false, modifier = Modifier.fillMaxSize())
+        if (trailerVisible && backdrop == VisualEffects.Backdrop.ANIMATED && previewFocus.owns(item)) {
+            HeroTrailerLayer(item, reducedMotion, chrome, phone = false, modifier = Modifier.fillMaxSize(),
+                focused = { previewFocus.owns(item) })
+        }
 
         // 3) Metadata overlay: logo/title, year, rating, genre, synopsis on the lower-left band, crossfaded
         //    in lockstep with the backdrop so it always reads over whichever layer (still or clip) is behind.
-        Crossfade(targetState = item, animationSpec = heroSpec, label = "tvHeroOverlay") { current ->
+        Crossfade(targetState = item, modifier = Modifier.trailerOverlay(chrome), animationSpec = heroSpec, label = "tvHeroOverlay") { current ->
             if (current != null) TvHeroOverlay(current)
+        }
+        if (item != null && chrome.playing) {
+            ExpandPreview(chrome, tv = true, modifier = Modifier.align(Alignment.TopEnd)
+                .padding(TvDimens.edge).previewFocus(previewFocus, item))
         }
     }
 }
 
 /** Dispose the entire resolver and player while the hero is covered or its owner is changing. */
 @Composable
-internal fun HeroTrailerLayer(item: MetaItem?, reducedMotion: Boolean, phone: Boolean, modifier: Modifier) {
+internal fun HeroTrailerLayer(
+    item: MetaItem?,
+    reducedMotion: Boolean,
+    chrome: HeroTrailerChrome,
+    phone: Boolean,
+    modifier: Modifier,
+    focused: () -> Boolean = { true },
+) {
     if (item == null || !item.mayAutoplayTrailer() || reducedMotion) return
     if (LocalTvHeroCovered.current || !LocalWindowInfo.current.isWindowFocused) return
-    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val window = LocalWindowInfo.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycle by lifecycleOwner.lifecycle.currentStateFlow.collectAsState()
     if (!lifecycle.isAtLeast(Lifecycle.State.RESUMED)) return
     if (!RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)) return
     val app = LocalContext.current.applicationContext
     val viewer = (app as? VortXApplication)?.syncManager?.sessionOwnerPresentation?.collectAsStateWithLifecycle()?.value
-    val roster = ProfileStore.sharedOrNull()?.pickerRoster?.collectAsStateWithLifecycle()?.value
-    val trackStore = remember(app, viewer, roster) { TrackPreferencesStore(app) }
+    val profiles = ProfileStore.sharedOrNull() ?: return
+    val profile = profiles.activeProfile.collectAsStateWithLifecycle().value
+    if (profiles.needsPicker || profile?.isKids != false) return
+    val roster = profiles.pickerRoster.collectAsStateWithLifecycle().value
+    val epoch = remember(app, viewer, roster, profile) { PlaybackOwnerEpoch.capture() } ?: return
+    val trackStore = remember(app, viewer, roster, profile) { TrackPreferencesStore(app) }
     if (!trackStore.canEditPriorities) return
     val settings = rememberAutoplayTrailers(app, trackStore)
+    val viewerSound = rememberSoundSettings(remember(trackStore, profile) { CaptionViewer.current(app) })
     val autoplay = settings.options
     if (!(if (phone) autoplay.phoneEnabled else settings.tvEnabled)) return
+    val network = (app as? VortXApplication)?.networkUse?.state
+    if (network?.collectAsStateWithLifecycle()?.value?.saving == true) return
     // A new owner, focus or filter gets fresh state immediately, including if a cancelled lookup returns late.
-    key(trackStore, item.type, item.id, item.trailerYouTubeId, autoplay.order, autoplay.teasersOnly, settings.language) {
-        val trailer = rememberHeroTrailerPlayable(item, autoplay, settings.language, phone)
+    val admitted: () -> Boolean = {
+        network?.value?.saving != true && focused() && window.isWindowFocused && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            PlaybackOwnerEpoch.isCurrent(epoch) && trackStore.canEditPriorities &&
+            profiles.active == profile && !profiles.needsPicker &&
+            RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)
+    }
+    if (!admitted()) return
+    key(trackStore, chrome, item.type, item.id, item.trailerYouTubeId, autoplay.order,
+        autoplay.teasersOnly, autoplay.delay, settings.language) {
+        val trailer = rememberHeroTrailerPlayable(item, autoplay, settings.language, phone, admitted)
         if (trailer != null) {
             TvHeroAmbientTrailer(
                 playable = trailer,
                 sound = autoplay.sound,
+                framing = autoplay.framing,
+                focal = autoplay.focal,
+                admitted = admitted,
                 muted = settings.muted,
-                volume = settings.volume,
+                volume = viewerSound?.rules?.limit(settings.volume) ?: 0.0,
+                chrome = chrome,
                 reducedMotion = reducedMotion,
                 modifier = modifier,
             )
@@ -201,7 +246,7 @@ private fun TvHeroBackdropLayer(item: MetaItem?, reducedMotion: Boolean) {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Brush.horizontalGradient(0f to colors.canvas, 0.6f to Color.Transparent)),
+                .background(leadingScrim(colors.canvas, 0.6f)),
         )
         Box(
             Modifier
@@ -228,7 +273,7 @@ private fun TvHeroOverlay(item: MetaItem) {
                 // The clearlogo IS the title in image form; expose the name for accessibility, not the art.
                 AsyncImage(
                     model = logo,
-                    contentDescription = item.name,
+                    contentDescription = item.name.displayLabel(),
                     contentScale = ContentScale.Fit,
                     alignment = Alignment.BottomStart,
                     modifier = Modifier.heightIn(max = 132.dp).widthIn(max = 420.dp),
@@ -236,7 +281,7 @@ private fun TvHeroOverlay(item: MetaItem) {
             } else {
                 Text(text = item.type.label.uppercase(), style = VortXTheme.type.eyebrow)
                 Text(
-                    text = item.name,
+                    text = item.name.displayLabel(),
                     style = VortXTheme.type.hero,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -250,14 +295,14 @@ private fun TvHeroOverlay(item: MetaItem) {
             ).joinToString("   ·   ")
             if (meta.isNotBlank()) {
                 Text(
-                    text = meta,
+                    text = meta.displayLabel(),
                     style = VortXTheme.type.label.copy(color = colors.textSecondary),
                     modifier = Modifier.padding(top = VortXTheme.spacing.sm),
                 )
             }
             item.description?.takeIf { it.isNotBlank() }?.let {
                 Text(
-                    text = it,
+                    text = it.displayLabel(multiline = true),
                     style = VortXTheme.type.body.copy(color = colors.textSecondary),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,

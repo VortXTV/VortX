@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="season_caption_title">Subtitles for season %1$d</string>
+    <string name="season_caption_episode">Episode %1$d</string>
+    <string name="season_caption_use">Show saved subtitles for episode %1$d</string>
+    <string name="season_caption_add">Choose subtitle files</string>
+    <string name="season_caption_formats">SRT, VTT, ASS, SSA or SAMI · Up to 50 local files, 8 MB each and 16 MB per season</string>
+    <string name="season_caption_one">Saved for one episode on this device</string>
+    <string name="season_caption_count">Saved for %1$d episodes on this device</string>
+    <string name="season_caption_remove">Remove saved season subtitles</string>
+    <string name="season_caption_remove_notice">Remove all subtitle copies for season %1$d from this profile on this device? Your original files will stay where they are.</string>
+    <string name="season_caption_reading">Checking subtitle files…</string>
+    <string name="season_caption_saving">Updating saved subtitles…</string>
+    <string name="season_caption_review">Review subtitles for season %1$d</string>
+    <string name="season_caption_review_summary">%1$d ready · %2$d skipped. Choose a file to change its episode. Only one file can be saved per episode.</string>
+    <string name="season_caption_file">%1$d. %2$s</string>
+    <string name="season_caption_unnamed">Subtitle file</string>
+    <string name="season_caption_refused">%1$s · %2$s</string>
+    <string name="season_caption_too_large">File or selection exceeds the size limit</string>
+    <string name="season_caption_invalid">Cannot read this subtitle</string>
+    <string name="season_caption_replace">Replace saved copy for episode %1$d</string>
+    <string name="season_caption_skipped">Skipped · Choose an episode</string>
+    <string name="season_caption_track">Choose a track for file %1$d</string>
+    <string name="season_caption_commit">Save selected copies (%1$d)</string>
+    <string name="season_caption_private">Plain text for this profile on this device. Choose a saved track to turn it on.</string>
+    <string name="season_caption_skip">Skip this file</string>
+    <string name="season_caption_taken">Assigned to another file</string>
+    <string name="season_caption_existing">Replaces a saved copy</string>
+    <string name="season_caption_assign">Episode for file %1$d · %2$d–%3$d of %4$d</string>
+    <string name="season_caption_previous">Previous episodes</string>
+    <string name="season_caption_next">Next episodes</string>
+    <string name="season_caption_mount_failed">Could not show the saved subtitles. Try choosing them again.</string>
+    <string name="season_caption_failed">Could not update these subtitles. Check available space and try again.</string>
+    <string name="season_caption_changed">Playback changed. Choose your subtitle files again.</string>
+    <string name="season_caption_picker_error">The file picker is unavailable.</string>
+    <string name="season_caption_limit">Choose up to 50 files and 16 MB in total.</string>
+    <string name="season_caption_saved">Subtitles saved. Choose a saved track to turn it on.</string>
+    <string name="season_caption_removed">Saved subtitles removed.</string>
+    <string name="season_caption_damaged">Cannot read saved subtitles for this season. Remove the damaged copy to start again.</string>
+</resources>

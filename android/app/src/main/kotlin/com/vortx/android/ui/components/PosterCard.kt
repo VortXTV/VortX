@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -31,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,12 +39,15 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.toArgb
+import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXMotion
@@ -58,6 +61,7 @@ import kotlinx.coroutines.launch
 
 enum class PosterCardMenu {
     NONE,
+    TRAILER_ONLY,
     CATALOG,
     CONTINUE_WATCHING,
 }
@@ -100,6 +104,9 @@ fun PosterCard(
     showLabels: Boolean? = null,
     description: String? = null,
     reserveLabelSpace: Boolean = false,
+    moviePlayItem: MetaItem? = null,
+    /** The search edition line already contains validated, isolated labels. */
+    editionLabel: String? = null,
     art: @Composable BoxScope.() -> Unit = { DefaultPosterArt(title) },
 ) {
     val colors = VortXTheme.colors
@@ -120,7 +127,9 @@ fun PosterCard(
     )
     val elevationSpec = if (active) VortXTheme.elevation.glow(colors.accent) else VortXTheme.elevation.rest
 
-    var menuOpen by remember { mutableStateOf(false) }
+    val hasMenu = menuItem != null && menu != PosterCardMenu.NONE &&
+        (menu != PosterCardMenu.TRAILER_ONLY || canOfferCardTrailer(menuItem))
+    var menuOpen by remember(menuItem, menu, LocalHomeReleaseDay.current) { mutableStateOf(false) }
     val appContext = LocalContext.current.applicationContext
 
     Column(
@@ -134,14 +143,16 @@ fun PosterCard(
                 // Long-press opens the quick-action menu only when a [menuItem] is attached; a card
                 // without one behaves exactly as before (combinedClickable with a null onLongClick
                 // is a plain clickable).
-                onLongClick = if (menuItem != null && menu != PosterCardMenu.NONE) {
+                onLongClickLabel = if (hasMenu && menu == PosterCardMenu.TRAILER_ONLY)
+                    stringResource(R.string.card_play_trailer) else null,
+                onLongClick = if (hasMenu) {
                     { menuOpen = true }
                 } else {
                     null
                 },
             ),
     ) {
-        if (menuItem != null) {
+        if (menuItem != null && hasMenu) {
             PosterQuickActionMenu(
                 item = menuItem,
                 menu = menu,
@@ -180,6 +191,7 @@ fun PosterCard(
                         .size(20.dp),
                 )
             }
+            moviePlayItem?.let { MoviePlayBadge(it) }
             if (progress != null && progress in 0f..1f) {
                 Box(
                     modifier = Modifier
@@ -201,16 +213,17 @@ fun PosterCard(
         // dropped when the user opts in. Labels shown is the default, today's look.
         if (showLabels ?: !posterStyle.hideLabels) {
             Text(
-                text = title,
+                text = title.displayLabel(),
                 style = VortXTheme.type.cardTitle.copy(color = if (active) colors.textPrimary else colors.textPrimary.copy(alpha = 0.92f)),
                 maxLines = 2,
                 minLines = if (reserveLabelSpace) 2 else 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 6.dp),
             )
-            if (subtitle != null) {
+            val caption = editionLabel ?: subtitle?.displayLabel()
+            if (caption != null) {
                 Text(
-                    text = subtitle,
+                    text = caption,
                     style = VortXTheme.type.label.copy(color = colors.textTertiary, fontSize = 12.sp),
                     maxLines = if (description != null || reserveLabelSpace) 2 else 1,
                     minLines = if (reserveLabelSpace) 2 else 1,
@@ -219,7 +232,7 @@ fun PosterCard(
             }
             description?.takeIf(String::isNotBlank)?.let {
                 Text(
-                    text = it,
+                    text = it.displayLabel(multiline = true),
                     style = VortXTheme.type.body.copy(color = colors.textSecondary),
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
@@ -248,32 +261,55 @@ internal fun PosterQuickActionMenu(
     onQuickView: (() -> Unit)? = null,
     repository: () -> CatalogRepository?,
 ) {
-    fun fire(action: suspend (CatalogRepository) -> Unit) {
+    val releaseDay = LocalHomeReleaseDay.current
+    val owner = if (releaseDay == null) null else releaseDay.discoveryOwner ?: LocalHomeWatch.current?.owner
+    val targets = if (expanded && menu == PosterCardMenu.CATALOG) trackerCardTargets(item, add = true) else null
+    // A null watched flag is the explicit Add to Library action.
+    fun fire(watched: Boolean?, choice: com.vortx.android.integrations.TrackerLibraryChoice? = null) {
         val repo = repository() ?: return
-        posterActionScope.launch { runCatching { action(repo) } }
         onDismiss()
+        posterActionScope.launch {
+            try {
+                if (choice?.current?.invoke() == false) return@launch
+                com.vortx.android.integrations.TrackerLibraryChoice.run(choice) {
+                    if (releaseDay == null) {
+                        if (watched == null) repo.saveToLibrary(item) else repo.setCatalogWatched(item, watched)
+                    } else if (owner != null && repo is NativeCatalogRepository && releaseDay.accepts(item)) {
+                        if (watched == null) repo.saveLibraryCard(item, owner) { releaseDay.accepts(item) }
+                        else repo.markLibraryCard(item, watched, owner) { releaseDay.accepts(item) }
+                    }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // The menu has dismissed. The next owner-scoped update remains authoritative.
+            }
+        }
     }
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+    CardTrailerMenu(item, expanded, onDismiss, onlyTrailer = menu == PosterCardMenu.TRAILER_ONLY) {
         when (menu) {
-            PosterCardMenu.NONE -> Unit
+            PosterCardMenu.NONE, PosterCardMenu.TRAILER_ONLY -> Unit
             PosterCardMenu.CATALOG -> {
                 onQuickView?.let { quickView ->
                     DropdownMenuItem(
                         text = { Text("Quick view") },
-                        onClick = { onDismiss(); quickView() },
+                        onClick = { onDismiss(); if (releaseDay?.accepts(item) != false) quickView() },
                     )
                 }
                 DropdownMenuItem(
-                    text = { Text("Add to Library") },
-                    onClick = { fire { it.saveToLibrary(item) } },
+                    text = {
+                        Text(if (targets == null || targets.names.isEmpty()) "Add to Library"
+                            else androidx.compose.ui.res.stringResource(com.vortx.android.R.string.tracker_card_add, targets.names))
+                    },
+                    onClick = { targets?.confirm { fire(watched = null, choice = it) } },
                 )
                 DropdownMenuItem(
                     text = { Text("Mark as Watched") },
-                    onClick = { fire { it.setCatalogWatched(item, true) } },
+                    onClick = { fire(watched = true) },
                 )
                 DropdownMenuItem(
                     text = { Text("Mark as Unwatched") },
-                    onClick = { fire { it.setCatalogWatched(item, false) } },
+                    onClick = { fire(watched = false) },
                 )
             }
             PosterCardMenu.CONTINUE_WATCHING -> {
@@ -322,7 +358,7 @@ fun DefaultPosterArt(title: String) {
             .background(posterBrush(title, accent)),
     ) {
         Text(
-            text = title,
+            text = title.displayLabel(),
             style = VortXTheme.type.label.copy(color = Color.White.copy(alpha = 0.92f)),
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,

@@ -96,6 +96,18 @@ func testValuesEqual() {
 // MARK: - 2. SettingsDirtyKeys: the differ (only USER-facing syncable keys are tracked)
 
 func testDifferTracksOnlySyncableChanges() {
+    for key in ["vortx.local.addonSearch.v1.opaque", "vortx.local.searchRecents.v1.opaque",
+                "stremiox.searchHistory.default", "stremiox.searchHistory." + UUID().uuidString] {
+        expect(!SettingsBackup.isSyncable(key), "search consent and recents stay out of account sync")
+        expect(SettingsBackup.fileDomain([key: ["test"]], badgeOwnerPrefix: nil).isEmpty,
+               "search consent and recents stay out of file backups")
+        expect(SettingsDirtyKeys.changedSyncableKeys(from: [:], to: [key: ["test"]],
+               isSyncable: SettingsBackup.isSyncable).isEmpty, "a local search change cannot queue a settings push")
+    }
+    let layout = "vortx.local.homeLayout.v1.opaque"
+    expect(!SettingsBackup.isSyncable(layout), "profile Home layout stays out of account sync")
+    expect(SettingsBackup.fileDomain([layout: Data([1])], badgeOwnerPrefix: nil).isEmpty,
+           "folder names stay out of file backups")
     let imported = "vortx.localTheme.v1.account.profile"
     expect(!SettingsBackup.isSyncable(imported), "imported palettes stay out of backups and sync")
     let importedChanges = SettingsDirtyKeys.changedSyncableKeys(from: [:], to: [imported: "local"], isSyncable: SettingsBackup.isSyncable)
@@ -151,6 +163,20 @@ func testMarkAndClearPushed() {
 @MainActor
 func testPullApplySkipsDirtyKey() {
     let d = UserDefaults.standard
+    let searchKeys = ["vortx.local.addonSearch.v1.opaque", "vortx.local.searchRecents.v1.opaque",
+                      "stremiox.searchHistory.default", "stremiox.searchHistory." + UUID().uuidString]
+    for key in searchKeys { d.set(["local"], forKey: key) }
+    let unowned = accountBlob(Dictionary(uniqueKeysWithValues: searchKeys.map { ($0, ["remote"]) }))
+    expectEqual((try? SettingsBackup.restore(from: unowned)) ?? -1, 0, "a pull cannot seed local search keys")
+    let merged = SettingsBackup.mergedSyncBlob(onto: unowned.base64EncodedString())
+    let decoded = merged.flatMap { try? SettingsBackup.decodeDomain(from: $0) }
+    expect(decoded != nil && SettingsBackup.appliedKeys(from: unowned).isEmpty,
+           "a remote search value cannot enter the applied settings baseline")
+    for key in searchKeys {
+        expect(d.stringArray(forKey: key) == ["local"] && decoded?[key] == nil,
+               "local search state survives a pull and remains absent from settings")
+        d.removeObject(forKey: key)
+    }
     d.removeObject(forKey: kToggle); d.removeObject(forKey: kSibling)
 
     // The account's settings blob still carries the STALE value (ratings OFF) plus a sibling the user did NOT

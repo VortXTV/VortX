@@ -15,7 +15,10 @@ struct DiscoverView: View {
     @ObservedObject private var collectionsHub = CollectionsHubModel.shared
     private var showCollectionsHub: Bool { catalogPrefs.showCollectionsDiscover }
     /// Presents the advanced filter panel (genre / year / age rating / duration / seasons / upcoming).
-    @State private var showFilters = false
+    @State private var showTogether = false
+    @StateObject private var draws = DiscoverDrawSession()
+    private var showFilters: Bool { draws.editor != nil }
+    private var query: DiscoverQuery { draws.query }
     @State private var filteredFill = CoreDiscover.FilteredFill()
     @State private var detail: CoreDiscover.ReturnTarget?
     @State private var posterReturn = TVPosterReturn<CoreDiscover.ReturnTarget>()
@@ -59,11 +62,21 @@ struct DiscoverView: View {
                         .padding(.bottom, Theme.Space.xl)
                     }
                     .task(id: detail) {
-                        guard detail == nil, !showFilters, engineActive, scenePhase == .active,
+                        guard detail == nil, !showFilters, !showTogether, draws.route == nil, engineActive, scenePhase == .active,
                               let key = posterReturn.begin(canRestore) else { return }
                         proxy.scrollTo(key, anchor: .center)
                     }
-                    .onPosterRemoteMove { if detail == nil && posterReturn.hasSelection { posterReturn.cancel() } }
+                    .onPosterRemoteMove { down, failed in
+                        if canMoveToPosters, posterReturn.hasSelection {
+                            posterReturn.remoteMove(down: down, failed: failed)
+                        }
+                    }
+                    .onChange(of: firstRequestedPoster) { _, target in
+                        guard let target, let filter = currentFilter, let item = visibleReturn(target),
+                              let key = posterReturn.beginFirst(target, key: item.catalogIdentity, filter: filter, canRestore)
+                        else { return }
+                        proxy.scrollTo(key, anchor: .center)
+                    }
                     .onChange(of: focusedTitle) { previous, current in
                         if posterReturn.hasSelection { posterReturn.focusMoved(from: previous, to: current) }
                     }
@@ -76,7 +89,9 @@ struct DiscoverView: View {
                 // Re-selecting the active Discover tab scrolls back to the top.
                 .scrollToTopOnBump(TabScrollKeys.discover)
             }
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
+            .background(TVTabStackAnchor(tab: 1))
+            .modifier(DiscoverDrawDestination(draws: draws))
             .navigationDestination(item: $detail) { target in
                 DetailView(type: target.type, id: target.id)
             }
@@ -91,18 +106,19 @@ struct DiscoverView: View {
             seed()
             autoFillFilteredGrid()
         }
-        .onChange(of: catalogPrefs.discoverFilters) {
-            posterReturn.cancel()
+        .onChange(of: query) {
+            if let currentFilter { posterReturn.changedFilter(currentFilter) }
+            else { posterReturn.cancel() }
             filteredFill = .init()
             focusModel.resetFocus()
             seed()
             autoFillFilteredGrid()
         }
-        .sheet(isPresented: $showFilters) {
+        .sheet(item: $draws.editor) { draft in
             if let discover = core.discover {
-                DiscoverFilterPanel(prefs: catalogPrefs,
-                                    genreOptions: genreOptions(discover),
-                                    showSeasons: isSeriesContext(discover)) { showFilters = false }
+                DiscoverFilterEditor(draft: draft, draws: draws) { filters in
+                    DiscoverFilterPanel(f: filters, genreOptions: genreOptions(discover), showSeasons: isSeriesContext(discover))
+                }
             }
         }
     }
@@ -110,10 +126,41 @@ struct DiscoverView: View {
     /// Load another Discover page when an active filter has left the visible grid thin and the catalog still
     /// has pages. No-op with no filters, at the catalog end, or while a page is already loading.
     private func autoFillFilteredGrid() {
-        let filters = catalogPrefs.discoverFilters
-        guard filters.isActive, let discover = core.discover, core.discoverHasNextPage else { return }
-        let shownCount = discover.items.filter { filters.matches($0, currentYear: Self.currentYear) }.count
+        let filters = query
+        guard filters.isActive, filters.permitsAutomaticPaging, let discover = core.discover, core.discoverHasNextPage else { return }
+        let shownCount = draws.matching(discover).count
         if filteredFill.claim(visibleCount: shownCount) { core.loadDiscoverNextPage(for: discover) }
+    }
+
+    private var canMoveToPosters: Bool {
+        detail == nil && !showFilters && !showTogether && draws.route == nil && engineActive && scenePhase == .active
+    }
+
+    private var firstRequestedPoster: CoreDiscover.ReturnTarget? {
+        guard canMoveToPosters, posterReturn.wantsFirst(cardFocused: focusedTitle != nil),
+              let discover = core.discover, let first = draws.matching(discover).first else { return nil }
+        return discover.returnTarget(for: first)
+    }
+
+    /// The old catalogue can still be mounted when Down arrives. Match the exact
+    /// provider, type, catalogue and genre before moving into the replacement grid.
+    private var currentFilter: [String]? {
+        guard let discover = core.discover, let request = discover.catalog.first?.request else { return nil }
+        let genre = discover.selectable.extra.first { $0.name.caseInsensitiveCompare("genre") == .orderedSame }
+        let selected = genre?.options.first(where: \.selected)?.value
+        return [request.base, request.path.type, request.path.id] + (selected.map { [$0] } ?? [])
+    }
+
+    private func select(_ request: CoreRequest, changed: Bool) {
+        if changed {
+            focusModel.resetFocus()
+            let genre = request.path.extra.first { $0.first?.caseInsensitiveCompare("genre") == .orderedSame }
+            let value = genre?.dropFirst().first
+            posterReturn.changedFilter([request.base, request.path.type, request.path.id] + (value.map { [$0] } ?? []))
+        } else {
+            posterReturn.cancel()
+        }
+        core.selectDiscover(request)
     }
 
     private func canRestore(_ target: CoreDiscover.ReturnTarget) -> Bool {
@@ -123,16 +170,12 @@ struct DiscoverView: View {
 
     private func visibleReturn(_ target: CoreDiscover.ReturnTarget) -> CoreMeta? {
         guard let item = core.discover?.restoredTitle(target) else { return nil }
-        let filters = catalogPrefs.discoverFilters
-        return !filters.isActive || filters.matches(item, currentYear: Self.currentYear) ? item : nil
+        let filters = query
+        return !filters.isActive || filters.matches(item, now: Date()) ? item : nil
     }
 
-    /// Current calendar year, used by the year-window + upcoming-only filters.
-    private static let currentYear = Calendar.current.component(.year, from: Date())
-
     private func seed() {
-        let filters = catalogPrefs.discoverFilters
-        let first = core.discover?.items.first { !filters.isActive || filters.matches($0, currentYear: Self.currentYear) }
+        let first = core.discover.flatMap { draws.matching($0).first }
         focusModel.seedIfEmpty(first?.focusedHero)
     }
 
@@ -144,9 +187,7 @@ struct DiscoverView: View {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(shown) { type in
                     Button {
-                        if !type.selected { focusModel.resetFocus() }
-                        posterReturn.cancel()
-                        core.selectDiscover(type.request)
+                        select(type.request, changed: !type.selected)
                     } label: { Text(type.type.capitalized) }
                         .buttonStyle(ChipButtonStyle(selected: type.selected))
                 }
@@ -160,9 +201,7 @@ struct DiscoverView: View {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(catalogs) { catalog in
                     Button {
-                        if !catalog.selected { focusModel.resetFocus() }
-                        posterReturn.cancel()
-                        core.selectDiscover(catalog.request)
+                        select(catalog.request, changed: !catalog.selected)
                     } label: { Text(catalog.catalog).lineLimit(1) }
                         .buttonStyle(ChipButtonStyle(selected: catalog.selected))
                 }
@@ -179,9 +218,7 @@ struct DiscoverView: View {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(genre.options) { option in
                         Button {
-                            if !option.selected { focusModel.resetFocus() }
-                            posterReturn.cancel()
-                            core.selectDiscover(option.request)
+                            select(option.request, changed: !option.selected)
                         } label: { Text(AddonTerms.localize(option.label)).lineLimit(1) }
                             .buttonStyle(ChipButtonStyle(selected: option.selected))
                     }
@@ -194,12 +231,21 @@ struct DiscoverView: View {
     /// The screen title plus the Filters entry (with an active-count badge). The button appears only once a
     /// catalog is loaded, so it can hand the panel the current catalog's genre + type context.
     @ViewBuilder private func titleRow(hasCatalog: Bool) -> some View {
-        let filters = catalogPrefs.discoverFilters
+        let filters = query
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
             Text("Discover").screenTitleStyle()
             Spacer(minLength: Theme.Space.md)
             if hasCatalog {
-                Button { posterReturn.cancel(); showFilters = true } label: {
+                PickTogetherButton(presented: $showTogether, draws: draws, isActive: engineActive && detail == nil && !showFilters && draws.route == nil,
+                                   onBegin: { posterReturn.cancel() }) { item in
+                    guard detail == nil, engineActive else { return }
+                    detail = core.discover?.returnTarget(for: item)
+                }
+                if let page = core.discover?.pageGeneration {
+                    DiscoverPickButton(draws: draws, page: page, query: filters,
+                                       isActive: engineActive && detail == nil && !showFilters && !showTogether)
+                }
+                Button { posterReturn.cancel(); draws.edit() } label: {
                     Label(filters.isActive ? "Filters (\(filters.activeCount))" : "Filters",
                           systemImage: "line.3.horizontal.decrease.circle")
                 }
@@ -213,11 +259,12 @@ struct DiscoverView: View {
     /// (no items yet) it shows the spinner; once items exist but a filter matches none of them it shows a
     /// clear empty state instead of an endless spinner.
     @ViewBuilder private func results(_ discover: CoreDiscover) -> some View {
-        let filters = catalogPrefs.discoverFilters
+        let filters = query
         let raw = discover.items
-        let shown = filters.isActive ? raw.filter { filters.matches($0, currentYear: Self.currentYear) } : raw
+        let shown = draws.matching(discover)
         if filters.isActive, !raw.isEmpty {
             filterSummary(shown: shown.count)
+                .task(id: draws.expiration) { await draws.refreshAtBoundary() }
         }
         if discover.hasFailedPage, !discover.isLoadingPage {
             VStack(spacing: Theme.Space.md) {
@@ -257,18 +304,22 @@ struct DiscoverView: View {
 
     /// A compact "N shown" line with a one-tap Clear, shown only while a filter is active.
     private func filterSummary(shown: Int) -> some View {
-        HStack(spacing: Theme.Space.sm) {
+        let viewer = SearchHistoryStore.currentViewer(includingKids: true)
+        return HStack(spacing: Theme.Space.sm) {
             Text("\(shown) shown").font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-            Button { catalogPrefs.discoverFilters = .empty } label: { Text("Clear filters") }
+            Button { draws.clear(for: viewer) } label: { Text("Clear filters") }
                 .buttonStyle(ChipButtonStyle(selected: false))
+            DiscoverReviewButton(draws: draws, page: core.discover?.pageGeneration, query: query,
+                                 isActive: canMoveToPosters)
         }
         .padding(.horizontal, Theme.Space.screenEdge)
     }
 
     private var emptyFiltered: some View {
-        VStack(spacing: Theme.Space.md) {
+        let viewer = SearchHistoryStore.currentViewer(includingKids: true)
+        return VStack(spacing: Theme.Space.md) {
             Text("No results match your filters.").font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
-            Button { catalogPrefs.discoverFilters = .empty } label: { Text("Clear filters") }
+            Button { draws.clear(for: viewer) } label: { Text("Clear filters") }
                 .buttonStyle(ChipButtonStyle(selected: false))
         }
         .padding(Theme.Space.xxl).frame(maxWidth: .infinity)
@@ -289,7 +340,7 @@ struct DiscoverView: View {
                     .id(item.catalogIdentity)
                     .focused($focusedTitle, equals: item.catalogIdentity)
                     .whenPosterVisible(posterReturn.ticket(for: item.catalogIdentity)) { ticket in
-                        guard detail == nil, !showFilters, engineActive, scenePhase == .active,
+                        guard detail == nil, !showFilters, !showTogether, draws.route == nil, engineActive, scenePhase == .active,
                               posterReturn.finish(ticket, key: item.catalogIdentity, canRestore) else { return }
                         focusedTitle = item.catalogIdentity
                     }
@@ -297,7 +348,7 @@ struct DiscoverView: View {
                     // (same shared engine path the touch grid uses). With a filter on, the last visible card
                     // is the last MATCH; the auto-fill onChange handlers keep paging past a filtered-out tail.
                     .onAppear {
-                        if item.catalogIdentity == shown.last?.catalogIdentity {
+                        if query.permitsAutomaticPaging, item.catalogIdentity == shown.last?.catalogIdentity {
                             core.loadDiscoverNextPage(for: discover)
                         }
                     }
@@ -346,54 +397,24 @@ struct DiscoverView: View {
 
 // MARK: - Filter panel (tvOS)
 
-/// The advanced Discover filter sheet: genre include/exclude (tri-state chips), a release-year window (decade
-/// chips read as a range), an upcoming-only switch, age ratings, a runtime window, and a season-count window
-/// (series). Every control binds to the shared `CatalogPreferences.discoverFilters`, so a change persists and
-/// the grid behind the sheet re-filters live. All chips reuse `ChipButtonStyle`, so the panel matches the rest
-/// of Discover at ten feet: neutral glass, ember for included/selected, the danger tint for an excluded genre.
+/// Classic chips participate in the same cancellable draft as terms and metadata.
 struct DiscoverFilterPanel: View {
-    @ObservedObject var prefs: CatalogPreferences
+    @Binding var f: DiscoverFilters
     let genreOptions: [String]
     let showSeasons: Bool
-    let onClose: () -> Void
 
-    private var f: DiscoverFilters { prefs.discoverFilters }
     private func update(_ change: (inout DiscoverFilters) -> Void) {
-        var next = prefs.discoverFilters
+        var next = f
         change(&next)
-        prefs.discoverFilters = next
+        f = next
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                headerRow
-                if !genreOptions.isEmpty { genreSection }
-                yearSection
-                ageSection
-                durationSection
-                if showSeasons { seasonSection }
-            }
-            .padding(.horizontal, Theme.Space.screenEdge)
-            .padding(.vertical, Theme.Space.xl)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .vortxDialogSurface()
-    }
-
-    // MARK: sections
-
-    private var headerRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
-            Text("Filters").screenTitleStyle()
-            Spacer(minLength: Theme.Space.md)
-            if f.isActive {
-                Button { prefs.discoverFilters = .empty } label: { Text("Clear all") }
-                    .buttonStyle(ChipButtonStyle(selected: false, accent: Theme.Palette.danger, accentText: Theme.Palette.danger))
-            }
-            Button { onClose() } label: { Text("Done") }
-                .buttonStyle(ChipButtonStyle(selected: true))
-        }
+        if !genreOptions.isEmpty { genreSection }
+        yearSection
+        ageSection
+        durationSection
+        if showSeasons { seasonSection }
     }
 
     private var genreSection: some View {
@@ -416,7 +437,7 @@ struct DiscoverFilterPanel: View {
     }
 
     private var yearSection: some View {
-        section("Release years", caption: "Pick a decade, or two to span a range. Upcoming keeps this year and later.") {
+        section("Release years", caption: "Pick a decade, or two to span a range. Upcoming requires a known future release date.") {
             ForEach(DiscoverFilterOptions.decades) { d in
                 Button { toggleDecade(d) } label: { Text(d.label) }
                     .buttonStyle(ChipButtonStyle(selected: selectedDecades.contains(d.id)))

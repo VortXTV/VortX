@@ -4559,7 +4559,7 @@ diff --git a/Sources/BuildScripts/dovi-source-build.py b/Sources/BuildScripts/do
 new file mode 100644
 --- /dev/null
 +++ b/Sources/BuildScripts/dovi-source-build.py
-@@ -0,0 +1,957 @@
+@@ -0,0 +1,965 @@
 +#!/usr/bin/env python3
 +"""Offline libdovi 3.4 producer proposal. No input acquisition or SDK acceptance.
 +
@@ -4871,8 +4871,8 @@ new file mode 100644
 +        handle.write("\n")
 +
 +
-+DOVI_POLICY_SHA = 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7de90'
-+DOVI_BOOTSTRAP_OPERATOR_SHA = 'fc88799a93fb674a535fc51895b27d9b67c14fda57a05261ce6dcd35218f1906'
++DOVI_POLICY_SHA = '65be733179a2e8eacb6cb489df1d4bfdfe4f91a427a76c33c51ccfe38844dc81'
++DOVI_BOOTSTRAP_OPERATOR_SHA = '22c606910d40df673a6966c9f70a042b4129fc11cc2a09b6b5c879560ae2fd3c'
 +# These functions are embedded independently in the producer and consumer.
 +# Neither maintained reader imports or executes the native producer helper.
 +DOVI_PROFILE = 'native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8'
@@ -5123,12 +5123,20 @@ new file mode 100644
 +            host_build.get('globallyInstalled') is False and host_build.get('operatorSHA256')==DOVI_BOOTSTRAP_OPERATOR_SHA==dv_hash(bodies['hostToolOperator']) and
 +            host_build.get('vendorIndexSHA256')==dv_hash(bodies['vendorIndex']), 'built host tool provenance')
 +    bootstrap,bootstrap_admission=(dv_json(bodies[key]) for key in ('bootstrapInputs','bootstrapAdmission'))
++    dv_need(bootstrap.get('policySHA256')==DOVI_POLICY_SHA and
++            pins.get('hostToolBuildSHA256')==dv_hash(bodies['hostToolBuild']),'host bootstrap policy and reviewed build')
++    for key in ('operatorSHA256','sourceCrateSHA256','packageLockSHA256','compilerSHA256','vendorIndexSHA256',
++                'vendorCaptureSHA256','sourceDirectory','command','executionCommand','environment',
++                'executionTimeoutSeconds','sandboxProfileSHA256'):
++        dv_need(key in bootstrap and key in host_build and dv_equal(bootstrap[key],host_build[key]),
++                'host bootstrap/build conservation')
 +    dv_need(host_build.get('bootstrapInputsSHA256')==dv_hash(bodies['bootstrapInputs']) and
 +            host_build.get('bootstrapAdmissionSHA256')==dv_hash(bodies['bootstrapAdmission']) and
 +            bootstrap_admission.get('scope')=='cargo-c-host-bootstrap-only' and bootstrap_admission.get('sourceInputsAccepted') is True and
 +            bootstrap_admission.get('inputsSHA256')==dv_hash(bodies['bootstrapInputs']),'actual compiler bootstrap receipt binding')
-+    for key in ('toolchainRoot','toolchainNodes','vendorNodes','appleTools','hostNativeTools','sdks','sandboxExec'):
-+        dv_need(dv_equal(bootstrap[key],pins[key]),'host bootstrap/final provider conservation')
++    for key in ('schema','profile','sourceCommit','cargoCCommit','toolchainRoot','toolchainNodes','cargoCRoot',
++                'vendorRoot','vendorNodes','appleTools','hostNativeTools','sdks','sandboxExec'):
++        dv_need(key in bootstrap and key in pins and dv_equal(bootstrap[key],pins[key]),'host bootstrap/final provider conservation')
 +    source=work/'dist/dovi-inputs/host-source/cargo-c-0.10.26+cargo-0.100.0';target=work/'dist/dovi-inputs/host-target'
 +    expected_command=[str(roots['toolchainRoot']/'bin/cargo'),'build','--frozen','--offline','--release','--features=vendored-openssl','--bin=cargo-cinstall','-j1',
 +      '--manifest-path='+str(source/'Cargo.toml'),'--target-dir='+str(target),'-vv']
@@ -6794,7 +6802,7 @@ new file mode 100644
 @@ -0,0 +1,245 @@
 +{
 +  "abiProbeSourceSHA256": "86f693b998a5f2451cc3075d36b3171d870960972ce9cf7029813b80cfce4b38",
-+  "bootstrapOperatorSHA256": "fc88799a93fb674a535fc51895b27d9b67c14fda57a05261ce6dcd35218f1906",
++  "bootstrapOperatorSHA256": "22c606910d40df673a6966c9f70a042b4129fc11cc2a09b6b5c879560ae2fd3c",
 +  "cApiFeatures": [
 +    "capi",
 +    "serde"

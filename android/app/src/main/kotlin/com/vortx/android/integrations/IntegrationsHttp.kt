@@ -1,6 +1,11 @@
 package com.vortx.android.integrations
 
+import com.vortx.android.diagnostics.DeviceServiceHealth
+import com.vortx.android.diagnostics.HealthService
+import com.vortx.android.diagnostics.healthReply
+import com.vortx.android.diagnostics.healthTransportFailure
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -30,32 +35,48 @@ internal object IntegrationsHttp {
         headers: Map<String, String> = emptyMap(),
         body: String? = null,
         followRedirects: Boolean = true,
-    ): Response = withContext(Dispatchers.IO) {
-        var connection: HttpURLConnection? = null
-        try {
-            connection = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                requestMethod = method.uppercase()
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
-                useCaches = false
-                instanceFollowRedirects = followRedirects
-                headers.forEach { (name, value) -> setRequestProperty(name, value) }
-                if (body != null) {
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json")
-                    outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+    ): Response {
+        // Device-code polling may deliberately return a pending or denied authorisation.
+        val service = when {
+            "Authorization" !in headers -> null
+            urlString.startsWith("${TraktAuth.API_BASE}/") -> HealthService.TRAKT
+            urlString.startsWith("${SIMKLAuth.API_BASE}/") -> HealthService.SIMKL
+            else -> null
+        }
+        val permit = service?.let(DeviceServiceHealth.history::permit)
+        return withContext(Dispatchers.IO) {
+            val observation = permit?.begin()
+            var connection: HttpURLConnection? = null
+            try {
+                val target = URL(urlString)
+                connection = (target.openConnection() as HttpURLConnection).apply {
+                    requestMethod = method.uppercase()
+                    connectTimeout = TIMEOUT_MS
+                    readTimeout = TIMEOUT_MS
+                    useCaches = false
+                    instanceFollowRedirects = followRedirects
+                    headers.forEach { (name, value) -> setRequestProperty(name, value) }
+                    if (body != null) {
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    }
                 }
+                val status = connection.responseCode
+                val stream = if (status in 200..399) connection.inputStream else connection.errorStream
+                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                if (observation != null && isActive && connection.url.host == target.host &&
+                    connection.url.protocol == target.protocol && connection.url.port == target.port)
+                    observation.finish(healthReply(status))
+                Response(status, text)
+            } catch (error: IOException) {
+                if (isActive) observation?.finish(healthTransportFailure(error))
+                // Offline / DNS / TLS / timeout: report a transport failure (status 0) rather than throwing,
+                // so a network outage never blocks playback or crashes the auth flow.
+                Response(0, "")
+            } finally {
+                connection?.disconnect()
             }
-            val status = connection.responseCode
-            val stream = if (status in 200..399) connection.inputStream else connection.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            Response(status, text)
-        } catch (_: IOException) {
-            // Offline / DNS / TLS / timeout: report a transport failure (status 0) rather than throwing,
-            // so a network outage never blocks playback or crashes the auth flow.
-            Response(0, "")
-        } finally {
-            connection?.disconnect()
         }
     }
 }

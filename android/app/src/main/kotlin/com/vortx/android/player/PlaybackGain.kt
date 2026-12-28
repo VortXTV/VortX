@@ -48,8 +48,17 @@ internal class PlaybackGain(private val live: () -> Boolean) {
         return id != null
     }
 
+    private var boostAllowed = true
+
+    @Synchronized fun setCeiling(percent: Int) {
+        val allowed = percent == 100
+        if (boostAllowed == allowed) return
+        boostAllowed = allowed
+        processing = Processing(false, processing.preset)
+    }
+
     @Synchronized fun offer(): PlaybackOverride? =
-        if (current()) PlaybackOverride(processing.boosted, processing) else null
+        if (boostAllowed && current()) PlaybackOverride(processing.boosted, processing) else null
 
     @Synchronized fun toggle(shown: PlaybackOverride): Boolean {
         if (offer() != shown) return false

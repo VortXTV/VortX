@@ -43,6 +43,8 @@ struct FeaturedHeroTintSnapshot<Tint> {
 /// full-screen native player cover. The cross-fade, rotation, and the hero clip honour
 /// `accessibilityReduceMotion` (the view swaps instantly and the clip is skipped when set).
 struct FeaturedHeroView: View {
+    @Environment(\.browseDecorations) private var decorations
+    @Environment(\.browseRendering) private var rendering
     @ObservedObject var model: FeaturedHeroModel
     /// Open the featured title's detail page (hero Play button).
     let onOpen: (FeaturedHeroItem) -> Void
@@ -60,6 +62,7 @@ struct FeaturedHeroView: View {
     @ObservedObject private var playbackGate = FullscreenPlaybackGate.shared
     @EnvironmentObject private var theme: ThemeManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.cinemaNavigationArtworkInset) private var navigationArtworkInset
     @Environment(\.ambientShowing) private var ambientShowing
     /// The "Auto-play trailers" setting, honored by the other three hero clip call sites (tvOS home + both
@@ -90,7 +93,7 @@ struct FeaturedHeroView: View {
 
     private var heroTintKey: FeaturedHeroTintKey {
         .init(id: model.hero?.id, type: model.hero?.type,
-              artwork: model.hero?.backdrop ?? model.hero?.poster)
+              artwork: decorations ? (model.hero?.backdrop ?? model.hero?.poster) : nil)
     }
     private var currentHeroTint: Color? { heroTint?.value(for: heroTintKey) }
 
@@ -146,6 +149,10 @@ struct FeaturedHeroView: View {
 
     var body: some View {
         confinedHero
+            .onAppear { model.setLightweightBrowsing(rendering.lightweight) }
+            .onValueChange(of: rendering.lightweight) { model.setLightweightBrowsing($0) }
+            .trailerExpandControl()
+            .trailerIdleScope(onPlaying: model.setAudiblePreview)
             .cinemaHeroCard()
             .padding(.horizontal, CinemaHeroCardGeometry.inset)
             .padding(.top, Theme.Space.xs)
@@ -206,7 +213,7 @@ struct FeaturedHeroView: View {
         // already edge-to-edge, a fixed-height ambient scroll-header.
         // Animate the swap on the hero id; the model already wraps content changes in the matching
         // cross-fade, but keying the container guarantees art + overlay move as one.
-        .animation(reduceMotion ? nil : .easeOut(duration: FeaturedHeroModel.heroCrossfade),
+        .animation(reduceMotion || !decorations ? nil : .easeOut(duration: FeaturedHeroModel.heroCrossfade),
                    value: model.hero?.id)
         // Dynamic dominant-color backdrop: recompute the band's base tint per featured title, off-main and
         // cached (PosterImageLoader.averageColor). Cross-fades with the art; nil keeps the canvas fallback.
@@ -363,7 +370,7 @@ struct FeaturedHeroView: View {
     private var cachedPosterImage: VXPosterImage? {
         guard let poster = model.hero?.poster, let url = URL(string: poster) else { return nil }
         return PosterImageLoader.cached(url, maxPixel: Self.posterFallbackMaxPixel)
-            ?? PosterImageLoader.cached(url)
+            ?? PosterImageLoader.cached(url, maxPixel: CGFloat(rendering.posterPixels))
     }
 
     @ViewBuilder
@@ -390,25 +397,28 @@ struct FeaturedHeroView: View {
         // S5: title, meta, synopsis, actions, dots. The action row no longer splits the text block; the
         // buttons sit below the copy, matching the detail hero (iOSDetailView heroBelow / heroContent).
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            // The ember uppercase kicker above the title (redesign mockup). Ember-tinted (the hero kicker is
-            // the accent, unlike the dim tertiary shelf eyebrows), with a soft shadow so it reads over art.
-            if let eyebrow {
-                Text(eyebrow)
-                    .eyebrowStyle(Theme.Palette.accent)
-                    .shadow(color: .black.opacity(0.5), radius: 8, y: 2)
-                    .accessibilityHidden(true)   // decorative kicker; the title/meta carry the VoiceOver content
+            Group {
+                // The ember uppercase kicker above the title (redesign mockup). Ember-tinted (the hero kicker is
+                // the accent, unlike the dim tertiary shelf eyebrows), with a soft shadow so it reads over art.
+                if let eyebrow {
+                    Text(eyebrow)
+                        .eyebrowStyle(Theme.Palette.accent)
+                        .shadow(color: .black.opacity(0.5), radius: 8, y: 2)
+                        .accessibilityHidden(true)   // decorative kicker; the title/meta carry the VoiceOver content
+                }
+                titleOrLogo(hero)
+                metaRow(hero)
+                if let overview = hero.description, !overview.isEmpty {
+                    Text(verbatim: overview.addonDisplayParagraph)
+                        .font(Theme.Typography.body)
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                        .lineLimit(2)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: Theme.Space.readableColumn, alignment: .leading)
+                }
             }
-            titleOrLogo(hero)
-            metaRow(hero)
-            if let overview = hero.description, !overview.isEmpty {
-                Text(overview)
-                    .font(Theme.Typography.body)
-                    .foregroundStyle(Theme.Palette.textSecondary)
-                    .lineLimit(2)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: Theme.Space.readableColumn, alignment: .leading)
-            }
+            .trailerChrome()
             actionRow(hero)
             pagerDots
         }
@@ -448,7 +458,7 @@ struct FeaturedHeroView: View {
                 let flick = value.predictedEndTranslation.width
                 guard abs(dx) > abs(value.translation.height) * 1.4,
                       abs(dx) > Self.swipeDistance || abs(flick) > Self.swipeDistance * 2 else { return }
-                model.step(by: dx < 0 ? 1 : -1)
+                model.step(by: (dx < 0) != (layoutDirection == .rightToLeft) ? 1 : -1)
             }
     }
 
@@ -460,11 +470,11 @@ struct FeaturedHeroView: View {
     @ViewBuilder private var pagingArrows: some View {
         if model.pageCount > 1 {
             HStack(spacing: Theme.Space.sm) {
-                CircleIconButton(systemName: "chevron.left", diameter: Theme.Control.circleChrome) {
+                CircleIconButton(systemName: "chevron.backward", diameter: Theme.Control.circleChrome) {
                     model.step(by: -1)
                 }
                 .accessibilityLabel("Previous featured title")
-                CircleIconButton(systemName: "chevron.right", diameter: Theme.Control.circleChrome) {
+                CircleIconButton(systemName: "chevron.forward", diameter: Theme.Control.circleChrome) {
                     model.step(by: 1)
                 }
                 .accessibilityLabel("Next featured title")
@@ -486,13 +496,14 @@ struct FeaturedHeroView: View {
         // Prefer a pooled LOCALIZED logo (user-language clearlogo) over the add-on/metahub logo when one exists.
         ResolvedTitleLogo(id: hero.defaultVideoId ?? hero.id, type: hero.type,
                           fallbackLogo: l10n.logo(for: hero.id) ?? hero.logo,
-                          maxWidth: 320, maxHeight: 110, accessibilityName: l10n.title(for: hero.id) ?? hero.name) {
+                          maxWidth: 320, maxHeight: 110, accessibilityName: (l10n.title(for: hero.id) ?? hero.name).addonDisplayText) {
             heroTitle(hero)
         }
     }
 
     private func heroTitle(_ hero: FeaturedHeroItem) -> some View {
-        Text(l10n.title(for: hero.id) ?? hero.name)
+        Text(verbatim: (l10n.title(for: hero.id) ?? hero.name).addonDisplayText)
+            .accessibilityAddTraits(.isHeader)
             .font(Theme.Typography.hero).tracking(-1)
             .foregroundStyle(Theme.Palette.textPrimary)
             .lineLimit(2).minimumScaleFactor(0.6)
@@ -511,18 +522,18 @@ struct FeaturedHeroView: View {
             if let imdb = hero.imdbRating {
                 HStack(spacing: 5) {
                     Image(systemName: "star.fill").foregroundStyle(Theme.Palette.accent)
-                    Text(imdb).foregroundStyle(Theme.Palette.textSecondary)
+                    Text(verbatim: imdb.addonDisplayText).foregroundStyle(Theme.Palette.textSecondary)
                 }
                 .font(Theme.Typography.label)
             }
             if let r = hero.releaseInfo {
-                Text(r).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                Text(verbatim: r.addonDisplayText).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
             if let rt = hero.runtime {
-                Text(rt).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                Text(verbatim: rt.addonDisplayText).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
             ForEach(Array(hero.genres.prefix(2)), id: \.self) { genre in
-                MetaBadge(text: genre)
+                MetaBadge(text: genre.addonDisplayText)
             }
         }
         // Combine the rating/year/runtime/genre tokens into one VoiceOver phrase.
@@ -853,19 +864,21 @@ private struct KenBurnsLayerHost: UIViewRepresentable {
     let backdrop: String?
     let poster: String?
     let reduceMotion: Bool
+    @Environment(\.browseDecorations) private var decorations
+    @Environment(\.browseRendering) private var rendering
     var usesAcceptedImageFallback = false
 
     func makeCoordinator() -> KenBurnsLoader { KenBurnsLoader() }
 
     func makeUIView(context: Context) -> KenBurnsBackingView {
         let view = KenBurnsBackingView(frame: .zero)
-        KenBurnsPan.configure(view.artLayer, reduceMotion: reduceMotion, epoch: view.animationEpoch)
+        KenBurnsPan.configure(view.artLayer, reduceMotion: reduceMotion || !decorations, epoch: view.animationEpoch)
         load(on: view, coordinator: context.coordinator)
         return view
     }
 
     func updateUIView(_ view: KenBurnsBackingView, context: Context) {
-        KenBurnsPan.reconcile(view.artLayer, reduceMotion: reduceMotion, epoch: view.animationEpoch)
+        KenBurnsPan.reconcile(view.artLayer, reduceMotion: reduceMotion || !decorations, epoch: view.animationEpoch)
         load(on: view, coordinator: context.coordinator)
     }
 
@@ -883,10 +896,9 @@ private struct KenBurnsLayerHost: UIViewRepresentable {
 
     private func heroMaxPixel(for view: UIView) -> Int {
         let bounds = view.window?.screen.nativeBounds ?? UIScreen.main.nativeBounds
-        return HeroArtworkQualityPolicy.maxPixel(
-            for: .mobile,
-            displayLongEdge: Int(max(bounds.width, bounds.height))
-        )
+        let edge = Int(max(bounds.width, bounds.height))
+        let requested = HeroArtworkQualityPolicy.maxPixel(for: .mobile, displayLongEdge: edge)
+        return rendering.heroPixels(requested, display: edge)
     }
 }
 #elseif canImport(AppKit)
@@ -931,20 +943,22 @@ private struct KenBurnsLayerHost: NSViewRepresentable {
     let backdrop: String?
     let poster: String?
     let reduceMotion: Bool
+    @Environment(\.browseDecorations) private var decorations
+    @Environment(\.browseRendering) private var rendering
     var usesAcceptedImageFallback = false
 
     func makeCoordinator() -> KenBurnsLoader { KenBurnsLoader() }
 
     func makeNSView(context: Context) -> KenBurnsBackingView {
         let view = KenBurnsBackingView(frame: .zero)
-        KenBurnsPan.configure(view.artLayer, reduceMotion: reduceMotion, epoch: view.animationEpoch)
+        KenBurnsPan.configure(view.artLayer, reduceMotion: reduceMotion || !decorations, epoch: view.animationEpoch)
         load(on: view, coordinator: context.coordinator)
         installScreenChangeHandler(on: view, coordinator: context.coordinator)
         return view
     }
 
     func updateNSView(_ view: KenBurnsBackingView, context: Context) {
-        KenBurnsPan.reconcile(view.artLayer, reduceMotion: reduceMotion, epoch: view.animationEpoch)
+        KenBurnsPan.reconcile(view.artLayer, reduceMotion: reduceMotion || !decorations, epoch: view.animationEpoch)
         load(on: view, coordinator: context.coordinator)
         installScreenChangeHandler(on: view, coordinator: context.coordinator)
     }
@@ -963,10 +977,11 @@ private struct KenBurnsLayerHost: NSViewRepresentable {
 
     private func heroMaxPixel(for view: NSView) -> Int {
         guard let screen = view.window?.screen ?? NSScreen.main else {
-            return HeroArtworkQualityPolicy.fullHDLongEdge
+            return rendering.heroPixels(HeroArtworkQualityPolicy.fullHDLongEdge)
         }
         let longEdge = max(screen.frame.width, screen.frame.height) * screen.backingScaleFactor
-        return HeroArtworkQualityPolicy.maxPixel(for: .macOS, displayLongEdge: Int(longEdge))
+        let requested = HeroArtworkQualityPolicy.maxPixel(for: .macOS, displayLongEdge: Int(longEdge))
+        return rendering.heroPixels(requested, display: Int(longEdge))
     }
 
     /// SwiftUI reuses the representable's coordinator while replacing its value. Refresh this closure on every

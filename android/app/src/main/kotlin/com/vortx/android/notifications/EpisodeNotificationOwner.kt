@@ -3,6 +3,8 @@ package com.vortx.android.notifications
 import com.vortx.android.data.ContinueWatchingOwner
 import java.security.MessageDigest
 
+internal const val EPISODE_DAY_MILLIS = 86_400_000L
+
 /** The mounted checkpoint scope and selected profile are stable across process death. */
 @ConsistentCopyVisibility
 internal data class EpisodeNotificationOwner private constructor(val scopeDigest: String, val profileId: String) {
@@ -25,7 +27,7 @@ internal data class EpisodeNotificationOwner private constructor(val scopeDigest
     fun retainsWork(
         tags: Set<String>,
         eligibleSeries: Set<String>,
-        desiredEvents: Set<String>,
+        desiredEvents: Set<String>?,
         nowMillis: Long,
     ): Boolean {
         val event = tags.singleOrNull { it.startsWith(eventPrefix) } ?: return false
@@ -34,7 +36,10 @@ internal data class EpisodeNotificationOwner private constructor(val scopeDigest
         if (separator <= 0) return false
         val airTime = episode.substring(0, separator).toLongOrNull()?.takeIf { it > 0 } ?: return false
         val series = episode.substring(separator + 1)
-        return series in eligibleSeries && (airTime <= nowMillis || event in desiredEvents)
+        if (series !in eligibleSeries) return false
+        if (airTime <= nowMillis) return nowMillis - airTime < EPISODE_DAY_MILLIS
+        return airTime - nowMillis <= NewEpisodeNotifications.HORIZON_DAYS * EPISODE_DAY_MILLIS &&
+            (desiredEvents == null || event in desiredEvents)
     }
 
     companion object {

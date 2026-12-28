@@ -15,6 +15,9 @@ import SwiftUI
         check(form != nil, "the editor's body is a Form")
         let inForm = form ?? ""
         check(inForm.contains("Picker<") && inForm.contains("NZBSearchMode"), "the editor exposes a search mode picker")
+        check(inForm.contains("NZBFormatPreviewSection"), "offline field preview is reachable in the editor")
+        let settings = String(reflecting: type(of: NZBIndexerSettingsView().body))
+        check(settings.contains("NZBQuotaLine"), "a saved indexer's last quota is reachable in settings")
         check(inForm.contains("NZBIndexerTestResultRow"), "the Test section and its result row are inside the Form")
         check(inForm.components(separatedBy: "NZBIndexerTestResultRow").count == 2, "the Form shows one test result row")
         check(!tree.replacingOccurrences(of: inForm, with: "").contains("NZBIndexerTestResultRow"),

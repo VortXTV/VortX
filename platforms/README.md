@@ -5,9 +5,9 @@ source. Packaging requires the relevant SDK/signing setup and physical-TV valida
 does not establish a store release or verified playback on a particular LG/Samsung model.
 
 This folder packages the existing VortX webapp (`../webapp`) as installable **LG webOS** and **Samsung
-Tizen** TV apps. It is **additive**: it reuses the same `npm run build` output the browser target
-(`web.vortx.tv`) ships, wraps that `dist/` with a platform manifest and icons, and turns on a 10-foot
-remote-input layer at runtime. The webapp is **not forked** and the web build is unchanged.
+Tizen** TV apps. The TV build uses the same source as `web.vortx.tv` and resolves scripts, styles and
+icons relative to the installed app. Each package includes its platform manifest and enables
+remote navigation at runtime.
 
 Why the webapp fits a TV directly: it is a socketless surface. It talks to the add-on protocol and plays
 **direct / debrid / HLS** sources in a plain HTML5 `<video>` (`hls.js` for `.m3u8`) with **no streaming
@@ -62,11 +62,11 @@ platforms/build-tv.sh tizen     # build + stage + validate config.xml   (+ packa
 node platforms/gen-icons.mjs
 ```
 
-`build-tv.sh` runs the shared `npm run build`, copies `dist/` + the manifest + icons into
-`platforms/<p>/.stage/`, and validates the manifest. If the platform SDK CLI is installed it packages the
-`.ipk` / `.wgt`; otherwise it stages and prints the exact package command (it never fabricates an artifact).
+`build-tv.sh` builds in a temporary directory with `--base=./` and moves the result to
+`platforms/<p>/.stage/`, leaving `webapp/dist/` intact. It adds icons and validates the manifest.
+With the platform SDK installed, it packages the `.ipk` or `.wgt`. Otherwise it prints the package command.
 
-Packaged files do not receive Cloudflare Pages `_headers`. After copying the shared output,
+Packaged files do not receive Cloudflare Pages `_headers`. After staging the TV build,
 the builder injects the authoritative CSP from `webapp/public/_headers` into the staged
 HTML before scripts/resources. Missing/unsafe CSP stops the builder before any packaging
 command. This preserves arbitrary HTTPS provider/media hosts, HLS blob workers

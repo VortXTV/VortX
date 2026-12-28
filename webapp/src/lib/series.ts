@@ -12,10 +12,14 @@ export function isSeries(type: string): boolean {
 }
 
 /** A programme schedule is not another inventory of this series. */
-export function isSchedule(item: { type?: unknown; isLive?: unknown; live?: unknown;
-  behaviorHints?: { hasScheduledVideos?: unknown; isLive?: unknown } }): boolean {
-  return (typeof item.type === "string" && isLiveType(item.type)) || !!item.isLive || !!item.live ||
-    !!item.behaviorHints?.hasScheduledVideos || !!item.behaviorHints?.isLive;
+type ScheduleFlags = {
+  isLive?: unknown; live?: unknown; scheduled?: unknown; isScheduled?: unknown; hasScheduledVideos?: unknown;
+  is_live?: unknown; is_scheduled?: unknown; has_scheduled_videos?: unknown;
+};
+export function isSchedule(item: ScheduleFlags & { type?: unknown; behaviorHints?: ScheduleFlags }): boolean {
+  const flagged = (row?: ScheduleFlags) => !!(row?.isLive || row?.live || row?.scheduled || row?.isScheduled ||
+    row?.hasScheduledVideos || row?.is_live || row?.is_scheduled || row?.has_scheduled_videos);
+  return (typeof item.type === "string" && isLiveType(item.type)) || flagged(item) || flagged(item.behaviorHints);
 }
 
 /** A movie's add-on request may use an IMDb video ID while the catalog and progress keep their own ID. */
@@ -92,7 +96,12 @@ export function seriesEpisodes(seriesId: string, videos: unknown, source: "origi
     for (const key of ["title", "name", "released", "overview", "description"] as const) {
       if (typeof row[key] === "string") video[key] = row[key];
     }
+    if (source === "original" && (row.isSeriesFinale === true || row.seriesFinale === true ||
+        row.episode_type === "series_finale")) video.seriesFinale = true;
     if (source === "original" && typeof row.thumbnail === "string") video.thumbnail = row.thumbnail;
+    const score = row.rating ?? row.imdbRating ?? row.vote_average;
+    if (source === "original" && (typeof score === "number" || (typeof score === "string" && /^\d{1,2}(\.\d+)?$/.test(score))) &&
+        Number(score) > 0 && Number(score) <= 10) video.rating = Number(score);
     episodes.push(video);
   }
   // Keep unaffected neighbours, but never guess a link target from conflicting rows.

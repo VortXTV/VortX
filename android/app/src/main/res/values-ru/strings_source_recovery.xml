@@ -1,0 +1,34 @@
+<resources>
+    <string name="retry_indexer">Индексатор %1$d</string>
+    <string name="retry_addon">Дополнение %1$d</string>
+    <string name="retry_provider">Повторить · %1$s</string>
+    <string name="retry_failed_again">Всё ещё недоступно · Повторить · %1$s</string>
+    <string name="retry_cancel">Проверка · %1$s · Отменить</string>
+    <string name="retry_offline">Нет сети · %1$s</string>
+    <string name="retry_restored">Снова доступно · %1$s</string>
+    <string name="retry_empty">Новых источников нет · %1$s</string>
+    <string name="retry_dismiss">Скрыть результат</string>
+    <string name="nzb_order_title">Usenet · %1$s</string>
+    <string name="nzb_order_original">Исходный порядок</string>
+    <string name="nzb_order_largest">Сначала большие</string>
+    <string name="nzb_order_smallest">Сначала маленькие</string>
+    <string name="nzb_order_availability">Доступность · Сначала готовые</string>
+    <string name="nzb_order_status">Статус · Сначала открывавшиеся ранее</string>
+    <string name="nzb_quota_unknown">Индексатор пока не сообщил лимит запросов.</string>
+    <string name="nzb_quota_remaining">По последним данным осталось запросов · %1$d</string>
+    <string name="nzb_quota_limit">Лимит запросов · %1$d</string>
+    <string name="nzb_quota_full">По последним данным осталось запросов · %1$d из %2$d</string>
+    <string name="nzb_quota_reset">Время сброса лимита · %1$s</string>
+    <string name="nzb_quota_retry">Повторите после %1$s</string>
+    <string name="nzb_quota_advice">Если лимит быстро заканчивается, выберите поиск только по ID или только по названию. Перед повтором проверьте остаток запросов в аккаунте индексатора.</string>
+    <string name="nzb_connections_saved">Лимит подключений · %1$d</string>
+    <string name="nzb_connections_advice">Выберите от 1 до 100 подключений в пределах тарифа. Оставьте запас для других устройств. Начните с 4 или меньше и уменьшите лимит, если сервер отклоняет подключения. Для локального чтения сегментов используется до 4 подключений одновременно.</string>
+    <string name="nzb_preview_toggle">Пример оформления источника</string>
+    <string name="nzb_preview_explain">Расположите поля {provider}, {title} и {description} на примере вымышленных данных. Предпросмотр доступен только на этом экране и не меняет источники.</string>
+    <string name="nzb_preview_format">Образец формата</string>
+    <string name="nzb_preview_provider">Пример индексатора</string>
+    <string name="nzb_preview_title">Восход Луны</string>
+    <string name="nzb_preview_description">1080p · 3,2 ГБ</string>
+    <string name="nzb_preview_invalid">Используйте хотя бы одно из трёх полей выше. Введите до трёх строк без ссылок.</string>
+    <string name="nzb_preview_reset">Сбросить пример</string>
+</resources>

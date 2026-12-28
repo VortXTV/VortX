@@ -1,25 +1,43 @@
+import { changeVolume, setPlayerVolume } from "./playerVolume";
+import { playedMovie } from "./movieCoverage";
+import type { StartAdvisory } from "./contentAdvisories";
+import type { PreviewTarget } from "./hostedPreview";
+import type { UpNext } from "./upNext";
+import type { PlayerBrowse } from "./playerBrowse";
+import { replayCaptions } from "./replayCaptions";
 import type Hls from "hls.js";
 import { browserPlaybackKeys, type BrowserPlaybackApproval } from "./browserPlaybackKeys";
 import { clearAnimationManifest, clearFrameRendition } from "./animationScale";
 import type { ErrorData } from "hls.js";
 import { el } from "./dom";
 import { cwPosition, recordProgress, captureProgressAdmission } from "./store";
+import { activeProfile } from "./profiles";
 import { editingKey, playerShortcuts } from "./playerSeek";
-import { getSettings, type SubtitlesMode } from "./settings";
+import { getSettings, onBrowserPermissionsChange, type SubtitlesMode } from "./settings";
 import { subtitleInstallation, type SubtitleTrack } from "./addon";
+import { seasonTrackAllowed } from "./seasonSubtitles";
 import { seriesSubtitles } from "./seriesSubtitles";
 import type { SourceRowFacts } from "./streamRanking";
-import { mountedSkipTimeline, type SkipTimeline } from "./skip";
+import { titleSkipTarget } from "./titleSkip";
+import { mountedSkipTimeline, type CreditScenes, type SkipTimeline } from "./skip";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import type { ControllerInputEvent } from "./gamepad";
-import { isLiveType, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
+import { measureLiveTime, type LiveTimeSink } from "./liveWatchTime";
+import { isLiveType, recordingHeaders, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import type { SpeedMemory } from "./playbackSpeed";
+import type { NightMemory } from "./nightSound";
+import type { LiveStationPanel } from "./liveStation";
 import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
-import { releaseNative } from "./nativePlayer";
+import * as nativePlayer from "./nativePlayer";
 import { memberMatch, readSubtitleArchive, zipSignature, type SubtitleEpisode } from "./subtitleArchive";
 import { cuesToVtt, decodeSubtitleBytes, parseSubtitle, readCappedBytes, retimeCues, subtitleTextToVtt, type Cue } from "./subtitleCues";
-import { baseLanguage, keepingPreferredSubtitleLanguages } from "./subtitleLanguageFilter";
+import {
+  audioPick, baseLanguage, compatibleScript, keepingPreferredSubtitleLanguages, languagePick, sdhCaption,
+  trackLanguage as subtitleLanguage,
+} from "./subtitleLanguageFilter";
+import { trackEditor, trackPlan, type SDHChoice, type TitleTracks } from "./trackPreferences";
+import { viewerLocal } from "./viewerLocal";
 import { resetBingeStreak } from "./stillWatching";
 import { autoSkipState, type AutoSkipState } from "./autoSkip";
 import {
@@ -44,10 +62,13 @@ import {
 } from "./subtitleTiming";
 import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
 import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput, type SubtitleFileResult } from "./subtitleFile";
-import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, startStallClock, type HopFacts } from "./sourceStall";
+import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, persistentBuffering, startStallClock, type HopFacts } from "./sourceStall";
 import { nearCredits, preparationDue } from "./nextEpisodeTiming";
+import { networkUse } from "./networkUse";
 import { PreparedEpisodeVideo, type EpisodeVideoOffer } from "./preparedEpisodeVideo";
 import { browserOnline } from "./usenetReleaseMemory";
+import type { UsenetRecovery } from "./usenetRecovery";
+import type { SourceMedia } from "./sourceShortlist";
 
 /** The slim title context the player needs to record Continue Watching progress. */
 interface CWItem {
@@ -63,20 +84,34 @@ interface CWItem {
  *  (`code` is the MediaError code). Reported once per source, and only while that source is current. A file
  *  source's first frame carries its decoded picture size; an adaptive (HLS) stream's does not, since its first
  *  rung says nothing about the picture it can reach. */
-export type SourceOutcome = { kind: "played"; width?: number; height?: number } | { kind: "failed"; code: number };
+export type SourceOutcome = { kind: "played"; width?: number; height?: number } | { kind: "failed"; code: number; hls?: true };
 
 /** Everything the player needs beyond the media url, so the Detail surface can drive full-app playback:
  *  Continue Watching, subtitles, an ordered source-fallback chain (auto-advance on a decode/silent-audio
  *  failure), the intro/outro skip segments, and a next-episode hook. All optional so `play(url, title)`
  *  still works for simple callers. */
 export interface PlayOptions {
+  advisory?: StartAdvisory;
+  /** Restore a redacted guide only after the private player has left the screen. */
+  onPrivateEnded?: () => void;
+  /** Resolve the current title control for a one-press Home launch. */
+  returnFocus?: () => HTMLElement | null;
+  /** One local film or episode. All replacement sources inherit this decision. */
+  privatePlayback?: boolean;
   /** Omitted for ordinary playback. Only an explicit protected selection can carry a host permit. */
   protection?: BrowserPlaybackApproval | null;
+  /** Retain identity for source continuity without using global ID-only history. */
+  providerBound?: boolean;
   item?: CWItem;
   /** Live or scheduled metadata can describe a finite window on a series or movie. */
   live?: boolean;
   liveChannel?: LiveChannelLookup;
+  livePanel?: (url: string) => LiveStationPanel | undefined;
+  liveWatchTime?: LiveTimeSink;
+  liveRecording?: import("./liveRecorder").RecordingStation;
+  liveAlternatives?: LiveChannelLookup["alternatives"];
   liveProgramme?: (url: string, now: number) => LiveGuideProgramme | null | undefined;
+  titleTracks?: TitleTracks;
   subtitles?: Promise<SubtitleTrack[]>;
   /** Metadata already supplied with the current direct source. No reads until a viewer selects a row. */
   streamSubtitles?: (url: string, indexed: readonly SubtitleTrack[]) => SubtitleTrack[];
@@ -88,16 +123,26 @@ export interface PlayOptions {
   fallbacks?: string[];
   /** Recheck at failure time. Next, a deliberate source choice and autoplay permission are independent. */
   badSourceAutoRetry?: () => boolean;
+  /** Same-file direct links, requested only after this play fails. */
+  usenetRecovery?: UsenetRecovery;
+  viewerSelectedSource?: boolean;
   /** Intro / outro segments (seconds) that render a "Skip Intro" / "Skip Outro" button while inside them. */
   skipSegments?: SkipSegment[];
   /** An already scheduled lookup can provide a later scene even for local chapter credits. */
   skipTimingPending?: boolean;
   /** Play the next episode; when present the player shows a "Next Episode" affordance (and auto-advances
    *  near the end for a series). Undefined for movies / the last episode. */
-  onNextEpisode?: () => void;
+  onNextEpisode?: (reason?: "eof") => void;
+  /** Retain the manual Next target from Detail. Confirm its exact order only for a system press. */
+  systemNextAllowed?: (url: string, confirm: boolean) => boolean;
+  upNext?: UpNext;
   /** Told how each source in the chain turned out (see SourceOutcome), e.g. to remember a dead link. */
   onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
-  /** Where to start, in seconds, in place of the saved place: a VortX link's time. Needs `item`. Used once, by the
+  /** Only the currently playing file can report its duration and in-band language codes. */
+  onSourceMedia?: (url: string, media: SourceMedia) => void;
+  /** Separate from the inventory. The same enabled main track must still own this direct file at EOF. */
+  onMainEnglish?: (url: string, proof: { width: number; height: number; current: () => boolean }) => void;
+  /** Where to start, in seconds, in place of the saved place. A source switch can explicitly request zero. Needs `item`. Used once, by the
    *  first source of this play that loads; a source that fails before loading passes it on to the next one. */
   startSeconds?: number;
   /** Find the next episode's sources and pick ahead of time (never opening a link). Asked once at forty percent
@@ -111,26 +156,30 @@ export interface PlayOptions {
    *  not P2P (see sourceStall). Without it a stall never moves the play. */
   sourceFacts?: ReadonlyMap<string, HopFacts>;
   /** A single current source from Detail. Never persisted or displayed as text. */
-  momentSource?: (url: string) => { identity: string; current: () => boolean } | null;
+  momentSource?: (url: string) => { identity: string; preview?: PreviewTarget; current: () => boolean } | null;
   /** Receiver authority belongs to this row of the current listing. */
   receiverEligible?: (url: string) => boolean;
+  /** Recheck the selected title and row before a local replay operation. */
+  replayEligible?: (url: string) => boolean;
   /** Non-display veto from the selected source, independent of badges. */
   animationEligible?: (url: string) => boolean;
   /** Optional display facts for the current source, requested only by the settings sheet. */
   sourcePresentation?: (url: string) => SourceRowFacts | null;
   /** Reopen the current title's source list without trying another stream. */
-  onShowSources?: () => boolean;
+  onShowSources?: (position?: number) => boolean;
+  browse?: PlayerBrowse;
   /** Detail supplies a pre-filtered chain and the owner of this one selection. */
   continuity?: {
     minimumHeight: number | null;
     minimumFloor: number | null;
     language?: string;
+    requireMainEnglish?: boolean;
     audioChanged: () => void;
     current: () => boolean;
     automatic: () => boolean;
     measured: (width: number, height: number) => void;
     choose: (reason?: "stall") => void;
-    /** A confirmed source switch must resume here or return to choices. Never a link or saved place. */
+    /** A source change or Continue Watching press must reach this time or return to choices. Never a shared link. */
     requiredStart?: number;
     /** A local preview only. Play requires a second, deliberate viewer action. */
     reviewLower?: (url: string, picture: number) => {
@@ -161,6 +210,7 @@ const PLAYER_HOST_ID = "player";
 const HLS_EXT = /\.m3u8(\?|$)/i;
 
 let hls: Hls | null = null;
+let dismissAdvisory: (() => boolean) | undefined;
 let keyHandler: ((e: KeyboardEvent) => void) | null = null;
 // Removes the one-shot unmute listeners wired by wireMobileAudio (on the PERSISTENT #player host AND on
 // document, so the FIRST interaction anywhere - overlay tap, play button, keypress - restores sound). The
@@ -190,6 +240,10 @@ function isHls(url: string): boolean {
  *  <video> itself. Shared by play() (so re-opening or switching source never leaks the previous session)
  *  and close(). Does NOT change the overlay's visibility; the caller owns that. */
 function teardownMedia(host: HTMLElement | null): void {
+  dismissAdvisory?.();
+  dismissAdvisory = undefined;
+  nativePlayer.retireNativePostPlay?.();
+  nativePlayer.retireNativeProblem?.();
   episodeVideo?.cancel();
   episodeVideo = undefined;
   receiveTiming = null;
@@ -220,6 +274,7 @@ function teardownMedia(host: HTMLElement | null): void {
   sourceAppSubtitles = [];
   sourceOwnFileSink = null;
   if (subtitleTiming && subtitleTiming.token !== playToken) subtitleTiming = null;
+  else if (subtitleTiming?.measured) subtitleTiming = withoutMeasurement(subtitleTiming);
   if (hls) {
     hls.destroy();
     hls = null;
@@ -244,7 +299,11 @@ let sessionIndex = 0;
 let sessionTitle = "";
 let playerLauncher: HTMLElement | null = null;
 let sessionOptions: PlayOptions = {};
-let sessionProgressAdmission: () => boolean = () => true;
+let trackOwner: ReturnType<typeof trackEditor> = null;
+function trackSettings() {
+  return trackPlan(getSettings(), trackOwner?.current() ? trackOwner.values : undefined, sessionOptions.titleTracks);
+}
+let sessionProgressAdmission: ReturnType<typeof captureProgressAdmission> = () => true;
 // The play's start from a link (PlayOptions.startSeconds) until a source of this play loads, then null.
 let sessionStartSeconds: number | null = null;
 // The floor retained after this play's one stall hop. Null until a hop succeeds.
@@ -270,9 +329,38 @@ function keepSource(): void {
 // that replaced it (which would drop a source the user is now watching). playToken alone can't guard this:
 // advanceSource stays within one session and deliberately does NOT bump it.
 let sourceGen = 0;
+
+/** Only a recording the viewer started can defer a terminal handoff. A stale
+ *  report must never open an earlier source list over a replacement player. */
+function chooseAfterFailure(guard: NonNullable<PlayOptions["continuity"]>) {
+  const generation = sourceGen;
+  const leave = () => {
+    if (generation === sourceGen && sessionOptions.continuity === guard && sessionProgressAdmission() &&
+        guard.current()) guard.choose();
+  };
+  if (!controller?.reviewFailure?.(leave)) leave();
+}
 // A fallback keeps the play token but cannot inherit delayed cues for a different release.
 let initialSkipSource = 0;
 let receiveTiming: ((timing: SkipTimeline) => void) | null = null;
+
+// Recheck new addresses returned during repair as well as those present at launch.
+function privateDirect(url: string, options: PlayOptions): boolean {
+  return /^https?:\/\//i.test(url) && !/\.(?:torrent|nzb)(?:[?#]|$)/i.test(url) &&
+    options.sourceFacts?.get(url)?.p2p !== true;
+}
+
+// A direct caller need not have Detail's continuity guard.
+function capturePrivateViewer(): () => boolean {
+  const admitted = captureProgressAdmission();
+  const { id, nativeBinding, badgeAccount } = activeProfile();
+  return () => {
+    if (!admitted()) return false;
+    const viewer = activeProfile();
+    return !viewer.kids && !viewer.restricted && viewer.id === id &&
+      viewer.nativeBinding === nativeBinding && viewer.badgeAccount === badgeAccount;
+  };
+}
 
 /** Open the player overlay and play `url`. `title` is shown as thin chrome over the transport. `opts` adds
  *  Continue Watching, subtitles, a source-fallback chain (D6 auto-advance on undecodable audio), skip
@@ -280,6 +368,20 @@ let receiveTiming: ((timing: SkipTimeline) => void) | null = null;
 export async function play(url: string, title: string, opts: PlayOptions = {}): Promise<void> {
   const host = el(PLAYER_HOST_ID);
   if (!host) return;
+  const privateAdmission = opts.privatePlayback ? capturePrivateViewer() : undefined;
+  if (privateAdmission) {
+    if (opts.live || opts.protection !== undefined || !opts.item || !["movie", "series"].includes(opts.item.type) ||
+        !privateDirect(url, opts) || !privateAdmission() || (opts.continuity && !opts.continuity.current())) return;
+    // Snapshot the choice before mounting anything. A caller, a saved profile or a
+    // later fallback cannot re-enable a writer or hand off to a different episode.
+    opts = {
+      ...opts, privatePlayback: true, fallbacks: opts.fallbacks?.filter(address => privateDirect(address, opts)),
+      advisory: undefined, browse: undefined, preloadedRow: undefined, onSourceOutcome: undefined, onSourceMedia: undefined,
+      upNext: undefined, onNextEpisode: undefined, systemNextAllowed: undefined,
+      onPrepareNextEpisode: undefined, onPreloadNextEpisode: undefined,
+      receiverEligible: undefined, momentSource: undefined, seriesSubtitleCurrent: undefined,
+    };
+  }
   // Keep the original launcher through fallback sources and automatic episode changes.
   if (host.classList.contains("hidden")) {
     const active = document.activeElement;
@@ -298,7 +400,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   beginSessionMemory(opts.item);
   manualAudio = null;
   subAbort = new AbortController();
-  subtitleTiming = newSubtitleTimingSession(myToken, opts.item);
+  subtitleTiming = newSubtitleTimingSession(myToken, opts.privatePlayback || opts.providerBound ? undefined : opts.item);
   host.classList.remove("hidden");
   host.setAttribute("aria-hidden", "false");
   host.innerHTML = "";
@@ -308,9 +410,10 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   // is just this single url.
   sessionTitle = title;
   sessionOptions = opts;
-  sessionProgressAdmission = captureProgressAdmission();
+  trackOwner = trackEditor(viewerLocal("track-preferences"));
+  sessionProgressAdmission = privateAdmission ?? captureProgressAdmission(opts.live || opts.providerBound ? undefined : opts.item);
   const start = opts.startSeconds;
-  sessionStartSeconds = start !== undefined && Number.isFinite(start) && start > 0 ? start : null;
+  sessionStartSeconds = start !== undefined && Number.isFinite(start) && start >= 0 ? start : null;
   sessionFallbacks = opts.fallbacks && opts.fallbacks.length ? opts.fallbacks.slice() : [url];
   const startAt = sessionFallbacks.indexOf(url);
   sessionIndex = startAt >= 0 ? startAt : 0;
@@ -336,6 +439,11 @@ function beginSource(host: HTMLElement, myToken: number, guard: PlayOptions["con
   // takeover) is honored on every mobile engine - a prerequisite for our own chrome to be visible at all.
   v.setAttribute("playsinline", "");
   v.setAttribute("webkit-playsinline", "");
+  if (sessionOptions.privatePlayback) {
+    v.disableRemotePlayback = true;
+    v.setAttribute("x-webkit-airplay", "deny");
+    v.disablePictureInPicture = true;
+  }
   // Do NOT force crossOrigin="anonymous" on the media element: it puts every media fetch in CORS mode, so a
   // debrid/CDN host (or a signed 302 redirect) that omits Access-Control-Allow-Origin FAILS to load - a
   // prime cause of "doesn't play on mobile" (mobile enforces this on redirected media more strictly). It was
@@ -348,6 +456,17 @@ function beginSource(host: HTMLElement, myToken: number, guard: PlayOptions["con
   const isCurrentSource = () => myToken === playToken && myGen === sourceGen &&
     el(PLAYER_HOST_ID) === host && host.querySelector("video") === v;
   const ownsPlay = () => isCurrentSource() && sessionProgressAdmission() && (!guard || guard.current());
+  if (sessionOptions.privatePlayback && subAbort) {
+    const retire = () => { if (isCurrentSource()) close(); };
+    const verify = () => { if (!ownsPlay()) retire(); };
+    const events = ["vortx:profile-changed", "vortx:addons-changed", "storage"];
+    for (const event of events) window.addEventListener(event, verify);
+    window.addEventListener("pagehide", retire);
+    subAbort.signal.addEventListener("abort", () => {
+      for (const event of events) window.removeEventListener(event, verify);
+      window.removeEventListener("pagehide", retire);
+    }, { once: true });
+  }
   return { host, vid: v, isCurrentSource, ownsPlay, prepared: !!prepared };
 }
 
@@ -358,6 +477,7 @@ async function mountAndLoad(
   title: string,
   opts: PlayOptions,
   automaticRetry = false,
+  recoveredPosition?: number,
 ): Promise<void> {
   const { host, vid, isCurrentSource } = source;
   const protectedPlay = opts.protection !== undefined;
@@ -380,7 +500,9 @@ async function mountAndLoad(
   const guard = opts.continuity;
   playedHeight = null;
   playedFloor = 0;
-  const start = sessionIndex === 0 ? guard?.requiredStart : undefined;
+  const start = sessionIndex === 0 ? guard?.requiredStart : recoveredPosition;
+  const retryAllowed = () => recoveredPosition === undefined ||
+    (opts.badSourceAutoRetry?.() === true && opts.usenetRecovery?.current());
   let positioned = start === undefined;
   let refused = false;
   const refuseSwitch = () => {
@@ -392,20 +514,23 @@ async function mountAndLoad(
   };
   if (start !== undefined) {
     const item = opts.item, id = item?.id, resumeId = item?.resumeId;
-    const valid = () => ownsPlay() && guard?.automatic() && !!id && item === opts.item &&
+    // A renewed link is the same file and may be resuming inside the closing seconds.
+    const margin = recoveredPosition === undefined ? START_END_MARGIN_SECONDS : 0;
+    const valid = () => ownsPlay() && guard?.automatic() && retryAllowed() && !!id && item === opts.item &&
       item.id === id && item.resumeId === resumeId && !vid.error &&
-      Number.isFinite(start) && start > 0 && Number.isFinite(vid.duration) && start < vid.duration - START_END_MARGIN_SECONDS;
+      Number.isFinite(start) && (start > 0 || recoveredPosition === 0) &&
+      Number.isFinite(vid.duration) && start < vid.duration - margin;
     const settled = () => {
       // Browsers can round media times, or clamp a seek to a different part of a shorter file.
       if (!valid() || vid.seeking || vid.ended || !Number.isFinite(vid.currentTime) ||
-          vid.currentTime >= vid.duration - START_END_MARGIN_SECONDS || Math.abs(vid.currentTime - start) > 0.25) {
+          vid.currentTime >= vid.duration - margin || Math.abs(vid.currentTime - start) > 0.25) {
         return refuseSwitch();
       }
       positioned = true;
     };
     vid.addEventListener("loadedmetadata", () => {
       if (!valid()) return refuseSwitch();
-      try { vid.currentTime = start; } catch { return refuseSwitch(); }
+      try { if (vid.currentTime !== start) vid.currentTime = start; } catch { return refuseSwitch(); }
       if (vid.seeking) vid.addEventListener("seeked", settled, { once: true });
       else settled();
     }, { once: true });
@@ -422,11 +547,12 @@ async function mountAndLoad(
     const measured = Number.isSafeInteger(height) && height > 0 && Number.isSafeInteger(vid.videoWidth) && vid.videoWidth > 0;
     const floor = measured ? Math.max(decodedFloor(vid.videoWidth, height) ?? 0, height) : 0;
     if (playing && start !== undefined && playedHeight === null &&
-        (!measured || !guard.automatic() || (guard.language && !matchesAudio(vid, guard.language)))) {
+        (!measured || !guard.automatic() || !retryAllowed() || (guard.language && !matchesAudio(vid, guard.language)))) {
       refuseSwitch();
       return false;
     }
-    if (guard.language && playing && !matchesAudio(vid, guard.language)) {
+    if (guard.language && playing && (!matchesAudio(vid, guard.language) ||
+        (guard.requireMainEnglish && (vid.currentSrc !== new URL(url).href || !mainEnglishTrack(vid))))) {
       if (requiredHeight !== null) {
         guard.choose();
         return false;
@@ -435,7 +561,8 @@ async function mountAndLoad(
     }
     if (requiredHeight !== null && ((measured ? height < requiredHeight || floor < requiredFloor : playing) ||
       (playedHeight === null && !guard.automatic()))) {
-      guard.choose();
+      if (recoveredPosition !== undefined) refuseSwitch();
+      else guard.choose();
       return false;
     }
     if (playing && measured && (height > (playedHeight ?? 0) || floor > playedFloor)) {
@@ -449,10 +576,13 @@ async function mountAndLoad(
     vid.addEventListener("loadedmetadata", () => acceptPicture(false));
     vid.addEventListener("resize", () => acceptPicture(playedHeight !== null));
   }
-  const audio = audioSelection(vid, ownsPlay, requiredHeight === null && start === undefined ? undefined : guard?.language);
+  const audio = audioSelection(vid, ownsPlay, requiredHeight === null && start === undefined ? undefined : guard?.language,
+    () => livePanel?.());
   vid.addEventListener("loadedmetadata", audio.select);
   nativeAudio(vid)?.addEventListener?.("addtrack", audio.select);
+  nativeAudio(vid)?.addEventListener?.("removetrack", audio.select);
   let manualSubtitle: TextTrack | null | undefined;
+  let lastSubtitle: TextTrack | undefined;
   const originalEnds = new WeakMap<TextTrack, number>();
   let subtitleReason = "Subtitles off";
   let unlistedSubtitles = 0;
@@ -464,7 +594,7 @@ async function mountAndLoad(
   if (installedChoiceCurrent && subtitleTiming?.choice?.kind === "app" && !subtitleTiming.choice.manual) {
     subtitleTiming = { ...subtitleTiming, choice: null };
   }
-  const restoreChoice = subtitleTiming?.choice ?? null;
+  let restoreChoice = subtitleTiming?.choice ?? null;
   const seriesCurrent = opts.seriesSubtitleCurrent;
   const series = opts.live || !seriesCurrent ? undefined :
     seriesSubtitles(opts.item, opts.subtitleEpisode, () => ownsPlay() && seriesCurrent());
@@ -492,7 +622,7 @@ async function mountAndLoad(
     return hits.length === 1 ? hits[0] : undefined;
   };
   const allowedForSeries = (track: TextTrack) => {
-    const settings = getSettings();
+    const settings = trackSettings();
     return settings.subtitlesMode !== "off" && (settings.subtitlesMode !== "forced" || forcedCaption(track)) &&
       keepingPreferredSubtitleLanguages([track], settings.subtitleLang, settings.subOnlyPreferred,
         row => row.language, settings.subtitleFallbackLang, forcedCaption).length === 1;
@@ -521,19 +651,68 @@ async function mountAndLoad(
   const streamFiles = () => {
     if (!opts.streamSubtitles || !listingKnown || !ownsPlay() || !installedChoiceCurrent?.() ||
         encrypted || vid.mediaKeys || vid.src !== url || (vid.currentSrc && vid.currentSrc !== url)) return [];
-    const settings = getSettings();
+    const settings = trackSettings();
     const files = opts.streamSubtitles(url, listing).map((file, slot) => ({ ...file, slot }));
     return keepingPreferredSubtitleLanguages(files, settings.subtitleLang,
       settings.subOnlyPreferred, row => row.lang, settings.subtitleFallbackLang, row => !!row.forcedLines);
   };
   const stillOffered = (file: SubtitleTrack) => streamFiles().some(row =>
     file.url === row.url && file.id === row.id && file.lang === row.lang && file.forcedLines === row.forcedLines);
+  // Regular selection and temporary replay must agree on installed scripts and roles.
+  // When subtitles are off, an explicit replay still asks for full dialogue.
+  const installedMatch = (settings: ReturnType<typeof getSettings>) => {
+    return (track: TextTrack, offered: SubtitleTrack | undefined) => {
+      const tag = subtitleLanguage(track.language);
+      const forced = forcedCaption(track);
+      if (!offered || tag !== subtitleLanguage(offered.lang) || forced !== !!offered.forcedLines ||
+          forced !== (settings.subtitlesMode === "forced") ||
+          !compatibleScript(track, settings.subtitleLang, settings.subtitleFallbackLang)) return false;
+      return true;
+    };
+  };
+  const replayTrackCurrent = (track: TextTrack) => {
+    const file = streamTracks.get(track);
+    if (file) return stillOffered(file);
+    return !installedChoiceCurrent || !sourceAppSubtitles.some(sub => sub.track === track && sub.index !== undefined) ||
+      installedChoiceCurrent();
+  };
+  const temporary = replayCaptions(vid, preferLast => {
+    const settings = trackSettings();
+    if (preferLast) settings.subtitlesMode = "always";
+    const matches = installedMatch(settings);
+    const candidates = selectableSubtitleTracks(vid).filter(track => {
+      if (needsMemberChoice.has(track) || !captionRole(track, settings.subtitlesMode) ||
+          !compatibleScript(track, settings.subtitleLang, settings.subtitleFallbackLang)) return false;
+      const sub = sourceAppSubtitles.find(row => row.track === track);
+      if (sub) {
+        if (!replayTrackCurrent(track)) return false;
+        if (installedChoiceCurrent && !sub.archive && sub.index !== undefined &&
+            !matches(track, streamTracks.get(track) ?? listing[sub.index])) return false;
+        const element = mountedFiles.find(row => row.element.track === track)?.element ??
+          ownTrackElements.get(vid)?.find(element => element.track === track);
+        return !!element && element.readyState !== 3 && subtitleBlobs.includes(element.src) && !!sub.cues.length;
+      }
+      // Activating an alternate playlist or a remote <track> can fetch data. Use only in-band
+      // cues we can already read, or a file whose parsed local blob we still own above.
+      try {
+        return !isHls(url) && !Array.from(vid.querySelectorAll("track")).some(element => element.track === track) &&
+          !!track.cues?.length;
+      } catch { return false; }
+    });
+    const allowed = keepingPreferredSubtitleLanguages(candidates, settings.subtitleLang, settings.subOnlyPreferred,
+      track => track.language, settings.subtitleFallbackLang);
+    if (preferLast && lastSubtitle && allowed.includes(lastSubtitle)) return lastSubtitle;
+    return languagePick(allowed, settings.subtitleLang, settings.subtitleFallbackLang, settings.sdh, isSDH)?.track ?? allowed[0];
+  }, replayTrackCurrent);
   const selectSubtitle = (selected: TextTrack | null) => {
     if (!ownsPlay() || (selected && !selectableSubtitleTracks(vid).includes(selected))) return;
     const file = selected && streamTracks.get(selected);
     if (file && !stillOffered(file)) return;
+    const previous = temporary.borrowedTrack() ? undefined : selectableSubtitleTracks(vid).find(track => track.mode === "showing");
+    temporary.cancel();
     subtitleSelection++;
     keepSource();
+    lastSubtitle = selected ?? previous ?? lastSubtitle;
     manualSubtitle = explainedTrack = selected;
     subtitleReason = selected ? "Your choice" : "Subtitles off";
     showOnly(selected);
@@ -546,6 +725,7 @@ async function mountAndLoad(
     if (!stillOffered(file) || (pendingStream?.url === file.url && pendingStream.selection === subtitleSelection)) return;
     const loaded = [...streamTracks].find(([, row]) => row.url === file.url);
     if (loaded) return selectSubtitle(loaded[0]);
+    temporary.cancel();
     const selection = ++subtitleSelection;
     pendingStream = { url: file.url, selection };
     const current = () => subtitleSelection === selection && stillOffered(file);
@@ -588,14 +768,26 @@ async function mountAndLoad(
     }
   };
   const hasNext = sessionIndex < sessionFallbacks.length - 1;
-  const nextEpisode = opts.onNextEpisode ? () => {
+  const advanceTo = (start: () => void) => {
     if (!ownsPlay() || episodeAdvance === "requested") return;
     if (guard && requiredHeight !== null && playedHeight === null) return guard.choose();
     if (guard?.language && !matchesAudio(vid, guard.language)) guard.audioChanged();
     episodeAdvance = "requested";
-    opts.onNextEpisode?.();
-  } : undefined;
+    temporary.cancel();
+    start();
+  };
+  const nextEpisode = opts.onNextEpisode ? () => advanceTo(() => opts.onNextEpisode?.()) : undefined;
+  const browse = !protectedPlay && !opts.live ? opts.browse : undefined;
   const item = opts.item;
+  const n = opts.subtitleEpisode?.episode;
+  const season = !opts.privatePlayback && item && browse?.seasonFiles && n !== undefined &&
+    browse.episode?.id === item.resumeId && browse.episode?.episode === n &&
+    browse.episode.season === opts.subtitleEpisode?.season && browse.seasonFiles.season === browse.episode.season &&
+    browse.seasonFiles.matches(item, n) ? browse.seasonFiles : undefined;
+  const seasonCurrent = () => !!season && !!item && n !== undefined && ownsPlay() &&
+    episodeAdvance !== "requested" && season.matches(item, n);
+  let seasonTrack: TextTrack | undefined;
+  let seasonFile: OwnSubtitleFile | undefined;
   // Only a clear, browser-loaded MediaSource rendition can opt in. Leave every direct URL,
   // native playlist, trailer, protected player and live channel on its normal presentation path.
   const animationRoute = !protectedPlay && item && (item.type === "movie" || item.type === "series") &&
@@ -612,12 +804,80 @@ async function mountAndLoad(
   const clearPicture = () => ownsPlay() && credited() && playedHeight !== null &&
     !!opts.receiverEligible?.(url) && (!file || file.current());
   const initialSource = sourceGen === initialSkipSource;
+  let scenes: CreditScenes | undefined;
+  const recording = opts.liveRecording && initialSource && capture && playlist && opts.viewerSelectedSource &&
+    !opts.privatePlayback ? new AbortController() : undefined;
+  let recordingPicture = "";
   let timingPending = initialSource && opts.skipTimingPending === true;
   let protectedUntil = timingPending ? Infinity : 0;
+  let maySkipScene: ((start: number, end: number, preview?: boolean) => boolean) | undefined;
   let refreshTiming: ((force: boolean) => SkipSegment[] | undefined) | undefined;
+  const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && opts.usenetRecovery && subAbort
+    ? wireUsenetRecovery(host, vid, ownsPlay, opts.item, guard, opts.usenetRecovery, subAbort.signal, () => positioned ? undefined : start) : undefined;
+  const replayId = item?.id, replayEpisode = item?.resumeId, replayType = item?.type;
+  const liveStation = opts.liveChannel && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
+    !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined;
+  const livePanel = liveStation && initialSource && !protectedPlay && !opts.privatePlayback && opts.livePanel
+    ? () => !dismissLower && episodeAdvance !== "requested" && ownsPlay() && !vid.srcObject && !vid.mediaKeys &&
+        !vid.error && !vid.ended && item === opts.item && item.id === replayId && item.resumeId === replayEpisode &&
+        (hls ? hls.media === vid && hls.url === url && hls.latestLevelDetails?.live !== false &&
+          !!attachedPicture && vid.src === attachedPicture && (!vid.currentSrc || vid.currentSrc === attachedPicture)
+          : vid.src === url && (!vid.currentSrc || vid.currentSrc === url))
+      ? opts.livePanel?.(url) : undefined
+    : undefined;
+  const timeSink = liveStation && initialSource && !protectedPlay && !opts.privatePlayback && opts.liveWatchTime;
+  let timeDenied = false;
+  if (timeSink && subAbort) {
+    measureLiveTime(vid, subAbort.signal, () => !timeDenied && ownsPlay() && !vid.srcObject && !vid.mediaKeys &&
+      !vid.error && !vid.ended && item === opts.item && item.id === replayId && item.resumeId === replayEpisode && (hls
+        ? hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === true &&
+          !!attachedPicture && vid.src === attachedPicture && (!vid.currentSrc || vid.currentSrc === attachedPicture)
+        : vid.src === new URL(url).href && vid.currentSrc === vid.src && vid.duration === Infinity), timeSink);
+  }
+  const localTitle = !protectedPlay && !opts.providerBound && !opts.privatePlayback && !channel && !!replayId &&
+      (replayType === "movie" || (replayType === "series" && !!replayEpisode && replayEpisode !== replayId));
   controller = mountControls(host, vid, {
     title,
+    dismissAdvisory: () => !!dismissAdvisory?.(),
+    display: browse && item && !channel && !opts.privatePlayback && replayId && (replayType === "movie" ||
+      (replayType === "series" && replayEpisode && replayEpisode !== replayId)) ? {
+      id: replayId, type: replayType, dock: !!browse.allowMiniPlayer,
+      current: () => ownsPlay() && positioned && credited() && !dismissLower && episodeAdvance !== "requested" &&
+        !nativePlaybackOwned() && item === opts.item && item.id === replayId && item.type === replayType &&
+        item.resumeId === replayEpisode && browse.item.id === replayId && browse.item.type === replayType &&
+        (replayType !== "series" || browse.episode?.id === replayEpisode) && browse.current() &&
+        !!vid.src && vid.currentSrc === vid.src && (hls ? hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === false
+          : vid.src === new URL(url, globalThis.location?.href).href),
+      suspendNext: () => episodeVideo?.cancel(),
+      close: () => { if (controller?.video === vid) close(); },
+    } : undefined,
+    watchTogether: localTitle,
+    scene: localTitle ? {
+      identity: [replayType, replayId, replayEpisode ?? replayId, opts.subtitleEpisode?.season ?? null,
+        opts.subtitleEpisode?.episode ?? null, file?.identity ?? null, url],
+      maySkip: (start, end) => maySkipScene?.(start, end) === true,
+    } : undefined,
+    replay: item && replayId && !channel && (replayType === "movie" || replayType === "series") ? {
+      captions: temporary,
+      rewind: !protectedPlay && !opts.privatePlayback ? trackOwner : null,
+      current: () => ownsPlay() && positioned && credited() && episodeAdvance !== "requested" && !dismissLower &&
+        item === opts.item && item.id === replayId && item.resumeId === replayEpisode && item.type === replayType &&
+        !opts.live && !vid.srcObject && opts.replayEligible?.(url) !== false && (hls ? hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === false :
+          vid.src === url && (!vid.currentSrc || vid.currentSrc === url)),
+    } : undefined,
+    privatePlayback: opts.privatePlayback,
+    protectedPlayback: protectedPlay,
+    offlineSource: capture && file && item && !channel && !playlist && !opts.privatePlayback ? {
+      url, title: item.name + (opts.subtitleEpisode ? ` · S${opts.subtitleEpisode.season} E${opts.subtitleEpisode.episode}` : ""),
+      current: () => !dismissLower && episodeAdvance !== "requested" && !hls && clearPicture() &&
+        opts.replayEligible?.(url) === true,
+    } : undefined,
+    canAdjustPicture: !protectedPlay && item && !channel && (item.type === "movie" || item.type === "series") ?
+      () => ownsPlay() && positioned && credited() && !dismissLower && episodeAdvance !== "requested" &&
+        (!file || file.current()) && (playlist ? !!clearStream && clearStream === hls && attachedPicture === vid.src &&
+          clearFrameRendition(clearStream, vid) : vid.src === new URL(url, globalThis.location?.href).href) : undefined,
     canPreviewFrame: capture && file ? clearPicture : undefined,
+    canPreviewRange: (start, end) => maySkipScene?.(start, end, true) === true,
     canSaveFrame: capture ? () => {
       if (playlist) return !!clearStream && clearStream === hls && !!attachedPicture && vid.src === attachedPicture &&
         clearPicture() && clearFrameRendition(clearStream, vid);
@@ -626,47 +886,91 @@ async function mountAndLoad(
         vid.src === address.href && (address.origin === location.origin || vid.crossOrigin != null) && clearPicture();
     } : undefined,
     momentSource: file && item ? {
-      url, identity: [item.type, item.id, item.resumeId ?? item.id, opts.subtitleEpisode?.season ?? null,
+      url, preview: capture ? file.preview : undefined,
+      identity: [item.type, item.id, item.resumeId ?? item.id, opts.subtitleEpisode?.season ?? null,
         opts.subtitleEpisode?.episode ?? null, file.identity],
       current: () => ownsPlay() && credited() && playedHeight !== null && file.current(),
     } : undefined,
     canSeek: ownsPlay,
+    shortcutsAllowed: () => !dismissLower && episodeAdvance !== "requested",
+    onResumeFailedSource: recovery?.resume,
     receiverSource: !protectedPlay && opts.receiverEligible && guard ? {
       url, current: () => ownsPlay() && credited() && playedHeight !== null && !!opts.receiverEligible?.(url),
     } : undefined,
     animationSource: animationRoute ? () => clearStream && clearStream === hls && !dismissLower &&
       playedHeight !== null && credited() && ownsPlay() ? clearStream : null : undefined,
-    onShowSources: opts.onShowSources ? () => ownsPlay() && !!opts.onShowSources?.() : undefined,
+    onShowSources: opts.onShowSources ? () => ownsPlay() && !!opts.onShowSources?.(
+      opts.privatePlayback && vid.readyState > 0 && !vid.seeking && Number.isFinite(vid.currentTime) &&
+        vid.currentTime >= 0 && vid.currentTime < vid.duration - START_END_MARGIN_SECONDS ? vid.currentTime : undefined,
+    ) : undefined,
+    browse: browse ? { ...browse, play: video => advanceTo(() => browse.play(video)) } : undefined,
+    address: url,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,
+    titleSkip: !channel && !opts.privatePlayback ? titleSkipTarget(item, browse) : undefined,
     skipSegments: initialSource && !timingPending ? opts.skipSegments ?? [] : [],
     refreshSkipTiming: force => refreshTiming?.(force),
+    creditScenes: browse && !opts.privatePlayback ? () => scenes : undefined,
     hasNextEpisode: !!opts.onNextEpisode,
     onNextEpisode: nextEpisode,
+    systemNextAllowed: localTitle && item?.type === "series" && nextEpisode && opts.systemNextAllowed ? confirm =>
+      ownsPlay() && positioned && credited() && !dismissLower && episodeAdvance !== "requested" &&
+      !nativePlaybackOwned() && (requiredHeight === null || playedHeight !== null) &&
+      (!guard?.language || matchesAudio(vid, guard.language)) && !!vid.src && vid.currentSrc === vid.src &&
+      (hls ? clearStream === hls && hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === false
+        : vid.src === new URL(url, globalThis.location?.href).href) && opts.systemNextAllowed?.(url, confirm) === true : undefined,
+    upNext: !channel && !opts.privatePlayback && opts.item?.type === "series" && opts.upNext && nextEpisode ? {
+      ...opts.upNext,
+      choose: () => advanceTo(() => opts.upNext?.choose()),
+    } : undefined,
     autoAdvance: opts.item && nextEpisode ? {
       status: () => ownsPlay() && vid.currentTime >= protectedUntil ? episodeAdvance : null,
-      stay: () => {
-        if (ownsPlay() && episodeAdvance === "ready") {
+      staying: () => ownsPlay() && episodeAdvance === "stay",
+      stay: keepWarm => {
+        if (ownsPlay() && episodeAdvance !== "requested") {
           episodeAdvance = "stay";
-          episodeVideo?.cancel();
+          if (!keepWarm) episodeVideo?.cancel();
         }
       },
     } : undefined,
     onTryNextSource: !protectedPlay && (hasNext || guard) ? () => { if (ownsPlay()) advanceSource(host, "manual"); } : undefined,
     autoSkipMemory: sessionAutoSkipMemory,
     speedMemory: sessionSpeed,
+    nightMemory: sessionNight,
     live: opts.live || isLiveType(opts.item?.type),
+    livePanel,
+    canDelayAudio: livePanel ? () => !!clearStream && clearStream === hls && clearStream.latestLevelDetails?.live === true &&
+      vid.currentSrc === attachedPicture && clearFrameRendition(clearStream, vid) : undefined,
+    liveRecording: liveStation && recording && opts.liveRecording ? { ...opts.liveRecording, url, signal: recording.signal,
+        current: () => ownsPlay() && !dismissLower && episodeAdvance !== "requested" &&
+          !!opts.receiverEligible?.(url) && !!opts.liveRecording?.current(),
+        clear: () => !!recordingPicture && recordingPicture === vid.src && clearPicture() } : undefined,
     liveProgramme: opts.liveProgramme && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
       !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined && isHls(url) && /^https:\/\//i.test(url)
       ? now => !dismissLower && episodeAdvance !== "requested" && ownsPlay() &&
           (hls ? hls.media === vid && hls.url === url : vid.src === url && (!vid.currentSrc || vid.currentSrc === url))
           ? opts.liveProgramme?.(url, now) : undefined
       : undefined,
-    liveChannel: opts.liveChannel && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
-      !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined
+    liveChannel: liveStation
       ? step => !dismissLower && episodeAdvance !== "requested" && ownsPlay() ? opts.liveChannel?.(step) : undefined
       : undefined,
+    liveAlternatives: !protectedPlay && liveStation && opts.liveAlternatives
+      ? () => !dismissLower && episodeAdvance !== "requested" && ownsPlay() ? opts.liveAlternatives?.() ?? [] : []
+      : undefined,
     onSelectSubtitle: selectSubtitle,
+    canReadAloud: !protectedPlay && !opts.privatePlayback && !opts.providerBound && !channel &&
+      (replayType === "movie" || replayType === "series") ? track =>
+      ownsPlay() && positioned && credited() && !dismissLower && episodeAdvance !== "requested" &&
+      !nativePlaybackOwned() && item === opts.item && item?.id === replayId && item?.resumeId === replayEpisode &&
+      !host.classList.contains("pl-mini") && manualSubtitle === track && !temporary.borrowedTrack() &&
+      !!ownTrackElements.get(vid)?.some(element => element.track === track && element.readyState !== 3 &&
+        subtitleBlobs.includes(element.src)) : undefined,
+    onSeasonPreferencesChanged: season ? () => {
+      if (!seasonTrack || !seasonCurrent()) return;
+      if (manualSubtitle === seasonTrack && trackSettings().subtitlesMode === "off") selectSubtitle(null);
+      else refreshEmbedded();
+    } : undefined,
+    onSeasonFilesChanged: season ? episodes => { if (n !== undefined && episodes.includes(n)) updateSeasonFile(); } : undefined,
     onRemoveSubtitle: track => {
       if (!ownsPlay() || !selectableSubtitleTracks(vid).includes(track)) return false;
       const session = liveSubtitleTiming();
@@ -674,8 +978,11 @@ async function mountAndLoad(
       const element = elements.find(e => e.track === track);
       const sub = sourceAppSubtitles.find(s => s.track === track);
       if (!session || !element || !sub || !session.ownFiles.some(file => file.key === sub.key)) return false;
+      const skip = track === seasonTrack;
+      if (skip) seasonTrack = seasonFile = undefined;
       for (const removed of session.pendingReads) removed.add(sub.key);
-      subtitleTiming = { ...session, ownFiles: session.ownFiles.filter(file => file.key !== sub.key) };
+      subtitleTiming = { ...session, ownFiles: session.ownFiles.filter(file => file.key !== sub.key),
+        ...(skip ? { skippedSeasonFile: sub.key, seasonFileKey: undefined } : {}) };
       if (manualSubtitle === track || track.mode === "showing" ||
           (session.choice?.kind === "app" && session.choice.key === sub.key)) {
         selectSubtitle(selectableSubtitleTracks(vid).find(t => t !== track && t.mode === "showing") ?? null);
@@ -692,13 +999,14 @@ async function mountAndLoad(
     audioMenu: audio.menu,
     subtitleMenu: () => {
       if (!ownsPlay()) return { tracks: [], reason: "" };
-      const settings = getSettings();
+      const settings = trackSettings();
       const tracks = keepingPreferredSubtitleLanguages(selectableSubtitleTracks(vid), settings.subtitleLang,
         settings.subOnlyPreferred, track => track.language, settings.subtitleFallbackLang,
         track => track.mode === "showing" || forcedCaption(track) || needsMemberChoice.has(track) ||
           sourceAppSubtitles.some(sub => sub.track === track && sub.key.startsWith(SUBTITLE_KEY_PREFIXES.file)));
       const active = tracks.find(track => track.mode === "showing") ?? null;
-      let reason = active === explainedTrack ? subtitleReason : active ? "Browser choice" : "Subtitles off";
+      let reason = active && active === temporary.borrowedTrack() ? "Temporary subtitles" :
+        active === explainedTrack ? subtitleReason : active ? "Browser choice" : "Subtitles off";
       if (!active && manualSubtitle === undefined && restoreChoice?.kind !== "off" && tracks.some(t => needsMemberChoice.has(t)) &&
           !(restoreChoice?.kind === "app" && restoreChoice.archive && restoreChoice.manual)) {
         reason = "Choose a subtitle file below";
@@ -710,7 +1018,8 @@ async function mountAndLoad(
         const origin = !sub ? "Embedded" : local ? "Your file" : streamTracks.has(track) ? "This source" :
           (sub.sourceNumber ? "Add-on " + sub.sourceNumber : "Add-on") + (sub.archive ? " · ZIP" : "");
         const streamSlot = sub?.index !== undefined && sub.index < 0 ? -1 - sub.index : undefined;
-        return [track, { origin, local, streamSlot, language: subtitleLanguage(track.language), forced: forcedCaption(track),
+        return [track, { origin, local, streamSlot, language: subtitleLanguage(track.language, track.label),
+          forced: forcedCaption(track), sdh: isSDH(track),
           endSeconds: originalEnds.get(track) }] as const;
       }));
       const offered = streamFiles().flatMap(file =>
@@ -719,7 +1028,7 @@ async function mountAndLoad(
           loading: pendingStream?.url === file.url && pendingStream.selection === subtitleSelection,
           choose: () => chooseStreamFile(file, file.slot),
         }]);
-      return { tracks, reason, matches, series: seriesActions(active), offered };
+      return { tracks, reason, matches, series: temporary.borrowedTrack() ? undefined : seriesActions(active), offered };
     },
     // A file picked or dropped on this source is read for the play session; it joins whichever source is
     // current when the read ends, and is dropped if the title ended meanwhile.
@@ -728,11 +1037,36 @@ async function mountAndLoad(
     },
     // A menu can outlive its viewer even when the source has not changed.
     timing: () => (ownsPlay() ? subtitleTimingSnapshot() : null),
-    onTimingAction: (action) => ownsPlay() && subtitleTimingAction(action),
+    onTimingAction: (action, measured) => {
+      if (!ownsPlay()) return false;
+      if (!measured) return subtitleTimingAction(action);
+      const { duration, src, currentSrc } = vid;
+      return !vid.seeking && !document.hidden && subtitleTimingAction(action,
+        () => ownsPlay() && vid.src === src && vid.currentSrc === currentSrc && Object.is(vid.duration, duration));
+    },
   });
+
+  const resetMeasuredTiming = (event: Event) => {
+    const session = liveSubtitleTiming();
+    if (!ownsPlay() || !session?.measured || (event.type === "durationchange" && session.measured.current())) return;
+    subtitleTiming = withoutMeasurement(session);
+    syncSubtitleTiming(vid, "policy");
+    controller?.refreshSubtitles();
+  };
+  for (const event of ["loadstart", "emptied", "durationchange"]) vid.addEventListener(event, resetMeasuredTiming);
 
   if (item && !opts.live && (item.type === "movie" || item.type === "series")) {
     let provider: SkipTimeline = { candidates: initialSource ? opts.skipSegments ?? [] : [], stories: [] };
+    maySkipScene = (start, end, preview) => {
+      if (timingPending || provider.incompleteStory || !ownsPlay()) return false;
+      let conflict = true;
+      const mounted = mountedSkipTimeline(provider, vid, spans => {
+        conflict = spans.some(span => span.start < end && start < span.end &&
+          (!preview || !("kind" in span) || span.kind === "credits" || span.kind === "preview"));
+      });
+      // A chapter may have been edited in place and no longer have a usable ending.
+      return !conflict && Number.isFinite(mounted.protectedUntil);
+    };
     let chapterCount = 0;
     refreshTiming = force => {
       // Browsers may append cues to an existing track without emitting an addtrack event.
@@ -746,20 +1080,40 @@ async function mountAndLoad(
       }
       if ((!force && count === chapterCount) || !ownsPlay()) return;
       chapterCount = count;
+      if (force && provider.estimates && !getSettings("permissions").onlineSkipSuggestions) {
+        provider = { ...provider, estimates: undefined };
+      }
       const timing = mountedSkipTimeline(provider, vid);
+      scenes = timing.scenes;
       protectedUntil = timingPending ? Infinity : timing.protectedUntil;
-      return timingPending ? timing.segments.map(segment =>
-        segment.kind === "credits" || segment.kind === "preview" ? { ...segment, manualOnly: true } : segment
-      ) : timing.segments;
+      return timingPending ? timing.segments.map(segment => {
+        if (segment.kind === "intro") return { ...segment, manualOnly: true, introLeadFloor: segment.start };
+        return { ...segment, manualOnly: true };
+      }) : timing.segments;
     };
     const updateTiming = () => {
       const segments = refreshTiming?.(true);
       if (segments) controller?.setSkipSegments(segments);
     };
+    if (initialSource && subAbort) {
+      // A quick re-enable cannot restore withdrawn confirmation. Keep all scene holds.
+      const off = onBrowserPermissionsChange(settings => {
+        if (settings.onlineSkipSuggestions || !provider.estimates) return;
+        provider = { ...provider, estimates: undefined };
+        queueMicrotask(updateTiming);
+      });
+      subAbort.signal.addEventListener("abort", off, { once: true });
+    }
     if (initialSource) receiveTiming = timing => {
       if (!ownsPlay()) return;
       timingPending = false;
-      provider = timing;
+      const address = opts.subtitleEpisode;
+      const selected = browse?.episode;
+      const matches = !timing.requestedFor || (item.type === "movie" ? !address && !selected && timing.requestedFor(item.id) :
+        address?.season !== undefined && address.episode !== undefined &&
+        (!browse || selected?.id === item.resumeId && selected?.season === address.season && selected.episode === address.episode) &&
+        timing.requestedFor(item.id, address.season, address.episode));
+      provider = matches ? timing : { candidates: [], stories: [] };
       updateTiming();
     };
     vid.addEventListener("loadedmetadata", updateTiming);
@@ -768,30 +1122,33 @@ async function mountAndLoad(
     vid.textTracks?.addEventListener?.("removetrack", updateTiming);
     vid.textTracks?.addEventListener?.("change", updateTiming);
   }
+  // A sliding live window can have a finite duration. It is never a VOD
+  // playhead or completion, even when the listing uses a movie or series ID.
   if (opts.item) {
-    controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
+    wireResume(vid, channel || opts.providerBound ? undefined : opts.item, ownsPlay, source.prepared);
+    if (!channel && !opts.providerBound && !opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
       () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
       () => {
         refreshTiming?.(true);
         return vid.currentTime < protectedUntil;
-      }, source.prepared);
+      }, sessionProgressAdmission.movieEnd ?? null);
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
   wireAudioFailure(host, vid, ownsPlay);
-  wireNextEpisodePreparation(vid, opts, () => credited() && ownsPlay());
+  wireNextEpisodePreparation(vid, opts, () => !host.classList.contains("pl-mini") && episodeAdvance === "ready" && credited() && ownsPlay());
   const readNext = opts.onPreloadNextEpisode;
   if (readNext && opts.onNextEpisode && opts.item?.type === "series" && !opts.live && !protectedPlay) {
     const pending = new PreparedEpisodeVideo();
     episodeVideo = pending;
     let presented = false;
     vid.addEventListener("playing", () => { presented = true; }, { once: true });
-    const allowed = () => episodeVideo === pending && episodeAdvance === "ready" && credited() && ownsPlay();
+    const allowed = () => !host.classList.contains("pl-mini") && episodeVideo === pending && episodeAdvance === "ready" && credited() && ownsPlay();
     vid.addEventListener("timeupdate", () => {
       if (presented && episodeVideo === pending && episodeAdvance === "ready") void pending.tick(vid, allowed, readNext);
     });
   }
-  if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay);
+  if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay, recovery);
   // Surface a clear message when the element fails to load or decode (an expired debrid link, a 404, an
   // unsupported codec). Prefer auto-advancing to the next source; only show the terminal message when the
   // chain is exhausted. The hls.js path has its own fatal-error handler.
@@ -803,6 +1160,28 @@ async function mountAndLoad(
     outcomeReported = true;
     try {
       opts.onSourceOutcome?.(url, outcome);
+      if (outcome.kind === "played" && opts.advisory && item && !channel && !protectedPlay && !opts.privatePlayback &&
+          ownsPlay() && !vid.paused && !vid.ended && !vid.error && vid.readyState >= 2 && vid.videoHeight > 0 && vid.videoWidth > 0) {
+        dismissAdvisory = opts.advisory(host, ownsPlay, item);
+      }
+      if (outcome.kind === "played" && outcome.width && outcome.height && opts.onSourceMedia && !opts.live &&
+          !opts.privatePlayback && !protectedPlay && ownsPlay() && vid.currentSrc === new URL(url).href) {
+        // Exclude every mounted file, including a track still attaching. A stream's subtitle
+        // list, local file and caption labels can never prove an embedded language.
+        const attached = new Set(Array.from(vid.querySelectorAll("track"), node => node.track));
+        for (const sub of sourceAppSubtitles) attached.add(sub.track);
+        opts.onSourceMedia(url, {
+          seconds: vid.duration, width: outcome.width, height: outcome.height,
+          audio: Array.from(nativeAudio(vid) ?? [], track => subtitleLanguage(track.language ?? "")),
+          captions: selectableSubtitleTracks(vid).filter(track => !attached.has(track))
+            .map(track => subtitleLanguage(track.language)),
+        });
+        const main = opts.onMainEnglish && mainEnglishTrack(vid);
+        if (main && ownsPlay()) opts.onMainEnglish?.(url, {
+          width: outcome.width, height: outcome.height,
+          current: () => isCurrentSource() && !vid.error && vid.currentSrc === new URL(url).href && mainEnglishTrack(vid) === main,
+        });
+      }
     } catch {
       // An observer must never break playback.
     }
@@ -824,6 +1203,7 @@ async function mountAndLoad(
     }
     reportOutcome({ kind: "failed", code: vid.error?.code ?? 0 });
     if (!ownsPlay()) return; // the outcome observer can start another play synchronously
+    if (recovery) return recovery.fail();
     if (!advanceSource(host, "decode"))
       showError(host, "This source could not be played. It may be offline or an unsupported format. Try another source.");
   });
@@ -834,13 +1214,19 @@ async function mountAndLoad(
   const refreshSubtitles = (unlisted = unlistedSubtitles) => {
     if (!ownsPlay()) return;
     unlistedSubtitles = unlisted;
-    syncSubtitleTiming(vid, "policy");
+    if (!temporary.borrowedTrack()) syncSubtitleTiming(vid, "policy");
     controller?.refreshSubtitles();
   };
   let restoredAttached = false;
   const onAttached = (sub: AppSubtitle, element: HTMLTrackElement) => {
     originalEnds.set(sub.track, sub.cues.reduce((last, cue) => Math.max(last, cue.endMs), 0) / 1000);
     sourceAppSubtitles = [...sourceAppSubtitles, sub];
+    element.addEventListener("error", () => {
+      if (!ownsPlay() || temporary.borrowedTrack() !== sub.track) return;
+      temporary.cancel();
+      controller?.refreshSubtitles();
+      controller?.toast("These subtitles are unavailable.");
+    });
     // Cues load after the track is attached (and only once it is not disabled): time them as they arrive.
     element.addEventListener("load", () => {
       if (!ownsPlay() || !sourceAppSubtitles.includes(sub)) return;
@@ -865,7 +1251,11 @@ async function mountAndLoad(
   // The viewer's own files belong to the play session: they attach to every source from memory, after the
   // add-on files, and the one the session showed is shown again at once. A file read while this source is
   // current attaches here (once; the same file again shows its track) and is shown.
-  const ownFiles = liveSubtitleTiming()?.ownFiles ?? [];
+  // A new source must recheck a season copy even within the same play. The viewer can
+  // still remove it for just this play without deleting their approved offline copy.
+  const session = liveSubtitleTiming();
+  const ownFiles = session?.ownFiles.filter(file => file.key !== session.seasonFileKey) ?? [];
+  if (session?.seasonFileKey) subtitleTiming = { ...session, ownFiles, seasonFileKey: undefined };
   for (const own of ownFiles) attachOwnFile(own);
   if (ownFiles.length) refreshSubtitles();
   sourceOwnFileSink = (own, show) => {
@@ -874,19 +1264,71 @@ async function mountAndLoad(
     if (show) selectSubtitle(sub.track);
     else controller?.refreshSubtitles();
   };
+  function detachSeasonFile() {
+    if (!seasonTrack || !isCurrentSource()) return;
+    const elements = ownTrackElements.get(vid) ?? [];
+    const element = elements.find(e => e.track === seasonTrack);
+    const session = liveSubtitleTiming();
+    if (session && session.seasonFileKey) {
+      subtitleTiming = { ...session, seasonFileKey: undefined,
+        ownFiles: session.ownFiles.filter(file => file.key !== session.seasonFileKey) };
+      if (session.choice?.kind === "app" && session.choice.key === session.seasonFileKey) {
+        subtitleTiming = { ...subtitleTiming, choice: null };
+        if (session.machine.subtitle) dispatchTiming({ type: "subtitleOff" });
+      }
+    }
+    if (restoreChoice?.kind === "app" && restoreChoice.key === seasonFile?.key) restoreChoice = null;
+    if (manualSubtitle === seasonTrack) manualSubtitle = undefined;
+    if (explainedTrack === seasonTrack) explainedTrack = null;
+    seasonTrack.mode = "disabled";
+    sourceAppSubtitles = sourceAppSubtitles.filter(s => s.track !== seasonTrack);
+    if (element) {
+      ownTrackElements.set(vid, elements.filter(e => e !== element));
+      const url = element.src;
+      element.remove();
+      subtitleBlobs = subtitleBlobs.filter(blob => blob !== url);
+      URL.revokeObjectURL(url);
+    }
+    seasonTrack = seasonFile = undefined;
+  }
+  function updateSeasonFile(initial = false) {
+    if (!seasonCurrent() || n === undefined) return;
+    const file = season?.read(n);
+    if (!seasonCurrent() || (file && file.key === seasonFile?.key && file.lang === seasonFile.lang)) return;
+    detachSeasonFile();
+    const session = liveSubtitleTiming();
+    if (!session || !seasonCurrent()) return;
+    if (file && (!initial || session.skippedSeasonFile !== file.key) &&
+        !session.ownFiles.some(row => row.key === file.key)) {
+      if (session.ownFiles.length >= OWN_FILES_PER_TITLE_MAX) {
+        controller?.timingNotice(TIMING_COPY.N_SUB_LIMIT);
+        return;
+      }
+      subtitleTiming = { ...session, ownFiles: [...session.ownFiles, file], seasonFileKey: file.key, skippedSeasonFile: undefined };
+      seasonFile = file;
+      seasonTrack = attachOwnFile(file).track;
+    }
+    if (seasonTrack || !initial) refreshEmbedded();
+  }
   const applyPolicy = (settled: boolean) => {
     if (!ownsPlay()) return;
+    temporary.beforePolicy();
     filesSettled = settled;
     const tracks = selectableSubtitleTracks(vid);
     if (manualSubtitle !== undefined || restoreChoice?.kind === "off") {
       showOnly(manualSubtitle ?? null);
       if (!manualSubtitle) subtitleReason = "Subtitles off";
+      else if (!tracks.includes(manualSubtitle)) {
+        explainedTrack = null;
+        subtitleReason = "Your subtitle is unavailable";
+      }
       return;
     }
     if (restoreChoice?.kind === "embedded") {
+      const embedded = restoreChoice;
       const matches = tracks.filter(track => !sourceAppSubtitles.some(sub => sub.track === track) &&
-        track.kind === restoreChoice.trackKind && track.label === restoreChoice.label &&
-        subtitleLanguage(track.language) === restoreChoice.language);
+        track.kind === embedded.trackKind && track.label === embedded.label &&
+        subtitleLanguage(track.language) === embedded.language);
       explainedTrack = matches.length === 1 ? matches[0] : null;
       subtitleReason = explainedTrack ? "Your choice" : "Your subtitle is unavailable";
       showOnly(explainedTrack);
@@ -900,10 +1342,11 @@ async function mountAndLoad(
       return;
     }
     if (restoreChoice?.kind === "app" && (!settled || restoredAttached)) return;
-    const settings = getSettings();
+    const settings = trackSettings();
     for (const track of tracks) if (needsMemberChoice.has(track)) track.mode = "disabled";
     let candidates = tracks.filter(track => !needsMemberChoice.has(track) && !sourceAppSubtitles.some(sub =>
       sub.track === track && sub.key.startsWith(SUBTITLE_KEY_PREFIXES.file)));
+    if (seasonTrack) seasonTrack.mode = "disabled";
     const remembered = settled && !restoreChoice && settings.subtitlesMode !== "off" ? series?.choice : undefined;
     const match = remembered ? singleMatch(remembered) : undefined;
     if (match && candidates.includes(match) && allowedForSeries(match)) {
@@ -917,13 +1360,34 @@ async function mountAndLoad(
       seriesPick.mode = "disabled";
       seriesPick = null;
     }
-    const strictVariants = new Set<TextTrack>();
+    if (!settings.subtitleLang && settings.sdh !== "auto") {
+      const active = candidates.find(track => track.mode === "showing" && captionRole(track, settings.subtitlesMode));
+      if (active) {
+        settings.subtitleLang = subtitleLanguage(active.language, active.label);
+        settings.subtitleFallbackLang = "";
+      }
+    }
     if (installedChoiceCurrent && settings.subtitlesMode !== "off") {
       if (!installedChoiceCurrent()) return;
       const attached = new Map(sourceAppSubtitles.map(sub => [sub.track, sub]));
+      // Only reject installed files. Embedded tracks and archive members retain
+      // their own selection rules. A rejected file remains available manually.
+      const matches = installedMatch(settings);
+      candidates = candidates.filter(track => {
+        const sub = attached.get(track);
+        if (!sub || sub.archive || sub.index === undefined || matches(track, listing[sub.index])) return true;
+        track.mode = "disabled";
+        return false;
+      });
       const authored = candidates.find(track => track !== policyTrack && !attached.has(track) &&
         track.mode === "showing" && (settings.subtitlesMode !== "forced" || forcedCaption(track)));
-      if (authored) {
+      // Refine an authored default only for an explicit variant, accessibility or anime choice.
+      // Keep forced signs unless the viewer specifically asks for anime dialogue.
+      const refine = authored && (settings.animeSubtitle || (!forcedCaption(authored) &&
+        (settings.sdh !== "auto" || subtitleLanguage(settings.subtitleLang).includes("-"))));
+      const preferred = refine && languagePick(candidates.filter(track => captionRole(track, settings.subtitlesMode)),
+        settings.subtitleLang, settings.subtitleFallbackLang, settings.sdh, isSDH);
+      if (authored && (!preferred || preferred.track === authored)) {
         for (const track of candidates) {
           if (track === policyTrack || attached.has(track) ||
               (settings.subtitlesMode === "forced" && !forcedCaption(track))) track.mode = "disabled";
@@ -933,27 +1397,17 @@ async function mountAndLoad(
         subtitleReason = "Browser choice";
         return;
       }
-      // Only reject installed files. Embedded tracks and archive members retain
-      // their own selection rules. A rejected file remains available manually.
-      const tags = [settings.subtitleLang, settings.subtitleFallbackLang].map(subtitleLanguage).filter(Boolean);
-      candidates = candidates.filter(track => {
-        const sub = attached.get(track);
-        if (!sub || sub.archive || sub.index === undefined) return true;
-        const offered = listing[sub.index];
-        const tag = subtitleLanguage(track.language);
-        const sameLanguage = tags.filter(wanted => primaryLanguage(wanted) === primaryLanguage(tag));
-        const forced = forcedCaption(track);
-        if (offered && tag === subtitleLanguage(offered.lang) && forced === !!offered.forcedLines &&
-            forced === (settings.subtitlesMode === "forced") &&
-            (!sameLanguage.length || sameLanguage.some(wanted => wanted === tag || !wanted.includes("-")))) {
-          strictVariants.add(track);
-          return true;
-        }
-        track.mode = "disabled";
-        return false;
-      });
     }
-    if (settings.subtitlesMode === "always" && !languagePick(candidates, settings.subtitleLang, settings.subtitleFallbackLang, strictVariants)) {
+    const matching = languagePick(candidates.filter(track => captionRole(track, settings.subtitlesMode)),
+      settings.subtitleLang, settings.subtitleFallbackLang, settings.sdh, isSDH);
+    if (seasonTrack && seasonFile && seasonCurrent() && seasonTrackAllowed(seasonFile, settings) && !matching &&
+        !candidates.some(track => track.mode === "showing" && track !== policyTrack)) {
+      showOnly(seasonTrack);
+      explainedTrack = seasonTrack;
+      subtitleReason = "Saved season file";
+      return;
+    }
+    if (settings.subtitlesMode === "always" && !matching) {
       // The old first-file fallback applies only to add-ons. Leave a browser default in place,
       // including a forced caption, and never infer a default from the first embedded track.
       const embedded = candidates.find(track => track !== policyTrack && track.mode === "showing" &&
@@ -968,7 +1422,8 @@ async function mountAndLoad(
       candidates = candidates.filter(track => sourceAppSubtitles.some(sub => sub.track === track));
     }
     subtitleReason = applySubtitlePreference(candidates, settings.subtitlesMode, settings.subtitleLang,
-      settled || settings.subtitlesMode === "forced", settings.subtitleFallbackLang, strictVariants);
+      settled || settings.subtitlesMode === "forced", settings.subtitleFallbackLang, settings.sdh);
+    if (settings.animeSubtitle && settings.subtitlesMode !== "off") subtitleReason = "Anime · " + subtitleReason;
     explainedTrack = candidates.find(track => track.mode === "showing") ?? null;
     policyTrack = installedChoiceCurrent ? explainedTrack : null;
   };
@@ -977,8 +1432,17 @@ async function mountAndLoad(
     applyPolicy(filesSettled);
     refreshSubtitles();
   };
+  if (season && subAbort) {
+    const release = season.watch(() => {
+      detachSeasonFile();
+      if (ownsPlay()) controller?.refreshSubtitles();
+    });
+    subAbort.signal.addEventListener("abort", release, { once: true });
+    updateSeasonFile(true);
+  }
   vid.addEventListener("loadedmetadata", refreshEmbedded);
   vid.textTracks?.addEventListener?.("addtrack", refreshEmbedded);
+  vid.textTracks?.addEventListener?.("removetrack", refreshEmbedded);
   if (opts.subtitles) {
     void opts.subtitles
       .then(async (subs) => {
@@ -995,6 +1459,11 @@ async function mountAndLoad(
       });
   }
 
+  // Mounting controls can synchronously change the viewer or start a different play.
+  if (opts.privatePlayback && !ownsPlay()) {
+    if (isCurrentSource()) close();
+    return;
+  }
   // Never hand an unapproved stream to a key system or a fallback route.
   if (protectedPlay) {
     if (automaticRetry || sessionIndex !== 0) return refuse("denied");
@@ -1045,7 +1514,7 @@ async function mountAndLoad(
       const instance = new HlsCtor({ enableWorker: true, lowLatencyMode: false });
       hls = instance;
       instance.on(HlsCtor.Events.AUDIO_TRACKS_UPDATED, audio.select);
-      if (animationRoute || capture) {
+      if (animationRoute || capture || livePanel) {
         let retired = false;
         const deny = () => {
           retired = true;
@@ -1058,35 +1527,56 @@ async function mountAndLoad(
         });
         instance.on(HlsCtor.Events.KEY_LOADING, deny);
       }
+      if (recording) {
+        // Record only the exact direct media playlist witnessed by the mounted
+        // browser player. The local replay loader has no network response.
+        instance.on(HlsCtor.Events.MANIFEST_LOADED, (_, data) => {
+          const request = data.networkDetails;
+          if (!request) return;
+          if (data.url === url && "responseURL" in request && request.responseURL === url &&
+              recordingHeaders(key => request.getResponseHeader(key)) && clearAnimationManifest(data))
+            recordingPicture = vid.src;
+          else recording.abort();
+        });
+      }
+      if (recording || timeSink) {
+        const deny = () => { timeDenied = true; recording?.abort(); };
+        const check = (request: Response | XMLHttpRequest | null) => {
+          if (request && (!("getResponseHeader" in request) || !recordingHeaders(key => request.getResponseHeader(key)))) deny();
+        };
+        if (timeSink) instance.on(HlsCtor.Events.MANIFEST_LOADED, (_, data) => check(data.networkDetails));
+        instance.on(HlsCtor.Events.LEVEL_LOADED, (_, data) => check(data.networkDetails));
+        instance.on(HlsCtor.Events.FRAG_LOADED, (_, data) => check(data.networkDetails));
+        instance.on(HlsCtor.Events.KEY_LOADING, deny);
+      }
       instance.loadSource(url);
       instance.attachMedia(vid);
-      if (capture) attachedPicture = vid.src;
+      if (capture || livePanel || timeSink) attachedPicture = vid.src;
       controller.setHls(instance); // wire the Quality + Audio-track menus from this source's levels
+      // Share a fixed budget across fatal network and media errors on this source.
+      // Reattachment can emit playing again without advancing a single frame.
+      let recoveries = 0, failed = false;
       instance.on(HlsCtor.Events.MEDIA_ATTACHED, () => {
-        if (ownsPlay() && hls === instance) startPlayback(vid, ownsPlay);
+        if (!failed && ownsPlay() && hls === instance) startPlayback(vid, ownsPlay);
       });
       instance.on(HlsCtor.Events.ERROR, (_evt: unknown, data: ErrorData) => {
-        if (!data.fatal || hls !== instance || !ownsPlay()) return;
-        if (opts.badSourceAutoRetry?.() === false) {
-          if (guard) guard.choose();
-          else showError(host, "This stream could not be played. Try another source.");
+        if (!data.fatal || failed || hls !== instance || !ownsPlay()) return;
+        recording?.abort();
+        const choose = opts.badSourceAutoRetry?.() === false || (guard && (!guard.language || !playedHeight || !guard.automatic()));
+        const network = data.type === mod.ErrorTypes.NETWORK_ERROR;
+        const media = data.type === mod.ErrorTypes.MEDIA_ERROR;
+        if (!choose && recoveries < 2 && (network || media)) {
+          recoveries++;
+          if (network) instance.startLoad();
+          else instance.recoverMediaError();
           return;
         }
-        if (guard && (!guard.language || !playedHeight || !guard.automatic())) {
-          guard.choose();
-          return;
-        }
-        switch (data.type) {
-          case mod.ErrorTypes.NETWORK_ERROR:
-            instance.startLoad();
-            break;
-          case mod.ErrorTypes.MEDIA_ERROR:
-            instance.recoverMediaError();
-            break;
-          default:
-            if (!advanceSource(host, "decode")) showError(host, "This stream could not be played. Try another source.");
-            break;
-        }
+        failed = true;
+        reportOutcome({ kind: "failed", code: network ? 2 : media ? 3 : 4, hls: true });
+        if (hls !== instance || !ownsPlay()) return;
+        controller?.problemFailed?.();
+        if (choose && guard) chooseAfterFailure(guard);
+        else if (choose || !advanceSource(host, "decode")) showError(host, "This stream could not be played. Try another source.");
       });
       return;
     }
@@ -1130,7 +1620,7 @@ function wireMobileAudio(vid: HTMLVideoElement, ownsPlay: () => boolean): void {
     // that in the controller, which owns the volume UI + persistence).
     if (controller?.consumeAutoMuted()) {
       vid.muted = false;
-      if (vid.volume === 0) vid.volume = 1;
+      if (vid.volume === 0) setPlayerVolume(vid, 1);
     }
   };
   // Capture-phase, one-shot: the FIRST interaction anywhere restores sound. Bound both to the PERSISTENT
@@ -1192,15 +1682,102 @@ function showAudioUndecodable(): void {
   );
 }
 
+/** A direct link may expire before metadata or while paused. Remember the last
+ *  settled position, but let only a failure during playback or Resume request a link. */
+function wireUsenetRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () => boolean, item: CWItem,
+  guard: NonNullable<PlayOptions["continuity"]>, recovery: UsenetRecovery, signal: AbortSignal, pendingStart: () => number | undefined) {
+  let paused = false, failed = false, pending = false, finished = false;
+  let position = pendingStart() ?? sessionStartSeconds;
+  let resumedAt: number | null = null;
+  const current = () => !finished && !signal.aborted && owns() && episodeAdvance !== "requested";
+  const remember = () => {
+    if (!signal.aborted && !video.error && !video.seeking && video.readyState > 0 &&
+        Number.isFinite(video.currentTime) && video.currentTime >= 0) {
+      position = video.currentTime;
+    }
+  };
+  video.addEventListener("timeupdate", () => {
+    if (resumedAt !== video.currentTime) resumedAt = null;
+    if (!paused) remember();
+  });
+  video.addEventListener("seeking", () => { resumedAt = null; });
+  video.addEventListener("seeked", remember);
+  video.addEventListener("pause", () => {
+    if (!video.error && !video.ended) { remember(); paused = true; }
+  });
+  const choose = () => {
+    if (!current()) return;
+    finished = true;
+    if (failed) chooseAfterFailure(guard);
+    else guard.choose("stall");
+  };
+  const retry = async () => {
+    if (paused || pending || !current() || video.ended) return;
+    const at = video.currentTime;
+    const stalled = () => !video.paused && !video.error && !document.hidden && video.readyState < 3 &&
+      video.currentTime === at && (!video.seeking || pendingStart() !== undefined);
+    const mounted = () => current() && !paused && !video.ended && (failed || stalled());
+    const allowed = () => sessionOptions.badSourceAutoRetry?.() === true && guard.automatic() && recovery.current() &&
+      browserOnline() && (!guard.language || matchesAudio(video, guard.language));
+    if (!mounted() || !allowed()) {
+      if (failed) choose();
+      return;
+    }
+    const label = sessionOptions.sourceFacts?.get(sessionFallbacks[sessionIndex])?.resolution ?? null;
+    const floor = Math.max(requiredFloor, playedFloor, playingFloor(label, video.videoWidth, video.videoHeight) ?? 0);
+    if (!floor) return choose();
+    const saved = !sessionOptions.providerBound && position === null && !(at > 0) ? cwPosition(item.resumeId ?? item.id) : 0;
+    // A browser may report the partial seek position even when the requested resume never landed.
+    const offset = pendingStart() ?? (Number.isFinite(at) && at > 0 ? at : position ?? (saved > 5 ? saved : 0));
+    pending = true;
+    try {
+      const target = await recovery.next(floor, signal, mounted);
+      if (!mounted()) return;
+      if (!target || !allowed() || sessionFallbacks.includes(target) ||
+          (sessionOptions.privatePlayback && !privateDirect(target, sessionOptions))) return choose();
+      finished = true;
+      requiredHeight = Math.max(requiredHeight ?? 1, playedHeight ?? 1);
+      requiredFloor = floor;
+      sessionStartSeconds = null;
+      sessionIndex = sessionFallbacks.push(target) - 1;
+      replaceSource(host, failed ? "decode" : "stall", offset, true);
+    } catch { if (mounted()) choose(); }
+    finally { pending = false; }
+  };
+  const resume = () => {
+    if (!current()) return false;
+    if (paused) resumedAt = position;
+    paused = false;
+    if (!failed) return false;
+    void retry();
+    return true;
+  };
+  video.addEventListener("play", resume);
+  return {
+    resume,
+    stall: () => { void retry(); },
+    resuming: () => resumedAt !== null && resumedAt === video.currentTime && resumedAt < video.duration,
+    fail: () => {
+      if (video.error?.code === 1) return;
+      failed = true;
+      void retry();
+    },
+  };
+}
+
 /** Advance to the next source in the fallback chain, rebuilding media on a fresh <video> in place. Returns
  *  false (and does nothing) when the chain is exhausted, so the caller can show its terminal error. `reason`
  *  drives an honest toast so the user understands WHY the source changed. */
 function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual" | "stall"): boolean {
+  if (host.classList.contains("pl-mini")) { close(); return true; }
   if (sessionOptions.protection !== undefined) return false;
   const guard = sessionOptions.continuity;
   const choose = () => {
     if (!guard) return false;
-    if (sessionProgressAdmission() && guard.current()) guard.choose(reason === "stall" ? "stall" : undefined);
+    if (sessionProgressAdmission() && guard.current()) {
+      if (reason === "decode") chooseAfterFailure(guard);
+      else guard.choose(reason === "stall" ? "stall" : undefined);
+    }
     return true;
   };
   if (guard && (!sessionProgressAdmission() || !guard.current())) return false;
@@ -1234,11 +1811,14 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
     sessionFallbacks.splice(sessionIndex + 1, 0, chosen);
   }
   sessionIndex += 1;
-  const nextUrl = sessionFallbacks[sessionIndex];
-  const myToken = playToken; // same session; we're not bumping the token, just swapping the source
+  return replaceSource(host, reason, old && isFinite(old.currentTime) ? old.currentTime : 0);
+}
 
-  // Preserve the resume position across the swap so the new source picks up where the old one failed.
-  const resumeAt = old && isFinite(old.currentTime) ? old.currentTime : 0;
+function replaceSource(host: HTMLElement, reason: "decode" | "silent" | "manual" | "stall", resumeAt: number, recovered = false) {
+  if (host.classList.contains("pl-mini")) { close(); return true; }
+  const guard = sessionOptions.continuity;
+  const nextUrl = sessionFallbacks[sessionIndex];
+  const myToken = playToken;
 
   // Tear down just the media (chrome/hls/subs/listeners), keep the overlay open, then rebuild on a new video.
   teardownMedia(host);
@@ -1246,7 +1826,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   host.innerHTML = "";
   const source = beginSource(host, myToken, guard);
   const { vid, ownsPlay } = source;
-  if (guard || resumeAt > 1) {
+  if (!recovered && (guard || resumeAt > 1)) {
     vid.addEventListener(
       "loadedmetadata",
       () => {
@@ -1257,7 +1837,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
       { once: true },
     );
   }
-  void mountAndLoad(source, nextUrl, sessionTitle, sessionOptions, reason !== "manual").then(() => {
+  void mountAndLoad(source, nextUrl, sessionTitle, sessionOptions, reason !== "manual", recovered ? resumeAt : undefined).then(() => {
     if (!ownsPlay()) return;
     if (reason === "silent")
       controller?.toast("This source's audio can't be decoded in the browser. Switched to another source.");
@@ -1290,7 +1870,7 @@ function wireNextEpisodePreparation(vid: HTMLVideoElement, opts: PlayOptions, ad
     const duration = vid.duration;
     const credits = nearCredits(position, duration);
     if (!credits && (sessionPrepareAsked || !preparationDue(position, duration))) return;
-    if (!admitted()) return;
+    if (!admitted() || networkUse().saving) return;
     sessionCreditsAsked = credits;
     sessionPrepareAsked = true;
     try {
@@ -1307,21 +1887,31 @@ const STALL_HOP_MESSAGE = "That source stopped loading. Switched to another sour
  *  no progress for the stall time, it hands over, once per play, to the first later source of the chain that is
  *  at or above the picture playing and not P2P: that source moves up to be next, so the ones passed over stay
  *  in the chain behind it, and playback picks up at the same place. With no such source, while the browser is
- *  offline, or in the source's last seconds, it keeps waiting. */
-function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOptions, isCurrentSource: () => boolean): void {
+ *  offline, or in the source's last seconds, it keeps waiting. An expired direct link
+ *  has its own same-file retry budget and can resume even in the closing seconds. */
+function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOptions, isCurrentSource: () => boolean,
+  recovery?: ReturnType<typeof wireUsenetRecovery>): void {
   const facts = opts.sourceFacts, guard = opts.continuity;
   const url = sessionFallbacks[sessionIndex];
   const review = opts.item && !opts.live && !isLiveType(opts.item.type) && !isHls(url) ? guard?.reviewLower : undefined;
-  if (!facts || (sessionStallFloor !== null && !review)) return;
+  if (!facts || (sessionStallFloor !== null && !guard)) return;
+  const filePlayback = !!guard && !!opts.item && !opts.live && !isLiveType(opts.item.type) && !isHls(url);
+  let starvation = persistentBuffering();
+  let warned = false;
   let clock = startStallClock(Date.now());
   let repeated = repeatedStalls();
   const restart = () => {
     if (!isCurrentSource()) return;
     dismissLower?.();
     repeated = repeatedStalls();
+    starvation = persistentBuffering();
     clock = startStallClock(Date.now());
   };
   vid.addEventListener("seeking", restart);
+  if (recovery) vid.addEventListener("play", () => {
+    // A background tab may have slept through every pause sample.
+    if (recovery.resuming()) clock = { ...clock, fineAt: Date.now() };
+  });
   const eligible = () => isCurrentSource() && host.querySelector("video") === vid && !document.hidden &&
     !vid.paused && !vid.ended && !vid.seeking && !vid.error && browserOnline() && vid.readyState < 3 &&
     Number.isFinite(vid.currentTime) && vid.currentTime > 0 && Number.isFinite(vid.duration) &&
@@ -1331,7 +1921,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     !subtitleTiming?.mount?.ratioId && !subtitleTiming?.delaySeconds;
   let expired: (() => boolean) | undefined;
   const watch = window.setInterval(() => {
-    if (!isCurrentSource() || (sessionStallFloor !== null && !review)) {
+    if (!isCurrentSource() || (sessionStallFloor !== null && !guard)) {
       window.clearInterval(watch);
       return;
     }
@@ -1344,19 +1934,50 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
       readyState: vid.readyState,
       online: browserOnline(),
     };
-    const step = observeStall(clock, sample);
+    const blocked = !!document.hidden || !!vid.error || !!dismissLower ||
+      playerPopupOpen(host) || !!host.querySelector("#pl-still:not([hidden])");
+    if (blocked) sample.paused = true;
+    const step = observeStall(clock, sample, recovery?.resuming());
     clock = step.clock;
+    const settledSample = vid.seeking ? { ...sample, paused: true } : sample;
+    const starved = filePlayback && !warned && starvation(settledSample, vid.playbackRate ?? 1);
     // Let the viewer finish reviewing. Once dismissed, 30 seconds of further
     // sustained buffering still takes the normal recovery path.
     if (dismissLower && expired?.()) dismissLower();
     if (dismissLower) { clock = { ...clock, fineAt: sample.now }; return; }
+    // A mirror can fail before metadata, during its resume seek, or before any
+    // decoded picture. Never require a second frame receipt to return to choices.
+    if (step.due && recovery) return recovery.stall();
+    if (step.due && sessionStallFloor !== null && filePlayback && sessionProgressAdmission() &&
+        guard.current() && opts.badSourceAutoRetry?.() !== false) {
+      window.clearInterval(watch);
+      guard.choose("stall");
+      return;
+    }
     if (step.due && sessionStallFloor === null && advanceSource(host, "stall")) {
       window.clearInterval(watch);
       return;
     }
-    if (!review || !isCurrentSource()) return;
-    if (lowerOffered || sample.now - clock.loadAt < LOAD_GRACE_SECONDS * 1000) return;
-    if (!repeated({ ...sample, paused: sample.paused || !!vid.seeking || !!document.hidden }) || !eligible()) return;
+    if (!isCurrentSource() || sample.now - clock.loadAt < LOAD_GRACE_SECONDS * 1000) return;
+    if (starved && filePlayback &&
+        !blocked && sessionProgressAdmission() && guard.current() && playedHeight) {
+      const automatic = !opts.viewerSelectedSource && opts.badSourceAutoRetry?.() !== false && eligible();
+      if (automatic && recovery) return recovery.stall();
+      if (automatic && sessionStallFloor !== null) {
+        window.clearInterval(watch);
+        guard.choose("stall");
+        return;
+      }
+      if (automatic && advanceSource(host, "stall")) {
+        window.clearInterval(watch);
+        return;
+      }
+      if (!warned) {
+        warned = true;
+        controller?.toast("This source keeps buffering. Try another in Sources.");
+      }
+    }
+    if (!review || lowerOffered || !repeated(settledSample) || !eligible()) return;
     const label = facts.get(url);
     const picture = decodedFloor(vid.videoWidth, vid.videoHeight);
     if (!playedHeight || !picture || !label?.resolution || label.p2p) return;
@@ -1377,6 +1998,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
 /** Leave the video and its controls intact while the viewer considers this one row.
  *  Never attach a URL to the buttons or focus them as a side effect of buffering. */
 function offerLower(host: HTMLElement, resolution: number, valid: () => boolean, play: () => void): void {
+  if (host.classList.contains("pl-mini")) return;
   const box = document.createElement("div");
   box.className = "pl-notice";
   box.setAttribute("role", "group");
@@ -1465,26 +2087,33 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
   const start = sessionStartSeconds;
   if (start === null || token !== playToken) return false;
   sessionStartSeconds = null;
+  // The link parser maps t=0 to no offer. Only an explicit source change
+  // supplies zero, which must not fall through to saved progress.
+  if (start === 0) return true;
   if (isFinite(video.duration) && start >= video.duration - START_END_MARGIN_SECONDS) return false;
   video.currentTime = start;
   return true;
 }
 
-/** Record Continue Watching progress for `item` while it plays, and resume from the saved position.
- *  Save at most every 5s. A credits sample can finish on Back or confirmed end, never on truncation. */
-function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boolean,
-  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false, prepared = false): () => void {
+/** A private session may read a saved place. A live link can only use its explicit start. */
+function wireResume(video: HTMLVideoElement, item: CWItem | undefined, admitted: () => boolean, prepared: boolean): void {
   const token = playToken;
   const requiredResume = !!sessionOptions.continuity && (sessionIndex > 0 || sessionOptions.continuity.requiredStart !== undefined);
   const resume = () => {
-    if (!admitted() || requiredResume || startAtLinkTime(video, token)) return;
+    if (!admitted() || requiredResume || startAtLinkTime(video, token) || !item) return;
     // A fallback may already have resumed at this play's actual position, ahead of any saved place.
-    if (video.currentTime > 1) return;
+    if (sessionOptions.providerBound || video.currentTime > 1) return;
     const pos = cwPosition(item.resumeId ?? item.id);
     if (pos > 5 && (!isFinite(video.duration) || pos < video.duration - START_END_MARGIN_SECONDS)) video.currentTime = pos;
   };
   if (prepared && video.readyState >= 1) resume();
   else video.addEventListener("loadedmetadata", resume, { once: true });
+}
+
+/** Save at most every 5s. A credits sample can finish on Back or confirmed end, never on truncation. */
+function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boolean,
+  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false,
+  movieEnd: (() => void) | null = captureProgressAdmission(item).movieEnd ?? null): () => void {
   let last = 0;
   let offered = false;
   let completed = false;
@@ -1508,6 +2137,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
     // A truncated stream can end early even without chapter markers.
     if (!admitted() || !canRecord() || completed || !video.ended || !settled() || video.currentTime + 0.25 < video.duration) return;
     completed = true;
+    if (movieEnd && !offered && playedMovie(video)) movieEnd();
     recordProgress(item, video.duration, video.duration, admitted);
     if (offered || !admitted()) return;
     offered = true;
@@ -1524,15 +2154,17 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
 /** Roll on to the next episode, through the controls so "Still watching?" can ask first after a long run. The
  *  play that follows is marked as this advance, so the count of episodes in a row carries on into it. */
 function advanceAfterEnded(admitted: () => boolean): void {
+  if (controller?.host?.classList.contains("pl-mini")) return close();
   const next = sessionOptions.onNextEpisode;
-  const current = () => admitted() && episodeAdvance === "ready";
-  if (!next || !current()) return;
+  const current = () => admitted() && episodeAdvance === "ready" && (sessionOptions.upNext?.automatic() ?? true);
+  if (!current()) return;
+  if (!next) return controller?.atFeatureEnd?.();
   const rollOn = (): void => {
     // Continue may arrive after a viewer change, a fallback or an explicit Next.
     if (!current()) return;
     episodeAdvance = "requested";
     bingeAdvancePending = true;
-    next();
+    next("eof");
   };
   if (controller) controller.atEpisodeEnd(rollOn);
   else rollOn();
@@ -1546,6 +2178,7 @@ let bingeAdvancePending = false;
 // Per play, including all its fallback sources. An explicit Next remains available after Stay here.
 let episodeAdvance: "ready" | "stay" | "requested" = "ready";
 let sessionSpeed: SpeedMemory = {};
+let sessionNight: NightMemory = {};
 let sessionAutoSkip: AutoSkipState = autoSkipState();
 const sessionAutoSkipMemory = {
   get: (): AutoSkipState => sessionAutoSkip,
@@ -1557,6 +2190,7 @@ const sessionAutoSkipMemory = {
 /** A play session starts: no automatic skip memory yet, and a new run unless the last episode rolled on to this. */
 function beginSessionMemory(item: CWItem | undefined): void {
   sessionSpeed = {};
+  sessionNight = {};
   sessionAutoSkip = autoSkipState();
   episodeAdvance = "ready";
   // An automatic request can fail before it opens the next episode. A different title
@@ -1571,6 +2205,7 @@ function beginSessionMemory(item: CWItem | undefined): void {
  *  a new run, and this one's automatic skip memory goes. */
 function endSessionMemory(): void {
   sessionSpeed = {};
+  sessionNight = {};
   sessionAutoSkip = autoSkipState();
   episodeAdvance = "ready";
   bingeAdvancePending = false;
@@ -1582,19 +2217,11 @@ function isPlayerControlTarget(target: EventTarget | null): boolean {
     target.matches("button, a, [role=button], [role^=menuitem], input[type=range]");
 }
 
-function changeVolume(video: HTMLVideoElement, delta: number): void {
-  const current = Number.isFinite(video.volume) ? video.volume : 1;
-  const next = Math.min(1, Math.max(0, current + delta));
-  video.volume = next;
-  if (delta > 0 && video.muted) video.muted = false;
-  if (next === 0) video.muted = true;
-}
-
 const KEYBOARD_SEEK_SECONDS = 10;
 
 /** A player menu or the subtitle ear bar is open: playback shortcuts wait until it closes. */
 function playerPopupOpen(host: HTMLElement): boolean {
-  return !!host.querySelector<HTMLElement>(".pl-menu:not([hidden])") || !!host.querySelector<HTMLElement>(".pl-earbar:not([hidden])");
+  return !!host.querySelector(".pb-overlay") || !!host.querySelector<HTMLElement>(".pl-menu:not([hidden])") || !!host.querySelector<HTMLElement>(".pl-earbar:not([hidden])");
 }
 
 /** Global keyboard shortcuts while the player overlay is open (the native <video> controls only respond
@@ -1627,6 +2254,7 @@ function wireKeyboard(
   const keyboardShortcutKey = playerShortcuts();
   const discreteKeys = new Set(["Space", "k", "KeyK", "c", "KeyC", "m", "KeyM", "f", "KeyF", "p", "KeyP", "n", "KeyN", "s", "KeyS", "t", "KeyT", "i", "KeyI"]);
   keyHandler = (e: KeyboardEvent) => {
+    if (host.classList.contains("pl-mini")) return;
     const isEscape = e.code === "Escape" || e.key === "Escape";
     // Do not steal browser/app shortcuts, text editing, or native control activation. A focused seek
     // slider is a div role=slider, so its arrows intentionally continue to use the player shortcut.
@@ -1634,6 +2262,7 @@ function wireKeyboard(
         e.shiftKey || (!isEscape && playerPopupOpen(host)) ||
         (!isEscape && isPlayerControlTarget(e.target)) || !canControl()) return;
     const shortcut = keyboardShortcutKey(e);
+    if (controller?.shortcutKey?.(e, shortcut)) return;
     if (e.repeat && discreteKeys.has(shortcut)) return;
     let handled = true;
     switch (shortcut) {
@@ -1692,12 +2321,8 @@ function wireKeyboard(
         break;
       case "KeyP":
       case "p":
-        if (!clickControl("pl-pip")) {
-          if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => undefined);
-          else if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === "function") {
-            void video.requestPictureInPicture().catch(() => undefined);
-          } else handled = false;
-        }
+        // The mounted button owns the exact video, viewer and output checks.
+        handled = clickVisibleControl("pl-pip");
         break;
       case "KeyN":
       case "n":
@@ -1709,7 +2334,7 @@ function wireKeyboard(
         break;
       case "KeyS":
       case "s":
-        handled = clickVisibleControl("pl-skipseg");
+        handled = clickVisibleControl("pl-skipseg") || !!controller?.manualSkip?.();
         break;
       case "KeyT":
       case "t":
@@ -1736,12 +2361,13 @@ function forcedCaption(track: { kind?: string; label?: string; forced?: boolean 
     /\bforced\b/i.test(track.label ?? "");
 }
 
-function subtitleLanguage(value: string): string {
-  if (typeof value !== "string" || !value.trim()) return "";
-  const [, ...region] = value.trim().toLowerCase().replace(/_/g, "-").split("-");
-  const tag = [baseLanguage(value), ...region].join("-");
-  try { return Intl.getCanonicalLocales(tag)[0]?.toLowerCase() ?? ""; }
-  catch { return tag; }
+function captionRole(track: { kind?: string; label?: string; forced?: boolean }, mode: SubtitlesMode): boolean {
+  return !/\bcommentary\b/i.test(track.label ?? "") && forcedCaption(track) === (mode === "forced");
+}
+
+function isSDH(track: { kind?: string; label?: string; sdh?: boolean }): boolean {
+  return sdhCaption(track) || !!hls?.subtitleTracks?.some(row => row.trackNode?.track === track &&
+    /(?:^|,)public\.accessibility\.(?:transcribes-spoken-dialog|describes-music-and-sound)(?:,|$)/i.test(row.characteristics ?? ""));
 }
 
 function primaryLanguage(tag: string): string {
@@ -1760,55 +2386,67 @@ function matchesAudio(video: HTMLVideoElement, expected: string): boolean {
   return !hls?.audioTracks?.length || matches(hls.audioTracks[hls.audioTrack]?.lang);
 }
 
-function languagePick<T extends { language: string }>(tracks: T[], first: string, backup = "", strictVariants?: ReadonlySet<T>) {
-  const preferred = subtitleLanguage(first);
-  if (!preferred) return;
-  const second = subtitleLanguage(backup);
-  for (const tag of [preferred, ...(second && second !== preferred ? [second] : [])]) {
-    const track = tracks.find(row => subtitleLanguage(row.language) === tag) ??
-      tracks.find(row => (!tag.includes("-") || !strictVariants?.has(row)) && baseLanguage(row.language) === primaryLanguage(tag));
-    if (track) return { track, reason: tag === preferred ? "Preferred language" : "Backup language" };
-  }
-}
-
-type NativeAudio = { enabled: boolean; language?: string; label?: string; kind?: string };
+type NativeAudio = { enabled: boolean; original?: boolean; language?: string; label?: string; kind?: string };
 function nativeAudio(video: HTMLVideoElement) {
   return (video as HTMLVideoElement & { audioTracks?: ArrayLike<NativeAudio> & EventTarget }).audioTracks;
 }
 
+function mainEnglishTrack(video: HTMLVideoElement): NativeAudio | undefined {
+  if (hls) return;
+  const enabled = Array.from(nativeAudio(video) ?? []).filter(track => track.enabled === true);
+  if (enabled.length !== 1) return;
+  const track = enabled[0], kind = track.kind?.toLowerCase(), label = track.label ?? "";
+  if (kind ? kind !== "main" && kind !== "original" : !track.original && !/^(?:main|original)$/i.test(label)) return;
+  const words = label.toLowerCase().match(/\p{L}+/gu) ?? [];
+  if (words.some(word => !/^(?:main|original|english|eng|en|us|gb|uk|stereo|surround|aac|opus|flac)$/.test(word))) return;
+  return /^(?:eng|english|en(?:[-_][a-z0-9]{2,8})*)$/i.test(track.language ?? "") ? track : undefined;
+}
+
 // A manual correction belongs to this play, not to a numeric index that can change on the next source.
 let manualAudio: string | null = null;
-function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requiredLanguage?: string) {
+function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requiredLanguage?: string,
+    station?: () => LiveStationPanel | undefined) {
   let applied: { track: object; reason: string } | undefined;
+  let rejected: object | undefined;
   const inventory = () => {
     const engine = hls;
     const native = Array.from(nativeAudio(video) ?? []);
     const rows = engine?.audioTracks?.length
       ? engine.audioTracks.map((track, i) => ({
           track, label: track.name || "", language: track.lang || "", role: track.characteristics || "",
-          active: engine.audioTrack === i, enable: () => { engine.audioTrack = i; },
+          original: false, active: engine.audioTrack === i, enable: () => { engine.audioTrack = i; },
         }))
       : native.map(track => ({
           track, label: track.label || "", language: track.language || "", role: track.kind || "",
-          active: track.enabled, enable: () => {
+          original: track.original === true || track.kind === "original", active: track.enabled, enable: () => {
             track.enabled = true;
             if (track.enabled) for (const other of native) if (other !== track && other.enabled) other.enabled = false;
           },
         }));
     return rows.map(row => ({
-      ...row, key: JSON.stringify([subtitleLanguage(row.language), row.label, row.role]),
+      ...row, key: JSON.stringify([subtitleLanguage(row.language), row.label, row.role, row.original]),
       extra: /commentary|audio description|describes-video|descriptions/i.test(row.role + " " + row.label),
     }));
   };
   type Row = ReturnType<typeof inventory>[number];
   const apply = (row: Row, reason: string, manual = false) => {
     if (!ownsPlay()) return;
-    const current = inventory().find(item => item.track === row.track);
+    const current = inventory().find(item => item.track === row.track && item.key === row.key);
     if (!current) return;
-    try { if (!current.active) current.enable(); } catch { return; }
+    try {
+      if (!current.active) current.enable();
+      if (!inventory().some(row => row.track === current.track && row.active)) {
+        rejected = current.track;
+        return;
+      }
+    } catch { rejected = current.track; return; }
+    rejected = undefined;
     if (manual) {
       keepSource();
       manualAudio = current.language || current.label ? current.key : "";
+      const panel = !current.extra && station?.();
+      if (panel && !document.hidden && current.language &&
+          !panel.save({ language: subtitleLanguage(current.language) })) controller?.toast("Audio language changed for this playback only.");
     }
     applied = { track: current.track, reason };
   };
@@ -1819,8 +2457,12 @@ function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requir
       const matches = rows.filter(row => row.key === manualAudio);
       if (matches.length === 1) apply(matches[0], "Your choice");
     } else {
-      const settings = getSettings();
-      const pick = languagePick(rows.filter(row => !row.extra), settings.audioLang, settings.audioFallbackLang);
+      const settings = trackSettings();
+      const main = rows.filter(row => !row.extra);
+      const language = station?.()?.read()?.language;
+      const preferred = language && languagePick(main, language);
+      const pick = preferred ? { track: preferred.track, reason: "Channel language" } :
+        audioPick(rows, settings);
       if (pick && (!requiredLanguage || baseLanguage(pick.track.language) === requiredLanguage)) {
         apply(pick.track, pick.reason);
       }
@@ -1831,12 +2473,20 @@ function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requir
     const rows = ownsPlay() ? inventory() : [];
     const active = rows.find(row => row.active);
     return {
-      reason: active && applied?.track === active.track ? applied.reason :
-        !rows.length ? "Audio is managed by the browser" : active ? "Source or browser choice" : "No active track reported",
-      tracks: rows.map((row, i) => ({
-        label: row.label || row.language || `Audio ${i + 1}`, active: row.active,
-        choose: () => apply(row, "Your choice", true),
-      })),
+      reason: rejected && rows.some(row => row.track === rejected && !row.active) ?
+        "This player could not switch audio. Try a different source." :
+        active && applied?.track === active.track ? applied.reason :
+        !rows.length ? (document.documentElement?.classList?.contains("tv") ?
+          "Audio is managed by this TV. Choose another source for a different language." :
+          "Audio is managed by the browser") : active ? "Source or browser choice" : "No active track reported",
+      tracks: rows.map((row, i) => {
+        const tag = subtitleLanguage(row.language, row.label).toUpperCase();
+        const name = row.label || tag || "Audio " + (i + 1);
+        const suffix = tag.includes("-") && !name.toUpperCase().includes(tag) ? " · " + tag : "";
+        const number = rows.some(r => r !== row && r.label === row.label &&
+          subtitleLanguage(r.language, r.label) === tag.toLowerCase()) ? " (" + (i + 1) + ")" : "";
+        return { label: name + suffix + number, active: row.active, choose: () => apply(row, "Your choice", true) };
+      }),
     };
   };
   return { select, menu };
@@ -1847,14 +2497,12 @@ function selectableSubtitleTracks(video: HTMLVideoElement): TextTrack[] {
 }
 
 function togglePreferredSubtitle(video: HTMLVideoElement, selectSubtitle: (track: TextTrack | null) => void): boolean {
-  const tracks = selectableSubtitleTracks(video).filter(track => !needsMemberChoice.has(track));
-  const settings = getSettings();
-  const preferred = languagePick(tracks, settings.subtitleLang, settings.subtitleFallbackLang)?.track;
+  const settings = trackSettings();
+  const tracks = selectableSubtitleTracks(video).filter(track => !needsMemberChoice.has(track) &&
+    captionRole(track, settings.subtitlesMode));
+  const preferred = languagePick(tracks, settings.subtitleLang, settings.subtitleFallbackLang, settings.sdh, isSDH)?.track;
   if (!preferred) return false;
-  const language = primaryLanguage(subtitleLanguage(preferred.language));
-  const alreadyShowing = tracks.some((track) =>
-    track.mode === "showing" && primaryLanguage(subtitleLanguage(track.language)) === language);
-  selectSubtitle(alreadyShowing ? null : preferred);
+  selectSubtitle(preferred.mode === "showing" ? null : preferred);
   return true;
 }
 
@@ -1866,11 +2514,12 @@ function applySubtitlePreference(
   preferredLanguage: string,
   allowFallback = true,
   backupLanguage = "",
-  strictVariants?: ReadonlySet<SelectableSubtitleTrack>,
+  sdh: SDHChoice = "auto",
 ): string {
   const available = Array.from(tracks);
-  const candidates = mode === "forced" ? available.filter(forcedCaption) : available;
-  const pick = languagePick(candidates, preferredLanguage, backupLanguage, strictVariants);
+  const candidates = available.filter(track => captionRole(track, mode) &&
+    compatibleScript(track, preferredLanguage, backupLanguage));
+  const pick = languagePick(candidates, preferredLanguage, backupLanguage, sdh, isSDH);
   const selected = mode === "off" ? undefined : pick?.track ?? (allowFallback ? candidates[0] : undefined);
   for (const track of available) track.mode = track === selected ? "showing" : "disabled";
   if (mode === "off") return "Subtitles off";
@@ -1880,7 +2529,7 @@ function applySubtitlePreference(
 
 /** Retain the selected add-on file even when a different language filter applies on the next source. */
 function listedSubtitles(subs: SubtitleTrack[]): SubtitleTrack[] {
-  const settings = getSettings();
+  const settings = trackSettings();
   const choice = liveSubtitleTiming()?.choice;
   return keepingPreferredSubtitleLanguages(subs, settings.subtitleLang, settings.subOnlyPreferred, sub => sub.lang,
     settings.subtitleFallbackLang, (sub, index) => forcedCaption(sub) || (choice?.kind === "app" && choice.index === index));
@@ -1896,6 +2545,7 @@ interface AttachedSubtitle {
  *  tools), and the TextTrack the browser made from it. Timing rewrites this track's cues in place. */
 export interface AppSubtitle {
   readonly key: string;
+  readonly own?: OwnSubtitleFile;
   readonly sourceNumber?: number;
   readonly lang: string;
   readonly label: string;
@@ -1939,7 +2589,13 @@ async function addSubtitleTracks(
   const choice = liveSubtitleTiming()?.choice;
   const selected = choice?.kind === "app" && choice.manual ? choice : null;
   const languages = subs.map(sub => baseLanguage(sub.lang));
-  const order = subs.map((_, i) => i).sort((a, b) => Number(indices[b] === selected?.index) - Number(indices[a] === selected?.index));
+  const settings = trackSettings();
+  const preferred = languagePick(subs.map((sub, index) => ({
+    index, language: sub.lang, label: sub.label, forced: sub.forcedLines,
+  })).filter(row => captionRole(row, settings.subtitlesMode)),
+    settings.subtitleLang, settings.subtitleFallbackLang, settings.sdh)?.track.index;
+  const priority = (i: number) => indices[i] === selected?.index ? 2 : i === preferred ? 1 : 0;
+  const order = subs.map((_, i) => i).sort((a, b) => priority(b) - priority(a));
   // Reserve one place per original response so the fastest pack cannot crowd out other files.
   // Fill spare places in listing order only after all responses have settled.
   const reserved = new Set(order.filter((i, n) => n < WEB_MAX_TRACKS &&
@@ -1973,9 +2629,9 @@ async function addSubtitleTracks(
     const applyPreference = shouldApplyPreference(pending === 0);
     if (applyPreference && applyPolicy) applyPolicy(pending === 0);
     else if (applyPreference) {
-      const settings = getSettings();
+      const settings = trackSettings();
       const tracks = attached.map(({ element }) => element.track).filter(track => !needsMemberChoice.has(track));
-      applySubtitlePreference(tracks, settings.subtitlesMode, settings.subtitleLang, pending === 0, settings.subtitleFallbackLang);
+      applySubtitlePreference(tracks, settings.subtitlesMode, settings.subtitleLang, pending === 0, settings.subtitleFallbackLang, settings.sdh);
     }
     if (files?.length || applyPreference) onTracksChanged(pending ? 0 : waiting.reduce((sum, group) => sum + group.length, 0));
   };
@@ -2156,12 +2812,13 @@ function attachOwnSubtitleTrack(
   const element = document.createElement("track");
   element.kind = "subtitles";
   element.label = own.label;
+  if (own.lang) element.srclang = own.lang;
   element.src = url;
   video.appendChild(element);
   element.track.mode = "disabled";
   ownTrackElements.set(video, [...(ownTrackElements.get(video) ?? []), element]);
   const { key, lang, label, cues } = own;
-  const sub: AppSubtitle = Object.freeze({ key, lang, label, cues, track: element.track });
+  const sub: AppSubtitle = Object.freeze({ key, lang, label, cues, track: element.track, own });
   return { sub, element };
 }
 
@@ -2204,6 +2861,8 @@ interface SubtitleTimingSession {
   /** The played id saved timings are keyed by, or "" when unknown (nothing is then saved). */
   readonly resumeId: string;
   readonly machine: TimingState;
+  /** Line matches are observations about this mounted track and cut only. */
+  readonly measured?: { track: TextTrack; current(): boolean };
   readonly choice: SubtitleChoice | null;
   /** The machine's player delay, in seconds on the 0.1 s grid. */
   readonly delaySeconds: number;
@@ -2211,6 +2870,8 @@ interface SubtitleTimingSession {
   readonly mount: { readonly key: string; readonly ratioId: FrameRatioId | null } | null;
   /** The viewer's own files for this title, in the order added; attached to every source. */
   readonly ownFiles: readonly OwnSubtitleFile[];
+  readonly seasonFileKey?: string;
+  readonly skippedSeasonFile?: string;
   /** Each in-flight file read remembers only keys removed during that read, until it knows its own key. */
   readonly pendingReads: Set<Set<string>>;
 }
@@ -2261,10 +2922,13 @@ function mountedAppSubtitle(session: SubtitleTimingSession): AppSubtitle | null 
  *  saved timing); the file it has mounted is only re-timed. A viewer turning subtitles off, or picking a
  *  track the browser owns, unmounts it. While a fallback waits for the session's file, nothing changes. */
 function syncSubtitleTiming(video: HTMLVideoElement, origin: "viewer" | "policy"): void {
-  const session = liveSubtitleTiming();
+  let session = liveSubtitleTiming();
   if (!session) return;
   const showing = selectableSubtitleTracks(video).find((track) => track.mode === "showing") ?? null;
   const app = showing ? sourceAppSubtitles.find((sub) => sub.track === showing) ?? null : null;
+  if (session.measured && (session.measured.track !== showing || !session.measured.current())) {
+    session = subtitleTiming = withoutMeasurement(session);
+  }
   if (app) {
     const manual = origin === "viewer" || (session.choice?.kind === "app" && session.choice.key === app.key &&
       session.choice.index === app.index && session.choice.manual);
@@ -2286,12 +2950,17 @@ function syncSubtitleTiming(video: HTMLVideoElement, origin: "viewer" | "policy"
   if (session.machine.subtitle) dispatchTiming({ type: "subtitleOff" });
 }
 
+function withoutMeasurement(session: SubtitleTimingSession): SubtitleTimingSession {
+  return { ...session, measured: undefined, mount: null, delaySeconds: 0, machine: initialTiming(session.machine.context) };
+}
+
 /** Run one timing event through the machine and its effects, in order. */
 function dispatchTiming(event: TimingEvent): void {
   const session = liveSubtitleTiming();
   if (!session) return;
   const { state, effects } = reduceTiming(session.machine, event);
-  let next: SubtitleTimingSession = { ...session, machine: state };
+  const reset = event.type === "mount" || event.type === "subtitleOff" || event.type === "useOriginal" || event.type === "backToAutomatic";
+  let next: SubtitleTimingSession = { ...session, machine: state, measured: reset ? undefined : session.measured };
   for (const effect of effects) next = runTimingEffect(next, effect);
   subtitleTiming = state.subtitle === null ? { ...next, mount: null } : next;
   controller?.setTimingStatus(statusText(state));
@@ -2316,10 +2985,10 @@ function runTimingEffect(session: SubtitleTimingSession, effect: TimingEffect): 
       controller?.timingNotice(effect.text);
       return session;
     case "save":
-      saveTiming(timingKey(session.resumeId, effect.subtitleKey), effect.record);
+      if (session.resumeId && !session.measured) saveTiming(timingKey(session.resumeId, effect.subtitleKey), effect.record);
       return session;
     case "forget":
-      saveTiming(timingKey(session.resumeId, effect.subtitleKey), null);
+      if (session.resumeId) saveTiming(timingKey(session.resumeId, effect.subtitleKey), null);
       return session;
     default:
       return session;
@@ -2329,13 +2998,17 @@ function runTimingEffect(session: SubtitleTimingSession, effect: TimingEffect): 
 /** A viewer's timing change for the app file showing on the current source. False (nothing changes) when
  *  no app file is mounted here, the player session has ended, or a frame rate fix would push a cue past the
  *  cue timeline. The status changes at once; the cue rewrite waits for the end of a burst of changes. */
-function subtitleTimingAction(action: TimingAction): boolean {
+function subtitleTimingAction(action: TimingAction, measured?: () => boolean): boolean {
   const session = liveSubtitleTiming();
   const active = session ? mountedAppSubtitle(session) : null;
   if (!session || !active) return false;
   if (action.type === "chooseRatio" && action.ratioId !== null) {
     const ratio = frameRatioById(action.ratioId);
     if (!ratio || retimeCues(active.cues, ratio, session.delaySeconds) === null) return false;
+  }
+  if (measured) {
+    if (!measured() || active.track.mode !== "showing") return false;
+    subtitleTiming = { ...session, measured: { track: active.track, current: measured } };
   }
   keepSource();
   dispatchTiming(action);
@@ -2370,13 +3043,15 @@ function rewriteAppSubtitles(): void {
   cancelSubtitleRewrite();
   const session = liveSubtitleTiming();
   const mount = session?.mount;
-  if (!session || !mount) return;
+  if (!session || !mount || (session.measured && !session.measured.current())) return;
   const timing: AppliedTiming = {
     ratio: mount.ratioId === null ? null : frameRatioById(mount.ratioId),
     handSeconds: session.delaySeconds,
   };
   for (const sub of sourceAppSubtitles) {
-    if (sub.key === mount.key) applyAppSubtitleTiming(sub, timing);
+    if (sub.key === mount.key && (!session.measured || (sub.track === session.measured.track && sub.track.mode === "showing"))) {
+      applyAppSubtitleTiming(sub, timing);
+    }
   }
 }
 
@@ -2454,9 +3129,10 @@ export function close(): void {
   if (controller) delete controller.finishOnClose;
   finish?.();
   if (token !== playToken) return;
-  if (nativePlaybackOwned()) releaseNative();
+  if (nativePlaybackOwned()) nativePlayer.releaseNative();
   const host = controller?.host ?? el(PLAYER_HOST_ID);
-  const launcher = playerLauncher;
+  const launcher = sessionOptions.returnFocus ? sessionOptions.returnFocus() : playerLauncher;
+  const privateEnded = sessionOptions.privatePlayback ? sessionOptions.onPrivateEnded : undefined;
   playerLauncher = null;
   const restoreFocus = launcher?.isConnected && host?.contains(document.activeElement) &&
     sessionProgressAdmission() && (sessionOptions.continuity?.current() ?? true);
@@ -2465,6 +3141,8 @@ export function close(): void {
   sessionFallbacks = [];
   sessionIndex = 0;
   sessionOptions = {};
+  trackOwner = null;
+  if (sessionProgressAdmission.movieEnd) delete sessionProgressAdmission.movieEnd;
   manualAudio = null;
   teardownMedia(host);
   endSessionMemory();
@@ -2474,6 +3152,7 @@ export function close(): void {
     host.classList.add("hidden");
     host.setAttribute("aria-hidden", "true");
   }
+  try { privateEnded?.(); } catch { /* A guide must never prevent focus restoration. */ }
   if (restoreFocus && launcher.isConnected && !launcher.closest('[hidden], .hidden, [disabled], [inert], [aria-hidden="true"]')) {
     launcher.focus({ preventScroll: true });
   }
@@ -2502,7 +3181,7 @@ export function dismissPlayerSurface(): boolean {
     dismissLower();
     return true;
   }
-  return controller?.dismissSurface() ?? false;
+  return controller?.dismissSurface() ?? nativePlayer.dismissNativeBrowser?.() ?? false;
 }
 
 /** The token identifying the session play() most recently started. The Detail surface reads this right after

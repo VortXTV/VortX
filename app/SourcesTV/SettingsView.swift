@@ -1,8 +1,16 @@
 import SwiftUI
-import UserNotifications
 #if os(tvOS)
 import UIKit
 #endif
+
+extension TVSettingsCategory: SettingsSectionItem {
+    var mayHide: Bool {
+        switch self {
+        case .account, .backupAbout: return false
+        default: return true
+        }
+    }
+}
 
 /// Settings: who you're signed in as, the embedded streaming-server status, subtitles, and app info.
 /// Mirrors the official tvOS app's Settings sections, on the StremioX design system.
@@ -22,6 +30,10 @@ struct SettingsView: View {
     @State private var serverStatusOwner = StreamingServerConnectionPolicy.StatusOwner()
     /// Empty shows the category landing page. A query searches every section, across all categories.
     @State private var settingsQuery = ""
+    @Environment(\.simpleViewOptions) private var simpleViewOptions
+    @Environment(\.simpleViewVisit) private var simpleViewVisit
+    @State private var showAllSettings = false
+    @AppStorage(SettingsSectionLayout<TVSettingsCategory>.key) private var sectionLayout = SettingsSectionLayout<TVSettingsCategory>()
     @AppStorage("stremiox.hdrToneMapMode") private var hdrToneMapMode = "auto"   // auto / on / off
     // Match Frame Rate: HDRDisplayMode owns both the key and the display-mode behavior it drives, so the key
     // string lives there rather than being duplicated as a literal across the Settings screens.
@@ -86,12 +98,18 @@ struct SettingsView: View {
     @AppStorage(PlaybackSettings.Key.customMpvOptions) private var customMpvOptions = ""
     @AppStorage(VXProbe.defaultsKey) private var probeLogging = false   // gated diagnostic logging + heartbeat
     @AppStorage(PerformanceMode.overrideKey) private var perfMode = "auto"
+    @AppStorage(BrowseRendering.lightKey) private var lightweightBrowsing = false
+    @AppStorage(BrowseRendering.ambientKey) private var ambientEffects = "auto"
+    @AppStorage(BrowseRendering.delayKey) private var trailerDelay = "auto"
+    @AppStorage(BrowseRendering.framingKey) private var trailerFraming = "fill"
+    @AppStorage(BrowseRendering.focalKey) private var trailerFocal = "center"
     @AppStorage(VisualEffects.backdropKey) private var effectsBackdrop = VisualEffects.auto
     @AppStorage(VisualEffects.glassKey) private var effectsGlass = VisualEffects.auto
     @AppStorage(VisualEffects.motionKey) private var effectsMotion = VisualEffects.auto
     @AppStorage(VisualEffects.artworkKey) private var effectsArtwork = VisualEffects.auto
     @AppStorage(AudioOutputMode.key) private var audioOutput = AudioOutputMode.auto.rawValue
-    @AppStorage(PlaybackSettings.Key.videoUpscaling) private var videoUpscaling = PlaybackSettings.videoUpscaling.rawValue
+    @AppStorage(PlaybackSettings.Key.videoUpscaling) private var videoUpscaling = PerformanceMode.isConstrainedDevice
+        ? VideoUpscaling.performance.rawValue : VideoUpscaling.standard.rawValue
     // Streaming/seek cache budget, raw byte count (0 = Off, -1 = Unlimited). Int-typed @AppStorage; Int
     // is 64-bit on Apple TV, so the byte budgets are exact.
     @AppStorage(DiskCacheSetting.key) private var diskCacheBytes = 0   // Off by default, matching DiskCacheSetting.storedBytes; the cache is opt-in
@@ -128,7 +146,7 @@ struct SettingsView: View {
     // Autoplay trailers (the "hero" master switch): the autoplay trailer in the featured hero /
     // detail hero. Default ON. SAME key the iOS/Mac view binds. Read by the hero + trailer paths.
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
-    @AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = false
+    @AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = true
     @AppStorage("stremiox.trailerAutoplayOrder") private var trailerAutoplayOrder = "any"
     @AppStorage("stremiox.trailerAutoplayTeasersOnly") private var trailerAutoplayTeasersOnly = false
     // Auto-add watched to Library (D8): a title is added to the Library once ~60s of it has played.
@@ -155,21 +173,10 @@ struct SettingsView: View {
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
     // Compact source rows (#117): parsed quality line instead of the raw release name. SAME key as iOS/Mac.
     @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
+    @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
     // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key iOS/Mac and Android bind.
     @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
-    // New-episode alerts (F5): a local notification at each upcoming episode's air time. Default ON. SAME key
-    // the iOS view's NewEpisodeNotifications.enabledKey resolves to ("stremiox.notifyNewEpisodes"); that type
-    // lives in a SourcesiOS file the tvOS target does not compile, so tvOS reads the raw key and requests
-    // authorization through UNUserNotificationCenter directly (see setNotifyNewEpisodes below).
-    @AppStorage("stremiox.notifyNewEpisodes") private var notifyNewEpisodes = true
-    // Auto-delete watched downloads: a completed download whose title becomes fully finished-watched has its
-    // file + record removed to reclaim space. Default OFF, so the feature stays inert until opted into. SAME
-    // key iOS/Mac binds (DownloadManager.autoDeleteWatchedDefaultsKey is the single source of truth for the
-    // name). Enforcement is already cross-platform: DownloadManager reads this key straight off UserDefaults
-    // at each finished-watched signal, and that path is in SourcesShared with no os(iOS) guard, so tvOS was
-    // already honouring the key with no way to set it here.
-    @AppStorage(DownloadManager.autoDeleteWatchedDefaultsKey) private var autoDeleteWatched = false
     /// Deterministic Down-chain insurance across the three top account rows so the spatial focus
     /// engine cannot skip Log Out (it stranded far-right before 80fb9d2 and the owner could not reach it).
     private enum AccountFocus: Hashable { case vortx, importStremio }
@@ -178,12 +185,24 @@ struct SettingsView: View {
     private var settingsNavigation: some View {
         NavigationStack {
             settingsLanding
+                .background(TVTabStackAnchor(tab: 5))
                 .navigationDestination(for: TVSettingsCategory.self) { category in
                     settingsCategoryPage(category)
                 }
                 .navigationDestination(for: TVSettingsSearch.Destination.self) { destination in
                     settingsSearchPage(destination)
                 }
+        }
+        .onValueChange(of: simpleViewVisit) { _ in
+            settingsQuery = ""
+            showAllSettings = false
+        }
+        .onValueChange(of: simpleViewOptions.simple) { _ in
+            settingsQuery = ""
+            showAllSettings = false
+        }
+        .onValueChange(of: showAllSettings) { _ in
+            if simpleViewOptions.simple { settingsQuery = "" }
         }
         .onChange(of: profiles.activeID) { settingsQuery = "" }
         .onChange(of: account.credentialBoundaryGeneration) { settingsQuery = "" }
@@ -259,6 +278,8 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Settings").screenTitleStyle()
                 searchSection
+                SettingsSectionControls(layout: $sectionLayout, showAll: $showAllSettings, searching: isSearching)
+                    .focusSection()
                 if isSearching {
                     let destinations = settingsSearch?.matches(settingsQuery) ?? []
                     if destinations.isEmpty && matchingSettingsSections.isEmpty { noSettingsMatchSection }
@@ -281,13 +302,15 @@ struct SettingsView: View {
             .padding(.vertical, Theme.Space.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
     }
 
     /// Native links keep remote Back and focus restoration on the existing navigation stack.
     private var settingsCategories: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.md) {
-            ForEach(TVSettingsCategory.allCases) { category in
+        let sectionLayout = simpleViewOptions.settingsLayout(self.sectionLayout, showingAll: showAllSettings,
+                                                             keep: [.playback, .audioSubtitles])
+        return VStack(alignment: .leading, spacing: Theme.Space.md) {
+            ForEach(sectionLayout.sections(showingAll: showAllSettings)) { category in
                 NavigationLink(value: category) {
                     HStack(spacing: Theme.Space.md) {
                         Image(systemName: category.systemImage)
@@ -297,14 +320,19 @@ struct SettingsView: View {
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
                             Text(category.title)
-                                .font(Theme.Typography.cardTitle)
+                                .font(simpleViewOptions.comfortable ? Theme.Typography.body.bold() : Theme.Typography.cardTitle)
                                 .foregroundStyle(Theme.Palette.textPrimary)
                             Text(category.summary)
-                                .font(Theme.Typography.label)
+                                .font(simpleViewOptions.comfortable ? Theme.Typography.body : Theme.Typography.label)
                                 .foregroundStyle(Theme.Palette.textSecondary)
                         }
                         Spacer(minLength: 0)
-                        Image(systemName: "chevron.right")
+                        if sectionLayout.pinned.contains(category) {
+                            Image(systemName: "pin.fill")
+                                .foregroundStyle(Theme.Palette.textPrimary)
+                                .accessibilityHidden(true)
+                        }
+                        Image(systemName: "chevron.forward")
                             .foregroundStyle(Theme.Palette.textTertiary)
                             .accessibilityHidden(true)
                     }
@@ -313,6 +341,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(RowFocusStyle())
                 .accessibilityLabel(category.title)
+                .accessibilityValue(sectionLayout.pinned.contains(category) ? String(localized: "Pinned") : "")
                 .accessibilityHint(category.summary)
             }
         }
@@ -331,7 +360,7 @@ struct SettingsView: View {
             .padding(.vertical, Theme.Space.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
     }
 
     // Keep routing type-erased like section(); avoid a sixteen-case opaque SwiftUI return type.
@@ -423,7 +452,7 @@ struct SettingsView: View {
                 .padding(.horizontal, Theme.Space.screenEdge)
                 .padding(.vertical, Theme.Space.xl)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
     }
 
     /// The focusable search field at the top of Settings. Focusing it opens the tvOS keyboard; typing
@@ -480,7 +509,7 @@ struct SettingsView: View {
                         .buttonStyle(ChipButtonStyle(selected: profile.id == profiles.activeID))
                     }
                     Button {
-                        editingProfile = UserProfile(name: "", avatar: "🎬", accentID: theme.accentID)
+                        editingProfile = ProfilePreferenceCopy.newDraft()
                     } label: {
                         Label("Add Profile", systemImage: "plus")
                     }
@@ -596,6 +625,7 @@ struct SettingsView: View {
                     Label("Integrations", systemImage: "square.stack.3d.up")
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
+                ServiceHealthView.SettingsLink()
                 NavigationLink { StremioImportView() } label: {
                     Label("Import from Stremio", systemImage: "square.and.arrow.down.on.square")
                 }
@@ -668,6 +698,12 @@ struct SettingsView: View {
 
     private var playbackSection: some View {
         section("Playback") {
+            if PlayerActionSettings.canEdit {
+                NavigationLink { PlaybackCheckView() } label: {
+                    Label("Device playback check", systemImage: "play.rectangle.on.rectangle")
+                }
+                .buttonStyle(ChipButtonStyle(selected: false))
+            }
             if PlaybackSettings.directLinksOnlyForced {
                 directLinksOnlyRow
                     .vortxSettingsCard()
@@ -677,14 +713,14 @@ struct SettingsView: View {
                 }
                 .buttonStyle(RowFocusStyle())
             }
-            choiceRow(String(localized: "Audio output"), AudioOutputMode.allCases.map { ($0.rawValue, $0.label) }, selection: $audioOutput)
+            choiceRow(String(localized: "Audio output"), AudioOutputMode.settingsChoices.map { ($0.settingsTag(selected: audioOutput), $0.label) }, selection: $audioOutput)
                 .accessibilityLabel(String(localized: "Audio output"))
                 .accessibilityHint(String(localized: "Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture), with the full player controls, and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv."))
             Text(String(localized: "Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture), with the full player controls, and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv."))
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             Text(AudioOutputMode(rawValue: audioOutput)?.detail ?? "")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-            choiceRow(String(localized: "Video upscaling"), VideoUpscaling.allCases.map { ($0.rawValue, $0.label) }, selection: $videoUpscaling)
+            choiceRow(String(localized: "Video upscaling"), VideoUpscaling.allCases.map { ($0.rawValue, $0.label) }, selection: $videoUpscaling.manualPlaybackEdit(.scaling))
             Text(VideoUpscaling(rawValue: videoUpscaling)?.detail ?? "")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             if VortXCacheShedPolicy.diskCacheSizeSelectionAvailable {
@@ -709,6 +745,9 @@ struct SettingsView: View {
             choiceRow(String(localized: "Player engine"), PlayerEngineRouter.offeredOverrides.map { ($0.rawValue, $0.label) }, selection: $playerEngine)
             Text("Auto plays HLS and Dolby Vision through AVPlayer (AirPlay and Picture in Picture), with the full player controls, and uses the built-in libmpv player for torrents, MKV, and anything AVPlayer cannot open. If a stream will not start, choose Always libmpv.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            #if VORTX_AETHER_ENGINE
+            AetherPlaybackOptions()
+            #endif
             choiceRow(String(localized: "Dolby Vision for MKV (Beta)"), [("0", "Off"), ("1", "On")],
                       selection: dvRemuxSelection)
             Text("Plays Dolby Vision .mkv from debrid via an in-app remux. Experimental; falls back automatically if it fails.")
@@ -737,12 +776,17 @@ struct SettingsView: View {
                     .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
                     .toggleStyle(.switch).tint(Theme.Palette.accent)
             }
+            if let timing = IntroPromptControl(core: core) {
+                timing.id(profiles.activeID)
+            }
+            CinemaIntroSettings()
             choiceRow(String(localized: "Skip timestamps source"), [("theintrodb", "TheIntroDB"), ("skipdb", "SkipDB"), ("both", "Both")],
                       selection: $skipProvider)
             NavigationLink { SkipKeysView() } label: {
                 Label("Skip database key", systemImage: "checkmark.bubble")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            NetworkUseSettings()
             // Autoplay trailers: the master switch for the autoplay trailer in the featured hero /
             // detail hero (the "hero" setting). Default ON. SAME key iOS/Mac binds.
             choiceRow(String(localized: "Autoplay trailers"), [("0", "Off"), ("1", "On")],
@@ -754,6 +798,21 @@ struct SettingsView: View {
                           selection: $trailerAutoplayOrder)
                 choiceRow(String(localized: "Teasers only"), [("0", "Off"), ("1", "On")],
                           selection: Binding(get: { trailerAutoplayTeasersOnly ? "1" : "0" }, set: { trailerAutoplayTeasersOnly = $0 == "1" }))
+                choiceRow(String(localized: "Trailer delay"), [
+                    ("auto", String(localized: "Auto")), ("1", String(localized: "1 second")),
+                    ("3", String(localized: "3 seconds")), ("5", String(localized: "5 seconds")),
+                    ("10", String(localized: "10 seconds"))], selection: $trailerDelay)
+                choiceRow(String(localized: "Preview framing"), [
+                    ("fit", String(localized: "Fit")), ("fill", String(localized: "Fill")),
+                    ("zoom", String(localized: "Zoom"))], selection: $trailerFraming)
+                if trailerFraming != "fit" {
+                    choiceRow(String(localized: "Focal point"), [
+                        ("center", String(localized: "Center")), ("top", String(localized: "Top")),
+                        ("bottom", String(localized: "Bottom")), ("left", String(localized: "Left")),
+                        ("right", String(localized: "Right"))], selection: $trailerFocal)
+                }
+                Text("Press Play/Pause on a moving preview to expand it. Press Back to return.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 Text("Oldest and Latest use the trailer's publication date. If no trailer matches, the artwork stays visible. You can still play trailers manually.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
@@ -762,10 +821,25 @@ struct SettingsView: View {
             // highest-priority trailer language in TMDBClient.preferredTrailerLanguages. Mirrors iOS/Mac.
             choiceRow(String(localized: "Trailer language"), trailerLanguageOptions, selection: $trailerLanguage)
             choiceRow(String(localized: "Play in"), externalPlayerChoices, selection: $defaultExternalPlayer)
-            Text("Direct and debrid streams open in your chosen player automatically. Torrents and the built-in player are unaffected.")
+            Text(defaultExternalPlayer == VidHubHandoff.name ? VidHubHandoff.explanation
+                 : String(localized: "Direct and debrid streams open in your chosen player automatically. Torrents and the built-in player are unaffected."))
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if PlayerActionSettings.canEdit {
+                NavigationLink { PlayerShortcutSettings() } label: {
+                    Label("Remote and keyboard shortcuts", systemImage: "keyboard")
+                }
+                .buttonStyle(ChipButtonStyle(selected: false))
+                NavigationLink { PlayerActionSettings() } label: {
+                    Label("Customize player controls", systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(ChipButtonStyle(selected: false))
+            }
             NavigationLink { SeekBarStylePicker() } label: {
                 Label("Seek bar style", systemImage: "slider.horizontal.below.rectangle")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            NavigationLink { SeekPreviewSettings() } label: {
+                Label("Seek previews", systemImage: "rectangle.stack")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
             NavigationLink { HostedPreviewSettings() } label: {
@@ -774,8 +848,9 @@ struct SettingsView: View {
             .buttonStyle(ChipButtonStyle(selected: false))
             choiceRow(String(localized: "Community scrub previews"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { communityTrickplay ? "1" : "0" }, set: { communityTrickplay = ($0 == "1") }))
-            Text("Share and reuse scrub-preview thumbnails across the community, so previews appear instantly without each device regenerating them. Only the generated thumbnails are shared, never any account data.")
+            Text("Contribute captured thumbnails and title timing to the community when sharing is enabled. This player only shows your own frames or verified previews from your server.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            PlayerSoundSettingsLink(core: core)
             // Default player volume (D5): the level a new playback starts at. The in-player volume slider
             // writes the same key, so this also reflects the last level used. Coarse 0/25/50/75/100 steps,
             // plus the exact current level as its own chip when the in-player slider left it off-step (e.g.
@@ -793,6 +868,11 @@ struct SettingsView: View {
                       selection: Binding(get: { badSourceAutoRetry ? "1" : "0" }, set: { badSourceAutoRetry = ($0 == "1") }))
             Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if let choices = EpisodeEndSettings(core: core) {
+                choices.id(profiles.activeID)
+            }
+            WholeEpisodeSettingsLink(core: core)
+            PostPlaySettings()
             choiceRow(String(localized: "Still watching prompt"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { stillWatchingPromptEnabled ? "1" : "0" }, set: { stillWatchingPromptEnabled = ($0 == "1") }))
             Text("Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.")
@@ -837,49 +917,17 @@ struct SettingsView: View {
 
     // MARK: Downloads
 
-    /// Auto-delete watched downloads. UI only: the enforcement already runs here, since DownloadManager
-    /// reads the same key off UserDefaults at each finished-watched signal from shared code. This is the
-    /// switch that was missing on Apple TV, bound to the SAME key the iOS/Mac view binds, with the same copy.
-    /// Downloads have their own screen on Apple TV, so this sits in Settings next to the other opt-ins rather
-    /// than on the Downloads screen, matching where iOS/Mac put it.
     private var downloadsSection: some View {
         section(String(localized: "Downloads")) {
-            choiceRow(String(localized: "Auto-delete watched downloads"), [("0", "Off"), ("1", "On")],
-                      selection: Binding(get: { autoDeleteWatched ? "1" : "0" },
-                                         set: { autoDeleteWatched = ($0 == "1") }))
-            Text("When on, a completed download is removed automatically once you finish watching it, to reclaim space. Off by default, so downloads stay until you delete them.")
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            DownloadTripSettingsControls()
         }
     }
 
     // MARK: Notifications
 
-    /// New-episode alerts (F5). Same key + behavior as the iOS view: enabling requests notification
-    /// authorization and settles the stored flag to the real grant; disabling clears pending alerts.
     private var notificationsSection: some View {
         section(String(localized: "Notifications")) {
-            choiceRow(String(localized: "New episode alerts"), [("0", "Off"), ("1", "On")],
-                      selection: Binding(get: { notifyNewEpisodes ? "1" : "0" },
-                                         set: { setNotifyNewEpisodes($0 == "1") }))
-            Text("Get a notification when a new episode of a series you open is about to air. Scheduled on-device for upcoming episodes, so no background tracking is needed.")
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-        }
-    }
-
-    /// Turn new-episode alerts on/off. Enabling asks the system for permission and stores the real grant (a
-    /// denial settles the flag back off); disabling clears the flag and every pending alert. This mirrors
-    /// `NewEpisodeNotifications.setEnabled`, inlined here because that type lives in a SourcesiOS file the
-    /// tvOS target does not compile. The SAME `stremiox.notifyNewEpisodes` key is written either way.
-    private func setNotifyNewEpisodes(_ on: Bool) {
-        guard on else {
-            notifyNewEpisodes = false
-            UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
-            return
-        }
-        Task { @MainActor in
-            let granted = (try? await UNUserNotificationCenter.current()
-                .requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-            notifyNewEpisodes = granted
+            EpisodeReminderSettings()
         }
     }
 
@@ -937,6 +985,9 @@ struct SettingsView: View {
     /// cannot change while Settings is on screen, so one resolve per appearance is the same answer.
     private func refreshExternalPlayerChoices() {
         externalPlayerChoices = [("", "Built-in player")] + ExternalPlayers.menu().map { ($0.id, $0.name) }
+        if defaultExternalPlayer == VidHubHandoff.name && !externalPlayerChoices.contains(where: { $0.0 == VidHubHandoff.name }) {
+            externalPlayerChoices.append((VidHubHandoff.name, String(localized: "VidHub (unavailable)")))
+        }
     }
 
     /// Describes only the capability that is active on this MPVKit build. A stored disk-size preference is
@@ -1118,6 +1169,7 @@ struct SettingsView: View {
 
     private var appearanceSection: some View {
         section("Appearance") {
+            SimpleViewLink()
             ContinueWatchingSettingsView()
             WatchPartySettingsToggle()
             ThemeAccentPicker(selection: $theme.accentID).focusSection()
@@ -1172,6 +1224,10 @@ struct SettingsView: View {
             .buttonStyle(ChipButtonStyle(selected: false))
             Text("Reorder or hide the rows on your Home screen, like Top Picks and collections. Continue Watching always stays pinned at the top.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            NavigationLink { HiddenRecommendationsSettings() } label: {
+                Label("Hidden recommendations", systemImage: "hand.thumbsdown")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
             NavigationLink { TVReorderServicesView() } label: {
                 Label("Streaming services", systemImage: "rectangle.stack.badge.plus")
             }
@@ -1224,6 +1280,18 @@ struct SettingsView: View {
             choiceRow(String(localized: "Performance"), [("auto", "Auto"), ("full", "Full"), ("reduced", "Reduced")], selection: $perfMode)
             Text("Auto keeps the full experience on capable Apple TVs and switches to a lighter one on older models like the Apple TV HD. Reduced shrinks playback buffers and sets the effects below to their light options so the remote stays responsive on weak hardware. Restart the app after changing this.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+
+            choiceRow(String(localized: "Lightweight browsing"), [("0", String(localized: "Off")), ("1", String(localized: "On"))],
+                      selection: Binding(get: { lightweightBrowsing ? "1" : "0" }, set: { lightweightBrowsing = $0 == "1" }))
+            Text("Uses smaller artwork, waits for cards to settle and turns off ambient effects on this device.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if !lightweightBrowsing {
+                choiceRow(String(localized: "Ambient effects"), [
+                    ("auto", String(localized: "Auto")), ("always", String(localized: "Always")),
+                    ("off", String(localized: "Off"))], selection: $ambientEffects)
+                Text("Auto reduces decorative fades and blur in Low Power Mode. Trailer and player settings stay the same.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
 
             // Effects and performance: each one Auto (follows Performance) or an explicit choice. Applies
             // as you move around; nothing here needs a restart. Kept on this Apple TV only.
@@ -1376,13 +1444,14 @@ struct SettingsView: View {
             // this section.
             SourceFilterChipsView(prefs: sourcePrefs)
                 .focusSection()
+            FocusedSourceSetting()
             Toggle(isOn: $sourcePrefs.useAddonOrder) {
                 Text("Use add-on ranking order")
                     .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
             }
             .toggleStyle(.switch)
             .tint(Theme.Palette.accent)
-            Text("When on, streams appear in the order your add-ons return them. Useful if you use a ranking add-on like AIOStreams. When off, the app's own ranking applies.")
+            Text("Turn this on to let your add-ons choose the order for automatic playback. Sources opens in Add-on order either way. Choose Best on a title to see VortX’s ranking.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
 
             if !sourcePrefs.useAddonOrder {
@@ -1472,6 +1541,8 @@ struct SettingsView: View {
                       selection: Binding(get: { compactStreamLabels ? "1" : "0" }, set: { compactStreamLabels = ($0 == "1") }))
             Text("Show each source as its parsed quality line (resolution, format, size) instead of the raw release name.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            choiceRow(String(localized: "Show source explanations"), [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { showSourceExplanations ? "1" : "0" }, set: { showSourceExplanations = ($0 == "1") }))
 
             // Remember filters: device-local, per profile; turning it off forgets what was kept.
             choiceRow(String(localized: "Remember filters"), [("0", "Off"), ("1", "On")],
@@ -1523,7 +1594,7 @@ struct SettingsView: View {
             }
             .toggleStyle(.switch)
             .tint(Theme.Palette.accent)
-            Toggle(isOn: $recogniseImageSubtitles) {
+            Toggle(isOn: $recogniseImageSubtitles.manualPlaybackEdit(.recognition)) {
                 Text("Recognize image subtitles")
                     .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
             }
@@ -1536,12 +1607,10 @@ struct SettingsView: View {
             .toggleStyle(.switch).tint(Theme.Palette.accent)
             Text("Use a matching add-on subtitle when available. Keep the built-in track if loading fails.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-            if let preference = AddonSubtitleHearingToggle(core: core) {
+            if let preference = ProfileTrackSettings(core: core) {
                 preference.id(profiles.activeID)
                     .font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
                     .toggleStyle(.switch).tint(Theme.Palette.accent)
-                Text("When full subtitles are on, prefer files marked SDH or CC for this profile on this device.")
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
             // Subtitle timing design S1 and 5.10: the contract's name and description, nothing else. VortX and
             // VortX Lite share this screen.
@@ -1635,6 +1704,8 @@ struct SettingsView: View {
                 .lineLimit(3...10)
                 .autocorrectionDisabled(true)
                 .focusSection()
+            Text("To mark a playback issue, choose Record a problem in Player settings. The local report works with logging off.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             // Gated diagnostic logging: turning it on starts the once-a-second heartbeat immediately
             // (no relaunch); the same key can also be set with VORTX_PROBE=1 at launch.
             choiceRow(String(localized: "Diagnostic logging"),
@@ -1809,7 +1880,7 @@ struct SettingsView: View {
                 Label("Restore", systemImage: "arrow.down.circle")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
-            Text("For CSV or JSON files, open Settings → Backup & Restore → Watch History on iPhone, iPad or Mac. You can also export your saved library there. Apple TV has no file picker. If you use VortX sync, choose the same profile on both devices.")
+            Text("For CSV, JSON or Trakt history files, open Settings → Backup & Restore → Watch History on iPhone, iPad or Mac. You can also export your saved library there. Apple TV has no file picker. Choose the same profile on both devices. Imports reach this TV only if the other device uploads changes and this TV syncs them.")
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .padding(.top, Theme.Space.xs)
@@ -1829,6 +1900,7 @@ struct SettingsView: View {
                 }
                 .padding(.vertical, Theme.Space.xs)
             }
+            UpdateNoticeSettings(updates: updates)
             Button { updates.checkNow() } label: {
                 Label(updates.isManualCheckInProgress ? "Checking for Updates…" : "Check for Updates",
                       systemImage: updates.isManualCheckInProgress ? "arrow.triangle.2.circlepath" : "arrow.clockwise")
@@ -1847,6 +1919,7 @@ struct SettingsView: View {
                 Label("What's New", systemImage: "sparkles")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            WatchStatsLink()
         }
         .task { updates.checkIfStale() }   // automatic network checks share the once-daily gate
         .onChange(of: updates.manualOutcome) { oldOutcome, outcome in

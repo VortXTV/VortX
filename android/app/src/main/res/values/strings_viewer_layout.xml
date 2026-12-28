@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="simple_view">Simple view</string>
+    <string name="simple_view_hint">Preview a shorter Settings list</string>
+    <string name="simple_view_count">Show %1$d of %2$d available sections. Your pinned sections stay at the top.</string>
+    <string name="simple_view_preview">Animated previews, network use and background activity stay the same. Your posters, badges and playback settings stay as you chose them.</string>
+    <string name="simple_view_access">Use All settings to see every available section, including hidden ones. Turn off Simple view to return to your saved layout.</string>
+    <string name="simple_view_all">All settings</string>
+    <string name="simple_view_all_detail">Include hidden sections without changing your layout</string>
+    <string name="simple_view_less">Back to Simple view</string>
+    <string name="simple_view_less_detail">Show essentials and pinned sections</string>
+    <string name="simple_view_off">Turn off Simple view</string>
+    <string name="simple_view_off_detail">Return to your saved layout</string>
+    <string name="viewer_layout">Reading &amp; layout</string>
+    <string name="viewer_background">Background gradient</string>
+    <string name="viewer_background_off">Off</string>
+    <string name="viewer_background_dusk">Dusk</string>
+    <string name="viewer_background_ocean">Ocean</string>
+    <string name="viewer_gradient_paused">OLED, imported themes, high contrast and opaque surfaces keep the background solid.</string>
+    <string name="viewer_typeface">Typeface</string>
+    <string name="viewer_typeface_default">Default</string>
+    <string name="viewer_typeface_sans">Sans serif</string>
+    <string name="viewer_typeface_serif">Serif</string>
+    <string name="viewer_comfortable">Comfortable text</string>
+    <string name="viewer_comfortable_hint">Enlarge browsing text by %1$d%% on top of your text size.</string>
+    <string name="viewer_navigation">Navigation</string>
+    <string name="viewer_navigation_auto">Automatic</string>
+    <string name="viewer_navigation_top">Top</string>
+    <string name="viewer_navigation_bottom">Bottom</string>
+    <string name="viewer_navigation_side">Side</string>
+    <string name="viewer_navigation_hint">Automatic puts tabs at the top on wide screens. Narrow windows use the bottom bar when space is tight.</string>
+    <string name="viewer_safe">Extra TV margins</string>
+    <string name="viewer_safe_detail">Move browsing controls away from cropped screen edges.</string>
+</resources>

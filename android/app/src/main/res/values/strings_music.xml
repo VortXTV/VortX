@@ -1,0 +1,16 @@
+<resources>
+    <string name="music_title">Music</string>
+    <string name="music_pick">Choose audio</string>
+    <string name="music_intro">Choose audio files on this device, then press Play. Leaving Music clears the queue.</string>
+    <string name="music_clear">Clear queue</string>
+    <string name="music_search">Search queue</string>
+    <string name="music_pick_error">Couldn’t add this selection. Choose up to 128 local audio files at a time, such as MP3, WAV or FLAC.</string>
+    <string name="music_failed">Couldn’t play this track. Try again or choose another file.</string>
+    <string name="music_previous">Previous</string>
+    <string name="music_next">Next</string>
+    <string name="music_position">Track position</string>
+    <string name="music_current">%1$d of %2$d · %3$s</string>
+    <string name="music_play_track">Play %1$s</string>
+    <string name="music_remove_track">Remove %1$s</string>
+    <string name="music_empty">No matching tracks</string>
+</resources>

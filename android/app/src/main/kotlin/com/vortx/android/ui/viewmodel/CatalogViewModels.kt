@@ -16,6 +16,7 @@ import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.data.ContinueWatchingSnapshot
 import com.vortx.android.data.HomeUpdate
 import com.vortx.android.data.SearchPageAction
+import com.vortx.android.data.SearchSavedTitles
 import com.vortx.android.data.searchPagesForDisplay
 import com.vortx.android.home.BecauseYouWatchedModel
 import com.vortx.android.home.CollectionsHubBrowseState
@@ -25,15 +26,22 @@ import com.vortx.android.home.CollectionsHubSnapshot
 import com.vortx.android.home.CollectionsHubTarget
 import com.vortx.android.home.CuratedCollectionsModel
 import com.vortx.android.home.HomeCatalogLayout
+import com.vortx.android.home.applyHomeLayout
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.home.HomeSuggestionSelection
+import com.vortx.android.home.RecommendationSnapshot
+import com.vortx.android.home.recommendationCurrent
 import com.vortx.android.home.HomeTaste
 import com.vortx.android.home.ImportedCatalogs
 import com.vortx.android.home.ReleaseCalendarModel
 import com.vortx.android.home.ReleaseCalendarOwner
 import com.vortx.android.home.ReleaseCalendarRefresh
+import com.vortx.android.home.ReleaseCalendarRailOutcome
+import com.vortx.android.home.ReleaseFeed
+import com.vortx.android.home.ReleaseWatchlist
+import com.vortx.android.home.releaseProviders
 import com.vortx.android.home.SimklRailsModel
 import com.vortx.android.home.foldSimklUpcomingSeeds
 import com.vortx.android.home.TopPicksModel
@@ -47,6 +55,7 @@ import com.vortx.android.home.ContinueWatchingPermit
 import com.vortx.android.home.SimklContinueWatchingModel
 import com.vortx.android.home.continueWatchingOwnerIsKnown
 import com.vortx.android.home.matchesContinueWatchingResume
+import com.vortx.android.home.matchesContinueWatchingTarget
 import com.vortx.android.home.withSelectedContinueWatchingRail
 import com.vortx.android.home.ContinueWatchingRefreshJob
 import com.vortx.android.home.boundContinueWatching
@@ -71,7 +80,11 @@ import com.vortx.android.model.AdvancedDiscoverFilters
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.CoreSearchSuggestion
 import com.vortx.android.model.DiscoverResult
+import com.vortx.android.model.DiscoverQuery
+import com.vortx.android.model.DiscoverRefinement
 import com.vortx.android.model.LibraryResult
+import com.vortx.android.model.LiveTypes
+import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.advancedDiscoverGenreOptions
@@ -98,6 +111,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -108,6 +123,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -120,6 +136,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Year
 import java.util.concurrent.atomic.AtomicLong
 
+/** A lock can change while a tab and its cached results are off screen. Retire the
+ * old cards locally, without turning a family-control edit into a provider request. */
+internal fun CatalogRepository.onLiveProtectionChanged(scope: CoroutineScope, action: () -> Unit) {
+    val locks = (this as? NativeCatalogRepository)?.liveLocks ?: return
+    val original = locks.contentChanges.value
+    scope.launch {
+        locks.contentChanges.collect { if (it !== original) action() }
+    }
+}
+
 /// Maps a repository [Result] to a [UiState], turning a thrown/failed add-on call into a visible
 /// error instead of an empty screen. Shared by every catalog ViewModel.
 private fun <T> Result<T>.toUiState(): UiState<T> = fold(
@@ -130,6 +156,7 @@ private fun <T> Result<T>.toUiState(): UiState<T> = fold(
 internal data class ReleaseCalendarBoundary(
     val profileId: String,
     val accountId: String,
+    val publisher: ContinueWatchingOwner? = null,
 )
 
 /** Keeps the release-cache generation stable across noisy ctx ticks and advances only on owner changes. */
@@ -290,10 +317,22 @@ class HomeViewModel internal constructor(
     private var suggestionJob: Job? = null
     private var suggestionHistory: List<MetaItem> = emptyList()
     private val releaseCalendar = ReleaseCalendarModel()
+    private val calendarFeed = MutableStateFlow<ReleaseFeed?>(null)
+    internal val releases = calendarFeed.asStateFlow()
+
+    internal fun ownsCalendar(feed: ReleaseFeed, source: CatalogRepository) = source === repo &&
+        releases.value === feed && homeWatchOwnerCurrent(feed.owner, feed.generation) &&
+        repo.continueWatchingOwner() == feed.owner && feed.profile == activeProfileId() &&
+        feed.watchlist.current(watchlistStore?.items?.value, SIMKLAuth.sessionBoundary.value)
+
     private val releaseOwnerTracker = ReleaseCalendarOwnerTracker(currentReleaseBoundary())
     private val pendingContinueWatchingDismissals = linkedSetOf<ContinueWatchingDismissal>()
     private val continueWatchingRollbacks = mutableMapOf<ContinueWatchingDismissal, ContinueWatchingRollback>()
-    private var renderedOwner: ContinueWatchingOwner? = null
+    private val publishedOwner = MutableStateFlow<ContinueWatchingOwner?>(null)
+    internal val homeWatchOwner = publishedOwner.asStateFlow()
+    private var renderedOwner: ContinueWatchingOwner?
+        get() = publishedOwner.value
+        set(value) { publishedOwner.value = value }
     private var lastHomeSurprise: Pair<ContinueWatchingOwner, String>? = null
     private var latestAuthoritativeRows: List<Catalog>? = null
     // For You: rows from the profile's interests and smart collections pinned to Home (Apple parity).
@@ -385,7 +424,10 @@ class HomeViewModel internal constructor(
         }
         watchlistStore?.let { store ->
             scope.launch {
-                store.items.drop(1).collectLatest { refreshPersonalizedRails() }
+                store.items.drop(1).collectLatest {
+                    calendarFeed.value = null
+                    refreshPersonalizedRails()
+                }
             }
         }
         scope.launch {
@@ -405,6 +447,7 @@ class HomeViewModel internal constructor(
             SIMKLAuth.sessionBoundary.drop(1).collectLatest {
                 simklRails.clear()
                 simklWatchlist = emptyList()
+                calendarFeed.value = null
                 clearSelectedContinueWatching()
                 publishHome()
                 refreshPersonalizedRails()
@@ -424,6 +467,9 @@ class HomeViewModel internal constructor(
                 publishHome()
                 refreshPersonalizedRails()
             }
+        }
+        railPreferences?.homeLayout?.let { store ->
+            scope.launch { store.revision.collectLatest { publishHome() } }
         }
         catalogLayout?.let { layout ->
             // A synced layout, a profile switch or an edit in Customize Home repaints Home in place.
@@ -448,6 +494,7 @@ class HomeViewModel internal constructor(
         sourceHasRows = false
         upcomingEpisodes = emptyList()
         upcomingMovies = emptyList()
+        calendarFeed.value = null
         traktWatchlist = emptyList()
         traktContinueWatchingItems = emptyList()
         clearSelectedContinueWatching()
@@ -515,7 +562,9 @@ class HomeViewModel internal constructor(
                         clearOwnerPersonalizedRows()
                         if (update.rows.isEmpty() && !update.authoritative) _state.value = UiState.Loading
                     }
-                    val rows = (reduced as UiState.Success).data
+                    // Live has its own viewer-filtered row. Raw catalogues must never become
+                    // ordinary Home posters, surprise candidates or an unfiltered hero.
+                    val rows = (reduced as UiState.Success).data.filterNot { it.type?.let(LiveTypes::contains) == true }
                     if (update.authoritative) {
                         pendingContinueWatchingDismissals.clear()
                         continueWatchingRollbacks.clear()
@@ -570,6 +619,8 @@ class HomeViewModel internal constructor(
         val owner = currentReleaseOwner()
         val historyOwner = repo.continueWatchingOwner()
         val generation = ++personalizedGeneration
+        if (calendarFeed.value?.let { it.owner != historyOwner || it.generation != owner.generation } == true)
+            calendarFeed.value = null
         if (applyReleaseCalendar(releaseCalendar.activate(owner))) publishHome()
         val rows = baseRows
         personalizedJob?.cancel()
@@ -581,11 +632,14 @@ class HomeViewModel internal constructor(
             val libraryResult = libraryWork.await()
             val library = libraryResult.getOrNull()?.items.orEmpty()
             val continueWatching = rows.firstOrNull { it.id == "continue" }?.items.orEmpty()
-            val watchlist = watchlistStore?.items?.value.orEmpty()
+            val localWatchlist = watchlistStore?.items?.value
+            val watchlist = localWatchlist.orEmpty()
+            val watchSession = SIMKLAuth.sessionBoundary.value
             fun requestIsCurrent(): Boolean =
                 generation == personalizedGeneration &&
                     owner == currentReleaseOwner() &&
-                    historyOwner == repo.continueWatchingOwner()
+                    historyOwner == repo.continueWatchingOwner() &&
+                    watchlistStore?.items?.value === localWatchlist && SIMKLAuth.sessionBoundary.value == watchSession
 
             if (!requestIsCurrent()) return@launch
             if (libraryResult.isSuccess) forYouOwned = (continueWatching + library).mapTo(hashSetOf()) { it.id }
@@ -618,13 +672,25 @@ class HomeViewModel internal constructor(
                 // titles here. Awaiting simklWork here does not serialize the other rails (each is its own
                 // async); it only orders the SIMKL fetch before the calendar build that consumes it.
                 val simklSeeds = simklWork.await().items
+                // Native Library appends recent viewing. Only real bookmarks may seed release dates.
+                val saved = if (repo is NativeCatalogRepository) {
+                    val roster = ProfileStore.sharedOrNull()?.pickerRoster?.value
+                    val keys = if (roster != null && !roster.needsSelection && roster.activeID == owner.profileId)
+                        repo.savedPosterUpdates(roster.mount, owner.profileId).first() else emptySet()
+                    library.filter { it.type.id to it.id in keys }
+                } else library
+                if (!requestIsCurrent()) return@async null
                 releaseCalendar.refresh(
                     owner = owner,
-                    library = library,
-                    watchlist = foldSimklUpcomingSeeds(library, watchlist, simklSeeds),
+                    library = saved,
+                    watchlist = foldSimklUpcomingSeeds(saved, watchlist, simklSeeds),
+                    providers = releaseProviders(addonsResult.getOrThrow()),
                     metaBases = upcomingMetaBases(addonsResult.getOrThrow()),
                     onInvalidated = { invalidated ->
-                        if (applyReleaseCalendar(invalidated)) publishHome()
+                        if (requestIsCurrent()) {
+                            calendarFeed.value = null
+                            if (applyReleaseCalendar(invalidated)) publishHome()
+                        }
                     },
                 )
             }
@@ -634,6 +700,14 @@ class HomeViewModel internal constructor(
             mediaServerWork.await()
             if (!requestIsCurrent()) return@launch
             val upcomingChanged = upcoming?.let(::applyReleaseCalendar) == true
+            renderedOwner?.takeIf { it == historyOwner }?.let { publisher ->
+                val outcomes = listOf(upcoming?.episodeOutcome, upcoming?.movieOutcome)
+                val limited = outcomes.any { it == ReleaseCalendarRailOutcome.RETAINED_AFTER_TRANSIENT_FAILURE ||
+                    it == ReleaseCalendarRailOutcome.PARTIAL_AFTER_TRANSIENT_FAILURE }
+                calendarFeed.value = ReleaseFeed(publisher, owner.profileId, owner.generation,
+                    ReleaseWatchlist(localWatchlist, watchSession, simkl.items),
+                    upcoming?.events.orEmpty(), limited, failed = upcoming == null)
+            }
             val externalChanged = traktWatchlist != trakt.items || simklWatchlist != simkl.items
             traktWatchlist = trakt.items
             simklWatchlist = simkl.items
@@ -782,6 +856,14 @@ class HomeViewModel internal constructor(
         }
     }
 
+    /** Only retire an existing observation here. Native admission runs on the repository's IO collector. */
+    internal fun homeWatchOwnerCurrent(owner: ContinueWatchingOwner, generation: Long): Boolean =
+        publishedOwner.value === owner && _contentOwnerGeneration.value == generation &&
+            continueWatchingOwnerIsKnown(owner, owner.profileId)
+
+    internal fun homeWatchCurrent(rows: List<Catalog>, owner: ContinueWatchingOwner, generation: Long): Boolean =
+        (_state.value as? UiState.Success)?.data === rows && homeWatchOwnerCurrent(owner, generation)
+
     /** A collected row list may still belong to the previous viewer during an account or profile change. */
     internal fun ownsAmbientRows(rows: List<Catalog>, profileId: String): Boolean {
         val owner = renderedOwner ?: return false
@@ -792,28 +874,33 @@ class HomeViewModel internal constructor(
     internal fun localContinueWatchingResume(item: MetaItem, renderedDownloadId: String? = null): MetaItem? {
         val ownerToken = com.vortx.android.player.PlaybackOwnerEpoch.capture() ?: return null
         val original = currentContinueWatchingPermit()
-        val admission = com.vortx.android.home.ContinueWatchingAdmission(ownerToken, renderedDownloadId) {
-            val row = (_state.value as? UiState.Success)?.data?.firstOrNull {
-                it.id == HomeRail.CONTINUE_CATALOG_ID && !it.readOnly
-            }
+        fun row() = (_state.value as? UiState.Success)?.data?.firstOrNull {
+            it.id == HomeRail.CONTINUE_CATALOG_ID && !it.readOnly
+        }?.items?.singleOrNull { it.matchesContinueWatchingTarget(item) }
+        val admission = com.vortx.android.home.ContinueWatchingAdmission(ownerToken, renderedDownloadId,
+            acceptsPosition = { row()?.matchesContinueWatchingResume(item) == true }) {
             original.selection.source == ContinueWatchingSource.LOCAL &&
-                original == currentContinueWatchingPermit() && isContinueWatchingTapCurrent(item) &&
-                row?.items?.any { it.matchesContinueWatchingResume(item) } == true
+                original == currentContinueWatchingPermit() && isContinueWatchingTapCurrent(item) && row() != null
         }
-        return item.copy(continueWatchingAdmission = admission).takeIf { admission.isCurrent() }
+        return item.copy(continueWatchingAdmission = admission).takeIf { admission.canStart() }
     }
 
     /** Explicit Home choice: use loaded rows only, then re-admit that one title at the native boundary.
      * This opens ordinary Detail; it cannot resolve a source or start playback. Runs on the UI caller.
      */
-    internal fun pickHomeSurprise(nextInt: (Int) -> Int = kotlin.random.Random.Default::nextInt): MetaItem? {
+    internal fun pickHomeSurprise(
+        recommendations: RecommendationSnapshot?,
+        nextInt: (Int) -> Int = kotlin.random.Random.Default::nextInt,
+    ): MetaItem? {
         val store = ProfileStore.sharedOrNull() ?: return null
         val profile = store.active ?: return null
         if (store.needsPicker || activeProfileId() != profile.id) return null
         val owner = renderedOwner ?: return null
         if (owner.profileId != profile.id) return null
         val published = _state.value as? UiState.Success ?: return null
-        val candidates = RandomPickPolicy.homeCandidates(published.data)
+        fun current() = recommendations.recommendationCurrent(owner, railPreferences?.recommendations?.revision?.value)
+        if (!current()) return null
+        val candidates = RandomPickPolicy.homeCandidates(published.data, recommendations = recommendations)
         val previous = lastHomeSurprise?.takeIf { it.first == owner }?.second
         val chosen = RandomPickPolicy.pick(candidates, previous, { "${it.type.id}:${it.id}" }, nextInt) ?: return null
         val row = published.data.firstOrNull { chosen in it.items } ?: return null
@@ -821,7 +908,7 @@ class HomeViewModel internal constructor(
         // Re-admit one exact item, not every loaded rail; never fetch or synthesize certification.
         val admitted = repo.admitClientHomeRows(listOf(row.copy(items = listOf(chosen))), owner)
             .getOrNull()?.singleOrNull()?.items?.singleOrNull() ?: return null
-        if (admitted != chosen || _state.value != published || renderedOwner != owner ||
+        if (!current() || admitted != chosen || _state.value != published || renderedOwner != owner ||
             store.needsPicker || store.active != profile || activeProfileId() != profile.id) return null
         lastHomeSurprise = owner to "${chosen.type.id}:${chosen.id}"
         return chosen
@@ -851,6 +938,7 @@ class HomeViewModel internal constructor(
     private fun currentReleaseBoundary() = ReleaseCalendarBoundary(
         profileId = activeProfileId(),
         accountId = repo.releaseCalendarAccountId(),
+        publisher = repo.continueWatchingOwner(),
     )
 
     private fun currentReleaseOwner(): ReleaseCalendarOwner =
@@ -878,6 +966,7 @@ class HomeViewModel internal constructor(
         retireSuggestions()
         upcomingEpisodes = emptyList()
         upcomingMovies = emptyList()
+        calendarFeed.value = null
         traktWatchlist = emptyList()
         traktContinueWatchingItems = emptyList()
         clearSelectedContinueWatching()
@@ -1036,7 +1125,8 @@ class HomeViewModel internal constructor(
             homeSelection.applyToAdmitted(ticket, admitted, if (currentInterests) forYouCatalogs else emptyList(),
                 editorialRails, watched?.items?.firstOrNull(), isLive = railPreferences.taste::isLive)
         } else admitted
-        _state.value = UiState.Success(visible)
+        val protected = renderedOwner?.let { (repo as? NativeCatalogRepository)?.livePolicy(it) }
+        _state.value = UiState.Success(protected?.generalRows(visible) ?: visible)
     }
 
     /** The profile's synced catalog layout, the same hide and order rule Apple's Home board applies. */
@@ -1044,7 +1134,11 @@ class HomeViewModel internal constructor(
         val store = catalogLayout ?: return rows
         val applied = com.vortx.android.home.CatalogLayoutPolicy.applyToHome(rows, store.state.value)
         if (applied.hiddenCount > 0 && !store.noteSeen) _catalogLayoutNote.value = true
-        return applied.rows
+        val local = railPreferences?.homeLayout ?: return applied.rows
+        val viewer = local.owner() ?: return applied.rows
+        val owner = renderedOwner ?: return applied.rows
+        if (!viewer.admitsNative(owner.principal, owner.profileId)) return applied.rows
+        return local.read(viewer).applyHomeLayout(applied.rows)
     }
 
     fun removeFromContinueWatching(item: MetaItem) {
@@ -1240,10 +1334,33 @@ class DiscoverViewModel(
     private val _pageFailed = MutableStateFlow(false)
     val pageFailed = _pageFailed.asStateFlow()
     private var automaticPages = 0
-    private data class GridReturn(val type: MediaType, val id: String, val filters: AdvancedDiscoverFilters)
+    private data class GridReturn(val type: MediaType, val id: String, val query: DiscoverQuery)
     private var gridReturn: GridReturn? = null
 
     val advancedFilters: StateFlow<AdvancedDiscoverFilters> = catalogPreferences.filters
+    private val _refinement = MutableStateFlow(DiscoverRefinement())
+    internal val refinement = _refinement.asStateFlow()
+    private var selectedOwner: ContinueWatchingOwner? = null
+    private val _localOnly = MutableStateFlow(false)
+    internal val localOnly = _localOnly.asStateFlow()
+    private val query get() = DiscoverQuery(advancedFilters.value, refinement.value)
+
+    internal fun isCurrentDiscover(result: DiscoverResult): Boolean =
+        (_state.value as? UiState.Success)?.data === result && selectJob?.isActive != true &&
+            result.owner == repo.continueWatchingOwner()
+
+    internal fun acceptsDiscoverItem(result: DiscoverResult, item: MetaItem, shown: DiscoverQuery): Boolean =
+        shown == query && isCurrentDiscover(result) && result.items.any { it === item } &&
+            shown.matches(item, java.time.Clock.systemDefaultZone(), currentYear(), localOnly.value) && isCurrentDiscover(result)
+
+    internal fun applyDiscoverQuery(result: DiscoverResult, next: DiscoverQuery, restored: Boolean = false): Boolean {
+        if (!next.refinement.valid || !isCurrentDiscover(result)) return false
+        _localOnly.value = restored || next.refinement.activeCount > 0
+        if (query != next) gridReturn = null
+        _refinement.value = next.refinement
+        catalogPreferences.setFilters(next.filters)
+        return true
+    }
 
     private var currentRequestJson: String? = null
     private var everLoaded = false
@@ -1263,6 +1380,17 @@ class DiscoverViewModel(
     init {
         viewModelScope.launch {
             repo.ctxUpdates().collect { reconcileSelection() }
+        }
+        repo.onLiveProtectionChanged(viewModelScope) {
+            val current = (_state.value as? UiState.Success)?.data
+            val viewer = repo.continueWatchingOwner()
+            val rules = (repo as? NativeCatalogRepository)?.livePolicy(viewer)
+                ?: return@onLiveProtectionChanged
+            if (!rules.protected) return@onLiveProtectionChanged
+            beginSelection(false)
+            currentRequestJson = null
+            _state.value = UiState.Success(if (current?.owner == viewer) rules.generalDiscover(current)
+                else DiscoverResult(owner = viewer))
         }
         viewModelScope.launch {
             advancedFilters.drop(1).collectLatest {
@@ -1291,22 +1419,32 @@ class DiscoverViewModel(
     /// add-on was the one removed), the fresh default result IS the reconciled state: the dead
     /// channels and the dead chip are both gone, with no chip tap or restart needed.
     private fun reconcileSelection() {
+        val owner = repo.continueWatchingOwner()
+        val changed = selectedOwner != owner
+        if (changed) {
+            currentRequestJson = null
+            _refinement.value = DiscoverRefinement()
+            _localOnly.value = false
+        }
+        selectedOwner = owner
         val requestJson = currentRequestJson
-        val showLoading = !everLoaded
-        val token = beginSelection(showLoading)
+        val token = beginSelection(!everLoaded || changed)
         selectJob = viewModelScope.launch {
             val fresh = repo.discover(null)
-            if (selectionGeneration.get() != token) return@launch
+            if (selectionGeneration.get() != token || owner != repo.continueWatchingOwner()) return@launch
             val stillOffered = requestJson != null && fresh.getOrNull()?.filters?.let { f ->
                 f.types.any { it.requestJson == requestJson } ||
                     f.catalogs.any { it.requestJson == requestJson } ||
                     f.genres.any { it.requestJson == requestJson }
             } == true
-            if (selectionGeneration.get() != token) return@launch
+            if (selectionGeneration.get() != token || owner != repo.continueWatchingOwner()) return@launch
             val result = if (stillOffered) repo.discover(requestJson) else fresh
-            if (selectionGeneration.get() != token) return@launch
+            if (selectionGeneration.get() != token || owner != repo.continueWatchingOwner()) return@launch
             currentRequestJson = if (stillOffered) requestJson else null
-            _state.value = result.map(pagination::surface).toUiState()
+            _state.value = result.mapCatching {
+                check(it.owner == null || it.owner == owner)
+                pagination.surface(it.copy(owner = owner))
+            }.toUiState()
             everLoaded = true
         }
         selectJob?.autoFillOnSuccess(token)
@@ -1318,12 +1456,17 @@ class DiscoverViewModel(
     /// change while the user is already browsing a selection) so the grid doesn't flash back to the
     /// shimmer underneath them.
     fun select(requestJson: String?, showLoading: Boolean = true) {
+        val owner = repo.continueWatchingOwner()
+        if (owner != selectedOwner) return
         currentRequestJson = requestJson
         val token = beginSelection(showLoading)
         selectJob = viewModelScope.launch {
             val result = repo.discover(requestJson)
-            if (selectionGeneration.get() != token) return@launch
-            _state.value = result.map(pagination::surface).toUiState()
+            if (selectionGeneration.get() != token || owner != repo.continueWatchingOwner()) return@launch
+            _state.value = result.mapCatching {
+                check(it.owner == null || it.owner == owner)
+                pagination.surface(it.copy(owner = owner))
+            }.toUiState()
             everLoaded = true
         }
         selectJob?.autoFillOnSuccess(token)
@@ -1332,28 +1475,33 @@ class DiscoverViewModel(
     fun retry() = select(currentRequestJson)
 
     internal fun rememberGridReturn(item: MetaItem) {
-        if (selectJob?.isActive != true) gridReturn = GridReturn(item.type, item.id, advancedFilters.value)
+        if (selectJob?.isActive != true) gridReturn = GridReturn(item.type, item.id, query)
     }
 
     internal fun takeGridReturn(): MetaItem? {
         val target = gridReturn ?: return null
         gridReturn = null
-        if (target.filters != advancedFilters.value) return null
+        if (target.query != query) return null
         val result = (_state.value as? UiState.Success)?.data ?: return null
         return filteredItems(result).firstOrNull { it.type == target.type && it.id == target.id }
     }
 
-    fun setAdvancedFilters(filters: AdvancedDiscoverFilters) = catalogPreferences.setFilters(filters)
+    fun setAdvancedFilters(filters: AdvancedDiscoverFilters) {
+        val result = (_state.value as? UiState.Success)?.data ?: return
+        applyDiscoverQuery(result, DiscoverQuery(filters))
+    }
 
-    fun clearAdvancedFilters() = catalogPreferences.clearFilters()
+    fun clearAdvancedFilters() = setAdvancedFilters(AdvancedDiscoverFilters.EMPTY)
 
     fun filteredItems(result: DiscoverResult): List<MetaItem> {
-        val filters = advancedFilters.value
-        return if (filters.isActive) {
-            result.items.filter { filters.matches(it, currentYear()) }
-        } else {
-            result.items
-        }
+        if (result.owner != repo.continueWatchingOwner()) return emptyList()
+        val applied = query
+        if (applied.activeCount == 0) return result.items
+        val clock = java.time.Clock.systemDefaultZone()
+        val snapshot = java.time.Clock.fixed(clock.instant(), clock.zone)
+        val year = currentYear()
+        val strict = localOnly.value
+        return result.items.filter { applied.matches(it, snapshot, year, strict) }
     }
 
     fun advancedGenreOptions(result: DiscoverResult): List<String> = advancedDiscoverGenreOptions(result)
@@ -1370,7 +1518,7 @@ class DiscoverViewModel(
 
     private fun requestPage() {
         val current = (_state.value as? UiState.Success)?.data ?: return
-        if (!current.filters.hasNextPage || _loadingMore.value || selectJob?.isActive == true) return
+        if (!current.filters.hasNextPage || _loadingMore.value || !isCurrentDiscover(current)) return
         val token = pagination.begin(current.items.size)
         _loadingMore.value = true
         _pageFailed.value = false
@@ -1379,7 +1527,9 @@ class DiscoverViewModel(
             try {
                 val page = current.filters.pageGeneration?.let { repo.discoverNextPage(it) } ?: repo.discoverNextPage()
                 page.onSuccess { result ->
-                    pagination.settle(token, result)?.let {
+                    if (current.owner != repo.continueWatchingOwner() ||
+                        result.owner != null && result.owner != current.owner) return@onSuccess
+                    pagination.settle(token, result.copy(owner = current.owner))?.let {
                         _state.value = UiState.Success(it)
                         shouldAutoFill = true
                     }
@@ -1399,7 +1549,7 @@ class DiscoverViewModel(
     private fun maybeAutoFillFilteredGrid() {
         val current = (_state.value as? UiState.Success)?.data ?: return
         val filters = advancedFilters.value
-        if (!filters.isActive || filteredItems(current).size >= filterFillFloor ||
+        if (localOnly.value || !filters.isActive || filteredItems(current).size >= filterFillFloor ||
             !current.filters.hasNextPage || _pageFailed.value || _loadingMore.value || automaticPages >= MAX_AUTOMATIC_PAGES) return
         automaticPages++
         requestPage()
@@ -1452,6 +1602,7 @@ class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
         private set
 
     internal fun rememberTvCard(focus: TvLibraryFocus, item: MetaItem, open: (() -> Unit)?, mark: Boolean?,
+                                choice: com.vortx.android.integrations.TrackerLibraryChoice?,
                                 onRefresh: (TvLibraryFocus) -> Unit) {
         val library = (_state.value as? UiState.Success)?.data ?: return
         val live = focus.rebind(item, library.owner, library.items) ?: return
@@ -1464,8 +1615,9 @@ class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
         val native = repo as? NativeCatalogRepository ?: return
         val request = currentRequestJson
         viewModelScope.launch {
-            if (mark == null) native.removeLibraryCard(live.id, focus.owner, live.type, focus::current)
-            else native.markLibraryCard(live, mark, focus.owner, focus::current)
+            if (mark == null) com.vortx.android.integrations.TrackerLibraryChoice.run(choice) {
+                native.removeLibraryCard(live.id, focus.owner, live.type) { focus.current() && choice?.current?.invoke() != false }
+            } else native.markLibraryCard(live, mark, focus.owner, focus::current)
             if (tvReturnFocus !== focus || currentRequestJson != request || !focus.current()) return@launch
             val result = repo.library(request)
             if (tvReturnFocus === focus && currentRequestJson == request &&
@@ -1509,6 +1661,11 @@ class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
                 load(currentRequestJson, showLoading = !everLoaded)
             }
         }
+        repo.onLiveProtectionChanged(viewModelScope) {
+            randomPicker.clear()
+            tvReturnFocus = null
+            load(currentRequestJson)
+        }
         viewModelScope.launch {
             // A locked/pending profile handoff can intentionally suppress repository ctx emission.
             ProfileStore.sharedOrNull()?.activeProfile?.collect { profile ->
@@ -1550,9 +1707,17 @@ class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
     /// Remove a title from the Library (the grid's per-poster "x" control). [repo.removeFromLibrary] is
     /// itself a ctx broadcast, so [ctxUpdates] also re-loads independently -- this explicit reload just
     /// keeps the removal feeling instant rather than waiting on the next event tick.
-    fun remove(id: String) {
+    internal fun remove(item: MetaItem, choice: com.vortx.android.integrations.TrackerLibraryChoice?) {
+        val result = (_state.value as? UiState.Success)?.data ?: return
+        if (result.items.none { it === item }) return
         viewModelScope.launch {
-            repo.removeFromLibrary(id)
+            if (choice?.current?.invoke() == false) return@launch
+            com.vortx.android.integrations.TrackerLibraryChoice.run(choice) {
+                if (repo is NativeCatalogRepository) {
+                    val owner = result.owner ?: return@run
+                    repo.removeLibraryCard(item.id, owner, item.type) { choice?.current?.invoke() != false }
+                } else repo.removeFromLibrary(item.id)
+            }
             publishLibrary(repo.library(currentRequestJson))
         }
     }
@@ -1592,6 +1757,7 @@ class LibraryLandingViewModel(private val repo: CatalogRepository) : ViewModel()
         viewModelScope.launch {
             repo.ctxUpdates().collect { load(showLoading = !everLoaded) }
         }
+        repo.onLiveProtectionChanged(viewModelScope) { load(showLoading = true) }
     }
 
     fun retry() = load(showLoading = true)
@@ -1599,12 +1765,13 @@ class LibraryLandingViewModel(private val repo: CatalogRepository) : ViewModel()
     internal fun localContinueWatchingResume(owner: ContinueWatchingOwner, item: MetaItem): MetaItem? {
         val ownerToken = com.vortx.android.player.PlaybackOwnerEpoch.capture() ?: return null
         if (!continueWatchingOwnerIsKnown(owner, owner.profileId)) return null
-        val admission = com.vortx.android.home.ContinueWatchingAdmission(downloadedResumeOwner = ownerToken) {
-            val current = (_state.value as? UiState.Success)?.data
-            current != null && current.owner == owner && repo.continueWatchingOwner() == owner &&
-                current.continueWatching.any { it.matchesContinueWatchingResume(item) }
+        fun row() = (_state.value as? UiState.Success)?.data?.takeIf { it.owner == owner }
+            ?.continueWatching?.singleOrNull { it.matchesContinueWatchingTarget(item) }
+        val admission = com.vortx.android.home.ContinueWatchingAdmission(downloadedResumeOwner = ownerToken,
+            acceptsPosition = { row()?.matchesContinueWatchingResume(item) == true }) {
+            repo.continueWatchingOwner() == owner && row() != null
         }
-        return item.copy(continueWatchingAdmission = admission).takeIf { admission.isCurrent() }
+        return item.copy(continueWatchingAdmission = admission).takeIf { admission.canStart() }
     }
 
     /** Keep the Library-local Continue Watching rail's long-press removal functional without creating Home. */
@@ -1652,6 +1819,7 @@ internal data class SearchScreenState(
     val isLoading: Boolean = false,
     val pageActions: List<SearchPageAction> = emptyList(),
     val viewerGeneration: Long = 0,
+    val peopleAllowed: Boolean = false,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -1681,14 +1849,22 @@ class SearchViewModel(
     val history: StateFlow<List<String>> = _history.asStateFlow()
 
     private val stateScope = scopeOverride ?: viewModelScope
+    internal val liveStations = LiveViewModel(repo, stateScope, searchProjection = true)
 
     init {
+        repo.onLiveProtectionChanged(stateScope) {
+            viewerGeneration++
+            dispatched = null
+            pageRequests.tryReceive()
+            _request.value = SearchRequest("", true, historyStore.viewer())
+        }
         // The same profile ID can exist under two accounts. Retire old queries even when the
         // activity still owns this ViewModel and no Search screen is currently collecting it.
         stateScope.launch {
             historyStore.viewers.collect { viewer ->
                 if (_request.value.viewer != viewer) {
                     viewerGeneration++
+                    liveStations.publishSearch(null)
                     dispatched = null
                     _request.value = SearchRequest("", true, viewer)
                     pageRequests.tryReceive() // Only one click can be buffered.
@@ -1728,17 +1904,20 @@ class SearchViewModel(
                 }
                 dispatched = request
                 emitAll(
-                    repo.searchPagesForDisplay(q, pageRequests.receiveAsFlow()) { mount, profile ->
+                    repo.searchPagesForDisplay(q, pageRequests.receiveAsFlow(), request.viewer?.hidden.orEmpty().toSet()) { mount, profile ->
                         historyStore.admits(request.viewer, mount, profile)
                     }
-                        .map { (items, isLoading, actions) ->
+                        .map { (items, isLoading, actions, peopleAllowed) ->
                             if (!current(request)) return@map idle
-                            val content = if (isLoading && items.isEmpty()) {
+                            // A raw station hit lacks the exact visible membership and safe route.
+                            val titles = items.filterNot { LiveTypes.contains(it.type.id) }
+                            val content = if (isLoading && titles.isEmpty()) {
                                 UiState.Loading
                             } else {
-                                UiState.Success(items)
+                                UiState.Success(titles)
                             }
-                            SearchScreenState(rawQuery, content, isLoading, actions)
+                            SearchScreenState(rawQuery, content, isLoading, actions,
+                                peopleAllowed = peopleAllowed && request.viewer?.kids == false)
                         }
                         .catch { error ->
                             if (!current(request)) return@catch emit(idle)
@@ -1782,22 +1961,35 @@ class SearchViewModel(
         _request.map { it.viewer }.distinctUntilChanged().flatMapLatest { viewer ->
             flow<HomeUpdate?> {
                 emit(null)
-                if (viewer != null && viewer == historyStore.viewer()) emitAll(repo.homeUpdates())
-            }.catch { emit(null) }.map { viewer to it }
+                if (viewer != null && viewer == historyStore.viewer()) {
+                    if (repo is com.vortx.android.engine.NativeCatalogRepository) {
+                        emitAll(repo.searchHomeUpdates { mount, profile -> historyStore.admits(viewer, mount, profile) })
+                    } else emitAll(repo.homeUpdates())
+                }
+            }.catch { emit(null) }.map { home ->
+                if (_request.value.viewer == viewer && historyStore.viewer() == viewer) {
+                    liveStations.publishSearch(home?.takeIf { viewer != null && !viewer.kids && it.profileId == viewer.profile })
+                }
+                viewer to home
+            }
         },
         engineSuggestions,
     ) { screen, (viewer, home), (engineQuery, engine) ->
         val request = _request.value
         if (!current(request) || viewer != request.viewer || screen.query != request.text ||
             engineQuery != (viewer to screen.query)) return@combine emptyList()
-        val rows = home?.rows.orEmpty()
+        val rows = home?.rows.orEmpty().filterNot {
+            it.type?.let(LiveTypes::contains) == true || it.id in viewer?.hidden.orEmpty()
+        }
         val continueWatching = rows.firstOrNull { it.id == CONTINUE_WATCHING_ROW_ID }?.items.orEmpty()
+            .filterNot { LiveTypes.contains(it.type.id) }
         val board = rows.filterNot { it.id == CONTINUE_WATCHING_ROW_ID }.flatMap { it.items }
+            .filterNot { LiveTypes.contains(it.type.id) }
         val results = (screen.content as? UiState.Success)?.data.orEmpty()
         searchSuggestionTitles(
             query = screen.query,
             continueWatching = continueWatching,
-            engineSuggestions = engine,
+            engineSuggestions = engine.filterNot { LiveTypes.contains(it.type) },
             currentResults = results,
             homeBoard = board,
         )
@@ -1833,7 +2025,8 @@ class SearchViewModel(
     /** Bind each rendered field to its viewer. Delayed input must not act as the next account. */
     internal fun controls(displayed: SearchScreenState) = Controls(displayed)
     internal inner class Controls(private val displayed: SearchScreenState) {
-        private fun active() = displayed.viewerGeneration == viewerGeneration && current(_request.value)
+        val viewerGeneration get() = displayed.viewerGeneration
+        private fun active() = viewerGeneration == this@SearchViewModel.viewerGeneration && current(_request.value)
         fun type(text: String) { if (active()) onQueryChange(text) }
         fun submit() { if (active()) submitQuery() }
         fun pick(term: String) {
@@ -1843,8 +2036,34 @@ class SearchViewModel(
             if (request.text.trim() == term.trim()) submitQuery()
             else _request.value = request.copy(text = term, debounce = false)
         }
+        fun acceptsResult() = active() && displayed.query == _request.value.text
+        fun acceptsPeople() = acceptsResult() && displayed.peopleAllowed && screenState.value.peopleAllowed
+        fun acceptsRecommendations(owner: ContinueWatchingOwner): Boolean {
+            val viewer = _request.value.viewer ?: return false
+            return acceptsResult() && !viewer.kids && viewer.profile == owner.profileId &&
+                viewer.account != null && owner.principal.equals("account.${viewer.account.id}", ignoreCase = true)
+        }
+        fun acceptsTitle(item: MetaItem, saved: SearchSavedTitles?): Boolean {
+            if (!acceptsResult()) return false
+            if (saved != null && saved.items.any { it === item }) return saved.current()
+            val latest = screenState.value
+            return latest.query == displayed.query && latest.viewerGeneration == viewerGeneration &&
+                item in (latest.content as? UiState.Success)?.data.orEmpty()
+        }
+        fun unfilteredTitles(saved: SearchSavedTitles?): List<MetaItem> =
+            (screenState.value.content as? UiState.Success)?.data.orEmpty() +
+                saved?.takeIf { it.current() }?.items.orEmpty()
+        fun savedTitles(): Flow<SearchSavedTitles> {
+            val viewer = _request.value.viewer
+            if (!acceptsResult() || viewer == null || viewer.kids || repo !is NativeCatalogRepository) {
+                return flowOf(SearchSavedTitles())
+            }
+            return repo.searchSavedTitles(displayed.query) { mount, profile ->
+                acceptsResult() && historyStore.admits(viewer, mount, profile)
+            }
+        }
         fun open(): Boolean {
-            if (!active() || displayed.query != _request.value.text) return false
+            if (!acceptsResult()) return false
             recordHistory()
             return active()
         }

@@ -179,6 +179,7 @@ enum SIMKLAuthBoundary {
 actor SIMKLAuth {
     private var nativeCredentialGeneration = UUID()
     static let shared = SIMKLAuth()
+    static let sessionDidSettle = Notification.Name("vortx.simkl.sessionDidSettle")
 
     // MARK: - Configuration (build-time; empty ships a dormant, invisible feature)
 
@@ -513,15 +514,43 @@ actor SIMKLAuth {
         return sessionID
     }
     var isSignedIn: Bool { sessionID != nil }
+
+    /// Passive, actor-isolated status for Settings. Failure and a pending publication are
+    /// distinct from a confirmed missing credential. A zero date is a long-lived SIMKL credential, never an expired one.
+    var serviceHealthStatus: (present: Bool, expiresAt: Date?)? {
+        let capture = ownerCapture()
+        guard pendingCredentialBoundaries == 0 else { return nil }
+        let result = readCredentialTuple(ownerNamespace: capture.namespace)
+        guard CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+        switch result {
+        case .failure: return nil
+        case .none:
+            guard CredentialPublicationOutbox.permitsPassiveRead(
+                account: SIMKLTokenSlots.publication(capture.namespace), read: credentials.certifiedRead),
+                CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+            return (false, nil)
+        case .authority(let active):
+            guard active.values.count == 3, !active.values[0].isEmpty,
+                  let expiry = Int(active.values[1]),
+                  let session = active.values.last, !session.isEmpty,
+                  CredentialPublicationOutbox.permitsPassiveRead(
+                    account: SIMKLTokenSlots.publication(capture.namespace),
+                    sessionID: session, read: credentials.certifiedRead),
+                  CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+            return (true, expiry > 0 ? Date(timeIntervalSince1970: Double(expiry)) : nil)
+        }
+    }
     var isCredentialBoundaryPending: Bool { pendingCredentialBoundaries > 0 }
 
     /// Drop the stored token (the user disconnected). Does not revoke server-side.
     @discardableResult
-    func signOut() async -> Bool {
+    func signOut(expected: SIMKLSessionID? = nil) async -> Bool {
         let capture = ownerCapture()
+        guard expected == nil || currentSessionID(ownerNamespace: capture.namespace) == expected else { return false }
         loginAttempts.invalidate()
         return await performCredentialBoundary {
-            guard CredentialScopeRegistry.shared.isCurrent(capture) else { return false }
+            guard CredentialScopeRegistry.shared.isCurrent(capture),
+                  expected == nil || currentSessionID(ownerNamespace: capture.namespace) == expected else { return false }
             return await clearCredentialsAndPublishBoundary(ownerCapture: capture, explicitNativeDisconnect: true)
         }
     }
@@ -544,6 +573,10 @@ actor SIMKLAuth {
     func validToken() throws -> String {
         let capture = ownerCapture()
         return try validToken(ownerCapture: capture)
+    }
+
+    func hasCurrentAccess(for session: SIMKLSessionID) -> Bool {
+        (try? validToken(for: session)) != nil
     }
 
     func validToken(for expectedSession: SIMKLSessionID) throws -> String {
@@ -1273,7 +1306,14 @@ actor SIMKLAuth {
         _ mutation: () async -> Bool
     ) async -> Bool {
         pendingCredentialBoundaries += 1
-        defer { pendingCredentialBoundaries -= 1 }
+        defer {
+            pendingCredentialBoundaries -= 1
+            if pendingCredentialBoundaries == 0 {
+                Task { @MainActor in
+                    NotificationCenter.default.post(name: Self.sessionDidSettle, object: nil)
+                }
+            }
+        }
         await acquireCredentialBoundary()
         defer { releaseCredentialBoundary() }
         while activeSessionWrites > 0 {

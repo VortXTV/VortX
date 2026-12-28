@@ -41,6 +41,8 @@ enum PanelProbe {
     struct Target { let type: String }
     var sourceTargetMeta: Target? { Target(type: isEpisodePlaybackContext ? "series" : "movie") }
     var sessionAudioLanguages: [String]?
+    var sourcePanelOrder: [String] = []
+    var manualCachedHashes: Set<String> = []
     enum Control { case quality, sources, playback, scrub }
     var selected: Control = .playback
     var lastButton: Control = .playback
@@ -93,28 +95,37 @@ enum PanelProbe {
         }
     }
 
-    /// The original manual policy as an oracle. Use the real ranker for winners,
-    /// including its distinct audio scopes and episode versus quality eligibility.
+    /// Compute the manual window independently of the worker. Quality retains its original ranker.
     static func compare(_ host: PanelHost) {
         let groups = host.sourcePanelGroups
         guard let prepared = host.prepared else { check(false, "expected a current projection"); return }
         var sources: [CoreStreamSourceGroup] = []
-        var count = 0, playable = 0
-        TrackPreferences.$audioLanguagesOverride.withValue(host.sessionAudioLanguages) {
-            for group in groups {
-                let eligible = group.streams.filter {
-                    EpisodePlaybackIdentity.resolvedEpisodeMediaURL(isUsenet: $0.isUsenet, resolvedURL: nil,
-                        fallbackURL: $0.playableURL(isEpisode: host.isEpisodePlaybackContext)) != nil ||
-                    (!host.isEpisodePlaybackContext && $0.needsMovieFile)
-                }
-                playable += eligible.count
-                let picks = eligible.map { ($0, StreamRanking.score($0)) }
-                    .sorted { $0.1 > $1.1 }.prefix(min(5, 60 - count)).map(\.0)
-                if !picks.isEmpty {
-                    sources.append(.init(id: group.id, addon: group.addon, streams: picks))
-                    count += picks.count
-                }
+        let ordered = groups.sorted {
+            (host.sourcePanelOrder.firstIndex(of: $0.id) ?? Int.max) <
+                (host.sourcePanelOrder.firstIndex(of: $1.id) ?? Int.max)
+        }
+        let eligible = ordered.map { group in
+            group.streams.filter {
+                EpisodePlaybackIdentity.resolvedEpisodeMediaURL(isUsenet: $0.isUsenet, resolvedURL: nil,
+                    fallbackURL: $0.playableURL(isEpisode: host.isEpisodePlaybackContext)) != nil ||
+                (!host.isEpisodePlaybackContext && $0.needsMovieFile)
             }
+        }
+        let playable = eligible.reduce(0) { $0 + $1.count }
+        let share = max(1, 60 / max(1, eligible.filter { !$0.isEmpty }.count))
+        var extra = max(0, 60 - eligible.reduce(0) { $0 + min(share, $1.count) })
+        var left = 60
+        for (group, raw) in zip(ordered, eligible) where !raw.isEmpty && left > 0 {
+            let bonus = min(extra, max(0, raw.count - share))
+            extra -= bonus
+            let rows: [CoreStream]
+            if let language = host.sessionAudioLanguages?.first {
+                let matches = raw.filter { StreamRanking.advertisesAudio($0, language: language) }
+                rows = matches + raw.filter { !matches.contains($0) }
+            } else { rows = raw }
+            let picks = Array(rows.prefix(min(share + bonus, left)))
+            sources.append(.init(id: group.id, addon: group.addon, streams: picks))
+            left -= picks.count
         }
         // A hash-only movie can ask for a file. The episode panel cannot offer this as a quality switch.
         let quality = StreamRanking.resolutionOptions(groups.map { group in
@@ -189,11 +200,52 @@ enum PanelProbe {
         let many = PanelHost(listing(12, 18))
         many.refresh()
         await many.drain()
-        check(many.prepared?.sources.count == 12, "sixty total in provider order")
+        check(many.prepared?.sources.count == 18 && many.prepared?.sources.flatMap(\.streams).count == 60,
+              "all eighteen providers share the sixty visible rows")
         compare(many)
+        let single = PanelHost(listing(93, 1))
+        single.refresh()
+        await single.drain()
+        check(single.prepared?.sources.first?.streams == Array(single.sourcePanelGroups[0].streams.prefix(60)),
+              "a single provider can use all sixty slots in supplied order")
+        let delayed = PanelHost(Array(listing(2, 2).reversed()))
+        delayed.sourcePanelOrder = ["slot-0", "slot-1"]
+        delayed.refresh()
+        await delayed.drain()
+        check(delayed.prepared?.sources.map(\.id) == delayed.sourcePanelOrder,
+              "a delayed configured provider precedes an earlier reply")
+        compare(delayed)
+    }
+
+    static func instantOnly() async {
+        let cached = stream("Season.1080p", fields: #""infoHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","fileIdx":4"#)
+        let cold = stream("Season.1080p", fields: #""infoHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","fileIdx":5"#)
+        var preferences = StubPrefs()
+        preferences.noFiltersActive = false
+        preferences.instantOnly = true
+        SourcePreferences.storage.withLock { [preferences] in $0 = preferences }
+        do {
+            defer { SourcePreferences.storage.withLock { $0 = StubPrefs() } }
+            let panel = PanelHost([.init(id: "base", addon: "Provider", streams: [cold, cached])])
+            panel.manualCachedHashes = [String(repeating: "a", count: 40)]
+            panel.refresh()
+            await panel.drain()
+            check(panel.altSourceCount == 1 && panel.prepared?.sources.first?.streams == [cached],
+                  "instant-only keeps the account-confirmed row in the player without a text cache tag")
+            panel.manualCachedHashes = []
+            panel.refresh()
+            await panel.drain()
+            check(panel.altSourceCount == 0 && !panel.canChooseAlternative, "withdrawn cache evidence hides the row and its action")
+        }
     }
 
     static func edges() async {
+        let warning = stream("No streams found", fields: #""url":"https://example.invalid/warning""#)
+        let diagnostic = PanelHost([.init(id: "warning", addon: "Provider", streams: [warning])])
+        diagnostic.refresh()
+        await diagnostic.drain()
+        check(diagnostic.prepared?.sources.isEmpty == true && diagnostic.altSourceCount == 0
+              && !diagnostic.canChooseAlternative, "a diagnostic URL cannot lead or count as a manual source")
         let trailer = stream("Trailer.720p", fields: #""ytId":"sample""#)
         let torrent = stream("Episode.1080p", fields: #""infoHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#)
         let unusable = stream("Text.2160p", fields: #""externalUrl":"https://example.invalid/unusable""#)
@@ -208,8 +260,9 @@ enum PanelProbe {
         host.refresh()
         await host.drain()
         compare(host)
-        check(host.prepared?.sources.first?.streams == [pack, trailer], "no episode fallback to torrent file zero")
+        check(host.prepared?.sources.first?.streams == [trailer, pack], "no episode fallback to torrent file zero")
         check(host.prepared?.quality.contains(where: { $0.stream == torrent }) == false, "no unindexed episode quality switch")
+        check(host.prepared?.sources.last?.streams == sources, "duplicate URLs keep every exact occurrence and file index")
         let oldQuality = host.prepared?.quality.map(\.stream)
         host.sessionAudioLanguages = ["ja"]
         host.refresh()
@@ -287,6 +340,24 @@ enum PanelProbe {
     }
 
     static func focus() {
+        var short = TVSourcePanelPolicy.Reading(id: "short", index: 4, height: 160, viewport: 800)
+        check(short.anchor == 0.5 && !short.advance(1, for: "short"),
+              "a short card centers and leaves Up and Down to the source list")
+        var tall = TVSourcePanelPolicy.Reading(id: "long", index: 5, height: 2300, viewport: 800)
+        check(tall.anchor == 0 && !tall.advance(-1, for: "long") && !tall.advance(1, for: "other"),
+              "open at the title, allow preceding choices, never page a stale source")
+        var pages = 0
+        while pages < 10 {
+            let before = tall.anchor
+            guard tall.advance(1, for: "long") else { break }
+            check(tall.anchor > before && (tall.anchor - before) * 1500 < 800,
+                  "each page overlaps the last so every line is readable")
+            pages += 1
+        }
+        check(pages == 3 && tall.anchor == 1 && !tall.advance(1, for: "long"),
+              "the last line is reachable and the next Down leaves the card")
+        for _ in 0..<pages { _ = tall.advance(-1, for: "long") }
+        check(tall.anchor == 0 && !tall.advance(-1, for: "long"), "Up reaches the title and exits the card")
         var f = TVPlayerSourceRanking.Focus()
         f.open(preparing: true, preferredID: nil)
         check(f.refresh(previousID: "quality.close", preparing: false, wasPreparing: true, selectedID: "4K") == "4K",
@@ -364,6 +435,7 @@ enum PanelProbe {
         await recovery()
         await replay()
         await edges()
+        await instantOnly()
         await lifecycle()
         focus()
         print("TV source panel tests \(checks - failures) passed, \(failures) failed")

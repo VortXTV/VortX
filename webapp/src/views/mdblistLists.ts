@@ -6,6 +6,7 @@ import {
 } from "../lib/mdblist";
 import { escapeHtml } from "../lib/dom";
 import { getSettings } from "../lib/settings";
+import { healthGeneration } from "../lib/serviceHealth";
 import { profileLocalKey } from "../lib/store";
 import { posterCard } from "./board";
 
@@ -100,10 +101,12 @@ function paintMounted(identity: string, storageKey: string, snapshot: Snapshot |
 
 async function load(storageKey: string, key: string, identity: string): Promise<void> {
   const ticket = ++generation;
+  // The index, selected rows and their pages share one refresh, including across Clear.
+  const health = healthGeneration("mdblist");
   inflight = identity;
   paintMounted(identity, storageKey, cache?.snapshot ?? null, "Loading your lists");
   const isCurrent = () => ticket === generation && ownsLists(storageKey, identity);
-  const mine = await fetchMyLists(key);
+  const mine = await fetchMyLists(key, undefined, isCurrent, health);
   if (!isCurrent()) {
     if (ticket === generation) abandonLoad();
     return;
@@ -131,7 +134,7 @@ async function load(storageKey: string, key: string, identity: string): Promise<
       if (prior) snapshot.rows.set(id, prior);
     }
     for (const id of shown) {
-      const stop = await readRow(snapshot, storageKey, id, key, isCurrent);
+      const stop = await readRow(snapshot, storageKey, id, key, isCurrent, health);
       if (!isCurrent()) {
         if (ticket === generation) abandonLoad();
         return;
@@ -145,7 +148,8 @@ async function load(storageKey: string, key: string, identity: string): Promise<
 }
 
 /** Reads one list into the snapshot. True when the failure means no more requests should go out now. */
-async function readRow(snapshot: Snapshot, storageKey: string, id: number, key: string, isCurrent: () => boolean): Promise<boolean> {
+async function readRow(snapshot: Snapshot, storageKey: string, id: number, key: string,
+  isCurrent: () => boolean, health?: symbol): Promise<boolean> {
   const stopped = () => snapshot.rowFailure !== null && STOPS_ALL.has(snapshot.rowFailure);
   if (!isCurrent() || stopped()) return true;
   if (snapshot.quota?.remaining === 0) {
@@ -153,7 +157,7 @@ async function readRow(snapshot: Snapshot, storageKey: string, id: number, key: 
     return true;
   }
   const selected = () => storedIds(storageKey).includes(id);
-  const result = await fetchListItems(id, key, MDBLIST_ITEM_CAP, undefined, () => isCurrent() && selected() && !stopped());
+  const result = await fetchListItems(id, key, MDBLIST_ITEM_CAP, undefined, () => isCurrent() && selected() && !stopped(), health);
   if (!isCurrent()) return true;
   // Another toggle can stop the entire snapshot while this request is in flight. A late
   // authorisation refusal must still clear private rows, even if the quota ran out first.

@@ -13,7 +13,7 @@ function slice(text, first, next) {
   return text.slice(a, b);
 }
 const renderer = read('app/Sources/Player/SubtitleCueRenderer.swift');
-const parser = slice(renderer, '/// One ceiling', '/// Downloads external subtitle bytes');
+const parser = read('app/Sources/Player/PlainCaptionText.swift') + '\n' + slice(renderer, '/// One ceiling', '/// Downloads external subtitle bytes');
 const subtitleMethod = slice(read('app/Sources/Player/AVPlayerEngine.swift'),
   '    func addExternalSubtitle(url: String, title: String, lang: String,', '\n    /// Stop rendering the external overlay subtitle.');
 if (subtitleMethod.split('SubtitleCueRenderer.parse(data: data)').length !== 2) throw new Error('Expected one production parser call');

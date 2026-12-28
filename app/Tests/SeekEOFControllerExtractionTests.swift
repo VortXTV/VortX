@@ -47,6 +47,8 @@ struct NativeCacheFlight {
     var seekEOFRecovery = SeekEOFRecoveryPolicy<Int>()
     var seekEOFTerminalPark = SeekEOFTerminalParkPolicy<Int>()
     var seekEOFRecoveryTimeout: DispatchWorkItem?
+    var retiredTrailerPreparations = 0
+    func retirePendingTrailerPreparation() { retiredTrailerPreparations += 1 }
     var cacheFlushFlight = NativeCacheFlight(), freshOrigin = NativeFreshOrigin()
     let mpvLog = Logger(subsystem: "local.vortx.source-replay", category: "no-native-player")
     let probeChannel = "fixture"
@@ -205,6 +207,26 @@ struct NativeCacheFlight {
     check(parked.seekEOFTerminalPark.owner == nil && parked.flags == [true, false]
             && parked.seekEOFRecovery.exhaustion(owner: 2, reason: "old") == nil,
           "actual accepted fresh admission resets budget and releases latest user transport intent")
+
+    let pending = ExtractedMPVController()
+    _ = pending.spent(restored: false)
+    _ = pending.seekEOFRecovery.beginReloadSeek(owner: 2)
+    _ = pending.seekEOFRecovery.observeSeek(owner: 2)
+    let timer = DispatchWorkItem {}
+    pending.seekEOFRecoveryTimeout = timer
+    pending.parkAfterTerminalFailure(owner: 1)
+    check(!timer.isCancelled && pending.flags.isEmpty, "stale failure cannot park or cancel a newer restore")
+    pending.parkAfterTerminalFailure(owner: 2)
+    check(pending.retiredTrailerPreparations == 1, "only the current failure retires pending trailer preparation")
+    check(timer.isCancelled && pending.seekEOFRecoveryTimeout == nil &&
+          pending.seekEOFRecovery.completeReloadAtPosition(owner: 2, position: 2497.495) == nil,
+          "park cancels an in-flight restore before a late position can unpause it")
+    pending.failSeekEOFRecovery(loadToken: 2, reason: "late seek error")
+    pending.finishLoadAdmission(commandResult: -1, preservingSeekEOFRecovery: false)
+    check(pending.flags == [true] && pending.playDelegate!.events.isEmpty,
+          "late error and rejected retry leave the terminal load paused")
+    pending.finishLoadAdmission(commandResult: 0, preservingSeekEOFRecovery: false)
+    check(pending.flags == [true, false], "accepted retry restores original intent after interrupted reopen")
 
     let stalePark = ExtractedMPVController(); let oldReceipt = stalePark.spent()
     stalePark.newExplicitSeek(); stalePark.parkAfterExhaustedSeekEOF(oldReceipt)

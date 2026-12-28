@@ -3,6 +3,12 @@ package com.vortx.android.player.queue
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.model.PreferredEpisode
+import com.vortx.android.ui.episodes.EpisodeBook
+import com.vortx.android.ui.episodes.EpisodeKey
+import com.vortx.android.ui.episodes.EpisodeRule
+import com.vortx.android.ui.episodes.WholeKind
+import com.vortx.android.ui.episodes.episodeDigest
 import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -22,6 +28,28 @@ class PlaybackQueuePresentationTest {
         assertNotNull(projected.error)
         assertEquals(original.owner, projected.owner)
         assertEquals(original.revision, projected.revision)
+    }
+
+    @Test fun `hidden episode rules apply only to the matching series before playback`() {
+        val key = EpisodeKey(episodeDigest("kitsu:42"), 1, 4, absolute = true)
+        val book = EpisodeBook(filler = EpisodeRule(hide = true), labels = mapOf(key to WholeKind.FILLER))
+        val item = MetaItem("kitsu:42", MediaType.SERIES, "Series", preferredEpisode = PreferredEpisode(1, 4, "kitsu:42:4"))
+        assertFalse(PlaybackQueuePolicy.shown(item, book))
+        assertFalse(PlaybackQueuePolicy.shown(item.copy(preferredEpisode = PreferredEpisode(1, 4)), book))
+        assertTrue(PlaybackQueuePolicy.shown(item.copy(id = "kitsu:43"), book))
+        assertTrue(PlaybackQueuePolicy.shown(item.copy(preferredEpisode = PreferredEpisode(1, 5, "kitsu:42:5")), book))
+        assertTrue(PlaybackQueuePolicy.shown(item, book.copy(filler = EpisodeRule(omit = true))))
+    }
+
+    @Test fun `one permitted episode does not disclose its hidden sibling in the same series`() {
+        val series = MetaItem("tt1", MediaType.SERIES, "Series")
+        fun episode(n: Int) = entry(n).copy(item = series.copy(
+            preferredEpisode = PreferredEpisode(1, n, "video-$n")))
+        val raw = source(listOf(episode(1), episode(2)))
+        val projection = PlaybackQueuePresentation.project(raw, owner, { owner }) { items, _ ->
+            Result.success(items.take(1))
+        }
+        assertEquals(listOf(episode(1)), projection.entries)
     }
 
     @Test fun `denied metadata is hidden only in projection while raw saved entries stay unchanged`() {

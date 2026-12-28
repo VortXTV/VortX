@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="post_play_setting">Suggestions after playback</string>
+    <string name="post_play_detail">After a movie or series finale, show picks based on this profile’s history on this device. Selecting a title opens its details.</string>
+    <string name="post_play_heading">What to watch next</string>
+    <string name="post_play_order">Next in order</string>
+    <string name="post_play_related">More like this</string>
+    <string name="post_play_dismiss">Dismiss</string>
+    <string name="post_play_open">View details for %1$s</string>
+    <string name="post_play_opening">Opening details…</string>
+    <string name="scene_mid_credits">Mid-credits scene</string>
+    <string name="scene_post_credits">Post-credits scene</string>
+    <string name="scene_both_credits">Mid- and post-credits scenes</string>
+    <string name="scene_credits">Extra scene</string>
+</resources>

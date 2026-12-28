@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
+import { displayText } from "./displayText.ts";
 import { escapeHtml } from "./dom.ts";
 import * as timingContract from "./subtitleTimingContract.ts";
+import { captionLanguage, sdhCaption } from "./subtitleLanguageFilter.ts";
 
 // Pure modules imported below (subtitleCues and the timing contract it imports) use extension-less imports.
 registerHooks({
@@ -31,7 +33,7 @@ function controlsShell(ctx) {
   const stage = { innerHTML: "", querySelector: (selector) => selector === "#pl-title" ? title : null };
   const document = { createElement: () => stage };
   const js = stripTypeScriptTypes(controlsSource.replace(/^export /, "") + "\nreturn stageRoot;\n}", { mode: "strip" });
-  const mount = Function("document", "icon", "escapeHtml", js + ";return mountControls;")(document, () => "", escapeHtml);
+  const mount = Function("document", "icon", "escapeHtml", "displayText", js + ";return mountControls;")(document, () => "", escapeHtml, displayText);
   mount({ appendChild() {} }, {}, ctx);
   return { stage, title };
 }
@@ -145,7 +147,8 @@ test("invalid priority movements cannot write settings or rerender", () => {
 function subtitleListing() {
   const source = sourcePart("./addon.ts", "const subtitleOrigins =", "/** Fetch subtitle options");
   const js = stripTypeScriptTypes(source.replace(/^export /gm, ""), { mode: "strip" }) + ";return keepSubtitleTracks;";
-  return Function("WEB_MAX_PER_LANGUAGE", "WEB_MAX_TRACKS", js)(timingContract.WEB_MAX_PER_LANGUAGE, timingContract.WEB_MAX_TRACKS);
+  return Function("WEB_MAX_PER_LANGUAGE", "WEB_MAX_TRACKS", "captionLanguage", "sdhCaption", js)(
+    timingContract.WEB_MAX_PER_LANGUAGE, timingContract.WEB_MAX_TRACKS, captionLanguage, sdhCaption);
 }
 function subtitleMenuItems() {
   const source = sourcePart("./playerControls.ts", "function menuItems(", "export function mountControls(");

@@ -135,7 +135,9 @@ final class DebridKeys: ObservableObject {
     /// The account these in-memory keys belong to. Every Keychain read and write goes through it, so a stale
     /// value cannot leak one account's credentials to another.
     private(set) var owner: CredentialScope = .signedOutDevice
-    private(set) var revision: UInt64 = 0
+    private(set) var revision: UInt64 = 0 {
+        didSet { ServiceHealthHistory.shared.setDebridRevision(revision) }
+    }
 
     /// Loads the CURRENT scope only. It must never adopt legacy state, because the singleton is constructed
     /// before `VortXSyncManager.restore()` has bound the restored account, so at this moment `owner` is still

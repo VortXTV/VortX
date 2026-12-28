@@ -20,10 +20,10 @@ const mocks = {
     export const streamLookup=(...args)=>{const lookup=real(...args); if(f.backup)lookup.more=f.backup;return lookup;};`,
   "../lib/store": `export const installedUrls=()=>f.providers.map(addon=>addon.transportUrl);
     export const captureProgressAdmission=()=>{const a=f.account;return ()=>a===f.account};
-    export const cwPosition=()=>f.resume; export const cwProgressForEpisodes=ids=>ids.map(()=>0);export const cwResumeId=()=>null;
+    export const cwPosition=()=>f.resume; export const completedMovieIds=()=>null; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0);export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
     export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
-  "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});
+  "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,onlineSkipSuggestions:f.skipAllowed===true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});
     export const updateSettings=()=>{};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null;export const userTrailerLang=()=>"en";`,
   "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
@@ -34,10 +34,11 @@ const tvMocks = {
   "./playerControls": "export const hidePlayerControls=()=>false;",
 };
 const nativeMocks = {
-  "./store": `export const captureProgressAdmission=()=>{const a=f.account;return ()=>a===f.account};
+  "./store": `export const captureProgressAdmission=item=>{const a=f.account;return Object.assign(()=>a===f.account,
+      {movieEnd:item?.type==="movie"?()=>f.movieEnds++:undefined})};
     export const recordProgress=(item,t,d,admitted)=>{if(admitted())f.recorded.push(item.resumeId)};
     export const cwPosition=()=>f.resume;`,
-  "./settings": `export const getSettings=()=>({timeLabelMode:"total",showClock:false});
+  "./settings": `export const getSettings=()=>({timeLabelMode:"total",showClock:false,...f.trackSettings});
     export const onSettingsChange=()=>()=>{};export const updateSettings=()=>{};`,
   "./dom": `export const el=()=>f.player;export const escapeHtml=String;`,
 };
@@ -53,7 +54,16 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 globalThis.HTMLElement=class extends EventTarget {};
 const {document, FakeElement} = createFakeDom({Base:globalThis.HTMLElement});
+FakeElement.prototype.append = function (...nodes) {
+  for (const node of nodes) this.appendChild(node);
+};
 globalThis.document=document;
+FakeElement.prototype.replaceChildren = function (...nodes) {
+  this.textContent = "";
+  this.append(...nodes);
+};
+const viewerWindow = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+globalThis.window = viewerWindow;
 // Give the real provider-order check an empty guest tab, distinct from blocked storage.
 globalThis.localStorage = new Storage();
 globalThis.sessionStorage = new Storage();
@@ -83,7 +93,7 @@ async function open(hash="#/watch/series/tt9?s=1&e=1") {
 async function setup(hash, legacy = false) {
   const f=fixture;
   Object.assign(f,{player:element(),detail:element(),profile:{id:"A",nativeBinding:"a"},account:1,token:0,
-    metadata:null,providers:[],backup:null,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
+    metadata:null,providers:[],backup:null,movieEnds:0,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
     progress:null,status:"playing",readStatus:null,delayed:null,failed:false,stopped:false,pause:null,manifest:null});
   f.player.id = "player";
   f.player.classList.add("hidden");
@@ -116,7 +126,7 @@ async function setup(hash, legacy = false) {
     if(command==="server_base_url")return legacy ? "http://127.0.0.1:49152" :
       {base:"http://127.0.0.1:49152",contract:1,methods:["mpv_play","mpv_stop","mpv_seek_relative","mpv_set_paused","mpv_status"]};
     if(command==="mpv_play"){f.starts.push(args.start);if(f.failed)throw new Error("fixture");return legacy ? undefined : String(f.starts.length);}
-    if(command==="mpv_status")return f.readStatus ? f.readStatus() : {state:f.status};
+    if(command==="mpv_status")return f.readStatus ? f.readStatus(args) : {state:f.status};
     if(command==="mpv_set_paused" && f.pause)await f.pause.promise;
     if(command==="mpv_stop"&&f.delayed){f.stopped=true;await f.delayed.promise;}
   }},event:{listen:async(_name,fn)=>{f.progress=fn;return()=>{if(f.progress===fn)f.progress=null;};}}};
@@ -162,6 +172,283 @@ afterEach(async()=>{
   timers.clear();
   delete globalThis.__TAURI__;
   Object.assign(globalThis,real);
+});
+
+async function nativeReplayFixture(supported = ["mpv_set_replay_range", "mpv_step_frame"]) {
+  const f = await setup("#/watch/movie/tt5");
+  const invoke = globalThis.__TAURI__.core.invoke;
+  const actions = [];
+  const state = { sample: { positionMs: 20123, durationMs: 1800000, paused: false } };
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    const reply = await invoke(name, args);
+    if (name === "server_base_url") reply.methods.push("mpv_replay_position", ...supported);
+    if (name === "mpv_replay_position") return state.sample;
+    if (supported.includes(name)) {
+      actions.push([name, args]);
+      if (state.failed) throw Error("unavailable");
+      if (name === "mpv_set_replay_range") state.armed = args.startMs !== null;
+      if (state.pending) await state.pending;
+    }
+    return reply;
+  };
+  assert.ok(await desktop.primeTorrentServer());
+  await press();
+  const button = action => f.player.querySelector('[data-replay="' + action + '"]');
+  const shown = action => !!button(action) && !button(action).closest("[hidden]");
+  const open = async () => {
+    if (f.player.querySelector(".pa-native").hidden) f.player.querySelector("[data-player-more]").click();
+    await flush();
+    if (shown("tools") && button("tools").getAttribute("aria-expanded") === "false") button("tools").click();
+  };
+  const pick = async action => {
+    await open();
+    assert.ok(shown(action), "native replay action " + action);
+    button(action).focus();
+    button(action).click();
+    await flush();
+  };
+  return { f, state, actions, button, open, shown, pick };
+}
+
+test("native marks take fresh session-bound samples and Clear crosses the same narrow bridge", async () => {
+  const ui = await nativeReplayFixture();
+  const { state, f, actions } = ui;
+  await ui.pick("a");
+  assert.match(ui.button("tools").textContent, /A 0:20/);
+  state.sample.positionMs = 21500;
+  await ui.pick("b");
+  assert.deepEqual(actions, []);
+  state.sample.positionMs = 36789;
+  await ui.pick("b");
+  assert.deepEqual(actions, [["mpv_set_replay_range", { sessionId: "1", startMs: 20123, endMs: 36789 }]]);
+  assert.match(ui.button("tools").textContent, /A 0:20.*B 0:36/);
+  assert.ok(!ui.shown("frame") && !ui.shown("captions") && !ui.shown("mute"));
+  await ui.pick("clear");
+  assert.deepEqual(actions.at(-1), ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+  assert.equal(ui.shown("clear"), false);
+  await ui.pick("a");
+  state.sample.positionMs = 101000;
+  await ui.pick("b");
+  f.progress({ payload: { sessionId: "1", positionMs: 1720000, durationMs: 1800000 } });
+  await flush();
+  assert.deepEqual(actions.at(-1), ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+  assert.ok(!ui.shown("clear"));
+});
+
+function leaveAndReturn() {
+  for (const id of ["other", "owner"]) {
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: "vortx.web.activeProfile.v1", newValue: id }));
+  }
+}
+
+test("leaving and returning between polls clears the shell repeat immediately", async () => {
+  const ui = await nativeReplayFixture();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 35500;
+  await ui.pick("b");
+  assert.equal(ui.state.armed, true);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: "unrelated" }));
+  assert.equal(ui.state.armed, true);
+  leaveAndReturn();
+  await flush();
+  assert.equal(ui.state.armed, false);
+  assert.equal(ui.actions.length, 2);
+  assert.deepEqual(ui.actions[1], ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+  assert.ok(!ui.shown("tools"));
+});
+
+test("a pending frame sample loses permission even if the same viewer returns before the reply", async () => {
+  const ui = await nativeReplayFixture();
+  ui.state.sample.paused = true;
+  await ui.open();
+  assert.ok(ui.shown("frame"));
+  const waiting = later();
+  ui.state.sample = waiting.promise;
+  ui.button("frame").click();
+  await flush();
+  assert.equal(ui.f.commands.at(-1), "mpv_replay_position");
+  leaveAndReturn();
+  waiting.release({ positionMs: 24500, durationMs: 1800000, paused: true });
+  await flush();
+  assert.deepEqual(ui.actions, []);
+  assert.ok(!ui.shown("frame"));
+});
+
+test("native frame step needs both a reported pause and capability, including at activation", async () => {
+  const ui = await nativeReplayFixture(["mpv_step_frame"]);
+  ui.state.sample.paused = true;
+  await ui.open();
+  assert.ok(!ui.shown("a"));
+  assert.ok(ui.shown("frame"));
+  ui.state.sample.paused = false;
+  ui.button("frame").click();
+  await flush();
+  assert.deepEqual(ui.actions, []);
+  native.dismissNativeBrowser();
+  ui.state.sample.paused = true;
+  await ui.pick("frame");
+  assert.deepEqual(ui.actions, [["mpv_step_frame", { sessionId: "1" }]]);
+  assert.equal(ui.f.commands.includes("mpv_seek_relative"), false);
+});
+
+test("late marks cannot mutate a replacement session or an account that lost ownership", async () => {
+  const ui = await nativeReplayFixture(["mpv_set_replay_range"]);
+  await ui.pick("a");
+  const waiting = later();
+  ui.state.sample = waiting.promise;
+  ui.button("b").click();
+  ui.button("b").click();
+  await flush();
+  ui.f.account++;
+  waiting.release({ positionMs: 50000, durationMs: 1800000, paused: true });
+  await flush();
+  assert.deepEqual(ui.actions, []);
+  await pollStatus();
+  ui.button("a")?.click();
+  await flush();
+  assert.deepEqual(ui.actions, []);
+});
+
+test("unadvertised native replay, including a legacy shell, stays out of the menu", async () => {
+  const f = await setup();
+  await press();
+  f.player.querySelector("[data-player-more]").click();
+  await flush();
+  assert.ok(!f.player.querySelector('[data-replay="tools"]'));
+  assert.ok(!f.commands.includes("mpv_replay_position"));
+});
+
+test("an in-range native seek retains repeat and an outside seek follows the shell's actual range", async () => {
+  const ui = await nativeReplayFixture();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 53123;
+  await ui.pick("b");
+  Object.assign(ui.state.sample, { startMs: 20123, endMs: 53123, positionMs: 30123 });
+  const seek = () => ui.f.player.onclick({ target: ui.f.player.querySelector('[data-native-action="fwd10"]') });
+  seek();
+  await flush();
+  assert.equal(ui.actions.length, 1, "no redundant unconditional clear on a relative seek");
+  assert.match(ui.button("tools").textContent, /A 0:20.*B 0:53/);
+  ui.state.sample = { positionMs: 57000, durationMs: 1800000, paused: false };
+  seek();
+  await flush();
+  assert.doesNotMatch(ui.button("tools").textContent, /B 0:53/);
+});
+
+test("a delayed native range cannot rearm after Clear or a transfer to another file", async () => {
+  const ui = await nativeReplayFixture();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 44000;
+  const waiting = later();
+  ui.state.pending = waiting.promise;
+  await ui.pick("b");
+  assert.equal(ui.actions.length, 1);
+  ui.button("clear").click();
+  native.dismissNativeBrowser();
+  await ui.open();
+  assert.ok(!ui.shown("a"), "a late cleanup cannot collide with a newer set on the same file");
+  assert.equal(ui.state.armed, false, "Clear must reach the shell before the install replies");
+  assert.equal(ui.actions.length, 2);
+  waiting.release();
+  await flush();
+  assert.ok(!ui.shown("clear"));
+  assert.equal(ui.actions.length, 3, "late installation success still requires a compensating Clear");
+  assert.deepEqual(ui.actions.at(-1), ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+});
+
+test("a rejected range has visible feedback, and a live native item gets no replay contract", async () => {
+  const ui = await nativeReplayFixture();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 30000;
+  ui.state.failed = true;
+  await ui.pick("b");
+  assert.doesNotMatch(ui.button("tools").textContent, /B 0:30/);
+  assert.match(ui.f.player.querySelector("[data-replay-status]").textContent, /Could not repeat/);
+  await native.playNative(torrent, "Scheduled", { live: true, item: { id: "s", type: "movie", name: "Scheduled" } });
+  await ui.open();
+  assert.ok(!ui.button("tools"));
+});
+
+test("a lost native range reply must not suppress status monitoring or restore a cancelled range", async t => {
+  const ui = await nativeReplayFixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await ui.pick("a");
+  ui.state.sample.positionMs = 44000;
+  const waiting = later();
+  ui.state.pending = waiting.promise;
+  await ui.pick("b");
+  t.mock.timers.tick(8000);
+  await flush();
+  assert.equal(ui.state.armed, false, "do not await a potentially lost reply to clear the native loop");
+  assert.equal(ui.actions.length, 2);
+  const before = ui.f.commands.filter(key => key === "mpv_status").length;
+  await pollStatus();
+  assert.equal(ui.f.commands.filter(key => key === "mpv_status").length, before + 1);
+  waiting.release();
+  await flush();
+  assert.equal(ui.actions.length, 3, "also clear a late native success");
+  assert.deepEqual(ui.actions.at(-1), ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+  assert.ok(!ui.shown("clear"));
+});
+
+test("a permanently lost B reply cannot strand native playback or disable later marks", async t => {
+  const ui = await nativeReplayFixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await ui.pick("a");
+  ui.state.sample.positionMs = 44000;
+  ui.state.pending = new Promise(() => {});
+  await ui.pick("b");
+  ui.state.pending = null;
+  assert.equal(ui.state.armed, true);
+  t.mock.timers.tick(5100);
+  await flush();
+  assert.deepEqual(ui.actions[1], ["mpv_set_replay_range", { sessionId: "1", startMs: null, endMs: null }]);
+  assert.equal(ui.state.armed, false);
+  native.dismissNativeBrowser();
+  await ui.pick("a");
+  assert.match(ui.button("tools").textContent, /A 0:44/);
+});
+
+test("a failed timeout cleanup keeps the shell's confirmed repeat available for an explicit Clear", async t => {
+  const ui = await nativeReplayFixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await ui.pick("a");
+  ui.state.sample.positionMs = 44000;
+  ui.state.pending = new Promise(() => {});
+  await ui.pick("b");
+  ui.state.pending = null;
+  ui.state.failed = true;
+  Object.assign(ui.state.sample, { positionMs: 30000, startMs: 20123, endMs: 44000 });
+  t.mock.timers.tick(5100);
+  await flush();
+  assert.equal(ui.state.armed, true);
+  assert.ok(ui.shown("clear"));
+  assert.match(ui.button("tools").textContent, /A 0:20.*B 0:44/);
+  ui.state.failed = false;
+  await ui.pick("clear");
+  assert.equal(ui.state.armed, false);
+  assert.ok(!ui.shown("clear"));
+});
+
+test("a late reply for a timed-out range cannot erase a newer repeat in the same native file", async t => {
+  const ui = await nativeReplayFixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const waiting = later();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 44000;
+  ui.state.pending = waiting.promise;
+  await ui.pick("b");
+  ui.state.pending = null;
+  t.mock.timers.tick(5100);
+  await flush();
+  native.dismissNativeBrowser();
+  await ui.pick("a");
+  ui.state.sample.positionMs = 52000;
+  await ui.pick("b");
+  waiting.release();
+  await flush();
+  assert.equal(ui.state.armed, true);
+  assert.deepEqual(ui.actions.at(-1), ["mpv_set_replay_range", { sessionId: "1", startMs: 44000, endMs: 52000 }]);
 });
 
 const unindexed = { infoHash: torrent.infoHash, name: torrent.name };
@@ -246,6 +533,35 @@ test("repeated rejected or malformed status replies show a recoverable warning w
   assert.deepEqual(f.recorded, []);
   assert.deepEqual(f.requests, ["tt9:1:1"]);
 });
+
+for (const playback of ["end only", "resumed tail", "rewind", "jump", "seek", "played"]) {
+  test("desktop movie count requires forward playback and confirmed EOF · " + playback, async t => {
+    const f = await setup("#/watch/movie/tt5");
+    let clock = 100;
+    t.mock.method(performance, "now", () => clock);
+    await press();
+    const report = seconds => f.progress({ payload: { sessionId: "1", positionMs: seconds * 1000, durationMs: 100000 } });
+    if (playback !== "end only") {
+      const run = (start, end) => {
+        for (let i = start; i <= end; i += 5) { report(i); clock += 5000; }
+      };
+      if (playback === "resumed tail") run(88, 93);
+      else if (playback === "rewind") { run(48, 93); run(48, 93); }
+      else if (playback === "jump") { run(3, 8); run(88, 93); }
+      else run(3, 93);
+      if (playback === "seek") {
+        f.player.onclick({ target: f.player.querySelector('[data-native-action="fwd10"]') });
+        await flush();
+      }
+    }
+    clock += 5000;
+    report(98);
+    assert.equal(f.movieEnds, 0, "progress alone is never a play");
+    f.readStatus = () => eof();
+    await pollStatus();
+    assert.equal(f.movieEnds, Number(playback === "played"));
+  });
+}
 
 test("the shell must confirm this file before a near-end report can finish it", async () => {
   const f = await setup();
@@ -353,6 +669,55 @@ test("an old position is insufficient when shell progress stalls but a fresh end
   assert.deepEqual(f.requests, ["tt9:1:1"]);
   assert.equal(f.player.classList.contains("hidden"), true);
 });
+
+test("a native source switch at zero ignores the old resume position even during a seek", async () => {
+  const f = await setup("#/detail/movie/tt5");
+  const item = { id: "tt5", type: "movie", name: "Film" };
+  let replacement;
+  const browse = {
+    item, current: () => true,
+    sources: () => [{
+      stream: direct, addon: "Second", current: false,
+      facts: () => ({ quality: "1080p", pills: [], facts: [] }),
+      select: startSeconds => {
+        replacement = native.playNative({ ...torrent, fileIdx: 0 }, "Second", { item, startSeconds });
+        return true;
+      },
+    }],
+  };
+  f.resume = 0;
+  await native.playNative(torrent, "Film", { item, canControl: () => true, browse });
+  f.progress({ payload: { sessionId: "1", positionMs: 90500, durationMs: 100000 } });
+  f.resume = 90.5;
+  const handle = native.nativeGamepadTarget();
+  assert.equal(handle({ action: "seekBack", multiplier: 1 }), true);
+  assert.equal(handle({ action: "sources" }), true);
+  f.player.querySelector(".pb-source").onclick();
+  await replacement;
+  assert.deepEqual(f.starts, [null, null], "the mpv bridge receives no saved seek for the new file");
+});
+
+for (const kind of ["current", "legacy", "seek"]) {
+  test("native Sources transfers only a bound playhead, " + kind, async () => {
+    const f = await setup(undefined, kind === "legacy");
+    let transferred;
+    const browse = {
+      item: { id: "tt0001234", name: "Film", type: "movie" }, current: () => true,
+      sources: () => [{
+        stream: direct, addon: "Second", current: false,
+        facts: () => ({ quality: "1080p", pills: [], facts: [] }),
+        select: position => { transferred = position; return true; },
+      }],
+    };
+    await native.playNative(torrent, "Film", { startSeconds: 21, canControl: () => true, browse });
+    f.progress({ payload: { sessionId: kind === "legacy" ? undefined : "1", positionMs: 90500, durationMs: 100000 } });
+    const handle = native.nativeGamepadTarget();
+    if (kind === "seek") assert.equal(handle({ action: "seekBack", multiplier: 1 }), true);
+    assert.equal(handle({ action: "sources" }), true);
+    f.player.querySelector(".pb-source").onclick();
+    assert.equal(transferred, kind === "current" ? 90.5 : 21);
+  });
+}
 
 test("legacy controls and time remain available without inferring completion from unbound progress", async () => {
   const f = await setup(undefined, true);
@@ -888,7 +1253,7 @@ test("a delayed finish cannot play behind the viewer's badge chooser", async () 
     delete FakeElement.prototype.close;
     delete document.querySelector;
     delete globalThis.HTMLDialogElement;
-    delete globalThis.window;
+    globalThis.window = viewerWindow;
   }
 });
 
@@ -927,7 +1292,17 @@ test("the native controller targets only the started, admitted session and its s
   assert.equal(handle({action:"seekBack", multiplier:3, repeat:true}), true);
   assert.equal(f.seek, -30);
   const commands = f.commands.slice();
-  for (const action of ["tracks","previous","sources","info"]) assert.equal(handle({action}), false);
+  assert.equal(handle({action:"sources"}), true);
+  assert.ok(f.player.querySelector(".pb-source"));
+  assert.equal(native.dismissNativeBrowser(), true);
+  assert.equal(f.player.querySelector(".pb-overlay"), null);
+  assert.equal(document.activeElement.id, "pl-sources");
+  for (const action of ["tracks","previous"]) assert.equal(handle({action}), false);
+  assert.equal(handle({action:"info"}), true);
+  assert.ok(f.player.querySelector(".pl-info")?.contains(document.activeElement));
+  assert.equal(handle({action:"seekForward",multiplier:1}), false);
+  assert.equal(handle({action:"select"}), true);
+  assert.equal(f.player.querySelector(".pl-info"), null);
   assert.equal(handle({action:"playPause",repeat:true}), false);
   assert.equal(handle({action:"seekForward",multiplier:Infinity}), false);
   f.profile.nativeBinding = "another";
@@ -946,6 +1321,7 @@ test("native controller Next consumes one episode request and a failed start exp
   f.failed = true;
   await press();
   assert.equal(native.nativeGamepadTarget(), null);
+  assert.ok(f.player.querySelector('[data-native-action="info"]').hidden, "a failed player cannot report a decoder");
   f.failed = false;
   await press();
   const handle = native.nativeGamepadTarget();
@@ -1095,6 +1471,36 @@ test("desktop EOF and late Next during stop and lookup request one episode", asy
   assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
   assert.deepEqual(f.starts, [75, 75]);
 });
+
+for (const action of ["finish", "close", "replace"]) {
+  test("a pending drawer episode lookup belongs to the native file through " + action, async () => {
+    const f = await setup();
+    await press();
+    const lookup = later();
+    f.rows = () => lookup.promise;
+    f.player.querySelector("#pl-browse").click();
+    const third = f.player.querySelectorAll(".pb-episode")[2];
+    third.onclick();
+    assert.deepEqual(f.requests, ["tt9:1:1"], "only reveal on first tap");
+    third.onclick();
+    await flush();
+    assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:3"]);
+    if (action === "finish") { await finish(); await complete(); }
+    else if (action === "close") await native.closeNative();
+    else await native.playNative(torrent, "Replacement");
+    lookup.release(rows());
+    await flush();
+    await flush();
+    assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:3"]);
+    if (action === "finish") {
+      await press('[data-action="play-stream"]');
+      assert.deepEqual(f.starts, [75, 75]);
+    } else {
+      assert.equal(f.detail.querySelector('[data-action="play-stream"]'), null);
+      if (action === "replace") assert.match(f.player.textContent, /Replacement/);
+    }
+  });
+}
 
 for (const action of ["finish", "close", "replace"]) {
   test("a pending manual Next survives only its own natural stop: " + action, async () => {
@@ -1259,7 +1665,7 @@ for (const input of ["desktop", "TV"]) {
       globalThis.requestAnimationFrame = () => 0;
       t.after(() => {
         document.documentElement.classList.remove("tv");
-        delete globalThis.window;
+        globalThis.window = viewerWindow;
         delete globalThis.MutationObserver;
         delete globalThis.requestAnimationFrame;
       });
@@ -1749,4 +2155,1423 @@ test("even null archive keys preclude a native file and any torrent command", as
     assert.equal(await desktop.playTorrent(row),false);
   }
   assert.deepEqual(f.commands,before);
+});
+
+test("desktop info requests only the current session, separates opened audio and drops stale replies", async () => {
+  const f = await setup();
+  await press();
+  const requests = [];
+  const sample = {
+    "file-format": "matroska,webm", "video-format": "hevc", "video-params": { w: 3840, h: 2160, gamma: "pq" },
+    "hwdec-current": "videotoolbox", "container-fps": 23.976, "frame-drop-count": 3, "video-bitrate": 8_500_000,
+    "audio-codec-name": "truehd", "audio-params": { "channel-count": 8, samplerate: 48000, format: "floatp" },
+    "current-ao": "coreaudio", "audio-out-params": { "channel-count": 2, samplerate: 44100, format: "float" },
+    "audio-device": "name-secret", "audio-spdif": "truehd", "current-vo": "https://secret.invalid",
+  };
+  const receipt = (sessionId, details) => ({ state: "playing", sessionId, details });
+  let reply = receipt("1", sample);
+  f.readStatus = args => { requests.push(args); return reply; };
+  await pollStatus();
+  assert.equal(requests[0]?.detailsFor, undefined);
+  const button = f.player.querySelector('[data-native-action="info"]');
+  assert.ok(button);
+  f.player.onclick({ target: button });
+  await flush();
+  await pollStatus();
+  const panel = f.player.querySelector(".pl-info");
+  assert.ok(panel?.contains(document.activeElement));
+  assert.equal(requests.at(-1)?.detailsFor, "1");
+  assert.match(panel.textContent, /HEVC/);
+  assert.match(panel.textContent, /3840 × 2160/);
+  assert.match(panel.textContent, /23\.976 fps/);
+  assert.match(panel.textContent, /Hardware.*videotoolbox/i);
+  assert.match(panel.textContent, /TrueHD.*8 ch.*48 kHz/);
+  assert.match(panel.textContent, /CoreAudio.*2 ch.*44\.1 kHz.*PCM/i);
+  assert.match(panel.textContent, /8\.5 Mb\/s/);
+  assert.doesNotMatch(panel.textContent, /secret|passthrough|Atmos|https/i);
+  reply = receipt("2", sample);
+  await pollStatus();
+  assert.doesNotMatch(panel.textContent, /HEVC|TrueHD/, "a foreign reply clears the previous sample");
+  reply = receipt("1", { "video-params": { w: 640, h: 360 }, "hwdec-current": "no" });
+  await pollStatus();
+  assert.match(panel.textContent, /Software/);
+  assert.doesNotMatch(panel.textContent, /3840|8 ch|CoreAudio/i);
+  reply = receipt("1", { "current-ao": "coreaudio", "audio-out-params": {
+    "channel-count": 2, channels: "7.1", samplerate: 48000, format: "s16",
+  }, "video-params": { w: -1, h: 2160 }, "hwdec-current": "no", "audio-spdif": "truehd" });
+  await pollStatus();
+  assert.match(panel.textContent, /2 ch.*48 kHz.*PCM/);
+  assert.doesNotMatch(panel.textContent, /7\.1|2160|Software|truehd/i, "reject a contradictory layout and absent decoder");
+  reply = receipt("1", { "current-ao": "null", "audio-out-params": {
+    "channel-count": 2, samplerate: 48000, format: "spdif-truehd",
+  } });
+  await pollStatus();
+  assert.match(panel.textContent, /silent/);
+  assert.doesNotMatch(panel.textContent, /SPDIF|PCM|TrueHD/i);
+  const delayed = later();
+  reply = delayed.promise;
+  const waiting = pollStatus();
+  assert.equal(native.dismissNativeBrowser(), true);
+  delayed.release(receipt("1", sample));
+  await waiting;
+  assert.equal(f.player.querySelector(".pl-info"), null);
+  assert.equal(document.activeElement, button);
+  await pollStatus();
+  assert.equal(requests.at(-1)?.detailsFor, undefined);
+  assert.equal(desktop.nativePlaybackActive(), true);
+});
+
+test("a native S/PDIF carrier never proves the decoded channels, sample rate or speaker layout", async () => {
+  const f = await setup();
+  await press();
+  const carrier = { format: "spdif-truehd", "channel-count": 8, channels: "7.1", samplerate: 192000 };
+  const pcm = { format: "s16", "channel-count": 2, channels: "stereo", samplerate: 44100 };
+  const sample = { "audio-codec-name": "truehd", "current-ao": "coreaudio",
+    "audio-params": carrier, "audio-out-params": carrier };
+  f.readStatus = () => ({ state: "playing", sessionId: "1", details: sample });
+  const button = f.player.querySelector('[data-native-action="info"]');
+  f.player.onclick({ target: button });
+  await flush();
+  const panel = f.player.querySelector(".pl-info");
+  assert.match(panel.textContent, /TrueHD/);
+  assert.doesNotMatch(panel.textContent, /Decoded audio|Opened audio|8 ch|7\.1|192 kHz|PCM|Atmos|passthrough/i);
+  assert.match(panel.textContent, /Input carrier.*SPDIF-TRUEHD.*Output carrier.*SPDIF-TRUEHD/);
+  sample["audio-params"] = pcm;
+  await pollStatus();
+  assert.match(panel.textContent, /Decoded audio.*2 ch.*stereo.*44\.1 kHz.*Output carrier.*SPDIF-TRUEHD/);
+  assert.doesNotMatch(panel.textContent, /Input carrier|Opened audio|8 ch|7\.1|192 kHz/);
+  sample["audio-params"] = carrier;
+  sample["audio-out-params"] = pcm;
+  await pollStatus();
+  assert.match(panel.textContent, /Input carrier.*SPDIF-TRUEHD.*Opened audio.*2 ch.*44\.1 kHz.*PCM/);
+  assert.doesNotMatch(panel.textContent, /Output carrier|Decoded audio|8 ch|7\.1|192 kHz/);
+  for (const format of ["spdif-unknown", undefined, "opaque-private"]) {
+    sample["audio-params"] = sample["audio-out-params"] = { ...carrier, format };
+    await pollStatus();
+    assert.doesNotMatch(panel.textContent, /carrier|Decoded audio|Opened audio|8 ch|7\.1|192 kHz|PCM|private|spdif/i);
+  }
+});
+
+test("desktop Next closes playback info before lookup and ignores any late measurements", async () => {
+  const f = await setup();
+  await press();
+  const requests = [];
+  const sample = { state: "playing", sessionId: "1", details: { "video-format": "hevc" } };
+  let reply = sample;
+  f.readStatus = args => { requests.push(args?.detailsFor); return reply; };
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="info"]') });
+  await flush();
+  const panel = f.player.querySelector(".pl-info");
+  assert.match(panel.textContent, /HEVC/);
+  const lookup = later(), delayed = later();
+  f.rows = () => lookup.promise;
+  reply = delayed.promise;
+  const waiting = pollStatus();
+  try {
+    f.player.onclick({ target: f.player.querySelector('[data-native-action="next"]') });
+    assert.equal(panel.isConnected, false, "retire the current file's panel immediately");
+    await flush();
+    assert.equal(f.requests.length, 2);
+    delayed.release(sample);
+    await waiting;
+    await flush();
+    reply = sample;
+    await pollStatus();
+    await pollStatus();
+    assert.deepEqual(requests, ["1", "1", undefined, undefined]);
+    assert.equal(f.player.querySelector(".pl-info"), null);
+    assert.equal(desktop.nativePlaybackActive(), true, "the current episode still plays during the lookup");
+  } finally {
+    delayed.release(sample);
+    lookup.release([]);
+    await flush();
+  }
+});
+
+test("remote drawer seating keeps an unwatched episode covered until an intentional focus", async t => {
+  const f = await setup();
+  await press();
+  const focus = FakeElement.prototype.focus;
+  t.mock.method(FakeElement.prototype, "focus", function (...args) {
+    const prior = document.activeElement;
+    if (prior === this) return;
+    prior?.onblur?.();
+    focus.apply(this, args);
+    this.onfocus?.({ relatedTarget: prior });
+  });
+  f.player.querySelector("#pl-browse").click();
+  const [, next, third] = f.player.querySelectorAll(".pb-episode");
+  assert.equal(document.activeElement, next);
+  assert.ok(next.querySelector(".pb-concealed"));
+  next.onfocus({ relatedTarget: null });
+  assert.ok(next.querySelector(".pb-concealed"), "a delayed window focus must not reveal the seat");
+  third.focus();
+  assert.equal(third.querySelector(".pb-concealed"), null);
+  next.focus();
+  assert.equal(next.querySelector(".pb-concealed"), null);
+  assert.ok(third.querySelector(".pb-concealed"));
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("the native gamepad follows reordered Sources and Down still opens the episode drawer", async () => {
+  const key = "vortx.web.player.native-actions.v1";
+  const f = await setup();
+  localStorage.setItem(key, JSON.stringify({ bar: ["info", "sources"], more: [] }));
+  try {
+    await press();
+    const handle = native.nativeGamepadTarget();
+    const sources = f.player.querySelector(".native-transport #pl-sources");
+    assert.ok(sources);
+    f.player.querySelector('[data-native-action="info"]').focus();
+    assert.equal(handle({ action: "moveRight" }), true);
+    assert.equal(document.activeElement.id, "pl-sources");
+    assert.equal(handle({ action: "select" }), true);
+    assert.ok(f.player.querySelector(".pb-sources"));
+    assert.equal(native.dismissNativeBrowser(), true);
+    assert.equal(document.activeElement, sources);
+    assert.equal(handle({ action: "moveDown" }), true);
+    assert.ok(f.player.querySelector(".pb-episode"));
+    assert.equal(native.dismissNativeBrowser(), true);
+    assert.equal(document.activeElement.id, "pl-browse");
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+  } finally { localStorage.removeItem(key); }
+});
+
+test("native episode search seats the actual Next page and never dispatches lookups from typing or a stale card", async t => {
+  const f = await setup("#/detail/series/tt9");
+  f.metadata = { id:"tt9", type:"series", name:"Show", videos: [
+    ...Array.from({ length:1211 }, (_, i) => ({
+      id:"tt9:1:" + (i+1), season:1, episode:i+1, title:"Revelation " + (i+1),
+      rating:9.8, thumbnail:"https://art.invalid/story.jpg",
+      ...(i === 1000 ? { released:"2999-12-01" } : {}),
+    })),
+    { id:"other", season:2, episode:14, title:"Autre" },
+  ] };
+  await open("#/watch/series/tt9?s=1&e=1000");
+  await press();
+  const focus = FakeElement.prototype.focus;
+  t.mock.method(FakeElement.prototype, "focus", function (...args) {
+    const prior = document.activeElement;
+    if (prior === this) return;
+    prior?.onblur?.();
+    focus.apply(this, args);
+    this.onfocus?.({ relatedTarget: prior });
+  });
+  const find = selector => f.player.querySelector(selector);
+  const cards = () => f.player.querySelectorAll(".pb-episode");
+  const filter = text => {
+    const field = find(".episode-query");
+    field.focus();
+    field.value = text;
+    field.dispatchEvent(new FakeEvent("input", { bubbles:true }));
+    return field;
+  };
+  const opener = find("#pl-browse");
+  opener.click();
+  assert.equal(cards().length, 100);
+  assert.match(document.activeElement.textContent, /S1 E1002/);
+  assert.ok(document.activeElement.querySelector(".pb-concealed"));
+  assert.doesNotMatch(document.activeElement.innerHTML, /9\.8|story.jpg/);
+  const old = document.activeElement;
+  document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  assert.equal(document.activeElement.dataset.episodePage, "10");
+  document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  assert.equal(document.activeElement, find(".episode-query"));
+  const field = filter("revelation 1002");
+  assert.equal(cards().length, 0);
+  assert.match(find(".episode-status").textContent, /no matching episodes/i);
+  field.dispatchEvent(keydown("ArrowDown"));
+  assert.ok(document.activeElement === find(".episode-clear"), "a remote can clear a search with no results");
+  document.activeElement.click();
+  assert.ok(document.activeElement === field);
+  assert.equal(field.value, "");
+  for (const key of ["n", "k", " ", "ArrowRight", "Backspace"]) {
+    const event = keydown(key);
+    field.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false, key);
+  }
+  filter("S1E1001");
+  assert.equal(cards()[0].getAttribute("aria-disabled"), "true");
+  cards()[0].onclick(); cards()[0].onclick();
+  filter("s02e014");
+  assert.equal(cards().length, 1);
+  assert.match(cards()[0].textContent, /S2 E14/);
+  old.onclick(); old.onclick();
+  assert.deepEqual(f.requests, ["tt9:1:1000"]);
+  field.dispatchEvent(keydown("Escape"));
+  assert.equal(field.value, "");
+  assert.equal(cards().length, 100);
+  assert.ok(cards().some(card => /S1 E1002/.test(card.textContent)));
+  find('[data-episode-page="0"]').click();
+  assert.match(cards()[0].textContent, /S1 E1/);
+  filter("#14");
+  assert.match(cards()[0].textContent, /S1 E14/);
+  for (const key of ["ArrowLeft", "ArrowRight"]) {
+    const edit = keydown(key);
+    field.dispatchEvent(edit);
+    assert.equal(edit.defaultPrevented, false);
+    assert.ok(document.activeElement === field);
+  }
+  field.dispatchEvent(keydown("ArrowUp"));
+  assert.ok(document.activeElement === find(".episode-clear"), "a remote can clear a matching search");
+  document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  assert.ok(document.activeElement === find(".pb-close"), "Close is reachable beyond Clear");
+  field.focus();
+  field.dispatchEvent(keydown("ArrowUp"));
+  document.activeElement.click();
+  assert.ok(document.activeElement === field);
+  assert.equal(field.value, "");
+  filter("#14");
+  field.dispatchEvent(keydown("ArrowDown"));
+  assert.equal(document.activeElement, cards()[0]);
+  assert.equal(native.dismissNativeBrowser(), true);
+  assert.equal(document.activeElement, opener);
+  assert.deepEqual(f.requests, ["tt9:1:1000"]);
+  for (const key of ["Enter", "Select", " "]) {
+    const held = keydown(key, { repeat: true });
+    document.activeElement.dispatchEvent(held);
+    assert.equal(held.defaultPrevented, true, "holding OK cannot reopen the drawer");
+  }
+  opener.click();
+  assert.equal(find(".episode-query").value, "");
+  assert.match(document.activeElement.textContent, /S1 E1002/);
+  filter("2x14");
+  const chosen = cards()[0];
+  chosen.onclick(); chosen.onclick();
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1000","other"]);
+});
+
+test("a lost native viewer retires the open search before a delayed profile notification", async () => {
+  const f = await setup();
+  await press();
+  f.player.querySelector("#pl-browse").click();
+  const field = f.player.querySelector(".episode-query"), old = f.player.querySelectorAll(".pb-episode")[2];
+  field.value = "3";
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  f.account++;
+  field.value = "1";
+  field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.ok(!f.player.querySelector(".pb-overlay"));
+  old.onclick(); old.onclick();
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("opening Browse by pointer also seats Next and changing seasons retires the previous search", async () => {
+  const f = await setup("#/detail/series/tt9");
+  f.metadata = { id:"tt9", type:"series", name:"Show", videos: [
+    { id:"tt9:1:1", season:1, episode:1 }, { id:"tt9:1:2", season:1, episode:2 },
+    { id:"tt9:2:2", season:2, episode:2 },
+  ] };
+  await open();
+  await press();
+  f.player.querySelector("#pl-browse").dispatchEvent(new FakeEvent("click", { bubbles:true, detail:1 }));
+  const choices = () => f.player.querySelectorAll(".pb-episode");
+  assert.ok(document.activeElement === choices()[1], "the active remote target is Next");
+  assert.ok(document.activeElement.querySelector(".pb-concealed"));
+  const field = f.player.querySelector(".episode-query");
+  const input = text => {
+    field.focus();
+    field.value = text;
+    field.dispatchEvent(new FakeEvent("input", { bubbles:true }));
+  };
+  input("2");
+  assert.equal(choices().length, 1);
+  assert.match(choices()[0].textContent, /S1 E2/);
+  const old = choices()[0];
+  const season = f.player.querySelectorAll(".pb-rail")[1].querySelectorAll("button")[1];
+  season.onclick({ detail:0 });
+  assert.equal(field.value, "");
+  assert.match(document.activeElement.textContent, /S2 E2/);
+  document.activeElement.dispatchEvent(keydown("ArrowDown"));
+  assert.ok(document.activeElement === season, "return to the chosen season");
+  input("2");
+  assert.equal(choices().length, 1);
+  assert.match(choices()[0].textContent, /S2 E2/);
+  old.onclick(); old.onclick();
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("source guidance waits for advancing session-bound native progress, once per selection", async () => {
+  const f = await setup("#/watch/movie/tt5");
+  const results = [];
+  await native.playNative(torrent, "Film", {onSourceStart: outcome => results.push(outcome)});
+  await flush();
+  assert.deepEqual(results,[]);
+  const sample = (sessionId, positionMs) => f.progress({payload:{sessionId,positionMs,durationMs:100000}});
+  sample(undefined,1000);
+  sample("2",2000);
+  sample("1",3000);
+  sample("1",3000);
+  assert.deepEqual(results,[]);
+  sample("1",5300);
+  sample("1",7600);
+  assert.deepEqual(results,["started"]);
+  await native.closeNative();
+});
+
+for (const response of ["legacy", "missing", "wrong", "matched"]) {
+  test("link failure evidence requires an exact playback session · " + response, async () => {
+    const f = await setup("#/watch/movie/tt5", response === "legacy");
+    const observed = [];
+    await native.playNative(torrent, "Film", { onSourceStart: value => observed.push(value) });
+    await flush();
+    f.readStatus = () => ({
+      state: "failed",
+      ...(response === "matched" ? { sessionId: "1" } : response === "wrong" ? { sessionId: "2" } : {}),
+    });
+    await pollStatus();
+    await flush();
+    assert.deepEqual(observed, response === "matched" ? ["desktop"] : []);
+    await native.closeNative();
+  });
+}
+
+test("desktop whole episode Next honours the exact label without opening a torrent or recording the omitted episode", async t => {
+  const f = await setup("#/watch/series/tt9");
+  const { activeProfile } = await import("./profiles.ts");
+  f.profile = activeProfile();
+  t.after(() => {
+    for (const key of localStorage.values.keys()) if (key.startsWith("vortx.web.episode-choices.")) localStorage.removeItem(key);
+  });
+  await open("#/watch/series/tt9");
+  await press('[data-action="episode-options"]');
+  await press('[data-action="mark-episode"][data-video-id="tt9:1:2"][data-kind="filler"]');
+  await press('[data-action="skip-fillers"]');
+  await press('[data-action="episode-options"]');
+  assert.deepEqual(f.requests, []);
+  await open();
+  await press();
+  assert.equal(f.creates.length, 1);
+  await finish(); await complete();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:3"]);
+  assert.equal(f.recorded.includes("tt9:1:2"), false);
+  assert.equal(f.creates.length, 1);
+  assert.deepEqual(f.starts, [75]);
+  assert.ok(f.detail.querySelector('[data-action="play-stream"]'));
+});
+
+test("personal scenes send only bounded ranges to the negotiated native file and clear on profile change", async () => {
+  const ui = await nativeReplayFixture(["mpv_set_scene_ranges", "mpv_step_frame"]);
+  await ui.open();
+  const get = key => ui.f.player.querySelector('[data-scene="' + key + '"]');
+  assert.ok(get("tools") && !get("tools").closest("[hidden]"));
+  get("tools").click();
+  get("start").value = "25"; get("end").value = "31.25"; get("mute").click();
+  await flush();
+  assert.equal(ui.actions.length, 1);
+  const [name, args] = ui.actions[0];
+  assert.equal(name, "mpv_set_scene_ranges"); assert.equal(args.sessionId, "1");
+  assert.deepEqual(args.ranges, [{ startMs: 25000, endMs: 31250, kind: "mute" }]);
+  assert.equal(args.durationMs, 1800000);
+  assert.ok(!get("words"));
+  leaveAndReturn();
+  await flush();
+  assert.deepEqual(ui.actions.at(-1)[1].ranges, []);
+  assert.ok(ui.actions.at(-1)[1].revision > args.revision);
+});
+
+test("personal scene native D-pad can edit a field and a late position cannot overwrite typed input", async () => {
+  const ui = await nativeReplayFixture(["mpv_set_scene_ranges", "mpv_step_frame"]);
+  await ui.open();
+  const get = key => ui.f.player.querySelector('[data-scene="' + key + '"]');
+  get("tools").click();
+  get("start").focus(); get("start").dispatchEvent(keydown("ArrowDown"));
+  assert.equal(document.activeElement, get("start-now"));
+  const waiting = later();
+  ui.state.sample = waiting.promise;
+  get("start-now").click();
+  get("start").value = "5";
+  get("start").dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  waiting.release({ positionMs: 20111, durationMs: 1800000, paused: false });
+  await flush();
+  assert.equal(get("start").value, "5");
+});
+
+test("native drawer episode finder keeps the true Next seat, remote sort and private shuffle use the right episode", async () => {
+  const f = await setup("#/detail/series/tt9");
+  f.metadata = { id: "tt9", type: "series", name: "Show", videos: [
+    { id: "tt9:1:1", season: 1, episode: 1, released: "2020-01-03" },
+    { id: "tt9:1:2", season: 1, episode: 2, released: "2020-01-01", title: "Secret" },
+    { id: "tt9:1:3", season: 1, episode: 3, released: "2999-04-01" },
+    { id: "tt9:2:1", season: 2, episode: 1, released: "2020-01-02" },
+  ] };
+  await open();
+  await press();
+  const find = selector => f.player.querySelector(selector);
+  const shuffle = key => find('[data-shuffle="' + key + '"]');
+  find("#pl-browse").click();
+  assert.match(document.activeElement.textContent, /S1 E2/);
+  const pad = native.nativeGamepadTarget();
+  pad({ action: "moveUp" });
+  assert.equal(document.activeElement, find(".episode-query"));
+  pad({ action: "moveUp" });
+  assert.ok(document.activeElement.hasAttribute("data-episode-order"));
+  find('[data-episode-order="newest"]').click();
+  assert.match(find(".pb-episode").textContent, /S1 E3/);
+  find('[data-episode-order="oldest"]').click();
+  assert.match(find(".pb-episode").textContent, /S1 E2/);
+  assert.ok(find(".pb-episode").querySelector(".pb-concealed"));
+  assert.doesNotMatch(f.player.textContent, /Secret/);
+  shuffle("toggle").click();
+  assert.match(shuffle("open").textContent, /S1 E2/);
+  shuffle("private").click();
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  assert.equal(f.starts.length, 1);
+  f.rows = async () => rows(direct);
+  shuffle("open").click();
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+  assert.equal(desktop.nativePlaybackOwned(), false);
+  assert.equal(f.web.length, 0);
+  assert.equal(f.detail.querySelector('[data-action="private-playback"]').getAttribute("aria-pressed"), "true");
+  await press();
+  assert.equal(f.web[0].options.privatePlayback, true);
+  assert.equal(f.web[0].options.browse, undefined);
+  assert.equal(f.web[0].options.onNextEpisode, undefined);
+  assert.equal(f.starts.length, 1);
+});
+
+test("series shuffle in the desktop drawer preserves source choice and cancellation on the normal play path", async () => {
+  const f = await setup();
+  await press();
+  const lookup = later();
+  f.rows = () => lookup.promise;
+  f.player.querySelector("#pl-browse").click();
+  const shuffle = key => f.player.querySelector('[data-shuffle="' + key + '"]');
+  assert.ok(shuffle("toggle"));
+  shuffle("toggle").click();
+  const first = shuffle("open").textContent;
+  shuffle("again").click();
+  const openPick = shuffle("open");
+  assert.notEqual(openPick.textContent, first);
+  const code = openPick.textContent.match(/S1 E([23])/);
+  assert.ok(code);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  openPick.click(); openPick.click();
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:" + code[1]]);
+  await native.closeNative();
+  lookup.release(rows());
+  await flush();
+  assert.equal(f.starts.length, 1);
+  assert.equal(f.web.length, 0);
+});
+
+test("series shuffle remote Back collapses the options while the drawer Close button returns directly to the player", async () => {
+  const f = await setup();
+  await press();
+  const find = selector => f.player.querySelector(selector);
+  const toggle = () => find('[data-shuffle="toggle"]');
+  find("#pl-browse").click();
+  toggle().click();
+  const pad = native.nativeGamepadTarget();
+  assert.equal(native.dismissNativeBrowser(), true);
+  assert.equal(document.activeElement, toggle());
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  pad({ action: "moveUp" });
+  assert.ok(document.activeElement.classList.contains("pb-close"));
+  toggle().click();
+  find(".pb-close").onclick();
+  assert.equal(find(".pb-overlay"), null);
+  assert.equal(document.activeElement, find("#pl-browse"));
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("Up next desktop source choice confirms one destination and never creates the next torrent", async () => {
+  const f = await setup();
+  await press();
+  f.progress({ payload: { sessionId: "1", positionMs: 97000, durationMs: 100000 } });
+  const choose = f.player.querySelector("#up-next-source");
+  choose.focus();
+  assert.equal(f.player.querySelector("#up-next").hidden, false);
+  assert.doesNotMatch(f.player.innerHTML, /Part 2/);
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+  choose.click();
+  await flush();
+  choose.click();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+  assert.equal(f.creates.length, 1);
+  assert.equal(f.starts.length, 1);
+  assert.equal(desktop.nativePlaybackOwned(), false);
+  assert.equal(document.activeElement, f.detail.querySelector('[data-action="play-stream"]'));
+  await press('[data-action="play-stream"]');
+  assert.deepEqual(f.starts, [75, 75]);
+  assert.equal(f.creates.length, 2);
+});
+
+test("native tracks use actual per-kind IDs, confirm choices, and retire stale or replaced menus", async () => {
+  const f = await setup("#/watch/movie/tt5");
+  f.trackSettings = { audioLang: "pt-BR", subtitleLang: "zh-Hant", subtitlesMode: "always" };
+  const invoke = globalThis.__TAURI__.core.invoke;
+  const changes = [];
+  const track = (kind, id, language, selected = false) => ({
+    kind, id, language, selected, forced: false, sdh: false, original: false, commentary: false, descriptive: false, default: false,
+  });
+  let rows = [track("audio", 37, "pt-PT", true), track("audio", 91, "pob"),
+    { ...track("audio", 99, "pt-BR"), commentary: true },
+    track("sub", 91, "zh-Hans"), track("sub", 123, "chi-Hant-TW")];
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    if (name === "mpv_tracks" || name === "mpv_choose_track") {
+      assert.equal(args.sessionId, "1");
+      if (name === "mpv_choose_track") {
+        assert.deepEqual(args.expected, rows);
+        changes.push([args.kind, args.id]);
+        rows = rows.map(row => row.kind === args.kind ? { ...row, selected: row.id === args.id } : row);
+      }
+      return structuredClone(rows);
+    }
+    const reply = await invoke(name, args);
+    if (name === "server_base_url") reply.methods.push("mpv_tracks", "mpv_choose_track");
+    return reply;
+  };
+  try {
+    assert.ok(await desktop.primeTorrentServer());
+    await press();
+    await flush();
+    assert.deepEqual(changes, [["audio", 91], ["sub", 123]]);
+    f.player.querySelector("[data-player-more]").click();
+    await flush();
+    const button = key => f.player.querySelector('[data-native-track="' + key + '"]');
+    assert.equal(button("audio:91").getAttribute("aria-checked"), "true");
+    assert.equal(button("sub:123").getAttribute("aria-checked"), "true");
+    const comment = button("audio:99");
+    comment.focus();
+    comment.click();
+    await flush();
+    assert.deepEqual(changes.at(-1), ["audio", 99]);
+    assert.equal(document.activeElement, button("audio:99"));
+    button("sub:0").click();
+    await flush();
+    assert.deepEqual(changes.at(-1), ["sub", 0]);
+    const old = button("sub:91");
+    rows = [track("audio", 99, "it", true), track("sub", 91, "en")];
+    await pollStatus();
+    old.click();
+    await flush();
+    assert.equal(changes.length, 4);
+    f.account++;
+    button("sub:91")?.click();
+    await flush();
+    assert.equal(changes.length, 4);
+  } finally { delete f.trackSettings; }
+});
+
+test("native tracks explain a legacy shell without sending unsupported commands", async () => {
+  const f = await setup("#/watch/movie/tt5", true);
+  await press();
+  f.player.querySelector("[data-player-more]").click();
+  await flush();
+  assert.match(f.player.querySelector(".pa-native").textContent, /audio and subtitles.*native player/i);
+  assert.equal(f.commands.some(name => name.startsWith("mpv_track") || name === "mpv_choose_track"), false);
+});
+
+test("an unconfirmed automatic switch does not loop, and a changed native inventory can recover", async () => {
+  const f = await setup("#/watch/movie/tt5");
+  f.trackSettings = { audioLang: "en-GB", subtitlesMode: "off" };
+  const invoke = globalThis.__TAURI__.core.invoke;
+  const changes = [];
+  const row = (id, language, selected) => ({
+    kind: "audio", id, language, selected, forced: false, sdh: false, original: false,
+    commentary: false, descriptive: false, default: false,
+  });
+  let rows = [row(9, "fr", true), row(13, "en-GB", false)];
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    if (name === "mpv_choose_track") {
+      changes.push(args.id);
+      if (args.id === 14) rows = [row(9, "fr", false), row(14, "en-GB", true)];
+      return structuredClone(rows);
+    }
+    if (name === "mpv_tracks") return structuredClone(rows);
+    const reply = await invoke(name, args);
+    if (name === "server_base_url") reply.methods.push("mpv_tracks", "mpv_choose_track");
+    return reply;
+  };
+  try {
+    assert.ok(await desktop.primeTorrentServer());
+    await press();
+    await pollStatus();
+    await pollStatus();
+    assert.deepEqual(changes, [13]);
+    f.player.querySelector("[data-player-more]").click();
+    await flush();
+    assert.match(f.player.querySelector(".pa-native").textContent, /could not switch/i);
+    assert.equal(f.player.querySelector('[data-native-track="audio:9"]').getAttribute("aria-checked"), "true");
+    rows = [row(9, "fr", true), row(14, "en-GB", false)];
+    await pollStatus();
+    assert.deepEqual(changes, [13, 14]);
+    assert.equal(f.player.querySelector('[data-native-track="audio:14"]').getAttribute("aria-checked"), "true");
+  } finally { delete f.trackSettings; }
+});
+
+test("desktop meters reuse foreground status, show measured cache flow and restart on output change", async () => {
+  const f = await setup();
+  await press();
+  const original = performance;
+  let wall = 10000;
+  globalThis.performance = {now: () => wall};
+  const requests = [];
+  const sample = {
+    "demuxer-cache-state": { start:10, end:48.5, "raw-input-rate":1250000, "fw-bytes":2000000, url:"private" },
+    "demuxer-cache-duration":23.5, "current-vo":"gpu", "current-ao":"coreaudio",
+    "estimated-vf-fps":24, "avsync":-0.012, "vo-delayed-frame-count":3,
+    "mistimed-frame-count":5, "frame-drop-count":30,
+  };
+  f.readStatus = args => {
+    requests.push(args);
+    return {state:"playing",sessionId:"1",details:sample};
+  };
+  try {
+    await pollStatus();
+    assert.equal(requests.at(-1)?.meters, undefined);
+    f.player.onclick({target:f.player.querySelector('[data-native-action="info"]')});
+    await flush();
+    assert.equal(requests.at(-1)?.meters, true);
+    const panel = f.player.querySelector(".pl-info");
+    assert.match(panel.textContent, /Cached range10 to 48\.5 s/);
+    assert.match(panel.textContent, /Player input10.00 Mb\/s/);
+    assert.match(panel.textContent, /Forward cache2.00 MB/);
+    assert.match(panel.textContent, /A\/V offset-12 ms/);
+    assert.match(panel.textContent, /Delayed frames3/);
+    assert.match(panel.textContent, /Mistimed frames5/);
+    assert.match(panel.textContent, /Estimated filter rate24 fps/);
+    assert.doesNotMatch(panel.textContent, /private|p95|internet/i);
+    wall += 2000;
+    sample["frame-drop-count"]++;
+    sample["demuxer-cache-duration"] = 18.5;
+    await pollStatus();
+    assert.match(panel.textContent, /Output drops1(?!\d)/);
+    assert.match(panel.textContent, /Buffer low.*high18.5 .*23.5 s/);
+    sample["current-ao"] = "alsa";
+    sample["demuxer-cache-state"] = {start:88, end:22, "raw-input-rate":-1, "fw-bytes":"secret"};
+    sample["avsync"] = Infinity;
+    wall += 2000;
+    await pollStatus();
+    assert.doesNotMatch(panel.textContent, /Output drops|Buffer low|Cached range|Player input|offset|secret/);
+    native.dismissNativeBrowser();
+    await pollStatus();
+    assert.equal(requests.at(-1)?.meters, undefined);
+  } finally { globalThis.performance = original; }
+});
+
+test("a finite live window cannot consume a saved resume or write desktop progress and completion", async () => {
+  const f = await setup("#/watch/movie/tt5");
+  await native.playNative(torrent, "Scheduled", { live: true,
+    item: { id: "tt5", type: "movie", name: "Scheduled", resumeId: "tt5" } });
+  await flush();
+  for (const seconds of [10, 99]) f.progress({ payload: { sessionId: "1", positionMs: seconds * 1000, durationMs: 100000 } });
+  f.readStatus = () => eof();
+  await pollStatus();
+  assert.deepEqual(f.recorded, []);
+  assert.equal(f.movieEnds, 0);
+  assert.deepEqual(f.starts, [null]);
+});
+
+async function desktopRewind(t, { tracks = true, position = true } = {}) {
+  const f = await setup("#/watch/movie/tt5");
+  const invoke = globalThis.__TAURI__.core.invoke;
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("track-preferences").key;
+  const old = localStorage.getItem(key);
+  localStorage.removeItem(key);
+  f.trackSettings = { subtitlesMode: "off", subtitleLang: "fr", subtitleFallbackLang: "en" };
+  t.after(() => {
+    delete f.trackSettings;
+    if (old !== null) localStorage.setItem(key, old);
+    else localStorage.removeItem(key);
+  });
+  const row = (id, language) => ({ kind: "sub", id, language, selected: false, default: false, forced: false,
+    commentary: false, descriptive: false, original: false, sdh: false });
+  const state = { rows: [row(6, "en"), row(9, "fr")], picks: [], landed: true, positionMs: 65000,
+    durationMs: 1800000, paused: false, delayedPick: null, lostPick: false };
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    const reply = await invoke(name, args);
+    if (name === "server_base_url") {
+      if (tracks) reply.methods.push("mpv_tracks", "mpv_choose_track");
+      if (position) reply.methods.push("mpv_replay_position", "mpv_step_frame", "mpv_set_replay_range");
+    }
+    if (name === "mpv_seek_relative" && state.landed) state.positionMs = Math.max(0, state.positionMs + args.seconds * 1000);
+    if (name === "mpv_seek_relative" && state.delayedSeek) await state.delayedSeek.promise;
+    if (name === "mpv_replay_position") {
+      assert.equal(args.sessionId, "1");
+      if (state.delayedPosition) await state.delayedPosition.promise;
+      return { positionMs: state.positionMs, durationMs: state.durationMs, paused: state.paused };
+    }
+    if (name === "mpv_tracks" || name === "mpv_choose_track") {
+      assert.equal(args.sessionId, "1");
+      if (name === "mpv_choose_track") {
+        assert.deepEqual(args.expected, state.rows);
+        state.picks.push(args.id);
+        state.rows = state.rows.map(row => ({ ...row, selected: row.id === args.id }));
+        if (state.delayedPick && args.id) await state.delayedPick.promise;
+        if (state.lostPick && args.id) throw Error("lost reply");
+      }
+      return structuredClone(state.rows);
+    }
+    return reply;
+  };
+  assert.ok(await desktop.primeTorrentServer());
+  await press();
+  await flush();
+  const find = selector => f.player.querySelector(selector);
+  const toggle = () => find('[data-replay="rewind"]');
+  const open = async () => {
+    if (find(".pa-native").hidden) find("[data-player-more]").click();
+    await flush();
+    const tools = find('[data-replay="tools"]');
+    if (tools && tools.getAttribute("aria-expanded") === "false") tools.click();
+  };
+  const enable = async () => {
+    await open();
+    assert.ok(toggle() && !toggle().closest("[hidden]"), "embedded subtitle controls and exact position are available");
+    assert.equal(toggle().getAttribute("aria-checked"), "false");
+    toggle().click();
+    await flush();
+    assert.equal(toggle().getAttribute("aria-checked"), "true");
+  };
+  const seek = async (action = "back10") => {
+    if (!find(".pa-native").hidden) native.dismissNativeBrowser();
+    f.player.onclick({ target: find('[data-native-action="' + action + '"]') });
+    await flush();
+  };
+  const select = async id => {
+    await open();
+    find('[data-native-track="sub:' + id + '"]').click();
+    await flush();
+  };
+  return { f, state, enable, open, toggle, seek, select };
+}
+
+test("desktop rewind captions need negotiated tracks and an exact replay position", async t => {
+  const ui = await desktopRewind(t, { tracks: false });
+  await ui.open();
+  assert.ok(!ui.toggle() || ui.toggle().closest("[hidden]"));
+});
+
+test("desktop rewind captions retire a missing seek acknowledgement without blocking the next gesture", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const lost = ui.state.delayedSeek = later();
+  await ui.seek();
+  t.mock.timers.tick(15000);
+  await flush();
+  assert.deepEqual(ui.state.picks, []);
+  ui.state.delayedSeek = null;
+  await ui.seek();
+  const landed = ui.state.positionMs;
+  lost.release();
+  await flush();
+  assert.equal(landed, 45000);
+  assert.deepEqual(ui.state.picks, [9]);
+});
+
+test("desktop rewind captions must not seek a new viewer while awaiting the original position", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  ui.state.delayedPosition = later();
+  await ui.seek();
+  leaveAndReturn();
+  ui.state.delayedPosition.release();
+  await flush();
+  assert.equal(ui.state.positionMs, 65000);
+  assert.deepEqual(ui.state.picks, []);
+});
+
+test("desktop rewind captions retain one expiry during a delayed track change and two quick rewinds", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  ui.state.delayedPick = later();
+  await ui.seek();
+  await ui.seek();
+  assert.equal(ui.state.positionMs, 45000);
+  ui.state.delayedPick.release();
+  await flush();
+  ui.state.positionMs = 56000;
+  await pollStatus();
+  assert.deepEqual(ui.state.picks, [9]);
+  ui.state.positionMs = 65000;
+  await pollStatus();
+  assert.deepEqual(ui.state.picks, [9, 0]);
+});
+
+test("desktop rewind captions preserve both rapid transport commands when the first sample is pending", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  ui.state.delayedPosition = later();
+  await ui.seek();
+  await ui.seek();
+  ui.state.delayedPosition.release();
+  await flush();
+  assert.equal(ui.state.positionMs, 45000);
+  assert.deepEqual(ui.state.picks, [9]);
+});
+
+test("desktop rewind captions recover even when the shell applies a pick without replying", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  ui.state.delayedPick = later();
+  await ui.seek();
+  assert.deepEqual(ui.state.picks, [9]);
+  t.mock.timers.tick(5500);
+  await flush();
+  ui.state.positionMs = 65000;
+  await pollStatus();
+  assert.deepEqual(ui.state.picks, [9, 0]);
+  ui.state.delayedPick.release();
+  await flush();
+  assert.deepEqual(ui.state.picks, [9, 0]);
+});
+
+test("desktop rewind captions borrow after the actual move, keep the last track and release at media time", async t => {
+  const ui = await desktopRewind(t);
+  const { state } = ui;
+  await ui.seek();
+  assert.deepEqual(state.picks, []);
+  await ui.enable();
+  await ui.select(6); await ui.select(0);
+  state.landed = false;
+  await ui.seek();
+  assert.deepEqual(state.picks, [6, 0]);
+  state.landed = true;
+  await ui.seek();
+  assert.deepEqual(state.picks, [6, 0, 6]);
+  await ui.seek();
+  state.paused = true; state.positionMs = 54000;
+  await pollStatus();
+  assert.deepEqual(state.picks, [6, 0, 6]);
+  state.paused = false; state.positionMs = 55000;
+  await pollStatus();
+  assert.deepEqual(state.picks, [6, 0, 6, 0]);
+  await ui.seek();
+  await ui.select(6);
+  state.positionMs = 60000;
+  await pollStatus();
+  assert.equal(state.rows[0].selected, true, "an explicit pick of the same track survives");
+  await ui.seek();
+  assert.equal(state.rows[0].selected, true);
+});
+
+test("desktop rewind captions ignore replaced inventory, forward jumps and stale ownership", async t => {
+  const ui = await desktopRewind(t);
+  const { state } = ui;
+  await ui.enable();
+  await ui.seek();
+  assert.deepEqual(state.picks, [9]);
+  await ui.seek("fwd10");
+  assert.deepEqual(state.picks, [9, 0]);
+  await ui.seek();
+  state.rows[1].language = "de";
+  await pollStatus();
+  state.positionMs = 66000;
+  await pollStatus();
+  assert.deepEqual(state.picks, [9, 0, 9], "a different track using the same id must not be switched off");
+  leaveAndReturn();
+  await ui.seek();
+  assert.deepEqual(state.picks, [9, 0, 9]);
+});
+
+for (const failure of ["lost", "retired"]) test("desktop rewind captions reconcile a " + failure + " selection reply", async t => {
+  const ui = await desktopRewind(t);
+  const { state } = ui;
+  await ui.enable();
+  if (failure === "lost") state.lostPick = true;
+  else state.delayedPick = later();
+  await ui.seek();
+  assert.equal(state.picks[0], 9);
+  if (state.delayedPick) {
+    leaveAndReturn();
+    state.delayedPick.release();
+    await flush();
+  } else {
+    state.positionMs = 66000;
+    await pollStatus();
+  }
+  assert.deepEqual(state.picks, [9, 0], "only the confirmed temporary selection is released");
+});
+
+test("desktop rewind captions follow an updated inventory while the same menu stays open", async t => {
+  const ui = await desktopRewind(t);
+  await ui.open();
+  assert.ok(ui.toggle() && !ui.toggle().closest("[hidden]"));
+  ui.toggle().focus();
+  const rows = ui.state.rows;
+  ui.state.rows = [];
+  await pollStatus();
+  assert.ok(ui.toggle().closest("[hidden]"));
+  assert.equal(document.activeElement.dataset.replay, "tools");
+  ui.state.rows = rows;
+  await pollStatus();
+  assert.ok(!ui.toggle().closest("[hidden]"));
+});
+
+test("desktop rewind captions cancel a queued step after a newer forward command", async t => {
+  const ui = await desktopRewind(t);
+  await ui.enable();
+  ui.state.delayedPosition = later();
+  await ui.seek();
+  await ui.seek();
+  await ui.seek("fwd10");
+  ui.state.delayedPosition.release();
+  await flush();
+  assert.equal(ui.state.positionMs, 75000);
+  assert.deepEqual(ui.state.picks, []);
+});
+
+const intro = { type: "intro", start_ms: 30000, end_ms: 60000 };
+async function nativeIntroFixture(t, {
+  offset = 0, positionMs = 30000, segments = [intro], duration = 1800000, pending, supported = true, permission = true, kids = false, movie = false,
+} = {}) {
+  const f = await setup();
+  closeDetail();
+  const source = { ...torrent };
+  f.rows = async () => rows(source);
+  f.profile.kids = kids;
+  f.skipAllowed = permission;
+  t.after(() => { delete f.skipAllowed; });
+  if (movie) f.manifest = async data => Response.json({ ...data, files: data.files.map((file, i) =>
+    ({ ...file, name: "Film.mkv", path: i + "/Film.mkv" })) });
+  location.hash = movie ? "#/watch/movie/tt0001234" : "#/watch/series/tt0001234?s=1&e=1";
+  await openDetail(f.detail, f.providers, movie ? "movie" : "series", "tt0001234");
+  await flush();
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const { updateSettings } = await import("./settings.ts");
+  const key = viewerLocal("auto-skip-kinds").key;
+  const setOffset = seconds => localStorage.setItem(key, JSON.stringify({ introPromptSeconds: seconds }));
+  setOffset(offset);
+  const style = document.documentElement.style;
+  document.documentElement.style = { setProperty() {}, removeProperty() {} };
+  updateSettings({ onlineSkipSuggestions: permission, autoSkipDelaySeconds: 5 });
+  t.after(() => {
+    updateSettings({ onlineSkipSuggestions: false });
+    document.documentElement.style = style;
+    localStorage.removeItem(key);
+    localStorage.removeItem(viewerLocal("title-skips").key);
+  });
+  const invoke = globalThis.__TAURI__.core.invoke, local = globalThis.fetch;
+  const state = { positionMs, durationMs: 1800000, paused: false };
+  const requests = [], seeks = [], measurements = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith("http://127.0.0.1:")) return local(url, init);
+    requests.push({ url, init });
+    if (pending) await pending.promise;
+    return Response.json({ duration_ms: duration, segments });
+  };
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    const reply = await invoke(name, args);
+    if (name === "server_base_url" && supported) reply.methods.push("mpv_replay_position", "mpv_step_frame");
+    if (name === "mpv_replay_position") {
+      measurements.push(args.sessionId);
+      return state.read ? state.read.promise : { ...state };
+    }
+    if (name === "mpv_seek_relative") {
+      seeks.push(args.seconds);
+      if (state.reject) throw Error("seek failed");
+      state.positionMs += args.seconds * 1000;
+    }
+    return reply;
+  };
+  assert.ok(await desktop.primeTorrentServer());
+  await press();
+  await flush();
+  assert.deepEqual(f.starts, [75]);
+  const find = action => f.player.querySelector('[data-native-action="' + action + '"]');
+  const button = () => find("skip-intro");
+  const shown = () => !!button() && !button().hidden;
+  const progress = async ms => {
+    state.positionMs = ms;
+    f.progress({ payload: { sessionId: "1", positionMs: ms, durationMs: state.durationMs } });
+    await flush();
+  };
+  return { f, state, requests, seeks, measurements, button, shown, progress, find, setOffset, source, updateSettings };
+}
+
+test("desktop Intro lead respects prior cues and stories, then remeasures exactly once on S", async t => {
+  const ui = await nativeIntroFixture(t, { offset: -10, positionMs: 21000,
+    segments: [intro, { type: "recap", start_ms: 0, end_ms: 23500 }, { type: "post_credit", start_ms: 24000, end_ms: 26000 }] });
+  assert.equal(ui.requests.length, 1);
+  assert.equal(ui.requests[0].url, "https://skip.vortx.tv/skip?key=imdb%3Att0001234%3A1%3A1");
+  assert.equal(ui.requests[0].init.credentials, "omit");
+  assert.equal(ui.shown(), false);
+  await ui.progress(23300);
+  await ui.progress(25999);
+  assert.equal(ui.shown(), false);
+  await ui.progress(26000);
+  assert.equal(ui.shown(), true);
+  assert.equal(ui.button().getAttribute("aria-keyshortcuts"), "S");
+  assert.equal(ui.button().textContent, "Skip Intro");
+  const pressS = options => document.body.dispatchEvent(keydown("s", options));
+  pressS({ ctrlKey: true });
+  pressS({ repeat: true });
+  pressS({ isComposing: true });
+  ui.find("pause").dispatchEvent(keydown("s"));
+  assert.deepEqual(ui.seeks, []);
+  const before = ui.measurements.length;
+  ui.state.positionMs = 27825;
+  assert.equal(pressS(), false);
+  pressS({ repeat: true });
+  pressS();
+  await flush();
+  assert.deepEqual(ui.seeks, [32.175]);
+  assert.equal(ui.shown(), false);
+  assert.ok(ui.measurements.length >= before + 1);
+  assert.ok(ui.measurements.every(id => id === "1"));
+});
+
+test("desktop Intro clamps delay, keeps the half-second end guard and restores controller focus", async t => {
+  const ui = await nativeIntroFixture(t, { offset: 10, segments: [{ ...intro, end_ms: 36000 }] });
+  assert.equal(ui.shown(), false);
+  await ui.progress(34499);
+  assert.equal(ui.shown(), false);
+  await ui.progress(34500);
+  assert.equal(ui.shown(), true);
+  const pad = native.nativeGamepadTarget();
+  ui.find("pause").focus();
+  assert.ok(pad({ action: "moveUp" }));
+  assert.equal(document.activeElement, ui.button());
+  await ui.progress(35500);
+  assert.equal(ui.shown(), false);
+  assert.equal(document.activeElement, ui.find("pause"));
+  await ui.progress(35000);
+  pad({ action: "moveUp" });
+  pad({ action: "select" });
+  await flush();
+  assert.deepEqual(ui.seeks, [1]);
+});
+
+test("desktop Intro never jumps from a stale position, manual seek, or changed prompt offset", async t => {
+  const ui = await nativeIntroFixture(t);
+  assert.equal(ui.shown(), true);
+  ui.state.positionMs = 59999;
+  ui.button().click();
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+  assert.equal(ui.shown(), false);
+  await ui.progress(30000);
+  ui.setOffset(10);
+  ui.button().click();
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+  await ui.progress(41000);
+  assert.equal(ui.shown(), true);
+  const wait = ui.state.read = later();
+  ui.button().click();
+  await flush();
+  delete ui.state.read;
+  ui.f.player.onclick({ target: ui.find("fwd10") });
+  assert.equal(ui.shown(), false);
+  wait.release({ ...ui.state, positionMs: 41000 });
+  await flush();
+  assert.deepEqual(ui.seeks, [10]);
+});
+
+test("desktop Intro is always manual, honours Never, and retires the cue on consent withdrawal", async t => {
+  const ui = await nativeIntroFixture(t);
+  const choice = name => ui.f.player.querySelector('[data-title-skip="' + name + '"]');
+  assert.equal(ui.shown(), true);
+  ui.f.player.querySelector("[data-player-more]").click();
+  choice("open").click();
+  assert.match(choice("intro-note").textContent, /manual only/i);
+  choice("intro").click();
+  choice("intro-never").click();
+  await ui.progress(45000);
+  assert.equal(ui.shown(), false);
+  choice("reset").click();
+  native.dismissNativeBrowser();
+  native.dismissNativeBrowser();
+  await ui.progress(49000);
+  assert.equal(ui.shown(), true);
+  ui.updateSettings({ onlineSkipSuggestions: false });
+  ui.updateSettings({ onlineSkipSuggestions: true });
+  assert.equal(ui.shown(), false);
+  assert.deepEqual(ui.seeks, []);
+  assert.equal(ui.requests.length, 1);
+});
+
+for (const reason of ["profile", "file", "account", "replacement", "hidden", "repeat", "duration"]) {
+  test("desktop Intro drops a pending press after a change of " + reason, async t => {
+    const ui = await nativeIntroFixture(t);
+    assert.equal(ui.shown(), true);
+    const read = ui.state.read = later();
+    ui.button().click();
+    await flush();
+    if (reason === "profile") leaveAndReturn();
+    if (reason === "file") ui.source.fileIdx = 0;
+    if (reason === "account") ui.f.account++;
+    if (reason === "replacement") await native.playNative(torrent, "New file");
+    if (reason === "hidden") {
+      document.hidden = true;
+      document.dispatchEvent(new FakeEvent("visibilitychange"));
+      document.hidden = false;
+    }
+    const range = reason === "repeat" ? { startMs: 30000, endMs: 40000 } : {};
+    read.release({ positionMs: 30500, durationMs: reason === "duration" ? 1801000 : 1800000, paused: false, ...range });
+    await flush();
+    assert.deepEqual(ui.seeks, []);
+  });
+}
+
+test("desktop Intro cancels an unfinished request on close and ignores the late timeline", async t => {
+  const pending = later();
+  const ui = await nativeIntroFixture(t, { pending });
+  await ui.progress(34000);
+  assert.equal(ui.shown(), false);
+  assert.equal(ui.requests.length, 1);
+  await native.closeNative();
+  assert.equal(ui.requests[0].init.signal.aborted, true);
+  pending.release();
+  await flush();
+  assert.equal(ui.shown(), false);
+  assert.deepEqual(ui.seeks, []);
+});
+
+for (const [reason, options, calls] of [
+  ["legacy position", { supported: false }, 0], ["consent", { permission: false }, 0], ["children", { kids: true }, 0],
+  ["other edition", { duration: 1803000 }, 1], ["overlap", { segments: [intro, { type: "recap", start_ms: 0, end_ms: 35000 }] }, 1],
+  ["protected story", { segments: [intro, { type: "post_credit", start_ms: 29000, end_ms: 40000 }] }, 1],
+]) test("desktop Intro withholds the action for " + reason, async t => {
+  const ui = await nativeIntroFixture(t, options);
+  await ui.progress(42000);
+  assert.equal(ui.requests.length, calls);
+  assert.equal(ui.shown(), false);
+  document.body.dispatchEvent(keydown("s"));
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+});
+
+test("desktop Intro moves on verified boundaries between progress reports without taking focus back at the real start", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = await nativeIntroFixture(t, { positionMs: 20500, offset: -9 });
+  assert.equal(ui.shown(), false);
+  ui.state.positionMs = 21000;
+  t.mock.timers.tick(500);
+  await flush();
+  assert.equal(ui.shown(), true);
+  ui.find("pause").focus();
+  ui.find("pause").dispatchEvent(keydown("ArrowUp"));
+  assert.equal(document.activeElement, ui.button());
+  ui.state.positionMs = 30000;
+  t.mock.timers.tick(9000);
+  await flush();
+  assert.equal(document.activeElement, ui.button());
+  ui.state.positionMs = 59500;
+  t.mock.timers.tick(29500);
+  await flush();
+  assert.equal(ui.shown(), false);
+  assert.equal(document.activeElement, ui.find("pause"));
+  assert.deepEqual(ui.seeks, []);
+});
+
+test("desktop Intro does not poll a stalled boundary or unrelated storage changes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = await nativeIntroFixture(t, { positionMs: 29900 });
+  const count = ui.measurements.length;
+  for (let i = 0; i < 10; i++) {
+    t.mock.timers.tick(100);
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: "irrelevant" }));
+    await flush();
+  }
+  assert.equal(ui.measurements.length, count + 1);
+  assert.equal(ui.shown(), false);
+  await ui.progress(30200);
+  assert.equal(ui.shown(), true);
+});
+
+test("desktop Intro discards an older press when newer file progress passes its end", async t => {
+  const ui = await nativeIntroFixture(t);
+  const read = ui.state.read = later();
+  ui.button().click();
+  await flush();
+  await ui.progress(62000);
+  read.release({ positionMs: 32000, durationMs: 1800000, paused: false });
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+  assert.equal(ui.shown(), false);
+});
+
+test("desktop Intro fails closed on a lost position and reports a rejected seek without inventing progress", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = await nativeIntroFixture(t);
+  const read = ui.state.read = later();
+  ui.button().click();
+  await flush();
+  t.mock.timers.tick(501);
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+  assert.equal(ui.shown(), false);
+  const status = () => ui.f.player.querySelector(".native-intro [role=status]").textContent;
+  assert.match(status(), /unavailable/i);
+  delete ui.state.read;
+  read.release({ ...ui.state });
+  await ui.progress(31400);
+  assert.equal(status(), "");
+  ui.state.reject = true;
+  ui.button().click();
+  await flush();
+  assert.match(status(), /could not skip/i);
+  assert.equal(ui.state.positionMs, 31400);
+  assert.deepEqual(ui.f.recorded, ["tt0001234:1:1"]);
+  assert.equal(ui.shown(), true);
+});
+
+test("desktop Intro cancels the menu action when its menu is closed while checking", async t => {
+  const ui = await nativeIntroFixture(t);
+  ui.f.player.querySelector("[data-player-more]").click();
+  await flush();
+  const choice = id => ui.f.player.querySelector('[data-title-skip="' + id + '"]');
+  choice("open").click();
+  const read = ui.state.read = later();
+  choice("now").click();
+  await flush();
+  native.dismissNativeBrowser();
+  read.release({ positionMs: 32000, durationMs: 1800000, paused: false });
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+});
+
+test("desktop Intro keeps focus on transport when consent is withdrawn", async t => {
+  const ui = await nativeIntroFixture(t);
+  ui.button().focus();
+  ui.updateSettings({ onlineSkipSuggestions: false });
+  assert.equal(document.activeElement, ui.find("pause"));
+});
+
+test("desktop Intro withholds a relative seek that would land at a protected scene", async t => {
+  const ui = await nativeIntroFixture(t, { segments: [intro, { type: "post_credit", start_ms: 45150, end_ms: 57000 }] });
+  assert.equal(ui.shown(), false);
+  document.body.dispatchEvent(keydown("s"));
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+});
+
+test("desktop Intro never transfers a pointer press between different admitted cues", async t => {
+  const ui = await nativeIntroFixture(t, { segments: [intro, { ...intro, start_ms: 180000, end_ms: 210000 }] });
+  const button = ui.button();
+  button.dispatchEvent(new FakeEvent("pointerdown", { isPrimary: true, button: 0 }));
+  await ui.progress(185000);
+  button.dispatchEvent(new FakeEvent("click", { detail: 1 }));
+  await flush();
+  assert.deepEqual(ui.seeks, []);
+  button.dispatchEvent(new FakeEvent("pointerdown", { isPrimary: true, button: 0 }));
+  button.dispatchEvent(new FakeEvent("click", { detail: 1 }));
+  await flush();
+  assert.deepEqual(ui.seeks, [25]);
+});
+
+test("desktop Intro accepts an exact checked film and uses the title menu without an automatic seek", async t => {
+  const ui = await nativeIntroFixture(t, { movie: true, offset: 5 });
+  assert.equal(ui.requests[0].url, "https://skip.vortx.tv/skip?key=imdb%3Att0001234");
+  assert.equal(ui.shown(), false);
+  await ui.progress(35000);
+  assert.equal(ui.shown(), true);
+  ui.f.player.querySelector("[data-player-more]").click();
+  await flush();
+  const choice = id => ui.f.player.querySelector('[data-title-skip="' + id + '"]');
+  choice("open").click();
+  assert.deepEqual(ui.seeks, []);
+  choice("now").click();
+  await flush();
+  assert.deepEqual(ui.seeks, [25]);
+});
+
+test("desktop Intro drops a pending boundary sample when a later report is beyond the last cue", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = await nativeIntroFixture(t, { positionMs: 29500 });
+  const read = ui.state.read = later();
+  t.mock.timers.tick(500);
+  await flush();
+  await ui.progress(61500);
+  read.release({ positionMs: 30000, durationMs: 1800000, paused: false });
+  await flush();
+  assert.equal(ui.shown(), false);
+});
+
+async function nativeIntroMenu(ui) {
+  ui.f.player.querySelector("[data-player-more]").click();
+  await flush();
+  const open = ui.f.player.querySelector('[data-title-skip="open"]');
+  open.click();
+  const now = ui.f.player.querySelector('[data-title-skip="now"]');
+  assert.equal(now.hidden, false);
+  assert.equal(now.textContent, "Skip Intro now");
+  return { now, open };
+}
+
+test("desktop Intro menu keeps a pointer on its original cue and opening", async t => {
+  const ui = await nativeIntroFixture(t, { segments: [intro, { ...intro, start_ms: 180000, end_ms: 210000 }] });
+  const { now, open } = await nativeIntroMenu(ui);
+  const down = () => now.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+  const release = async () => {
+    now.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
+    await flush();
+  };
+  down();
+  await ui.progress(185000);
+  await release();
+  assert.deepEqual(ui.seeks, []);
+  down();
+  await ui.progress(31000);
+  await ui.progress(186000);
+  await release();
+  assert.deepEqual(ui.seeks, []);
+  down();
+  native.dismissNativeBrowser();
+  open.click();
+  await release();
+  assert.deepEqual(ui.seeks, []);
+  down();
+  now.dispatchEvent(new FakeEvent("pointercancel", { bubbles: true }));
+  await release();
+  assert.deepEqual(ui.seeks, []);
+  down();
+  await ui.progress(187000);
+  await release();
+  assert.deepEqual(ui.seeks, [23]);
+});
+
+for (const activation of ["keyboard", "assistive"]) {
+  test("desktop Intro menu Back retires a pending " + activation + " action across reopening", async t => {
+    const ui = await nativeIntroFixture(t);
+    const { now, open } = await nativeIntroMenu(ui);
+    const activate = () => {
+      now.focus();
+      if (activation === "keyboard") now.dispatchEvent(keydown("Enter"));
+      else now.click();
+    };
+    const prior = ui.measurements.length;
+    const stale = ui.state.read = later();
+    activate();
+    await flush();
+    assert.equal(ui.measurements.length, prior + 1);
+    assert.ok(native.dismissNativeBrowser());
+    assert.equal(document.activeElement, open);
+    open.click();
+    stale.release({ positionMs: 32400, durationMs: 1800000, paused: false });
+    await flush();
+    assert.deepEqual(ui.seeks, []);
+    delete ui.state.read;
+    ui.state.positionMs = 35000;
+    activate();
+    await flush();
+    assert.deepEqual(ui.seeks, [25]);
+  });
+}
+
+test("desktop Intro menu lets a new opening act before the old position check resolves", async t => {
+  const ui = await nativeIntroFixture(t);
+  const { now, open } = await nativeIntroMenu(ui);
+  const stale = ui.state.read = later();
+  now.click();
+  await flush();
+  open.click();
+  open.click();
+  delete ui.state.read;
+  ui.state.positionMs = 37000;
+  now.click();
+  await flush();
+  assert.deepEqual(ui.seeks, [23]);
+  stale.release({ positionMs: 31000, durationMs: 1800000, paused: false });
+  await flush();
+  assert.deepEqual(ui.seeks, [23]);
 });

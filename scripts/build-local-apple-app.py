@@ -242,7 +242,7 @@ def local_manifest(folder, artifacts):
     manifest = folder / "Package.swift"
     text = manifest.read_text()
     if folder.name == "AetherEngine":
-        # The reviewed six-pin graph uses the default empty trait set. Keep optional TrueHD off.
+        # The local project selects its reviewed traits explicitly. Keep optional TrueHD off.
         require(".default(enabledTraits: [])" in text)
         text, count = re.subn(r'(?m)^ +(?:\.package\(url: "[^"]+/LibTrueHD"|\.product\(name: "TrueHD", package: "LibTrueHD", condition: .+TrueHDObjectAudio).*$', "", text)
         require(count == 2)
@@ -327,12 +327,15 @@ def make_spec(spec, work, kit, mpvkit, revision, pins):
     for name in constraints:
         pin = pins[name.lower()]
         require(spec["packages"][name] == {"url": pin["location"], "exactVersion": pin["state"]["version"]})
+    aether_traits = spec["packages"]["AetherEngine"].get("traits")
+    require(aether_traits == ["DolbyVisionFelCurves", "DolbyVisionStillReshaping", "DTSXObjectAudio"])
     spec["name"] = PROJECT
     spec["options"]["createIntermediateGroups"] = False
     spec["packages"] = {
         key: {"path": os.path.relpath(mpvkit.parent / folder, work)}
         for key, (folder, _) in PACKAGES.items()
     }
+    spec["packages"]["AetherEngine"]["traits"] = aether_traits
     spec["targets"] = {name: spec["targets"][name] for name in (*TARGETS, *EXTRAS)}
     spec["schemes"] = {name: {"build": {"targets": {name: ["run"]}},
                               "run": {"config": "Debug"}} for name in TARGETS}

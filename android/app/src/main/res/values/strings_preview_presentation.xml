@@ -1,0 +1,27 @@
+<resources>
+    <string name="preview_delay">Preview delay</string>
+    <string name="preview_delay_auto">Auto (3 s)</string>
+    <string name="preview_delay_seconds">%1$d s</string>
+    <string name="preview_framing">Preview framing</string>
+    <string name="preview_fit">Fit</string>
+    <string name="preview_fill">Fill</string>
+    <string name="preview_zoom">Zoom</string>
+    <string name="preview_focal">Keep in view when cropping</string>
+    <string name="preview_center">Center</string>
+    <string name="preview_top">Top</string>
+    <string name="preview_bottom">Bottom</string>
+    <string name="preview_left">Left</string>
+    <string name="preview_right">Right</string>
+    <string name="preview_expand">Expand preview</string>
+    <string name="preview_collapse">Return to browsing</string>
+    <string name="preview_expand_tv">Play to expand</string>
+    <string name="preview_sound_detail">Allow sound after five seconds of inactivity while a preview is playing.</string>
+    <string name="browse_effects">Browsing effects</string>
+    <string name="browse_lightweight">Lightweight browsing</string>
+    <string name="browse_lightweight_detail">Use smaller images, solid panels and less movement on this device. Load new artwork when scrolling stops.</string>
+    <string name="browse_ambient">Ambient effects</string>
+    <string name="browse_ambient_system">Off on battery</string>
+    <string name="browse_ambient_always">Always</string>
+    <string name="browse_ambient_off">Off</string>
+    <string name="browse_ambient_detail">Controls background motion. Lightweight browsing and reduced motion keep backgrounds still. Trailer autoplay has its own settings.</string>
+</resources>

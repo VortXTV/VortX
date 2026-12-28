@@ -31,6 +31,11 @@ val copyChangelogAsset = tasks.register<Copy>("copyChangelogAsset") {
     from(rootProject.file("../CHANGELOG.md"))
     into(generatedChangelogAssets)
 }
+val generatedFilmGuides = layout.buildDirectory.dir("generated/filmGuideAssets")
+val syncFilmGuides = tasks.register<Sync>("syncFilmGuides") {
+    from(rootProject.file("../webapp/src/lib/filmOrders.json"))
+    into(generatedFilmGuides)
+}
 
 // Ship the Apple CommonJS libraries once per APK, outside the ABI-specific native libraries.
 // Android owns its host wrapper and QuickJS notice. Do not package the Apple preamble.
@@ -168,7 +173,7 @@ android {
         minSdk = 26          // Android 8.0; covers phones and Android TV (Fire TV / Google TV)
         targetSdk = 36
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 307
+        versionCode = 313
         versionName = "0.5.8"
 
         // External sync credentials -> BuildConfig (read by com.vortx.android.integrations.TraktAuth /
@@ -270,12 +275,14 @@ android {
 
     sourceSets.named("main") {
         assets.directories.add(generatedChangelogAssets.get().asFile.path)
+        assets.directories.add(generatedFilmGuides.get().asFile.path)
         assets.directories.add(generatedProviderAssets.get().asFile.path)
     }
 }
 
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
     dependsOn(copyChangelogAsset)
+    dependsOn(syncFilmGuides)
     dependsOn(syncProviderAssets)
 }
 

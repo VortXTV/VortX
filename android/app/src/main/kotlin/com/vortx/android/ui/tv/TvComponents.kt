@@ -56,12 +56,23 @@ import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
+import com.vortx.android.ui.components.canOfferCardTrailer
 import com.vortx.android.ui.components.ArtworkOverFallback
 import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.preferredArtworkCandidates
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.home.HOME_RECENT_ID
+import com.vortx.android.model.Catalog
+import com.vortx.android.ui.components.MoviePlayBadge
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.HomeHistoryArt
+import com.vortx.android.ui.components.LocalHomeReleaseDay
+import com.vortx.android.ui.components.LocalHomeWatch
+import com.vortx.android.home.isRecommendationRow
+import com.vortx.android.ui.components.LocalHomeRecommendations
+import com.vortx.android.ui.components.RecommendationAction
+import com.vortx.android.ui.components.canOpen
 import com.vortx.android.model.StreamSource
 import com.vortx.android.metadata.PosterArtwork
 import com.vortx.android.ui.components.PosterArt
@@ -69,6 +80,7 @@ import com.vortx.android.ui.components.SavedPosterBadge
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.TraktWatchedBadge
 import com.vortx.android.ui.components.PosterQuickActionMenu
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.ui.search.SearchResultSection
 import com.vortx.android.ui.search.searchResultItemKey
@@ -109,14 +121,23 @@ fun TvPosterCard(
     onDetails: (() -> Unit)? = null,
     onRemoveFromContinueWatching: (() -> Unit)? = null,
     showTraktHistory: Boolean = false,
+    homeCatalog: Catalog? = null,
+    rowLandscape: Boolean? = null,
+    onNotInterested: (() -> Unit)? = null,
 ) {
+    val watch = LocalHomeWatch.current
+    val releaseDay = LocalHomeReleaseDay.current
+    val edits = LocalHomeRecommendations.current?.takeIf { homeCatalog?.isRecommendationRow() == true }
     val colors = VortXTheme.colors
-    val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
+    val profileStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
+    val posterStyle = if (rowLandscape == null) profileStyle else profileStyle.copy(landscape = rowLandscape)
     val layout = TvPosterLayoutPolicy.layout(posterStyle)
     val cardShape = if (layout.cornerRadius == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerRadius)
     val appContext = LocalContext.current.applicationContext
     var focused by remember { mutableStateOf(false) }
-    var menuOpen by remember { mutableStateOf(false) }
+    val edition = com.vortx.android.ui.search.searchEditionLine(item)
+    val cardMenu = if (menu == PosterCardMenu.NONE && canOfferCardTrailer(item)) PosterCardMenu.TRAILER_ONLY else menu
+    var menuOpen by remember(item, releaseDay) { mutableStateOf(false) }
     Column(
         modifier = modifier.then(
             when {
@@ -126,10 +147,10 @@ fun TvPosterCard(
             },
         ),
     ) {
-        if (menu != PosterCardMenu.NONE) {
+        if (cardMenu != PosterCardMenu.NONE) {
             PosterQuickActionMenu(
                 item = item,
-                menu = menu,
+                menu = cardMenu,
                 expanded = menuOpen,
                 onDismiss = { menuOpen = false },
                 onDetails = onDetails,
@@ -138,12 +159,12 @@ fun TvPosterCard(
             )
         }
         Surface(
-            onClick = onClick,
-            onLongClick = if (menu != PosterCardMenu.NONE) ({ menuOpen = true }) else null,
+            onClick = { if (watch.canOpen(homeCatalog) && releaseDay?.accepts(item) != false && edits?.current() != false) onClick() },
+            onLongClick = if (cardMenu != PosterCardMenu.NONE) ({ menuOpen = true }) else null,
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(layout.aspectRatio)
-                .semantics { contentDescription = item.name }
+                .semantics { contentDescription = if (edition == null) item.name.displayLabel() else "${item.name.displayLabel()}, $edition" }
                 .onFocusChanged {
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
@@ -165,9 +186,10 @@ fun TvPosterCard(
                 ),
             ),
         ) {
-            TvPosterArt(item = item, landscape = posterStyle.landscape)
+            if (releaseDay != null || homeCatalog?.id == HOME_RECENT_ID) HomeHistoryArt(item)
+            else TvPosterArt(item = item, landscape = posterStyle.landscape)
             if (showTraktHistory) TraktWatchedBadge(item)
-            if (item.watched) {
+            if (item.watched || homeCatalog != null && watch?.board?.dimmed(releaseDay?.source(item) ?: homeCatalog, item) == true) {
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
                 Icon(
                     imageVector = VortXIcons.checkmarkCircle,
@@ -181,6 +203,7 @@ fun TvPosterCard(
             }
             // Continue Watching items carry a watched fraction; draw the accent progress track under the
             // art the same way the phone [com.vortx.android.ui.components.PosterCard] does.
+            MoviePlayBadge(item)
             val progress = item.progress
             if (progress != null && progress in 0f..1f) {
                 Box(
@@ -201,7 +224,7 @@ fun TvPosterCard(
         }
         if (layout.showLabels) {
             Text(
-                text = item.name,
+                text = item.name.displayLabel(),
                 style = VortXTheme.type.cardTitle.copy(
                     color = if (focused) colors.textPrimary else colors.textPrimary.copy(alpha = 0.85f),
                 ),
@@ -209,7 +232,8 @@ fun TvPosterCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 8.dp),
             )
-            val subtitle = item.caption ?: listOfNotNull(item.year, item.type.label).joinToString(" · ")
+            val subtitle = edition ?: (item.caption ?: listOfNotNull(item.year, item.type.label)
+                .joinToString(" · ")).displayLabel()
             if (subtitle.isNotBlank()) {
                 Text(
                     text = subtitle,
@@ -219,6 +243,8 @@ fun TvPosterCard(
                 )
             }
         }
+        if (onNotInterested != null) RecommendationAction(item, onNotInterested)
+        else if (edits != null) RecommendationAction(item, { edits.hide(item) }, onFocused = onFocused)
     }
 }
 
@@ -259,14 +285,14 @@ fun TvSourceRow(
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
             Text(
-                text = source.title,
+                text = source.title.displayLabel(),
                 style = VortXTheme.type.body.copy(color = colors.textPrimary),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             val meta = listOfNotNull(
-                source.quality,
-                source.addon,
+                source.quality?.displayLabel(),
+                source.addon.displayLabel(),
                 if (source.isTorrent) "TORRENT" else null,
             ).joinToString(" · ")
             if (meta.isNotBlank()) {
@@ -280,7 +306,7 @@ fun TvSourceRow(
             }
             source.description?.takeIf { it.isNotBlank() }?.let {
                 Text(
-                    text = it,
+                    text = it.displayLabel(),
                     style = VortXTheme.type.label.copy(color = colors.artworkDetail),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -343,12 +369,13 @@ fun TvPlayButton(
 /// bar. The caller layers scrims + content over it.
 @Composable
 fun TvBackdrop(url: String?, seed: String, modifier: Modifier = Modifier, fallbackUrls: List<String?> = emptyList()) {
+    val effects = com.vortx.android.ui.prefs.currentVisualEffects()
     FallbackArtwork(
         urls = listOf(url) + fallbackUrls,
         contentDescription = null,
         modifier = modifier.background(backdropBrush(seed, VortXTheme.colors)),
-        // Settings > Effects and performance > Artwork HD: decode at most 1080p even on a 4K TV.
-        maxDecodePx = if (com.vortx.android.ui.prefs.currentVisualEffects().hdArtworkOnly) HD_LONG_EDGE_PX else null,
+        // Use the measured browsing limit when smaller than the ordinary HD cap.
+        maxDecodePx = if (effects.hdArtworkOnly && effects.artworkLimitPx == null) HD_LONG_EDGE_PX else null,
     )
 }
 
@@ -445,7 +472,7 @@ fun TvFilterChip(
             focusedContentColor = ink,
             disabledContainerColor = fill,
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = if (VortXTheme.reducedMotion) 1f else 1.05f),
         border = ClickableSurfaceDefaults.border(
             border = Border(BorderStroke(1.dp, if (selected) colors.accentBright else Color.White.copy(alpha = 0.18f)),
                 shape = VortXShapes.pill),
@@ -558,7 +585,7 @@ internal fun androidx.compose.foundation.layout.BoxScope.TvPosterArt(item: MetaI
     )
     ArtworkOverFallback(
         preferred = backdrops,
-        contentDescription = item.name,
+        contentDescription = item.name.displayLabel(),
         fallback = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating) },
         preferredOverlay = {
             SavedPosterBadge(item.type.id, item.id)

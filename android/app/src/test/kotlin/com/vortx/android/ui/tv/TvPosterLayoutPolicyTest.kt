@@ -39,14 +39,12 @@ class TvPosterLayoutPolicyTest {
 
     @Test
     fun `Upcoming grid uses the live poster layout width`() {
-        val source = listOf(
-            File("src/main/kotlin/com/vortx/android/ui/tv/TvUpcomingScreen.kt"),
-            File("app/src/main/kotlin/com/vortx/android/ui/tv/TvUpcomingScreen.kt"),
-            File("android/app/src/main/kotlin/com/vortx/android/ui/tv/TvUpcomingScreen.kt"),
-        ).firstOrNull(File::isFile)?.readText() ?: error("Could not locate TvUpcomingScreen.kt")
-
+        val source = sourceFile("UpcomingCalendar.kt")
         assertTrue(source.contains("val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()"))
-        assertTrue(source.contains("columns = GridCells.Adaptive(minSize = layout.width)"))
+        assertTrue(source.contains("TvPosterLayoutPolicy.layout(posterStyle, configuration.screenWidthDp.toFloat())"))
+        assertTrue(source.contains("(layout.width + 190.dp).coerceAtLeast(310.dp)"))
+        assertTrue(source.contains("width * configuration.fontScale.coerceAtLeast(1f)"))
+        assertTrue(source.contains("columns = GridCells.Adaptive(cells)"))
     }
 
     @Test
@@ -99,7 +97,7 @@ class TvPosterLayoutPolicyTest {
 
         assertTrue(rail.contains("BoxWithConstraints(modifier = Modifier.fillMaxWidth())"))
         assertTrue(rail.contains("surface = PosterViewportGeometryPolicy.Surface.TOUCH"))
-        assertTrue(rail.contains("landscape = posterStyle.landscape || cardKind == PosterViewportGeometryPolicy.CardKind.CONTINUE_WATCHING"))
+        assertTrue(rail.contains("landscape = (rowLandscape ?: posterStyle.landscape) || cardKind == PosterViewportGeometryPolicy.CardKind.CONTINUE_WATCHING"))
         assertTrue(rail.contains("horizontalArrangement = Arrangement.spacedBy(geometry.cardGap.dp)"))
         assertTrue(rail.contains("modifier = Modifier.width(geometry.cardWidth.dp)"))
         assertFalse(rail.contains("padding(end = VortXTheme.spacing.sm)"))

@@ -199,14 +199,16 @@ test("Playback shows the auto-skip choices with the saved one selected, and a pr
     viewPart("const SKIP_STEPS", "const MAX_QUALITY_OPTS"),
     viewPart("function group(", "function row("),
     viewPart("function row(", "function profilesSection("),
+    "const previewSettings = null;",
+    viewPart("function previewTuning(", "function previewRow("),
     viewPart("function playbackSection(", "function notificationsSection("),
     viewPart("function segmented(", "function toggle("),
     viewPart("function toggle(", "/** A -/+ stepper"),
   ].join("\n").replace(/^export /gm, ""), { mode: "strip" });
   const copy = { SETTING_TIME_LABEL: "Time", SETTING_TIME_LABEL_DESCRIPTION: "", MODE_TOTAL: "Total", MODE_REMAINING: "Left",
     MODE_ENDS_AT: "Ends", SETTING_CLOCK: "Clock", SETTING_CLOCK_DESCRIPTION: "", SETTING_HOLD_SPEED: "Hold", SETTING_HOLD_SPEED_DESCRIPTION: "" };
-  const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES", "STILL_WATCHING_EPISODE_CHOICES",
-    source + ";return playbackSection;")(escapeHtml, copy, [2], () => ({ text: "2x" }), auto.AUTO_SKIP_CHOICES, STILL_WATCHING_EPISODE_CHOICES);
+  const playbackSection = Function("activeProfile", "previewRow", "escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES", "STILL_WATCHING_EPISODE_CHOICES",
+    source + ";return playbackSection;")(() => ({}), () => "", escapeHtml, copy, [2], () => ({ text: "2x" }), auto.AUTO_SKIP_CHOICES, STILL_WATCHING_EPISODE_CHOICES);
   const markup = playbackSection(false, 10, 0, true, { ...settings.getSettings(), autoSkipDelaySeconds: 15 });
   assert.match(markup, /<span>Auto-skip intro, recap &amp; credits<\/span>/);
   for (const [value, label] of [[0, "Off"], [5, "5s"], [10, "10s"], [15, "15s"], [30, "30s"]]) {
@@ -220,4 +222,14 @@ test("Playback shows the auto-skip choices with the saved one selected, and a pr
   assert.deepEqual(click({ dataset: { action: "set-auto-skip", delay: "30" } }), { autoSkipDelaySeconds: 30 });
   assert.deepEqual(click({ dataset: { action: "set-auto-skip", delay: "0" } }), { autoSkipDelaySeconds: 0 });
   assert.deepEqual(click({ dataset: { action: "set-auto-skip", delay: "junk" } }), { autoSkipDelaySeconds: 5 });
+});
+
+test("cancelling a cue also covers the equivalent replacement cut, without suppressing a different chapter", () => {
+  const cancelled = auto.cancelAutoSkip(run(auto.autoSkipState(), steps(30, 31)).state, intro);
+  const aligned = { kind: "intro", start: 31, end: 92 };
+  const disjoint = { kind: "intro", start: 120, end: 160 };
+  assert.equal(auto.isAutoSkipSuppressed(cancelled, aligned), true);
+  assert.equal(run(cancelled, steps(35, 42), { segment: aligned }).decision.kind, "idle");
+  assert.equal(run(cancelled, steps(120, 125), { segment: disjoint }).decision.kind, "skip");
+  assert.equal(run(cancelled, steps(31, 36), { segment: aligned, media: "ep2" }).decision.kind, "skip");
 });

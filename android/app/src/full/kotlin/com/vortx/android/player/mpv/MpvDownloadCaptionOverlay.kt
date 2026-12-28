@@ -15,12 +15,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.SubtitleView
+import com.vortx.android.player.SceneWords
 import com.vortx.android.player.SubtitleStyle
+import com.vortx.android.player.maskSceneCues
 import com.vortx.android.player.asMedia3Style
 import com.vortx.android.player.placement
+import com.vortx.android.player.readingText
+import com.vortx.android.player.rememberCaptionFace
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
 import com.vortx.android.player.subtitles.SubtitleReferencePresentation
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 
@@ -29,11 +35,17 @@ import kotlinx.coroutines.isActive
 @OptIn(UnstableApi::class)
 internal class MpvDownloadCaptionOverlay {
     private class Layer(val text: SubtitleCuePresentation, val retained: () -> Boolean,
-                        val sample: () -> MpvDownloadCaptionClock.Frame?)
+                        val sample: () -> MpvDownloadCaptionClock.Frame?) {
+        @Volatile var drawn: List<Cue> = emptyList()
+    }
+
+    fun readingText(): String? = layer.value?.takeIf { it.retained() }?.drawn?.readingText()
+
     private val layer = MutableStateFlow<Layer?>(null)
     private val style = MutableStateFlow<SubtitleStyle?>(null)
     private val controls = MutableStateFlow(0)
     val active: Boolean get() = layer.value != null
+    val sceneMask = MutableStateFlow<SceneWords?>(null)
 
     fun clear() { layer.value = null }
     fun restyle(value: SubtitleStyle) { style.value = value }
@@ -43,11 +55,19 @@ internal class MpvDownloadCaptionOverlay {
     }
 
     @Composable
-    fun Surface(modifier: Modifier) {
+    fun Surface(modifier: Modifier, fit: Boolean, videoSize: () -> Pair<Int, Int>?) {
         val current = layer.collectAsState().value ?: return
         val context = LocalContext.current
         val look = style.collectAsState().value ?: remember(current) { SubtitleStyle.current(context) }
-        val appearance = remember(look) { look.asMedia3Style() }
+        val face = rememberCaptionFace(look)
+        val appearance = remember(look, face) { look.asMedia3Style(face) }
+        var aspect by remember(current) { mutableStateOf(0f) }
+        LaunchedEffect(current, fit) {
+            if (fit) {
+                val picture = withContext(Dispatchers.IO) { videoSize() }
+                if (picture != null && current.retained()) aspect = picture.first.toFloat() / picture.second
+            }
+        }
         val transport by controls.collectAsState()
         var size by remember { mutableStateOf(IntSize.Zero) }
         var cues by remember(current) { mutableStateOf(emptyList<Cue>()) }
@@ -57,6 +77,7 @@ internal class MpvDownloadCaptionOverlay {
                 val frame = current.sample()
                 if (frame == null) {
                     // Seeking can briefly remove time-pos. Hide the previous line until a fresh sample.
+                    current.drawn = emptyList()
                     cues = emptyList()
                     clock.reset()
                     if (!current.retained()) {
@@ -65,21 +86,26 @@ internal class MpvDownloadCaptionOverlay {
                     }
                 } else {
                     val update = clock.sample(current.text, frame.positionMs, frame.delayMs)
-                    if (update.changed && layer.value === current) cues = update.cues
+                    if (update.changed && layer.value === current) {
+                        current.drawn = update.cues
+                        cues = update.cues
+                    }
                 }
                 delay(50)
             }
         }
+        val mask by sceneMask.collectAsState()
+        val shown = remember(cues, mask) { maskSceneCues(cues, mask) }
         AndroidView(
             factory = { SubtitleView(it).apply { isFocusable = false } },
             modifier = modifier.onSizeChanged { size = it },
             update = { view ->
-                val position = look.placement(size.width, size.height, size.height, 0f, false,
+                val position = look.placement(size.width, size.height, size.height, aspect, fit,
                     if (cues.size == 1) transport else 0)
                 view.setStyle(appearance)
                 view.setFractionalTextSize(position.textFraction)
                 view.setBottomPaddingFraction(position.bottomPadding)
-                view.setCues(if (layer.value === current) cues else emptyList())
+                view.setCues(if (layer.value === current && sceneMask.value === mask) shown else emptyList())
             },
         )
     }

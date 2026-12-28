@@ -125,6 +125,7 @@ object SettingsBackup {
         // Remember filters belongs to this device (Apple twin lists the same). The pinned engine's website parser
         // also rejects unknown synced keys. The chips it keeps are per profile, in DEVICE_LOCAL_KEY_PREFIXES.
         "vortx.streams.rememberQuickFilters",
+        "vortx.streams.showSourceExplanations",
         // Settings > Game controller (ControllerActionTable.SETTING_KEY): chosen for the controller paired with THIS
         // device, and the pinned engine's website parser rejects unknown synced keys (Apple twin lists the same).
         "vortx.input.controllerEnabled",
@@ -167,7 +168,8 @@ object SettingsBackup {
     private val SECRET_KEY_PREFIXES = listOf("kcfallback.")
 
     // Source badge preferences can travel in a local file only. Never add them to native global events.
-    private val badgeNamespaces = listOf("vortx.streams.badgeStyle", "vortx.streams.badgeStyleChooserSeen", "vortx.streams.badgeTints")
+    private val badgeNamespaces = listOf("vortx.streams.badgeStyle", "vortx.streams.badgeStyleChooserSeen",
+        "vortx.streams.badgeTints", "vortx.streams.badgePack")
     private fun isBadgeKey(key: String): Boolean = badgeNamespaces.any { key == it || key.startsWith("$it.") }
     private val badgeFileKey = Regex("""vortx\.streams\.badge(?:Style|StyleChooserSeen|Tints)\.[0-9a-f]{64}""")
 

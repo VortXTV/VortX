@@ -2,6 +2,8 @@ package com.vortx.android.ui.components
 
 import com.vortx.android.ui.badges.LocalBadgeArt
 import com.vortx.android.ui.badges.SourceBadge
+import com.vortx.android.ui.badges.PresentedSourceBadge
+import com.vortx.android.ui.badges.arranged
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +32,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXShapes
@@ -89,17 +92,25 @@ fun SourceRow(
     /// What this device remembers about a usenet release ("Unavailable" or "Played fine"), null for none.
     release: String? = null,
     route: String? = null,
+    explanation: String = "",
 ) {
     val colors = VortXTheme.colors
     val art = LocalBadgeArt.current
+    val arranged = art?.arranged(quality, pills, facts)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .vortxGlass(VortXShapes.card, fill = colors.artworkFill(VortXGlass.sourceFillAlpha),
                 highlight = 0.28f, shadow = VortXGlass.Shadow.card)
             .semantics {
-                contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description), spokenFacts)
-                stateDescription = sourceRowStateDescription(enabled, cached, pinned, release) + route?.let { ", " + it }.orEmpty()
+                if (arranged == null) {
+                    contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description), spokenFacts)
+                } else {
+                    contentDescription = sourceRowSpokenLabel(addon, sourceAuthoredText(title, description),
+                        arranged.joinToString(", ") { it.spoken })
+                }
+                stateDescription = sourceRowStateDescription(enabled, cached, pinned, release) +
+                    route?.let { ", " + it }.orEmpty() + explanation.takeIf(String::isNotBlank)?.let { ", " + it }.orEmpty()
             }
             .then(
                 if (onLongClick != null) {
@@ -125,27 +136,30 @@ fun SourceRow(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (pinned) Badge("Pinned")
-                if (art == null) quality?.let { Badge(it, style = BadgeStyle.Quality) }
-                else quality?.let { SourceBadge(art, "quality", it, spokenByRow = spokenFacts != null) }
+                if (arranged == null) {
+                    if (art == null) quality?.let { Badge(it, style = BadgeStyle.Quality) }
+                    else quality?.let { SourceBadge(art, "quality", it, spokenByRow = spokenFacts != null) }
+                }
                 Badge(addon)
                 if (isTorrent) Badge("Torrent")
                 route?.let { Badge(it) }
                 // DET-8: the instant-from-cache badge, cream on the accent tint so it reads as the decisive signal.
                 if (cached) {
-                    if (art == null) Badge("⚡ Cached", style = BadgeStyle.Status)
+                    if (art == null || art.prefs.style == "classic") Badge("⚡ Cached", style = BadgeStyle.Status)
                     else SourceBadge(art, "cached", "showsCached", spokenByRow = enabled)
                 }
                 release?.let { Badge(it) }
                 if (art == null) pills.forEach { Badge(it) }
+                else if (arranged != null) arranged.forEach { PresentedSourceBadge(art, it, spokenByRow = spokenFacts != null) }
                 else pills.forEach { pill -> SourceBadge(art, "pill", pill, spokenByRow = spokenFacts != null) { Badge(pill) } }
             }
             if (facts.isNotEmpty()) {
                 if (art == null) {
                     Text(
-                        text = facts.joinToString(" · "),
+                        text = facts.joinToString(" · ") { it.displayLabel() },
                         style = VortXTheme.type.label.copy(color = if (enabled) colors.textPrimary else colors.artworkDetail),
                     )
-                } else {
+                } else if (arranged == null) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -153,6 +167,10 @@ fun SourceRow(
                         facts.forEach { SourceBadge(art, "fact", it, spokenByRow = spokenFacts != null) }
                     }
                 }
+            }
+            if (explanation.isNotBlank()) {
+                Text(explanation, style = VortXTheme.type.label.copy(color = colors.textPrimary),
+                    modifier = Modifier.clearAndSetSemantics {})
             }
             if (!compact) {
                 Text(

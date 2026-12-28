@@ -43,6 +43,12 @@ final class DeliveryLog: @unchecked Sendable {
     }
 }
 
+@MainActor final class ApplePlaybackLifecycle {
+    static let shared = ApplePlaybackLifecycle()
+    weak var owner: SelectorEntries?
+    func manages(_ player: SelectorEntries) -> Bool { player === owner }
+}
+
 /// Stands in for AVPlayerEngineController and MPVMetalViewController: main-actor isolated, with the handlers
 /// their entries hand off to.
 @MainActor final class SelectorEntries: NSObject {
@@ -84,6 +90,7 @@ private enum SelectorObserverDeliveryTests {
 
     static func main() async {
         let entries = SelectorEntries()
+        ApplePlaybackLifecycle.shared.owner = entries
         for name in ["didPlayToEnd", "failedToEnd", "mediaSelectionDidChange", "audioRouteChanged"] {
             let note = entries.observe(name)
             let object = PostedObject()

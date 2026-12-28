@@ -1,6 +1,8 @@
 package com.vortx.android.iptv
 
 import androidx.compose.foundation.layout.Arrangement
+import com.vortx.android.ui.components.LiveSettingsGate
+import com.vortx.android.ui.components.LiveSettingsProtection
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,6 +30,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
 import com.vortx.android.data.AddonViewer
+import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.data.addonViewers
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -41,6 +44,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.components.GuideSettingsEntry
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
@@ -54,6 +58,12 @@ import kotlinx.coroutines.withContext
 
 private fun AddonViewer?.canManagePlaylists(): Boolean =
     this != null && mainOwnerDigest != null && canEdit && isCurrent()
+
+// This editor owns a viewer token. Installing or removing its own add-on advances the
+// catalogue revision, but must still finish the pending journal for that same viewer.
+internal fun AddonViewer.ownsPlaylistEdit(opened: ContinueWatchingOwner, now: ContinueWatchingOwner): Boolean =
+    opened.usesEngineHistory && mainOwnerDigest == opened.accountSlot &&
+        opened.copy(revision = now.revision) == now && canManagePlaylists()
 
 // Local records span accounts. Show only links this Main can independently match for removal.
 internal suspend fun AddonViewer?.readMainPlaylists(read: () -> List<IPTVPlaylist>): List<IPTVPlaylist> {
@@ -151,14 +161,38 @@ private suspend fun registerPlaylist(source: IPTVCredentials, name: String?): Re
 /// way `MediaServersScreen` drives `MediaServerRepository`.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Modifier = Modifier) {
+fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Modifier = Modifier, tv: Boolean = false) {
     val viewer = remember(repo) { repo.addonViewers() }.collectAsStateWithLifecycle(initialValue = null).value
-    key(viewer) { PlaylistSettings(viewer, onBack, modifier) }
+    key(viewer) {
+        if (viewer == null || !viewer.canManagePlaylists()) {
+            PlaylistSettings(viewer, onBack, modifier)
+        } else {
+            val owner = remember(viewer) { repo.continueWatchingOwner() }
+            val current = { viewer.ownsPlaylistEdit(owner, repo.continueWatchingOwner()) }
+            var protection by remember { mutableStateOf(false) }
+            if (!current()) {
+                PlaylistSettings(null, onBack, modifier)
+            } else if (protection) {
+                val active = remember { repo.continueWatchingOwner() }
+                LiveSettingsProtection(active, tv, modifier, current) { protection = false }
+            } else {
+                LiveSettingsGate(owner, tv, modifier, current, onBack, sources = true) { allowed ->
+                    val scoped = remember(allowed) {
+                        (repo as? com.vortx.android.engine.NativeCatalogRepository)?.playlistEditor(viewer, allowed)
+                            ?: AddonViewer(viewer.canEdit, viewer.repo, viewer.token, viewer.mainOwnerDigest, allowed)
+                    }
+                    PlaylistSettings(scoped, onBack, modifier) { if (allowed()) protection = true }
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PlaylistSettings(viewer: AddonViewer?, onBack: () -> Unit, modifier: Modifier) {
+private fun PlaylistSettings(
+    viewer: AddonViewer?, onBack: () -> Unit, modifier: Modifier, protection: (() -> Unit)? = null,
+) {
     val canEdit = viewer.canManagePlaylists()
     val appContext = LocalContext.current.applicationContext
 
@@ -331,10 +365,12 @@ private fun PlaylistSettings(viewer: AddonViewer?, onBack: () -> Unit, modifier:
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
-            if (!canEdit || !viewer.canManagePlaylists()) {
+            if (viewer == null || !canEdit || !viewer.canManagePlaylists()) {
                 Text(if (viewer == null) "Open Add-ons to check your account." else stringResource(R.string.iptv_main_profile))
                 return@Column
             }
+            if (protection != null) Chip(stringResource(R.string.live_lock_settings), selected = false,
+                enabled = !isWorking && removingSlug == null, onClick = protection)
             Text(
                 "VortX’s converter keeps your M3U link or Xtream login and optional XMLTV guide link to provide channels. " +
                     "This device also saves a copy.\n\nProfiles and devices that share your add-ons can use the playlist link. " +
@@ -342,6 +378,8 @@ private fun PlaylistSettings(viewer: AddonViewer?, onBack: () -> Unit, modifier:
                     "Remove the playlist here in Main to request revocation.",
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             )
+
+            GuideSettingsEntry(viewer)
 
             if (playlists.isNotEmpty()) {
                 InstalledSection(
@@ -352,7 +390,7 @@ private fun PlaylistSettings(viewer: AddonViewer?, onBack: () -> Unit, modifier:
                 )
             }
 
-            val ownedCleanups = pendingCleanups.filter { it.ownerDigest != null && it.ownerDigest == viewer?.mainOwnerDigest }
+            val ownedCleanups = pendingCleanups.filter { it.ownerDigest != null && it.ownerDigest == viewer.mainOwnerDigest }
             if (pendingCleanups.any { it.ownerDigest == null }) {
                 Text(stringResource(R.string.iptv_cleanup_unverified), style = VortXTheme.type.body)
             }

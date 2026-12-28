@@ -12,10 +12,14 @@ const projectBadgeMetadata = import.meta.env?.VITE_PROFILE_BADGE_SYNC === "1";
 type ObjectValue = Record<string, any>;
 export interface NativeMediaItem { id: string; type?: string; name: string; poster?: string; t?: number; d?: number; resumeId?: string; updatedAt?: number; source: string; }
 export interface NativeAddonMember { identity: string; addon: ObjectValue | null; live: boolean; addedAt: number; removedAt: number; }
+// This local policy flag follows a projected profile through object spread, never its wire JSON.
+export const recommendationRestricted = Symbol("recommendationRestricted");
+// A read-only appearance hint. Keep it out of the serialised projection and editable account settings.
+export const nativeLandscapeCards = Symbol("nativeLandscapeCards");
 export interface NativeSyncProjection {
   scope: string;
   globals: ObjectValue;
-  profiles: { id: string; name: string; main: boolean; avatar?: string; revision?: number; badgeClocks?: unknown; settings: ObjectValue; catalogLayout?: CatalogLayout; binding: string; pending: boolean; locked: boolean; kids: boolean }[];
+  profiles: { id: string; name: string; main: boolean; avatar?: string; revision?: number; badgeClocks?: unknown; settings: ObjectValue; catalogLayout?: CatalogLayout; binding: string; pending: boolean; locked: boolean; kids: boolean; [recommendationRestricted]?: true; [nativeLandscapeCards]?: boolean }[];
   addonsByProfile: Record<string, NativeAddonMember[]>;
   addonOrderByProfile: Record<string, string[]>;
   watchlistByProfile: Record<string, NativeMediaItem[]>;
@@ -49,9 +53,18 @@ export type ViewerHistory = {
   entries: HistoryPlayback[];
   skipped: number;
   retired: Map<string, number>;
+  // Preserve the known boundary for Stats. A numeric provider ID can look like a season.
+  retiredEpisodeParents?: Map<string, string>;
   canonical?: (id: string, metaId?: string) => string;
 };
 const historyByViewer = new WeakMap<NativeViewer, ViewerHistory>();
+const movieTailByViewer = new WeakMap<NativeViewer, NativeMediaItem[]>();
+
+/** Only the Library planner may extend the displayed rail with these accepted movie winners. */
+export function nativeLibraryMovieTail(viewer: NativeViewer): readonly NativeMediaItem[] {
+  return nativeWatchHistory(viewer) ? movieTailByViewer.get(viewer) ?? [] : [];
+}
+
 /** Read-only and outside the serialised projection. A new viewer object requires a new read. */
 export function nativeWatchHistory(viewer: NativeViewer) {
   if (viewer.pending || viewer.locked || viewer.kids) return null;
@@ -353,7 +366,12 @@ function playback(raw: unknown, saved: NativeMediaItem[], alternates?: Record<st
       // Only the log key can retire a unit. Conflicting context cannot move that
       // removal to a parent series, or attribute playback to an unrelated episode.
       const conflict = context.videoId != null && historyKey(context.videoId, context.metaId) !== unit;
-      if (removed) history.retired.set(unit, Math.max(removed, history.retired.get(unit) ?? 0));
+      if (removed) {
+        history.retired.set(unit, Math.max(removed, history.retired.get(unit) ?? 0));
+        if (context.type !== "movie" && unit.startsWith(title + ":") && /^\d+(?::\d+)?$/.test(unit.slice(title.length + 1))) {
+          (history.retiredEpisodeParents ??= new Map()).set(unit, title);
+        }
+      }
       if (conflict) { history.skipped++; continue; }
       const videoId = context.videoId ?? (unit === title || unit.startsWith(title + ":")
         ? context.metaId + unit.slice(title.length) : key);
@@ -374,6 +392,16 @@ function playback(raw: unknown, saved: NativeMediaItem[], alternates?: Record<st
       }
     }
     historyByViewer.set(viewer, history);
+    // Retain only exact movie resumes selected by the same title-level rules as
+    // Home. Raw history can still include a unit hidden by a whole-title edit.
+    const movies: NativeMediaItem[] = [];
+    for (const { id, type, resumeId, t, d, updatedAt } of rows.slice(visible.length)) {
+      if (type !== "movie" || resumeId !== id) continue;
+      const title = canonical(id);
+      if (titles.get(title)?.[0].key !== title) continue;
+      movies.push({ id, type, resumeId, t, d, updatedAt, name: id, source: "vortx" });
+    }
+    if (movies.length) movieTailByViewer.set(viewer, movies);
   }
   // Keep native winners unchanged. A later browser finish may hide a visible episode while
   // its unfinished siblings still exist only in this watch log. Never reopen a hidden title.
@@ -433,6 +461,7 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
   const host = hostCarrier(doc.nativeHostPreferences, native.scope, ownerProfileId);
   const globals: ObjectValue = {};
   const globalFields = map(host?.globals?.fields);
+  const landscape = globalFields["stremiox.catalog.landscapeCards"]?.value;
   for (const [field, key] of [["stremiox.autoplayTrailers", "autoplayTrailers"], ["stremiox.directLinksOnly", "directLinksOnly"]]) {
     if (globalFields[field] === undefined) continue;
     const value = register(globalFields[field]).value;
@@ -470,10 +499,14 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
     for (const key of ["kids", "familyEdit"]) if (parental[key] !== undefined && typeof parental[key] !== "boolean") error();
     const bound = nativeProfileAccountBindingState(doc, profileId).current;
     projectedProfiles.push({ id: profileId, name: profile.name, main: profileId === ownerProfileId,
+      ...(typeof landscape === "boolean" ? { [nativeLandscapeCards]: landscape } : {}),
       ...(projectBadgeMetadata && Number.isSafeInteger(profile.rev) && profile.rev >= 0 ? {revision: profile.rev} : {}),
       ...(projectBadgeMetadata && record.badgeClocks !== undefined ? {badgeClocks: record.badgeClocks} : {}),
       avatar: avatarValue === null ? "🍿" : avatarValue, settings, ...(catalogLayout ? { catalogLayout } : {}),
       binding: canonicalJSON(bound), pending: buckets.pending, locked: typeof profile.pin === "string" && !!profile.pin,
+      ...(parental.kids !== false || parental.maturityCeiling != null || parental.pin != null ||
+          (parental.locked !== undefined && parental.locked !== false) || (profile.locked !== undefined && profile.locked !== false)
+        ? { [recommendationRestricted]: true as const } : {}),
       kids: parental.kids === true });
     if (projectedProfiles[projectedProfiles.length - 1].locked || projectedProfiles[projectedProfiles.length - 1].kids) unsupported = true;
     watchlistByProfile[profileId] = hostWatchlist(hostFields);

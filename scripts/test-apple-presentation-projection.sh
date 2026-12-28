@@ -39,6 +39,10 @@ if (assigned < 0 || publication.indexOf('homeProfilePublished.send(projection)')
 // RailItem exposes the offline download target; this fixture never opens a download, so a
 // runner-local inert stand-in keeps the shared models and downloads store out of the compile.
 const offlineTargetStub = 'struct DownloadedContinueWatchingTarget { init?(libraryID: String, type: String, cardVideoID: String?, resumeSeconds: Double?, progress: Double, isUpNext: Bool) { return nil } }';
+// RailItem.resumeCard only needs the production card's stored fields.
+const card = read('app/SourcesShared/AppleCWStart.swift').match(/^struct AppleCWCard: Hashable \{\n(?:    let [^\n]+\n)+/m);
+if (!card) throw new Error('Missing production AppleCWCard fields');
+const resumeCard = card[0] + '}';
 // CoreLink uses the production credit decoder. Only the Home cache fixture already defines CoreMetaItem.
 const credit = block(models, 'struct Credit: Equatable, Sendable {');
 const declarations = ['struct CoreCWItem:', 'struct CoreLibState:', 'struct CoreMeta:', 'struct CoreLink:']
@@ -48,7 +52,7 @@ declarations.push(block(read('app/SourcesShared/ProfileSync.swift'), 'struct Wat
 declarations.push(block(root, 'struct RailItem:'));
 declarations.push(block(core, 'final class CoreSearchPublicationFence:'));
 declarations.push(block(root, 'final class AppleSearchPresentation:'));
-declarations.push(offlineTargetStub);
+declarations.push(offlineTargetStub, resumeCard);
 writeFileSync(`${dir}/ProductionDeclarations.swift`, 'import Foundation\nimport Combine\n' + declarations.join('\n'));
 writeFileSync(`${dir}/ProductionOverlay.swift`, `import Foundation
 final class ProfileStore {
@@ -77,7 +81,7 @@ for (const start of ['private struct iOSCWProducerProvenance:', 'private struct 
                      'private struct iOSCWPresentationSnapshot', 'private func cinemaHistoryRailItem(']) {
   cacheDeclarations.push(block(root, start).replace('private ', ''));
 }
-cacheDeclarations.push(offlineTargetStub);
+cacheDeclarations.push(offlineTargetStub, resumeCard);
 writeFileSync(`${dir}/HomeCacheDeclarations.swift`, 'import Foundation\n' + cacheDeclarations.join('\n'));
 const fixtureStubs = read('app/Tests/HomeContinueWatchingFixtureStubs.swift')
   .replace('var library: CoreLibrary?', 'var library: CoreLibrary?\n    var boardRows: [FixtureBoardRow] = []\n    var metaDetails: FixtureMetaDetails?')
@@ -102,6 +106,8 @@ writeFileSync(`${dir}/ProductionHomeCache.swift`, `import Foundation
 @MainActor final class ProductionHomePresentation {
   let core: CoreBridge
   let profiles: ProfileStore
+  // The fixture only supplies visible catalogue rows.
+  var visibleHomeRows: [FixtureBoardRow] { core.boardRows }
   var overlayHistory = ApplePresentationPublicationCache<[String: WatchEntry], (cw: [CoreCWItem], library: [CoreCWItem])>()
   var cachedContinueWatching: iOSCWPresentationSnapshot?
   struct PlaybackGate { var playerActive = false }

@@ -11,6 +11,39 @@ private func check(_ name: String, _ condition: @autoclosure () -> Bool) {
 
 @main
 enum NetworkSharesTests {
+    static func listeningFiles() {
+        let root = URL(string: "https://library.invalid/users/")!
+        let folder = root.appendingPathComponent("Audio", isDirectory: true)
+        let share = NetworkShare(id: UUID(), name: "Home", kind: .webdav, url: root.absoluteString,
+                                 username: "", addedAt: Date())
+        func file(_ path: String, _ name: String? = nil, size: Int64? = 8, directory: Bool = false) -> NetworkShareEntry {
+            let url = URL(string: path, relativeTo: folder)!.absoluteURL
+            return NetworkShareEntry(name: name ?? url.lastPathComponent, url: url, isFolder: directory, size: size)
+        }
+        let rows = [file("B%20side.m4a"), file("A.flac", size: nil), file("A.flac"), file("C.MP3", size: 20),
+                    file(".hidden.aac"), file("nested/sound.wav"), file("D.aiff", size: 21), file("index.m3u"),
+                    file("https://elsewhere.invalid/users/Audio/wrong.mp3"), file("../other.wav"),
+                    file("bad%2Fpath.mp3"), file("unknown.txt", "spoof.mp3"), file("song.m4a?token=1"),
+                    file("disabled.wav", size: 0), file("folder.mp3", directory: true), file("video.mkv")]
+        let directory = NetworkShareDirectory(rows, location: folder)
+        func titles(_ listing: NetworkShareDirectory, _ parent: URL = folder, mounted: NetworkShare? = nil) -> [String] {
+            listing.musicFiles(in: parent, share: mounted ?? share, maxBytes: 20).map(\.name)
+        }
+        check("only unique, direct, supported music within the cap", titles(directory) == ["A.flac", "B side.m4a", "C.MP3"])
+        check("music never enters video results", directory.visible.filter { !$0.isFolder }.map(\.name) == ["video.mkv"])
+        check("another directory cannot replay these tracks", titles(directory, root).isEmpty)
+        check("no music actions in an excluded folder", titles(NetworkShareDirectory(rows + [file(".nomedia")], location: folder)).isEmpty)
+        check("no listening after a redirected listing", titles(NetworkShareDirectory(rows, direct: false, location: folder)).isEmpty)
+        var other = share
+        other.kind = .smb
+        check("SMB cannot be passed to the HTTPS reader", titles(directory, mounted: other).isEmpty)
+        other.kind = .http
+        other.url = "http://library.invalid/users/"
+        let clear = URL(string: other.url)!
+        let songs = NetworkShareDirectory([file(other.url + "file.mp3")], location: clear)
+        check("a cleartext share never offers music", titles(songs, clear, mounted: other).isEmpty)
+    }
+
     static func main() {
         addresses()
         smb()
@@ -20,6 +53,7 @@ enum NetworkSharesTests {
         webFolders()
         siblingSubtitles()
         privateFolders()
+        listeningFiles()
         seriesFolders()
         do { try savedSeries() } catch { check("cold series correction replay", false) }
         subtitleWiring()
@@ -72,6 +106,10 @@ enum NetworkSharesTests {
         check("ambiguous, forced-only and unlabelled siblings require a deliberate row choice",
               preferred(scriptChoices, "zh") == nil && preferred(scriptChoices, "sr-Latn") == nil &&
               preferred(videos.first?.subtitles ?? [], "en") == nil)
+        check("a hearing preference cannot resolve different unrequested scripts",
+              NetworkSharePolicy.preferredSubtitle(scriptChoices, language: "zh", rejected: [], preferHearing: true) {
+                  String($0.split(separator: "-").first ?? "")
+              } == nil)
         let conflicting = NetworkSharePolicy.visible([movie, entry("Film.S01E01.pt-BR.mkv"), entry("Film.S01E01.pt-BR.srt")])
         check("a tagged second edition stays ambiguous", conflicting.allSatisfy { $0.subtitles.isEmpty })
         for path in ["https://nas.invalid:444/films/Film.S01E01.srt", "http://nas.invalid/films/Film.S01E01.srt",
@@ -408,7 +446,9 @@ enum NetworkSharesTests {
                   shortcut.contains("NetworkShareCaptionSelection.preferred(availableShareCaptions") &&
                   shortcut.contains("selectShareCaption(sibling)") &&
                   player.contains("title: title, lang: choice.language ??") &&
-                  player.contains("NetworkShareCaptionSelection.preferred(siblings"))
+                  shortcut.contains("MoatConsent.contributeAndConsume && VortXSyncManager.shared.isSignedIn") &&
+                  shortcut.contains("sibling: sibling?.language") &&
+                  player.contains("NetworkShareCaptionSelection.preferred(offers.folder, preferences: playbackTrackPreferences)"))
         }
         let mpv = source("Sources/Player/MPVMetalViewController")
         let prepared = mpv.components(separatedBy: "func mountPreparedLocalSubtitle(").last?

@@ -40,11 +40,22 @@ struct PortableWatchHistory: Sendable {
     let entries: [Entry]
     let duplicates: Int
     let skipped: Int
+    private var tracker = false
 
-    static func read(_ data: Data, as format: Format, now: Date = Date()) throws -> Self {
+    private static func utf8Body(_ data: Data) throws -> Data {
         guard data.count <= maxBytes else { throw Failure.tooLarge }
         let body = data.starts(with: [0xef, 0xbb, 0xbf]) ? Data(data.dropFirst(3)) : data
         guard !body.contains(0), String(data: body, encoding: .utf8) != nil else { throw Failure.invalid }
+        return body
+    }
+
+    static func readTrakt(_ data: Data, now: Date = Date()) throws -> Self {
+        var reader = try HistoryJSON(utf8Body(data))
+        return try reader.readTrakt(now: now)
+    }
+
+    static func read(_ data: Data, as format: Format, now: Date = Date()) throws -> Self {
+        let body = try utf8Body(data)
         let records: [Entry]
         switch format {
         case .json:
@@ -74,6 +85,8 @@ struct PortableWatchHistory: Sendable {
             let resumeById: [String: Record?]?
         }
         private struct Library: Decodable {
+            struct Vault: Decodable { let aliases: [String: String]? }
+            let resumeVault: Vault?
             let items: [Record]?
             let watchContexts: [String: Record]?
             let watchLog: [String: Signal]?
@@ -82,6 +95,7 @@ struct PortableWatchHistory: Sendable {
         private let saved: [String: Record]
         private let contexts: [String: Record]
         private let log: [String: Signal]
+        private let aliases: [String: String]
         private let types: [String: String]
         private let ambiguous: Set<String>
 
@@ -115,6 +129,7 @@ struct PortableWatchHistory: Sendable {
             self.contexts = contexts
             self.saved = saved
             self.log = library?.watchLog ?? [:]
+            self.aliases = library?.resumeVault?.aliases ?? [:]
             self.types = types
             self.ambiguous = ambiguous
         }
@@ -192,8 +207,51 @@ struct PortableWatchHistory: Sendable {
                     visible[unit] = max(visible[unit] ?? 0, item.updatedAt ?? 0)
                 }
             }
+            // A tracker only supplies IMDb IDs. Respect explicit links in this
+            // profile, including a parent link shared by its numbered episodes.
+            let linked = incoming.tracker && !aliases.isEmpty
+            func key(_ raw: String) -> String {
+                guard linked else { return raw }
+                if let direct = aliases[raw] { return direct }
+                guard let end = raw.lastIndex(of: ":"), let start = raw[..<end].lastIndex(of: ":"),
+                      decimal(raw[raw.index(after: start)..<end]), decimal(raw[raw.index(after: end)...]),
+                      let parent = aliases[String(raw[..<start])] else { return raw }
+                return parent + raw[start...]
+            }
+            var linkedChanges = [String: Int64](), linkedRetirements = [String: Int64]()
+            var linkedTypes = [String: String](), conflicts = Set<String>()
+            if linked {
+                // This planner uses the profile's direct links. An unresolved chain or
+                // cycle can hide a more recent retirement under a different key.
+                guard aliases.values.allSatisfy({ !$0.isEmpty && key($0) == $0 }) else { throw Failure.invalid }
+                conflicts = Set(ambiguous.map(key))
+                for (id, type) in types {
+                    let title = key(id)
+                    if let prior = linkedTypes.updateValue(type, forKey: title), prior != type { conflicts.insert(title) }
+                }
+                func protect(_ id: String, _ at: Int64?) {
+                    let unit = key(id)
+                    linkedChanges[unit] = max(linkedChanges[unit] ?? 0, at ?? 0)
+                }
+                for (id, at) in visible { protect(id, at) }
+                for (id, row) in contexts { protect(id, row.updatedAt) }
+                for (id, row) in playback.resumeById ?? [:] { protect(id, row?.updatedAt) }
+                for (id, signal) in log {
+                    let unit = key(id)
+                    protect(id, max(signal.retired, signal.resume_at ?? 0, signal.watched_at ?? 0))
+                    linkedRetirements[unit] = max(linkedRetirements[unit] ?? 0, signal.retired)
+                }
+            }
+            var linkedUnits = Set<String>()
             for entry in incoming.entries {
                 let id = entry.metaId, unit = entry.videoId
+                if linked {
+                    let title = key(id), video = key(unit)
+                    guard key(video) == video, !conflicts.contains(title),
+                          (linkedTypes[title] ?? entry.type) == entry.type,
+                          linkedUnits.insert(video).inserted else { throw Failure.invalid }
+                    linkedTypes[title] = entry.type
+                }
                 let context = contexts[unit]
                 guard !ambiguous.contains(id), (types[id] ?? entry.type) == entry.type,
                       context == nil || (context?.metaId == id && (context?.videoId ?? id) == unit) else {
@@ -204,7 +262,7 @@ struct PortableWatchHistory: Sendable {
                 let last = max(visible[unit] ?? 0, context?.updatedAt ?? 0, retired(id, unit),
                                signal?.watched_at ?? 0, signal?.resume_at ?? 0,
                                playback.resumeById?[unit]??.updatedAt ?? 0)
-                guard at > last else { continue }
+                guard at > max(last, linkedChanges[key(unit)] ?? 0, linkedRetirements[key(id)] ?? 0) else { continue }
                 posters[unit] = context?.poster
                 let known = [context?.name, saved[id]?.name].compactMap { $0 }.first { !$0.isEmpty && $0 != id }
                 let title = entry.title == id ? known ?? entry.title : entry.title
@@ -223,6 +281,15 @@ struct PortableWatchHistory: Sendable {
         let unchanged: Int
         fileprivate let posters: [String: String]
         var count: Int { entries.count }
+
+        // Freeze the reviewed units, without freezing local metadata. Confirmation
+        // plans them again against the live profile and may further reduce the set.
+        func reviewed(from file: PortableWatchHistory) -> PortableWatchHistory {
+            let accepted = Set(entries.map(\.videoId))
+            return PortableWatchHistory(entries: file.entries.filter { accepted.contains($0.videoId) },
+                                        duplicates: file.duplicates, skipped: file.skipped, tracker: file.tracker)
+        }
+
         func document() throws -> Data {
             try PortableWatchHistory(entries: entries, duplicates: 0, skipped: 0).document(preserving: posters)
         }
@@ -265,7 +332,7 @@ struct PortableWatchHistory: Sendable {
         (48...57).contains(c) || (65...90).contains(c) || (97...122).contains(c)
     }
 
-    private static func validID(_ id: String) -> Bool {
+    static func validID(_ id: String) -> Bool {
         guard id.utf8.count <= 256, let first = id.utf8.first, letterOrDigit(first),
               id.utf8.allSatisfy({ letterOrDigit($0) || [45, 46, 58, 95].contains($0) }) else { return false }
         let parts = id.split(separator: ":", omittingEmptySubsequences: false)
@@ -289,11 +356,11 @@ struct PortableWatchHistory: Sendable {
         !text.isEmpty && text.utf8.allSatisfy { (48...57).contains($0) }
     }
 
-    private static func validUnit(_ row: Entry) -> Bool {
-        guard row.type == "movie" || row.type == "series", validID(row.metaId), validID(row.videoId) else { return false }
-        if row.videoId == row.metaId { return true }
-        guard row.type == "series", row.videoId.hasPrefix(row.metaId + ":") else { return false }
-        let suffix = row.videoId.dropFirst(row.metaId.count + 1).split(separator: ":", omittingEmptySubsequences: false)
+    static func validUnit(type: String, metaID: String, videoID: String) -> Bool {
+        guard type == "movie" || type == "series", validID(metaID), validID(videoID) else { return false }
+        if videoID == metaID { return true }
+        guard type == "series", videoID.hasPrefix(metaID + ":") else { return false }
+        let suffix = videoID.dropFirst(metaID.count + 1).split(separator: ":", omittingEmptySubsequences: false)
         return (1...2).contains(suffix.count) && suffix.allSatisfy { decimal($0) }
     }
 
@@ -319,7 +386,7 @@ struct PortableWatchHistory: Sendable {
         var kinds: [String: String] = [:]
         var skipped = 0
         for row in rows {
-            guard validUnit(row), validTitle(row.title),
+            guard validUnit(type: row.type, metaID: row.metaId, videoID: row.videoId), validTitle(row.title),
                   (0...31_536_000_000).contains(row.durationMs), (0...31_536_000_000).contains(row.offsetMs),
                   row.durationMs == 0 || row.offsetMs <= row.durationMs, row.watched || row.offsetMs > 0,
                   (0...1_000_000).contains(row.timesWatched),
@@ -430,11 +497,11 @@ struct PortableWatchHistory: Sendable {
             throw Failure.invalid
         }
 
-        private mutating func integer() throws -> String {
+        private mutating func integer(maxDigits: Int = 11) throws -> String {
             space()
             let start = index
             while index < bytes.count, (48...57).contains(bytes[index]) {
-                guard index - start < 11 else { throw Failure.invalid }
+                guard index - start < maxDigits else { throw Failure.invalid }
                 index += 1
             }
             guard index > start, index == start + 1 || bytes[start] != 48 else { throw Failure.invalid }
@@ -455,6 +522,167 @@ struct PortableWatchHistory: Sendable {
             let key = try string()
             guard seen.insert(key).inserted, take(58) else { throw Failure.invalid }
             return key
+        }
+
+        // The offline Trakt v1 reader accepts an array of history events. Parse only
+        // the bounded reference objects, even for events that cannot be imported.
+        private mutating func null() throws -> Bool {
+            guard take(110) else { return false }
+            for c in "ull".utf8 {
+                guard index < bytes.count, bytes[index] == c else { throw Failure.invalid }
+                index += 1
+            }
+            return true
+        }
+
+        private mutating func number(_ range: ClosedRange<Int64> = 1...9_007_199_254_740_991) throws -> Int64 {
+            guard let value = try Int64(integer(maxDigits: 16)), range.contains(value) else { throw Failure.invalid }
+            return value
+        }
+
+        private mutating func tag() throws -> String {
+            let value = try string()
+            guard value.range(of: #"^[a-z][a-z0-9_]{0,31}\z"#, options: .regularExpression) != nil else { throw Failure.invalid }
+            return value
+        }
+
+        private mutating func imdb() throws -> String? {
+            guard take(123) else { throw Failure.invalid }
+            if take(125) { return nil }
+            var seen = Set<String>(), result: String?
+            repeat {
+                switch try member(&seen) {
+                case "imdb":
+                    if try !null() {
+                        let id = try string()
+                        if id.isEmpty { continue }
+                        guard id.hasPrefix("tt"), (8...14).contains(id.utf8.count), decimal(id.dropFirst(2)) else {
+                            throw Failure.invalid
+                        }
+                        if id.utf8.contains(where: { (49...57).contains($0) }) { result = id }
+                    }
+                case "slug":
+                    if try !null() {
+                        let slug = try string()
+                        guard (1...256).contains(slug.utf8.count),
+                              slug.utf8.allSatisfy({ letterOrDigit($0) || $0 == 45 || $0 == 95 }) else { throw Failure.invalid }
+                    }
+                case "trakt", "tmdb", "tvdb", "tvrage":
+                    if try !null() { _ = try number() }
+                default: throw Failure.invalid
+                }
+            } while take(44)
+            guard take(125) else { throw Failure.invalid }
+            return result
+        }
+
+        private struct Subject {
+            var id, title: String?
+            var season, number: Int64?
+        }
+
+        private static let unsafe = #"(?i)[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]|[<>\\]|//|www\.|(?:https?|magnet|file|data|javascript|mailto|vortx|stremiox):\S|\b(?:bearer\s+\S|(?:auth(?:orization)?|access|session|cookie|(?:(?:access|refresh|auth|id)[_-]?)?token|password|(?:client[_-]?)?secret|(?:api[_-]?)?key|credentials?)\s*[:=])|[a-z0-9_-]{32,}|\S+@\S+\.\S+"#
+
+        private mutating func subject(episode: Bool = false) throws -> Subject? {
+            if try null() { return nil }
+            guard take(123) else { throw Failure.invalid }
+            var seen = Set<String>(), result = Subject()
+            if take(125) { return result }
+            repeat {
+                switch try member(&seen) {
+                case "ids": if try !null() { result.id = try imdb() }
+                case "title":
+                    if try !null() {
+                        let title = try string()
+                        guard title.utf8.count <= 1024,
+                              title.range(of: Self.unsafe, options: .regularExpression) == nil else { throw Failure.invalid }
+                        result.title = title
+                    }
+                case "year" where !episode: if try !null() { _ = try number(0...9999) }
+                case "season" where episode: if try !null() { result.season = try number(0...9999) }
+                case "number" where episode: if try !null() { result.number = try number(1...99999) }
+                default: throw Failure.invalid
+                }
+            } while take(44)
+            guard take(125) else { throw Failure.invalid }
+            return result
+        }
+
+        private mutating func event(now: Date, claims: inout [Int64: String]) throws -> (Int64?, Entry)? {
+            guard take(123) else { throw Failure.invalid }
+            var seen = Set<String>(), id: Int64?, kind: String?, watchedAt: String?, action: String?
+            var movie: Subject?, show: Subject?, episode: Subject?
+            var fraction = ""
+            repeat {
+                switch try member(&seen) {
+                case "id": if try !null() { id = try number() }
+                case "type": kind = try tag()
+                case "action": if try !null() { action = try tag() }
+                case "watched_at":
+                    let raw = try string()
+                    watchedAt = canonicalTime(raw, now: now)
+                    fraction = String(raw.dropFirst(20).dropLast())
+                    while fraction.last == "0" { fraction.removeLast() }
+                case "movie": movie = try subject()
+                case "show": show = try subject()
+                case "episode": episode = try subject(episode: true)
+                default: throw Failure.invalid
+                }
+            } while take(44)
+            guard take(125), let kind, let watchedAt,
+                  (movie == nil && kind != "movie") || (show == nil && episode == nil),
+                  kind != "episode" || movie == nil else { throw Failure.invalid }
+            // Reserve the event ID before skipping an unsupported action or
+            // missing title. Only storage rounds the source instant to seconds.
+            if let id {
+                let claim = [kind, movie?.id ?? "", show?.id ?? "", episode?.season?.description ?? "",
+                             episode?.number?.description ?? "", watchedAt, fraction].joined(separator: "|")
+                if let prior = claims.updateValue(claim, forKey: id), prior != claim { throw Failure.invalid }
+            }
+            let source = kind == "movie" ? movie : kind == "episode" ? show : nil
+            guard action == nil || ["watch", "scrobble", "checkin"].contains(action ?? ""),
+                  let meta = source?.id, let title = source?.title else { return nil }
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty && trimmed != meta else { return nil }
+            var unit = meta
+            if kind == "episode" {
+                guard let season = episode?.season, let number = episode?.number else { return nil }
+                unit += ":\(season):\(number)"
+            }
+            return (id, Entry(type: kind == "movie" ? "movie" : "series", metaId: meta, videoId: unit,
+                              title: title, watchedAt: watchedAt, watched: true, offsetMs: 0, durationMs: 0, timesWatched: 1))
+        }
+
+        mutating func readTrakt(now: Date) throws -> PortableWatchHistory {
+            guard take(91), !take(93) else { throw Failure.invalid }
+            var claims = [Int64: String](), counted = Set<Int64>()
+            var seconds = Set<String>(), identified = Set<String>()
+            var events: [Entry] = [], plays = [String: Int64]()
+            var rows = 0, skipped = 0, duplicates = 0
+            repeat {
+                guard rows < maxRows else { throw Failure.tooLarge }
+                rows += 1
+                guard let (id, entry) = try event(now: now, claims: &claims) else { skipped += 1; continue }
+                if let id, !counted.insert(id).inserted { duplicates += 1; continue }
+                let second = entry.videoId + "|" + entry.watchedAt
+                // ID-less events provide at most one play per second. Distinct
+                // IDs in that second still represent separate completed plays.
+                let distinct = seconds.insert(second).inserted || (id != nil && identified.contains(second))
+                if id != nil { identified.insert(second) }
+                guard distinct else { duplicates += 1; continue }
+                plays[entry.videoId, default: 0] += 1
+                events.append(entry)
+            } while take(44)
+            guard take(93) else { throw Failure.invalid }
+            space()
+            guard index == bytes.count else { throw Failure.invalid }
+            let units = try checked(events, now: now, exporting: false)
+            let entries = units.entries.map { row in
+                Entry(type: row.type, metaId: row.metaId, videoId: row.videoId, title: row.title,
+                      watchedAt: row.watchedAt, watched: true, offsetMs: 0, durationMs: 0,
+                      timesWatched: plays[row.videoId] ?? 1)
+            }
+            return PortableWatchHistory(entries: entries, duplicates: duplicates, skipped: skipped, tracker: true)
         }
 
         private mutating func entry() throws -> Entry {

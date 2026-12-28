@@ -5,6 +5,7 @@
 // (the :root gold theme in app.css is just the default; every control reads var(--accent*) / var(--bg) /
 // surfaces, so writing overrides onto documentElement re-themes everything for free).
 
+import { forgetMDBListHealth } from "./serviceHealth";
 import { contrastRatio, hexColor, mixToward, parseHexColor, TEXT_CONTRAST_FLOOR, type Rgb } from "./themeFile";
 import { BADGE_DEFAULTS, badgeSettings, type BadgeSettings } from "./sourceBadgeSettings";
 import { AUTO_TIMING_DEFAULT } from "./subtitleTimingContract";
@@ -42,7 +43,7 @@ export type SubtitleEdge = "outline" | "shaded" | "box";
 export type SubtitleBrightness = "100" | "80" | "60" | "40";
 export type SourceType = "debrid" | "usenet" | "torrent" | "direct";
 /** The order a title's source list starts in: the ranked order, largest file or most seeders first. */
-export type SourceSort = "best" | "size" | "seeders";
+export type SourceSort = "addon" | "best" | "size" | "seeders";
 /** The lowest quality a source may state (0 = off), the apps' Off / 720p / 1080p / 4K choices. */
 export type MinResolution = 0 | 720 | 1080 | 2160;
 
@@ -63,6 +64,12 @@ export interface Settings extends BadgeSettings {
   // The apps' Playback "Trailer language" row (stremiox.trailerLanguage). Empty follows the audio language, then
   // the browser's language. Device-local: never in the account sync lists (the playback parser rejects it).
   trailerLanguage: string;
+  // Presentation stays on this device. Zero retains the browser's automatic delay.
+  trailerDelay: 0 | 1 | 3 | 5 | 10;
+  trailerFraming: "fit" | "fill" | "zoom";
+  trailerFocus: "center" | "top" | "bottom" | "left" | "right";
+  lightweightBrowsing: boolean;
+  ambientEffects: "system" | "always" | "off";
   mdblistKey: string; // optional MDBList API key for IMDb/RT/TMDB ratings on the detail page
   subtitleScale: number; // 0.7 - 1.8, scales the player's subtitle text (video::cue)
   subtitleBackground: boolean; // legacy translucent-backing flag; superseded by subtitleEdge (kept for migration)
@@ -77,6 +84,7 @@ export interface Settings extends BadgeSettings {
   // The apps' "Auto-skip intro, recap & credits" (stremiox.autoSkipDelaySeconds): seconds of real playback before a
   // known segment is skipped, 0 = Off. Device-local: never in the account sync lists.
   autoSkipDelaySeconds: number;
+  spoilerSafe: boolean; // Hide unwatched episode details on this browser.
   onlineSkipSuggestions: boolean; // Browser-only consent to request title or episode timings.
   // The apps' "Still watching prompt" (vortx.stillWatchingPrompt) and "Ask after this many episodes"
   // (vortx.stillWatchingAfterEpisodes). Device-local: never in the account sync lists.
@@ -126,6 +134,7 @@ export interface Settings extends BadgeSettings {
   preferredAudioOnly: boolean; // hide a release that clearly has one audio language other than yours
   defaultSourceSort: SourceSort; // the order a title's source list starts in
   compactLabels: boolean; // source rows show their pills and facts line, not the full release name
+  showSourceExplanations: boolean;
   // Game controller (controllerInput.ts). Device-local like the player controls above; the apps keep the same
   // value under vortx.input.controllerEnabled. Off until the viewer turns it on.
   controllerEnabled: boolean;
@@ -180,6 +189,19 @@ export const TEXT_STEP = 0.05;
 
 const KEY = "vortx.web.settings.v1";
 
+/** These local choices never grant playback or sound. */
+function browseChoices(s: Partial<Settings>) {
+  const { trailerDelay, trailerFraming, trailerFocus, ambientEffects } = s;
+  return {
+    trailerDelay: trailerDelay === 1 || trailerDelay === 3 || trailerDelay === 5 || trailerDelay === 10 ? trailerDelay : 0,
+    trailerFraming: trailerFraming === "fit" || trailerFraming === "zoom" ? trailerFraming : "fill",
+    trailerFocus: trailerFocus === "top" || trailerFocus === "bottom" || trailerFocus === "left" || trailerFocus === "right"
+      ? trailerFocus : "center",
+    lightweightBrowsing: s.lightweightBrowsing === true,
+    ambientEffects: ambientEffects === "always" || ambientEffects === "off" ? ambientEffects : "system",
+  } as const;
+}
+
 const DEFAULTS: Settings = {
   ...BADGE_DEFAULTS,
   accentID: "vortx",
@@ -194,6 +216,7 @@ const DEFAULTS: Settings = {
   trailerAutoplayOrder: "any",
   trailerAutoplayTeasersOnly: false,
   trailerLanguage: "",
+  ...browseChoices({}),
   mdblistKey: "",
   subtitleScale: 1,
   subtitleBackground: true,
@@ -202,6 +225,7 @@ const DEFAULTS: Settings = {
   directLinksOnly: false,
   skipStep: 10,
   autoSkipDelaySeconds: DEFAULT_AUTO_SKIP_DELAY_SECONDS,
+  spoilerSafe: true,
   onlineSkipSuggestions: false,
   stillWatchingPrompt: true,
   stillWatchingAfterEpisodes: DEFAULT_STILL_WATCHING_AFTER_EPISODES,
@@ -235,8 +259,9 @@ const DEFAULTS: Settings = {
   minResolution: 0,
   hideUnknownResolution: false,
   preferredAudioOnly: false,
-  defaultSourceSort: "best",
+  defaultSourceSort: "addon",
   compactLabels: false,
+  showSourceExplanations: false,
   controllerEnabled: false,
 };
 
@@ -257,7 +282,7 @@ export const SUB_EDGE_IDS: readonly SubtitleEdge[] = ["outline", "shaded", "box"
 export const SUB_BRIGHTNESS_IDS: readonly SubtitleBrightness[] = ["100", "80", "60", "40"];
 /** The trailer languages the web offers: the same languages as its Audio and Subtitle language rows. */
 export const TRAILER_LANGUAGE_IDS: readonly string[] = ["en", "es", "fr", "de", "it", "pt", "ru", "ja", "ko", "zh", "hi", "ar"];
-export const SOURCE_SORT_IDS: readonly SourceSort[] = ["best", "size", "seeders"];
+export const SOURCE_SORT_IDS: readonly SourceSort[] = ["addon", "best", "size", "seeders"];
 export const MIN_RESOLUTION_IDS: readonly MinResolution[] = [0, 720, 1080, 2160];
 
 /** A boolean setting as stored, or its default for anything that is not a real true or false. */
@@ -311,6 +336,7 @@ export function canonicalizeSettings(s: Settings): Settings {
   return {
     ...s,
     ...badgeSettings(s),
+    ...browseChoices(s),
     // Old local exports may contain an unreadable preference. Keep the rest available, and keep
     // unknown array slots because a newer build can understand them.
     sourceOrder: Array.isArray(s.sourceOrder) ? s.sourceOrder : [...DEFAULTS.sourceOrder],
@@ -329,6 +355,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     stillWatchingPrompt: canonBool(s.stillWatchingPrompt, DEFAULTS.stillWatchingPrompt),
     stillWatchingAfterEpisodes: parseStillWatchingEpisodes(s.stillWatchingAfterEpisodes),
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
+    spoilerSafe: s.spoilerSafe !== false,
     onlineSkipSuggestions: s.onlineSkipSuggestions === true,
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
     audioFallbackLang: typeof s.audioFallbackLang === "string" && /^[a-z]{2}$/.test(s.audioFallbackLang) ? s.audioFallbackLang : "",
@@ -345,6 +372,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     preferredAudioOnly: canonBool(s.preferredAudioOnly, DEFAULTS.preferredAudioOnly),
     defaultSourceSort: canonSourceSort(s.defaultSourceSort),
     compactLabels: canonBool(s.compactLabels, DEFAULTS.compactLabels),
+    showSourceExplanations: canonBool(s.showSourceExplanations, DEFAULTS.showSourceExplanations),
     controllerEnabled: s.controllerEnabled === true,
   };
 }
@@ -402,8 +430,17 @@ if (typeof window !== "undefined") window.addEventListener?.("storage", event =>
 /** Read the persisted settings, merged over defaults (tolerant of corrupt / partial JSON) and forced onto the
  *  app's vocabulary. The canonicalize step is what stops a browser that still holds pre-fix values (this key
  *  long predates the fix) from feeding a legacy id straight back into the account on the next write-up. */
-export function getSettings(refresh?: "permissions"): Settings {
+export function getSettings(refresh?: "permissions" | "episode-preview"): Settings {
   if (cache) {
+    // A stale opt-out must never uncover a still or title. A disclosure check
+    // can withhold the preview, but cannot import another tab's settings.
+    if (refresh === "episode-preview" && !cache.spoilerSafe) {
+      try {
+        const raw = localStorage.getItem(KEY);
+        if (raw && JSON.parse(raw)?.spoilerSafe === false) return cache;
+      } catch { /* Unavailable storage cannot grant a disclosure. */ }
+      return { ...cache, spoilerSafe: true };
+    }
     // Storage events are asynchronous. Recheck at disclosure, playback and write boundaries,
     // keeping ordinary rendering on the existing in-memory fast path.
     if (refresh === "permissions") {
@@ -431,6 +468,7 @@ export function getSettings(refresh?: "permissions"): Settings {
 export function applySettingsSnapshot(snapshot: Partial<Settings>): Settings {
   const patch = { ...snapshot };
   for (const key of browserPermissions) delete patch[key];
+  for (const key of Object.keys(browseChoices({})) as (keyof Settings)[]) delete patch[key];
   return updateSettings(patch);
 }
 
@@ -438,7 +476,8 @@ export function applySettingsSnapshot(snapshot: Partial<Settings>): Settings {
 export function updateSettings(patch: Partial<Settings>): Settings {
   const previous = getSettings("permissions");
   const next = { ...previous, ...patch };
-  Object.assign(next, badgeSettings(next));
+  if (previous.mdblistKey !== next.mdblistKey) forgetMDBListHealth();
+  Object.assign(next, badgeSettings(next), browseChoices(next));
   cache = next;
   try {
     const raw = JSON.stringify(next);
@@ -497,6 +536,7 @@ export function applyColours(accent: Pick<Accent, "base" | "bright" | "onAccent"
   root.style.setProperty("--accent-bright", accent.bright);
   root.style.setProperty("--accent-glass", hexToRgba(accent.base, 0.10));
   root.style.setProperty("--accent-navigation", hexToRgba(accent.base, 0.24));
+  root.style.setProperty("--accent-player-browse", hexToRgba(accent.base, 0.25));
   root.style.setProperty("--accent-source", hexToRgba(accent.base, 0.24));
   const base = parseHexColor(accent.base)!;
   // These controls sit directly on the current settings canvas, including
@@ -517,6 +557,8 @@ export function applyColours(accent: Pick<Accent, "base" | "bright" | "onAccent"
   root.style.setProperty("--on-accent", accent.onAccent);
   root.style.setProperty("--glow-accent", `0 0 18px ${hexToRgba(accent.base, 0.6)}`);
 
+  // OLED and imported palettes own their canvas, even when a Warm gradient is saved.
+  root.setAttribute?.("data-solid-canvas", String(!!surfaces));
   if (surfaces) {
     root.style.setProperty("--bg", surfaces.bg);
     root.style.setProperty("--surface", surfaces.surface1);
@@ -548,6 +590,8 @@ export function applySettings(s: Settings = getSettings()): void {
     typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   const reduceMotion = s.performance === "reduced" || (s.performance === "auto" && osReduce);
   root.dataset.perf = reduceMotion ? "reduced" : "full";
+  root.setAttribute?.("data-lightweight", String(s.lightweightBrowsing));
+  root.setAttribute?.("data-ambient", s.ambientEffects);
 
   // Subtitle style: the player's native <track> cues read these via `video::cue` (see app.css).
   for (const [key, value] of Object.entries(subtitlePaint(s))) root.style.setProperty(key, value);

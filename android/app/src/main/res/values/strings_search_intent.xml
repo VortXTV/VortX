@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="search_intent_refine">Refine titles</string>
+    <string name="search_intent_count">Matching titles · %1$d</string>
+    <string name="search_intent_apply">Show matches · %1$d</string>
+    <string name="search_intent_cancel">Cancel</string>
+    <string name="search_intent_reset">Reset</string>
+    <string name="search_intent_hint">Filter the titles already loaded. A filter skips titles with missing information. People, live TV and collections stay separate.</string>
+    <string name="search_intent_title">Title or alternate name</string>
+    <string name="search_intent_aliases">Alternate names</string>
+    <string name="search_intent_year">Release year</string>
+    <string name="search_intent_type">Media type</string>
+    <string name="search_intent_season">Season</string>
+    <string name="search_intent_specials">Season 0</string>
+    <string name="search_intent_region">Region</string>
+    <string name="search_intent_edition">Edition</string>
+    <string name="search_intent_unknown">Not supplied</string>
+    <string name="search_intent_person">Did you mean %1$s?</string>
+    <string name="search_intent_library">Include matching saved titles</string>
+    <string name="search_intent_saved">Saved</string>
+    <string name="search_intent_library_pending">Checking saved titles…</string>
+    <string name="search_intent_library_missing">Saved titles are unavailable for this search.</string>
+    <string name="search_intent_empty">No loaded titles match these filters. Reset them or load another page.</string>
+    <string name="search_intent_conflict_title">This version has no separate link</string>
+    <string name="search_intent_conflict_hint">Different versions share the same title link. Choose a listing with a different link to avoid opening the wrong version.</string>
+    <string name="search_intent_back">Back to results</string>
+    <string name="search_intent_also">Also known as %1$s</string>
+    <string name="search_intent_limited">Title filters need a verified, unrestricted profile.</string>
+</resources>

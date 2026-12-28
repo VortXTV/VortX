@@ -13,7 +13,7 @@ import Foundation
         let perform: () -> Void
     }
 
-    private static func slot(viewer: PlaybackMutationTarget, core: CoreBridge, defaults: UserDefaults) -> String? {
+    static func slot(viewer: PlaybackMutationTarget, core: CoreBridge, defaults: UserDefaults) -> String? {
         let profiles = ProfileStore.shared
         guard case .native(let binding?) = viewer, viewer.stillOwnsCurrentContext(core: core),
               !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
@@ -34,7 +34,7 @@ import Foundation
     /// The panel caches its rows. Keep the original controller, physical load,
     /// profile epoch and saved value as requirements for the eventual tap.
     static func choices(viewer: PlaybackMutationTarget, core: CoreBridge, defaults: UserDefaults = .standard,
-                        controller: @escaping () -> MPVMetalViewController?) -> [Choice] {
+                        onRecall: (() -> Void)? = nil, controller: @escaping () -> MPVMetalViewController?) -> [Choice] {
         guard let engine = controller(), let load = engine.activeLoadToken,
               let owner = core.captureNativeNavigationTarget(),
               let key = slot(viewer: viewer, core: core, defaults: defaults) else { return [] }
@@ -60,7 +60,7 @@ import Foundation
                 if intent == .save {
                     defaults.set(preset.rawValue, forKey: key)
                 } else {
-                    engine.setSessionAudioPreset(preset)
+                    if engine.setSessionAudioPreset(preset) { onRecall?() }
                 }
             }
         }

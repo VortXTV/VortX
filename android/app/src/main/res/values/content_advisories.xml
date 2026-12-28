@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="advisory_title">Content advisories</string>
+    <string name="advisory_description">Use selected metadata or your personal guide on this device. Coverage varies. A missing category is unavailable.</string>
+    <string name="advisory_enable">Enable advisories</string>
+    <string name="advisory_disable">Turn off advisories</string>
+    <string name="advisory_movie">Movie</string>
+    <string name="advisory_series">Series</string>
+    <string name="advisory_episode">S%1$d E%2$d</string>
+    <string name="advisory_episode_unavailable">Episode guide unavailable. Select a specific episode with a season and episode number.</string>
+    <string name="advisory_metadata">Selected metadata</string>
+    <string name="advisory_personal">Personal guide</string>
+    <string name="advisory_personal_help">Your entries take priority for this selection. Clear a category to use metadata again.</string>
+    <string name="advisory_edit">Edit personal guide</string>
+    <string name="advisory_options">Display options</string>
+    <string name="advisory_overview">View advisories</string>
+    <string name="advisory_categories">Categories to show</string>
+    <string name="advisory_select_one">Choose at least one category.</string>
+    <string name="advisory_duration">Show at playback start</string>
+    <string name="advisory_detail_only">Details only</string>
+    <string name="advisory_seconds">%1$d seconds</string>
+    <string name="advisory_spoilers_playback">Reveal spoilers at playback start</string>
+    <string name="advisory_spoiler_mark">Mark as spoiler</string>
+    <string name="advisory_spoilers_show">Reveal spoilers</string>
+    <string name="advisory_spoilers_hide">Hide spoilers</string>
+    <string name="advisory_spoilers_hidden">Spoilers hidden</string>
+    <string name="advisory_unavailable">Unavailable</string>
+    <string name="advisory_violence">Violence</string>
+    <string name="advisory_sex">Sex and nudity</string>
+    <string name="advisory_language">Language</string>
+    <string name="advisory_substances">Substances</string>
+    <string name="advisory_frightening">Frightening scenes</string>
+    <string name="advisory_mild">Mild</string>
+    <string name="advisory_moderate">Moderate</string>
+    <string name="advisory_severe">Severe</string>
+    <string name="advisory_pair">%1$s · %2$s</string>
+    <string name="advisory_clear">Clear</string>
+    <string name="advisory_save">Save</string>
+    <string name="advisory_cancel">Cancel</string>
+    <string name="advisory_close">Close</string>
+    <string name="advisory_failed">Couldn’t save changes. Close this guide and try again.</string>
+    <string name="advisory_dismiss">Dismiss advisories</string>
+    <string name="advisory_back">Back to dismiss</string>
+    <string name="advisory_touch">Tap to dismiss</string>
+    <string name="advisory_partial">Some categories unavailable</string>
+</resources>

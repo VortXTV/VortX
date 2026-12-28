@@ -103,7 +103,8 @@ object SourceWarmer {
      * staleness gate. No-op when the pick is not a direct/HTTP source.
      */
     fun warmFromGroups(context: Context, groups: List<StreamGroup>, key: String) {
-        if (!FocusPrefetchSetting.isEnabled(context)) return
+        // Skip the ranking pass on each partial reply when a warm cannot run.
+        if (!canReadMediaBeforePlay || !FocusPrefetchSetting.isEnabled(context)) return
         val gen = generation.incrementAndGet()
         if (isFresh(key)) return
         val target = pickWarmUrl(groups) ?: return

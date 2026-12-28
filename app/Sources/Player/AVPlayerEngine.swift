@@ -92,10 +92,8 @@ enum AVPlayerPictureInPictureCommand: Equatable, Sendable {
     case stop(UInt64)
 }
 
-/// PiP is bound to the AVPlayerLayer, not to one AVPlayerItem. Replacing an episode or source on the same
-/// layer normally keeps the controller generation alive. The TV presentation can also retire when the
-/// viewer or supported route changes. Active/transitioning PiP keeps the old item until the prepared replacement
-/// is attached, avoiding a transient nil currentItem that can make AVKit tear down the floating session.
+/// An idle AVKit attachment can follow its layer. An explicit presentation belongs
+/// to exactly one physical item, including while the start callback is pending.
 enum AVPlayerPictureInPictureOwnershipEvent: Equatable, Sendable {
     case itemReplacement(isActive: Bool, isTransitioning: Bool)
     case engineStop
@@ -104,17 +102,8 @@ enum AVPlayerPictureInPictureOwnershipEvent: Equatable, Sendable {
 
     var invalidatesController: Bool {
         switch self {
-        case .itemReplacement: false
+        case .itemReplacement(let active, let transitioning): active || transitioning
         case .engineStop, .layerReplacement, .presentationRetired: true
-        }
-    }
-
-    var clearsCurrentItemBeforeAttach: Bool {
-        switch self {
-        case let .itemReplacement(isActive, isTransitioning):
-            !isActive && !isTransitioning
-        case .engineStop, .layerReplacement, .presentationRetired:
-            true
         }
     }
 }
@@ -170,7 +159,7 @@ struct AVPlayerPictureInPictureState: Equatable, Sendable {
     @discardableResult
     mutating func willStart(generation callbackGeneration: UInt64) -> Bool {
         // The delegate callback is AVKit's authoritative start decision; a possible-state KVO update may still
-        // be queued behind it, so do not reject an otherwise current automatic inline start on stale `isPossible`.
+        // be queued behind it, so do not reject a current explicit start on stale `isPossible`.
         guard isCurrent(callbackGeneration), !isActive, transition != .stopping else { return false }
         transition = .starting
         return true
@@ -541,6 +530,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func advanceContributionItemGeneration() {
+        resetPictureInPictureController(for: .itemReplacement(
+            isActive: pipState.isActive || pipController?.isPictureInPictureActive == true,
+            isTransitioning: pipState.isTransitioning))
         retireSubtitleContributionLoad()
         #if os(iOS)
         setPictureZoom(1)
@@ -874,7 +866,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// converts a frame when copyPixelBuffer is called (~every 10s), so it adds no steady-state cost. The MPV
     /// engine captures via a Metal blit; AVPlayer previously had NO capture path (captureFrameJPEGData was a
     /// nil stub), so AVPlayer-routed titles (Dolby Vision / HLS on Auto) generated zero trickplay frames.
-    /// Requesting BGRA output makes the system tone-map HDR / Dolby Vision frames to SDR, so the JPEG is usable.
+    /// Native tvOS DV starts with the layer alone. The first preview request can add a wide-colour
+    /// output after presentation settles, leaving colour conversion to the JPEG renderer.
     private var videoOutput: AVPlayerItemVideoOutput?
     private lazy var captureContext = CIContext(options: nil)
     private(set) var videoSizeMode = UserDefaults.standard.string(forKey: "stremiox.videoSize") ?? "original"
@@ -882,6 +875,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // MPVTrack.id is the option's index in the group; mpv's -1 = off (deselect the group).
     private var audioGroup: AVMediaSelectionGroup?
     private var subGroup: AVMediaSelectionGroup?
+    private var audioCaptionSnapshot: AVAudioCaptionSnapshot?
     private var audioTracks: [MPVTrack] = []
     private weak var badgeMetadataItem: AVPlayerItem?
     private var badgeMetadataSelection: AVMediaSelectionOption?
@@ -890,6 +884,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private var badgeMetadataRevision: UInt64 = 0
     private var badgeVideoRange: PlaybackMetadataFacts.DynamicRange = .unknown
     private var badgeNativeAudioChannels = 0
+    private var infoFormat = AVPlaybackInfo.Format()
     private var subTracks: [MPVTrack] = []
     /// Source-container audio identities published by the active remux. Unlike AVMediaSelection options these
     /// IDs survive replacement mounts and include every deliverable track without spawning parallel muxers.
@@ -922,7 +917,15 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // offset. `externalSubActive` is true while an external overlay sub is showing; when it is, any AVPlayer-native
     // legible track is deselected to avoid double subtitles.
     private let subtitleRenderer = SubtitleCueRenderer()
-    private weak var subtitleOverlay: SubtitleOverlayView?
+    private(set) weak var subtitleOverlay: SubtitleOverlayView?
+    private var subtitleViewport = CGSize.zero
+
+    func updateSubtitleViewport(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let changed = SubtitleStyle.isPortrait(subtitleViewport) != SubtitleStyle.isPortrait(size)
+        subtitleViewport = size
+        if changed { applyEmbeddedSubtitleTextStyle() }
+    }
     private var nativeSubtitleOverlayBridge: AVNativeSubtitleOverlayBridge?
     private var externalSubActive = false
     /// Supersedes delayed native-legible settlement reads after a newer subtitle intent or item lifecycle.
@@ -1010,11 +1013,17 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     // Configured immediately before loadFile and consumed even on rejection.
     var nextVideoRemuxInput: NextVideoInput?
+    /// Supplied by this surface for one proposed load only. An unrelated load cannot inherit it.
+    var nextAudioLanguages: [String]?
     private var mountedNextVideo: NextVideoInput?
+
+    /// Set by the presenting surface before the first load and retained across item replacements.
+    var localPlaybackOnly = false
 
     /// Check the physical asset too. A playlist produced locally or by a paired
     /// host is private even if the original movie had a public address.
     private func permitsAirPlayVideo(for item: AVPlayerItem) -> Bool {
+        guard !localPlaybackOnly else { return false }
         guard let source = lastLoadURL, let asset = item.asset as? AVURLAsset,
               asset.url == source, multipartPlayback == nil,
               nativeMediaAdmission == nil else { return false }
@@ -1022,6 +1031,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     func canPrepareBufferedAirPlayVideo(_ source: URL, owner: PlayerLoadToken) -> Bool {
+        guard !localPlaybackOnly else { return false }
         guard let item, let asset = item.asset as? AVURLAsset,
               let mountedNextVideo, !isRemuxMounted, didStart, !fatalErrorEmitted, !terminalLatch.hasEmitted,
               owns(item, loadToken: owner), lastLoadURL == source, nativeMediaAdmission == nil,
@@ -1085,7 +1095,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private var remuxRemoteOpeningGeneration: UInt64?
     private var remuxRemoteItemGeneration: UInt64?
     /// One-shot: forces the NEXT loadFile to skip external engine mode and mount on-device. Consumed inside
-    /// loadFile, exactly like `forceRemux` and `forcePlainRemux`. Set when a host refuses or dies, so the retry
+    /// loadFile, just like `forcePlainRemux`. Set when a host refuses or dies, so the retry
     /// takes the ordinary local lane instead of asking the same dead host again.
     private var bypassExternalEngine = false
     /// The in-flight external mount preflight, cancelled by the next load exactly as `nativePreAttachTask` is.
@@ -1308,21 +1318,16 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// with only the remux-gated post-ready request, a native DV MP4/MOV/HLS routed here never switched the
     /// panel at all (a raw AVPlayerLayer gets no AVKit auto-switching).
     var contentIsDolbyVision = false
-    // Last-load params, retained so the post-attach hev1/dvhe repair (#76) can re-mount the SAME source through
-    // the remux lane. A native DV MP4/MOV with an hev1/dvhe sample entry reaches readyToPlay and renders black
-    // over decoded audio (AVFoundation needs the hvc1/dvh1 out-of-band form); re-loading it with `forceRemux`
-    // set routes it into the container-agnostic MKV->fMP4 remux, which rewrites the sample entry to hvc1/dvh1.
+    // Keep the original source and headers across a native sample-entry or profile repair.
     var nextNativeMediaAdmission: (@Sendable () -> Bool)?
     private(set) var nativeMediaAdmission: (@Sendable () -> Bool)?
     private var lastLoadURL: URL?
     private var lastLoadHeaders: [String: String]?
     private var lastLoadLive = false
-    /// Forces the next loadFile onto the remux lane regardless of the router's container gate (which rejects
-    /// mp4/mov). Consumed (reset to false) inside loadFile; set only by the hev1/dvhe post-attach repair.
-    private var forceRemux = false
-    /// One-shot per load: guards the post-attach hev1/dvhe repair so a single incompatible sample entry triggers
-    /// at most one remux re-mount (or one libmpv demote). Reset on every loadFile.
+    /// The same repaired native movie must stay on the corrected transport through a
+    /// host-to-device retry, seek or audio change. A new logical request clears this proof.
     private var incompatibleEntryHandled = false
+    private var nativeDVFallbackInfo = DVPlaybackPolicy.DolbyVisionFallbackInfo.unknown
     // Dedicated serial queue for the resource-loader delegate callbacks, so the blocking buffer reads never
     // run on the main thread.
     private let remuxLoaderQueue = DispatchQueue(label: "vortx.dvremux.delegate")
@@ -1490,10 +1495,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         mode: VortXPreparedRemuxMode,
         startAtSeconds: Double = 0,
         ownerIdentity: VortXPreparedRemuxOwnerIdentity,
+        initialAudioLanguages: [String]? = nil,
         selectedAudioStreamIndex: Int? = nil
     ) async -> VortXPreparedRemuxHandle? {
         guard VortXRemuxHLSServer.deliveryEnabled else { return nil }
-        let preferences = TrackPreferences.current
+        let preferences = TrackPreferences.current.withInitialAudio(initialAudioLanguages)
         let normalized = VortXEngineProtocol.normalizedAudioSelectionPreferences(
             preferredLanguages: preferences.audioLanguages,
             rejectTerms: preferences.rejectTerms)
@@ -1544,6 +1550,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     @discardableResult
     func loadFile(_ url: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
+        let initialAudioLanguages = nextAudioLanguages
+        nextAudioLanguages = nil
         // Even a declined multipart request retires work for the previous load.
         retireSubtitleContributionLoad()
         retireSubtitleAlignment(cause: .successor)
@@ -1563,9 +1571,6 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         invalidateSeekRequests()
         eventOwnedRecoveryTask?.cancel()
         eventOwnedRecoveryTask = nil
-        let pictureInPictureReplacement = AVPlayerPictureInPictureOwnershipEvent.itemReplacement(
-            isActive: pipState.isActive || pipController?.isPictureInPictureActive == true,
-            isTransitioning: pipState.isTransitioning)
         let preparedCandidate = configuredPreparedRemux
         configuredPreparedRemux = nil
         let sameLogicalRequest = loadToken != nil && loadToken == activeLoadToken
@@ -1586,7 +1591,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let isIntentRemount = pendingPlaybackIntent != nil
             && (loadToken != nil || carriesOwnedRecoveryIntent)
         if !isIntentRemount {
-            let preferences = TrackPreferences.current
+            let preferences = TrackPreferences.current.withInitialAudio(initialAudioLanguages)
             if let normalized = VortXEngineProtocol.normalizedAudioSelectionPreferences(
                 preferredLanguages: preferences.audioLanguages,
                 rejectTerms: preferences.rejectTerms
@@ -1664,14 +1669,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         teardownRemux()
         localRemuxPlaylistURL = nil
         remuxTimelineOrigin = 0
-        // Native-DV criteria loading is asynchronous. Normally retire the old item now so it cannot keep
-        // playing behind the new title's preflight. Active/transitioning PiP is the exception: its controller
-        // owns this stable AVPlayerLayer, so keep a paused non-nil currentItem until attachPreparedItem performs
-        // the direct replacement. This preserves AVKit's PiP session without weakening the guarded attach.
+        // A preflight can wait on display criteria. The old title cannot keep playing during that wait.
         player.pause()
-        if pictureInPictureReplacement.clearsCurrentItemBeforeAttach {
-            replaceContributionPlayerItem(with: nil)
-        }
+        replaceContributionPlayerItem(with: nil)
         item = nil
         videoOutput = nil
         isReady = false; didStart = false; pendingSeek = nil; fatalErrorEmitted = false
@@ -1682,7 +1682,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             pendingPlaybackIntent = nil
             remuxSeekRemountTarget = nil
         }
-        incompatibleEntryHandled = false; plainRemuxRetried = false
+        if !sameLogicalRequest {
+            incompatibleEntryHandled = false
+            nativeDVFallbackInfo = .unknown
+        }
+        plainRemuxRetried = false
         coreMediaReloadRetried = false
         lastLoadURL = url; lastLoadHeaders = headers; lastLoadLive = live
         videoFrameEverProduced = false; preferredPeakBitRatePinned = false
@@ -1718,9 +1722,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // stays compiled behind VortXRemuxHLSServer.deliveryEnabled for instant rollback. Everything below
         // (KVO, track selection, trickplay tap) is identical; only the asset's source differs.
         let newAsset: AVURLAsset
-        // `forceRemux` (set by the hev1/dvhe post-attach repair) overrides the router's container gate, which
-        // rejects mp4/mov: an AVPlayer-incompatible DV MP4 still routes into the container-agnostic remux lane.
-        // Consumed here so it applies to exactly this load.
+        // An incompatible sample entry on this exact movie overrides the normal MP4/MOV container gate.
         // Gate the auto-remux on an actual Dolby Vision signal (#147): shouldDVRemux checks only container
         // candidacy + a DV-capable display, never DV itself, on the false assumption (its docstring) that
         // "only DV sources reach the AVPlayer remux lane under Auto". That holds under Auto, but the "Prefer
@@ -1728,13 +1730,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // was mounted on the DV remux, failed fast (dvProfile=-1 -> HDR10 404), and demoted to libmpv, losing
         // Picture in Picture after a ~2s detour. `contentIsDolbyVision` is set from the same
         // StreamRanking.isDolbyVision signal the router routes on, BEFORE this loadFile (and re-set before a
-        // source-switch loadFile), so a genuine DV source under Auto still remuxes; `forceRemux` still covers
-        // the DV-only hev1/dvhe post-attach repair regardless of the flag.
+        // source-switch loadFile). A proven native incompatibility survives only retries of that same request.
         let dvRemuxEnabled = PlayerEngineRouter.dvRemuxEnabled(
             dvDisplayCapable: DVDisplaySupport.isCapable)
         let wantsDVRemux = dvRemuxEnabled
-            && (forceRemux || (contentIsDolbyVision && PlayerEngineRouter.shouldDVRemux(url: url)))
-        forceRemux = false
+            && (incompatibleEntryHandled || (contentIsDolbyVision && PlayerEngineRouter.shouldDVRemux(url: url)))
         // #147 (the remaining item): PLAIN (non-DV) remux lane. A NON-DV MKV can only reach this engine on
         // explicit AVPlayer intent (the "Prefer AVPlayer" override, the in-player engine pick, or the reactive
         // container-unsupported retry below - NEVER Auto, whose rule 5 keeps non-DV MKVs on libmpv untouched),
@@ -1796,7 +1796,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // takes the ordinary local branch below. There is no state in which a bad host is worse than no host.
         let externalConsumed = bypassExternalEngine
         bypassExternalEngine = false
-        if adoptedPrepared == nil,
+        if !localPlaybackOnly, adoptedPrepared == nil,
            wantsRemux, VortXRemuxHLSServer.deliveryEnabled, !externalConsumed,
            !PlayerEngineRouter.isLoopbackURL(url),
            case .external = VortXExternalEngine.shared.mountPlan {
@@ -1972,6 +1972,24 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
              loadToken: loadToken)
     }
 
+    private func preparePreviewOutput(for item: AVPlayerItem) -> AVPlayerItemVideoOutput {
+        #if os(tvOS)
+        // Let native Dolby Vision negotiate its display before attaching a wide-colour preview tap.
+        if contentIsDolbyVision && !isRemuxMounted {
+            item.appliesPerFrameHDRDisplayMetadata = true
+            return AVPlayerItemVideoOutput(outputSettings: [
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                AVVideoAllowWideColorKey: true
+            ])
+        }
+        #endif
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+        ])
+        item.add(output)
+        return output
+    }
+
     /// Common attachment tail for direct, prepared, legacy and newly constructed local assets.
     private func finishLoadAsset(_ newAsset: AVURLAsset,
                                  url: URL, headers: [String: String]?, live: Bool,
@@ -1994,11 +2012,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     mount: forwardBufferMount,
                     hasProducedFirstFrame: false)
         }
-        // Attach a pull-model frame tap so trickplay can grab the displayed frame on demand (see videoOutput).
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-        ])
-        newItem.add(output)
+        let output = preparePreviewOutput(for: newItem)
         #if os(tvOS)
         // TRUE DOLBY VISION: switch the panel into DV mode BEFORE the item is attached (Apple Tech Talk 503:
         // "perform this switch before assigning the AVPlayerItem"; current tvOS can even reject mismatched
@@ -2071,7 +2085,6 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
         videoOutput = output
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
-        // During PiP the prior item can stay attached until replacement.
         // Revoke access before a private item can replace the old one. Only
         // reopen after the new public item owns the actual player.
         let allowsVideo = mountedNextVideo == nil && !isRemuxMounted && permitsAirPlayVideo(for: newItem)
@@ -2138,11 +2151,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation),
               nativePreflightState.isPreparing(generation: generation),
               !fatalErrorEmitted, !terminalLatch.hasEmitted else { return }
-        nativePreAttachTask?.cancel()
-        nativePreAttachTask = nil
-        nativePreAttachDeadlineTask?.cancel()
-        nativePreAttachDeadlineTask = nil
-        let outcome = DVPlaybackPolicy.completeNativePreAttach(
+        var applied = false
+        _ = DVPlaybackPolicy.completeNativePreAttach(
             loadedCriteria: criteria,
             isCurrent: {
                 self.pendingLoadIsCurrent(loadToken: loadToken, generation: generation)
@@ -2151,15 +2161,50 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             },
             apply: { loadedCriteria in
                 self.nativeDisplayCriteria = loadedCriteria
-                let applied = HDRDisplayMode.applyNativePreferredCriteria(loadedCriteria, in: nil)
+                applied = HDRDisplayMode.applyNativePreferredCriteria(loadedCriteria, in: nil)
                 DiagnosticsLog.log(
                     "dv", "native asset-owned criteria pre-attach apply=\(applied ? "accepted" : "fail-soft") generation=\(generation)")
             },
             attach: {
-                self.attachPreparedItem(newItem, output: output, loadToken: loadToken, generation: generation)
+                guard applied, !HDRDisplayMode.nativeDisplaySwitchSettled else {
+                    self.finishNativeDVAttachment(
+                        newItem, output: output, loadToken: loadToken, generation: generation,
+                        reason: criteria == nil && self.nativeDisplayCriteria != nil ? "display-deadline" : reason)
+                    return
+                }
+                // The criteria setter starts a switch asynchronously. Attaching immediately lets
+                // AVFoundation configure its decoder against the old output. Keep the existing
+                // independent preflight deadline armed even if HDMI never reports completion.
+                DiagnosticsLog.log("dv", "native display preflight waiting for output generation=\(generation)")
+                self.nativePreAttachTask = Task { @MainActor [weak self] in
+                    while !HDRDisplayMode.nativeDisplaySwitchSettled {
+                        guard !Task.isCancelled, self?.fatalErrorEmitted == false,
+                              self?.terminalLatch.hasEmitted == false,
+                              self?.pendingLoadIsCurrent(loadToken: loadToken, generation: generation) == true,
+                              self?.nativePreflightState.isPreparing(generation: generation) == true else { return }
+                        do { try await Task.sleep(for: .milliseconds(25)) } catch { return }
+                    }
+                    guard !Task.isCancelled else { return }
+                    self?.finishNativeDVAttachment(
+                        newItem, output: output, loadToken: loadToken, generation: generation, reason: "display-settled")
+                }
             })
-        DiagnosticsLog.log(
-            "dv", "native display preflight completed outcome=\(String(describing: outcome)) reason=\(reason) generation=\(generation)")
+    }
+
+    private func finishNativeDVAttachment(_ newItem: AVPlayerItem,
+                                          output: AVPlayerItemVideoOutput,
+                                          loadToken: PlayerLoadToken,
+                                          generation: UInt64,
+                                          reason: String) {
+        guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation),
+              nativePreflightState.isPreparing(generation: generation),
+              !fatalErrorEmitted, !terminalLatch.hasEmitted else { return }
+        nativePreAttachTask?.cancel()
+        nativePreAttachTask = nil
+        nativePreAttachDeadlineTask?.cancel()
+        nativePreAttachDeadlineTask = nil
+        DiagnosticsLog.log("dv", "native display preflight completed reason=\(reason) generation=\(generation)")
+        attachPreparedItem(newItem, output: output, loadToken: loadToken, generation: generation)
     }
     #endif
 
@@ -3463,6 +3508,32 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         logTransport("setSpeed")
     }
 
+    private lazy var replayInterstitials = AVPlayerInterstitialEventMonitor(primaryPlayer: player)
+    var replayMediaEligible: Bool {
+        guard let item, player.currentItem === item, item.status == .readyToPlay,
+              isReady, !lastLoadLive, !fatalErrorEmitted, !terminalLatch.hasEmitted,
+              nativeMediaAdmission?() != false, !player.isExternalPlaybackActive else { return false }
+        let position = item.currentTime().seconds
+        return replayInterstitials.currentEvent == nil && replayAllowsSeek(from: position, through: position)
+    }
+
+    func replayAllowsSeek(from start: Double, through end: Double) -> Bool {
+        guard let item, player.currentItem === item else { return false }
+        return AVReplayPolicy.covers(item.seekableTimeRanges, from: start, through: end, remux: isRemuxMounted)
+    }
+
+    var replayTransportReady: Bool {
+        replayMediaEligible && pendingRequestedSourcePositionSeconds == nil && playbackStartEvidence.positionSettled
+    }
+
+    var replayStepItem: AVPlayerItem? {
+        guard replayTransportReady, !playbackRequested, player.timeControlStatus == .paused,
+              let item, item.presentationSize.width > 0 else { return nil }
+        return item
+    }
+
+    var replayAudioMuted: Bool { player.isMuted }
+
     /// Live playback position in SOURCE seconds. A resumed remux adds its achieved timeline origin; an
     /// unreadable pre-first-sample clock reports that origin instead of zero, protecting stored progress.
     var playbackPositionSeconds: Double {
@@ -3481,15 +3552,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         return pendingPlaybackIntent?.sourceSeconds
     }
 
-    /// Real (non-guessed) Dolby Vision profile evidence recovered from this session's own local remux, if
-    /// one was mounted. `VortXMKVRemuxStream.hlsBuildSignaling` already parses the source's DOVI
-    /// configuration record (dv_profile / dv_bl_signal_compatibility_id) and bakes the result into the RFC
-    /// 6381 CODECS/SUPPLEMENTAL-CODECS strings this reads back out - the same evidence a libmpv demote
-    /// (#148) needs so it stops guessing HDR10 from the bare "is this DV" text flag. The caller must read
-    /// this BEFORE stop(), exactly like `pendingRequestedSourcePositionSeconds` above: stop() tears the
-    /// remux session down (teardownRemux), and a read after that always sees .unknown.
+    /// Prefer the remux classifier when available. A native item can also supply a proven
+    /// profile from its active video track. Capture this evidence before retiring the load.
     var dolbyVisionFallbackInfo: DVPlaybackPolicy.DolbyVisionFallbackInfo {
-        guard let signaling = remuxHLSServer?.signaling, signaling.dolbyVision else { return .unknown }
+        guard activeLoadToken != nil else { return .unknown }
+        guard let signaling = remuxHLSServer?.signaling, signaling.dolbyVision else { return nativeDVFallbackInfo }
         if signaling.videoCodec.hasPrefix("dvh1.05.") {
             // Profile 5: IPT-only Dolby Vision, no HDR10-compatible base layer.
             return DVPlaybackPolicy.DolbyVisionFallbackInfo(profile: 5, baseLayerHDR10Compatible: false)
@@ -3554,12 +3621,32 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     #endif
 
+    #if !os(tvOS)
+    var pictureInPictureGeneration: UInt64 { pipState.generation }
+
+    func reconcileInlinePictureInPicture() {
+        guard pipController == nil, let item, player.currentItem === item,
+              let playerLayer, playerLayer.player === player, activeLoadToken != nil,
+              nativeMediaAdmission?() != false, !fatalErrorEmitted, !terminalLatch.hasEmitted else { return }
+        installPictureInPictureController(on: playerLayer)
+    }
+
+    func retireInlinePictureInPicture() {
+        if pipController != nil { resetPictureInPictureController(for: .presentationRetired) }
+    }
+    #endif
+
     /// Start PiP only when the current controller says it is possible. The state latch suppresses a second
     /// request while AVKit is still deciding, so repeated taps cannot queue duplicate starts.
     @discardableResult
     func startPictureInPicture() -> Bool {
         #if os(tvOS)
         guard tvPictureInPictureState != nil else { return false }
+        #else
+        guard let item, player.currentItem === item, activeLoadToken != nil, !player.isExternalPlaybackActive,
+              let playerLayer, playerLayer.player === player, playerLayer.isReadyForDisplay,
+              pipController?.playerLayer === playerLayer, nativeMediaAdmission?() != false,
+              !fatalErrorEmitted, !terminalLatch.hasEmitted, isReady else { return false }
         #endif
         guard let pictureInPictureController = pipController,
               let generation = pictureInPictureGeneration(for: pictureInPictureController) else { return false }
@@ -3754,7 +3841,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard let label = externalSubLabel else { return [] }
         return [MPVTrack(id: Self.externalSubtitleTrackID, type: "sub",
                          title: label.title, lang: label.lang,
-                         selected: externalSubActive, forced: false)]
+                         selected: externalSubActive, forced: false, isAddedSubtitle: true)]
     }
 
     private func refreshRemuxSourceAudioTracks() {
@@ -3822,7 +3909,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     && source.renditionIndex != nil
                     && source.renditionIndex == selectedRendition,
                 forced: source.isForced,
-                unavailableReason: source.unavailableReason)
+                unavailableReason: source.unavailableReason, subtitleCodec: source.codec)
         }
     }
 
@@ -3859,7 +3946,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
 
         let subtitle: PlaybackIntentPolicy.SubtitleSelection
-        if externalSubActive {
+        if let replaySubtitle, replaySubtitle.revision == subtitleSelectionRevision,
+           replaySelectedSubtitle < 0 || replaySelectedSubtitle == replaySubtitle.id {
+            // A temporary caption must never become a remount's explicit selection.
+            subtitle = .off
+        } else if externalSubActive {
             subtitle = .external
         } else if let currentItem, subGroup != nil {
             subtitle = selectedSourceSubtitleID(item: currentItem).map {
@@ -4031,6 +4122,37 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             sourceSeconds: intent.sourceSeconds)
         mountCurrentAudioReplacement(reason: "audio source selected")
     }
+
+    // A native media-selection notification also retires alignment. Only the selection revision
+    // identifies our own asynchronous switch, including a second pick of the very same track.
+    private var replaySubtitle: (revision: UInt64, id: Int)?
+    var replaySelectionRevision: UInt64 { subtitleSelectionRevision }
+    var replaySelectedSubtitle: Int {
+        if externalSubActive { return Self.externalSubtitleTrackID }
+        guard let item else { return -1 }
+        return selectedSourceSubtitleID(item: item) ?? -1
+    }
+
+    func replaySubtitleAvailable(_ id: Int) -> Bool {
+        guard pendingPlaybackIntent == nil, pendingMediaSelectionIntent == nil, automaticSubtitleRequest == nil else {
+            return false
+        }
+        if id == Self.externalSubtitleTrackID {
+            return externalSubLabel != nil && subtitleRenderer.hasCues && externalSubtitlePermit?() != false
+        }
+        guard !isRemuxMounted, let asset = item?.asset as? AVURLAsset,
+              AVReplayPolicy.localLegible(asset.url, restrictions: asset.referenceRestrictions),
+              let group = subGroup, group.allowsEmptySelection, group.options.indices.contains(id) else { return false }
+        return group.options[id].isPlayable
+    }
+
+    func applyReplaySubtitle(_ id: Int) {
+        let temporary = id < 0 ? replaySubtitle?.id : id
+        setSubtitleTrack(id)
+        // A remount can also race the asynchronous Off operation.
+        replaySubtitle = temporary.map { (subtitleSelectionRevision, $0) }
+    }
+
     /// Selecting an embedded/HLS legible track (or turning subtitles Off) also turns OFF any external overlay
     /// sub, so the two never fight or double up. `id < 0` = Off, which the caller uses for the "Off" row.
     /// `externalSubtitleTrackID` re-selects the already-loaded external overlay (its cues stay parsed across a
@@ -4226,6 +4348,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             guard id < group.options.count else { return }
             requested = group.options[id]
         }
+        if group === audioGroup, !externalSubtitleSettlement.hasPendingIntent {
+            audioCaptionSnapshot = .init(audio: id < 0 ? nil : id,
+                subtitle: subGroup.flatMap { Self.selectedIndex(in: $0, item: item) }, group: subGroup.map(ObjectIdentifier.init),
+                generation: itemGeneration, mount: playbackMountIdentity,
+                revision: subtitleSelectionRevision, alignment: subtitleAlignmentGeneration)
+        } else {
+            audioCaptionSnapshot = nil
+        }
         item.select(requested, in: group)
         refreshSelectionTracks(for: item)
         guard item.currentMediaSelection.selectedMediaOption(in: group) != requested else { return }
@@ -4245,6 +4375,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 self.refreshSelectionTracks(for: item)
             }
         }
+    }
+
+    var readingCaptionText: String? {
+        guard alignedSubtitlePublication?.isRevoked != true,
+              externalSubActive ? externalSubtitlePermit?() != false : nativeSubtitleOverlayBridge != nil else { return nil }
+        return subtitleOverlay?.readingCaptionText
     }
 
     /// The overlay host (in `AVPlayerEngineView`) installs its subtitle overlay here so the engine can push the
@@ -4982,16 +5118,18 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if look.adjustments.bold { attrs[kCMTextMarkupAttribute_BoldStyle as String] = true }
         // The native position is the centre of the first line. Leave automatic placement untouched
         // on reset, and allow room for a second line when moving captions above the controls.
-        if look.adjustments.position != .bottom {
+        let position = look.adjustments.position(in: subtitleViewport)
+        if position != .bottom {
             let key = kCMTextMarkupAttribute_OrthogonalLinePositionPercentageRelativeToWritingDirection as String
-            attrs[key] = look.adjustments.position == .top ? 12.0 : 62.0
+            attrs[key] = position == .top ? 12.0 : 62.0
         }
         if look.background == "outline", look.adjustments.edge != .automatic {
             let edge = look.adjustments.edge == .strong ? kCMTextMarkupCharacterEdgeStyle_Uniform : kCMTextMarkupCharacterEdgeStyle_None
             attrs[kCMTextMarkupAttribute_CharacterEdgeStyle as String] = edge
         }
-        if look.adjustments.fill != .automatic && look.boxAlpha > 0 {
-            attrs[kCMTextMarkupAttribute_CharacterBackgroundColorARGB as String] = [look.boxAlpha, 0, 0, 0]
+        if look.boxAlpha > 0, var box = Self.argbComponents(fromHex: look.boxRGB) {
+            box[0] = look.boxAlpha
+            attrs[kCMTextMarkupAttribute_CharacterBackgroundColorARGB as String] = box
         }
         // Named base sizes (40 / 55 / 72 / 92 libass px on a ~720 canvas) mapped to a percentage of video
         // height: Medium ~= 5%, scaling linearly, so the Smaller/Larger steps visibly change AVPlayer subs too.
@@ -5087,6 +5225,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if badgeMetadataRevision < UInt64.max { badgeMetadataRevision += 1 }
         badgeMetadataAttempted = false; badgeMetadataItem = nil; badgeMetadataSelection = nil
         badgeVideoRange = .unknown; badgeNativeAudioChannels = 0
+        infoFormat = .init()
     }
 
     /// Owned KVO events invalidate both successful and unavailable samples. No self-published retry loop.
@@ -5134,6 +5273,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     && self.audioGroup.flatMap({ item.currentMediaSelection.selectedMediaOption(in: $0) }) === selection
                     && self.selectedRemuxAudioSourceIndex == sourceAudioIndex
             }
+            var info = AVPlaybackInfo.Format(sourceAudioIndex: sourceAudioIndex)
             var range = self.badgeVideoRange
             let enabledVideo = item.tracks.filter {
                 $0.isEnabled && $0.assetTrack?.mediaType == .video
@@ -5143,6 +5283,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             guard current() else { return }
             for track in video {
                 let formats = (try? await track.load(.formatDescriptions)) ?? []
+                guard current() else { return }
+                info.readVideo(formats)
+                info.frameRate = (try? await track.load(.nominalFrameRate)).map(Double.init)
                 guard current() else { return }
                 let ranges = Set(formats.map { format -> String in
                     let codec = CMFormatDescriptionGetMediaSubType(format)
@@ -5172,12 +5315,16 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             if audio.count == 1, let track = audio.first?.assetTrack {
                 let formats = (try? await track.load(.formatDescriptions)) ?? []
                 guard current() else { return }
+                info.readAudio(formats)
                 let counts = Set(formats.map {
                     CMAudioFormatDescriptionGetStreamBasicDescription($0).map { Int($0.pointee.mChannelsPerFrame) } ?? 0
                 })
                 if counts.count == 1, let count = counts.first, (1...64).contains(count) { channels = count }
             }
             guard current() else { return }
+            // A default SDR display request does not prove the stream is SDR.
+            if range != .unknown, range != .sdr { info.range = range }
+            self.infoFormat = info
             self.badgeVideoRange = range; self.badgeNativeAudioChannels = channels
             self.badgeMetadataTask = nil
             // Through the topology gate: readyToPlay starts this load before the audio and subtitle groups
@@ -5193,24 +5340,94 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// for an HLS asset, which reports no AVAssetTrack objects), which the fingerprint tolerates and rebuilds.
     func containerFrameRate() -> Double { containerFPS }
 
-    /// Live playback stats from AVFoundation's access log (the only per-stream telemetry AVPlayer exposes):
-    /// the negotiated + observed bitrates and the indicated resolution. Empty before playback or when the log
-    /// has no events yet.
-    func playbackStats() -> [(String, String)] {
-        guard let event = item?.accessLog()?.events.last else { return [] }
-        var rows: [(String, String)] = []
-        let h = Int(item?.presentationSize.height ?? 0)
-        if h > 0 { rows.append(("Resolution", "\(Int(item?.presentationSize.width ?? 0))×\(h)")) }
-        if event.indicatedBitrate > 0 { rows.append(("Stream bitrate", bitrateString(event.indicatedBitrate))) }
-        if event.observedBitrate > 0 { rows.append(("Observed bitrate", bitrateString(event.observedBitrate))) }
-        if event.numberOfStalls > 0 { rows.append(("Stalls", "\(event.numberOfStalls)")) }
-        return rows
+    /// A readout cannot latch the first-frame receipt or advance the recovery state.
+    private var meterPositionSettled: Bool {
+        recoveryPinnedSourceSeconds == nil && !seekEndBoundary.isPending &&
+            !nativeStartupClock.isSeekPending(generation: itemGeneration)
     }
 
-    private func bitrateString(_ bitsPerSecond: Double) -> String {
-        bitsPerSecond >= 1_000_000
-            ? String(format: "%.1f Mbps", bitsPerSecond / 1_000_000)
-            : String(format: "%.0f kbps", bitsPerSecond / 1_000)
+    /// Current-item evidence is available even for local assets with no access log.
+    func playbackStats() -> [(String, String)] {
+        playbackStats(readMeter: nil)
+    }
+
+    func playbackStats(readMeter: ((PlaybackMeterInput) -> Void)?) -> [(String, String)] {
+        guard let owner = activeLoadToken, let item, player.currentItem === item,
+              nativeMediaAdmission?() != false else { return [] }
+        var rows = [("Player", "AVPlayer")]
+        func add(_ name: String, _ value: String?) {
+            if let value { rows.append((name, value)) }
+        }
+        let selection = audioGroup.flatMap { item.currentMediaSelection.selectedMediaOption(in: $0) }
+        let current = badgeMetadataItem === item && badgeMetadataSelection === selection
+            && infoFormat.sourceAudioIndex == selectedRemuxAudioSourceIndex
+        let format = current ? infoFormat : AVPlaybackInfo.Format()
+        let signaling = remuxHLSServer?.signaling
+        if remuxHLSServer != nil || remuxRemoteMount != nil { add("Container", "HLS · fMP4") }
+        else if isRemuxMounted { add("Container", "fMP4") }
+        if let width = Int(exactly: item.presentationSize.width), let height = Int(exactly: item.presentationSize.height) {
+            add("Resolution", PlaybackInfo.resolution(width, height))
+        }
+        let signaledCodec = signaling?.videoCodec.split(separator: ".").first.map(String.init)
+        add("Video codec", PlaybackInfo.videoCodec(format.videoCodec ?? signaledCodec))
+        add("Frame rate", PlaybackInfo.fps(format.frameRate) ?? PlaybackInfo.fps(signaling?.fps)
+            ?? PlaybackInfo.fps(remuxRemoteMount?.authoritativeFrameRate))
+        let playingRates = item.tracks.filter { $0.isEnabled && $0.currentVideoFrameRate > 0 }
+        if playingRates.count == 1 {
+            add("Measured FPS", PlaybackInfo.fps(Double(playingRates[0].currentVideoFrameRate)))
+        }
+        add("Input range", PlaybackInfo.range(format.range.rawValue))
+        if let selectedRemuxAudioSourceIndex,
+           let source = remuxSourceAudioTracks.first(where: { $0.sourceIndex == selectedRemuxAudioSourceIndex }) {
+            if source.delivery == .transcode {
+                let input = [PlaybackInfo.audioCodec(source.codec),
+                             PlaybackInfo.audioFormat(channels: source.channels, rate: nil)].compactMap { $0 }
+                if !input.isEmpty { add("Source audio", input.joined(separator: " · ")) }
+                add("Delivery", String(localized: "Transcoded for AVPlayer"))
+            } else if source.delivery == .streamCopy {
+                add("Delivery", String(localized: "Stream copy to AVPlayer"))
+            }
+            let produced = source.outputCodec ?? (source.delivery == .transcode ? nil : source.codec)
+            add("Audio codec", PlaybackInfo.audioCodec(format.audioCodec ?? produced))
+            add("Audio format", PlaybackInfo.audioFormat(channels: format.channels ?? source.activeChannels,
+                layout: format.layout, rate: format.sampleRate))
+        } else if audioGroup == nil || selection != nil {
+            let subtypes = selection?.mediaSubTypes ?? []
+            let selected = subtypes.count == 1 ? AVPlaybackInfo.fourCC(subtypes[0].uint32Value) : nil
+            add("Audio codec", PlaybackInfo.audioCodec(format.audioCodec ?? selected))
+            add("Audio format", PlaybackInfo.audioFormat(channels: format.channels,
+                layout: format.layout, rate: format.sampleRate))
+        }
+        let events = item.accessLog()?.events ?? []
+        add("Indicated bitrate", PlaybackInfo.bitrate(events.last?.indicatedBitrate))
+        if readMeter == nil { add("Transfer rate", PlaybackInfo.bitrate(events.last?.observedBitrate)) }
+        let dropped = AVPlaybackInfo.sum(events.map(\.numberOfDroppedVideoFrames))
+        if let dropped { add("Dropped", "\(dropped) total") }
+        if let count = AVPlaybackInfo.sum(events.map(\.numberOfStalls)) { add("Stalls", String(count)) }
+        let now = item.currentTime().seconds
+        let ranges = item.loadedTimeRanges.map {
+            let range = $0.timeRangeValue
+            return (range.start.seconds, range.end.seconds)
+        }
+        if let readMeter {
+            if meterPositionSettled, pendingRequestedSourcePositionSeconds == nil {
+                let span = PlaybackMeterInput.bounds(at: now, ranges: ranges)
+                let sourceSpan = span.flatMap { range -> ClosedRange<Double>? in
+                    let start = range.lowerBound + remuxTimelineOrigin, end = range.upperBound + remuxTimelineOrigin
+                    return start.isFinite && end.isFinite && start < end ? start...end : nil
+                }
+                readMeter(.init(path: isRemuxMounted ? .remux : .direct, revision: seekRequestGeneration,
+                                running: playbackRequested, ahead: span.map { $0.upperBound - now }, cached: sourceSpan,
+                                bytes: PlaybackMeterInput.totalBytes(events.map(\.numberOfBytesTransferred)), dropped: dropped,
+                                activeTransferMbps: events.last.map { $0.observedBitrate / 1e6 }))
+            }
+        } else {
+            add("Buffer", PlaybackInfo.buffer(AVPlaybackInfo.bufferAhead(at: now, ranges: ranges)))
+        }
+        if player.rate.isFinite, player.rate > 0, player.rate != 1 { add("Speed", "\(player.rate.formatted())×") }
+        if player.isExternalPlaybackActive { add("Output route", String(localized: "External playback")) }
+        guard owner == activeLoadToken, player.currentItem === item, nativeMediaAdmission?() != false else { return [] }
+        return rows
     }
 
     /// The codec four-char-code of the selected audible option, lowercased to read like the libmpv codec
@@ -5399,8 +5616,22 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
 
     // MARK: Trickplay / HDR
 
+    private func previewOutputForCurrentItem() -> AVPlayerItemVideoOutput? {
+        guard let output = videoOutput, let item, player.currentItem === item,
+              let token = activeLoadToken, pendingLoadIsCurrent(loadToken: token, generation: itemGeneration),
+              !fatalErrorEmitted, !terminalLatch.hasEmitted else { return nil }
+        #if os(tvOS)
+        if contentIsDolbyVision, !isRemuxMounted, !item.outputs.contains(where: { $0 === output }) {
+            guard HDRDisplayMode.nativeDisplaySwitchSettled, hasProducedPlayableVideoFrame else { return nil }
+            item.add(output)
+            DiagnosticsLog.log("dv", "native preview output attached after presentation wideColor=true")
+        }
+        #endif
+        return output
+    }
+
     func captureFrameJPEGData(maxWidth: CGFloat, completion: @escaping (Data?) -> Void) {
-        guard let output = videoOutput else { completion(nil); return }
+        guard let output = previewOutputForCurrentItem() else { completion(nil); return }
         let time = player.currentTime()
         // Protected (FairPlay) or not-yet-rendered frames return nil here; fail soft (skip this capture tick).
         guard let pixelBuffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else {
@@ -5418,7 +5649,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
     }
 
-    /// Immutable BGRA image -> downscaled JPEG; rendering and encoding remain off-main.
+    /// Render the acquired image to an SDR thumbnail without changing the player's output settings.
     nonisolated private static func encodeJPEG(from ci: CIImage, maxWidth: CGFloat, context: CIContext) -> Data? {
         let width = ci.extent.width
         guard width > 0, ci.extent.height > 0 else { return nil }
@@ -5465,10 +5696,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
         pipDelegate = callback
         pictureInPictureController.delegate = callback
-        // Allow AVKit to enter PiP automatically when this inline layer backgrounds. Explicit starts still go
-        // through startPictureInPicture(), so the manual button and automatic entry share the same state truth.
+        // Only an explicit, admitted player action can start PiP. Background audio has its own policy.
         #if os(iOS)
-        pictureInPictureController.canStartPictureInPictureAutomaticallyFromInline = true
+        pictureInPictureController.canStartPictureInPictureAutomaticallyFromInline = false
         #endif
         pipController = pictureInPictureController
         let generation = pipState.attach(
@@ -5481,8 +5711,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         observePictureInPicture(pictureInPictureController, generation: generation, callback: callback)
     }
 
-    /// Retire every KVO/delegate edge only when its owning engine or physical layer is going away. The old
-    /// controller is stopped after its delegate is cleared, so a late AVKit callback cannot revive state.
+    /// Retire callbacks before stopping the presentation so a late AVKit event cannot revive it.
     private func resetPictureInPictureController(for event: AVPlayerPictureInPictureOwnershipEvent) {
         guard event.invalidatesController else { return }
         let retiredController = pipController
@@ -5583,6 +5812,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         #endif
         #if os(tvOS)
         if owns(item, loadToken: loadToken) { reconcileTVPictureInPicture() }
+        #else
+        if owns(item, loadToken: loadToken) { reconcileInlinePictureInPicture() }
         #endif
         let observedGeneration = itemGeneration
         nativeStartupClock.reset(generation: observedGeneration)
@@ -6037,11 +6268,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                         "dv", "AVPlayer ready -> native criteria unavailable after fail-soft preflight; no criterion constructed")
                 }
                 #endif
-                // Case-C visibility (#76 b166): a NATIVE DV mp4 reached readyToPlay on ozdek's device, played
-                // its Atmos audio, but produced NO video and misreported 3840x2160 as 1280x720. Dump every
-                // video track's format description once per DV-flagged load so the next diagnostics export
-                // names WHAT VideoToolbox refused (fourcc / coded dimensions / dvcC-dvvC presence / enabled).
-                if isRemuxMounted || contentIsDolbyVision { logDVVideoTrackDiagnostics(item) }
+                // Native movie labels can omit DV. Probe the already attached asset, never
+                // the source URL, and keep ordinary live streams out of this movie repair.
+                let nativeMovie = !lastLoadLive && lastLoadURL.map {
+                    PlayerEngineRouter.isAVPlayerContainer($0) && !PlayerEngineRouter.isHLS($0)
+                } == true
+                if isRemuxMounted || contentIsDolbyVision || nativeMovie {
+                    logDVVideoTrackDiagnostics(item)
+                }
                 // An output change during initial loading predates the ready item.
                 reconcileMovieOutput(item, loadToken: loadToken)
             }
@@ -6185,21 +6419,20 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
     }
 
-    /// Case-C diagnostics (#76 b166): once per DV-flagged load that reaches readyToPlay, log every video
-    /// track's sample-entry fourcc, coded dimensions, natural size, enabled flag, and which sample
-    /// description extension atoms (dvcC/dvvC/hvcC/...) are present. This is the data that separates "the
-    /// file's DV carriage is one tvOS cannot decode" (audio over black, wrong presentationSize) from any
-    /// app-side cause. b176 (#76): it also ACTS on an AVPlayer-incompatible hev1/dvhe entry on the native DV
-    /// lane, routing it through the remux lane (or to libmpv HDR10) instead of leaving it black. Fail-soft:
-    /// any load error just logs.
+    /// A native MP4 may carry Dolby Vision even when its release label omits it. Only one
+    /// unambiguous, enabled video track on the exact current item can authorize a repair.
     private func logDVVideoTrackDiagnostics(_ item: AVPlayerItem) {
+        guard let token = activeLoadToken else { return }
+        let generation = itemGeneration
         let asset = item.asset
         Task { @MainActor in
+            @MainActor func current() -> Bool {
+                pendingLoadIsCurrent(loadToken: token, generation: generation)
+                    && self.item === item && player.currentItem === item
+                    && !fatalErrorEmitted && !terminalLatch.hasEmitted
+            }
             let tracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
-            // Identity guard (#76 rework): the awaits here can straddle a source/episode switch; without it the
-            // repair below would judge the OLD item's fourcc and ACT on the NEW load (forcing a healthy hvc1
-            // load through remux, or wrongly demoting). Same pattern as loadChapters/loadSelectionGroups.
-            guard player.currentItem === item else { return }   // a newer file loaded meanwhile
+            guard current() else { return }
             if tracks.isEmpty {
                 // Neutral: an HLS asset (every healthy remux play) reports no AVAssetTrack objects here, so this
                 // is NOT an error and NOTHING keys logic off it. The native-lane repair below reads real tracks.
@@ -6209,7 +6442,13 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             for track in tracks {
                 let descs = (try? await track.load(.formatDescriptions)) ?? []
                 let natural = (try? await track.load(.naturalSize)) ?? .zero
-                let enabled = (try? await track.load(.isEnabled)) ?? true
+                let enabled = (try? await track.load(.isEnabled)) ?? false
+                guard current() else { return }
+                let activeVideo = item.tracks.filter {
+                    $0.isEnabled && $0.assetTrack?.mediaType == .video
+                }
+                let selected = enabled && descs.count == 1 && activeVideo.count == 1
+                    && activeVideo.first?.assetTrack?.trackID == track.trackID
                 if descs.isEmpty {
                     DiagnosticsLog.log("dv", "video track id=\(track.trackID) has NO format description natural=\(Int(natural.width))x\(Int(natural.height)) enabled=\(enabled)")
                     continue
@@ -6222,22 +6461,31 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                         fourcc.append(byte >= 32 && byte < 127 ? Character(UnicodeScalar(byte)) : "?")
                     }
                     let dims = CMVideoFormatDescriptionGetDimensions(desc)
-                    var atoms = "none"
-                    if let ext = CMFormatDescriptionGetExtension(
-                        desc, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms),
-                       let dict = ext as? [String: Any] {
-                        atoms = dict.keys.sorted().joined(separator: ",")
+                    let atoms = CMFormatDescriptionGetExtension(
+                        desc, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms)
+                        as? [String: Any] ?? [:]
+                    let configuration = DVPlaybackPolicy.NativeDVConfiguration(
+                        dvcC: atoms["dvcC"] as? Data, dvvC: atoms["dvvC"] as? Data)
+                    let transfer = CMFormatDescriptionGetExtension(
+                        desc, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+                    let range: String
+                    if transfer == (kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ as String) {
+                        range = "PQ"
+                    } else if transfer == (kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String) {
+                        range = "HLG"
+                    } else {
+                        range = transfer == nil ? "unknown" : "other"
                     }
-                    DiagnosticsLog.log("dv", "video track id=\(track.trackID) fourcc=\(fourcc) coded=\(dims.width)x\(dims.height) natural=\(Int(natural.width))x\(Int(natural.height)) enabled=\(enabled) atoms=[\(atoms)]")
-                    // #76: hev1/dvhe carry parameter sets IN-BAND; AVFoundation decodes DV/HEVC only from the
-                    // out-of-band hvc1/dvh1 form, so a native DV MP4/MOV with this entry reaches readyToPlay and
-                    // renders BLACK over decoded audio. Route it through the remux lane (which rewrites the sample
-                    // entry to hvc1/dvh1) immediately, rather than sitting on black until the audio-over-black
-                    // watchdog. Native DV lane only (the remux output is already hvc1/dvh1); one-shot per load.
-                    // The identity re-check covers the per-track awaits above, which can also straddle a switch.
-                    if !isRemuxMounted, contentIsDolbyVision, !incompatibleEntryHandled,
-                       player.currentItem === item,
-                       fourcc == "hev1" || fourcc == "dvhe" {
+                    let facts = configuration.map {
+                        "profile=\($0.profile) level=\($0.level) compatibility=\($0.compatibilityID) "
+                            + "bl=\($0.hasBaseLayer) el=\($0.hasEnhancementLayer) rpu=\($0.hasRPU)"
+                    } ?? "profile=unknown"
+                    DiagnosticsLog.log("dv", "video track id=\(track.trackID) fourcc=\(fourcc) coded=\(dims.width)x\(dims.height) natural=\(Int(natural.width))x\(Int(natural.height)) enabled=\(enabled) selected=\(selected) atoms=[\(atoms.keys.sorted().joined(separator: ","))] transfer=\(range) \(facts)")
+                    guard selected, !isRemuxMounted, !incompatibleEntryHandled, current() else { continue }
+                    nativeDVFallbackInfo = configuration?.fallbackInfo ?? .unknown
+                    if DVPlaybackPolicy.nativeDVRequiresRemux(
+                        sampleEntry: fourcc, configuration: configuration, contentIsDolbyVision: contentIsDolbyVision) {
+                        contentIsDolbyVision = true
                         incompatibleEntryHandled = true
                         repairIncompatibleDVSampleEntry(fourcc)
                         return
@@ -6247,22 +6495,15 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
     }
 
-    /// Post-attach hev1/dvhe repair (#76). AVFoundation cannot decode a Dolby Vision HEVC track whose sample
-    /// entry is hev1/dvhe (in-band parameter sets): it reaches readyToPlay and plays audio over a black picture.
-    /// The remux lane re-opens the SAME source with libav (container-agnostic: MP4 demuxes as readily as MKV)
-    /// and re-muxes to fMP4 with an hvc1/dvh1 sample entry, so re-mount THIS url through it for true DV. When the
-    /// remux lane is off for this display, demote straight to libmpv HDR10 (honest) instead of waiting for the
-    /// audio-over-black watchdog. Runs on the main actor (the diagnostics Task hops there before calling this).
+    /// Re-open the same native movie through the existing sample-entry repair or P7 converter.
+    /// The transport switch still governs whether a remux can begin.
     @MainActor
     private func repairIncompatibleDVSampleEntry(_ fourcc: String) {
         guard let url = lastLoadURL, let loadToken = activeLoadToken else { return }
-        // `dvRemuxEngaged`, so an explicit "Prefer AVPlayer" pick repairs the sample entry through the remux
-        // lane (true DV) instead of demoting to libmpv HDR10 the moment the toggle happens to be off.
         if VortXRemuxHLSServer.deliveryEnabled,
            PlayerEngineRouter.dvRemuxEngaged(dvDisplayCapable: DVDisplaySupport.isCapable) {
-            DiagnosticsLog.log("dv", "native DV \(fourcc) sample entry is not AVPlayer-decodable (black over audio) -> re-mounting \(url.host ?? "?") through the remux lane for hvc1 repair")
+            DiagnosticsLog.log("dv", "native DV \(fourcc) requires compatible sample entry or profile conversion -> remux")
             VXProbe.log("dv", "native DV \(fourcc) -> remux re-mount (hvc1/dvh1 repair)")
-            forceRemux = true
             loadFile(
                 url, headers: lastLoadHeaders, live: lastLoadLive,
                 audioSidecar: nil, reusing: loadToken
@@ -6271,8 +6512,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             guard !fatalErrorEmitted else { return }
             guard claimTerminalAndRetireContribution(generation: itemGeneration) else { return }
             fatalErrorEmitted = true
-            DiagnosticsLog.log("dv", "native DV \(fourcc) sample entry is not AVPlayer-decodable and the remux lane is off -> demoting to libmpv HDR10")
-            VXProbe.log("dv", "native DV \(fourcc) -> libmpv HDR10 (remux lane off)")
+            DiagnosticsLog.log("dv", "native DV \(fourcc) requires repair but remux is off -> player fallback")
+            VXProbe.log("dv", "native DV \(fourcc) -> player fallback (remux lane off)")
             emit(
                 MPVProperty.endFileError,
                 "Dolby Vision sample entry not decodable (\(fourcc))",
@@ -6361,7 +6602,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
            nativeStartupClock.hasAdvanced(generation: itemGeneration) { return true }
         if playerLayer?.isReadyForDisplay == true { return true }
         if let tracks = item?.tracks, tracks.contains(where: { $0.currentVideoFrameRate > 0 }) { return true }
-        if let output = videoOutput,
+        if let output = videoOutput, item?.outputs.contains(where: { $0 === output }) == true,
            output.hasNewPixelBuffer(forItemTime: CMTime(seconds: seconds, preferredTimescale: 600)) {
             return true
         }
@@ -6899,7 +7140,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         return group.options.enumerated().map { idx, opt in
             MPVTrack(id: idx, type: type, title: opt.displayName,
                      lang: opt.extendedLanguageTag ?? "", selected: flags[idx],
-                     forced: opt.hasMediaCharacteristic(.containsOnlyForcedSubtitles))
+                     forced: opt.hasMediaCharacteristic(.containsOnlyForcedSubtitles),
+                     unavailableReason: opt.isPlayable ? nil : String(localized: "This track cannot play on this device."),
+                     hearingImpaired: opt.hasMediaCharacteristic(.describesMusicAndSoundForAccessibility)
+                        || opt.hasMediaCharacteristic(.transcribesSpokenDialogForAccessibility),
+                     original: opt.hasMediaCharacteristic(.isOriginalContent),
+                     subtitleCodec: type == "sub" ? SubtitleTrackInspection.codec(opt.mediaSubTypes) : nil)
         }
     }
 
@@ -6912,6 +7158,23 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         #if os(iOS)
         if !pictureZoomAllowed { retireZoomForCaptionSelection() }
         #endif
+        let snapshot = audioCaptionSnapshot
+        audioCaptionSnapshot = nil
+        if let snapshot, let audioGroup, !externalSubtitleSettlement.hasPendingIntent,
+           !externalSubActive || snapshot.subtitle == nil,
+           nativeMediaAdmission?() != false, externalSubtitlePermit?() != false,
+           alignedSubtitlePublication?.isRevoked != true,
+           snapshot.matches(audio: Self.selectedIndex(in: audioGroup, item: changedItem),
+                            subtitle: subGroup.flatMap { Self.selectedIndex(in: $0, item: changedItem) },
+                            group: subGroup.map(ObjectIdentifier.init),
+                            generation: itemGeneration, mount: playbackMountIdentity,
+                            revision: subtitleSelectionRevision, alignment: subtitleAlignmentGeneration) {
+            // Refresh audio facts without retiring the current caption's timing or source permission.
+            retireBadgeMetadata()
+            refreshSelectionTracks(for: changedItem)
+            publishTrackListIfTopologyReady()
+            return
+        }
         // A notification from our exact ordinary raw-mount deselection is expected. It must not
         // manufacture a new automatic request, nor cancel its own captured original reference.
         // Different legible selection, item, revision or user/manual intent still retires immediately.
@@ -6985,6 +7248,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func teardownObservers() {
+        audioCaptionSnapshot = nil
         movieRouteObservation = nil
         replacementReadyDeadlineTask?.cancel()
         replacementReadyDeadlineTask = nil

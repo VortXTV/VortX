@@ -9,7 +9,11 @@ import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.sources.ResolvedPin
+import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceQuickFilterIndex
+import com.vortx.android.sources.SourceSortPolicy
+import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.sources.SourceQuickFilters
 import com.vortx.android.sources.sourceSearchFacts
 import java.lang.ref.WeakReference
@@ -26,6 +30,23 @@ internal class SourceFilterRows(private val rows: List<StreamGroup>) {
         (rows === other.rows || rows.size == other.rows.size && rows.indices.all { rows[it] === other.rows[it] })
 
     override fun hashCode(): Int = rows.fold(1) { hash, group -> 31 * hash + System.identityHashCode(group) }
+}
+
+/** Keep the already admitted rows visible while scoring. A replacement publication,
+ *  title or profile owns new state, so an older job cannot publish into it. */
+@Composable
+internal fun rememberManualBest(
+    scope: Any, groups: List<StreamGroup>, prefs: SourcePrefsSnapshot, pin: ResolvedPin?,
+    releases: UsenetReleaseMemory.Snapshot,
+): List<StreamGroup> {
+    if (!prefs.useAddonOrder || groups.isEmpty()) return groups
+    val displayed = remember(scope, SourceFilterRows(groups), prefs, pin, releases) { mutableStateOf(groups) }
+    LaunchedEffect(displayed) {
+        displayed.value = withContext(Dispatchers.Default) {
+            SourceSortPolicy.manualBest(groups, prefs, pin, releases)
+        }
+    }
+    return displayed.value
 }
 
 @Composable

@@ -533,7 +533,7 @@ struct ProfilePickerView: View {
             ProfilePickerActionTile(title: "Add", symbol: "plus", side: side, nameTextSize: nameTextSize) {
                 guard pickerAdmissionPermits else { return }
                 deferredSelection.cancel()
-                editorProfile = UserProfile(name: "", avatar: "🎬", accentID: theme.accentID)
+                editorProfile = ProfilePreferenceCopy.newDraft()
             }
         } else {
             ProfilePickerActionTile(title: isEditing ? "Done" : "Edit",
@@ -1303,7 +1303,11 @@ struct ProfileEditorView: View {
     @State private var signInNeeded = false      // an own-account profile with no stored token
     @StateObject private var profileAction = ProfileMutationPresentation()
 
-    private var isNew: Bool { !store.profiles.contains { $0.id == original.id } }
+    @State private var isNew: Bool
+    @State private var draftSelection = ContinueWatchingPreferences.selectionEpoch
+    @State private var chosenAccent: String?
+    @State private var copyPreview: CopyPreview?
+    @State private var copyGroups = Set<ProfilePreferenceCopy.Group>()
 
     private var usesWideEditorLayout: Bool {
         #if os(tvOS)
@@ -1327,6 +1331,9 @@ struct ProfileEditorView: View {
     init(original: UserProfile) {
         self.original = original
         _draft = State(initialValue: original)
+        // Retiring an edited profile must never turn this sheet into an Add form. Conversely,
+        // a concurrent insertion cannot turn a retry into an edit of the new occupant.
+        _isNew = State(initialValue: original.name.isEmpty && !ProfileStore.shared.profiles.contains { $0.id == original.id })
         _pinText = State(initialValue: "")   // stored PINs are hashes; the field only ever takes a NEW pin
     }
 
@@ -1417,16 +1424,21 @@ struct ProfileEditorView: View {
                     }
                     .profileFocusSection()
 
-                    // ThemeAccentPicker / ThemeBackgroundPicker live in SourcesTV/SettingsView.swift
-                    // (not compiled into iOS/macOS). On tvOS use them verbatim; on iOS/macOS use the
-                    // file-local equivalents below, built from the same shared ChipButtonStyle.
-                    #if os(tvOS)
-                    ThemeAccentPicker(selection: $draft.accentID).profileFocusSection()
-                    ThemeBackgroundPicker(oled: $draft.oled).profileFocusSection()
-                    #else
-                    ProfileAccentPicker(selection: $draft.accentID).profileFocusSection()
-                    ProfileBackgroundPicker(oled: $draft.oled).profileFocusSection()
-                    #endif
+                    if isNew { copyChoices }
+                    if !copyGroups.contains(.appearance) {
+                        // ThemeAccentPicker / ThemeBackgroundPicker live in SourcesTV/SettingsView.swift
+                        // (not compiled into iOS/macOS). On tvOS use them verbatim; on iOS/macOS use the
+                        // file-local equivalents below, built from the same shared ChipButtonStyle.
+                        #if os(tvOS)
+                        if isNew { ThemeAccentPicker(selection: draftAccent).profileFocusSection() }
+                        else { ThemeAccentPicker(selection: $draft.accentID).profileFocusSection() }
+                        ThemeBackgroundPicker(oled: $draft.oled).profileFocusSection()
+                        #else
+                        if isNew { ProfileAccentPicker(selection: draftAccent).profileFocusSection() }
+                        else { ProfileAccentPicker(selection: $draft.accentID).profileFocusSection() }
+                        ProfileBackgroundPicker(oled: $draft.oled).profileFocusSection()
+                        #endif
+                    }
 
                     if draft.isOwner {
                         // The owner IS the main account; offering "its own account" here once
@@ -1518,6 +1530,7 @@ struct ProfileEditorView: View {
                             core.refreshNativeProfileEditBinding(draft.id)
                             save()
                         }.buttonStyle(ChipButtonStyle(selected: false))
+                            .disabled(!canSave)
                         Button("Account settings") { accountHelpNeeded = true }
                             .buttonStyle(ChipButtonStyle(selected: false))
                     }
@@ -1617,19 +1630,176 @@ struct ProfileEditorView: View {
                             })
     }
 
+    // Resolve the same checked colour for the picker and the submitted draft. Setting a PIN
+    // or selecting Kids immediately drops an inherited colour without erasing a manual pick.
+    private var draftAccent: Binding<String> {
+        Binding(get: {
+            let current = draftSelection == ContinueWatchingPreferences.selectionEpoch ? copyBinding?.profileID : nil
+            return ProfilePreferenceCopy.draftAccent(for: draft, chosen: chosenAccent, source: store.active,
+                authorisedID: current, accents: Set(ThemeManager.accents.map(\.id)))
+        }, set: { chosenAccent = $0 })
+    }
+
+    private struct CopyPreview: Equatable {
+        let binding: PlaybackMutationOwnershipPolicy.NativeBinding
+        let selection: UInt64
+        let values: ProfilePreferenceCopy
+    }
+
+    private var copyBinding: PlaybackMutationOwnershipPolicy.NativeBinding? {
+        guard isNew, !draft.isKids, !draft.hasPin, pinText.isEmpty,
+              !store.profiles.contains(where: { $0.id == draft.id }),
+              nativeSync.isSignedIn, nativeSync.accountRestoreState == .ready,
+              !nativeSync.accountSignInAgainRequired, let accountID = nativeSync.account?.id,
+              let source = store.active,
+              let owner = HomeCatalogueStore.shared.owner, case .native(let binding?) = owner.target,
+              binding.profileID == source.id, binding.credential.scope == CredentialScope(canonicalRemoteAccountID: accountID),
+              core.isUnrestrictedActiveAdult(owner.target) else { return nil }
+        return binding
+    }
+
+    private func preferencePreview() -> CopyPreview? {
+        guard let binding = copyBinding, let source = store.active else { return nil }
+        var categories: Set<String> = [HubCategoryKey.discoverSection, HubCategoryKey.streamingSection,
+                                       HubCategoryKey.genresSection, HubCategoryKey.decadesSection]
+        categories.formUnion(DiscoverList.allCases.map(HubCategoryKey.discover))
+        categories.formUnion(CollectionsHubModel.genreList.map(HubCategoryKey.genre))
+        categories.formUnion(CollectionsHubModel.decadeList.map(HubCategoryKey.decade))
+        guard let values = ProfilePreferenceCopy(source: source, selectedID: store.activeID,
+            authenticated: nativeSync.isSignedIn, accents: Set(ThemeManager.accents.map(\.id)),
+            categories: categories, installedKeys: core.allCatalogs.map(\.key),
+            home: HomeCatalogueStore.shared.layout) else { return nil }
+        return .init(binding: binding, selection: ContinueWatchingPreferences.selectionEpoch, values: values)
+    }
+
+    private var previewIsCurrent: Bool {
+        guard let copyPreview else { return false }
+        return copyBinding == copyPreview.binding && copyPreview.selection == ContinueWatchingPreferences.selectionEpoch
+    }
+
+    @ViewBuilder private var copyChoices: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            if let preview = copyPreview {
+                if previewIsCurrent, let source = store.active {
+                    Text("Copy from \(source.name)").font(Theme.Typography.cardTitle)
+                    Text("Choose what to copy. Accounts, history, PINs and parental settings stay separate.")
+                    if let appearance = preview.values.appearance,
+                       let accent = ThemeManager.accents.first(where: { $0.id == appearance.accent }) {
+                        copyButton(.appearance, title: "Appearance")
+                        let background = appearance.oled ? String(localized: "OLED Black") : String(localized: "Warm")
+                        let scale = appearance.scale.formatted(.percent.precision(.fractionLength(0)))
+                        Text("\(accent.label) · \(background) · Text size \(scale)")
+                    }
+                    copyButton(.layout, title: "Tabs and collections")
+                    let layout = preview.values.layout
+                    let hidden = [layout.hideLiveTab, layout.hideDiscoverTab, layout.hideLibraryTab, layout.hideSearchTab]
+                        .filter { $0 == true }.count
+                    let collections = [layout.showCollectionsHome, layout.showCollectionsDiscover].filter { $0 == true }.count
+                    Text("Tabs hidden \(hidden)/4 · Categories hidden \(layout.hiddenHubCategories?.count ?? 0) · Collection hubs shown \(collections)/2")
+                    if let rows = preview.values.catalogues, !draft.usesOwnAccount {
+                        copyButton(.catalogues, title: "Home catalogue order and visibility")
+                        Text("Home rows \(preview.values.rowCount) · Hidden \(rows.visibility.count). Folders become individual rows on this device.")
+                    } else if copyGroups.contains(.catalogues) {
+                        Text("Catalogue order needs a shared account. Clear the selection to continue.")
+                    }
+                } else if !profileAction.isRunning {
+                    Text("This selection is no longer available. Clear it to continue. Both profiles must be free of PINs and Kids restrictions.")
+                }
+                Button("Clear selection") { copyGroups.removeAll(); copyPreview = nil }
+                    .buttonStyle(ChipButtonStyle(selected: false))
+            } else if copyBinding != nil {
+                Button {
+                    copyPreview = preferencePreview()
+                } label: {
+                    Label("Choose preferences to copy", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(ChipButtonStyle(selected: false))
+            } else {
+                Text("To copy preferences, sign in, open an adult profile and choose Add Profile in Settings. Neither profile can have a PIN or Kids restrictions.")
+            }
+        }
+        .font(Theme.Typography.label)
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .fixedSize(horizontal: false, vertical: true)
+        .profileFocusSection()
+    }
+
+    private func copyButton(_ group: ProfilePreferenceCopy.Group, title: LocalizedStringKey) -> some View {
+        let selected = copyGroups.contains(group)
+        return Button {
+            if selected { copyGroups.remove(group) } else { copyGroups.insert(group) }
+        } label: {
+            Label(title, systemImage: selected ? "checkmark.circle.fill" : "circle")
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .buttonStyle(ChipButtonStyle(selected: selected))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func createWithPreferences(_ profile: UserProfile, preview: CopyPreview?,
+                                       groups: Set<ProfilePreferenceCopy.Group>,
+                                       admission: CoreBridge.NativeProfileActionAdmission) async -> Bool {
+        guard !Task.isCancelled, let binding = copyBinding, admission.target == .native(binding),
+              admission.credential == binding.credential, admission.profileID == binding.profileID,
+              let source = store.active else { return false }
+        func submit(_ submitted: UserProfile) async throws {
+            try await core.saveNativeProfile(submitted, creating: true, target: admission.target,
+                preferenceAdmission: { state, host in
+                    ProfilePreferenceCopy.admits(source: source, destination: submitted.id, state: state, host: host)
+                })
+            // Adding a profile changes the account generation. Check the original installation
+            // and the new acknowledged projection, never retry as an edit of a new occupant.
+            guard case .native(let after?) = PlaybackMutationTarget.capture(core: core),
+                  after.credential == binding.credential, after.sessionGeneration == binding.sessionGeneration,
+                  after.profileID == binding.profileID,
+                  let saved = store.profiles.first(where: { $0.id == submitted.id }),
+                  !saved.isKids, !saved.hasPin, saved.name == submitted.name, saved.avatar == submitted.avatar,
+                  saved.accentID == submitted.accentID, saved.oled == submitted.oled,
+                  saved.textScale == submitted.textScale, saved.discovery == submitted.discovery else {
+                throw VortxNativeError.superseded
+            }
+        }
+        if groups.isEmpty {
+            // An inherited default is also a read from the outgoing viewer. A restriction
+            // arriving while Save waits must invalidate it, even without explicit groups.
+            guard draftSelection == ContinueWatchingPreferences.selectionEpoch,
+                  chosenAccent == nil, profile.accentID == source.accentID else { return false }
+            do { try await submit(profile); return true } catch { return false }
+        }
+        guard let preview, preview.binding == binding, preferencePreview() == preview else { return false }
+        return await preview.values.create(profile, groups: groups, account: binding.credential.namespace,
+            current: { previewIsCurrent && copyPreview == preview && copyGroups == groups }, commit: submit)
+    }
+
     private var canSave: Bool {
         !draft.name.trimmingCharacters(in: .whitespaces).isEmpty
             && (pinText.isEmpty || pinText.count == 4)
+            && (!isNew || !store.profiles.contains { $0.id == draft.id })
+            && (copyGroups.isEmpty || (previewIsCurrent && (!copyGroups.contains(.catalogues) || !draft.usesOwnAccount)))
     }
 
     private func save() {
+        guard canSave else { return }
         draft.name = draft.name.trimmingCharacters(in: .whitespaces)
         if !pinText.isEmpty {
             draft.pin = UserProfile.pinHash(pinText, profileID: draft.id)
         }
         // empty field keeps the existing PIN; Remove PIN cleared it explicitly
         let admission = core.captureNativeProfileActionAdmission()
+        if isNew { draft.accentID = draftAccent.wrappedValue }
         let profile = draft, creating = isNew, preferenceBaseline = original
+        let inheritedAccent = creating && chosenAccent == nil && profile.accentID != original.accentID
+        if !copyGroups.isEmpty || inheritedAccent {
+            guard creating else { return }
+            let groups = copyGroups, preview = copyPreview
+            profileAction.start(operation: {
+                await createWithPreferences(profile, preview: preview, groups: groups, admission: admission)
+            }, failureMessage: {
+                String(localized: "Couldn’t confirm the profile and its preferences. Check your profiles and review the selection before trying again.")
+            }, onSuccess: { dismiss() })
+            return
+        }
         profileAction.start(operation: { await store.saveNative(profile, creating: creating, admission: admission, preferenceBaseline: preferenceBaseline) },
                             failureMessage: { store.nativeProfileError ?? "Profile could not be saved. Please retry." },
                             onSuccess: { dismiss() })

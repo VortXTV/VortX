@@ -19,6 +19,8 @@ private final class DecodeControl: @unchecked Sendable {
 @MainActor private final class ScrubThumbnailsStore {
     nonisolated static let control = DecodeControl()
     var records = 0
+    var releases = 0
+    func cancelCapture() { releases += 1 }
     nonisolated static func decodeCapturedFrame(_ data: Data, at time: Double) -> FixtureImage? {
         control.begin()
         return FixtureImage()
@@ -108,7 +110,7 @@ private struct TrickplayCaptureSource: Equatable, Sendable {
         view.localTrickplayCaptureGeneration += 1
         ScrubThumbnailsStore.control.proceed()
         await awaitCondition("\(label) stale decode completes") { view.lastWatchdog?.isCancelled == true }
-        check("\(label) stale decode cannot publish a frame", view.scrubThumbnails.records == 0)
+        check("\(label) stale decode cannot publish a frame", view.scrubThumbnails.records == 0 && view.scrubThumbnails.releases == 0)
 
         capture(view, fixture)
         await awaitCondition("\(label) current decoder starts") { ScrubThumbnailsStore.control.starts == starts + 2 }
@@ -128,6 +130,7 @@ private struct TrickplayCaptureSource: Equatable, Sendable {
         await awaitCondition("\(label) nil completion") { view.lastWatchdog?.isCancelled == true }
         check("\(label) nil result releases capture without JPEG work", !view.localTrickplayCaptureInFlight
               && view.scrubThumbnails.records == 1 && ScrubThumbnailsStore.control.starts == starts + 3)
+        check("\(label) every owned completion releases its capture authority", view.scrubThumbnails.releases == 3)
     }
     static func main() async {
         await run("tvOS", capture: { $0.captureTV($1) })

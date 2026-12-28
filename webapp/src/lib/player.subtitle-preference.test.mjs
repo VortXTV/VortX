@@ -32,6 +32,7 @@ globalThis.localStorage = {
 
 const createdTracks = [];
 globalThis.document = {
+  documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } },
   createElement(tag) {
     assert.equal(tag, "track");
     const element = {
@@ -134,4 +135,23 @@ test("mode policy disables all tracks when off and only always falls back", () =
   ];
   apply(always, "always", "de");
   assert.deepEqual(always.map((track) => track.mode), ["showing", "disabled"]);
+});
+
+test("a later exact region gets a place within the three attached file limit", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  t.after(() => updateSettings({ subtitleLang: "fr" }));
+  updateSettings({ subtitleLang: "en-GB", subtitlesMode: "always" });
+  const video = fakeVideo();
+  await player.__playerTestHooks.addSubtitleTracks(video, ["en-US", "en-US", "en-US", "en-GB"]
+    .map((lang, i) => ({ lang, url: "https://example.test/" + i + ".vtt" })));
+  assert.deepEqual(video.children.map(row => row.srclang), ["en-US", "en-US", "en-GB"]);
+  assert.equal(video.children[2].track.mode, "showing");
+});
+
+test("first available cannot silently substitute an incompatible script", () => {
+  for (const mode of ["forced", "always"]) {
+    const row = { language: "zh-Hans", mode: "disabled", forced: mode === "forced" };
+    player.__playerTestHooks.applySubtitlePreference([row], mode, "zh-Hant");
+    assert.equal(row.mode, "disabled");
+  }
 });

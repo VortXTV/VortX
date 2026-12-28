@@ -128,6 +128,8 @@ packages:
   AetherEngine:
     url: https://github.com/superuser404notfound/AetherEngine
     exactVersion: "7.85.0"
+    # Runtime opt-ins. Curve folding uses the native playback route, not the dual-layer compositor.
+    traits: [DolbyVisionFelCurves, DolbyVisionStillReshaping, DTSXObjectAudio]
   # AetherEngine allows newer patches. On a fresh resolve, request the same versions
   # whose commits we verify. Only AetherEngine should link these packages.
   FFmpegBuild:
@@ -268,6 +270,8 @@ targets:
       # single source of truth (repo-root CHANGELOG.md); no copy, stays in sync.
       - path: ../CHANGELOG.md
         buildPhase: resources
+      - path: ../webapp/src/lib/filmOrders.json
+        buildPhase: resources
     dependencies:
       - package: GoogleCast
         product: GoogleCastDynamic
@@ -311,7 +315,7 @@ targets:
         # slice is kernel-only (the script's --no-server fallback): it would fail at link.
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VORTX_ENGINE_SERVER VORTX_AETHER_ENGINE"
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "307"
+        CURRENT_PROJECT_VERSION: "313"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: "YES"
@@ -421,6 +425,8 @@ targets:
       # single source of truth (repo-root CHANGELOG.md); no copy, stays in sync.
       - path: ../CHANGELOG.md
         buildPhase: resources
+      - path: ../webapp/src/lib/filmOrders.json
+        buildPhase: resources
     dependencies:
       - package: MPVKit
         product: MPVKit-GPL # macos-arm64_x86_64 slice
@@ -473,7 +479,7 @@ targets:
         SWIFT_INCLUDE_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/include/vortx"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VORTX_AETHER_ENGINE"
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "307"
+        CURRENT_PROJECT_VERSION: "313"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: "YES"
         # Base plist (merged under the generated keys) carrying the ATS arbitrary-loads exception +
@@ -514,6 +520,7 @@ targets:
       - path: SourcesTV
         excludes:
           - TopShelfExtension/**
+      - SourcesiOS/DownloadSubtitleFile.swift
       # The same Debrid Cloud browser used by iOS and Mac, with tvOS focus and player routing gated
       # inside the view. Keeping one source preserves the existing provider and keychain boundaries.
       - SourcesiOS/DebridLibraryView.swift
@@ -566,6 +573,8 @@ targets:
       # single source of truth (repo-root CHANGELOG.md); no copy, stays in sync.
       - path: ../CHANGELOG.md
         buildPhase: resources
+      - path: ../webapp/src/lib/filmOrders.json
+        buildPhase: resources
     dependencies:
       - package: MPVKit
         product: MPVKit-GPL
@@ -615,7 +624,7 @@ targets:
         # VortxNativeServer body (see the VortXiOSNative note).
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VORTX_ENGINE_SERVER VORTX_AETHER_ENGINE"
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "307"
+        CURRENT_PROJECT_VERSION: "313"
         ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
         GENERATE_INFOPLIST_FILE: "YES"
         INFOPLIST_FILE: ResourcesTV/Info-tvOS.plist
@@ -657,7 +666,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.stremiox.tv.topshelf
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "307"
+        CURRENT_PROJECT_VERSION: "313"
         # BASE plist carrying the NSExtension dict (the extension point + principal class), which has no
         # INFOPLIST_KEY_* equivalent and so cannot be expressed as build settings. Xcode merges its
         # GENERATED keys on top, exactly as ResourcesTV/Info-tvOS.plist does for the app: that merge is
@@ -682,6 +691,7 @@ targets:
     supportedDestinations: [iOS, tvOS, macOS]
     sources:
       - path: SourcesAetherKit
+      - path: Sources/Player/PlainCaptionText.swift
       - path: SourcesAetherBridge
     dependencies:
       - package: AetherEngine
@@ -701,7 +711,7 @@ targets:
         # so nothing outside it ever loads AetherEngine's AetherLib* FFmpeg modules next to MPVKit's.
         BUILD_LIBRARY_FOR_DISTRIBUTION: "YES"
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "307"
+        CURRENT_PROJECT_VERSION: "313"
         GENERATE_INFOPLIST_FILE: "YES"
         SWIFT_VERSION: "6.0"
         DEFINES_MODULE: "YES"
@@ -725,6 +735,7 @@ targets:
       - path: SourcesTV
         excludes:
           - TopShelfExtension/**
+      - SourcesiOS/DownloadSubtitleFile.swift
       # Tooling hook logs land inside the source tree and XcodeGen otherwise sweeps them in as bundle
       # resources, which fails the build with "Multiple commands produce .../hook-log.jsonl" because the
       # same basename appears under several roots. They are generated artifacts, never sources.
@@ -776,6 +787,8 @@ targets:
       # single source of truth (repo-root CHANGELOG.md); no copy, stays in sync.
       - path: ../CHANGELOG.md
         buildPhase: resources
+      - path: ../webapp/src/lib/filmOrders.json
+        buildPhase: resources
     dependencies:
       - package: MPVKit
         product: MPVKit-GPL
@@ -812,7 +825,7 @@ targets:
         SWIFT_INCLUDE_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/include/vortx"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VORTX_NO_EMBEDDED_SERVER VORTX_AETHER_ENGINE"
         MARKETING_VERSION: "0.5.8"
-        CURRENT_PROJECT_VERSION: "307"
+        CURRENT_PROJECT_VERSION: "313"
         ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
         GENERATE_INFOPLIST_FILE: "YES"
         INFOPLIST_FILE: ResourcesTV/Info-tvOS.plist

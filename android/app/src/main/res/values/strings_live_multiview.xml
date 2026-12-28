@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_wall_title">Multiview</string>
+    <string name="live_wall_two">2 panes</string>
+    <string name="live_wall_four">4 panes</string>
+    <string name="live_wall_count">Streams %1$d/%2$d</string>
+    <string name="live_wall_pick">Choose channel %1$d</string>
+    <string name="live_wall_picker">Play in pane %1$d</string>
+    <string name="live_wall_play">Play</string>
+    <string name="live_wall_explain">Choose a channel to play. Select a playing pane to hear its sound. Only unprotected HTTPS live HLS with MPEG-TS video is supported.</string>
+    <string name="live_wall_tuning">Connecting…</string>
+    <string name="live_wall_buffering">Buffering…</string>
+    <string name="live_wall_playing">Live</string>
+    <string name="live_wall_failed">Unavailable</string>
+    <string name="live_wall_audio">Sound on</string>
+    <string name="live_wall_silent">Muted</string>
+    <string name="live_wall_mute">Mute</string>
+    <string name="live_wall_unmute">Unmute</string>
+    <string name="live_wall_swap">Swap with first</string>
+    <string name="live_wall_resize">Resize</string>
+    <string name="live_wall_equal">Equal sizes</string>
+    <string name="live_wall_fullscreen">Fullscreen</string>
+    <string name="live_wall_grid">Back to grid</string>
+    <string name="live_wall_retry">Retry</string>
+    <string name="live_wall_replace">Replace</string>
+    <string name="live_wall_remove">Remove</string>
+    <string name="live_wall_permission">Stream limit for this session</string>
+    <string name="live_wall_warning">Only confirm the number of simultaneous streams your provider allows. Each channel uses data and a decoder. This device supports up to %1$d.</string>
+    <string name="live_wall_confirm">Confirm limit of %1$d</string>
+    <string name="live_wall_limit">You reached the session limit. Remove a channel or confirm a higher limit.</string>
+    <string name="live_wall_provider">This provider allows fewer streams. Remove a channel before trying again.</string>
+    <string name="live_wall_duplicate">That channel is already open.</string>
+    <string name="live_wall_occupied">Remove the extra channels first.</string>
+    <string name="live_wall_device">This device has no free decoder. Remove a channel or use the standard player.</string>
+    <string name="live_wall_unavailable">Cannot play this live source here. Retry or open it from Live TV.</string>
+    <string name="live_wall_empty">No eligible channels. Check your visible channels and enabled HTTPS playlists.</string>
+    <string name="live_wall_select">Select this pane for sound</string>
+</resources>

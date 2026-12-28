@@ -19,6 +19,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.DownloadRemovalButton
+import com.vortx.android.ui.components.DownloadStorageButton
 import com.vortx.android.ui.components.activeDownloadLine
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -32,6 +34,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import com.vortx.android.R
+import com.vortx.android.ui.library.OfflineButton
+import com.vortx.android.ui.library.OfflineDeleteAction
+import com.vortx.android.ui.library.OfflineHome
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.vortx.android.downloads.DownloadGroup
@@ -48,15 +55,21 @@ import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.party.WatchPartyRoom
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.components.PrivatePlaybackAction
+import com.vortx.android.ui.components.rememberPrivateDownloadPlayback
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.library.OfflineControls
+import com.vortx.android.ui.library.OfflineTimeLabel
+import com.vortx.android.ui.library.OfflineTimePlan
+import com.vortx.android.ui.library.rememberOfflinePlanner
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassStrip
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -80,60 +93,38 @@ fun DownloadsScreen(
     // Opens the download QUEUE manager (reorder / pause / concurrency cap / storage), the Android port of
     // Apple's `DownloadQueueView`. Additive default keeps every existing call site unchanged.
     onManageQueue: () -> Unit = {},
+    partyRoom: WatchPartyRoom? = null,
     readyOnly: Boolean = false,
     readyViewerIsCurrent: () -> Boolean = { false },
     onChooseSource: ((MetaItem) -> Unit)? = null,
 ) {
     val library = com.vortx.android.downloads.visibleDownloads()
     val records = library.orEmpty()
-    // A local capability probe can update the index and replace the row that started it.
-    // Keep this explicit launch alive for the screen, never past a viewer change or departure.
-    val readyScope = rememberCoroutineScope()
-    val context = LocalContext.current
-    var readyLaunch by remember { mutableStateOf<Job?>(null) }
-    val openReady: ((DownloadRecord) -> Unit)? = if (!readyOnly) null else ({ record ->
-        readyLaunch?.cancel()
-        val selection = captureDownloadedSelection()
-        readyLaunch = readyScope.launch {
-            if (selection == null || !readyViewerIsCurrent() || DownloadStore.record(record.id) != record) return@launch
-            openDownloadedPlayback(context, record, selection)?.takeIf { readyViewerIsCurrent() }?.let(onPlay)
-        }
-    })
-    val groups = if (readyOnly) {
-        // Recheck on entry and completed-list changes, never on each active progress tick.
-        val completed = remember(records) { records.filter { it.state == DownloadState.COMPLETED } }
-        key(completed) {
-            val ready by produceState<List<DownloadGroup>?>(initialValue = null) {
-                val grouped = withContext(Dispatchers.IO) { DownloadStore.readyDownloads(completed) }
-                value = if (readyViewerIsCurrent()) grouped else emptyList()
-            }
-            ready
-        }
-    } else {
-        remember(records) { DownloadStore.groupedDownloads(records) }
+    var offline by remember(readyOnly, library != null, PlaybackOwnerEpoch.capture()) {
+        mutableStateOf(readyOnly || records.none { it.state != DownloadState.COMPLETED })
     }
-    val totalSize = remember(records) { DownloadStore.formattedTotalSize(records) }
+    var playGeneration by remember { mutableStateOf(0L) }
+    val visit = playGeneration
+    val openPublic: (Playable) -> Unit = { if (visit == playGeneration) onPlay(it) }
+    val current = { !readyOnly || readyViewerIsCurrent() }
+    val privatePlay = rememberPrivateDownloadPlayback(partyRoom, onPlay, current) { playGeneration++ }
+    val planner = rememberOfflinePlanner(records, offline, current)
+    val groups = planner.plan.groups
+    val totalSize = remember(records, offline) { if (offline) "" else DownloadStore.formattedTotalSize(records) }
     val colors = VortXTheme.colors
 
     Scaffold(
         modifier = modifier,
         topBar = {
             TopAppBar(
-                title = { Text(if (readyOnly) "Ready to watch" else "Downloads", style = VortXTheme.type.screenTitle) },
+                title = { Text(if (offline) stringResource(R.string.offline_title) else "Downloads", style = VortXTheme.type.screenTitle) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(VortXIcons.back, contentDescription = "Back")
                     }
                 },
                 actions = {
-                    if (!readyOnly && records.isNotEmpty()) {
-                        Text(
-                            totalSize,
-                            style = VortXTheme.type.label,
-                            color = colors.textTertiary,
-                            modifier = Modifier.padding(end = VortXTheme.spacing.xs),
-                        )
-                    }
+                    if (!readyOnly && library != null) DownloadStorageButton(tv = false, size = totalSize.takeIf { !offline && records.isNotEmpty() })
                     // Manage queue: reorder pending downloads, pause / retry, and cap how many run at once
                     // (the DownloadQueueScreen). Always available so the concurrency + storage controls stay
                     // reachable even with an empty list.
@@ -154,22 +145,19 @@ fun DownloadsScreen(
                 modifier = Modifier.padding(padding).padding(VortXTheme.spacing.edge), color = colors.textSecondary)
             return@Scaffold
         }
-        if (groups == null) {
-            LinearProgressIndicator(modifier = Modifier.padding(padding).fillMaxWidth())
+        if (offline) {
+            OfflineHome(planner, false, current, openPublic, privatePlay, partyRoom = partyRoom,
+                manage = if (readyOnly) null else ({ offline = false }),
+                modifier = Modifier.padding(padding).padding(horizontal = VortXTheme.spacing.edge))
             return@Scaffold
         }
-        if (groups.isEmpty() && readyOnly) {
-            Text(
-                "No downloads are ready to watch on this device.",
-                modifier = Modifier.padding(padding).padding(VortXTheme.spacing.edge),
-                color = colors.textSecondary,
-            )
-            return@Scaffold
-        }
-        if (groups.isEmpty()) {
+        if (records.isEmpty()) {
             // Keep the auto-delete policy reachable even with an empty list: enabling it can EMPTY the list,
             // so hiding the toggle when empty would trap a viewer who wanted to turn it back off.
             Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+                OfflineButton(stringResource(R.string.offline_title), false, Modifier.padding(start = VortXTheme.spacing.edge)) {
+                    offline = true
+                }
                 AutoDeleteWatchedToggle(
                     Modifier.padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
                 )
@@ -182,7 +170,9 @@ fun DownloadsScreen(
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = VortXTheme.spacing.sm),
         ) {
-            if (!readyOnly) item { AutoDeleteWatchedToggle() }
+            item(key = "offline") { OfflineButton(stringResource(R.string.offline_title), false) { offline = true } }
+            item(key = "download-time") { OfflineControls(planner, tv = false) }
+            item { AutoDeleteWatchedToggle() }
             item {
                 // The eviction caption, always visible: Android reclaims app storage under pressure, so a saved
                 // download is not guaranteed to persist. Apple shows the same warning on tvOS for the same reason.
@@ -196,38 +186,18 @@ fun DownloadsScreen(
             }
             items(groups, key = { it.id }) { group ->
                 if (group.isShow) {
-                    ShowFolder(group, onPlay, openReady, onChooseSource)
+                    ShowFolder(group, openPublic, onChooseSource, planner.plan, privatePlay)
                 } else {
-                    group.records.firstOrNull()?.let { DownloadRow(it, null, onPlay, openReady, onChooseSource) }
+                    group.records.firstOrNull()?.let { DownloadRow(it, null, openPublic, onChooseSource, planner.plan, privatePlay) }
                 }
             }
         }
     }
 }
 
-/// Auto-delete watched downloads (SET-11, Apple `vortx.downloads.autoDeleteWatched`). A synced policy row.
-/// The reclaim sweep is a separate port (see [DownloadManager.AUTO_DELETE_WATCHED_KEY]); this persists the
-/// choice on Apple's exact key so it round-trips across devices and gates the sweep once that lands.
 @Composable
 private fun AutoDeleteWatchedToggle(modifier: Modifier = Modifier) {
-    val context = LocalContext.current
-    var enabled by remember { mutableStateOf(DownloadManager.isAutoDeleteWatchedEnabled(context)) }
-    Column(modifier = modifier) {
-        SettingsSection(
-            title = "Storage",
-            footer = "When on, a title is removed from downloads once you have finished watching it, to free space.",
-        ) {
-            ToggleRow(
-                label = "Auto-delete watched downloads",
-                detail = null,
-                checked = enabled,
-                onCheckedChange = {
-                    enabled = it
-                    DownloadManager.setAutoDeleteWatchedEnabled(context, it)
-                },
-            )
-        }
-    }
+    com.vortx.android.ui.library.TripDeletionSettings(modifier)
 }
 
 @Composable
@@ -257,8 +227,8 @@ private fun EmptyDownloads(modifier: Modifier) {
 /// already sorted by season then episode. Always expanded, matching the Apple TV view: a collapsed section would hide
 /// the per-episode actions behind an extra tap, and on a TV remote behind an extra focus stop.
 @Composable
-private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, openReady: ((DownloadRecord) -> Unit)?,
-                       onChooseSource: ((MetaItem) -> Unit)?) {
+private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit,
+                       onChooseSource: ((MetaItem) -> Unit)?, plan: OfflineTimePlan, privatePlay: (DownloadRecord) -> Unit) {
     val colors = VortXTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         Row(
@@ -293,7 +263,7 @@ private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, openRea
             modifier = Modifier.padding(start = VortXTheme.spacing.md),
         ) {
             group.records.forEach { record ->
-                DownloadRow(record, episodeTitle(record), onPlay, openReady, onChooseSource)
+                key(record.id) { DownloadRow(record, episodeTitle(record), onPlay, onChooseSource, plan, privatePlay) }
             }
         }
     }
@@ -368,8 +338,9 @@ private fun DownloadRow(
     record: DownloadRecord,
     title: String?,
     onPlay: (Playable) -> Unit,
-    openReady: ((DownloadRecord) -> Unit)?,
     onChooseSource: ((MetaItem) -> Unit)?,
+    plan: OfflineTimePlan,
+    privatePlay: (DownloadRecord) -> Unit,
 ) {
     val colors = VortXTheme.colors
     val retry = rememberDownloadRetryAction(record, onChooseSource)
@@ -400,6 +371,7 @@ private fun DownloadRow(
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
+                OfflineTimeLabel(record, plan)
                 retry?.action?.note?.let { Text(it, style = VortXTheme.type.label, color = colors.textSecondary) }
                 if (record.state == DownloadState.DOWNLOADING || record.state == DownloadState.PAUSED) {
                     // An unknown total (bytesTotal == 0: every torrent loopback transfer, and any debrid link that
@@ -421,10 +393,11 @@ private fun DownloadRow(
                     }
                 }
             }
-            if (openReady != null) {
-                Chip(label = "Play", selected = false, leadingIcon = VortXIcons.playFill, onClick = { openReady(record) })
-            } else {
-                DownloadRowActions(record, retry, onPlay)
+            DownloadRowActions(record, retry, onPlay)
+        }
+        if (record.state == DownloadState.COMPLETED && record.serverOriginal == null) {
+            Box(Modifier.padding(start = VortXTheme.spacing.sm, bottom = VortXTheme.spacing.sm)) {
+                PrivatePlaybackAction(tv = false, enabled = true) { privatePlay(record) }
             }
         }
         if (record.state == DownloadState.FAILED) {
@@ -460,15 +433,9 @@ private fun DownloadRowActions(record: DownloadRecord, retry: DownloadRetryButto
             }
             DownloadState.QUEUED -> Unit
         }
-        Chip(
-            label = "Delete",
-            selected = false,
-            leadingIcon = VortXIcons.delete,
-            // The danger accent marks this as the destructive action, matching the Apple row's `.destructive` role.
-            accent = VortXTheme.colors.danger,
-            accentText = VortXTheme.colors.danger,
-            onClick = { DownloadManager.cancel(record.id) },
-        )
+        if (record.remoteURL == com.vortx.android.downloads.OfflineSource.MARKER) {
+            OfflineDeleteAction(record, record.displayTitle, tv = false)
+        } else DownloadRemovalButton(record, tv = false)
     }
 }
 

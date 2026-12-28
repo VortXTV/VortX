@@ -28,6 +28,7 @@ final class PlaybackTitleQueue: ObservableObject {
     struct PlaylistImportTarget {
         fileprivate let owner: PlaybackTitleQueueDurabilityOwner
         fileprivate let attachment: PlaybackTitleQueueDurability.Attachment
+        fileprivate let revision: UUID
     }
 
     /// Catalog-only queue metadata for playlist creation. The target is checked again on every read; callers
@@ -73,7 +74,82 @@ final class PlaybackTitleQueue: ObservableObject {
     var activeEntry: PlaybackTitleQueuePolicy.Entry? { ownsContext ? policy.active?.entry : nil }
     var count: Int { ownsContext ? policy.count : 0 }
     var canStart: Bool {
-        canUseQueue && policy.active == nil && !policy.upcoming.isEmpty
+        guard canUseQueue, policy.active == nil, let first = policy.upcoming.first else { return false }
+        return permitsPlaylistCandidates([first.candidate])
+    }
+
+    var hasEligibleViewer: Bool {
+        guard let profile = profiles.active, profiles.activeID == profile.id, !profiles.needsPicker,
+              !profile.isKids, !ProfileStore.activeIsKids(), profiles.pickerPresentation().pinChallenge == nil,
+              !VortXSyncManager.shared.accountReconnectRequired else { return false }
+        return true
+    }
+
+    /// Check the viewer once per list, then use the same vetoes at the actual user gesture.
+    /// No metadata is fetched for a queue row. A fresh Detail still has to prove playback.
+    private func selectionFilter() -> (PlaybackTitleQueuePolicy.Candidate) -> Bool {
+        guard ownsContext, let owner, let viewer = RecommendationFeedback.shared.viewer,
+              viewer.target == owner.target, let mask = RecommendationFeedback.shared.mask,
+              let labels = WholeEpisodeStore.shared.snapshot(owner.target, core: core)?.choices else {
+            return { _ in false }
+        }
+        let privacy = LiveStationPrivacy.membership
+        let resident = core.metaDetails?.meta
+        let country = CatalogPreferences.shared.regionOverride ?? Locale.autoupdatingCurrent.region?.identifier ?? ""
+        return { item in
+            guard item.hasPlaybackIdentity, mask.allows(type: item.type, id: item.contentID),
+                  !privacy.withholds(item.contentID) else { return false }
+            if let videoID = item.videoIDHint {
+                guard !privacy.withholds(videoID), !labels.hidesQueuedEpisode(series: item.contentID, videoID: videoID)
+                else { return false }
+            }
+            guard let resident, resident.id == item.contentID else { return true }
+            guard resident.type == item.type, !resident.indicatesLive, resident.showDetailCredits,
+                  resident.permitsRelease, resident.liveAllowance.permitsOnDemand(in: country) else { return false }
+            if item.type == "movie" {
+                return resident.videos?.contains {
+                    !$0.permitsDetailPreview || !$0.permitsRelease || privacy.withholds($0.id)
+                        || !$0.liveAllowance.permitsOnDemand(in: country)
+                } != true
+            }
+            guard item.type == "series", let videoID = item.videoIDHint else { return true }
+            guard let video = resident.videos?.first(where: { $0.id == videoID }) else { return false }
+            return video.permitsDetailPreview && video.permitsRelease && video.labelScope.allows(item.contentID)
+                && video.liveAllowance.permitsOnDemand(in: country)
+        }
+    }
+
+    func permitsPlaylistCandidates(_ candidates: [PlaybackTitleQueuePolicy.Candidate]) -> Bool {
+        candidates.allSatisfy(selectionFilter())
+    }
+
+    func unavailableEntryIDs(in entries: [PlaybackTitleQueuePolicy.Entry]) -> Set<UUID> {
+        let allows = selectionFilter()
+        return Set(entries.compactMap { allows($0.candidate) ? nil : $0.id })
+    }
+
+    private func permitsResolvedSelection(_ candidate: PlaybackTitleQueuePolicy.Candidate, videoID: String) -> Bool {
+        guard let meta = core.metaDetails?.advisoryMetadata, meta.id == candidate.contentID,
+              meta.type == candidate.type, meta.showDetailCredits, meta.permitsRelease,
+              permitsPlaylistCandidates([candidate]) else { return false }
+        guard candidate.type == "series" else { return videoID == candidate.contentID }
+        guard let inventory = meta.videos, let video = inventory.first(where: { $0.id == videoID }),
+              video.permitsDetailPreview, video.permitsRelease, video.labelScope.allows(meta.id),
+              let season = video.season, let episode = video.episode, season >= 0, episode > 0,
+              EpisodeChart.Coordinate(season: season, episode: episode).accepts(videoID, title: meta.id),
+              inventory.lazy.filter({ $0.id == videoID || ($0.season == season && $0.episode == episode) }).prefix(2).count == 1
+        else { return false }
+        if let released = video.released, !released.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let date = RandomPickPolicy.releaseDate(video), date <= Date() else { return false }
+        }
+        if let label = candidate.episodeLabel {
+            let exact = "S\(season)E\(episode)"
+            guard label == exact || label.hasPrefix(exact + " · ") || label == "S\(season) · E\(episode)"
+                || label == "S\(season) E\(episode)" else { return false }
+        }
+        guard let exact = PlaybackTitleQueuePolicy.Candidate(contentID: meta.id, type: meta.type,
+            title: candidate.title, videoIDHint: videoID) else { return false }
+        return permitsPlaylistCandidates([exact])
     }
     var canUseQueue: Bool {
         guard ownsContext, let persistenceOwner, let persistenceAttachment,
@@ -134,18 +210,23 @@ final class PlaybackTitleQueue: ObservableObject {
     }
 
     private var ownsContext: Bool {
-        guard let owner else { return false }
+        guard hasEligibleViewer, let owner else { return false }
         return owner.isNavigationCurrent(profiles: profiles, core: core)
             && owner.target.stillOwnsCurrentContext(core: core)
     }
 
     /// Capture only an already restored, usable queue. Import never activates or substitutes a newer owner.
     func capturePlaylistImportTarget() -> PlaylistImportTarget? {
-        invalidateIfNeeded()
         guard canUseQueue, let persistenceOwner, let persistenceAttachment,
               persistenceOwner.isCurrent(profiles: profiles, core: core),
               durability.canUseAttachment(persistenceAttachment) else { return nil }
-        return .init(owner: persistenceOwner, attachment: persistenceAttachment)
+        return .init(owner: persistenceOwner, attachment: persistenceAttachment, revision: policy.revision)
+    }
+
+    /// A deferred panel button must still refer to the viewer and order it displayed.
+    func isCurrentPresentation(_ target: PlaylistImportTarget?) -> Bool {
+        guard let target, target.revision == policy.revision else { return false }
+        return canUseQueue && playlistTargetIsCurrent(target, requireWriteSlot: false)
     }
 
     func playlistSnapshot(for target: PlaylistImportTarget) -> PlaylistSnapshot? {
@@ -161,7 +242,7 @@ final class PlaybackTitleQueue: ObservableObject {
     /// No edit is admitted until the read result is published back to this same attachment.
     func activateCurrentOwner() {
         invalidateIfNeeded()
-        guard owner == nil else { return }
+        guard owner == nil, hasEligibleViewer else { return }
         guard let access = RandomPickUIAccess.capture(profiles: profiles, core: core),
               let durableOwner = PlaybackTitleQueueDurabilityOwner.capture(
                 access: access, profiles: profiles, core: core
@@ -174,18 +255,21 @@ final class PlaybackTitleQueue: ObservableObject {
         publish()
     }
 
+    /// Detail and the player must show the same choices that a fresh gesture can commit.
+    func canEnqueue(_ candidate: PlaybackTitleQueuePolicy.Candidate) -> Bool {
+        if let id = candidate.videoIDHint {
+            return permitsResolvedSelection(candidate, videoID: id)
+        }
+        guard let meta = core.metaDetails?.advisoryMetadata, meta.id == candidate.contentID,
+              meta.type == candidate.type, meta.showDetailCredits, meta.permitsRelease else { return false }
+        return permitsPlaylistCandidates([candidate])
+    }
+
     @discardableResult
     func enqueue(_ candidate: PlaybackTitleQueuePolicy.Candidate,
-                 placement: PlaybackTitleQueuePolicy.Placement) -> Bool {
-        invalidateIfNeeded()
-        if owner == nil {
-            activateCurrentOwner()
-            return false
-        }
-        guard let prepared = prepareDurableMutation({
-            $0.enqueue(candidate, placement: placement)
-        }) else { return false }
-        return admitAndCommit(prepared) { self.invalidatePendingRoute() }
+                 placement: PlaybackTitleQueuePolicy.Placement, target: PlaylistImportTarget) -> Bool {
+        guard canEnqueue(candidate) else { return false }
+        return appendCandidates([candidate], target: target, placement: placement)
     }
 
     /// One playlist import is one local queue transaction. True means its immutable local durability write
@@ -193,11 +277,17 @@ final class PlaybackTitleQueue: ObservableObject {
     @discardableResult
     func appendCandidates(
         _ candidates: [PlaybackTitleQueuePolicy.Candidate],
-        target: PlaylistImportTarget
+        target: PlaylistImportTarget,
+        placement: PlaybackTitleQueuePolicy.Placement = .last
     ) -> Bool {
         invalidateIfNeeded()
         // This check intentionally precedes UUID generation and canonical encoding.
         guard playlistTargetIsCurrent(target, requireWriteSlot: true) else { return false }
+        guard permitsPlaylistCandidates(candidates) else {
+            lastMutationProblem = String(localized: "This selection contains an unavailable title. The queue hasn’t changed.")
+            publish()
+            return false
+        }
         guard !candidates.isEmpty else {
             lastMutationProblem = "This playlist has no titles to add. Nothing changed."
             publish()
@@ -209,30 +299,54 @@ final class PlaybackTitleQueue: ObservableObject {
             return false
         }
         guard let prepared = prepareDurableMutation({
-            $0.appendCandidates(candidates)
+            $0.appendCandidates(candidates, placement: placement)
         }) else { return false }
         return admitAndCommit(prepared, playlistTarget: target) {
             self.invalidatePendingRoute()
         }
     }
 
-    func remove(_ id: UUID) {
-        guard let prepared = prepareDurableMutation({ $0.remove(id) }) else { return }
-        _ = admitAndCommit(prepared) { self.invalidatePendingRoute() }
+    func remove(_ id: UUID, target: PlaylistImportTarget?) {
+        guard let target, isCurrentPresentation(target) else { return }
+        let current = policy.active?.entry.id == id
+        guard !current || !FullscreenPlaybackGate.shared.playerActive,
+              let prepared = prepareDurableMutation({ staged in
+                  if current && !staged.retryActive() { return false }
+                  return staged.remove(id)
+              }) else { return }
+        _ = admitAndCommit(prepared, playlistTarget: target) {
+            self.invalidatePendingRoute()
+            if current {
+                self.activeMedia = nil
+                self.activeToken = nil
+                self.completionPaused = false
+                self.automaticAdvances = 0
+            }
+        }
     }
 
-    func move(_ id: UUID, by delta: Int) {
-        guard let prepared = prepareDurableMutation({ $0.move(id, by: delta) }) else { return }
-        _ = admitAndCommit(prepared) { self.invalidatePendingRoute() }
+    func move(_ id: UUID, by delta: Int, target: PlaylistImportTarget?) {
+        guard let target, isCurrentPresentation(target),
+              let entry = policy.upcoming.first(where: { $0.id == id }), permitsPlaylistCandidates([entry.candidate]),
+              let prepared = prepareDurableMutation({ $0.move(id, by: delta) }) else { return }
+        _ = admitAndCommit(prepared, playlistTarget: target) { self.invalidatePendingRoute() }
     }
 
-    func clearUpcoming() {
-        guard let prepared = prepareDurableMutation({ staged in
+    func makeNext(_ id: UUID, target: PlaylistImportTarget) {
+        guard isCurrentPresentation(target),
+              let entry = policy.upcoming.first(where: { $0.id == id }),
+              permitsPlaylistCandidates([entry.candidate]),
+              let prepared = prepareDurableMutation({ $0.makeNext(id) }) else { return }
+        _ = admitAndCommit(prepared, playlistTarget: target) { self.invalidatePendingRoute() }
+    }
+
+    func clearUpcoming(target: PlaylistImportTarget?) {
+        guard let target, isCurrentPresentation(target), let prepared = prepareDurableMutation({ staged in
             guard !staged.upcoming.isEmpty else { return false }
             staged.clearUpcoming()
             return true
         }) else { return }
-        _ = admitAndCommit(prepared) { self.invalidatePendingRoute() }
+        _ = admitAndCommit(prepared, playlistTarget: target) { self.invalidatePendingRoute() }
     }
 
     func showEditor() {
@@ -267,6 +381,7 @@ final class PlaybackTitleQueue: ObservableObject {
     @discardableResult
     func retryCurrent() -> Bool {
         guard !FullscreenPlaybackGate.shared.playerActive,
+              let active = activeEntry, permitsPlaylistCandidates([active.candidate]),
               let prepared = prepareDurableMutation({ $0.retryActive() }),
               admitAndCommit(prepared, sideEffects: {
                   self.activeMedia = nil
@@ -280,7 +395,7 @@ final class PlaybackTitleQueue: ObservableObject {
 
     @discardableResult
     func requestNext() -> Bool {
-        guard canUseQueue, let ticket = policy.nextTicket(), let entry = policy.upcoming.first,
+        guard canStart, let ticket = policy.nextTicket(), let entry = policy.upcoming.first,
               let access = RandomPickUIAccess.capture(profiles: profiles, core: core) else { return false }
         invalidatePendingRoute()
         let token = Token(ticketID: ticket.id, entryID: ticket.entryID, revision: ticket.revision,
@@ -291,6 +406,7 @@ final class PlaybackTitleQueue: ObservableObject {
                   self.policy.accepts(ticket) else { return false }
             return entry.candidate.contentID == contentID && entry.candidate.type == type
                 && (entry.candidate.videoIDHint == nil || entry.candidate.videoIDHint == videoID)
+                && self.permitsResolvedSelection(entry.candidate, videoID: videoID)
         }
         let intent = RandomPickPlayIntent(ticketID: ticket.id, access: access, playbackQueueToken: token) { [weak self] in
             guard let self else { return false }
@@ -323,6 +439,7 @@ final class PlaybackTitleQueue: ObservableObject {
             return activeToken === token && activeMedia == MediaIdentity(meta)
         }
         guard let route, route.token === token, token.sourceAdmitted,
+              token.permitsSelection(contentID: meta.libraryId, videoID: meta.videoId, type: meta.type),
               matches(route.entry.candidate, meta),
               let prepared = prepareDurableMutation({
                   $0.acceptStarted(.init(
@@ -400,7 +517,7 @@ final class PlaybackTitleQueue: ObservableObject {
     @discardableResult
     func nextManually(_ token: Token?) -> Bool {
         guard let token, validateLiveOwner(), activeToken === token,
-              !policy.upcoming.isEmpty,
+              let first = policy.upcoming.first, permitsPlaylistCandidates([first.candidate]),
               let prepared = prepareDurableMutation({ $0.finish(token.ticketID) }),
               admitAndCommit(prepared, sideEffects: {
                   self.activeMedia = nil

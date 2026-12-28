@@ -10,7 +10,7 @@ const mocks = {
   "../lib/sourceBadges": `export * from "${badges}";
     import { badgePainter as original } from "${badges}";
     export function badgePainter(...args) { globalThis.beforePalette?.(); return original(...args); }`,
-  "../lib/addon": 'export const fetchMeta=async()=>globalThis.seriesFixture??{type:"movie",id:"fixture",name:"Film"}, fetchStreams=async()=>globalThis.groups, fetchSubtitles=async()=>[], fetchSimilar=async()=>[];',
+  "../lib/addon": 'export const supportsResource=()=>false, fetchMeta=async()=>globalThis.seriesFixture??{type:"movie",id:"fixture",name:"Film"}, fetchStreams=async()=>globalThis.groups, fetchSubtitles=async()=>[], fetchSimilar=async()=>[];',
   "../lib/player": 'export const play=async(url,title,options)=>{globalThis.plays++;globalThis.lastPlay={url,options}}, close=()=>{globalThis.playing=false},isPlayerOpen=()=>globalThis.playing,currentPlayToken=()=>0,setSkipSegments=()=>{};',
   "../lib/nativePlayer": 'export const playNative=async()=>{},releaseNative=()=>{};',
   "../lib/trailer": 'export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>"en";',
@@ -820,4 +820,315 @@ test("a storage switch during Settings cannot place another viewer's badges unde
     deleteProfile(other.id);
     for (const key of store.keys()) if (key.startsWith("vortx.web.source-marks.")) store.delete(key);
   }
+});
+
+const badgePackKey = () => [...store.keys()].find(key => key.startsWith("vortx.web.source-badges."));
+const openPackEditor = () => {
+  const button = host.querySelector('[data-action="badge-layout"]');
+  if (button.getAttribute("aria-expanded") === "false") button.click();
+};
+const packField = selector => host.querySelector("[data-badge-editor] " + selector);
+const packButton = (op,key) => packField('[data-badge-op="' + op + '"]' + (key ? '[data-key="' + key + '"]' : ""));
+const choose = (op,key) => {
+  const button = packButton(op,key);
+  assert.ok(button && !button.disabled,op);
+  button.focus();
+  button.click();
+};
+const fillPackField = (selector, value) => {
+  const field = packField(selector);
+  field.value = value;
+  field.dispatchEvent(new FakeEvent("input",{bubbles:true}));
+};
+const packOrder = ["quality","range","audio","sourceType","codec","direct","size","seeders","languages"];
+const importedPack = {version:1,style:"tinted",order:[...packOrder].reverse(),hidden:["range"],tints:{audio:"#E9AC55"}};
+
+test("layout editing previews real filename facts, reorders with remote focus, colours and resets without account writes", async () => {
+  updateSettings(BADGE_DEFAULTS);
+  const shared = JSON.stringify(getSettings());
+  try {
+    renderSettings(host);
+    assert.ok(host.querySelector("[data-badge-editor]"));
+    openPackEditor();
+    fillPackField("[data-badge-filename]","Example.2160p.DV.Remux.HEVC.mkv");
+    const preview = () => packField("[data-badge-preview]");
+    assert.match(preview().textContent,/4K.*DV.*Remux.*HEVC/);
+    assert.equal(packButton("up","quality").disabled,true);
+    const styleScope = () => host.querySelector('[data-action="badge-style"]').closest(".settings-row").querySelector(".settings-scope").textContent;
+    assert.equal(styleScope(),"This profile");
+    choose("up","codec");
+    assert.equal(styleScope(),"This profile on this browser");
+    assert.equal(document.activeElement,packButton("up","codec"));
+    assert.match(preview().textContent,/4K.*DV.*HEVC.*Remux/);
+    choose("visibility","range");
+    assert.doesNotMatch(preview().textContent,/DV/);
+    assert.equal(packButton("visibility","range").getAttribute("aria-pressed"),"false");
+    choose("preset","essentials");
+    assert.deepEqual(JSON.parse(store.get(badgePackKey())).hidden,["sourceType","codec","direct","seeders"]);
+    choose("preset","technical");
+    assert.ok(handleSettingsClick(host.querySelector('[data-style="tinted"]')));
+    const swatch = host.querySelector('[data-category="audio"][data-tint]');
+    assert.ok(handleSettingsClick(swatch));
+    assert.equal(JSON.parse(store.get(badgePackKey())).tints.audio,swatch.dataset.tint);
+    assert.equal(JSON.stringify(getSettings()),shared);
+    assert.equal(styleScope(),"This profile on this browser");
+    choose("reset");
+    assert.equal(styleScope(),"This profile");
+    assert.equal(badgePackKey(),undefined);
+    assert.equal(JSON.stringify(getSettings()),shared);
+  } finally { if (badgePackKey()) store.delete(badgePackKey()); }
+});
+
+test("import previews before replacement, cancels stale work and applies the same layout to Detail without autoplay", async () => {
+  const previous = groups, count = plays;
+  globalThis.groups = [{transportUrl:"synthetic",addonName:"Lamp",streams:[
+    {url:"https://media.invalid/a",name:"Episode 4K DV HEVC",description:"WEB-DL 18.4 GB"},
+    {url:"https://media.invalid/b",name:"Episode 1080p CAM"},
+  ]}];
+  try {
+    updateSettings(BADGE_DEFAULTS);
+    renderSettings(host);
+    openPackEditor();
+    fillPackField("[data-badge-json]",JSON.stringify(importedPack));
+    choose("review");
+    assert.ok(packField("[data-badge-review]").querySelector('[data-badge="quality.4k"]'));
+    assert.equal(badgePackKey(),undefined);
+    choose("cancel");
+    assert.equal(badgePackKey(),undefined);
+    fillPackField("[data-badge-json]",JSON.stringify(importedPack));
+    choose("review");
+    fillPackField("[data-badge-json]","{}");
+    assert.ok(!packButton("apply") || packButton("apply").hidden || packButton("apply").disabled);
+    choose("review");
+    assert.match(packField("[data-badge-status]").textContent,/invalid|unsupported/i);
+    assert.equal(badgePackKey(),undefined);
+    fillPackField("[data-badge-json]",JSON.stringify(importedPack));
+    choose("review");
+    choose("apply");
+    assert.deepEqual(JSON.parse(store.get(badgePackKey())),importedPack);
+    assert.equal(getSettings()[STYLE],"classic");
+    assert.match(packField("[data-badge-status]").textContent,/imported/i);
+    await open(); await toggle();
+    assert.equal(chooser(),null);
+    const [a,b] = host.querySelectorAll(".stream");
+    assert.match(a.innerHTML,/data-badge="size".*data-badge="codec.hevc".*data-badge="quality.4k"/);
+    assert.doesNotMatch(a.innerHTML,/range.dv/);
+    assert.match(a.getAttribute("aria-label"),/Lamp.*Web link.*gigabytes.*HEVC.*4K Ultra HD/);
+    assert.ok(b.querySelector('[data-badge="warning.cam"]'));
+    assert.equal(plays,count);
+    closeDetail();
+    renderSettings(host);
+    openPackEditor();
+    const read = packField("[data-badge-json]");
+    assert.equal(read.value ?? "","");
+    choose("export");
+    assert.deepEqual(JSON.parse(packField("[data-badge-json]").value),importedPack);
+    const old = packButton("visibility","quality");
+    const original = activeProfile().id;
+    const next = addProfile("Badge viewer","B");
+    try {
+      assert.equal(host.querySelector("[data-badge-json]"),null);
+      old.click();
+      renderSettings(host);
+      assert.equal(packButton("visibility","range").getAttribute("aria-pressed"),"true");
+      assert.equal([...store.keys()].filter(k=>k.startsWith("vortx.web.source-badges.")).length,1);
+    } finally {
+      (await import("./profiles.ts")).setActiveProfile(original);
+      deleteProfile(next.id);
+    }
+  } finally { closeDetail(); globalThis.groups=previous; if (badgePackKey()) store.delete(badgePackKey()); }
+});
+
+test("a cancelled URL or file import cannot replace a later preview, and profile retirement wipes the input", async () => {
+  const original = globalThis.fetch;
+  let resolveLink, signal, resolveFile;
+  const wait = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    globalThis.fetch = (_url, options) => { signal = options.signal; return new Promise(resolve => { resolveLink = resolve; }); };
+    renderSettings(host);
+    const opener = host.querySelector('[data-action="badge-layout"]');
+    assert.equal(opener.getAttribute("aria-expanded"),"false");
+    opener.click();
+    assert.equal(opener.getAttribute("aria-expanded"),"true");
+    assert.equal(signal,undefined);
+    fillPackField("[data-badge-link]","https://example.org/badges.json");
+    assert.equal(signal,undefined);
+    choose("load");
+    assert.equal(signal.aborted,false);
+    choose("cancel");
+    assert.equal(signal.aborted,true);
+    const file = packField("[data-badge-file]");
+    file.files = [{size:80,arrayBuffer:()=>new Promise(resolve=>{resolveFile=resolve;})}];
+    file.dispatchEvent(new FakeEvent("change",{bubbles:true}));
+    fillPackField("[data-badge-json]",JSON.stringify(importedPack));
+    choose("review");
+    resolveFile(new TextEncoder().encode("{}").buffer);
+    resolveLink(Response.json({...importedPack,style:"classic"}));
+    await wait();
+    assert.ok(packField("[data-badge-review]").querySelector('[data-badge="quality.4k"]'));
+    assert.equal(badgePackKey(),undefined);
+    const field = packField("[data-badge-json]");
+    window.dispatchEvent(new Event("vortx:profile-changed"));
+    assert.equal(field.value,"");
+    assert.equal(host.querySelector("[data-badge-json]"),null);
+  } finally { globalThis.fetch = original; }
+});
+
+test("an owner change between saving preview state and repaint cannot disclose the previous viewer's filename", async () => {
+  const { setActiveProfile } = await import("./profiles.ts");
+  const original = activeProfile().id, other = addProfile("New viewer","B");
+  const get = localStorage.getItem;
+  try {
+    setActiveProfile(original);
+    renderSettings(host);
+    openPackEditor();
+    fillPackField("[data-badge-filename]","Private.filename.2026.4K.mkv");
+    let reads = 0;
+    localStorage.getItem = key => {
+      if (key === "vortx.web.activeProfile.v1" && ++reads === 3) store.set(key,other.id);
+      return get(key);
+    };
+    renderSettings(host);
+    assert.match(host.querySelector(".settings-identity").textContent,/New viewer/);
+    assert.doesNotMatch(packField("[data-badge-filename]").value,/Private/);
+    assert.equal(host.querySelector('[data-action="badge-layout"]').getAttribute("aria-expanded"),"false");
+  } finally {
+    localStorage.getItem = get;
+    setActiveProfile(original);
+    deleteProfile(other.id);
+  }
+});
+
+test("custom layouts suppress hidden badges on the initial text paint and deferred art pass, including compact all-hidden rows", async () => {
+  const { badgePackEditor } = await import("./sourceBadges.ts");
+  await withBadgeFrames(async ({drain}) => {
+    const editor = badgePackEditor(activeProfile());
+    try {
+      updateSettings({compactLabels:true});
+      assert.ok(editor.save({...importedPack,hidden:packOrder}));
+      await open(); await toggle();
+      const first = host.querySelector(".stream");
+      assert.ok(first.querySelector(".stream-name"));
+      assert.doesNotMatch(first.querySelector(".stream-meta").textContent,/DV|HEVC|4K/);
+      first.focus();
+      drain();
+      assert.equal(document.activeElement,first);
+      assert.equal(first.querySelector(".source-badge"),null);
+      assert.ok(host.querySelector('[data-badge="warning.cam"]'));
+    } finally { editor.save(null); }
+  });
+});
+
+test("foreign layouts are projected for review, blocked storage leaves the old choices visible and never applies untrusted fields", () => {
+  const set = localStorage.setItem;
+  try {
+    renderSettings(host);
+    openPackEditor();
+    choose("preset","all");
+    const previous = store.get(badgePackKey());
+    fillPackField("[data-badge-json]",JSON.stringify({filters:[
+      {name:"DV",isEnabled:false,tagColor:"#123456",pattern:"(.*)+"},
+      {name:"<img>",isEnabled:true,tagColor:"#123456"},
+    ]}));
+    choose("review");
+    const review = packField("[data-badge-review]");
+    assert.match(review.textContent,/Mapped 1 category\b/);
+    assert.match(review.textContent,/Range.*#123456/);
+    assert.match(review.textContent,/first matching filter.*visibility and colour/i);
+    assert.doesNotMatch(review.innerHTML,/<img|\.\*\)\+/);
+    localStorage.setItem = key => { if (key === badgePackKey()) throw Error("quota"); };
+    choose("apply");
+    assert.match(packField("[data-badge-status]").textContent,/could not save/i);
+    assert.equal(store.get(badgePackKey()),previous);
+    assert.equal(packButton("visibility","range").getAttribute("aria-pressed"),"true");
+  } finally {
+    localStorage.setItem = set;
+    if (badgePackKey()) store.delete(badgePackKey());
+  }
+});
+
+test("copy contains only the portable layout and falls back to selectable text when clipboard is unavailable", async () => {
+  const navigator = Object.getOwnPropertyDescriptor(globalThis,"navigator");
+  let copied;
+  try {
+    renderSettings(host);
+    openPackEditor();
+    fillPackField("[data-badge-filename]","Private.name.4K.mkv");
+    Object.defineProperty(globalThis,"navigator",{configurable:true,value:{clipboard:{writeText: async raw=>{copied=raw;}}}});
+    choose("copy");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(Object.keys(JSON.parse(copied)).sort(),["hidden","order","style","tints","version"]);
+    assert.doesNotMatch(copied,/Private|mkv/);
+    globalThis.navigator.clipboard = undefined;
+    choose("copy");
+    const field = packField("[data-badge-json]");
+    assert.equal(document.activeElement,field);
+    assert.equal(field.value,copied);
+    choose("review");
+    assert.equal(packButton("apply").getAttribute("aria-describedby"),packField("[data-badge-review]").id);
+    packButton("cancel").dispatchEvent(keydown("Escape"));
+    assert.equal(packField("[data-badge-review]").hidden,true);
+    assert.equal(badgePackKey(),undefined);
+  } finally {
+    if (navigator) Object.defineProperty(globalThis,"navigator",navigator);
+    else delete globalThis.navigator;
+  }
+});
+
+test("the player source model carries remembered release labels from the same snapshot as the list", async () => {
+  const {webReleaseMemory} = await import("./usenetReleaseMemory.ts");
+  const previous = groups;
+  const streams = [
+    {url:"https://media.invalid/good",name:"Usenet 4K"},
+    {url:"https://media.invalid/dead",name:"Usenet 1080p"},
+  ];
+  globalThis.groups = [{...previous[0],streams}];
+  try {
+    webReleaseMemory.recordPlayed(streams[0]);
+    webReleaseMemory.recordDead(streams[1]);
+    await open(); await toggle();
+    assert.equal(host.querySelector(".qtag-played")?.textContent,"Played fine");
+    assert.equal(host.querySelector(".qtag-dead")?.textContent,"Unavailable");
+    await handleDetailClick(host.querySelector(".stream"));
+    const {url,options} = lastPlay;
+    assert.deepEqual(options.browse.sources(url).map(row=>row.release),["Played fine","Unavailable"]);
+    webReleaseMemory.forgetAll();
+    assert.deepEqual(options.browse.sources(url).map(row=>row.release),[null,null]);
+    closeDetail();
+    assert.deepEqual(options.browse.sources(url),[]);
+  } finally {
+    webReleaseMemory.forgetAll();
+    closeDetail();
+    globalThis.groups = previous;
+  }
+});
+
+test("source guidance updates only the matching clear release in place and survives a later badge frame", async () => {
+  await withBadgeFrames(async ({frame, drain}) => {
+    const url = "https://media.invalid/same.mp4?key=synthetic";
+    const clear = {name:"Release 1080p H264 AAC",url};
+    const other = {name:"Different release 720p H264 AAC",url};
+    const blocked = {...clear,drm:true};
+    globalThis.groups = [{transportUrl:"synthetic",addonName:"Lamp",streams:[clear,other,blocked]}];
+    updateSettings({[STYLE]:"tinted", [SEEN]:true, useAddonOrder:true});
+    await open(); await toggle(); frame();
+    const [chosen,alternate,protectedRow] = host.querySelectorAll(".stream");
+    chosen.focus();
+    await handleDetailClick(chosen);
+    const check = (selected, ...unrelated) => {
+      assert.match(selected.textContent,/Last to start here/);
+      assert.match(selected.getAttribute("aria-label"),/Last to start here/);
+      for (const item of unrelated) {
+        assert.doesNotMatch(item.textContent,/Last to start here/);
+        assert.doesNotMatch(item.getAttribute("aria-label"),/Last to start here/);
+      }
+    };
+    lastPlay.options.onSourceOutcome(url,{kind:"played",width:1920,height:1080});
+    check(chosen,alternate,protectedRow);
+    drain();
+    check(chosen,alternate,protectedRow);
+    assert.equal(document.activeElement,chosen);
+    await toggle(); await toggle();
+    check(...host.querySelectorAll(".stream"));
+  });
 });

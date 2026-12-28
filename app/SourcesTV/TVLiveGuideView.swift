@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Live > TV guide on Apple TV: the shared guide grid; choosing a programme opens its channel's live page. A
-/// reminder that falls due shows as a banner above the guide.
+/// Apple TV shares the guide and programme details with the other screens. A reminder appears above the grid.
 struct TVLiveGuideView: View {
     let channels: [LiveGuideChannel]
     @State private var opened: LiveStationChoice?

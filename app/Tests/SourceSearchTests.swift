@@ -98,11 +98,33 @@ private func checkSorts(_ fixture: SearchFixture, _ rows: [SearchFixture.Row], _
             seeders: { (row: SearchFixture.Row) -> Int in StreamRanking.seedersForSort(row.stream) })
         failures.check(vector.key, "order", sorted.map(\.id), vector.expect.filter(ids.contains))
     }
-    failures.check("modes", "keys", SourceSortPolicy.Mode.allCases.map(\.rawValue), ["best", "size", "seeders"])
-    failures.check("modes", "labels", SourceSortPolicy.Mode.allCases.map(\.label), ["Best", "Size", "Seeders"])
+    failures.check("modes", "keys", SourceSortPolicy.Mode.allCases.map(\.rawValue), ["addon", "best", "size", "seeders"])
+    failures.check("modes", "labels", SourceSortPolicy.Mode.allCases.map(\.label), ["Add-on", "Best", "Size", "Seeders"])
     failures.check("modes", "empty key", SourceSortPolicy.Mode(key: "").rawValue, "best")
     failures.check("modes", "case", SourceSortPolicy.Mode(key: "Size").rawValue, "best")
     failures.check("sort", "empty", SourceSortPolicy.sorted([Int](), by: .size, size: { Double($0) }, seeders: { $0 }), [])
+    // The fastest provider, the largest file and the highest score are all different.
+    // Preserve repeated transports and their real identities, never republish a filtered-out row.
+    let a = rows[0].stream, b = rows[1].stream, denied = rows[2].stream
+    let late = CoreStreamSourceGroup(id: "A", addon: "Same", streams: [a, denied, b, a])
+    let fast = CoreStreamSourceGroup(id: "a", addon: "Same", streams: [b])
+    let ranked = CoreStreamSourceGroup(id: "A", addon: "Same", streams: [b, a, a])
+    let early = SourceQuickFilterPolicy.Index(groups: [fast], supplied: [fast],
+        addonOrder: ["A", "a"], reportedTags: { _ in [] })
+    let done = SourceQuickFilterPolicy.Index(groups: [fast, ranked], previous: early,
+        supplied: [fast, late], addonOrder: ["A", "a"], includeReportedTags: false, reportedTags: { _ in [] })
+    failures.check("addon", "configured order after late reply", done.groups.map(\.id), ["A", "a"])
+    failures.check("addon", "early row retains identity", done.groups.last?.rows.first?.id, early.groups.first?.rows.first?.id)
+    let first = done.groups[0]
+    failures.check("addon", "provider order of admitted occurrences", first.addonRows.map(\.stream), [a, b, a])
+    failures.check("addon", "ranked order is independent", first.rows.map(\.stream), [b, a, a])
+    failures.check("addon", "occurrence IDs survive reordering",
+                   first.addonRows.map(\.id), [first.rows[1].id, first.rows[0].id, first.rows[2].id])
+    let query = Selection(search: SourceSearch.Query("same"))
+    let ready = done.prepared(for: query, reportedTags: { _ in [] })
+    let searched = ready?.project(query, cachedHashes: [], cachedUsenetURLs: [])
+    failures.check("addon", "lazy search keeps order and identity",
+                   searched?.first?.addonRows.map(\.id), first.addonRows.map(\.id))
     // Ties keep the given order in both directions, so equal rows never swap places between renders.
     let tied = [(1, 5.0), (2, 9.0), (3, 5.0), (4, 9.0), (5, 0.0)]
     failures.check("sort", "stable ties", SourceSortPolicy.sorted(tied, by: .size, size: { $0.1 }, seeders: { _ in 0 }).map(\.0),

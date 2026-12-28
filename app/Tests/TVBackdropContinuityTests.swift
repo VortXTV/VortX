@@ -11,12 +11,21 @@ import Foundation
         guard let response, let url = request.url, let host = url.host else { preconditionFailure("unexpected request") }
         precondition(request.cachePolicy == .reloadIgnoringLocalCacheData)
         hosts.append(host)
+        // Two overlapping readers must never overwrite the gate's pending continuation.
+        guard response.continuation == nil else { throw URLError(.resourceUnavailable) }
         let art = await response.wait()!
         let body = Data("{\"meta\":{\(identity)\"background\":\"\(art)\",\"description\":\"\(art)\"}}".utf8)
         return (body, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }
 
+@MainActor final class LiveStationPrivacy {
+    static let shared = LiveStationPrivacy()
+    var revision = UUID()
+    static var membership: LiveStationPrivacy { shared }
+    func withholds(_ id: String, from base: String) -> Bool { false }
+    static func permitsArtwork(_ data: Data, id: String, type: String, endpoint: URL) async -> Bool { true }
+}
 struct ProfileAddonPreferences {
     var disabledAddonURLsOverride: [String]?
 }
@@ -74,6 +83,7 @@ struct UserProfile {
 
 extension FocusedItemModel {
     func settle() async { await pending?.value }
+    var focusWork: Task<Void, Never>? { pending }
     var metadataCompletion: Task<Void, Never>? { pendingEnrichment }
     static func addresses(_ hero: FocusedHero, access: TVArtworkAccess) -> [String] {
         metaURLs(for: hero, access: access).compactMap(\.host)
@@ -145,14 +155,147 @@ extension FocusedItemModel {
         choose()
         ProfileStore.shared.needsPicker = false
         precondition(restore.begin(visible) == nil, "a locked gesture cannot be revived")
+        let filtered = ["movie", "catalog", "Drama"]
+        let old = ["movie", "catalog", "Comedy"]
+        let shownFirst = shown[0]
+        func enter(_ filter: [String]) -> [String]? {
+            restore.beginFirst(revision, key: shownFirst, filter: filter) { $0 == revision }
+        }
+        restore.changedFilter(filtered)
+        precondition(!restore.wantsFirst(cardFocused: true), "changing a chip alone must not steal focus")
+        restore.remoteMove(down: true, failed: false)
+        precondition(!restore.wantsFirst(cardFocused: false), "Down to another chip stays native")
+        precondition(restore.wantsFirst(cardFocused: true))
+        precondition(enter(old) == nil, "the previous grid must not consume Down")
+        guard restore.wantsFirst(cardFocused: false) else {
+            print("FAIL replacing the old focused card with a spinner dropped the requested Down")
+            exit(1)
+        }
+        precondition(enter(filtered) == shownFirst, "use the first match even after the old grid lost focus")
+        let entering = restore.ticket(for: shownFirst)!
+        precondition(restore.finish(entering, key: shownFirst) { $0 == revision })
+        precondition(enter(filtered) == nil)
+        restore.changedFilter(filtered)
+        restore.remoteMove(down: true, failed: true)
+        precondition(restore.wantsFirst(cardFocused: false), "Down while loading waits for a visible result")
+        restore.remoteMove(down: false, failed: false)
+        precondition(enter(filtered) == nil, "a later direction cancels the queued move")
+        restore.changedFilter(filtered)
+        restore.remoteMove(down: true, failed: true)
+        restore.changedFilter(old)
+        precondition(enter(filtered) == nil && enter(old) == nil, "a new filter needs its own Down")
+        restore.remoteMove(down: true, failed: true)
+        CoreBridge.shared.grant = UUID()
+        precondition(enter(old) == nil, "a new viewer cannot inherit the earlier Down")
+        restore.changedFilter(old)
+        restore.remoteMove(down: true, failed: true)
+        TabScrollToTop.shared.bump("discover")
+        precondition(enter(old) == nil, "explicit tab reset wins over a pending Down")
+        print("PASS native chip traversal, delayed filtered entry, replacement, cancellation and viewer guards")
+        let rows = Array(shown.prefix(6))
+        for scrolled in [false, true] {
+            for detail in [false, true] {
+                for index in 0..<rows.count {
+                    let handled = restore.handlesBack(scrolled: scrolled, detailOpen: detail,
+                                                       focused: rows[index], firstRow: rows.prefix(3))
+                    precondition(handled == (scrolled && !detail && index >= 3))
+                }
+            }
+        }
+        precondition(!restore.handlesBack(scrolled: true, detailOpen: false, focused: nil, firstRow: rows.prefix(3)))
+        print("PASS only a deeper focused row intercepts Back, leaving first-row, controls and details alone")
         for name in ["DiscoverView", "BrowseGridView"] {
             let source = try String(contentsOfFile: "app/SourcesTV/\(name).swift", encoding: .utf8)
+            precondition(source.contains("posterReturn.changedFilter(") && source.contains("posterReturn.beginFirst(")
+                         && source.contains("posterReturn.remoteMove("), "both grids must receive native directional moves")
             precondition(source.contains("posterReturn.select(") && source.contains("posterReturn.begin(")
                             && source.contains(".whenPosterVisible(posterReturn.ticket(")
                             && source.contains(".onPosterRemoteMove") && source.contains("posterReturn.finish("),
                          "both grids must wait for the selected card and cancel on user movement")
         }
         print("PASS typed poster return, page growth, removal, duplicate, interrupted layout, tab reset and viewer change")
+    }
+
+    @MainActor static func sharedHeroRequests() async throws {
+        let session = URLSession.shared
+        defer { session.response = nil }
+        func sparse(_ id: String, _ line: String = "Movie") -> FocusedHero {
+            FocusedHero(id: id, type: "movie", title: id, backdrop: "seed", metaLine: line, overview: nil)
+        }
+        let requests = session.hosts.count
+        let model = FocusedItemModel()
+        model.seedIfEmpty(nil)
+        let first = Gate()
+        session.response = first
+        model.warm([sparse("warm"), sparse("warm")])
+        await first.untilWaiting()
+        model.focus(sparse("warm", "Movie  ·  52% watched"))
+        await model.settle()
+        first.release("shared")
+        await model.metadataCompletion?.value
+        guard session.hosts.count == requests + 1, model.hero?.overview == "shared",
+              model.hero?.metaLine.hasSuffix("52% watched") == true else {
+            print("FAIL warm and focus must share one request and keep live progress")
+            exit(1)
+        }
+
+        let seeded = FocusedItemModel()
+        let second = Gate()
+        session.response = second
+        seeded.seedIfEmpty(sparse("seed-and-warm"))
+        await second.untilWaiting()
+        let metadata = seeded.metadataCompletion
+        seeded.warm([sparse("seed-and-warm")])
+        seeded.suspendArtwork()
+        second.release("warm-only")
+        await metadata?.value
+        precondition(session.hosts.count == requests + 2 && seeded.hero?.overview == nil,
+                     "a warm subscriber may keep a request alive but cannot resurrect retired focus")
+        precondition(FocusedItemModel.cachedHero(for: "seed-and-warm")?.overview == "warm-only")
+
+        let during = Gate()
+        session.response = during
+        model.warm([sparse("during-dwell")])
+        await during.untilWaiting()
+        model.focus(sparse("during-dwell"))
+        during.release("arrived-during-dwell")
+        await model.settle()
+        precondition(session.hosts.count == requests + 3 && model.hero?.overview == "arrived-during-dwell",
+                     "resolve the cache again after the focus debounce")
+
+        let retired = Gate()
+        session.response = retired
+        let restart = FocusedItemModel()
+        restart.seedIfEmpty(sparse("restart"))
+        await retired.untilWaiting()
+        let previous = restart.metadataCompletion
+        restart.resetFocus()
+        let fresh = Gate()
+        session.response = fresh
+        restart.seedIfEmpty(sparse("restart"))
+        await fresh.untilWaiting()
+        retired.release("stale")
+        await previous?.value
+        precondition(FocusedItemModel.cachedHero(for: "restart") == nil)
+        fresh.release("replacement")
+        await restart.metadataCompletion?.value
+        precondition(session.hosts.count == requests + 5 && restart.hero?.overview == "replacement")
+        seeded.resumeArtwork()
+        precondition(seeded.hero?.overview == "warm-only" && session.hosts.count == requests + 5)
+        let returning = FocusedItemModel()
+        let active = Gate()
+        session.response = active
+        returning.seedIfEmpty(sparse("returning"))
+        await active.untilWaiting()
+        returning.warm([sparse("returning")])
+        let outstanding = returning.metadataCompletion
+        returning.suspendArtwork()
+        returning.resumeArtwork()
+        active.release("on-return")
+        await outstanding?.value
+        precondition(returning.hero?.overview == "on-return" && session.hosts.count == requests + 6,
+                     "Back must rejoin an in-flight warm request and keep its current grant")
+        print("PASS shared hero reads, progress, suspended focus, warm completion during dwell and owner reset")
     }
 
     @MainActor static func main() async throws {
@@ -292,6 +435,7 @@ extension FocusedItemModel {
         }
         URLSession.shared.response = nil
         URLSession.shared.identity = ""
+        try await sharedHeroRequests()
         model.seedIfEmpty(hero("same"))
         precondition(model.hero == hero("same"))
         note(replacement, "B")
@@ -351,6 +495,13 @@ extension FocusedItemModel {
         model.seedIfEmpty(hero("A"))
         let first = model.artworkID
         model.focus(hero("B"))
+        let pendingB = model.focusWork
+        model.focus(hero("B"))
+        guard pendingB != nil, pendingB == model.focusWork else {
+            print("FAIL repeated focus restarted the dwell for the very same card")
+            exit(1)
+        }
+        print("PASS repeated focus retains the original pending update")
         model.focus(hero("A"))
         await model.settle()
         precondition(model.hero?.id == "A" && model.artworkID == first, "B must be cancelled on A-B-A")
@@ -360,6 +511,13 @@ extension FocusedItemModel {
         precondition(model.hero?.id == "C" && !model.permitsArtwork(first))
         let accepted = model.artworkID
         precondition(model.permitsArtwork(accepted))
+        var annotated = hero("C")
+        annotated.genreLine = "Comedy"
+        model.focus(annotated)
+        await model.settle()
+        precondition(model.hero == annotated && model.artworkID == accepted,
+                     "text-only updates should not restart either artwork request")
+        print("PASS metadata refresh preserves artwork identity")
         model.focus(hero("hidden"))
         model.suspendArtwork()
         await model.settle()
@@ -395,6 +553,10 @@ extension FocusedItemModel {
         profiles.main?.addonPreferences = ProfileAddonPreferences(disabledAddonURLsOverride: ["hidden"])
         precondition(!model.permitsArtwork(model.artworkID))
         model.seedIfEmpty(hero("new grant"))
+        precondition(model.permitsArtwork(model.artworkID))
+        LiveStationPrivacy.shared.revision = UUID()
+        precondition(!model.permitsArtwork(model.artworkID), "a revoked station cannot retain its backdrop")
+        model.seedIfEmpty(hero("fresh grant"))
         precondition(model.permitsArtwork(model.artworkID))
         model.focus(hero("stale"))
         CoreBridge.shared.grant = UUID()

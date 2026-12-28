@@ -127,6 +127,7 @@ private func makeProductionHarness(root: URL, buildDirectory: URL) -> URL {
         "    func enriched(with meta: FeaturedHeroMetaTransfer)",
         "    func mergingSeed(_ fresh: FeaturedHeroItem)",
         "    private func applyPendingSeed()",
+        "    private static func cachedItem(_ item: FeaturedHeroItem)",
     ]
     var members: [String] = []
     for signature in signatures {
@@ -157,6 +158,7 @@ private func makeProductionHarness(root: URL, buildDirectory: URL) -> URL {
     let enriched = members[13]
     let mergingSeed = members[14]
     let applyPendingSeed = members[15]
+    let cachedItem = members[16]
 
     var harness = #"""
 import Foundation
@@ -229,12 +231,26 @@ extension Animation {
 @discardableResult
 func withAnimation<T>(_ animation: Animation, _ body: () -> T) -> T { body() }
 
+struct CoreBridge { static let shared = CoreBridge() }
+struct PlaybackMutationTarget {
+    static func capture(core: CoreBridge) -> Self { Self() }
+    func stillOwnsCurrentContext(core: CoreBridge) -> Bool { true }
+}
+@MainActor enum LiveStationPrivacy { static let shared = Privacy(); struct Privacy { let revision = UUID() } }
+enum PosterTrailerSession {
+    static func metadataSources(type: String, id: String) -> [URL] {
+        [URL(string: "https://fixture.example/meta/\(type)/\(id).json")!]
+    }
+}
+
 @MainActor
 final class FeaturedHeroProductionHarness {
     static var enrichmentCache: [String: FeaturedHeroItem] = [:]
     static var enrichmentOrder: [String] = []
+    private static var cachedAccess: [String: @MainActor () -> Bool] = [:]
+    private var displayedAccess: (@MainActor () -> Bool)?
+    private var pendingAccess: [String: @MainActor () -> Bool] = [:]
     static let enrichmentCacheCap = 300
-    static var metaSourceBases = ["https://fixture.example/"]
     static let heroPoolCap = 5
     static let heroCrossfade = 0.45
     static let seedDebounce: Duration = .milliseconds(20)
@@ -249,6 +265,8 @@ final class FeaturedHeroProductionHarness {
     private var pendingSeed: [FeaturedHeroItem]?
     private var pendingSeedTask: Task<Void, Never>?
     private var interactionHeld = false
+    private var audiblePreview = false
+    private var lightweightBrowsing = false
     private var resumeTask: Task<Void, Never>?
     private var motionEnabled = true
     private var enrichmentTasks: [String: Task<Void, Never>] = [:]
@@ -276,7 +294,7 @@ final class FeaturedHeroProductionHarness {
         rotationTask = nil
     }
 
-    private static func fetchEnrichment(candidates: [URL]) async -> EnrichmentResult? {
+    private static func fetchEnrichment(candidates: [URL], item: FeaturedHeroItem, current: @MainActor () -> Bool) async -> EnrichmentResult? {
         guard let url = candidates.first else { return nil }
         let id = url.deletingPathExtension().lastPathComponent
         let response = await featuredHeroHeldFetchGate.hold(id: id)
@@ -288,7 +306,7 @@ final class FeaturedHeroProductionHarness {
     harness += seed + "\n\n" + applySeed + "\n\n" + stop + "\n\n" + cancelObsolete + "\n\n" + cancelAll
     harness += "\n\n" + show + "\n\n" + feature + "\n\n" + enrich + "\n\n" + publish + "\n\n" + isCurrent + "\n\n" + finish
     harness += "\n\n" + cache + "\n\n" + metaURLs
-    harness += "\n\n" + applyPendingSeed
+    harness += "\n\n" + applyPendingSeed + "\n\n" + cachedItem
     harness += #"""
 }
 

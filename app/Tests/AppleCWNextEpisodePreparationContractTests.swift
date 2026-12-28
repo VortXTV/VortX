@@ -115,6 +115,11 @@ enum AppleCWNextEpisodePreparationContractTests {
         expect(start.contains("preparedUpNextEntry(item, profileID: pid) == rendered"),
                "the pick is decided again at the press, not only when the card rendered")
         let started = body(of: "private func startRemembered(", in: home)
+        expect(started.contains("await bridge.awaitCWLaunchEpisodes(for: item.id,")
+            && started.contains("isCurrent: launchIsCurrent") && !home.contains("private func prefetchEpisodes("),
+               "the TV press uses the current request and committed metadata instead of polling")
+        expect([started, iosRoot].allSatisfy { $0.contains("sourceReady: {") && $0.contains(".preparedRow(in:") },
+               "prepared launches check the selected source as well as the episode inventory")
         expect(occurrences(of: "upNextStartIsCurrent(", in: started) >= 4,
                "the profile, PIN and Kids state are checked again after every wait")
         let admitted = body(of: "private func upNextStartIsCurrent(", in: home)
@@ -147,7 +152,11 @@ enum AppleCWNextEpisodePreparationContractTests {
         let resume = squeezed(body(of: "private func iOSDirectResume(", in: iosRoot))
         expect(resume.contains("await CWResume.resolvedURL(for: entry) guard stillCurrent()")
             && resume.contains("await account.resumeOffset(for: meta) guard stillCurrent()")
-            && resume.contains("await Task.sleep(for: .milliseconds(250)) guard stillCurrent()")
+            && resume.contains("if needsLaunchMetadata { core.loadMeta(")
+            && resume.contains("if needsLaunchMetadata || startsPreparedUpNext {")
+            && resume.contains("await core.awaitCWLaunchEpisodes(for: item.id,")
+            && resume.contains("guard stillCurrent(), !Task.isCancelled, ProfileStore.shared.activeID == pid,")
+            && !resume.contains("await Task.sleep(for: .milliseconds(250))")
             && resume.contains("account.credentialBoundaryGeneration == accountBoundary else { return nil } return iOSPlayerLaunch("),
                "link refresh, resume lookup and episode loading all recheck the press before launching")
 

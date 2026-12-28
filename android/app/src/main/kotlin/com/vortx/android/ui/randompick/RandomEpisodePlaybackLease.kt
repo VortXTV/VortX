@@ -13,6 +13,7 @@ internal class RandomEpisodePlaybackLease<O : Any>(
     val episode: Episode,
     val request: Any,
     private var providerPlay: (() -> Boolean)? = null,
+    private val admission: (MetaDetail) -> Boolean = { true },
 ) {
     // The source deadline and normal selection compete for the same deliberate Play.
     @Synchronized
@@ -30,7 +31,7 @@ internal class RandomEpisodePlaybackLease<O : Any>(
     ): Boolean {
         if (owner != currentOwner || request !== currentRequest || selectedEpisodeId != episode.id) return false
         if (currentDetail == null || currentDetail.id != detailId || currentDetail.type != detailType) return false
-        return RandomPickPolicy.episodeCandidates(currentDetail, now).any {
+        return admission(currentDetail) && RandomPickPolicy.episodeCandidates(currentDetail, now).any {
             it.id == episode.id && it.season == episode.season && it.episode == episode.episode
         }
     }

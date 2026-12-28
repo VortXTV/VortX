@@ -1,7 +1,9 @@
+import type { PreviewTarget } from "./hostedPreview";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { viewerLocal } from "./viewerLocal";
 
 export interface MomentSource {
+  preview?: PreviewTarget;
   url: string;
   identity: readonly (string | number | null)[];
   current: () => boolean;

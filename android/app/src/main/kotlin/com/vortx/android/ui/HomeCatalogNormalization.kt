@@ -1,6 +1,10 @@
 package com.vortx.android.ui
 
 import com.vortx.android.home.HomeRail
+import com.vortx.android.home.HomeRowStyle
+import com.vortx.android.home.isHomeWatchRail
+import com.vortx.android.home.HomeLayout
+import com.vortx.android.home.CatalogLayoutPolicy
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 
@@ -32,7 +36,7 @@ internal fun collectionsHubSlot(catalogs: List<Catalog>, order: List<HomeRail>):
     if (hubRank < 0) return catalogs.size
     var index = 0
     for (catalog in catalogs) {
-        if (catalog.id == HomeRail.CONTINUE_CATALOG_ID) {
+        if (isHomeWatchRail(catalog.id)) {
             index++
             continue
         }
@@ -44,7 +48,15 @@ internal fun collectionsHubSlot(catalogs: List<Catalog>, order: List<HomeRail>):
 
 /** One Home LazyColumn row: an add-on / client catalog, or the Collections hub band placed at its slot. */
 internal sealed interface HomeRowItem {
-    data class CatalogRow(val catalog: Catalog) : HomeRowItem
+    data class CatalogRow(
+        val catalog: Catalog, val releases: com.vortx.android.home.HomeReleaseDay? = null,
+        val style: HomeRowStyle? = null,
+    ) : HomeRowItem {
+        val key = if (CatalogLayoutPolicy.isAddonCatalog(catalog)) HomeLayout.rowKey(catalog.id) else catalog.id
+    }
+    data class FolderRow(
+        val folder: HomeLayout.Folder, val members: List<Catalog>, val covers: List<MetaItem> = emptyList(),
+    ) : HomeRowItem
     data object HubRow : HomeRowItem
     /** "For you" heading with Tune, right above the first For You row. */
     data object ForYouHeader : HomeRowItem
@@ -65,7 +77,7 @@ internal fun homeRowsWithForYou(rows: List<HomeRowItem>, order: List<HomeRail>, 
     var slot = 0
     for (row in rows) {
         val before = when (row) {
-            is HomeRowItem.CatalogRow -> row.catalog.id == HomeRail.CONTINUE_CATALOG_ID ||
+            is HomeRowItem.CatalogRow -> isHomeWatchRail(row.catalog.id) ||
                 order.indexOf(HomeRail.forCatalog(row.catalog)) in 0 until rank
             HomeRowItem.HubRow -> order.indexOf(HomeRail.COLLECTIONS_HUB) in 0 until rank
             else -> false
@@ -86,8 +98,43 @@ internal fun homeRowsWithHub(catalogs: List<Catalog>, hubSlot: Int?): List<HomeR
 
 /** Stable Compose key for a [HomeRowItem]. The hub keeps its historical key so its position animates. */
 internal fun homeRowKey(row: HomeRowItem): String = when (row) {
-    is HomeRowItem.CatalogRow -> row.catalog.id
+    is HomeRowItem.CatalogRow -> row.key
+    is HomeRowItem.FolderRow -> row.folder.id
     HomeRowItem.HubRow -> "vortx.home.collectionsHub"
     HomeRowItem.ForYouHeader -> "vortx.home.forYou.header"
     HomeRowItem.ForYouInvite -> "vortx.home.forYou.invite"
 }
+
+/** Insert a disclosure at the first real member, without creating a synthetic title or catalogue request. */
+internal fun homeRowsWithFolders(rows: List<HomeRowItem>, layout: HomeLayout, expanded: String?): List<HomeRowItem> {
+    if (layout.folders.isEmpty() && layout.hidden.isEmpty()) return rows
+    val catalogs = rows.filterIsInstance<HomeRowItem.CatalogRow>().filter { CatalogLayoutPolicy.isAddonCatalog(it.catalog) }
+    val members = hashMapOf<String, HomeRowItem.FolderRow>()
+    val visible = hashSetOf<String>()
+    layout.sections(catalogs) { it.key }.forEach { section ->
+        section.rows.mapTo(visible) { it.key }
+        val folder = section.folder ?: return@forEach
+        val header = HomeRowItem.FolderRow(folder, section.rows.map { it.catalog })
+        section.rows.forEach { members[it.key] = header }
+    }
+    val seen = hashSetOf<String>()
+    return buildList {
+        for (row in rows) {
+            // A local edit can reach Compose one frame before the new admitted list.
+            if (row is HomeRowItem.CatalogRow && CatalogLayoutPolicy.isAddonCatalog(row.catalog) && row.key !in visible) continue
+            val header = (row as? HomeRowItem.CatalogRow)?.key?.let(members::get)
+            if (header == null) add(row)
+            else if (seen.add(header.folder.id)) {
+                add(header)
+                if (expanded == header.folder.id) header.members.forEach { add(HomeRowItem.CatalogRow(it)) }
+            }
+        }
+    }
+}
+
+internal fun homeFolderReturnIndex(rows: List<HomeRowItem>, id: String): Int? =
+    rows.indexOfFirst { it is HomeRowItem.FolderRow && it.folder.id == id }.takeIf { it >= 0 }
+
+/** A folded final catalogue is still the pagination boundary, even if no poster is currently composed. */
+internal fun homePagingIndex(rows: List<HomeRowItem>): Int =
+    rows.indexOfLast { it is HomeRowItem.CatalogRow || it is HomeRowItem.FolderRow }

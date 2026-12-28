@@ -35,7 +35,7 @@ struct SubtitleLoadDecision: Equatable {
 enum SeriesSubtitleContinuity {
     static func decide(audio: [MPVTrack], subtitles: [MPVTrack], preferences p: TrackPreferences,
                        memory: SeriesSubtitleChoice?, preferAddonSubtitles: Bool = false) -> SubtitleLoadDecision {
-        let chainCandidate = firstMatch(subtitles, languages: p.subtitleLanguages, reject: p.rejectTerms)
+        let chainCandidate = firstMatch(subtitles, languages: p.subtitleLanguages, reject: p.rejectTerms, hearing: p.hearing)
         guard let memory else {
             let policy = TrackSelector.select(audio: audio, subtitles: subtitles, preferences: p).subtitle ?? -1
             if policy >= 0 {
@@ -50,8 +50,12 @@ enum SeriesSubtitleContinuity {
             return SubtitleLoadDecision(track: -1, visible: false, external: .none, source: .seriesMemory,
                                         forcedFile: .init(installation: installation))
         }
-        let remembered = memory.language.flatMap {
-            rememberedTrack(subtitles, language: $0, forced: memory.forced, reject: p.rejectTerms)
+        let language = memory.language.map { base in
+            if let tag = memory.variant.flatMap(TrackLanguage.init), tag.base == base { return tag.code }
+            return p.subtitleLanguages.first { TrackLanguage($0)?.base == base } ?? base
+        }
+        let remembered = language.flatMap {
+            rememberedTrack(subtitles, language: $0, forced: memory.forced, reject: p.rejectTerms, hearing: p.hearing)
         }
         guard memory.enabled else {
             return SubtitleLoadDecision(track: (remembered ?? chainCandidate)?.id ?? -1, visible: false,
@@ -63,7 +67,7 @@ enum SeriesSubtitleContinuity {
             return decide(audio: audio, subtitles: subtitles, preferences: p, memory: nil,
                           preferAddonSubtitles: preferAddonSubtitles)
         }
-        guard let language = memory.language else {
+        guard let language else {
             // An untagged track was chosen: keep subtitles on with the best track this file offers.
             let policy = TrackSelector.select(audio: audio, subtitles: subtitles, preferences: p).subtitle ?? -1
             let fallback = subtitles.first { $0.isSelectable && !$0.forced && !TrackSelector.isRejected($0, p.rejectTerms) }
@@ -89,15 +93,19 @@ enum SeriesSubtitleContinuity {
     /// track writes `sid` and makes mpv refresh-seek its demuxer. With nothing held in this language the load
     /// decision's own rule applies: a full track first, a forced one only when the file has nothing else.
     static func toggleOnTrack(_ tracks: [MPVTrack], language: String, rejectTerms: [String],
-                              heldHiddenID: Int) -> MPVTrack? {
-        if heldHiddenID > 0, let held = tracks.first(where: {
-            $0.id == heldHiddenID && $0.isSelectable && TrackSelector.matches($0.lang, language)
-        }) {
-            return held
+                              heldHiddenID: Int, hearing: TrackHearingPreference = .auto) -> MPVTrack? {
+        let best = TrackSelector.preferredSelectableSubtitle(
+            in: tracks.filter { !$0.forced && !TrackSelector.hasForcedLabel($0.title) },
+            language: language, rejectTerms: rejectTerms, hearing: hearing)
+            ?? TrackSelector.preferredSelectableSubtitle(in: tracks, language: language, rejectTerms: rejectTerms,
+                                                        hearing: hearing)
+        if heldHiddenID > 0, let held = tracks.first(where: { $0.id == heldHiddenID && $0.isSelectable }),
+           let wanted = TrackLanguage(language),
+           let rank = TrackLanguage.resolve(held.lang, title: held.title)?.rank(for: wanted) {
+            let bestRank = best.flatMap { TrackLanguage.resolve($0.lang, title: $0.title)?.rank(for: wanted) }
+            if rank <= (bestRank ?? Int.max) { return held }
         }
-        return TrackSelector.preferredSelectableSubtitle(in: tracks.filter { !$0.forced }, language: language,
-                                                         rejectTerms: rejectTerms)
-            ?? TrackSelector.preferredSelectableSubtitle(in: tracks, language: language, rejectTerms: rejectTerms)
+        return best
     }
 
     /// The external auto path's languages for this load, or nil when it must not run at all.
@@ -120,8 +128,10 @@ enum SeriesSubtitleContinuity {
         guard fallback == .policy,
               TrackSelector.wantsExternalSubtitle(audio: audio, subtitles: [], preferences: policy) else { return nil }
         let matches = subtitles.filter { track in
-            track.isSelectable && !TrackSelector.isRejected(track, preferences.rejectTerms) &&
-                preferences.subtitleLanguages.contains { TrackSelector.matches(track.lang, $0) }
+            track.isSelectable && !preferences.hearing.rejects(title: track.title, terms: preferences.rejectTerms) &&
+                preferences.subtitleLanguages.contains {
+                    TrackSelector.matches(TrackLanguage.resolve(track.lang, title: track.title)?.code ?? "", $0)
+                }
         }
         guard !matches.isEmpty, matches.allSatisfy({ track in
             track.forced || track.title.lowercased().split { !$0.isLetter && !$0.isNumber }.contains("forced")
@@ -132,18 +142,20 @@ enum SeriesSubtitleContinuity {
     /// A track in the remembered language of the remembered kind (forced or full). Prefers a title the reject
     /// terms allow, but the only matching track is still used: the viewer chose it last episode.
     private static func rememberedTrack(_ tracks: [MPVTrack], language: String, forced: Bool,
-                                        reject: [String]) -> MPVTrack? {
+                                        reject: [String], hearing: TrackHearingPreference) -> MPVTrack? {
         let sameKind = tracks.filter { track in
-            let isForced = track.forced || track.title.lowercased().contains("forced")
-            return track.isSelectable && TrackSelector.matches(track.lang, language) && isForced == forced
+            let isForced = track.forced || TrackSelector.hasForcedLabel(track.title)
+            return track.isSelectable && isForced == forced
         }
-        return sameKind.first { !TrackSelector.isRejected($0, reject) } ?? sameKind.first
+        return TrackSelector.preferredSelectableSubtitle(in: sameKind, language: language, rejectTerms: reject, hearing: hearing)
+            ?? TrackSelector.preferredSelectableSubtitle(in: sameKind, language: language, rejectTerms: [], hearing: hearing)
     }
 
-    private static func firstMatch(_ tracks: [MPVTrack], languages: [String], reject: [String]) -> MPVTrack? {
+    private static func firstMatch(_ tracks: [MPVTrack], languages: [String], reject: [String],
+                                   hearing: TrackHearingPreference) -> MPVTrack? {
         for language in languages {
             if let track = TrackSelector.preferredSelectableSubtitle(in: tracks.filter { !$0.forced },
-                                                                     language: language, rejectTerms: reject) {
+                                                                     language: language, rejectTerms: reject, hearing: hearing) {
                 return track
             }
         }

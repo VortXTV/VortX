@@ -177,3 +177,127 @@ test("a repeated startup check cannot strand a playing session or invalidate its
   await desktop.setNativePaused(true);
   assert.equal(calls.at(-1)[0], "mpv_set_paused");
 });
+
+test("only negotiated replay capabilities can address the exact active session", async () => {
+  globalThis.fetch = async () => ({ ok: true });
+  const extras = ["mpv_replay_position", "mpv_set_replay_range", "mpv_step_frame"];
+  for (const advertised of [base, reply, { ...reply, methods: methods.concat(extras.slice(1)) }]) {
+    globalThis.__TAURI__ = shell(advertised);
+    assert.ok(await desktop.primeTorrentServer());
+    assert.ok(await desktop.playTorrent(stream));
+    assert.equal(desktop.captureNativeReplay(), undefined);
+    await desktop.stopTorrent();
+  }
+  globalThis.__TAURI__ = shell({ ...reply, methods: methods.concat(extras) });
+  const invoke = globalThis.__TAURI__.core.invoke;
+  let position;
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    await Promise.resolve();
+    const value = await invoke(name, args);
+    if (name === "mpv_replay_position") return position;
+    return value;
+  };
+  assert.ok(await desktop.primeTorrentServer());
+  assert.equal(desktop.captureNativeReplay(), undefined);
+  assert.ok(await desktop.playTorrent(stream));
+  const replay = desktop.captureNativeReplay();
+  const good = { positionMs: 30123, durationMs: 600000, paused: true };
+  for (position of [null, {}, { ...good, positionMs: -1 }, { ...good, durationMs: NaN },
+    { ...good, positionMs: 700000 }, { ...good, paused: 1 }, { ...good, positionMs: 1.5 }]) {
+    assert.equal(await replay.position(), null);
+  }
+  position = { ...good, private: "ignored" };
+  assert.deepEqual(await replay.position(), good);
+  for (const extra of [{ startMs: 2000 }, { startMs: 1000, endMs: 2000 }, { startMs: 1000, endMs: 590000 }]) {
+    position = { ...good, ...extra };
+    assert.equal(await replay.position(), null);
+  }
+  position = { ...good, startMs: 1000, endMs: 49000 };
+  assert.deepEqual(await replay.position(), position);
+  assert.deepEqual(calls.at(-1), ["mpv_replay_position", { sessionId: "53" }]);
+  for (const args of [[-1, 5000], [null, 5000], [1, null], [0, 1999], [0, Infinity], [0, 3000.5]]) {
+    const count = calls.length;
+    assert.equal(await replay.range(...args), false);
+    assert.equal(calls.length, count);
+  }
+  assert.ok(await replay.range(0, 2500));
+  assert.deepEqual(calls.at(-1), ["mpv_set_replay_range", { sessionId: "53", startMs: 0, endMs: 2500 }]);
+  assert.ok(await replay.range(null, null));
+  assert.deepEqual(calls.at(-1), ["mpv_set_replay_range", { sessionId: "53", startMs: null, endMs: null }]);
+  assert.ok(await replay.step());
+  assert.deepEqual(calls.at(-1), ["mpv_step_frame", { sessionId: "53" }]);
+  const late = Promise.withResolvers();
+  position = late.promise;
+  const read = replay.position();
+  await desktop.stopTorrent();
+  assert.ok(await desktop.playTorrent(stream));
+  late.resolve(good);
+  assert.equal(await read, null, "even a reused session number cannot restore a retired reader");
+  const count = calls.length;
+  assert.equal(await replay.range(0, 5000), false);
+  assert.equal(await replay.step(), false);
+  assert.equal(calls.length, count);
+  const captured = desktop.captureNativeReplay();
+  globalThis.__TAURI__ = shell({ ...reply, methods: methods.concat(extras) });
+  assert.equal(await captured.step(), false);
+  assert.equal(await captured.position(), null);
+  assert.equal(calls.length, count);
+});
+
+test("sound preferences require a negotiated native contract and cannot follow a replacement file", async () => {
+  const preferences = { ceiling: 60, night: true, codecs: 5 };
+  const requested = () => preferences;
+  assert.equal(await desktop.primeTorrentServer(), true);
+  assert.equal(desktop.nativeSoundAvailable(), false);
+  globalThis.__TAURI__ = shell({ ...reply, sound: 1 });
+  assert.equal(await desktop.primeTorrentServer(), true);
+  assert.equal(desktop.nativeSoundAvailable(), true);
+  globalThis.fetch = async () => ({ ok: true });
+  assert.ok(await desktop.playTorrent(stream, 0, undefined, undefined, undefined, requested));
+  assert.deepEqual(calls.at(-1)[1].sound, preferences);
+  const current = desktop.captureNativeSound();
+  const initial = calls.length;
+  assert.equal(await current({ ...preferences, codecs: 16 }), false);
+  assert.equal(calls.length, initial, "unknown receiver flags never reach the shell");
+  assert.equal(await current({ ...preferences, night: false }), true);
+  assert.deepEqual(calls.at(-1), ["mpv_play", { contract: 1, sessionId: "53", sound: { ...preferences, night: false } }]);
+  await desktop.stopTorrent();
+  assert.equal(await current(preferences), false);
+  assert.equal(calls.at(-1)[0], "mpv_stop");
+  assert.equal(desktop.captureNativeSound(), undefined);
+});
+
+test("native subtitle format is optional, whitelisted, and tied to the selected inventory", async () => {
+  const row = { kind: "sub", id: 3, language: "", selected: true, default: false,
+    original: false, forced: false, commentary: false, descriptive: false, sdh: false };
+  let result = [row];
+  globalThis.fetch = async () => ({ ok: true });
+  globalThis.__TAURI__ = shell({ ...reply, methods: [...methods, "mpv_tracks", "mpv_choose_track"] });
+  const invoke = globalThis.__TAURI__.core.invoke;
+  globalThis.__TAURI__.core.invoke = async (name, args) => {
+    if (name === "mpv_tracks") return structuredClone(result);
+    if (name === "mpv_choose_track") {
+      assert.deepEqual(args.expected, result);
+      return result.map(r => ({...r, selected: false}));
+    }
+    return invoke(name, args);
+  };
+  assert.ok(await desktop.primeTorrentServer());
+  assert.ok(await desktop.playTorrent(stream));
+  const bridge = desktop.captureNativeTracks();
+  assert.deepEqual(await bridge.read(), [row]);
+  for (const format of ["PGS", "DVB", "VobSub", "SRT", "ASS", "TX3G", "WebVTT"]) {
+    result = [{ ...row, format }];
+    const seen = await bridge.read();
+    assert.deepEqual(seen, result);
+    assert.throws(() => { seen[0].format = "https://private.invalid/file"; }, TypeError);
+    assert.throws(() => { seen[0].locator = "private"; }, TypeError);
+    assert.throws(() => { seen.push({ ...row, label: "private" }); }, TypeError);
+    assert.equal((await bridge.select(seen, "sub", 0))[0].selected, false);
+  }
+  for (const extra of [{ format: "https://private.invalid/sub" }, { format: "PGS", label: "private" },
+    { format: "SRT", kind: "audio" }, { format: [] }, { format: null }, { locator: "private" }]) {
+    result = [{ ...row, ...extra }];
+    assert.equal(await bridge.read(), null);
+  }
+});

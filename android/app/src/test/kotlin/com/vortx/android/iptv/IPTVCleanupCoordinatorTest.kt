@@ -1,6 +1,8 @@
 package com.vortx.android.iptv
 
 import com.vortx.android.data.AddonViewer
+import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.ui.components.permitsGuideEdit
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.model.InstalledAddon
@@ -37,6 +39,34 @@ class IPTVCleanupCoordinatorTest {
         name = "IPTV",
         rawDescriptorJson = "{}",
     )
+
+    @Test fun playlistEditorSurvivesItsOwnCatalogueChangeOnly() = runBlocking {
+        val opened = ContinueWatchingOwner("home", ownerDigest, "account.home", true, 2)
+        var now = opened
+        var active = true
+        val editor = AddonViewer(true, PreviewCatalogRepository(0), Any(), ownerDigest) { active }
+        val store = IPTVPlaylistStore(FakePersistence())
+        val actor = actions().copy(isCurrent = { editor.ownsPlaylistEdit(opened, now) })
+        val result = IPTVAddCoordinator(store, {
+            now = opened.copy(revision = 3)
+            Result.success(Unit)
+        }, actor).complete(registration, playlist, credentials)
+        assertTrue(result is IPTVAddOutcome.Added)
+        assertTrue(actor.isCurrent())
+        assertFalse(editor.ownsPlaylistEdit(opened, now.copy(profileId = "guest")))
+        assertFalse(editor.ownsPlaylistEdit(opened, now.copy(principal = "account.other")))
+        assertFalse(editor.ownsPlaylistEdit(opened, now.copy(accountSlot = "b".repeat(64))))
+        assertFalse(editor.ownsPlaylistEdit(opened, now.copy(usesEngineHistory = false)))
+        active = false
+        assertFalse(actor.isCurrent())
+    }
+
+    @Test fun guideEditsRespectPlaylistProtection() {
+        assertTrue(LiveLockRules().permitsGuideEdit(false))
+        assertFalse(LiveLockRules(settings = true).permitsGuideEdit(false))
+        assertTrue(LiveLockRules(settings = true).permitsGuideEdit(true))
+        assertFalse(LiveLockRules.denied.permitsGuideEdit(true))
+    }
 
     @Test
     fun `a fresh process never adopts a legacy or different account cleanup`() = runBlocking {

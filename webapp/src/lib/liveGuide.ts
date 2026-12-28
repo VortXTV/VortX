@@ -11,6 +11,8 @@
 // (account.ts), and a deleted profile's memory goes with it (profiles.ts).
 
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { readStrictJson } from "./themeJson";
+import { hideStation, stationAllowed } from "./liveMultiviewPolicy";
 import type Hls from "hls.js";
 import type { MetaItem, Video } from "./types";
 
@@ -34,7 +36,16 @@ export interface LiveGuideChannel {
   stationKey: string;
   legacyKey?: string;
   providerNumbers?: number[];
+  /** A station can occur in several groups of the same installed playlist. */
+  groups?: Map<string, { name: string; logo?: string; eventChannel: boolean }>;
+  eventChannel?: boolean;
+  /** Conflicting names in one group cannot establish a unique backup. */
+  ambiguousStation?: boolean;
+  noSchedule?: boolean;
+  recordingDenied?: boolean;
 }
+
+export type LiveAlternative = { key: string; label: string; detail: string; primary: boolean; open(): boolean };
 
 /** A lookup presents only a label and a guarded route action. It never prepares a stream. */
 export interface LiveChannelLookup {
@@ -42,7 +53,12 @@ export interface LiveChannelLookup {
   /** The route alone is never authority to query a provider. */
   accepts?: (stationKey: string, transport: string) => boolean;
   allowsSharedSources?: boolean;
+  alternatives?: () => LiveAlternative[];
   confirmPlayback?: () => void;
+  stationMeta?: (source: string, meta: import("./types").MetaItem) => void;
+  panel?: (source: string, playing: () => boolean) => import("./liveStation").LiveStationPanel | undefined;
+  watchTime?: (source: string) => import("./liveWatchTime").LiveTimeSink | undefined;
+  recording?: (source: string) => import("./liveRecorder").RecordingStation | undefined;
   programme?: (source: string, now: number) => LiveGuideProgramme | null | undefined;
 }
 
@@ -52,7 +68,40 @@ export interface LiveGuideProgramme {
   start: number;
   end: number;
   overview?: string;
+  estimatedEnd?: boolean;
+  ambiguousStart?: boolean;
+  /** A complete repeated provider record. Keep the raw slot for permission checks. */
+  repeated?: true;
+  event?: boolean;
+  /** An empty list means incomplete or conflicting provider fields. Never fill it from the title. */
+  teams?: string[];
+  league?: string;
   occurrence?: { stationKey: string; event: string };
+  seriesKey?: string;
+  repeat?: boolean;
+  recordingDenied?: boolean;
+}
+
+// Retain explicit catalogue references only for the original provider row.
+// An edited projection or a restored reminder is never a programme identity.
+type CatalogueRefs = Record<string, string | number | undefined>;
+const programmeLinks = new WeakMap<LiveGuideProgramme, CatalogueRefs>();
+export function programmeRefs(row: LiveGuideProgramme) { return programmeLinks.get(row); }
+
+function catalogueRefs(fields: Record<string, unknown>): CatalogueRefs | undefined {
+  const refs: CatalogueRefs = {};
+  for (const group of [fields, fields.behaviorHints, fields.behavior_hints, fields.rights, fields.permissions]) {
+    if (group == null) continue;
+    if (typeof group !== "object" || Array.isArray(group)) return;
+    for (const [key, value] of Object.entries(group)) {
+      const name = key.toLowerCase().replace(/[_-]/g, "");
+      if (!/^(?:(?:movie|episode|video|series|show|parent|title|meta|imdb|tmdb|tvdb)id|(?:season|episode)(?:number)?)$/.test(name)) continue;
+      if ((typeof value !== "string" && typeof value !== "number") ||
+          (typeof value === "string" && value.length > 256) || (name in refs && refs[name] !== value)) return;
+      refs[name] = value;
+    }
+  }
+  return refs;
 }
 
 export interface LiveGuideWindow {
@@ -144,34 +193,169 @@ export function liveDVR(video: HTMLVideoElement, hls: Hls | null, show: LiveGuid
   return { restart: offset === undefined ? undefined : first + offset, live };
 }
 
+/** Fold accents for local search. Neither the query nor provider fields are ever search requests. */
+export function guideText(text: string): string {
+  // Fold common Latin accents, preserving vowel signs and voicing marks in other scripts.
+  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFC").toLowerCase().trim();
+}
+
+export const matchupDelimiter = /\s+v(?:s)?\.?\s+/i;
+
+// Only titles and explicit categories are signals. An overview can mention a match in passing.
+const eventWords = /\b(?:sports?|esports?|deportes?|desporto|sportivi|sportif|sportarten|football|futbol|futebol|fussball|fußball|calcio|soccer|cricket|rugby|tennis|basketball|baseball|golf|hockey|boxing|motorsport|grand prix|formula 1|premier league|champions league|world cup|nba|nfl|nhl|olympics|concerts?|live events?|eventos en vivo|evenements en direct)\b|体育|體育|スポーツ|رياضة|खेल/u;
+const bulletin = /\b(?:news|headlines|bulletin|noticias|notizie|nachrichten|actualites|highlights|roundup)\b|新闻|新聞|ニュース/u;
+
+// Explicit news categories veto the station or another positive tag, in either order.
+// With no evidence on a programme, the station may supply its category.
+export function eventTag(row: object, ...labels: unknown[]): boolean | undefined {
+  const data = row as Record<string, unknown>;
+  let match: boolean | undefined;
+  for (const field of [data.category, data.categories, data.genre, data.genres, data["group-title"], data.type, ...labels]) {
+    if (field == null) continue;
+    for (const value of Array.isArray(field) ? field : [field]) {
+      if (typeof value !== "string") continue;
+      const label = guideText(value);
+      if (bulletin.test(label)) return false;
+      if (eventWords.test(label) || /^events?$/.test(label)) match = true;
+    }
+  }
+  return match;
+}
+
+export function hasEventTag(item: MetaItem, category?: string): boolean {
+  const genres = Array.isArray(item.links) ? item.links.filter(link => typeof link?.category === "string" &&
+    link.category.toLowerCase() === "genre").map(link => link.name) : [];
+  return eventTag(item, category, item.name, genres) === true;
+}
+
+/** Check only exposed response headers. Missing headers never confer rights. */
+export function recordingHeaders(read: (key: string) => string | null): boolean {
+  try {
+    for (const key of ["X-Max-Connections", "X-Max-Streams", "X-Max-Concurrent-Streams", "X-Stream-Limit"]) {
+      const limit = read(key);
+      if (limit !== null && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) < 1)) return false;
+    }
+    for (const key of ["X-No-Record", "X-No-Recording", "X-No-Capture", "X-No-DVR", "X-No-Time-Shift", "X-No-Timeshift",
+      "X-No-Playback", "X-DRM", "X-Encrypted", "X-Protected", "X-Copy-Protected", "X-Blocked", "X-Restricted",
+      "X-Hidden", "X-Private", "X-Geo-Blocked", "X-Region-Blocked"]) {
+      const value = read(key);
+      if (value !== null && value.trim().toLowerCase() !== "false") return false;
+    }
+    return ["X-Recordable", "X-Allow-Recording", "X-Allow-Record", "X-Can-Record", "X-Recording-Allowed", "X-Allow-Capture",
+      "X-Can-Capture", "X-Capture-Allowed", "X-Allow-DVR", "X-DVR-Allowed", "X-Allow-Time-Shift", "X-Allow-Timeshift",
+      "X-Allow-Playback", "X-Playback-Allowed", "X-Visible", "X-Available"].every(key => {
+      const value = read(key);
+      return value === null || value.trim().toLowerCase() === "true";
+    });
+  } catch { return false; }
+}
+
+// Preserve refusals on the exact projected object without adding provider fields or storing URLs and headers.
+const refusals = new WeakSet<object>();
+export function refuseRecording(row: object) { refusals.add(row); }
+
+export function recordingMetadataDenied(text: string, headers: Headers, redirected: boolean): boolean {
+  return redirected || !recordingHeaders(key => headers.get(key)) || readStrictJson(text, 12) === undefined;
+}
+
+/** Rights metadata can only veto capture. It never grants permission. */
+export function recordingDenied(value: unknown): boolean {
+  function denied(fields: unknown, depth: number): boolean {
+    if (!fields || typeof fields !== "object" || Array.isArray(fields) || depth > 3 || refusals.has(fields)) return true;
+    for (const [name, flag] of Object.entries(fields)) {
+      const key = name.toLowerCase().replace(/[-_]/g, "");
+      if (/^(?:behaviou?rhints|rights|permissions|limits|userinfo)$/.test(key)) {
+        if (denied(flag, depth + 1)) return true;
+      } else if (/^(?:max(?:imum)?(?:simultaneous|concurrent)?(?:streams|connections|playbacks|decoders)|(?:concurrent|simultaneous)?(?:stream|connection|decoder)limit|concurrentstreams)$/.test(key)) {
+        const n = typeof flag === "string" && /^\d+$/.test(flag) ? Number(flag) : flag;
+        if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) return true;
+      } else if (/^(?:is|has)?(?:drm(?:protected)?|(?:copy)?protected|encrypted|private|blocked|notwebready|restricted|hidden|geoblocked|regionblocked|georestricted|regionrestricted)$/.test(key)) {
+        if (flag !== false) return true;
+      } else if (/^(?:is)?(?:available|visible|availableinregion|allowed)$/.test(key)) {
+        if (flag !== true) return true;
+      } else if (/^(?:(?:allowed|available|blocked|denied|restricted|excluded)?(?:regions|countries|territories)|(?:geo|region|country)(?:restrictions?|allowlist|blocklist|whitelist|blacklist))$/.test(key)) {
+        return true; // No trusted viewer location to evaluate a territorial grant.
+      } else if (/^(?:no|disable|disallow)(?:record|recording|timeshift|dvr|capture|playback)$/.test(key)) {
+        if (flag !== false) return true;
+      } else if (/^(?:is|allow|can)?(?:recordable|record|recording|timeshift|dvr|capture|play|playable|playback|drmfree)(?:allowed|enabled)?$/.test(key)) {
+        if (flag !== true) return true;
+      } else if (/^(?:contentprotection|keysystems?|widevine|fairplay|playready|clearkey|pssh|licen[cs]eurl)$/.test(key)) return true;
+    }
+    return false;
+  }
+  return denied(value, 0);
+}
+
+/** Both forms can decline a schedule. Neither grants a metadata request on its own. */
+export function scheduleDisabled(item: MetaItem): boolean {
+  return item.behaviorHints?.hasScheduledVideos === false ||
+    ("hasScheduledVideos" in item && item.hasScheduledVideos === false);
+}
+
+interface GuideGroup {
+  addonBase: string;
+  items: MetaItem[];
+  category?: string;
+  groupName?: string;
+  hasSchedule?: (item: MetaItem) => boolean;
+}
+
+export function liveGroupNames(item: MetaItem, fallback?: string): string[] {
+  const data = item as unknown as Record<string, unknown>;
+  for (const field of [data["group-title"], data.group, data.groups, data.category, data.categories,
+    data.genre, item.genres, fallback]) {
+    const labels = (Array.isArray(field) ? field : [field]).flatMap(value =>
+      typeof value === "string" && value.trim() && !/[\uD800-\uDFFF]/u.test(value) ? [value.trim().normalize()] : []);
+    if (labels.length) return labels;
+  }
+  return [""];
+}
+
 /** Unique channels from each live catalog's items, in catalog order. */
-export function channelsFrom(groups: { addonBase: string; items: MetaItem[] }[], existing: readonly LiveGuideChannel[] = []): LiveGuideChannel[] {
+export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideChannel[] = []): LiveGuideChannel[] {
   const seen = new Map<string, LiveGuideChannel>();
   const result: LiveGuideChannel[] = [];
   const legacy = new Map<string, LiveGuideChannel>();
   for (const original of existing) {
-    const copy = { ...original };
+    const copy = { ...original, groups: new Map(original.groups) };
     seen.set(JSON.stringify([copy.addonBase, copy.type, copy.id]), copy);
     result.push(copy);
     legacy.set(channelKey(copy.type, copy.id), copy);
   }
   for (const group of groups) {
     for (const item of group.items) {
-      if (typeof item.type !== "string" || typeof item.id !== "string") continue;
+      if (typeof item.type !== "string" || !isLiveType(item.type) || typeof item.id !== "string") continue;
       const key = JSON.stringify([group.addonBase, item.type, item.id]);
+      const eventChannel = hasEventTag(item, group.category);
+      const denyCapture = recordingDenied(item);
+      const noSchedule = scheduleDisabled(item) || group.hasSchedule?.(item) === false;
       // Only explicit numeric metadata is evidence. Never parse names, IDs, or the manifest URL.
       const claims = [item.channelNumber, item["tvg-chno"]].flatMap(value => {
         const n = typeof value === "string" && /^[0-9]{1,4}$/.test(value) ? Number(value) : value;
         return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 9999 ? [n] : [];
       });
       const earlier = seen.get(key);
+      const labels = liveGroupNames(item, group.groupName);
+      const presentation = { name: item.name ?? "", logo: item.logo ?? item.poster, eventChannel };
       if (earlier) {
+        for (const label of labels) {
+          const prior = earlier.groups?.get(label);
+          if (prior && prior.name !== presentation.name) earlier.ambiguousStation = true;
+          if (!prior) earlier.groups?.set(label, presentation);
+          else if (eventChannel && !prior.eventChannel) earlier.groups?.set(label, { ...prior, eventChannel });
+        }
+        if (eventChannel) earlier.eventChannel = true;
+        if (noSchedule) earlier.noSchedule = true;
+        if (denyCapture) earlier.recordingDenied = true;
         if (claims.length) earlier.providerNumbers = [...new Set([...(earlier.providerNumbers ?? []), ...claims])];
         continue;
       }
       const stationKey = "station." + canonicalJSONHashSync(key);
       const channel: LiveGuideChannel = { id: item.id, type: item.type, name: item.name ?? "",
-        logo: item.logo ?? item.poster, addonBase: group.addonBase, stationKey };
+        logo: presentation.logo, addonBase: group.addonBase, stationKey, groups: new Map(labels.map(label => [label, presentation])) };
+      if (eventChannel) channel.eventChannel = true;
+      if (noSchedule) channel.noSchedule = true;
+      if (denyCapture) channel.recordingDenied = true;
       if (claims.length) channel.providerNumbers = [...new Set(claims)];
       seen.set(key, channel);
       const oldKey = channelKey(item.type, item.id);
@@ -188,52 +372,120 @@ export function channelsFrom(groups: { addonBase: string; items: MetaItem[] }[],
 }
 
 // Date.parse may roll an impossible local date into the following month.
-// Validate the raw day, independent of the offset, for both reminder boundaries.
-function validReminderTime(raw: string | undefined): boolean {
-  if (!raw || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$/.test(raw)) return false;
+// Validate the raw day, independent of the offset, before displaying any airing.
+function validDay(raw: string): boolean {
   const date = raw.slice(0, 10);
   const day = new Date(date);
   return Number.isFinite(day.getTime()) && day.toISOString().startsWith(date);
+}
+
+function validReminderTime(raw: string | undefined): boolean {
+  return !!raw && /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$/.test(raw) && validDay(raw);
+}
+
+function publishedStart(raw: unknown): number {
+  // A date by itself would invent a midnight start. Never infer the provider's time zone.
+  if (typeof raw !== "string" ||
+      !/^\d{4}-\d\d-\d\d[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)$/i.test(raw) ||
+      !validDay(raw)) return NaN;
+  return Date.parse(raw);
 }
 
 /** Tied programmes share the next distinct start. The final group runs for an estimated hour. */
 export function programmes(videos: Video[] | undefined, station?: LiveGuideChannel): LiveGuideProgramme[] {
   if (!Array.isArray(videos)) return [];
   const dated = videos
-    .map((video) => ({ video, start: video && typeof video.released === "string" ? Date.parse(video.released) : NaN }))
+    .map(video => ({ video, start: publishedStart(video?.released) }))
     .filter((entry) => Number.isFinite(entry.start))
     .sort((a, b) => a.start - b.start);
   const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
   const ids = new Map<string, number>(), slots = new Map<number, number>();
-  if (station) {
-    // An undated duplicate is ambiguous too. Slots use the persisted whole-second clock.
-    for (const v of videos) if (typeof v?.id === "string") ids.set(v.id, (ids.get(v.id) ?? 0) + 1);
-    for (const { start } of dated) {
-      const second = Math.round(start / 1000);
-      slots.set(second, (slots.get(second) ?? 0) + 1);
-    }
+  // An undated duplicate is ambiguous too. Manual slots also use the persisted whole-second clock.
+  if (station) for (const v of videos) if (typeof v?.id === "string") ids.set(v.id, (ids.get(v.id) ?? 0) + 1);
+  for (const { start } of dated) {
+    const second = Math.round(start / 1000);
+    slots.set(second, (slots.get(second) ?? 0) + 1);
   }
   let next = 0;
+  const records = new Set<string>();
   return dated.map(({ video, start }, index) => {
     // The cursor only advances, even when a provider repeats a start many times.
     while (next < dated.length && dated[next].start <= start) next++;
-    const overview = text(video.overview);
+    const overview = text(video.overview) || text(video.description);
     const title = text(video.title) || text(video.name);
+    // Keep only explicitly published names. The title and synopsis are never metadata.
+    const fields = video as unknown as Record<string, unknown>;
+    const label = (field: unknown) => {
+      const name = text(field && typeof field === "object" && "name" in field ? field.name : field);
+      return name.length <= 80 && /\p{L}/u.test(name) && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]|:\/\/|(?:token|api[_-]?key|password)=/iu.test(name)
+        ? name : "";
+    };
+    const participants = "teams" in fields || "homeTeam" in fields || "awayTeam" in fields;
+    const names = "teams" in fields ? fields.teams : [fields.homeTeam, fields.awayTeam];
+    const teams = Array.isArray(names) && names.length === 2 ? names.map(label) : [];
+    const pair = teams.length === 2 && teams.every(Boolean) && teams[0] !== teams[1] &&
+      (!("homeTeam" in fields) || label(fields.homeTeam) === teams[0]) &&
+      (!("awayTeam" in fields) || label(fields.awayTeam) === teams[1]);
+    const league = label(fields.league) || label(fields.competition);
+    // A literal matchup can be listed on a general channel. Explicit bulletins
+    // still take precedence, and title fragments never become provider fields.
+    const sides = title.length <= 512 ? title.split(matchupDelimiter) : [];
+    const matchup = sides.length === 2 && sides.every(side => /\p{L}/u.test(side));
+    const event = eventTag(video, title, league) ?? (pair || league || matchup ? true : undefined);
     const id = text(video.id);
+    // Equal times and labels alone cannot prove two broadcasts are a single programme.
+    const exact = id && id === video.id && id !== station?.id && id.toLowerCase() !== "null" && title &&
+      slots.get(Math.round(start / 1000))! > 1 ? JSON.stringify(video) : undefined;
+    const repeated = exact && records.has(exact);
+    if (exact) records.add(exact);
     const occurrence = station?.stationKey && station.id && station.addonBase && id && id === video.id &&
       id !== station.id && id.toLowerCase() !== "null" && title && !/^(programme|null)$/i.test(title) &&
       ids.get(id) === 1 && slots.get(Math.round(start / 1000)) === 1 &&
       validReminderTime(video.released) && (next === dated.length || validReminderTime(dated[next].video.released))
       ? { stationKey: station.stationKey, event: canonicalJSONHashSync([station.stationKey, id]) } : undefined;
-    return {
+    const series = text(fields.seriesId);
+    const seriesKey = occurrence && series && series === fields.seriesId && series.length <= 256 &&
+      !/[\p{Cc}\p{Cf}\uD800-\uDFFF]|:\/\//u.test(series) && series !== station?.id && series.toLowerCase() !== "null"
+      ? canonicalJSONHashSync([occurrence.stationKey, series], "recorded-series-v1") : undefined;
+    const repeat = [fields.rerun, fields.isRepeat, fields.isRerun, fields.repeat]
+      .some(value => value !== undefined && value !== false);
+    const programme: LiveGuideProgramme = {
+      ...(recordingDenied(video) ? { recordingDenied: true } : {}),
+      ...(seriesKey ? { seriesKey } : {}),
+      ...(repeat ? { repeat } : {}),
       id: typeof video.id === "string" && video.id ? video.id : `p${index}`,
       title: title || "Programme",
+      ...(event !== undefined ? { event } : {}),
+      ...(participants ? { teams: pair ? teams : [] } : {}),
+      ...(league ? { league } : {}),
+      ...(next === dated.length ? { estimatedEnd: true } : {}),
+      ...(slots.get(Math.round(start / 1000)) !== 1 ? { ambiguousStart: true } : {}),
       ...(occurrence ? { occurrence } : {}),
+      ...(repeated ? { repeated: true as const } : {}),
       start,
       end: dated[next]?.start ?? start + DEFAULT_PROGRAMME_MS,
       ...(overview ? { overview } : {}),
     };
+    if (occurrence) {
+      const refs = catalogueRefs(fields);
+      if (refs) programmeLinks.set(programme, refs);
+    }
+    if (station && !stationAllowed(video)) hideStation(programme);
+    return programme;
   });
+}
+
+/** A missing ID prevents scheduling, never a refusal. Keep denials separately
+ * from guide freshness. A missing boundary cannot prove that a veto ended. */
+export function recordingVeto(videos: Video[] | undefined, list?: LiveGuideProgramme[]) {
+  if (!Array.isArray(videos)) return () => false;
+  const denied = videos.filter(recordingDenied);
+  if (!denied.length) return () => false;
+  if (denied.some(video => !Number.isFinite(publishedStart(video?.released)))) return () => true;
+  const rows = (list ?? programmes(videos)).filter(row => row.recordingDenied);
+  // An undated live window cannot prove which side of a refusal it belongs to.
+  return (start?: number, end?: number) => start === undefined ||
+    rows.some(row => row.start < (end ?? start + 1) && (row.estimatedEnd || row.end > start));
 }
 
 /** The window the guide opens on: from the current half hour, `hours` long. */
@@ -337,7 +589,7 @@ const numberLimit = 9999;
 /** Build both directions once per full listing. Disputed numbers never select the first claimant.
  * Inactive reservations never become playback targets. Reclaim them only when the keypad is full. */
 function numberLineup<T extends NumberedStation>(channels: readonly T[], previous = new Map<string, number>(),
-  favourites: readonly string[] = []) {
+  favourites: readonly string[] = [], shortcuts: ReadonlyMap<string, number> = new Map()) {
   const rows = new Map<string, T>();
   const claims = new Map<number, string>();
   const disputed = new Set<number>();
@@ -355,9 +607,19 @@ function numberLineup<T extends NumberedStation>(channels: readonly T[], previou
       claims.set(n, key);
     }
   }
+  // An explicit local shortcut outranks an automatic reservation. A late provider
+  // claim on the same number makes that key unusable until the conflict is solved.
+  const local = new Map<string, number>();
+  for (const [key, n] of shortcuts) {
+    if (!stationDigest.test(key) || !Number.isInteger(n) || n < 1 || n > numberLimit) continue;
+    if (claims.has(n) && claims.get(n) !== key) disputed.add(n);
+    claims.set(n, key);
+    if (rows.has(key)) local.set(key, n);
+  }
   const reserved = new Map<string, number>();
   const used = new Set(claims.keys());
-  for (const [n, key] of claims) if (!disputed.has(n)) reserved.set(key, n);
+  for (const [n, key] of claims) if (!disputed.has(n) && rows.has(key)) reserved.set(key, n);
+  for (const [key, n] of local) if (!disputed.has(n)) reserved.set(key, n);
   function keep(key: string) {
     const n = previous.get(key);
     if (n !== undefined && !used.has(n) && !reserved.has(key)) {
@@ -478,12 +740,14 @@ export const LiveReminderPolicy = {
   },
 
   forProgramme(channel: LiveGuideChannel, row: LiveGuideProgramme, list: readonly LiveReminder[]): LiveReminder | undefined {
-    if (row.occurrence && row.occurrence.stationKey !== channel.stationKey) return;
+    if (row.ambiguousStart || (row.occurrence && row.occurrence.stationKey !== channel.stationKey)) return;
     const sameTime = list.filter(r => (r.channelKey === channel.stationKey || r.channelKey === channel.legacyKey) &&
       Math.round(r.start / 1000) === Math.round(row.start / 1000));
     if (sameTime.length > 1) return;
     const key = sameTime[0]?.channelKey ?? channel.stationKey;
-    const candidate = { channelKey: key, channelName: channel.name, title: row.title, start: row.start, end: row.end,
+    // The profile-wide reminder outlives a private station edit. Resolve its
+    // label from the current eligible listing only, never from the saved entry.
+    const candidate = { channelKey: key, channelName: "", title: row.title, start: row.start, end: row.end,
       ...(key === channel.stationKey && row.occurrence ? { event: row.occurrence.event } : {}) };
     return LiveReminderPolicy.slot(candidate, list) === "ambiguous" ? undefined : candidate;
   },
@@ -553,7 +817,7 @@ export const LiveReminderPolicy = {
   /** Stored with whole seconds and the same field names as Apple and Android. */
   encode(list: readonly LiveReminder[]): string {
     return JSON.stringify(list.map((r) => ({
-      channel: r.channelKey, channelName: r.channelName, title: r.title,
+      channel: r.channelKey, channelName: stationDigest.test(r.channelKey) ? "" : r.channelName, title: r.title,
       ...(r.event ? { event: r.event } : {}),
       start: Math.round(r.start / 1000), end: Math.round(r.end / 1000),
     })));
@@ -636,31 +900,66 @@ function browserStorage(): Storage | null {
   }
 }
 
-/** Removes every profile's Live TV memory from this browser: sign-out, and another account adopting it. */
-export function purgeAllLiveMemory(): void {
+// Keep unstamped pointers purgeable, but never use them to reopen a recording.
+export const recordingPointer = (value: string) =>
+  /^(vortx\.live\.recordings\.[a-f0-9]{32})(?:\.([a-f0-9]{64}))?$/.exec(value);
+
+/** Each database has a random, device-local name. Forget the pointer synchronously
+ * on a profile purge even if the browser cannot finish deleting the files yet. */
+export function removeLiveSlot(key: string): void {
+  const storage = browserStorage();
+  if (!storage) throw new Error("Storage unavailable");
+  if (key.startsWith(LIVE_KEY_PREFIX) && key.endsWith(".recordings")) {
+    try {
+      const name = recordingPointer(storage.getItem(key) ?? "")?.[1];
+      if (name) indexedDB.deleteDatabase(name);
+    } catch { /* Continue with retirement of the address. */ }
+  }
+  storage.removeItem(key);
+}
+
+function purgeLivePrefix(prefix: string): void {
   const storage = browserStorage();
   const owned: string[] = [];
   try {
     for (let index = 0; storage && index < storage.length; index++) {
       const key = storage.key(index);
-      if (key?.startsWith(LIVE_KEY_PREFIX)) owned.push(key);
+      if (key?.startsWith(prefix)) owned.push(key);
     }
   } catch {
     // Storage unavailable: nothing could be kept there.
   }
   for (const key of owned) {
     try {
-      storage?.removeItem(key);
+      removeLiveSlot(key);
     } catch {
       // Storage disabled: nothing more can be removed now.
     }
   }
+}
+
+/** Removes every profile's Live TV memory from this browser: sign-out, and another account adopting it. */
+export function purgeAllLiveMemory(): void {
+  purgeLivePrefix(LIVE_KEY_PREFIX);
   forgotten();
 }
 
-/** Removes a deleted profile's favourites, recent channels and reminders from this browser. */
+export function liveLineupPrefix(profileId: string): string {
+  return LIVE_KEY_PREFIX + "lineup.v1." + canonicalJSONHashSync(profileId, "live-lineup-profile-v1") + ".";
+}
+
+/** Keep agenda records within the Live purge boundary. Native slots already encode
+ * the account, profile binding and every shared parent. */
+export const nativeAgendaKey = (slot: string) => LIVE_KEY_PREFIX + "agenda." + slot;
+export function localAgendaKey(id: string, account: string | undefined, owner: boolean): string {
+  return liveLineupPrefix(id) + "agenda." + canonicalJSONHashSync([account ?? null, owner], "agenda-viewer-v1");
+}
+
+/** Removes only the deleted profile's Live TV memory, across all its playlists. */
 export function forgetLiveProfile(profileId: string): void {
   const storage = browserStorage();
+  try { purgeLivePrefix(liveLineupPrefix(profileId)); }
+  catch { /* An invalid profile ID could never hold a playlist. */ }
   for (const base of [LIVE_FAVOURITES_KEY, LIVE_RECENTS_KEY, LIVE_REMINDERS_KEY, LIVE_NUMBERS_KEY]) {
     try {
       storage?.removeItem(`${base}.${profileId}`);
@@ -723,6 +1022,25 @@ export class LivePrefs {
     return result;
   }
 
+  clearRecents(): boolean {
+    if (this.readAt !== forgottenCount) return false;
+    try {
+      const key = this.key(LIVE_RECENTS_KEY);
+      this.storage.removeItem(key);
+      if (this.storage.getItem(key) !== null) return false;
+      this.recents = [];
+      return true;
+    } catch { return false; }
+  }
+
+  /** A recent button cannot survive a purge or a change in a different tab. */
+  confirmedRecents(): string[] {
+    if (this.readAt !== forgottenCount) return [];
+    const current = this.readList(LIVE_RECENTS_KEY);
+    return current.length <= LiveLibraryPolicy.RECENT_LIMIT && current.length === this.recents.length &&
+      current.every((id, i) => this.recents[i] === id) ? current : [];
+  }
+
   get previousKey(): string | null {
     return LiveLibraryPolicy.previous(this.recents);
   }
@@ -747,6 +1065,36 @@ export class LivePrefs {
 
   isFavourite(key: string): boolean {
     return this.favourites.includes(key);
+  }
+
+  /** A transfer can span several installations. Never evict a favourite or write
+   * over a selection made in another tab between preview and confirmation. */
+  favouriteTransfer() {
+    const profile = this.profileId, original = this.favourites;
+    const key = this.key(LIVE_FAVOURITES_KEY);
+    const stamp = JSON.stringify(original);
+    const current = () => {
+      try {
+        const raw = this.storage.getItem(key);
+        return (raw === stamp || (raw === null && !original.length)) && this.readAt === forgottenCount &&
+          profile === this.profileId && this.favourites === original && JSON.stringify(original) === stamp;
+      } catch { return false; }
+    };
+    return { current, append: (ids: string[], admitted: () => boolean): boolean => {
+      const next = [...original, ...ids];
+      if (!current() || !admitted() || next.length > LiveLibraryPolicy.FAVOURITE_LIMIT ||
+          new Set(next).size !== next.length || !ids.every(id => stationDigest.test(id))) return false;
+      if (!ids.length) return true;
+      try {
+        const raw = JSON.stringify(next);
+        this.storage.setItem(key, raw);
+        if (this.storage.getItem(key) !== raw || !admitted() || this.readAt !== forgottenCount ||
+            profile !== this.profileId || original !== this.favourites) return false;
+        this.favourites = next;
+        this.changed();
+        return true;
+      } catch { return false; }
+    } };
   }
 
   toggleFavourite(key: string, legacyKey?: string): void {
@@ -791,6 +1139,28 @@ export class LivePrefs {
     const updated = LiveReminderPolicy.reconciled(this.reminders, channel, rows, now);
     if (updated.length === this.reminders.length && updated.every((r, index) => this.reminders[index] === r)) return;
     this.saveReminders(updated);
+  }
+
+  // A second surface may still be showing the previous state of the guide.
+  // Recheck the exact saved slot and generation before changing it.
+  toggleListedReminder(candidate: LiveReminder, selected: boolean, binding: symbol, now: number): boolean {
+    if (this.readAt !== forgottenCount || this.reminderEpoch !== binding || !candidate.event ||
+        !LiveReminderPolicy.canRemind(candidate, now)) return false;
+    const current = LiveReminderPolicy.pruned(this.reminders, now);
+    if (LiveReminderPolicy.slot(candidate, current) !== (selected ? "set" : "free") ||
+        (!selected && current.length >= LiveReminderPolicy.LIMIT)) return false;
+    try {
+      const key = this.key(LIVE_REMINDERS_KEY);
+      if (this.storage.getItem(key) !== this.reminderSnapshot) return false;
+      const next = LiveReminderPolicy.toggled(candidate, current, now);
+      const text = next.length ? LiveReminderPolicy.encode(next) : null;
+      if (text === null) this.storage.removeItem(key); else this.storage.setItem(key, text);
+      if (this.storage.getItem(key) !== text || this.readAt !== forgottenCount || binding !== this.reminderEpoch) return false;
+      this.reminders = next;
+      this.reminderSnapshot = text;
+      this.changed();
+      return true;
+    } catch { return false; }
   }
 
   toggleReminder(reminder: LiveReminder, now = Date.now()): void {
@@ -846,8 +1216,15 @@ export class LivePrefs {
     this.recents = this.readList(LIVE_RECENTS_KEY);
     this.reminderSnapshot = this.read(LIVE_REMINDERS_KEY);
     const stored = LiveReminderPolicy.decode(this.reminderSnapshot);
+    // Discard names written by an earlier station editor without losing the
+    // airing or letting a later reconciliation write the private label back.
+    let cleared = false;
+    for (const row of stored) if (row.channelName && stationDigest.test(row.channelKey)) {
+      row.channelName = "";
+      cleared = true;
+    }
     this.reminders = LiveReminderPolicy.pruned(stored, now);
-    if (this.reminders.length !== stored.length) {
+    if (cleared || this.reminders.length !== stored.length) {
       this.write(LIVE_REMINDERS_KEY, this.reminders.length ? LiveReminderPolicy.encode(this.reminders) : null);
     }
   }

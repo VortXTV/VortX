@@ -2,7 +2,7 @@
 // and gamepad.test.mjs replays it against this file; Apple (ControllerActionTable.swift) and Android
 // (ControllerActionTable.kt) replay the same file, so a change here lands on every platform at once.
 //
-// Everything above createGamepadPoller is pure. The poller reads the Gamepad API through an injected
+// The poller reads the Gamepad API through an injected
 // getGamepads, so it runs in Node tests with stand-in pads; controllerInput.ts gives it the real one.
 
 /** A button named by position: a is the bottom face button, b the right, x the left and y the top one. */
@@ -209,6 +209,22 @@ export interface ControllerInputEvent {
   repeat: boolean;
 }
 
+export const SHORTCUT_HOLD_MS = 500;
+
+type PadShortcut = {
+  short?: ControllerAction;
+  long?: ControllerAction;
+  current: () => boolean;
+};
+type PadLookup = (button: ControllerButton) => PadShortcut | undefined;
+const shortcuts = new WeakMap<object, PadLookup>();
+
+/** The active stage or native handler is already the input layer's per-file identity. */
+export function bindControllerShortcuts(target: object, lookup: PadLookup) {
+  shortcuts.set(target, lookup);
+  return () => shortcuts.delete(target);
+}
+
 interface Held {
   button: ControllerButton;
   action: ControllerAction;
@@ -239,7 +255,11 @@ export class ControllerInputState {
   private readonly triggers: Partial<Record<ControllerButton, AnalogGate>> = { l2: new AnalogGate(), r2: new AnalogGate() };
   private stickDirection: ControllerButton | null = null;
 
-  constructor(platform: ControllerPlatform, context: ControllerContext) {
+  private readonly lookup?: PadLookup;
+  private pending?: { button: ControllerButton; at: number; mapping: PadShortcut };
+
+  constructor(platform: ControllerPlatform, context: ControllerContext, lookup?: PadLookup) {
+    this.lookup = lookup;
     this.platform = platform;
     this.ctx = context;
   }
@@ -251,21 +271,44 @@ export class ControllerInputState {
   /** A new screen lets go of every held button. A trigger still squeezed must be let go before it acts again. */
   setContext(next: ControllerContext): void {
     this.ctx = next;
-    this.held.clear();
+    this.suppressHeld();
     this.stickDirection = null;
   }
 
   /** Remember the physical positions sampled on entry without repeating them into a new surface. */
   suppressHeld(): void {
     this.held.clear();
+    this.pending = undefined;
+  }
+
+  cancelShortcut(button?: ControllerButton): void {
+    if (!button || this.pending?.button === button) this.pending = undefined;
+  }
+
+  private finishShortcut(atMs: number): ControllerInputEvent[] {
+    const press = this.pending;
+    this.pending = undefined;
+    if (!press || !press.mapping.current()) return [];
+    const action = atMs - press.at >= SHORTCUT_HOLD_MS ? press.mapping.long : press.mapping.short;
+    return action ? [{ atMs, action, button: press.button, multiplier: 1, repeat: false }] : [];
   }
 
   press(button: ControllerButton, atMs: number): ControllerInputEvent[] {
     if (systemOwns(button, this.platform)) return [];
+    if (this.pending?.button === button) return [];
+    this.cancelShortcut();
+    const mapping = this.ctx === "player" ? this.lookup?.(button) : undefined;
+    if (mapping) {
+      if (!mapping.current()) return [];
+      if (mapping.long) this.pending = { button, at: atMs, mapping };
+      else if (mapping.short) return [{ atMs, action: mapping.short, button, multiplier: 1, repeat: false }];
+      return [];
+    }
     return this.begin(button, button, atMs);
   }
 
-  release(button: ControllerButton, _atMs: number): ControllerInputEvent[] {
+  release(button: ControllerButton, atMs: number): ControllerInputEvent[] {
+    if (this.pending?.button === button) return this.finishShortcut(atMs);
     this.held.delete(button);
     return [];
   }
@@ -297,7 +340,7 @@ export class ControllerInputState {
   }
 
   tick(atMs: number): ControllerInputEvent[] {
-    const out: ControllerInputEvent[] = [];
+    const out = this.pending && atMs - this.pending.at >= SHORTCUT_HOLD_MS ? this.finishShortcut(atMs) : [];
     for (const source of SOURCE_ORDER) {
       const entry = this.held.get(source);
       if (!entry) continue;
@@ -315,7 +358,7 @@ export class ControllerInputState {
 
   /** When the soonest held button is due to act again, or null when nothing held repeats. */
   get nextRepeatMs(): number | null {
-    let soonest: number | null = null;
+    let soonest: number | null = this.pending ? this.pending.at + SHORTCUT_HOLD_MS : null;
     for (const entry of this.held.values()) {
       const repeat = actionRepeat(entry.action);
       if (repeat === "none") continue;
@@ -446,6 +489,7 @@ export interface GamepadPollerOptions {
   isEnabled: () => boolean;
   onAction: (event: ControllerInputEvent) => void;
   platform?: ControllerPlatform;
+  shortcutTarget?: () => object | null | undefined;
 }
 
 export interface GamepadPoller {
@@ -457,6 +501,8 @@ export interface GamepadPoller {
 }
 
 interface PadState {
+  target?: object | null;
+  id: string;
   input: ControllerInputState;
   down: Set<ControllerButton>;
 }
@@ -471,7 +517,11 @@ export function createGamepadPoller(options: GamepadPollerOptions): GamepadPolle
     const events: ControllerInputEvent[] = [];
     for (const [index, button] of Object.entries(STANDARD_BUTTONS)) {
       const raw = pad.buttons[Number(index)];
-      if (!raw) continue;
+      if (!raw) {
+        // Lost samples cannot authorize a delayed press. Retain the latch until a real release.
+        state.input.cancelShortcut(button);
+        continue;
+      }
       if (ANALOG_BUTTONS.has(button)) {
         const value = typeof raw.value === "number" && Number.isFinite(raw.value) ? raw.value : raw.pressed ? 1 : 0;
         events.push(...state.input.analog(button, value, at));
@@ -507,10 +557,12 @@ export function createGamepadPoller(options: GamepadPollerOptions): GamepadPolle
       }
       const at = options.now();
       const context = options.context();
+      const target = context === "player" ? options.shortcutTarget?.() : undefined;
+      let interrupted = false;
       for (const pad of connected) {
         let state = pads.get(pad.index);
-        if (!state || state.input.context !== context) {
-          state = { input: new ControllerInputState(platform, context), down: new Set() };
+        if (!state || state.input.context !== context || state.target !== target || state.id !== pad.id) {
+          state = { target, id: pad.id, input: new ControllerInputState(platform, context, target ? shortcuts.get(target) : undefined), down: new Set() };
           // Seed digital buttons, analogue trigger gates and the stick before accepting a fresh press.
           read(pad, state, at);
           state.input.suppressHeld();
@@ -518,9 +570,14 @@ export function createGamepadPoller(options: GamepadPollerOptions): GamepadPolle
           continue;
         }
         const events = [...read(pad, state, at), ...state.input.tick(at)];
-        if (events.length) family = glyphFamilyForGamepadId(pad.id);
+        if (events.length) {
+          family = glyphFamilyForGamepadId(pad.id);
+          interrupted = true;
+        }
         for (const event of events) options.onAction(event);
       }
+      // A simultaneous Back, navigation or another pad's input cannot leave a deferred tap behind.
+      if (interrupted) for (const state of pads.values()) state.input.cancelShortcut();
       return connected.length > 0;
     },
   };

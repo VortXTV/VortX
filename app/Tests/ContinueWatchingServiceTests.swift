@@ -330,7 +330,9 @@ struct ContinueWatchingServiceTests {
         require(FixtureContinueWatchingFocus.permitsHeroEnrichment(source: .local, traktSessionID: nil)
             && !FixtureContinueWatchingFocus.permitsHeroEnrichment(source: nil, traktSessionID: TraktSessionID(rawValue: "inert-focus-private")), "actual TV focus predicate preserves ordinary Local focus and guards legacy Trakt-session callers")
         require(tv.contains("onFocus: Self.permitsHeroEnrichment(source: intent?.source, traktSessionID: traktSessionID)")
-            && tv.contains("let play = directResume(item)")
+            && tv.contains("let play = primaryAction(item, display: display)")
+            && tv.contains("case .play:\n            guard let resume = directResume(item) else { return nil }")
+            && tv.contains("guard permitsCard(item), watchingLayout.watchingDisplay.activation == .play else { return }\n                resume()")
             && tv.contains("} : nil,\n                                   directPlay: play,"), "actual private PosterCard FocusReporter gets no enrichment callback, rather than relying on its caller or artwork flag")
         CoreBridge.shared.continueWatching = [CoreCWItem(id: "tt900", type: "series", name: "Explicit rewind",
             poster: nil, state: CoreLibState(timeOffset: 0, duration: 100_000, videoId: "tt900:2:7", lastWatched: "2026-10-09T12:00:00Z"))]
@@ -510,6 +512,10 @@ struct ContinueWatchingServiceTests {
         require(key(Array(nine.prefix(8)) + [row("8", progress: 0.6)]) == capped,
                 "unpublished ninth-row progress does not cause a shelf write")
         let invalidPrefix = (0..<TopShelfSnapshot.maxItems).map { row(String(repeating: "x", count: 257) + String($0)) }
+        var markedLive = row("private", poster: "https://images.invalid/private.jpg")
+        markedLive.indicatesLive = true
+        let withoutLive = FixtureTopShelfMapper.items(from: [markedLive] + nine, source: .local)
+        require(withoutLive == capped.items, "a Live marker cannot reach shelf artwork under a movie label")
         let actionable = FixtureTopShelfMapper.items(from: invalidPrefix + nine, source: .local)
         require(actionable == capped.items,
                 "unroutable history ahead of valid rows does not consume the Top Shelf cap")

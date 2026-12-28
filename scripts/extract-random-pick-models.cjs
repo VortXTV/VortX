@@ -26,7 +26,9 @@ process.stdout.write('import Foundation\n' +
   full('extension CoreLoadable: Sendable where T: Sendable {') + full('struct CoreMetaSelection: Decodable, Sendable {') +
   full('struct CoreMetaDetails: Decodable, Sendable {') + full('struct CoreMetaEntry: Decodable, Sendable {') +
   prefix('struct CoreMetaItem: Decodable, Sendable {', '    /// A title ID is not a version of its metadata.',
-    full('    struct Credit: Equatable, Sendable {') + full('    private struct CreditRows: Decodable, Equatable, Sendable {')) +
+    full('    struct Credit: Equatable, Sendable {') + full('    private struct CreditRows: Decodable, Equatable, Sendable {') +
+    full('    private static func guests(_ row: KeyedDecodingContainer<CodingKeys>)') +
+    full('    private static func originalLogo(_ row: KeyedDecodingContainer<CodingKeys>)')) +
   full('struct CoreLink: Decodable, Equatable, Sendable {') + full('struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {') +
   full('struct CoreStreamGroup: Decodable, Sendable {') +
   fs.readFileSync(process.argv[2] + '/app/SourcesShared/DetailMetaRecoveryPolicy.swift', 'utf8') + '\n' +
@@ -59,7 +61,7 @@ final class MetaProjectionOwnerFixture: @unchecked Sendable {
     var accountEpoch = UUID(), watchlistProfileGeneration = UUID(), registryGeneration = UUID()
     var closed = false, resourceRegistryValid = true
     var pendingProfileTransitions = 0
-    func capture(previous prior: VortxJSON, profile: String, liveProvider: VortxJSON? = nil) -> @Sendable (VortxJSON) -> VortxJSON {
+    func capture(previous prior: VortxJSON, profile: String, liveProvider: VortxJSON? = nil, onDemandProvider: VortxJSON? = nil) -> @Sendable (VortxJSON) -> VortxJSON {
         lock.lock(); defer { lock.unlock() }
         let field = "meta_details"
         values[field] = prior

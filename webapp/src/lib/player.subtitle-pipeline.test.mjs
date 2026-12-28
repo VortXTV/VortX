@@ -304,3 +304,20 @@ test("rejected duplicate stream rows cannot consume another valid file's identit
   const files = streamSubtitleChoices(stream, [{ transportUrl, streams: [stream] }], [{ transportUrl }], []);
   assert.deepEqual(files.map(file => file.id), ["X", "Y", "Z"], "first accepted file wins within the language limit");
 });
+
+test("same-source captions expose a trustworthy regional label and SDH without fetching a file", async () => {
+  const { streamSubtitleChoices } = await import("./streamSubtitles.ts");
+  const transportUrl = "https://installed.example.org/manifest.json";
+  const host = "https://media.example.org/";
+  const stream = { url: host + "feature.mp4", subtitles: [
+    { id: "a", url: host + "a.srt", lang: "por", label: "Portuguese (Brazil)", hearingImpaired: true },
+    { id: "b", url: host + "b.srt", lang: "pt-PT", label: "Portuguese (Brazil)" },
+    { id: "c", url: host + "c.srt", lang: "zh", label: "Traditional Chinese [SDH]", sdh: true },
+  ] };
+  const before = fetched.length;
+  const files = streamSubtitleChoices(stream, [{ transportUrl, streams: [stream] }], [{ transportUrl }], []);
+  assert.deepEqual(files.map(row => row.lang.toLowerCase()), ["pt-br", "pt-pt", "zh-hant"]);
+  assert.equal(files[0].label, "PT-BR · Portuguese (Brazil) · SDH");
+  assert.equal(files[2].label, "ZH-HANT · Traditional Chinese [SDH]");
+  assert.equal(fetched.length, before);
+});

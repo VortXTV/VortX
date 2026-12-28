@@ -79,7 +79,9 @@ function continuation(s) {
 function callbacks(s) {
   const appear=s.lastIndexOf('            hydrateDirectResumeSeriesInventory()',s.indexOf('if !isTrailer { PlayerOrientation.forceLandscape()'));
   if(appear<0) throw new Error('Missing actual onAppear hydration anchor');
-  const disappear=s.indexOf('            NowPlayingCenter.clear()',appear);
+  const clear=ref==='current' ? 'NowPlayingCenter.clear(owner: playbackGateToken)' : 'NowPlayingCenter.clear()';
+  const disappear=s.indexOf('            '+clear,appear);
+  if(disappear<0) throw new Error('Missing actual onDisappear playback teardown');
   return {
     appear:between(s,'            #if os(iOS)','            if !isTrailer',appear).split('\n').slice(1).join('\n'),
     disappear:between(s,'            #if os(iOS)','            PlayerOrientation.release()',disappear).split('\n').slice(1).join('\n')

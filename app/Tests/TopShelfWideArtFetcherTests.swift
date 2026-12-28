@@ -16,7 +16,7 @@
 //         app/Tests/TopShelfWideArtFetcherTests.swift -o app/build/top-shelf-wide-art-tests/top-shelf-wide-art
 //     (cd app/build/top-shelf-wide-art-tests && ./top-shelf-wide-art)
 //
-// No check makes a request or touches the disk. Every image is drawn in memory with CoreGraphics and encoded
+// No check makes a request. Only synthetic cache fixtures touch disk. Every image is drawn with CoreGraphics and encoded
 // with ImageIO. The redirect checks hand the delegate tasks that were created and never started, on hosts
 // under the reserved `.invalid` name, and `fetch` itself is never called.
 
@@ -51,11 +51,11 @@ typealias End = TopShelfPlan.WideFetchEnd
 /// An image of `width` by `height` stored pixels, in the given type, with an EXIF orientation when one is
 /// given. The pixels are a two-colour split so an encoder has something to compress. Nil only when the
 /// system cannot draw or encode it, which every check below treats as a failure of its own.
-func image(_ width: Int, _ height: Int, type: String = "public.png", orientation: Int? = nil) -> Data? {
+func image(_ width: Int, _ height: Int, type: String = "public.png", orientation: Int? = nil, clear: Bool = false) -> Data? {
     guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-    context.setFillColor(red: 0.1, green: 0.2, blue: 0.6, alpha: 1)
+    context.setFillColor(red: 0.1, green: 0.2, blue: 0.6, alpha: clear ? 0 : 1)
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
     context.setFillColor(red: 0.9, green: 0.5, blue: 0.1, alpha: 1)
     context.fill(CGRect(x: 0, y: 0, width: width / 2, height: height / 3))
@@ -192,6 +192,95 @@ check(tiff.map { Fetcher.encodeJPEG($0, maxPixelWidth: Fetcher.maxPixelWidth) ==
 
 // MARK: The head of a response
 
+section("the title is composited above the app row only with usable logo art")
+if let wide = landscape, let logo = image(720, 240, clear: true),
+   let plain = Fetcher.encodeJPEG(wide, maxPixelWidth: 1920),
+   let branded = Fetcher.encodeJPEG(wide, maxPixelWidth: 1920, logo: logo) {
+    check(branded != plain && isJPEG(branded) && same(size(branded), 1920, 1080),
+          "one full-width JPEG includes the artwork and a transparent title mark")
+    for bad in [notAnImage, poster, image(720, 240, type: "public.jpeg"), animatedType, Data(count: 1_048_577)] {
+        check(Fetcher.encodeJPEG(wide, maxPixelWidth: 1920, logo: bad) == nil,
+              "rejecting a bad logo never caches a plain image in the branded slot")
+    }
+    let slot = Fetcher.logoFrame(backdrop: CGSize(width: 1920, height: 1080), logo: CGSize(width: 720, height: 240))
+    check(slot.minX >= 96 && slot.maxX < 960 && slot.minY >= 540 && slot.maxY < 1026
+            && abs(slot.width / slot.height - 3) < 0.001,
+          "the logo stays in the left safe area above the app row without distortion")
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    do {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("source.jpg"), link = folder.appendingPathComponent("link.jpg")
+        try plain.write(to: file)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        check(Fetcher.readBackdrop(file) == plain && Fetcher.readBackdrop(link) == nil,
+              "a regular backdrop can be decorated while a shared-group symlink cannot be followed")
+        try Data(count: TopShelfSnapshot.maxWideArtworkBytes + 1).write(to: file)
+        check(Fetcher.readBackdrop(file) == nil, "reject an oversized cache file before decoding")
+    } catch {
+        check(false, "cache read fixture: \(error)")
+    }
+    let ticket = Fetcher.DecodeTicket()
+    ticket.cancel()
+    check(Fetcher.examine(statusCode: 200, mimeType: "image/png", body: wide,
+                          maxPixelWidth: 1920, logo: logo, ticket: ticket).end == .cancelled,
+          "a cancelled pass cannot deliver a branded image")
+} else {
+    check(false, "a clear logo and a wide background encode together")
+}
+
+// A flat field makes it possible to measure the actual rendered ink after JPEG compression.
+func field(_ width: Int, _ height: Int, gray: CGFloat, mark: CGRect? = nil) -> Data? {
+    guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    context.setFillColor(gray: gray, alpha: 1)
+    context.fill(mark ?? CGRect(x: 0, y: 0, width: width, height: height))
+    let bytes = NSMutableData()
+    let format = mark == nil ? "public.jpeg" : "public.png"
+    guard let drawn = context.makeImage(),
+          let output = CGImageDestinationCreateWithData(bytes, format as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(output, drawn, nil)
+    return CGImageDestinationFinalize(output) ? bytes as Data : nil
+}
+
+// Measure in a fixed 480 by 270 raster with a top-left origin. Count white or coloured ink on neutral fields.
+func ink(_ jpeg: Data?) -> CGRect {
+    guard let jpeg, let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          let context = CGContext(data: nil, width: 480, height: 270, bitsPerComponent: 8, bytesPerRow: 480 * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue),
+          let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return .zero }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: 480, height: 270))
+    var bounds = CGRect.null
+    for i in 0..<(480 * 270) {
+        let r = pixels[i * 4], g = pixels[i * 4 + 1], b = pixels[i * 4 + 2]
+        if max(r, g, b) > 240 || max(r, g, b) - min(r, g, b) > 64 {
+            bounds = bounds.union(CGRect(x: i % 480, y: i / 480, width: 1, height: 1))
+        }
+    }
+    return bounds.isNull ? .zero : bounds
+}
+
+section("real logos use visible artwork, independent of padding and colour")
+if let black = field(1920, 1080, gray: 0), let bright = field(1920, 1080, gray: 0.8) {
+    for (background, shade) in [(black, CGFloat(0)), (bright, CGFloat(1))] {
+        let padded = field(720, 320, gray: shade, mark: CGRect(x: 250, y: 60, width: 180, height: 45))
+        let mark = ink(Fetcher.encodeJPEG(background, maxPixelWidth: 1920, logo: padded))
+        check(mark.minX >= 26 && mark.maxX <= 182 && mark.width >= 135 && mark.height >= 32
+                && mark.maxY <= 131 && mark.minY >= 84,
+              "a padded logo keeps its visible size and contrast over a matching field")
+    }
+    for empty in [CGRect.zero, CGRect(x: 360, y: 160, width: 1, height: 1)] {
+        let blank = field(720, 320, gray: 1, mark: empty)
+        check(blank != nil && Fetcher.encodeJPEG(bright, maxPixelWidth: 1920, logo: blank) == nil,
+              "empty artwork or one stray pixel cannot take the branded slot")
+    }
+} else {
+    check(false, "flat backdrop fixtures")
+}
+
 section("a body is read into one byte buffer, up to the cap")
 struct Zeros: AsyncSequence, Sendable {
     typealias Element = UInt8
@@ -230,6 +319,19 @@ check(readZeros(Fetcher.maxSourceBytes + 1) == .tooLarge, "a body one byte over 
 check(readZeros(3, cancelledFirst: true) == .cancelled, "a cancelled task stops reading")
 
 section("the head of a response")
+section("optional logo misses respect the artwork retry policy")
+for (code, expected) in [(404, End.refusedStatus), (403, .refusedStatus), (408, .transportError),
+                         (429, .transportError), (503, .transportError)] {
+    check(Fetcher.logoHeadRefusal(statusCode: code, mimeType: "image/png", expectedLength: 88) == expected,
+          "logo HTTP \(code) is classified before a body is read")
+}
+check(Fetcher.logoHeadRefusal(statusCode: 200, mimeType: "text/html", expectedLength: 1) == .refusedType,
+      "an HTML error page is not retried every foreground")
+check(Fetcher.logoHeadRefusal(statusCode: 200, mimeType: "image/png", expectedLength: 1024 * 1024 + 1) == .refusedSize,
+      "logos keep their independent one MiB cap")
+check(Fetcher.logoHeadRefusal(statusCode: 200, mimeType: "image/webp", expectedLength: -1) == nil,
+      "an unknown length uses the capped reader")
+
 check(Fetcher.headRefusal(statusCode: 404, mimeType: "image/jpeg", expectedLength: 1000) == .refusedStatus,
       "a missing image is refused before its body is read")
 check(Fetcher.headRefusal(statusCode: 302, mimeType: "image/jpeg", expectedLength: 0) == .refusedStatus,
@@ -360,6 +462,58 @@ let cancelledTask = Task.detached { () async -> Void in
 cancelledTask.cancel()
 cancelledDone.wait()
 check(cancelledFirst.all == [.cancelled], "a task cancelled before its decode gets the cancellation, not a decision")
+
+section("local title fallback uses the safe backdrop and one temporary JPEG")
+func render(_ text: String, _ source: URL, _ temporary: URL, cancelled: Bool = false) -> End? {
+    let delivered = Delivered()
+    let done = DispatchSemaphore(value: 0)
+    let task = Task.detached {
+        if cancelled { while !Task.isCancelled { await Task.yield() } }
+        delivered.add(await Fetcher.renderTitle(text, over: source, to: temporary, maxPixelWidth: 1280))
+        done.signal()
+    }
+    if cancelled { task.cancel() }
+    done.wait()
+    return delivered.all.first
+}
+do {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let source = folder.appendingPathComponent("plain.jpg"), output = folder.appendingPathComponent("temporary.jpg")
+    let link = folder.appendingPathComponent("alias.jpg")
+    let bright = field(1920, 1080, gray: 0.8) ?? Data()
+    try bright.write(to: source)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
+    check(render("Ignored", link, output) == .transportError && render("Ignored", source, output, cancelled: true) == .cancelled
+            && !FileManager.default.fileExists(atPath: output.path), "a link or cancelled request writes nothing")
+    for empty in ["  \n\t", "\u{200B}\u{200D}\u{FEFF}"] {
+        check(render(empty, source, output) == .refusedType && !FileManager.default.fileExists(atPath: output.path),
+              "an invisible title never produces a branded JPEG")
+    }
+    for title in ["Orbit", "Agua\u{0301}  🪐", "👨‍👩‍👧‍👧", "مُغَامَرَاتٌ في المَدِينَةِ 2049", "夜明けの 星たち",
+                  "A\u{309}\u{30A}\u{308}\u{327}\u{303}gil", String(repeating: "Wide horizon ", count: 32),
+                  String(repeating: "W", count: 160)] {
+        let end = render(title, source, output)
+        let data = try? Data(contentsOf: output)
+        let mark = ink(data)
+        check(end == .accepted && isJPEG(data) && same(size(data), 1280, 720)
+                && mark.minX >= 25 && mark.maxX < 239 && mark.minY >= 53 && mark.maxY <= 132
+                && mark.height >= 12 && mark.width >= 12,
+              "visible, unclipped title ink stays above the app row at the requested resolution")
+        if data != nil { try FileManager.default.removeItem(at: output) }
+    }
+    check((try? Data(contentsOf: source)) == bright, "local decoration never modifies the original backdrop")
+    try turnedToPortrait?.write(to: source)
+    check(render("Orbit", source, output) == .refusedShape && !FileManager.default.fileExists(atPath: output.path),
+          "a sideways poster is refused before drawing")
+    try turnedToLandscape?.write(to: source)
+    check(render("Orbit", source, output) == .accepted
+            && inspect(try? Data(contentsOf: output)).map { $0.width == 1280 && $0.height == 720 && $0.orientation == 1 } == true,
+          "the title is drawn after normalising the stored image orientation")
+} catch {
+    check(false, "local decoration fixture: \(error)")
+}
 
 // MARK: The session
 

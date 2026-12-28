@@ -9,6 +9,9 @@ import com.vortx.android.home.CatalogLayoutStore
 import com.vortx.android.model.InstalledAddon
 import com.vortx.android.profile.LayoutMemoryPreferences
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -66,6 +69,50 @@ class CatalogLayoutEditorStateTest {
         val state = state(Repository(Result.failure(AddonAccountSetupRequiredException())), mutableStateOf(CatalogLayout()))
         state.load()
         assertEquals(CatalogLayoutEditorState.LoadProblem.SIGN_IN, state.loadProblem)
+    }
+
+    @Test fun lateManifestResultCannotOverwriteNewerHomeCatalogueInventory() = runTest {
+        val pending = CompletableDeferred<Result<List<InstalledAddon>>>()
+        var calls = 0
+        val newest = addon.copy(transportUrl = "https://bingecat.com/stremio/test/manifest.json")
+        val repository = object : CatalogRepository by PreviewCatalogRepository(latencyMs = 0L) {
+            override suspend fun homeCatalogAddons(): Result<List<InstalledAddon>> =
+                if (++calls == 1) pending.await() else Result.success(listOf(newest))
+        }
+        val editor = state(repository, mutableStateOf(CatalogLayout()))
+        val old = launch(start = CoroutineStart.UNDISPATCHED) { editor.load() }
+        editor.load()
+        pending.complete(Result.success(listOf(addon)))
+        old.join()
+        assertEquals(listOf(newest), editor.addons)
+        assertTrue(editor.entries.all { it.bingeCat })
+    }
+
+    @Test fun unavailableAccountShowsSignInWithoutReadingAnyInventory() = runTest {
+        val repository = object : CatalogRepository by PreviewCatalogRepository(latencyMs = 0L) {
+            override suspend fun homeCatalogAddons(): Result<List<InstalledAddon>> = error("No account")
+        }
+        val editor = CatalogLayoutEditorState(CatalogLayoutStore(LayoutMemoryPreferences(), LayoutMemoryPreferences(), capture = {}),
+            repository, mutableStateOf(CatalogLayout())) { false }
+        editor.load()
+        assertEquals(CatalogLayoutEditorState.LoadProblem.SIGN_IN, editor.loadProblem)
+        assertNull(editor.addons)
+    }
+
+    @Test fun profileRetirementWhileLoadingCannotPublishTheOldInventory() = runTest {
+        val pending = CompletableDeferred<Result<List<InstalledAddon>>>()
+        var current = true
+        val repository = object : CatalogRepository by PreviewCatalogRepository(latencyMs = 0L) {
+            override suspend fun homeCatalogAddons() = pending.await()
+        }
+        val editor = CatalogLayoutEditorState(CatalogLayoutStore(LayoutMemoryPreferences(), LayoutMemoryPreferences(), capture = {}),
+            repository, mutableStateOf(CatalogLayout())) { current }
+        val old = launch(start = CoroutineStart.UNDISPATCHED) { editor.load() }
+        current = false
+        pending.complete(Result.success(listOf(addon)))
+        old.join()
+        assertNull(editor.addons)
+        assertTrue(editor.entries.isEmpty())
     }
 
     private fun state(repository: CatalogRepository, layout: androidx.compose.runtime.State<CatalogLayout>) =

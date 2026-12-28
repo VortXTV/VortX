@@ -13,9 +13,8 @@ import SwiftUI
 ///   - Rotation STOPS the moment the user interacts (scroll / hover / select) and resumes only after
 ///     a spell of inactivity (`heroResumeAfter`). Reduce Motion disables rotation entirely.
 ///
-/// Each featured item is enriched with logo + trailer + synopsis through a SELF-CONTAINED meta
-/// fetch (Cinemeta + installed meta add-ons), replicating the tvOS enrichment but kept entirely
-/// inside SourcesiOS so the tvOS target is untouched. Continue-Watching seeds carry no catalog meta,
+/// Each featured item is enriched with a logo, trailer and synopsis from the viewer's installed,
+/// enabled metadata providers. Continue-Watching seeds carry no catalog meta,
 /// so this enrichment is what gives a CW hero its title/rating/year/genres/synopsis. Enrichment is
 /// cached by id so re-showing a title (rotation looping, or returning to the screen) is instant.
 @MainActor
@@ -65,6 +64,27 @@ final class FeaturedHeroModel: ObservableObject {
     /// Set while the user is actively interacting with the screen: the rotation loop holds the current
     /// item instead of advancing. A pending resume task clears it after `heroResumeAfter` of quiet.
     private var interactionHeld = false
+    // A preview can outlive the interaction timer. Never block an explicit swipe.
+    private var audiblePreview = false
+    private var lightweightBrowsing = false
+
+    func setLightweightBrowsing(_ lightweight: Bool) {
+        guard lightweightBrowsing != lightweight else { return }
+        lightweightBrowsing = lightweight
+        releaseInteractionHold()
+        if lightweight {
+            rotationTask?.cancel()
+            rotationTask = nil
+            cancelObsoleteEnrichments(keeping: Set([hero?.id].compactMap { $0 }))
+        } else if screenLive && !playbackSuspended {
+            startRotation()
+        }
+    }
+
+    func setAudiblePreview(_ playing: Bool) {
+        audiblePreview = playing && screenLive && !playbackSuspended
+    }
+
     /// The debounced "resume rotation after inactivity" task; restarted on every interaction.
     private var resumeTask: Task<Void, Never>?
 
@@ -85,9 +105,22 @@ final class FeaturedHeroModel: ObservableObject {
     /// The newest seed a screen offered, in caller order. Applied once when a player closes.
     private var latestSeed: (candidates: [FeaturedHeroItem], reduceMotion: Bool)?
     private var playbackObservation: AnyCancellable?
+    private var stationObservation: AnyCancellable?
 
     init(clock: any Clock<Duration> = ContinuousClock()) {
         self.clock = clock
+        stationObservation = LiveStationPrivacy.shared.$revision.dropFirst().sink { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.stop()
+                self.displayedAccess = nil
+                self.pool = []
+                self.seededIds = []
+                self.hero = nil
+                self.pageCount = 0
+                self.page = 0
+            }
+        }
         // The gate publishes on the main actor (its mutators are MainActor-isolated).
         playbackObservation = FullscreenPlaybackGate.shared.$activePlayers
             .map { $0 > 0 }
@@ -111,6 +144,7 @@ final class FeaturedHeroModel: ObservableObject {
             resumeTask?.cancel(); resumeTask = nil
             pendingSeedTask?.cancel(); pendingSeedTask = nil; pendingSeed = nil
             cancelAllEnrichments()
+            audiblePreview = false
             interactionHeld = false
         } else if screenLive, let request = latestSeed {
             seed(request.candidates, reduceMotion: request.reduceMotion)
@@ -121,6 +155,23 @@ final class FeaturedHeroModel: ObservableObject {
     /// across all three screens' models so a title enriched on Home is instant on Discover. Bounded by
     /// `enrichmentCacheCap` (FIFO) so it cannot grow for the whole process lifetime under heavy browsing.
     private static var enrichmentCache: [String: FeaturedHeroItem] = [:]
+    // The grant outlives its request so same-title merges, re-entry and cache hits all check
+    // the original viewer and exact eligible providers. It captures no model or task.
+    private static var cachedAccess: [String: @MainActor () -> Bool] = [:]
+    private var displayedAccess: (@MainActor () -> Bool)?
+    private var pendingAccess: [String: @MainActor () -> Bool] = [:]
+
+    private static func cachedItem(_ item: FeaturedHeroItem) -> FeaturedHeroItem? {
+        guard let cached = enrichmentCache[item.id] else { return nil }
+        guard cached.type == item.type, cachedAccess[item.id]?() == true else {
+            enrichmentCache[item.id] = nil
+            cachedAccess[item.id] = nil
+            enrichmentOrder.removeAll { $0 == item.id }
+            return nil
+        }
+        return cached
+    }
+
     /// First-insert order of the cached ids, for the FIFO eviction in `cacheEnrichment`.
     private static var enrichmentOrder: [String] = []
     /// Max enriched titles kept across the session. Pools are tiny (<= 5 per screen) and a title enriches
@@ -135,12 +186,9 @@ final class FeaturedHeroModel: ObservableObject {
         while enrichmentOrder.count > enrichmentCacheCap {
             let oldest = enrichmentOrder.removeFirst()
             enrichmentCache.removeValue(forKey: oldest)
+            cachedAccess.removeValue(forKey: oldest)
         }
     }
-
-    /// Base URLs of installed meta-serving add-ons, walked for enrichment the way the engine would
-    /// (Cinemeta first for `tt` ids, then every installed meta add-on for tmdb:/tvdb:/kitsu: ids).
-    private static var metaSourceBases: [String] = []
 
     /// The owned enrichment request for each title. The task is retained so `stop()`/`deinit` can cancel
     /// every eager pool fetch; the token fences a completion that races with a retry or a successor seed.
@@ -148,17 +196,6 @@ final class FeaturedHeroModel: ObservableObject {
     private var enrichmentTasks: [String: Task<Void, Never>] = [:]
     private var enrichmentTokens: [String: UInt64] = [:]
     private var nextEnrichmentToken: UInt64 = 0
-
-    /// Configure the meta-enrichment sources from the installed add-ons. Accepts raw transport URLs
-    /// (".../manifest.json"); only add-ons that actually serve `meta` are kept.
-    static func configureMetaSources(_ addons: [CoreDescriptor]) {
-        metaSourceBases = addons
-            .filter { $0.providesMeta }
-            .map { url -> String in
-                let t = url.transportUrl
-                return t.hasSuffix("manifest.json") ? String(t.dropLast("manifest.json".count)) : t
-            }
-    }
 
     // MARK: Seeding + rotation
 
@@ -175,7 +212,13 @@ final class FeaturedHeroModel: ObservableObject {
         guard !playbackSuspended else { return }
         motionEnabled = !reduceMotion
         let capped = Array(candidates.prefix(Self.heroPoolCap))
-        for item in capped where Self.enrichmentCache[item.id]?.type == item.type {
+        if displayedAccess?() == false {
+            // A stable id is insufficient: rebuilding from the new bare seed also retires
+            // the previously displayed title if its entry has already fallen out of the FIFO.
+            displayedAccess = nil
+            hero = nil
+        }
+        for item in capped where Self.cachedItem(item) != nil {
             Self.cacheEnrichment(item, for: item.id)
         }
         if capped.contains(where: { fresh in pool.contains { $0.id == fresh.id && $0.type != fresh.type } }) {
@@ -290,7 +333,7 @@ final class FeaturedHeroModel: ObservableObject {
     /// single item, or a fullscreen player covers the screen.
     private func startRotation() {
         rotationTask?.cancel()
-        guard motionEnabled, pool.count > 1, !playbackSuspended else { return }
+        guard !lightweightBrowsing, motionEnabled, pool.count > 1, !playbackSuspended else { return }
         let clock = clock
         rotationTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -305,7 +348,7 @@ final class FeaturedHeroModel: ObservableObject {
     /// timer alive (so the cadence resumes immediately once the inactivity window elapses) but leave
     /// the hero put.
     private func advanceIfNotHeld() {
-        guard !interactionHeld else { return }
+        guard !interactionHeld, !audiblePreview else { return }
         advance()
     }
 
@@ -342,6 +385,7 @@ final class FeaturedHeroModel: ObservableObject {
         resumeTask?.cancel(); resumeTask = nil
         pendingSeedTask?.cancel(); pendingSeedTask = nil; pendingSeed = nil
         cancelAllEnrichments()
+        audiblePreview = false
         interactionHeld = false
         // A hidden screen is not re-seeded when a player closes; its next appearance seeds it again.
         screenLive = false
@@ -367,6 +411,7 @@ final class FeaturedHeroModel: ObservableObject {
             enrichmentTasks[id]?.cancel()
             enrichmentTasks.removeValue(forKey: id)
             enrichmentTokens.removeValue(forKey: id)
+            pendingAccess.removeValue(forKey: id)
         }
     }
 
@@ -377,6 +422,7 @@ final class FeaturedHeroModel: ObservableObject {
         for task in enrichmentTasks.values { task.cancel() }
         enrichmentTasks.removeAll()
         enrichmentTokens.removeAll()
+        pendingAccess.removeAll()
     }
 
     /// Feature a SPECIFIC item in the hero (macOS keyboard browse: the focused poster drives the hero, the
@@ -397,7 +443,7 @@ final class FeaturedHeroModel: ObservableObject {
     /// rings, or opens any poster; it only quiets the billboard while the user is busy (issue #53).
     func noteInteraction() {
         // Under a fullscreen player there is no rotation to hold; close re-arms it through `seed`.
-        guard motionEnabled, !playbackSuspended else { return }
+        guard !lightweightBrowsing, motionEnabled, !playbackSuspended else { return }
         interactionHeld = true
         resumeTask?.cancel()
         let clock = clock
@@ -422,12 +468,16 @@ final class FeaturedHeroModel: ObservableObject {
         if hero?.id == item.id, hero?.type != item.type {
             enrichmentTasks.removeValue(forKey: item.id)?.cancel()
             enrichmentTokens.removeValue(forKey: item.id)
+            pendingAccess.removeValue(forKey: item.id)
         }
-        let resolved = Self.enrichmentCache[item.id]?.mergingSeed(item) ?? item
-        if Self.enrichmentCache[item.id]?.type == item.type {
+        let cached = Self.cachedItem(item)
+        let resolved = cached?.mergingSeed(item) ?? item
+        displayedAccess = cached == nil ? nil : Self.cachedAccess[item.id]
+        if cached != nil {
             Self.cacheEnrichment(resolved, for: item.id)
         }
-        if animated && motionEnabled {
+        if lightweightBrowsing { cancelObsoleteEnrichments(keeping: [item.id]) }
+        if animated && motionEnabled && !lightweightBrowsing {
             withAnimation(.easeOut(duration: Self.heroCrossfade)) { hero = resolved }
         } else {
             hero = resolved
@@ -436,30 +486,49 @@ final class FeaturedHeroModel: ObservableObject {
     }
 
     /// Fill in logo / trailer / synopsis / rating / year / runtime / genres (and better 16:9 art) for
-    /// a seed-grade item by fetching its meta from Cinemeta + the installed meta add-ons. This is what
+    /// a seed-grade item by fetching its meta from enabled providers. This is what
     /// gives Continue-Watching heroes (which carry only a name + poster) a real meta row and synopsis
     /// (issue #54). Cached to the session cache; applied live only if the title is still the one on
     /// screen. Self-contained (no dependency on the tvOS `FocusedItemModel`), so tvOS is untouched.
     private func enrichIfNeeded(_ item: FeaturedHeroItem) {
-        guard Self.enrichmentCache[item.id]?.type != item.type, enrichmentTasks[item.id] == nil else { return }
+        guard !lightweightBrowsing || (hero?.id == item.id && hero?.type == item.type) else { return }
+        guard Self.cachedItem(item) == nil else { return }
+        if let pending = enrichmentTasks[item.id] {
+            guard pendingAccess[item.id]?() == false else { return }
+            pending.cancel()
+            if let token = enrichmentTokens[item.id] { finishEnrichment(id: item.id, token: token) }
+        }
         let candidates = Self.metaURLs(for: item)
         guard !candidates.isEmpty else {
             NSLog("%@", "[Hero] no meta candidates for \(item.name) (id=\(item.id), type=\(item.type)); id scheme not covered by Cinemeta or any installed meta add-on")
             return
         }
+        let owner = PlaybackMutationTarget.capture(core: .shared)
         let token = nextEnrichmentToken
         nextEnrichmentToken &+= 1
         enrichmentTokens[item.id] = token
+        let revision = LiveStationPrivacy.shared.revision
+        let granted: @MainActor () -> Bool = { [id = item.id, type = item.type] in
+            revision == LiveStationPrivacy.shared.revision &&
+            owner.stillOwnsCurrentContext(core: .shared)
+                && PosterTrailerSession.metadataSources(type: type, id: id) == candidates
+        }
+        pendingAccess[item.id] = granted
+        let current: @MainActor () -> Bool = { [weak self] in
+            !Task.isCancelled && self?.isCurrentEnrichment(id: item.id, token: token) == true && granted()
+        }
         let task = Task { [weak self] in
             defer { self?.finishEnrichment(id: item.id, token: token) }
-            guard let result = await Self.fetchEnrichment(candidates: candidates) else {
-                guard !Task.isCancelled,
-                      let self,
-                      self.isCurrentEnrichment(id: item.id, token: token) else { return }
+            if self?.lightweightBrowsing == true {
+                do { try await self?.clock.sleep(for: .milliseconds(160)) } catch { return }
+            }
+            guard current() else { return }
+            guard let result = await Self.fetchEnrichment(candidates: candidates, item: item, current: current) else {
+                guard current() else { return }
                 NSLog("%@", "[Hero] enrich FAILED for \(item.name) (id=\(item.id)); all \(candidates.count) candidate fetch(es) failed/empty")
                 return
             }
-            guard !Task.isCancelled else { return }
+            guard current() else { return }
             self?.publishEnrichment(item: item, result: result, token: token)
         }
         enrichmentTasks[item.id] = task
@@ -468,26 +537,28 @@ final class FeaturedHeroModel: ObservableObject {
     /// Fetch the first useful meta response without retaining the model. URLSession itself is asynchronous; the
     /// JSON decode is explicitly detached because the owner is MainActor-isolated and decoding an add-on response
     /// synchronously there would steal the UI actor. The caller fences the result before publication.
-    private static func fetchEnrichment(candidates: [URL]) async -> EnrichmentResult? {
+    private static func fetchEnrichment(candidates: [URL], item: FeaturedHeroItem,
+                                        current: @MainActor () -> Bool) async -> EnrichmentResult? {
         for url in candidates {
-            guard !Task.isCancelled else { return nil }
+            guard current() else { return nil }
             var request = URLRequest(url: url)
             request.timeoutInterval = 6
             request.cachePolicy = .returnCacheDataElseLoad
             guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  !Task.isCancelled,
+                  current(), response.url == url,
                   (response as? HTTPURLResponse)?.statusCode == 200 else {
-                if Task.isCancelled { return nil }
+                if !current() { return nil }
                 continue
             }
 
             // `AddonMetaResponse` remains a regular Decodable model. Only the small value DTO crosses back
             // from the detached decoder, avoiding a broad unchecked-Sendable annotation on the response tree.
-            guard let meta = await Self.decodeMetaOffMain(data) else {
-                if Task.isCancelled { return nil }
+            guard await LiveStationPrivacy.permitsArtwork(data, id: item.id, type: item.type, endpoint: url),
+                  current(), let meta = await Self.decodeMetaOffMain(data, id: item.id, type: item.type) else {
+                if !current() { return nil }
                 continue
             }
-            guard !Task.isCancelled else { return nil }
+            guard current() else { return nil }
             return EnrichmentResult(meta: meta, host: url.host ?? "?")
         }
         return nil
@@ -501,15 +572,19 @@ final class FeaturedHeroModel: ObservableObject {
         result: EnrichmentResult,
         token: UInt64
     ) {
-        guard isCurrentEnrichment(id: item.id, token: token), !Task.isCancelled else { return }
+        guard isCurrentEnrichment(id: item.id, token: token), !Task.isCancelled,
+              let granted = pendingAccess[item.id], granted() else { return }
         // The request may have started from a sparse preview. Merge the latest seed before publishing
         // so its newly supplied rating cannot be lost to this otherwise-current async completion.
         let latest = pool.first(where: { $0.id == item.id && $0.type == item.type })
             ?? (hero?.id == item.id && hero?.type == item.type ? hero : nil)
         let enriched = item.enriched(with: result.meta).mergingSeed(latest ?? item)
         NSLog("%@", "[Hero] enriched \(item.name): rating=\(enriched.imdbRating ?? "-") year=\(enriched.releaseInfo ?? "-") runtime=\(enriched.runtime ?? "-") genres=\(enriched.genres.count) via \(result.host)")
+        _ = Self.cachedItem(item)
         Self.cacheEnrichment(enriched, for: item.id)
+        Self.cachedAccess[item.id] = granted
         guard hero?.id == item.id, hero?.type == item.type else { return }
+        displayedAccess = granted
         // No animation here: this is an in-place content upgrade of the SAME hero, not a swap, so
         // cross-fading would flicker the already-visible backdrop.
         hero = enriched
@@ -517,10 +592,10 @@ final class FeaturedHeroModel: ObservableObject {
 
     /// Decode only the fields the hero can render, off the MainActor. `FeaturedHeroMetaTransfer` is a narrow
     /// Sendable value object made entirely of Foundation value types, so no unchecked transfer is needed.
-    private static func decodeMetaOffMain(_ data: Data) async -> FeaturedHeroMetaTransfer? {
+    private static func decodeMetaOffMain(_ data: Data, id: String, type: String) async -> FeaturedHeroMetaTransfer? {
         await Task.detached(priority: .utility) {
             guard let decoded = try? JSONDecoder().decode(AddonMetaResponse.self, from: data),
-                  let meta = decoded.meta,
+                  let meta = decoded.meta, meta.id == id, meta.type == type,
                   meta.description != nil || meta.background != nil || meta.logo != nil else { return nil }
             return FeaturedHeroMetaTransfer(
                 description: meta.description,
@@ -545,18 +620,12 @@ final class FeaturedHeroModel: ObservableObject {
         guard isCurrentEnrichment(id: id, token: token) else { return }
         enrichmentTasks.removeValue(forKey: id)
         enrichmentTokens.removeValue(forKey: id)
+        pendingAccess.removeValue(forKey: id)
     }
 
-    /// Meta endpoints to try, in priority order: Cinemeta for IMDB ids, then every installed meta
-    /// add-on (covers tmdb:/tvdb:/kitsu: id schemes).
+    /// Read the live per-title registry, including profile exclusions and same-count replacements.
     private static func metaURLs(for item: FeaturedHeroItem) -> [URL] {
-        var bases = metaSourceBases
-        if item.id.hasPrefix("tt") { bases.insert("https://v3-cinemeta.strem.io/", at: 0) }
-        // De-dupe while preserving order (Cinemeta may also be in the installed list).
-        var seen = Set<String>()
-        return bases
-            .filter { seen.insert($0).inserted }
-            .compactMap { URL(string: "\($0)meta/\(item.type)/\(item.id).json") }
+        PosterTrailerSession.metadataSources(type: item.type, id: item.id)
     }
 }
 
@@ -779,6 +848,8 @@ struct FeaturedHeroItem: Identifiable, Equatable, Hashable {
 /// catalog add-on.
 struct AddonMetaResponse: Decodable {
     struct Meta: Decodable {
+        let id: String
+        let type: String
         let description: String?
         let imdbRating: String?
         let releaseInfo: String?

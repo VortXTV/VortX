@@ -106,6 +106,12 @@ internal class NextVideoSlot(
         }
     }
 
+    /** A handover can cancel the outstanding read, never an issued playback lease. */
+    @Synchronized
+    fun pauseLoading() {
+        loading?.let { cancelLoading(it) }
+    }
+
     private fun fresh(video: NextVideoPlayback) =
         PreparedTransportPolicy.isFresh(startedAt, nowMs()) &&
             PreparedTransportPolicy.isFresh(startedWall, wallMs()) && video.usable()

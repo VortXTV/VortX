@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -20,6 +21,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXTheme
@@ -67,12 +69,14 @@ internal fun TvPreviouslyWatchedScreen(viewModel: LibraryLandingViewModel, onBac
         when (val loaded = state) {
             is UiState.Loading -> TvLoading(Modifier.weight(1f))
             is UiState.Error -> TvError(loaded.message, viewModel::retry, Modifier.weight(1f))
-            is UiState.Success -> TvCinemaGrid(
-                loaded.data.playbackHistory,
-                onItem,
-                "Titles you watch appear here, even when they are not saved.",
-                Modifier.weight(1f),
-            )
+            is UiState.Success -> CompositionLocalProvider(LocalCardTrailerAdmission provides { _, owner -> owner == loaded.data.owner }) {
+                TvCinemaGrid(
+                    loaded.data.playbackHistory,
+                    onItem,
+                    "Titles you watch appear here, even when they are not saved.",
+                    Modifier.weight(1f),
+                )
+            }
         }
     }
 }

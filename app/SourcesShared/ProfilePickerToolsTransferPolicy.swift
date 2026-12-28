@@ -21,7 +21,7 @@ enum ProfilePickerToolsTransferPolicy {
         case expired, clock, denied, busy, stale, draining, consumed, chunkTooLarge
         case notReady, retryRequired, snapshotAlreadySet, invalidCapability
     }
-    enum Mode: String, Sendable { case download, repair, restore }
+    enum Mode: String, Sendable { case download, repair, restore, subtitle }
     enum Route: Equatable, Sendable { case bootstrap, state, input, file }
     enum Stage: String, Sendable {
         case waitingForFile = "waiting-for-file", preparing, reviewOnTV = "review-on-tv"
@@ -43,6 +43,15 @@ enum ProfilePickerToolsTransferPolicy {
         fileprivate let sequence: UInt64
     }
     struct Endpoint: Equatable, Sendable {
+        /// A subtitle QR is only for the directly attached, private Wi-Fi or Ethernet network.
+        static func privateIPv4(_ address: String) -> Bool {
+            guard (try? Self(ipv4: address, port: 1)) != nil else { return false }
+            let octets = address.split(separator: ".").compactMap { UInt8($0) }
+            guard octets.count == 4 else { return false }
+            return octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1]))
+                || (octets[0] == 192 && octets[1] == 168)
+        }
+
         let authority: String
         var origin: String { "http://" + authority }
         /// The initial adapter advertises canonical numeric IPv4 only, matching its LAN helper.
@@ -266,7 +275,7 @@ enum ProfilePickerToolsTransferPolicy {
         init(owner: Owner, mode: Mode, capability: Capability, now: Double) throws {
             guard now.isFinite, now >= 0, (now + sessionSeconds).isFinite else { throw Refusal.clock }
             self.owner = owner; self.mode = mode; self.capability = capability
-            lastTime = now; deadline = now + sessionSeconds
+            lastTime = now; deadline = now + (mode == .subtitle ? 120 : sessionSeconds)
             stage = mode == .download ? .preparing : .waitingForFile
         }
         var hasUndrainedAttempts: Bool { input != nil || output != nil }
@@ -280,7 +289,10 @@ enum ProfilePickerToolsTransferPolicy {
                 guard let supplied = head.capability, capability.matches(supplied) else { throw Refusal.authority }
             }
             if head.route == .input && mode == .download { throw Refusal.route }
-            if head.route == .file && mode == .restore { throw Refusal.route }
+            if head.route == .file && (mode == .restore || mode == .subtitle) { throw Refusal.route }
+            if head.route == .input && mode == .subtitle && head.contentLength > 8 * 1024 * 1024 {
+                throw Refusal.length
+            }
         }
         /// This is the SINGLE pre-allocation reservation, before any coalesced body tail.
         func reserveInput(_ head: RequestHead, now: Double, liveGrant: @MainActor (Owner) -> Bool) throws -> Claim {
@@ -323,7 +335,8 @@ enum ProfilePickerToolsTransferPolicy {
                 beginInputDrain(claim: claim); throw Refusal.earlyEOF
             }
             let accepted = ImmutableInput(owner: owner, attempt: claim, bytes: current.bytes)
-            acceptedInput = accepted; inputConsumed = true; stage = .preparing
+            if mode != .subtitle { acceptedInput = accepted }
+            inputConsumed = true; stage = .preparing
             current.bytes = Data(); current.draining = true; input = current
             return accepted
         }
@@ -370,7 +383,7 @@ enum ProfilePickerToolsTransferPolicy {
         /// In Repair this call follows TV approval/take, never GET /file. No provider filename.
         func installOutput(_ bytes: Data, snapshotID: UUID, now: Double, liveGrant: @MainActor (Owner) -> Bool) throws -> OutputInfo {
             try requireLive(now, liveGrant)
-            guard mode != .restore, mode == .download || inputConsumed else { throw Refusal.route }
+            guard mode == .download || (mode == .repair && inputConsumed) else { throw Refusal.route }
             guard snapshot == nil else { throw Refusal.snapshotAlreadySet }
             if mode == .repair, stage != .reviewOnTV { throw Refusal.notReady }
             guard (1...maxFileBytes).contains(bytes.count) else { throw Refusal.length }

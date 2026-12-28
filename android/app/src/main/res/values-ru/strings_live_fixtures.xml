@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_fixture_agenda">Спортивная афиша</string>
+    <string name="live_fixture_previous">Предыдущий день</string>
+    <string name="live_fixture_today">Сегодня</string>
+    <string name="live_fixture_next">Следующий день</string>
+    <string name="live_fixture_teams">Все команды</string>
+    <string name="live_fixture_leagues">Все лиги</string>
+    <string name="live_fixture_followed">Подписки</string>
+    <string name="live_fixture_pinned">Закреплено</string>
+    <string name="live_fixture_follow">Подписаться · %1$s</string>
+    <string name="live_fixture_unfollow">Отписаться · %1$s</string>
+    <string name="live_fixture_clear_follows">Отписаться от всех</string>
+    <string name="live_fixture_clear_confirm">Удалить все подписки на команды и лиги для этого профиля на этом устройстве?</string>
+    <string name="live_fixture_back">Назад</string>
+    <string name="live_fixture_empty">На этот день событий в загруженной программе нет. Откройте другие каналы в телепрограмме, чтобы загрузить их расписание.</string>
+    <string name="live_fixture_filtered">Нет событий с такими фильтрами.</string>
+    <string name="live_fixture_reset">Сбросить фильтры</string>
+    <string name="live_fixture_limited">Показана только часть большой программы. Попробуйте ограничить её избранными каналами.</string>
+    <string name="live_fixture_note">Время местное. Названия команд и лиг взяты из данных телепрограммы и названий матчей. Подписки закрепляют события на этом устройстве.</string>
+    <string name="live_fixture_hidden">Описание скрыто во избежание спойлеров</string>
+    <string name="live_fixture_reveal">Показать оригинал</string>
+    <string name="live_fixture_hide">Скрыть счёт</string>
+    <string name="live_fixture_correct">Исправить канал</string>
+    <string name="live_fixture_correct_note">Выберите канал только для этого события. Проверьте трансляцию самостоятельно. Просмотр и запись не начнутся автоматически.</string>
+    <string name="live_fixture_clear">Удалить исправление</string>
+    <string name="live_fixture_override">Ваш выбор</string>
+    <string name="live_fixture_missing">Выбранный канал недоступен.</string>
+    <string name="live_fixture_selection">Выберите канал прямой трансляции</string>
+    <string name="live_fixture_channel">Канал %1$d · %2$s</string>
+    <string name="live_fixture_alternatives">Трансляций в программе · %1$d</string>
+    <string name="live_fixture_find">Фильтр списка</string>
+    <string name="live_fixture_error">Не удалось сохранить изменения на устройстве. Откройте афишу заново и повторите попытку.</string>
+    <string name="live_fixture_read_error">Сохранённые настройки недоступны. Просмотр афиши по-прежнему возможен.</string>
+    <string name="live_fixture_not_live">Канал можно открыть только для подтверждённой прямой трансляции.</string>
+</resources>

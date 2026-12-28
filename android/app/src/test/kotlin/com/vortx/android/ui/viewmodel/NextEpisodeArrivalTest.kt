@@ -1,0 +1,244 @@
+package com.vortx.android.ui.viewmodel
+
+import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.data.SourcePreparation
+import com.vortx.android.data.StreamLoadUpdate
+import com.vortx.android.engine.WatchedRelease
+import com.vortx.android.model.Episode
+import com.vortx.android.model.Playable
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.model.StreamSource
+import com.vortx.android.player.NextEpisodePreloadPolicy
+import com.vortx.android.player.NextEpisodePreloadTaskOwner
+import com.vortx.android.player.PlayerSourceSwitchCommitGate
+import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.usenet.UsenetReleaseMemory
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.*
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class NextEpisodeArrivalTest {
+    private val installation = SourceInstallation()
+    private val watched = StreamSource("one", "Same", "Show S01E01 1080p WEB-DL English",
+        url = "https://video.invalid/one", nativePlaybackToken = "first",
+        bingeGroup = "release", sourceInstallation = installation)
+    private val next = watched.copy(id = "two", title = "Show S01E02 1080p WEB-DL English",
+        url = "https://video.invalid/two", nativePlaybackToken = "second")
+    private val target = Episode("two", "Second", 1, 2)
+    private val proof = requireNotNull(WatchedRelease.capture(watched,
+        Playable(watched.url!!, "First", watchPartyVideoId = "one"), 1080, "en", 2L))
+    private val group = StreamGroup("Same", listOf(next), "https://source.invalid/one")
+    private val partial = StreamLoadUpdate(listOf(group), 3, 4, terminal = false, selectionReady = false,
+        sourcePublicationId = "batch", settledEpisodeSources = mapOf(installation to target))
+
+    private fun choose(groups: List<StreamGroup>) = proof.eligible(groups, target, 2L, UsenetReleaseMemory.Snapshot.EMPTY) {
+        false
+    }.singleOrNull()?.streams?.singleOrNull()
+
+    private fun exact(update: StreamLoadUpdate) = update.readyForAdvance(target, installation, ::choose)
+
+    @Test fun coldNextDoesNotBlockBehindAnotherInstallation() = runTest {
+        val token = SourceRequestFence("viewer").begin("viewer", target.id)
+        val state = MutableStateFlow(EpisodeSourceSettlement(token))
+        val provider = launch {
+            delay(120)
+            state.value = EpisodeSourceSettlement(token, partial = partial)
+            delay(4_880)
+            state.value = EpisodeSourceSettlement(token, settled = true)
+        }
+        val arrival = awaitEpisodeSourceSettlement(state, token, ::exact)
+        println("Cold advance: ${testScheduler.currentTime} ms, complete=${arrival.settled}")
+        assertEquals(120L, testScheduler.currentTime)
+        assertFalse(arrival.settled)
+        assertTrue(provider.isActive)
+        provider.join()
+        assertTrue(state.value.settled)
+    }
+
+    private inner class Preparation(private val replies: suspend FlowCollector<StreamLoadUpdate>.() -> Unit) : SourcePreparation {
+        override val owner = ContinueWatchingOwner("owner", "account", "viewer", true, 1)
+        override val sourcePublicationId = "batch"
+        override var groups = partial.groups
+        var requests = 0
+        var resolves = 0
+        var closes = 0
+        override fun isCurrent() = closes == 0
+        override fun updates() = flow<StreamLoadUpdate> { requests++; replies() }
+        override suspend fun resolve(source: StreamSource): Result<Playable> {
+            resolves++
+            return Result.success(Playable(requireNotNull(source.url), "Second"))
+        }
+        override fun close() { closes++ }
+        override fun adopt() = null
+    }
+
+    @Test fun pendingNextCanClaimAnExistingMatchWithoutRepeatingTheLookup() = runTest {
+        for (pressBeforeReply in listOf(false, true)) {
+            val preparation = Preparation {
+                delay(120)
+                emit(partial)
+                delay(4_880)
+                emit(partial.copy(terminal = true, selectionReady = true))
+            }
+            val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+            val ticket = slot.begin(1)
+            val start = testScheduler.currentTime
+            val owner = NextEpisodePreloadTaskOwner(this) { testScheduler.currentTime }
+            val policy = NextEpisodePreloadPolicy()
+            val incoming = NextEpisodePreloadPolicy.Target(target.id, 7)
+            val attempt = requireNotNull(policy.evaluate(incoming, 400_000, 1_000_000, start))
+            owner.launch(incoming, prepare = {
+                slot.prepare(ticket, target.id, preparation, ::choose, advance = PreparedEpisodeSlot.Advance(this@runTest, ::exact))
+            }, onComplete = { policy.complete(attempt, it, testScheduler.currentTime) }, attempt = attempt)
+            advanceTimeBy(if (pressBeforeReply) 30 else 250)
+            runCurrent()
+            assertEquals(0, preparation.resolves)
+            val pending = requireNotNull(slot.pendingTicket())
+            pending.requestAdvance()
+            assertTrue(owner.handoff(policy, incoming, pending.publication, 20_000) { slot.accepts(pending) })
+            val elapsed = testScheduler.currentTime - start
+            println("Pending advance: reply at 120 ms, pressed before reply=$pressBeforeReply, ready at $elapsed ms")
+            assertEquals(if (pressBeforeReply) 120L else 250L, elapsed)
+            assertEquals(1, preparation.requests)
+            assertEquals(1, preparation.resolves)
+            val claim = requireNotNull(slot.claim(target.id))
+            assertEquals(next, claim.episode.source)
+            assertNull(slot.claim(target.id))
+            claim.episode.close()
+            assertEquals(1, preparation.closes)
+        }
+    }
+
+    @Test fun earlyHandoffKeepsTheSameLookupUntilTheFullPickerArrives() = runTest {
+        val other = StreamGroup("Other", listOf(next.copy(id = "alternate", nativePlaybackToken = "late",
+            sourceInstallation = SourceInstallation())), "https://source.invalid/two")
+        lateinit var preparation: Preparation
+        preparation = Preparation {
+            delay(120)
+            emit(partial)
+            delay(4_880)
+            preparation.groups = listOf(group, other)
+            emit(partial.copy(groups = preparation.groups, loaded = 4, selectionReady = true, terminal = true,
+                settledEpisodeSources = emptyMap()))
+        }
+        val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+        val ticket = slot.begin(1)
+        val advance = PreparedEpisodeSlot.Advance(this, ::exact)
+        val lookup = async { slot.prepare(ticket, target.id, preparation, ::choose, advance = advance) }
+        advanceTimeBy(250)
+        ticket.requestAdvance()
+        assertTrue(lookup.await())
+        val prepared = requireNotNull(slot.claim(target.id)).episode
+        assertEquals(250L, testScheduler.currentTime)
+        assertEquals(next, prepared.source)
+        assertEquals(listOf(group), preparation.groups)
+        assertTrue(prepared.hasPendingSources)
+        val picker = mutableListOf<StreamLoadUpdate>()
+        val collector = launch { prepared.followSources({ true }, picker::add) }
+        advanceTimeBy(4_750)
+        runCurrent()
+        assertEquals(listOf(group, other), preparation.groups)
+        assertEquals(preparation.groups, picker.single().groups)
+        assertTrue(picker.single().selectionReady)
+        assertTrue(collector.isCompleted)
+        assertEquals(1, preparation.requests)
+        assertEquals(1, preparation.resolves)
+        prepared.close()
+    }
+
+    @Test fun staleOrRejectedHandoffsNeverPublishLaterRows() = runTest {
+        for (retirement in listOf("profile", "publication", "rejection", "refresh")) {
+            var stopped = false
+            val preparation = Preparation {
+                try {
+                    emit(partial)
+                    delay(500)
+                    emit(partial.copy(sourcePublicationId = if (retirement == "publication") "foreign" else "batch",
+                        loaded = 4, selectionReady = true, terminal = true, settledEpisodeSources = emptyMap()))
+                    delay(5_000)
+                } finally { stopped = true }
+            }
+            val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+            val ticket = slot.begin(1)
+            ticket.requestAdvance()
+            assertTrue(slot.prepare(ticket, target.id, preparation, ::choose,
+                advance = PreparedEpisodeSlot.Advance(this, ::exact)))
+            val prepared = requireNotNull(slot.claim(target.id)).episode
+            val fence = SourceRequestFence("viewer")
+            val token = fence.begin("viewer", target.id)
+            if (retirement == "rejection") {
+                val rejected = preparedEpisodeHandoff(prepared, commitGate = PlayerSourceSwitchCommitGate(),
+                    isCurrent = { true }, install = { fail("retired") }, rollback = {})
+                assertFalse(rejected.commitIfCurrent { false })
+            } else {
+                val collector = launch {
+                    prepared.followSources({ fence.accepts(token, "viewer") }) { fail("stale reply") }
+                }
+                runCurrent()
+                if (retirement == "profile") {
+                    fence.begin("other", target.id)
+                    fence.begin("viewer", target.id)
+                }
+                if (retirement == "refresh") collector.cancel()
+                collector.join()
+            }
+            runCurrent()
+            assertTrue(stopped)
+            prepared.close()
+            assertEquals(1, preparation.closes)
+            assertEquals(1, preparation.requests)
+        }
+    }
+
+    @Test fun exhaustedOrCancelledPreparationsCannotWaitForALaterAdvance() = runTest {
+        val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+        val exhausted = Preparation {
+            delay(17)
+            emit(partial.copy(terminal = true, settledEpisodeSources = emptyMap()))
+        }
+        val advance = PreparedEpisodeSlot.Advance(this, ::exact)
+        assertFalse(slot.prepare(slot.begin(1), target.id, exhausted, ::choose, advance = advance))
+        assertEquals(17L, testScheduler.currentTime)
+        assertEquals(1, exhausted.closes)
+        val cancelled = Preparation { emit(partial); delay(4_880) }
+        val ticket = slot.begin(1)
+        val job = launch { slot.prepare(ticket, target.id, cancelled, ::choose, advance = advance) }
+        runCurrent()
+        slot.invalidate()
+        job.cancel()
+        ticket.requestAdvance()
+        job.join()
+        assertEquals(0, cancelled.resolves)
+        assertEquals(1, cancelled.closes)
+        assertNull(slot.claim(target.id))
+    }
+
+    @Test fun onlyAnUnambiguousDirectReleaseOnTheSameCompletedInstallationMayStartEarly() {
+        assertTrue(exact(partial))
+        assertFalse(exact(partial.copy(settledEpisodeSources = emptyMap())))
+        assertFalse(exact(partial.copy(settledEpisodeSources = mapOf(SourceInstallation() to target))))
+        assertFalse(exact(partial.copy(settledEpisodeSources = mapOf(installation to target.copy(episode = 3)))))
+        assertFalse(exact(partial.copy(settledEpisodeSources = mapOf(installation to target.copy(id = "other")))))
+        assertFalse(exact(partial.copy(timedOut = true)))
+        assertFalse(exact(partial.copy(sourcePublicationId = null)))
+        assertFalse(exact(partial.copy(groups = listOf(group.copy(streams = listOf(next, next.copy(nativePlaybackToken = "another")))))))
+        for (row in listOf(next.copy(sourceInstallation = SourceInstallation()), next.copy(bingeGroup = "other"),
+            next.copy(title = "Show S01E02 720p WEB-DL English"), next.copy(title = "Show S01E01 1080p WEB-DL English"),
+            next.copy(title = "Show S01E02 1080p WEB-DL German"), next.copy(communityJsTransport = true),
+            next.copy(isTorrent = true), next.copy(infoHash = "a".repeat(40)), next.copy(nzbUrl = "https://blocked.invalid/item"))) {
+            assertFalse(exact(partial.copy(groups = listOf(group.copy(streams = listOf(row))))))
+        }
+        assertFalse(partial.readyForAdvance(target, installation) { null })
+    }
+}

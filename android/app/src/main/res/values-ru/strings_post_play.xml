@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="post_play_setting">Рекомендации после просмотра</string>
+    <string name="post_play_detail">После фильма или финала сериала показывать рекомендации с учётом истории этого профиля на устройстве. При выборе откроется описание.</string>
+    <string name="post_play_heading">Что посмотреть дальше</string>
+    <string name="post_play_order">Следующий по порядку</string>
+    <string name="post_play_related">Похожие</string>
+    <string name="post_play_dismiss">Закрыть</string>
+    <string name="post_play_open">Открыть описание «%1$s»</string>
+    <string name="post_play_opening">Открывается описание…</string>
+    <string name="scene_mid_credits">Сцена во время титров</string>
+    <string name="scene_post_credits">Сцена после титров</string>
+    <string name="scene_both_credits">Сцены во время и после титров</string>
+    <string name="scene_credits">Дополнительная сцена</string>
+</resources>

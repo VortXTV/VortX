@@ -104,7 +104,7 @@ interface PlayerEngine {
 
     /**
      * True only when this engine exposes a hardware/software decode switch (libmpv `hwdec`). ExoPlayer
-     * always decodes in hardware and offers no runtime force, so it stays false and the chrome hides the
+     * chooses its own decoder and offers no runtime force, so it stays false and the chrome hides the
      * Decoder rows. Mirrors Apple `PlayerEngine.setHardwareDecoding` being an mpv-only control.
      */
     val hardwareDecodingAvailable: Boolean get() = false
@@ -132,6 +132,16 @@ interface PlayerEngine {
     fun pause()
     fun togglePause()
     fun seekTo(positionMs: Long)
+
+    /** Replay stays on a seekable, loaded video. Unsupported engines never advertise frame stepping. */
+    fun canReplay(load: Long): Boolean = false
+    fun canStepFrame(backward: Boolean): Boolean = false
+    fun stepFrame(backward: Boolean): Boolean = false
+
+    /** Only already loaded tracks. The temporary presentation must yield before a choice or replacement. */
+    val hasTemporarySubtitle: Boolean get() = false
+    fun replaySubtitleTracks(): List<PlayerTrack> = emptyList()
+    fun showReplaySubtitle(track: PlayerTrack, request: PlayerSubtitleSelection): ReplayCaption? = null
 
     /// Base a repeated press on the requested position until the engine confirms the landing.
     /// Concrete engines use the native clock for the first press, since the snapshot can be a poll behind.
@@ -259,7 +269,7 @@ interface PlayerEngine {
     /// Force hardware (`true`) or software (`false`) decode (libmpv `hwdec`). Software is the escape hatch
     /// for green / garbled frames on a device whose hardware codec mishandles a stream; hardware
     /// (`mediacodec`) is the default and the DV/HDR passthrough path. A documented no-op on ExoPlayer,
-    /// which always decodes in hardware. Mirrors Apple `setHardwareDecoding`.
+    /// which chooses its own decoder. Mirrors Apple `setHardwareDecoding`.
     fun setHardwareDecoding(hardware: Boolean) {}
 
     /// Offset the AUDIO track's timing relative to video (seconds, +/-) to fix a lip-sync drift. mpv's
@@ -312,6 +322,9 @@ interface PlayerEngine {
     /// overlay. Both engines override with what their API exposes. Mirrors Apple `playbackStats`.
     fun playbackStats(): List<Pair<String, String>> = emptyList()
 
+    /** Info sheet only. A null result retires a sample that raced a load or track change. */
+    suspend fun readPlaybackInfo(): List<Pair<String, String>>? = playbackStats()
+
     /// The decoded picture size (width to height) for the binge quality check, null until known. The default
     /// reads the "Resolution" stats row; an engine with a cheaper read overrides it.
     fun decodedVideoSize(): Pair<Int, Int>? = BingeQualityAdmission.decodedSize(playbackStats())
@@ -327,27 +340,9 @@ interface PlayerEngine {
     /// engines' own state-read thread).
     fun videoFrameProfile(): VideoFrameProfile? = null
 
-    /// Grab the CURRENT video frame as JPEG bytes, downscaled so its width is at most [maxWidth]. This is
-    /// the capture primitive the community-trickplay pipeline feeds
-    /// ([com.vortx.android.trickplay.TrickplaySession]); it is the Android analogue of Apple's
-    /// `PlayerEngine.captureFrameJPEGData(maxWidth:completion:)`, re-shaped as a `suspend` function
-    /// because every Android caller is already a coroutine (Apple needs a completion handler only because
-    /// its libmpv grab is serviced asynchronously on the Metal VO thread).
-    ///
-    /// Returns null when this engine cannot read the frame back, which is NOT an error and must stay
-    /// fail-soft: the session simply captures nothing and the title stays a fetch-only consumer of the
-    /// community pool. The default is null so any future engine is safe by construction.
-    ///
-    /// PLATFORM REALITY, and why this is not symmetric with Apple. Apple reads pixels back in-process on
-    /// BOTH engines (a Metal texture blit off mpv's VO; `AVPlayerItemVideoOutput.copyPixelBuffer` off
-    /// AVPlayer). Neither Android engine has an equivalent that survives the DV mandate:
-    ///   - [ExoPlayerEngine] renders through a Media3 `PlayerView` in SURFACE_TYPE_SURFACE_VIEW mode. A
-    ///     `SurfaceView`'s buffers are owned by the compositor and are NOT readable by the app; the only
-    ///     readback route is `TextureView`, which the DV/HDR passthrough path explicitly rules out. So it
-    ///     returns null (a documented no-op, like its `setAudioDelay` / `setAudioOutputMode`).
-    ///   - The libmpv engine CAN ask mpv to write a screenshot, so it implements this. See
-    ///     `MpvPlayer.captureFrameJpeg` for the `hwdec=mediacodec` caveat that governs whether the grab
-    ///     actually yields a real frame on a given device.
+    /// Current video frame only, with its longest edge capped at [maxWidth]. A null result stops
+    /// optional capture for this load. Implementations must preserve native output and never open a
+    /// second decoder or capture the app window to obtain a preview.
     suspend fun captureFrameJpeg(maxWidth: Int): ByteArray? = null
 
     /// Lifecycle. [onEnterBackground] drops video decode (and, per policy, pauses); [onEnterForeground]
@@ -395,6 +390,8 @@ data class PlayerTrack(
     val disposition: TrackDisposition = TrackDisposition(),
     /** A supported audio stream of this input. A sidecar or unknown origin supplies no evidence. */
     val fileAudio: Boolean = false,
+    /** Metadata only. This confers no access to samples, rendered text or file exports. */
+    val inspection: SubtitleInspection? = null,
 )
 
 /** True only for roles explicitly reported by the engine. Selection is a separate, mutable fact. */
@@ -404,6 +401,8 @@ data class TrackDisposition(
     val sdh: Boolean = false,
     val commentary: Boolean = false,
     val containerDefault: Boolean = false,
+    /** Null leaves room for an explicit track label. A declared dub is never original. */
+    val original: Boolean? = null,
 )
 
 /// A single chapter marker from the container, for the chrome's chapter picker. `startMs` is the chapter
@@ -447,6 +446,8 @@ data class PlayerState(
     val seekTargetMs: Long? = null,
     /** First clock of the confirmed seek. The collector can wake after the next several ticks. */
     val seekLandingMs: Long? = null,
+    val unsupportedAudioTracks: Boolean = false,
+    val unsupportedSubtitleTracks: Boolean = false,
 )
 
 enum class EngineFallbackReason {

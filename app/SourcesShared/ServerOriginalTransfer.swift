@@ -52,10 +52,11 @@ extension ServerOriginal {
 }
 
 /// A fresh ephemeral session has one request. Its serial delegate owns all mutable response and file state.
-private final class ServerOriginalRead: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+final class ServerOriginalRead: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let request: URLRequest
     private let current: @MainActor @Sendable () -> Bool
-    private let expected: Int64?
+    private var expected: Int64?
+    private let onLength: (@MainActor @Sendable (Int64) -> Void)?
     private let destination: URL?
     private let progress: @MainActor @Sendable (Int64) -> Void
     struct Response: Sendable {
@@ -76,7 +77,9 @@ private final class ServerOriginalRead: NSObject, URLSessionDataDelegate, @unche
 
     init(request: URLRequest, current: @escaping @MainActor @Sendable () -> Bool, expected: Int64? = nil,
          destination: URL? = nil, progress: @escaping @MainActor @Sendable (Int64) -> Void = { _ in },
-         resume: ServerOriginalResume? = nil, binding: String? = nil) {
+         resume: ServerOriginalResume? = nil, binding: String? = nil,
+         onLength: (@MainActor @Sendable (Int64) -> Void)? = nil) {
+        self.onLength = onLength
         self.resume = resume
         self.binding = binding
         self.request = request
@@ -130,7 +133,7 @@ private final class ServerOriginalRead: NSObject, URLSessionDataDelegate, @unche
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.httpShouldSetCookies = false
-        config.timeoutIntervalForResource = expected == nil ? 30 : 86_400
+        config.timeoutIntervalForResource = destination == nil ? 30 : 86_400
         #if SERVER_ORIGINAL_FIXTURES
         config.protocolClasses = [ServerOriginalFixture.self]
         #endif
@@ -172,6 +175,25 @@ private final class ServerOriginalRead: NSObject, URLSessionDataDelegate, @unche
             }
             completionHandler(.cancel)
             return
+        }
+        if let onLength, let destination {
+            let bytes = http.expectedContentLength
+            guard bytes > 0, bytes <= Int64.max / 2, expected == nil || expected == bytes,
+                  http.value(forHTTPHeaderField: "Transfer-Encoding") == nil else {
+                failure = .changed
+                completionHandler(.cancel)
+                return
+            }
+            let path = destination.deletingLastPathComponent().path
+            guard let volume = try? FileManager.default.attributesOfFileSystem(forPath: path),
+                  let free = (volume[.systemFreeSize] as? NSNumber)?.int64Value,
+                  bytes <= free - 200 * 1024 * 1024 else {
+                failure = .storage
+                completionHandler(.cancel)
+                return
+            }
+            expected = bytes
+            Task { @MainActor [current] in if current() { onLength(bytes) } }
         }
         if let expected, let destination {
             let type = http.value(forHTTPHeaderField: "Content-Type")?.lowercased()

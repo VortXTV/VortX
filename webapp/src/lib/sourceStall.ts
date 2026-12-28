@@ -123,8 +123,9 @@ function inEndHold(position: number, duration: number): boolean {
 /** Read one sample. Progress, a pause, the end or data in hand marks the source as fine; a stall is the time since
  *  it last was, so it is measured from the last progress seen rather than from the first sample that saw none.
  *  Due once it has lasted the stall time and the load's grace is over, and never in the last seconds of a known
- *  length. Offline, the watch starts again as for a new load, so nothing is due until the grace after reconnecting. */
-export function observeStall(clock: StallClock, sample: StallSample): { readonly clock: StallClock; readonly due: boolean } {
+ *  length. A same-file resume that has not yet moved can still recover its exact position in the closing seconds.
+ *  Offline, the watch starts again as for a new load, so nothing is due until the grace after reconnecting. */
+export function observeStall(clock: StallClock, sample: StallSample, resumingSameFile = false): { readonly clock: StallClock; readonly due: boolean } {
   const position = Number.isFinite(sample.currentTime) ? sample.currentTime : 0;
   if (!sample.online) return { clock: { ...startStallClock(sample.now), lastTime: position }, due: false };
   const moved = clock.lastTime !== null && Math.abs(position - clock.lastTime) > PROGRESS_EPSILON_SECONDS;
@@ -134,7 +135,7 @@ export function observeStall(clock: StallClock, sample: StallSample): { readonly
   const due = waiting && !moved &&
     sample.now - fineAt >= STALL_HOP_SECONDS * 1000 &&
     sample.now - clock.loadAt >= LOAD_GRACE_SECONDS * 1000 &&
-    !inEndHold(position, sample.duration);
+    (resumingSameFile || !inEndHold(position, sample.duration));
   return { clock: next, due };
 }
 
@@ -171,5 +172,33 @@ export function repeatedStalls() {
     const repeated = now - first <= 120_000;
     first = now;
     return repeated;
+  };
+}
+
+/** Detect very little net playback across many buffering samples. A fully frozen file
+ * already has the consecutive stall clock. Samples never cross a seek or a rate change. */
+export function persistentBuffering() {
+  const samples: StallSample[] = [];
+  let rate = 1;
+  return (sample: StallSample, speed: number): boolean => {
+    const { currentTime, duration, now, readyState } = sample;
+    const previous = samples[samples.length - 1];
+    if (sample.paused || sample.ended || !sample.online || !Number.isFinite(now) ||
+        !(speed > 0) || !Number.isFinite(speed) || !(currentTime > 0) ||
+        !Number.isFinite(duration) || !(duration > currentTime + END_HOLD_SECONDS)) {
+      samples.length = 0;
+      return false;
+    }
+    if (previous && (speed !== rate || now <= previous.now || now - previous.now > STALL_POLL_MS * 1.75 ||
+        currentTime < previous.currentTime || currentTime - previous.currentTime > (now - previous.now) * speed / 1000 + 2)) {
+      samples.length = 0;
+    }
+    rate = speed;
+    samples.push(sample);
+    if (samples.length > 37) samples.shift();
+    if (samples.length < 37 || readyState >= HAVE_FUTURE_DATA || now - samples[0].now < 35_000 ||
+        currentTime - samples[0].currentTime >= (now - samples[0].now) * speed / 3000) return false;
+    const waiting = samples.filter(s => s.readyState < HAVE_FUTURE_DATA);
+    return waiting.length >= 19 && currentTime - waiting[0].currentTime >= 0.25;
   };
 }

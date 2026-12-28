@@ -64,6 +64,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     @Published private var publishedGroups: [CoreStreamSourceGroup] = []
     /// The ranked best playable stream (continuity-aware), the Watch-Now pick.
     @Published private var publishedBest: CoreStream?
+    private(set) var sourceReasons: SourceExplanations?
     /// Resolution-tier labels present in the ranked list (["4K","1080p",...]); the Quality picker's first level.
     /// Computed once per off-main rebuild so the detail bodies stop re-ranking on every body eval.
     @Published private var publishedTiers: [String] = []
@@ -80,7 +81,11 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     /// task-local. nil = profile preference.
     @Published var sessionAudioLanguages: [String]? = nil
     /// Transient list projection only. It never changes ranking, best, settlement or playback receipts.
-    @Published private var quickFilterSession = SourceQuickFilterPolicy.Session()
+    @Published var nzbOrder = NZBDisplayOrder.original { didSet { orderedIndexerRows = nil } }
+    @Published private var quickFilterSession = SourceQuickFilterPolicy.Session() {
+        didSet { orderedIndexerRows = nil }
+    }
+    private var orderedIndexerRows: [SourceQuickFilterPolicy.Group]?
     private var quickFilterWork: Task<Void, Never>?
     var preparingQuickFilters: Bool { quickFilterSession.isPreparing }
     private var quickFilterIdentity: OutputIdentity?
@@ -88,11 +93,20 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private var quickFilterProfileID: UUID?
     private var quickFilterCacheCapture: CredentialScopeRegistry.Capture?
     var quickFilters: SourceQuickFilterPolicy.Selection { quickFilterSession.selection }
+    /// Unfiltered installation IDs, so a search never changes the add-on tabs or their totals.
+    var sourceAddonIDs: [String] { quickFilterSession.index.groups.map(\.id) }
 
     var quickFilterGroups: [SourceQuickFilterPolicy.Group] {
-        quickFilterSession.displayed(
+        let groups = quickFilterSession.displayed(
             scopeIsCurrent: publishedIdentity == outputIdentity(for: context) && quickFilterIdentity == publishedIdentity,
             cacheIsCurrent: quickFilterCacheCapture.map { CredentialScopeRegistry.shared.isCurrent($0) } == true)
+        return applyingIndexerOrder(to: groups)
+    }
+
+    func setManualBest(_ enabled: Bool) {
+        guard quickFilterSession.manualBest != enabled else { return }
+        quickFilterSession.manualBest = enabled
+        projectQuickFilters()
     }
 
     func setQuickFilters(_ selection: SourceQuickFilterPolicy.Selection) {
@@ -179,7 +193,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         guard quickFilterIdentity == publishedIdentity, publishedIdentity == outputIdentity(for: context),
               quickFilterProfileID == ProfileStore.shared.activeID,
               capture == quickFilterCacheCapture, capture == snapshot?.capture else {
-            retireQuickFilters()
+            retireQuickFilters(preservingOrder: true)
             return
         }
         quickFilterSession.install(prepared, resetSelection: false,
@@ -188,12 +202,12 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         prepareQuickFiltersIfNeeded()
     }
 
-    private func retireQuickFilters() {
+    private func retireQuickFilters(preservingOrder: Bool = false) {
         waitingExpiryTask?.cancel()
         waitingExpiryTask = nil
         quickFilterWork?.cancel()
         quickFilterWork = nil
-        quickFilterSession.invalidate()
+        quickFilterSession.invalidate(preservingOrder: preservingOrder)
         quickFilterIdentity = nil
         quickFilterProfileID = nil
         quickFilterCacheCapture = nil
@@ -289,6 +303,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // O(1)-ish signature: three epochs + one fold of the small inputs. No per-stream work.
         var hasher = Hasher()
         hasher.combine(ctx.metaId)
+        hasher.combine(LiveStationPrivacy.shared.revision)
         hasher.combine(ctx.streamId)
         hasher.combine(ctx.auxiliaryTarget)
         hasher.combine(ctx.mediaServerTarget)
@@ -528,6 +543,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     private struct OutputIdentity: Equatable {
+        let stationRevision: UUID
         let page: PageIdentity
         let searchOwner: UUID?
     }
@@ -575,7 +591,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     /// Intermediate replies share a window of about four rebuilds per second.
-    /// The first rows and final ordinary reply can each wake ranking once outside it.
+    /// First rows and contributor settlement can wake ranking outside it.
     private static let coalesceMs = 250
 
     /// Wire the model to its per-screen sources and start the coalesced rebuild pipeline. Idempotent:
@@ -616,15 +632,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             .store(in: &subscriptions)
 
         var events: [AnyPublisher<Void, Never>] = [
+            LiveStationPrivacy.shared.$revision.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             core.streamsEpochPublisher.map { _ in () }.eraseToAnyPublisher(),      // ready-stream set really changed
             core.$addons.map { _ in () }.eraseToAnyPublisher(),            // add-on installed/removed (tombstones)
             DebridKeys.shared.objectWillChange.receive(on: DispatchQueue.main).eraseToAnyPublisher(),
-            torbox.$streams.map { _ in () }.eraseToAnyPublisher(),         // TorBox search results replaced
-            torbox.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(), // including empty/error terminal result
-            singularity.$streams.map { _ in () }.eraseToAnyPublisher(),    // Singularity pool results replaced
-            singularity.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(),
-            mediaServers.$groups.map { _ in () }.eraseToAnyPublisher(),    // media-server direct-play groups replaced
-            mediaServers.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(),
             debridCache.$cachedHashes.map { _ in () }.eraseToAnyPublisher(), // cache awareness re-ranks
             trigger.eraseToAnyPublisher(),                                 // context change / manual nudge
             // A usenet release remembered dead or played re-orders and re-labels rows. The memory posts on the
@@ -638,10 +649,21 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 .receive(on: DispatchQueue.main)
                 .map { (_: Notification) -> Void in () }.eraseToAnyPublisher(),
         ]
-        if let jsProvider {
-            events.append(jsProvider.$groups.map { _ in () }.eraseToAnyPublisher())         // JS provider groups replaced
-            events.append(jsProvider.$settlementEpoch.map { _ in () }.eraseToAnyPublisher()) // including empty/error terminal
+        // Server and community groups can be selectable before the last add-on answers.
+        // Keep incremental replies throttled, but wake the same ranker on first rows and
+        // settlement changes (including empty or failed replies). Combine near-simultaneous
+        // changes after @Published's willSet, so the ranker reads one current snapshot.
+        var auxiliaryMilestones: [AnyPublisher<Void, Never>] = []
+        func observeContributor<Row>(_ rows: Published<[Row]>.Publisher, settlement: Published<Int>.Publisher) {
+            events.append(rows.map { _ in () }.eraseToAnyPublisher())
+            auxiliaryMilestones.append(rows.map { !$0.isEmpty }.removeDuplicates().dropFirst()
+                .filter { $0 }.map { _ in () }.eraseToAnyPublisher())
+            auxiliaryMilestones.append(settlement.dropFirst().map { _ in () }.eraseToAnyPublisher())
         }
+        observeContributor(torbox.$streams, settlement: torbox.$settlementEpoch)
+        observeContributor(singularity.$streams, settlement: singularity.$settlementEpoch)
+        observeContributor(mediaServers.$groups, settlement: mediaServers.$settlementEpoch)
+        if let jsProvider { observeContributor(jsProvider.$groups, settlement: jsProvider.$settlementEpoch) }
         // Bind paints the current snapshot. Wake the normal rank on either rising edge,
         // even when the last add-on returns no rows. Never infer settlement here.
         let streamMilestones = core.streamsEpochPublisher
@@ -661,7 +683,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             .map { _ in () }
         Publishers.MergeMany(events)
             .throttle(for: .milliseconds(Self.coalesceMs), scheduler: DispatchQueue.main, latest: true)
-            .merge(with: streamMilestones)
+            .merge(with: streamMilestones, Publishers.MergeMany(auxiliaryMilestones)
+                .debounce(for: .milliseconds(4), scheduler: DispatchQueue.main))
             .sink { [weak self] in MainActor.assumeIsolated { self?.rebuild() } }
             .store(in: &subscriptions)
         // Paint immediately on first bind (back-navigation can arrive with streams already resident).
@@ -700,6 +723,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             || next.mediaServerTarget != context.mediaServerTarget
         context = next
         if identityChanged {
+            if nzbOrder != .original { nzbOrder = .original }
             // A detached rebuild for the prior title/episode may still be running. Retire its generation and
             // synchronously remove every selectable output before asking the coalescer for the new identity.
             // Without this fence, one render after E2 -> E3 can still expose E2's rows and Watch-Now pick.
@@ -707,6 +731,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             pendingSignature = nil
             publishedSignature = nil
             publishedSettlement = .waiting
+            sourceReasons = nil
             retireQuickFilters()
             resetSettlementDeadline(for: pageIdentity(for: next))
         }
@@ -751,7 +776,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     private func outputIdentity(for context: Context) -> OutputIdentity {
-        OutputIdentity(page: pageIdentity(for: context), searchOwner: torbox?.currentOwnerToken)
+        OutputIdentity(stationRevision: LiveStationPrivacy.shared.revision,
+                       page: pageIdentity(for: context), searchOwner: torbox?.currentOwnerToken)
     }
 
     private func pageIdentity(for context: Context) -> PageIdentity {
@@ -842,9 +868,15 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let includeReportedTags = retainsQuickFilters && quickFilterSession.selection.requiresReportedTags
 
         // Immutable snapshot on the main actor; everything below is value types.
+        let stationRevision = LiveStationPrivacy.shared.revision
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
+        // A delayed stream reply may follow an embedded result from a later installation.
+        // Capture the same active inventory used by Add-ons for the display projection only.
+        let addonOrder = VortXSyncManager.orderedByApplied(core.addonsForManagement, url: { $0.transportUrl })
+            .map { $0.transportUrl }
         let lookupViewer = CredentialScopeRegistry.shared.capture()
         let lookupProfile = ProfileStore.shared.activeID
+        let reasonViewer = SourcePlaybackNotes.Viewer.current
         let refusals = signature.refusals
         // Capture-free and lock-guarded inside, so it is safe to call from the detached rank.
         let providerPenalty: @Sendable (String) -> Bool = {
@@ -998,6 +1030,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                             cachedHashes: cachedHashes, episode: ctx.streamId != nil)
                     } : nil)
             let sample = comparison
+            // A duplicate across installations must never label both as the winning add-on.
+            let bestOrigin = rankedBest.flatMap { SourceOrigin.current(for: $0, clicked: nil, groups: ranked) }
             // Require a unique native add-on occurrence. Leave complete-set decisions to
             // the normal path for server versions, title fallbacks and remembered releases.
             // Compute a separate, labelled choice for an explicit fresh Watch. Leave the
@@ -1027,8 +1061,16 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
             let deferQuality = canDeferQuality && streamCount > 1 && !rankedTiers.isEmpty
             let rankedResOpts = deferQuality ? [] : prepareQuality()
+            // Preserve the provider's sequence among available rows without reviving
+            // denied sources or promoting a previously failed Usenet release.
+            assembled = StreamRanking.manualSourceOrder(assembled, language: ctx.sessionAudioLanguages?.first,
+                                                         releases: workerPreferences.releases)
+            let manualBestScore = StreamRanking.manualBestScore(preferences: workerPreferences, pin: ctx.pin,
+                                                               debridCachedHashes: cachedHashes)
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
-                includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
+                supplied: assembled, addonOrder: addonOrder,
+                includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags,
+                searchLabel: StreamRanking.qualityLabel, bestScore: manualBestScore)
             if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
 
             // Route only rows without their own add-on servers through the viewer’s
@@ -1050,7 +1092,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                       ObjectIdentifier(core) == originalCoreIdentity else { return }
                 // A contributor can finish or retry while detached ranking is running. Never attach a
                 // complete receipt to a rank built from a different contributor generation.
-                guard core.streamsEpoch == signature.streamsEpoch,
+                guard LiveStationPrivacy.shared.revision == stationRevision,
+                      core.streamsEpoch == signature.streamsEpoch,
                       workerPreferences.releases.revision == UsenetReleaseMemory.shared.revision,
                       UsenetIndexerRefusals.shared.accepts(refusals, scope: core.indexerRefusalScope(for: ctx.metaId)),
                       torbox.epoch == signature.torboxEpoch,
@@ -1094,8 +1137,11 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 } else {
                     publicationOwner.earlyWatch = nil
                 }
-                // Only the first rows and final ordinary reply bypass the 250 ms window.
                 VXProbe.log("sing", "merged rebuild inst=\(publicationOwner.instanceID) meta=\(metaToken) groups=\(ranked.count) streams=\(streamCount) torbox=\(torboxStreams.count) singularity=\(singularityStreams.count) gen=\(gen)")
+                publicationOwner.sourceReasons = SourceExplanations(
+                    preferences: workerPreferences, best: rankedBest, bestGroup: bestOrigin?.id, bestAddon: bestOrigin?.addon,
+                    manualOnly: manualOnlyGroups, pin: ctx.pin, continuity: ctx.continuity,
+                    sticky: sticky, viewer: reasonViewer)
                 publicationOwner.publishedGroups = ranked
                 publicationOwner.installQuickFilterIndex(quickFilterIndex)
                 publicationOwner.publishedBest = rankedBest
@@ -1156,7 +1202,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         publishedSignature = nil
         publishedIdentity = nil
         publishedGroups = []
-        retireQuickFilters()
+        sourceReasons = nil
+        retireQuickFilters(preservingOrder: true)
         publishedBest = nil
         publishedTiers = []
         publishedResolutionOptions = []
@@ -1223,5 +1270,147 @@ extension SourceListModel {
                 }
             return CloudSourceOrder(ids: Set(candidates.compactMap { matches.contains($0.1) ? $0.0 : nil }))
         }
+    }
+}
+
+extension SourceListModel {
+    /// Read a published manual list without driving ranking, settlement or cache lookups.
+    func shortlistBasis(meta: PlaybackMeta, owner: SourcePlaybackNotes.Viewer, filter: String?) -> SourceShortlist.Basis? {
+        let episode = meta.type == "series"
+        guard let core, let best, let profile = ProfileStore.shared.activeID, profile == quickFilterProfileID,
+              !context.isKids, !meta.libraryId.isEmpty, !meta.videoId.isEmpty, context.metaId == meta.libraryId,
+              context.streamId == (episode ? meta.videoId : nil),
+              let selected = core.metaDetails?.selected, selected.liveProvider == nil,
+              selected.metaPath.id == meta.libraryId, selected.metaPath.type == meta.type,
+              let capture = quickFilterCacheCapture, CredentialScopeRegistry.shared.isCurrent(capture),
+              let cache = debridCache?.confirmedCacheSnapshot, cache.capture == capture,
+              let inputs = sourceReasons?.shortlistInputs(for: owner), !preparingQuickFilters else { return nil }
+        let details = core.metaDetails
+        let movie = details?.meta.flatMap { $0.id == meta.libraryId && $0.type == "movie" ? $0 : nil }
+        if let request = selected.streamPath {
+            guard request.type == meta.type, !request.id.isEmpty,
+                  request.id == meta.videoId || (!episode && request.id == movie?.behaviorHints?.defaultVideoId) else { return nil }
+        } else {
+            guard !episode, movie != nil else { return nil }
+        }
+        let library = details?.libraryItem
+        let exact = library?.id == meta.libraryId && library?.type == meta.type &&
+            (library?.state.videoId == meta.videoId || (!episode && library?.state.videoId == nil))
+        let seconds = SourceShortlist.duration(milliseconds: library?.state.duration, movieRuntime: movie?.runtime,
+                                                episode: episode, exactVideo: exact)
+        var basis = SourceShortlist.Basis(best: best, bestGroup: inputs.group, duration: seconds,
+                                          audio: inputs.preferences.audioLanguages)
+        if episode {
+            guard let season = meta.season, season >= 0, let number = meta.episode, number > 0 else { return nil }
+            basis.episode = (season, number)
+        } else {
+            guard meta.type == "movie", meta.videoId == meta.libraryId, meta.season == nil, meta.episode == nil else { return nil }
+        }
+        if let previous = context.continuity, let height = StreamRanking.knownResolution(previous) {
+            basis.minimumHeight = height == 4000 ? 2160 : height
+        }
+        basis.explicitAudio = sessionAudioLanguages?.isEmpty == false
+        basis.manualOnly = inputs.manualOnly
+        basis.filter = filter
+        basis.target = context.titleMatch
+        basis.titleThreshold = context.titleMatchThreshold
+        basis.releases = inputs.preferences.releases
+        if DebridKeys.shared.isConfigured(.torBox) { basis.cachedUsenet = cache.usenetURLs }
+        let slots = InstalledDebridAccess.shared.unrestrictedWatchSlots
+        let refused = inputs.preferences.indexerRefused
+        basis.blocked = { row in
+            refused(row) || row.installedServiceID.map { slots[$0] == nil } == true
+        }
+        for group in quickFilterGroups {
+            if ProviderHealth.penaltyActive(addonName: group.group.addon) { basis.manualOnly.insert(group.id) }
+            guard group.id.hasPrefix("mediaserver:"), !basis.manualOnly.contains(group.id) else { continue }
+            for row in group.rows {
+                guard let id = row.stream.mediaServerSelectionID,
+                      let hit = mediaServers?.originalHit(row.stream, for: context.mediaServerTarget),
+                      hit.multipart == nil, hit.type == (episode ? "episode" : "movie"),
+                      let height = hit.resolution else { continue }
+                basis.servers[id] = .init(height: height, bytes: hit.sizeBytes,
+                                          seconds: hit.durationMS.map { Double($0) / 1000 }, tracks: hit.embeddedTracks)
+            }
+        }
+        return basis
+    }
+
+    /// The shortcut is an explicit source tap, never a deferred Watch. Reject a stale
+    /// occurrence even when another installation reports identical display text.
+    func acceptShortlist(_ offer: SourceShortlist.Offer, publication: ObjectIdentifier,
+                         meta: PlaybackMeta, owner: SourcePlaybackNotes.Viewer, filter: String?) -> (CoreStream, URL, SourceOrigin)? {
+        let pin = SourcePinStore.shared.effectivePin(.init(metaId: meta.libraryId, isSeries: meta.type == "series"))
+        guard !Task.isCancelled, let sourceReasons, ObjectIdentifier(sourceReasons) == publication,
+              pendingSignature == nil, let signature = publishedSignature,
+              signature == currentPlaybackSignature(context: livePlaybackContext(pin: pin)),
+              let basis = shortlistBasis(meta: meta, owner: owner, filter: filter),
+              let row = SourceShortlist.current(offer, in: quickFilterGroups),
+              !basis.manualOnly.contains(row.groupID), filter == nil || row.groupID == filter,
+              !basis.blocked(row.stream), row.stream.infoHash == nil, !row.stream.isTorrent,
+              let url = row.stream.playableURL(isEpisode: meta.type == "series"),
+              let origin = SourceOrigin.current(for: row.stream, clicked: .init(id: row.groupID, addon: row.addon), groups: groups),
+              SourcePlaybackNotes.shared.status(viewer: owner, meta: meta, group: row.groupID, stream: row.stream)?.failure == nil,
+              basis.audio == TrackPreferences.$audioLanguagesOverride.withValue(sessionAudioLanguages, operation: {
+                  TrackPreferences.current.audioLanguages
+              }) else { return nil }
+        if let base = origin.engineBase, ProfileStore.shared.isAddonDisabledForActive(base: base) { return nil }
+        if let id = row.stream.installedServiceID {
+            guard let live = InstalledDebridAccess.shared.selection(id), let base = origin.engineBase,
+                  let profile = quickFilterProfileID, let capture = quickFilterCacheCapture,
+                  live.slot == InstalledDebridAccess.slot(namespace: capture.scope.storageNamespace, profile: profile,
+                                                         transport: base) else { return nil }
+        }
+        if let id = row.stream.mediaServerSelectionID, basis.servers[id] == nil { return nil }
+        if row.stream.isUsenet {
+            guard row.stream.usenetURLs.contains(where: basis.cachedUsenet.contains),
+                  InstalledDebridAccess.shared.permits(row.stream.installedServiceID, .torBox),
+                  StreamRanking.releaseVerdict(row.stream) != .dead else { return nil }
+        }
+        return (row.stream, url, origin)
+    }
+}
+
+extension SourceListModel {
+    /// Only the secondary, manual list inside a direct provider changes. Keep all
+    /// ranked rows, score receipts and selection identities intact. Reuse this
+    /// projection until a filter, cache, rank or explicit order change invalidates it.
+    func applyingIndexerOrder(to groups: [SourceQuickFilterPolicy.Group]) -> [SourceQuickFilterPolicy.Group] {
+        guard nzbOrder != .original, !groups.isEmpty, !context.isKids, !quickFilterSession.manualBest,
+              quickFilterProfileID == ProfileStore.shared.activeID,
+              let capture = quickFilterCacheCapture, CredentialScopeRegistry.shared.isCurrent(capture),
+              let scope = core?.indexerRefusalScope(for: context.metaId) else { return groups }
+        if let orderedIndexerRows { return orderedIndexerRows }
+        guard let cache = debridCache?.confirmedCacheSnapshot, cache.capture == capture else { return groups }
+        let releases = UsenetReleaseMemory.shared.snapshot()
+        let refusals = UsenetIndexerRefusals.shared.snapshot(for: scope)
+        let result = groups.map { group in
+            guard group.id.hasPrefix("nzbindexer:"), group.addonRows.count > 1,
+                  group.addonRows.allSatisfy({ $0.stream.indexerEvidence?.scope == scope }) else { return group }
+            var display = group
+            display.addonRows = nzbOrder.sorted(group.addonRows) { row in
+                let stream = row.stream
+                let bytes = stream.indexerEvidence?.bytes
+                if nzbOrder == .largest || nzbOrder == .smallest {
+                    return .init(bytes: bytes, cached: false, status: .unknown)
+                }
+                let status: NZBDisplayOrder.Fact.Status
+                if refusals.penalizes(stream) {
+                    status = .failed
+                } else {
+                    switch StreamRanking.releaseVerdict(stream, in: releases) {
+                    case .dead?: status = .failed
+                    case .played?: status = releases.releaseOutcomes ? .played : .opened
+                    case .opened?: status = .opened
+                    case nil: status = .unknown
+                    }
+                }
+                return .init(bytes: bytes, cached: stream.usenetURLs.contains(where: cache.usenetURLs.contains),
+                             status: status)
+            }
+            return display
+        }
+        orderedIndexerRows = result
+        return result
     }
 }

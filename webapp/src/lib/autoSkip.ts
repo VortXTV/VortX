@@ -60,9 +60,18 @@ function segmentKey(segment: SkipSegment): string {
   return `${segment.kind}:${Math.round(segment.start * 1000)}:${Math.round(segment.end * 1000)}`;
 }
 
+/** The same two-second tolerance applies to confirmation and to a replacement file's clock. */
+export function matchingSkipEdges(segment: Pick<SkipSegment, "start" | "end">, start: number, end: number) {
+  return Math.abs(Math.round(segment.start * 1000) - Math.round(start * 1000)) <= 2000 &&
+    Math.abs(Math.round(segment.end * 1000) - Math.round(end * 1000)) <= 2000;
+}
+
 export function isAutoSkipSuppressed(state: AutoSkipState, segment: SkipSegment): boolean {
-  const key = segmentKey(segment);
-  return state.cancelled.includes(key) || state.completed.includes(key);
+  const same = (key: string) => {
+    const [kind, start, end] = key.split(":");
+    return segment.kind === kind && matchingSkipEdges(segment, Number(start) / 1000, Number(end) / 1000);
+  };
+  return state.cancelled.some(same) || state.completed.some(same);
 }
 
 export function effectiveAutoSkipDelay(segment: SkipSegment | null, configured: number, kinds?: AutoSkipKinds): number {
@@ -89,7 +98,7 @@ export function advanceAutoSkip(state: AutoSkipState, sample: AutoSkipSample): {
     else if (sample.playbackActive && delta > 0 && delay > 0) accrued = Math.min(delay, accrued + delta);
   }
   const next: AutoSkipState = { ...bound, activeSegment: key, accruedSeconds: accrued, lastPosition: sample.position };
-  if (delay <= 0 || next.cancelled.includes(key) || next.completed.includes(key)) return { state: next, decision: idle };
+  if (delay <= 0 || isAutoSkipSuppressed(next, sample.segment)) return { state: next, decision: idle };
   if (accrued >= delay) {
     const target = clampedEnd(sample.segment, sample.duration);
     return { state: { ...next, completed: [...next.completed, key] }, decision: { kind: "skip", targetSeconds: target } };

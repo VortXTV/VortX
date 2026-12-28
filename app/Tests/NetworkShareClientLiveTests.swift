@@ -17,6 +17,23 @@ enum NetworkShareClientLiveTests {
         let dav = NetworkSharePolicy.rootURL("127.0.0.1:\(port)/dav")!
         let web = NetworkSharePolicy.rootURL("127.0.0.1:\(port)/web")!
 
+        let folder = URL(string: "https://library.invalid/tracks/")!
+        let share = NetworkShare(id: UUID(), name: "Test", kind: .http, url: folder.absoluteString,
+                                 username: "", addedAt: Date())
+        let entry = NetworkShareEntry(name: "Test.m4a", url: folder.appendingPathComponent("Test.m4a"),
+                                      isFolder: false, size: 16)
+        let listing = NetworkShareDirectory([entry], location: folder)
+        if let item = listing.musicFiles(in: folder, share: share, maxBytes: 16).first {
+            do {
+                _ = try await NetworkShareClient.readMusic(item, login: good, maxBytes: 16, permitted: { false })
+                check("a revoked music selection never starts a request", false)
+            } catch { check("a revoked music selection never starts a request", error is CancellationError) }
+            do {
+                _ = try await NetworkShareClient.readMusic(item, login: good, maxBytes: 0, permitted: { false })
+                check("a bad music byte limit cannot open a file", false)
+            } catch { check("a bad music byte limit cannot open a file", error as? NetworkShareError == .invalidAddress) }
+        } else { check("fixture contains a selectable track", false) }
+
         let davKind = try? await NetworkShareClient.detect(root: dav, login: good)
         check("a WebDAV share is detected", davKind == .webdav)
         let webKind = try? await NetworkShareClient.detect(root: web, login: good)

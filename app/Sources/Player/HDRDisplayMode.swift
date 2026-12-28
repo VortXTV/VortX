@@ -229,6 +229,13 @@ enum HDRDisplayMode {
     @MainActor
     private static weak var nativeCriteriaSource: AVDisplayCriteria?
 
+    /// Cover a switch already in progress when the criteria setter returns. A synchronous
+    /// mode-start notification can precede the timer that bounds an absent notification.
+    @MainActor
+    static var nativeDisplaySwitchSettled: Bool {
+        isSwitchSettled && nativeCriteriaManager?.isDisplayModeSwitchInProgress != true
+    }
+
     /// Apply the exact criteria Apple derived from the native asset. Custom AVPlayer hosts are expected to
     /// load `AVAsset.preferredDisplayCriteria` and assign that object before attaching the item; constructing a
     /// replacement from guessed rate/range metadata defeats the API. Reapply only when the window's display

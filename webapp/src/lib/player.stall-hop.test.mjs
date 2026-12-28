@@ -19,7 +19,7 @@ const mocks = {
     }`,
   "./dom": "export const el = () => globalThis.__playerStallHop.host;",
   "./store": "export const cwPosition = () => 0; export const recordProgress = () => {}; export const captureProgressAdmission = () => () => true;",
-  "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'off', subtitleLang: '' });",
+  "./settings": "export const onBrowserPermissionsChange = () => () => {}; export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'off', subtitleLang: '' });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
@@ -36,7 +36,10 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|streamSubtitles|addon|liveGuide|nativeProfileEvents|watchHistoryDevice|skip|store|profiles|settings|themeFile)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|liveLocks|trackPreferences|subtitleLanguageFilter|preparedEpisodeVideo|usenetReleaseMemory|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|streamSubtitles|addon|detailCredits|castMatches|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|filmOrder|series|libraryTime|skip|store|profiles|settings|themeFile)\.ts$/.test(context.parentURL ?? "")) {
+    return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  }
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(seasonSubtitles|seasonSubtitleStore|series|viewerLocal|titleSkip)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   return next(specifier, context);
@@ -654,6 +657,63 @@ test("retry off still lets a viewer review and confirm a lower resolution after 
   assert.deepEqual(run.played, [63]);
 }));
 
+for (const kind of ["network", "media", "alternating", "disabled", "no frame"]) {
+  test("fatal HLS bursts have a single bounded recovery path for " + kind, withClock(async () => {
+    let choices = 0;
+    const outcomes = [], attempts = [], url = "https://media.test/episode.m3u8";
+    await player.play(url, "Episode", {
+      onSourceOutcome: (address, result) => outcomes.push([address, result]),
+      fallbacks: [url, CHAIN[1]], sourceFacts: facts([[url, 1080], [CHAIN[1], 720]]),
+      badSourceAutoRetry: () => kind !== "disabled",
+      continuity: { minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true,
+        language: "en", measured() {}, audioChanged() {}, choose() { choices++; } },
+    });
+    const first = current(), hls = state.hls.at(-1);
+    Object.assign(first, { currentTime: 30, videoWidth: 1920, videoHeight: 1080 });
+    if (kind !== "no frame") first.dispatchEvent(new Event("playing"));
+    hls.startLoad = () => attempts.push("network");
+    hls.recoverMediaError = () => attempts.push("media");
+    const emit = hls.handlers.get("error");
+    for (let i = 0; i < 24; i++) {
+      const type = kind === "media" || (kind === "alternating" && i % 2) ? "media" : "network";
+      emit("error", { fatal: false, type });
+      emit("error", { fatal: true, type });
+      if (kind !== "no frame") first.dispatchEvent(new Event("playing"));
+    }
+    if (kind === "no frame") assert.deepEqual(outcomes, [[url, { kind: "failed", code: 2, hls: true }]]);
+    else assert.deepEqual(outcomes.map(([address, result]) => [address, result.kind]), [[url, "played"]]);
+    assert.deepEqual(attempts, kind === "disabled" || kind === "no frame" ? [] :
+      kind === "alternating" ? ["network", "media"] : [kind, kind]);
+    assert.equal(current(), first, "the lower file stays manual");
+    assert.equal(choices, 1);
+    state.controls.at(-1).ctx.onTryNextSource();
+    assert.equal(choices, 2, "the viewer can still ask for Sources");
+  }));
+}
+
+test("exhausted HLS recovery keeps the measured floor, position and source ownership", withClock(async () => {
+  const url = "https://media.test/episode.m3u8";
+  const chain = [url, CHAIN[1], CHAIN[2]];
+  await player.play(url, "Episode", {
+    fallbacks: chain, sourceFacts: facts([[url, 1080], [CHAIN[1], 720], [CHAIN[2], 1080]]),
+    continuity: { minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true,
+      language: "en", measured() {}, audioChanged() {}, choose() { assert.fail("a valid mirror is available"); } },
+  });
+  const first = current(), hls = state.hls.at(-1);
+  Object.assign(first, { currentTime: 42, videoWidth: 1920, videoHeight: 1080 });
+  first.dispatchEvent(new Event("playing"));
+  const emit = () => hls.handlers.get("error")("error", { fatal: true, type: "network" });
+  let attempts = 0;
+  hls.startLoad = () => { attempts++; };
+  emit(); emit(); emit();
+  assert.equal(current().src, CHAIN[2]);
+  current().dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(current().currentTime, 42);
+  emit();
+  assert.equal(attempts, 2);
+  assert.equal(current().src, CHAIN[2]);
+}));
+
 for (const type of ["network", "media", "other"]) {
   test("fatal HLS " + type + " offers manual choice without restarting when retry is off", withClock(async () => {
     let recoveries = 0, choices = 0;
@@ -706,4 +766,264 @@ test("a deliberate HLS start and a pending automatic HLS retry check different p
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(state.hls.length, count + 1);
   assert.equal(choices, 1);
+}));
+
+function trickle(seconds) {
+  for (let i = 1; i <= seconds; i++) {
+    if (i % 6 === 1) playFor(1);
+    else stallFor(1);
+  }
+}
+test("brief bursts of progress still take an eligible mirror once without lowering quality", withClock(async () => {
+  const run = await interrupted({ fallbacks: CHAIN });
+  const first = current();
+  trickle(48);
+  await settle();
+  assert.notEqual(current(), first);
+  assert.equal(current().src, CHAIN[2]);
+  const second = current();
+  Object.assign(second, { videoWidth: 1920, videoHeight: 1080 });
+  second.dispatchEvent(new Event("loadedmetadata"));
+  second.dispatchEvent(new Event("playing"));
+  playFor(60);
+  stallFor(40);
+  assert.equal(current(), second);
+  assert.equal(run.chosen, 1);
+  assert.equal(run.offered, 0);
+}));
+test("burst recovery leaves a manual pick or disabled retry playing", withClock(async () => {
+  for (const options of [{ viewerSelectedSource: true }, { badSourceAutoRetry: () => false }]) {
+    const run = await interrupted({ fallbacks: CHAIN, ...options });
+    const first = current();
+    trickle(80);
+    assert.equal(current(), first);
+    assert.equal(run.chosen, 0);
+    assert.deepEqual(run.played, []);
+    assert.equal(state.toasts.filter(message => message.includes("keeps buffering")).length, 1);
+    state.toasts = [];
+  }
+}));
+test("burst samples never span a pause, seek, hidden page, offline interval, stale owner or speed change", withClock(async () => {
+  for (const transition of ["paused", "seek", "hidden", "offline", "owner", "rate"]) {
+    const run = await interrupted({ fallbacks: CHAIN });
+    const first = current();
+    trickle(22);
+    if (transition === "seek") first.dispatchEvent(new Event("seeking"));
+    if (transition === "paused") first.paused = true;
+    if (transition === "hidden") document.hidden = true;
+    if (transition === "offline") navigator.onLine = false;
+    if (transition === "owner") run.live = false;
+    if (transition === "rate") first.playbackRate = 0.75;
+    stallFor(2);
+    document.hidden = false;
+    navigator.onLine = true;
+    first.paused = false;
+    trickle(22);
+    assert.equal(current(), first, transition);
+    assert.equal(run.chosen, 0, transition);
+  }
+}));
+
+test("a mirror stuck before metadata or during resume returns to choices once", withClock(async () => {
+  for (const seeking of [false, true]) {
+    const run = await interrupted({ fallbacks: CHAIN, viewerSelectedSource: false });
+    stallFor(30);
+    await settle();
+    const second = current();
+    assert.equal(second.src, CHAIN[2]);
+    second.duration = NaN;
+    if (seeking) {
+      second.seeking = true;
+      second.dispatchEvent(new Event("seeking"));
+    }
+    stallFor(44);
+    assert.equal(run.chosen, 0);
+    stallFor(60);
+    assert.equal(run.chosen, 1);
+    assert.equal(current(), second);
+  }
+}));
+
+function newsSession(next, overrides = {}) {
+  const choices = [];
+  const options = {
+    item: { id: "series", name: "Harbour", type: "series", resumeId: "series:1:2" },
+    fallbacks: [CHAIN[0]], sourceFacts: CHAIN_FACTS,
+    badSourceAutoRetry: () => true,
+    usenetRecovery: { current: () => true, next },
+    continuity: { minimumHeight: 1080, minimumFloor: 1080, current: () => true, automatic: () => true,
+      measured() {}, audioChanged() {}, choose(reason) { choices.push(reason); } },
+    ...overrides,
+  };
+  return { choices, options };
+}
+function expire(video = current()) {
+  video.error = { code: 4 };
+  video.dispatchEvent(new Event("error"));
+}
+function loadedNews(video, width = 1920, height = 1080) {
+  Object.assign(video, { videoWidth: width, videoHeight: height, readyState: 4 });
+  video.dispatchEvent(new Event("loadedmetadata"));
+  video.dispatchEvent(new Event("playing"));
+}
+
+test("Usenet can fail before metadata twice and keep the original episode link time and picture", withClock(async () => {
+  const floors = [], urls = [CHAIN[2], CHAIN[3]];
+  const { choices, options } = newsSession(async floor => { floors.push(floor); return urls.shift() ?? null; }, { startSeconds: 136.5 });
+  await player.play(CHAIN[0], "Harbour", options);
+  const token = player.currentPlayToken();
+  const first = current();
+  first.duration = NaN;
+  expire(first); expire(first); await settle();
+  assert.equal(current().src, CHAIN[2]);
+  expire(first); expire(); await settle();
+  assert.equal(current().src, CHAIN[3]);
+  loadedNews(current(), 3840, 2160);
+  assert.equal(current().currentTime, 136.5);
+  assert.equal(player.currentPlayToken(), token);
+  assert.deepEqual(floors, [1080, 1080]);
+  assert.deepEqual(choices, []);
+}));
+
+test("a long pause never opens a Usenet link and a real resume failure keeps the last position", withClock(async () => {
+  let calls = 0;
+  const { choices, options } = newsSession(async floor => { assert.equal(floor, 2160); calls++; return CHAIN[3]; });
+  await player.play(CHAIN[0], "Harbour", options);
+  const paused = current();
+  loadedNews(paused, 3840, 2160);
+  paused.currentTime = 3594.75;
+  paused.pause(); paused.dispatchEvent(new Event("pause"));
+  mock.timers.tick(45 * 60_000);
+  paused.currentTime = 0;
+  expire(paused); await settle();
+  assert.equal(calls, 0);
+  assert.deepEqual(choices, []);
+  assert.equal(state.controls.at(-1).ctx.onResumeFailedSource(), true);
+  await settle();
+  assert.equal(calls, 1);
+  assert.equal(current().src, CHAIN[3]);
+  loadedNews(current(), 3840, 2160);
+  assert.equal(current().currentTime, 3594.75);
+  assert.deepEqual(choices, []);
+}));
+
+test("a delayed Usenet lookup is single-flight, abortable, and retired by a new play or owner", withClock(async () => {
+  for (const change of ["close", "replace", "owner", "disable", "recover"]) {
+    let resolve, calls = 0, live = true, enabled = true, signal;
+    const { options } = newsSession((_, abort) => {
+      calls++; signal = abort;
+      return new Promise(done => { resolve = done; });
+    }, { badSourceAutoRetry: () => enabled });
+    options.continuity.current = () => live;
+    await player.play(CHAIN[0], "Harbour", options);
+    const old = current();
+    loadedNews(old);
+    if (change === "recover") { playFor(50); stallFor(45); }
+    else { expire(old); expire(old); }
+    assert.equal(calls, 1, change);
+    if (change === "close") player.close();
+    if (change === "replace") await player.play(CHAIN[1], "A different episode");
+    if (change === "owner") live = false;
+    if (change === "disable") enabled = false;
+    if (change === "recover") { old.currentTime++; old.readyState = 4; old.dispatchEvent(new Event("playing")); }
+    resolve(CHAIN[3]); await settle();
+    assert.equal(current().src, change === "replace" ? CHAIN[1] : CHAIN[0], change);
+    if (["close", "replace"].includes(change)) assert.equal(signal.aborted, true);
+    player.close();
+  }
+}));
+
+test("Usenet opt-out, cancellation and lower decoded pictures never continue automatically", withClock(async () => {
+  for (const change of ["disable", "cancel", "lower", "short"]) {
+    let calls = 0;
+    const { choices, options } = newsSession(async () => { calls++; return CHAIN[3]; }, { badSourceAutoRetry: () => change !== "disable" });
+    await player.play(CHAIN[0], "Harbour", options);
+    loadedNews(current());
+    current().currentTime = 345;
+    if (change === "cancel") {
+      current().error = { code: 1 };
+      current().dispatchEvent(new Event("error"));
+    } else expire();
+    await settle();
+    if (change === "lower" || change === "short") {
+      assert.equal(current().src, CHAIN[3]);
+      if (change === "short") current().duration = 300;
+      loadedNews(current(), 1280, 720);
+      assert.equal(choices.length, 1, change);
+    } else assert.equal(calls, 0, change);
+    player.close();
+  }
+}));
+
+test("a paused Usenet element resetting to zero cannot discard the last deliberate position", withClock(async () => {
+  const { options } = newsSession(async () => CHAIN[2]);
+  await player.play(CHAIN[0], "Harbour", options);
+  const first = current();
+  loadedNews(first);
+  first.currentTime = 3421;
+  first.pause(); first.dispatchEvent(new Event("pause"));
+  first.currentTime = 0;
+  first.readyState = 0;
+  first.dispatchEvent(new Event("timeupdate"));
+  first.dispatchEvent(new Event("play"));
+  expire(first); await settle();
+  loadedNews(current());
+  assert.equal(current().currentTime, 3421);
+}));
+
+test("a Usenet resume stuck in the closing seconds recovers only after sustained buffering", withClock(async () => {
+  let calls = 0;
+  const { options } = newsSession(async () => { calls++; return CHAIN[2]; });
+  await player.play(CHAIN[0], "Harbour", options);
+  const first = current();
+  loadedNews(first);
+  first.currentTime = 3594;
+  first.pause(); first.dispatchEvent(new Event("pause"));
+  mock.timers.tick(45 * 60_000);
+  await first.play(); first.dispatchEvent(new Event("play"));
+  stallFor(29); await settle();
+  assert.equal(calls, 0, "no lookup is due just because the source was paused");
+  stallFor(1); await settle();
+  assert.equal(calls, 1);
+  assert.equal(current().src, CHAIN[2]);
+  loadedNews(current());
+  assert.equal(current().currentTime, 3594);
+}));
+
+test("a healthy Usenet resume restores the ordinary end hold as soon as playback advances", withClock(async () => {
+  let calls = 0;
+  const { options } = newsSession(async () => { calls++; return CHAIN[2]; });
+  await player.play(CHAIN[0], "Harbour", options);
+  const first = current();
+  loadedNews(first);
+  first.currentTime = 3594;
+  first.pause(); first.dispatchEvent(new Event("pause"));
+  mock.timers.tick(45 * 60_000);
+  await first.play(); first.dispatchEvent(new Event("play"));
+  first.currentTime++;
+  first.dispatchEvent(new Event("timeupdate"));
+  stallFor(60); await settle();
+  assert.equal(calls, 0);
+  assert.equal(current(), first);
+}));
+
+test("a failed Usenet resume seek passes the requested offset through to the next file", withClock(async () => {
+  for (const failure of ["error", "stall"]) {
+    const urls = [CHAIN[2], CHAIN[3]];
+    const { options } = newsSession(async () => urls.shift(), { startSeconds: 1200.25 });
+    await player.play(CHAIN[0], "Harbour", options);
+    expire(); await settle();
+    const second = current();
+    second.seeking = true;
+    second.dispatchEvent(new Event("loadedmetadata"));
+    second.dispatchEvent(new Event("seeking"));
+    second.currentTime = 19;
+    if (failure === "error") expire(second);
+    else stallFor(45);
+    await settle();
+    assert.equal(current().src, CHAIN[3], failure);
+    loadedNews(current(), 3840, 2160);
+    assert.equal(current().currentTime, 1200.25, failure);
+    player.close();
+  }
 }));

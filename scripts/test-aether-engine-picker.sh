@@ -32,6 +32,7 @@ values={'macUncommitted':declaration(mac,'    private var hasUncommittedIssuedMe
         'macAvailability':declaration(mac,'    private var canUseAetherEngine:'),
         'macReady':declaration(mac,'    private var aetherEngineSwitchReady:'), 'macRows':macrows,
         'macAdmission':admission(mac,'    private func switchPlayerEngine(\n'), 'macLatches':latches(mac),
+        'tvAVRoute':declaration(tv,'    private var useAVPlayerEngine:'),
         'tvAvailability':declaration(tv,'    private var canUseAetherEngine:'),
         'tvReady':declaration(tv,'    private var aetherEngineSwitchReady:'),
         'tvRows':declaration(tv,'    private func engineRows()'),

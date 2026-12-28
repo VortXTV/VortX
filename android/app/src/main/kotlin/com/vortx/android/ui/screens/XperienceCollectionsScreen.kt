@@ -371,6 +371,11 @@ private fun XperiencePasteDialog(tv: Boolean, onDismiss: () -> Unit, onSubmit: (
 private fun XperiencePreview(viewModel: XperienceCollectionsViewModel, original: Preview, tv: Boolean, enabled: Boolean, modifier: Modifier,
     onReplaceFile: () -> Unit, onReplacePaste: () -> Unit) {
     // Binding refresh keeps the same document/handle. A newly imported replacement gets its own draft.
+    val genres = remember(original.document) {
+        original.document.collections.flatMap { it.folders }.flatMap { it.sources }.associate {
+            it.semanticDigest to it.genre?.takeIf(com.vortx.android.home.HomeCatalogueSource::validGenre)
+        }
+    }
     var labelDraft by rememberSaveable(original.document, original.replacing) { mutableStateOf(original.label) }
     LazyColumn(modifier.focusRestorer().focusGroup(), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 16.dp)) {
         item {
@@ -387,6 +392,7 @@ private fun XperiencePreview(viewModel: XperienceCollectionsViewModel, original:
         items(original.bindings, key = { it.key }) { row ->
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(R.string.xperience_source_number, row.ordinal), style = VortXTheme.type.body)
+                genres[row.key]?.let { XperienceMessage(stringResource(R.string.home_layout_genre_value, it)) }
                 XperienceMessage(sourceLabel(row.status))
                 XperienceAction(stringResource(R.string.xperience_leave_unavailable), tv, enabled) { viewModel.chooseBinding(original, row.key, null) }
                 var choosing by remember(original, row.key) { mutableStateOf(false) }
@@ -422,6 +428,7 @@ private fun XperiencePreview(viewModel: XperienceCollectionsViewModel, original:
 private fun XperienceBrowser(viewModel: XperienceCollectionsViewModel, original: Browser, tv: Boolean, onItem: (MetaItem) -> Unit,
     modifier: Modifier, fallbackFocus: FocusRequester) {
     // IDs select only original document nodes; source indices remain original folder indices.
+    val layout = com.vortx.android.ui.components.rememberHomeLayout()
     val collection = original.document.collections.firstOrNull { it.id == original.collectionId }
     val folder = collection?.folders?.firstOrNull { it.id == original.folderId }
     val listState = rememberLazyListState()
@@ -441,9 +448,28 @@ private fun XperienceBrowser(viewModel: XperienceCollectionsViewModel, original:
         verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 16.dp)) {
         item { Text(original.label, style = VortXTheme.type.sectionTitle, maxLines = 2, overflow = TextOverflow.Ellipsis) }
         when (original.page) {
-            XperienceCollectionsViewModel.Page.COLLECTIONS -> items(original.document.collections.sortedByDescending { it.pinToTop }, key = { it.id }) { entry ->
-                XperienceAction(entry.title, tv, detail = stringResource(if (entry.pinToTop) R.string.xperience_pinned else R.string.xperience_collection)) {
-                    viewModel.openCollection(original, entry.id)
+            XperienceCollectionsViewModel.Page.COLLECTIONS -> {
+                if (layout != null) item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        XperienceAction(stringResource(R.string.home_layout_apply), tv, enabled = !original.loading,
+                            detail = stringResource(R.string.home_layout_apply_detail)) {
+                            viewModel.applyHomeLayout(original, layout)
+                        }
+                        if (original.loading) CircularProgressIndicator()
+                        original.layoutResult?.let { result ->
+                            XperienceMessage(when {
+                                result.full -> stringResource(R.string.home_layout_limit)
+                                result.added == 0 -> stringResource(R.string.home_layout_unmatched, result.skipped)
+                                else -> stringResource(R.string.home_layout_imported, result.added, result.skipped)
+                            })
+                        }
+                    }
+                }
+                items(original.document.collections.sortedByDescending { it.pinToTop }, key = { it.id }) { entry ->
+                    XperienceAction(entry.title, tv, enabled = !original.loading,
+                        detail = stringResource(if (entry.pinToTop) R.string.xperience_pinned else R.string.xperience_collection)) {
+                        viewModel.openCollection(original, entry.id)
+                    }
                 }
             }
             XperienceCollectionsViewModel.Page.FOLDERS -> {
@@ -472,8 +498,10 @@ private fun XperienceBrowser(viewModel: XperienceCollectionsViewModel, original:
             }
             XperienceCollectionsViewModel.Page.SOURCES -> {
                 if (folder?.sources.isNullOrEmpty()) item { XperienceMessage(stringResource(R.string.xperience_empty_sources)) }
-                itemsIndexed(folder?.sources.orEmpty()) { index, _ ->
-                    XperienceAction(stringResource(R.string.xperience_source_number, index + 1), tv) { viewModel.openSource(original, index) }
+                itemsIndexed(folder?.sources.orEmpty()) { index, source ->
+                    val genre = source.genre?.takeIf(com.vortx.android.home.HomeCatalogueSource::validGenre)
+                    XperienceAction(stringResource(R.string.xperience_source_number, index + 1), tv,
+                        detail = genre?.let { stringResource(R.string.home_layout_genre_value, it) }) { viewModel.openSource(original, index) }
                 }
             }
             XperienceCollectionsViewModel.Page.CATALOG -> {
@@ -518,7 +546,7 @@ private fun XperienceFolder(viewModel: XperienceCollectionsViewModel, original: 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 internal fun XperienceAction(label: String, tv: Boolean, enabled: Boolean = true, detail: String? = null, modifier: Modifier = Modifier,
-    onFocus: (Boolean) -> Unit = {}, onClick: () -> Unit) {
+    onFocus: (Boolean) -> Unit = {}, leading: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     if (tv) androidx.tv.material3.Surface(onClick = onClick, enabled = enabled, modifier = modifier.onFocusChanged { focused = it.hasFocus; onFocus(it.hasFocus) },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
@@ -526,13 +554,17 @@ internal fun XperienceAction(label: String, tv: Boolean, enabled: Boolean = true
             focusedContainerColor = VortXTheme.colors.control, focusedContentColor = VortXTheme.colors.textPrimary, disabledContainerColor = VortXTheme.colors.control),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(2.dp, VortXTheme.colors.accentBright), shape = VortXShapes.control))) {
-        Column(Modifier.padding(16.dp)) {
-            Text(label, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.accentBright else VortXTheme.colors.textPrimary,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            detail?.let { Text(it, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.accentBright else VortXTheme.colors.textSecondary,
-                maxLines = 2, overflow = TextOverflow.Ellipsis) }
+        Row(Modifier.padding(16.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            leading?.invoke()
+            Column {
+                Text(label, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.accentBright else VortXTheme.colors.textPrimary,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                detail?.let { Text(it, style = VortXTheme.type.body, color = if (focused) VortXTheme.colors.accentBright else VortXTheme.colors.textSecondary,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            }
         }
     } else GlassButton(onClick = onClick, enabled = enabled, modifier = modifier, shape = VortXShapes.control) {
+        leading?.invoke()
         Column { Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis); detail?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis) } }
     }
 }

@@ -198,6 +198,8 @@ struct TrackPreferences: Equatable {
     var forcedPolicy: ForcedPolicy
     /// Track titles containing any of these (case-insensitive) are never auto-picked (e.g. "commentary").
     var rejectTerms: [String]
+    var hearing: TrackHearingPreference = .auto
+    var originalAudio = false
 
     enum ForcedPolicy: String, CaseIterable, Equatable {
         case off       // never auto-show subtitles once you have your audio language
@@ -353,7 +355,8 @@ enum SettingsChangeLog {
     private static let trackedPrefixes = ["stremiox", "vortx"]
 
     private static func isTracked(_ key: String) -> Bool {
-        trackedPrefixes.contains { key.hasPrefix($0) }
+        !key.hasPrefix(ProfileTrackOptions.prefix) && !key.hasPrefix("vortx.local.simpleView.v1.")
+            && trackedPrefixes.contains { key.hasPrefix($0) }
     }
 
     private static func snapshot() -> [String: String] {

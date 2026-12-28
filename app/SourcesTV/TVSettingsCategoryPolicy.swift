@@ -104,28 +104,40 @@ enum SettingsSearchSection: CaseIterable, Hashable {
         switch self {
         case .profiles: return ["profile", "avatar", "pin", "switch profile", "add profile"]
         case .account: return ["vortx account", "sync", "sign in", "integrations", "stremio", "trakt", "simkl",
+                               "service health", "connection", "tracker", "quota", "add-on status",
                                "import", "metadata", "tmdb", "mdblist", "fanart", "debrid", "real-debrid",
                                "poster artwork", "erdb", "ratings", "iptv", "live tv", "playlist",
                                "media server", "plex", "jellyfin", "emby", "api key",
                                "xperience", "nuvio", "collections.json", "import collections"]
         case .stremioMirror: return ["mirror", "two-way sync", "add-ons", "library", "continue watching"]
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
-                                "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
+                                "up next", "autoplay next episode", "show episode title", "show episode description",
+                                "show episode artwork", "show countdown", "compact up next",
+                                "filler", "recap", "filler and recap episodes",
+                                "hide filler on series pages", "skip filler during autoplay",
+                                "hide recaps on series pages", "skip recaps during autoplay",
+                                "device playback check", "recommendations", "format test", "undo", "hardware decoder",
+                                "customize player controls", "customise player controls", "player controls", "toolbar",
+                                "keyboard shortcuts", "short press", "long press", "key bindings", "remote", "siri remote",
+                                "more controls", "reorder controls", "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
+                                "skip intro button timing", "intro timing", "intro prompt", "intro offset", "intro delay",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews",
-                                "trickplay", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
+                                "save data", "network usage", "metered", "mobile", "trickplay", "autoplay trailers", "trailer sound", "which trailer", "teasers only",
                                 "trailer language", "default volume",
                                 "auto-add watched", "play in", "external player", "still watching", "idle"]
         case .downloads: return ["downloads", "auto-delete", "delete watched", "offline", "storage", "reclaim space"]
-        case .notifications: return ["new episode alerts", "episode", "notification"]
-        case .streams: return ["quality preset", "smart source selection", "add-on ranking", "source type",
+        case .notifications: return ["new episode alerts", "episode", "notification", "reminder", "quiet hours", "daily limit"]
+        case .streams: return ["look up sources on focus", "quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
-                               "compact source rows", "remember filters", "pinned sources", "resolution"]
+                               "compact source rows", "show source explanations", "remember filters", "pinned sources", "resolution"]
         case .community: return ["contribute", "anonymized data", "singularity", "privacy"]
         case .server: return ["server", "configure server", "restart", "embedded", "node",
                               "external engine", "use a mac", "mac as engine", "engine host",
                               "seek anywhere", "pair a mac"]
         case .tabBar: return ["tab", "discover tab", "live tv tab", "library tab", "search tab"]
-        case .appearance: return ["watch party", "party chat", "invitations", "accent", "background", "oled", "app language", "language",
+        case .appearance: return ["simple view and layout", "simple mode", "typeface", "interface font",
+                                  "comfortable sizing", "background gradient", "extra tv edge space",
+                                  "watch party", "party chat", "invitations", "accent", "background", "oled", "app language", "language",
                                   "cinematic catalog cards", "hide poster labels", "poster style",
                                   "collections on home", "collections on discover", "refresh collections",
                                   "streaming services", "discover & region", "budget & box office", "spoiler",
@@ -141,7 +153,8 @@ enum SettingsSearchSection: CaseIterable, Hashable {
         case .subtitle: return ["font", "size", "fine size", "color", "background", "subtitle style"]
         case .advanced: return ["mpv", "custom options", "diagnostic logging", "diagnostic log", "export log"]
         case .backup: return ["backup", "restore", "export library", "import library"]
-        case .about: return ["version", "player", "what's new", "update", "libmpv", "mpvkit"]
+        case .about: return ["version", "player", "what's new", "update notices", "stable only", "include betas",
+                             "review update", "release notes", "libmpv", "mpvkit", "watch stats", "history calendar", "watch history", "viewing history"]
         }
     }
 }

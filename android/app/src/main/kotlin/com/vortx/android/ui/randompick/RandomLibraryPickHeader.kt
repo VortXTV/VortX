@@ -1,9 +1,14 @@
 package com.vortx.android.ui.randompick
 
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.R
+import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.tv.TvDimens
 
 /** Thin shared caller: touch and TV get identical filtering, preview and explicit-action semantics. */
 @Composable
@@ -14,7 +19,17 @@ internal fun RandomLibraryPickHeader(
     onPlay: () -> Unit,
     modifier: Modifier = Modifier,
     tv: Boolean = false,
+    finishActive: Boolean = false,
 ) {
+    if (finishActive) {
+        Text(
+            text = stringResource(R.string.finish_random_paused),
+            style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
+            modifier = modifier.padding(horizontal = if (tv) TvDimens.edge else VortXTheme.spacing.edge)
+                .testTag("finish-random-paused"),
+        )
+        return
+    }
     val filters = RandomLibraryFilter.entries
     val labels = listOf(
         stringResource(R.string.random_library_filter_all),

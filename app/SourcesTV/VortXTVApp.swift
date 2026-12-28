@@ -103,6 +103,7 @@ struct VortXTVApp: App {
         // Boot the native stremio-core engine (hydrates library/profile from storage, starts the
         // event loop). The schema-version log is an end-to-end smoke check of the Rust⇄Swift FFI.
         CoreBridge.shared.start()
+        Task { @MainActor in ServiceHealthSession.shared.start() }
         NSLog("%@", "[StremioX] stremio-core schema version = \(CoreBridge.shared.schemaVersion)")
     }
 
@@ -139,11 +140,14 @@ struct VortXTVApp: App {
                 case .background: TerminationReceipt.note(phase: TerminationReceiptPolicy.phaseBackground)
                 @unknown default: break
                 }
-                #if !VORTX_NO_EMBEDDED_SERVER
-                // The in-process server starts before the shell, so handle suspension here as well.
-                if phase == .active { VortxNativeServer.startIfNeeded() }
-                if phase == .background { VortxNativeServer.stopOnBackground() }
-                #endif
+                if phase == .active {
+                    ApplePlaybackLifecycle.shared.foreground()
+                    #if !VORTX_NO_EMBEDDED_SERVER
+                    VortxNativeServer.startIfNeeded()
+                    #endif
+                    ApplePlaybackLifecycle.shared.resumeAfterStartup()
+                }
+                if phase == .background { ApplePlaybackLifecycle.shared.background() }
                 startShellIfReady(phase)
             }
         }
@@ -163,8 +167,11 @@ struct VortXTVApp: App {
                     TVPlayerView(url: SelftestSource.url, title: "Player Test, Oceans")
                 } else {
                     RootView()   // player OR shell, never both, the only reliable tvOS focus isolation
+                        .modifier(MovieWatchScope(playerActive: core.playerActive))
                 }
             }
+            .modifier(EpisodeReminderLifecycle())
+            .modifier(BrowseAppearanceRoot())
             .environmentObject(account)
             .environmentObject(core)
             .environmentObject(presenter)

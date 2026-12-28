@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="guide_edit">Edit guide</string>
+    <string name="guide_edit_save">Save guide</string>
+    <string name="guide_edit_reset">Reset guide</string>
+    <string name="guide_edit_scope">Changes and imported programme text stay with this profile on this device. Reset clears all guide edits and the imported guide when you save.</string>
+    <string name="guide_edit_group">Opening group</string>
+    <string name="guide_edit_all">All visible groups</string>
+    <string name="guide_edit_populated">Listings only</string>
+    <string name="guide_edit_filter_note">Show only stations with loaded programmes. Switch off Listings only in the guide to load more stations.</string>
+    <string name="guide_edit_empty">No loaded programmes match. Switch off Listings only or change the opening group in Edit guide.</string>
+    <string name="guide_edit_station">Choose a station</string>
+    <string name="guide_edit_language">Preferred XMLTV language</string>
+    <string name="guide_edit_language_note">Enter a language code such as en or fr-CA. Leave blank to use the first available translation.</string>
+    <string name="guide_edit_import">Import local XMLTV</string>
+    <string name="guide_edit_remove">Remove imported guide</string>
+    <string name="guide_edit_imported">%1$d stations · %2$d programmes. Choose a station to link its listings.</string>
+    <string name="guide_edit_file_note">Choose a UTF-8 XMLTV file up to 1 MiB with channel names and explicit start and stop offsets. Limit of 256 stations and 4,096 programmes. Replacing a file clears its links and time shift.</string>
+    <string name="guide_edit_bad_file">Could not read this guide. Choose a local XMLTV file with valid dates and no external declarations. The previous guide is unchanged.</string>
+    <string name="guide_edit_no_picker">No local file picker is available. Choose a station to use another visible station’s listings.</string>
+    <string name="guide_edit_find">Find by name</string>
+    <string name="guide_edit_item">Guide entry %1$d</string>
+    <string name="guide_edit_file_item">Imported XMLTV · %1$d</string>
+    <string name="guide_edit_original">Use original</string>
+    <string name="guide_edit_listing">Programme listings</string>
+    <string name="guide_edit_logo">Station logo</string>
+    <string name="guide_edit_unavailable">Listing unavailable</string>
+    <string name="guide_edit_source">Guide source</string>
+    <string name="guide_edit_channel">This station</string>
+    <string name="guide_edit_minutes">%1$s · %2$s min</string>
+    <string name="guide_edit_zero">Reset</string>
+    <string name="guide_edit_preview">Start time %1$s → %2$s</string>
+    <string name="guide_edit_example">Example %1$s → %2$s</string>
+    <string name="guide_edit_clock_note">Source shifts affect every station using that guide. Station shifts add to them. Both allow up to 12 hours earlier or later. Changes affect the guide only. Recordings, reminders and replay keep provider times.</string>
+    <string name="guide_edit_station_reset">Reset this station</string>
+    <string name="guide_edit_error">Guide settings could not be read or saved. Close the editor and try again.</string>
+    <string name="guide_edit_past">Past programmes</string>
+    <string name="guide_edit_passive">For reference only. Select the station name in the guide to open its live channel.</string>
+    <string name="guide_edit_open_live">Open Live TV to load visible stations and groups, then return here to link programmes.</string>
+    <string name="guide_edit_limited">Some guide edits exceed the limit of 32,768 displayed programmes. Choose fewer listings or a smaller file.</string>
+    <string name="guide_edit_overlapping">Other listings at this time · %1$d</string>
+    <string name="guide_edit_also">+%1$d · %2$s</string>
+    <string name="guide_edit_more">More listings</string>
+</resources>

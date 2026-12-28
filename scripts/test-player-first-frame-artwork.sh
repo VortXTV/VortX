@@ -62,8 +62,9 @@ for (const path of paths.slice(2, 4)) {
   // statement lives inside that gate. The cover and the input layer still follow it in the same stack.
   const transport = path.includes('SourcesTV')
     ? '.environment(\\.captionTransportHeight,\n                                 showInfo && !showOptions && !loadFailed ? captionTransportHeight : 0)'
-    : '.environment(\\.captionTransportHeight, controlsVisible && !isLocked ? bottomChromeHeight : 0)';
-  const mount = '\n            if downloadedPlayback == nil || downloadMountAdmitted {\n                playerSurface\n                    ' + transport + '\n            }\n';
+    : '.environment(\\.captionTransportHeight,\n                                 controlsVisible && !isLocked && playerBrowser?.mini == nil ? bottomChromeHeight : 0)';
+  const mini = `.modifier(MiniPlayerSurface(docked: playerBrowser?.mini != nil, remote: ${path.includes('SourcesTV')}))`;
+  const mount = '\n            if downloadedPlayback == nil || downloadMountAdmitted {\n                playerSurface\n                    ' + mini + '\n                    ' + transport + '\n            }\n';
   const surface = source.indexOf(mount);
   assert(surface >= 0 && source.indexOf(mount, surface + mount.length) < 0, `one download-admitted player surface mount in ${path}`);
   assert.equal((source.match(/^[ \t]*playerSurface[ \t]*$/gm) ?? []).length, 1, `player surface is mounted only behind its admission gate in ${path}`);

@@ -18,6 +18,7 @@ struct ContinueWatchingSettingsView: View {
         })) {
             ForEach(ContinueWatchingWindow.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
         }
+        CWDisplaySettings()
         Text("One primary rail for this profile. Service history is read-only and never replaces Local / VortX history. Last 90 days includes dated activity only; unknown dates appear after dated titles in item-count ranges. SIMKL up-next titles start without a resume offset.")
             .font(.caption).foregroundStyle(.secondary)
     }

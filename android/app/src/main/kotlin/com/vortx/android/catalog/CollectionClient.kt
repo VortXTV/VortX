@@ -3,6 +3,7 @@ package com.vortx.android.catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import java.time.LocalDate
+import org.json.JSONObject
 
 /// DET "Collection / franchise": the TMDB collection a MOVIE belongs to (`belongs_to_collection` on
 /// /movie/{id}) with every entry resolved to a card in RELEASE ORDER, the Android port of Apple
@@ -21,6 +22,7 @@ object CollectionClient {
         val parts: List<MetaItem>,
         val currentPartId: String? = null,
         val datedPartIds: Set<String> = emptySet(),
+        val postPlayOrigin: String? = null,
     ) {
         /** Release-order neighbors, never an assertion about narrative prequels or sequels. */
         fun releaseNeighbors(): Pair<MetaItem?, MetaItem?> {
@@ -28,6 +30,18 @@ object CollectionClient {
             val index = dated.indexOfFirst { it.id == currentPartId }
             return if (index < 0) null to null else dated.getOrNull(index - 1) to dated.getOrNull(index + 1)
         }
+    }
+
+    /** Detail can still show a partial collection. Giving it priority at EOF needs an unambiguous chain. */
+    internal fun postPlayOrigin(
+        imdb: String, movieId: Int, collectionId: Int, find: JSONObject, movie: JSONObject, payload: JSONObject,
+    ): String? {
+        val seed = find.optJSONArray("movie_results")?.takeIf { it.length() == 1 }?.optJSONObject(0) ?: return null
+        if (seed.opt("id") != movieId || movie.opt("id") != movieId || payload.opt("id") != collectionId ||
+            !seed.permitsRecommendation(MediaType.MOVIE) || !movie.permitsRecommendation(MediaType.MOVIE) ||
+            !movie.isNull("imdb_id") && movie.opt("imdb_id") != imdb) return null
+        val parts = payload.optJSONArray("parts") ?: return null
+        return imdb.takeIf { (0 until parts.length()).count { parts.optJSONObject(it)?.opt("id") == movieId } == 1 }
     }
 
     internal fun hasReleaseDate(date: String): Boolean =
@@ -55,6 +69,7 @@ object CollectionClient {
         val collected = ArrayList<Part>(parts.length())
         for (index in 0 until parts.length()) {
             val entry = parts.optJSONObject(index) ?: continue
+            if (!entry.permitsRecommendation(MediaType.MOVIE)) continue
             val tid = entry.optInt("id", 0).takeIf { it > 0 } ?: continue
             val title = (entry.optStringOrNull("title") ?: entry.optStringOrNull("name")) ?: continue
             val cid = "tmdb:$tid"
@@ -69,7 +84,9 @@ object CollectionClient {
                     type = MediaType.MOVIE,
                     name = title,
                     poster = posterPath?.let { "${CatalogTmdbEdge.IMAGE_BASE}/w342$it" },
+                    background = entry.tmdbCardBackdrop(),
                     year = date.take(4).takeIf { it.length == 4 },
+                    previewRelease = date.takeIf { it.isNotBlank() },
                 ),
             )
         }
@@ -84,6 +101,7 @@ object CollectionClient {
         return MovieCollection(
             id = collectionId, name = name, parts = ordered,
             currentPartId = "tmdb:$tmdbId",
+            postPlayOrigin = postPlayOrigin(imdbId, tmdbId, collectionId, found, movie, payload),
             datedPartIds = collected.filter { hasReleaseDate(it.date) }.mapTo(mutableSetOf()) { it.item.id },
         )
     }

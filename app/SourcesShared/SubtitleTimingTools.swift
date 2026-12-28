@@ -107,7 +107,7 @@ enum SubtitleLineIndex {
     }
 
     /// "HH:MM:SS,mmm --> HH:MM:SS,mmm" in milliseconds.
-    private static func timing(_ line: Substring) -> (start: Int64, end: Int64)? {
+    static func timing(_ line: Substring) -> (start: Int64, end: Int64)? {
         let parts = line.split(separator: " ", omittingEmptySubsequences: false)
         guard parts.count == 3, parts[1] == "-->", let start = stamp(parts[0]), let end = stamp(parts[2]) else { return nil }
         return (start, end)
@@ -287,7 +287,7 @@ struct SubtitleLineComparison: Hashable, Sendable {
     var currentText: String { NSLocalizedString("Current", comment: "Current subtitle start") + "  " + Self.time(currentMs) }
     var adjustedText: String { NSLocalizedString("Adjusted", comment: "Proposed subtitle start") + "  " + Self.time(adjustedMs) }
 
-    private static func time(_ ms: Int64) -> String {
+    static func time(_ ms: Int64) -> String {
         let n = ms.magnitude
         return (ms < 0 ? "−" : "") + String(format: "%02llu:%02llu:%02llu.%03llu",
                                            n / 3_600_000, n / 60_000 % 60, n / 1000 % 60, n % 1000)

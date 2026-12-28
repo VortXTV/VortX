@@ -630,6 +630,229 @@ enum BingeSourceMemoryRaceContractTests {
         SourcePreferences.stub = StubPrefs()
     }
 
+    private static func coldAutomaticNext() {
+        let base = "https://source.example.org/install", profile = "cold-next"
+        let release = "torrentio|" + String(repeating: "a", count: 40)
+        let next = "torrentio|" + String(repeating: "b", count: 40)
+        let token = PlaybackInstallation.token(for: base, profile: profile)
+        let proof = WatchedRelease(installed: [(base, "Torrentio")], profile: profile, installation: token,
+                                   addon: "Torrentio", release: release, language: "en",
+                                   resolution: 1080, measured: 2160, instant: true)!
+        let filename = "Test Series S01E02 Cat's in the Bag... (2160p x265 10bit Joy).mkv"
+        let mounted = stream(#"{"url":"https://cdn.example.org/current.mkv","name":"[RD+] Torrentio 4K","title":"Test Series S01E01 (2160p x265 10bit Joy).mkv","behaviorHints":{"bingeGroup":"\#(release)"}}"#)
+        let row = stream(#"{"url":"https://cdn.example.org/play.mkv","name":"[RD+] Torrentio 4K","title":"\#(filename)\n👤 27 💾 1.41 GB ⚙️ Index","behaviorHints":{"bingeGroup":"\#(next)"}}"#)
+        let group = CoreStreamSourceGroup(id: base, addon: "Torrentio", streams: [row])
+        expect(proof.groups([group], directOnly: true, advancing: true).isEmpty,
+               "preparation and strict selection still require the watched group and declared audio")
+        let groups = proof.directNextGroups([group], title: "Test Series", season: 1, episode: 2,
+                                            watching: mounted, audio: "en", excluding: [])
+        let candidates = StreamRanking.rankedCandidates(groups, continuity: nil, binge: release,
+            sticky: ("Torrentio", release), stickyAuthoritative: false, preserveChosenRelease: true,
+            desiredAudioLanguage: "en", qualityFloor: 1080, keepInstantSource: true, strictEpisode: true)
+        expect(candidates == [row], "cold automatic Next accepts an exact untagged 2160p member after re-listing")
+        func candidate(_ member: String, location: String = "https://cdn.example.org/candidate.mkv",
+                       group token: String? = nil, label: String = "[RD+] Torrentio 4K",
+                       extra: [String: Any] = [:]) -> CoreStream {
+            var object: [String: Any] = ["url": location, "name": label.hasPrefix("[") ? label : "[RD+] " + label,
+                "behaviorHints": ["filename": member, "bingeGroup": token ?? next]]
+            object.merge(extra) { _, new in new }
+            return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        let prior = candidate("Test.Series.S01E01.2160p.mkv", location: mounted.url!, group: release)
+        func recovered(_ rows: [CoreStream], as anchor: WatchedRelease? = nil, watching: CoreStream? = nil,
+                       from source: String? = nil, addon: String = "Torrentio", audio: String = "en",
+                       excluding urls: Set<URL> = [], title: String = "Test Series") -> [CoreStream] {
+            let input = CoreStreamSourceGroup(id: source ?? base, addon: addon, streams: rows)
+            let accepted = (anchor ?? proof).directNextGroups([input], title: title, season: 1, episode: 2,
+                watching: watching ?? prior, audio: audio, excluding: urls)
+            return StreamRanking.rankedCandidates(accepted, continuity: nil, binge: release,
+                sticky: ("Torrentio", release), stickyAuthoritative: false, preserveChosenRelease: true,
+                desiredAudioLanguage: "en", qualityFloor: 1080, keepInstantSource: true, strictEpisode: true)
+        }
+        func anchor(_ group: String, addon: String = "Torrentio", language: String = "en",
+                    instant: Bool = true, grade: String? = nil, team: String? = nil) -> WatchedRelease {
+            WatchedRelease(installed: [(base, addon)], profile: profile, installation: token, addon: addon,
+                release: group, language: language, resolution: 1080, measured: 2160, instant: instant,
+                sourceGrade: grade, releaseTeamKey: team)!
+        }
+        let same = candidate(filename, group: release)
+        let tagged = candidate("Test.Series.S01E02.2160p.English.mkv")
+        let expired = candidate(filename, location: "https://cdn.example.org/old.mkv?expires=1")
+        expect(recovered([same]) == [same] && recovered([tagged]) == [tagged],
+               "the same group missing English or a new per-file group with English can recover")
+        expect(recovered([expired, row]) == [row], "an expired first link does not strand the valid second link")
+        expect(recovered([row], from: base + "/changed").isEmpty && recovered([row], excluding: [row.playableURL!]).isEmpty,
+               "another installation and exhausted or current media are ineligible")
+        let conflict = candidate("Test.Series.S01E03.2160p.mkv", location: row.url!, group: "another")
+        expect(recovered([row, conflict]).isEmpty && recovered([conflict, row]).isEmpty && recovered([row, row]).isEmpty,
+               "the entire reply counts when a duplicate URL claims another episode or release")
+        let signed = candidate(filename, location: "https://cdn.example.org/play.mkv?e=4102444800&sig=first")
+        let rotated = candidate("Other.S01E03.mkv", location: "https://CDN.example.org/play.mkv?sig=second&e=4102444801", group: "other")
+        expect(recovered([signed]) == [signed] && recovered([candidate(filename, location: "https://cdn.example.org/play.mkv?e=1")]).isEmpty,
+               "signed links require an unexpired timestamp including the short expiry key")
+        expect(recovered([signed, rotated]).isEmpty && recovered([rotated, signed]).isEmpty,
+               "query rotation cannot split contradictory raw claims to the same media path")
+        expect(recovered([row], addon: "Torrentio AD").isEmpty && recovered([row], addon: "Other").isEmpty,
+               "the response group label must agree with the watched installation")
+        let otherName = WatchedRelease(installed: [(base, "Torrentio")], profile: profile, installation: token,
+                                       addon: "Other", release: release, language: "en",
+                                       resolution: 1080, measured: 2160, instant: true)!
+        expect(recovered([row], as: otherName).isEmpty,
+               "an installation token alone does not reconcile contradictory provider labels")
+        for label in ["[RD+] [AD+] Torrentio 2160p", "[AD+] [RD+] Torrentio 2160p",
+                      "[RD+] [TB⚡] Torrentio 2160p", "[RD+] [ZZ+] Torrentio 2160p"] {
+            let mixed = candidate(filename, label: label)
+            let previous = candidate("Test.Series.S01E01.2160p.mkv", location: mounted.url!, group: release, label: label)
+            expect(recovered([mixed]).isEmpty && recovered([row], watching: previous).isEmpty,
+                   "multiple debrid services on either side cannot be resolved by tag order")
+        }
+        let unrelated = "Unrelated.Show.S01E02.2160p.English.mkv"
+        let wrongShow = candidate("Unrelated.Show.S01E01.2160p.mkv", location: mounted.url!, group: release)
+        expect(recovered([candidate(unrelated)]).isEmpty && recovered([row], watching: wrongShow).isEmpty,
+               "both the watched and proposed media must identify the intended show")
+        expect(recovered([candidate("S01E02.2160p.English.mkv")]).isEmpty,
+               "correct episode numbers alone do not establish a changed release")
+        expect(recovered([candidate(filename, extra: ["title": unrelated])]).isEmpty &&
+               recovered([candidate(filename, label: "[RD+] " + unrelated)]).isEmpty,
+               "a correct member does not overrule a contradictory title or label")
+        let english = "Test.Series.S01E02.2160p.English.mkv"
+        for title in ["Russian Doll", "The French Harbor", "The Torbox Club", "The CamRip Club"] {
+            let stem = title.replacingOccurrences(of: " ", with: ".")
+            let first = candidate("\(stem).S01E01.2160p.English.mkv", location: mounted.url!, group: release)
+            let name = "\(stem).S01E02.2160p.English.mkv"
+            let second = candidate(name, location: "https://cdn.example.org/" + name, group: release)
+            expect(recovered([second], watching: first, title: title) == [second],
+                   "a series title is not a language, service or quality tag in \(title)")
+        }
+        for tracks in ["English.French", "French.English"] {
+            let dual = candidate("Test.Series.S01E02.2160p.\(tracks).mkv", group: release)
+            expect(recovered([dual]) == [dual], "dual audio retains the observed English track in either order")
+        }
+        let dualFields = candidate(english, extra: ["title": "Audio: French / English"])
+        expect(recovered([dualFields]) == [dualFields], "a full multi-track audio field includes the selected language")
+        expect(recovered([candidate(english, extra: ["title": "Audio: French"])]).isEmpty &&
+               recovered([candidate("Test.Series.S01E02.2160p.French.English.Subs.mkv")]).isEmpty,
+               "separate contradictory audio or English subtitles alone cannot satisfy an English session")
+        let noService = candidate(english, extra: ["name": "Torrentio 2160p"])
+        let noPreviousService = candidate("Test.Series.S01E01.2160p.English.mkv", location: mounted.url!,
+                                          group: release, extra: ["name": "Torrentio 2160p"])
+        expect(recovered([noService], watching: noPreviousService).isEmpty,
+               "two unlabelled services cannot establish continuity")
+        let previousService = StreamRanking.perFileService(noPreviousService, addon: "Torrentio")
+        let nextService = StreamRanking.perFileService(noService, addon: "Torrentio")
+        expect(previousService?.admits(nextService, recovering: false) == true &&
+               previousService?.admits(nextService, recovering: true) == false,
+               "only an already proven release can omit both service labels")
+        for key in ["abc-def_xyz", "51568ca2-7d24-464a-95ca-84952087fc95"] {
+            let opaque = candidate(english, location: "https://cdn.example.org/\(key).mkv", group: release)
+            expect(recovered([opaque]) == [opaque], "a transport key is not the title of another release")
+        }
+        for key in ["another-show_S01E02", "another-movie_2024", "abc-def_French", "abc-def_1080p"] {
+            let conflict = candidate(english, location: "https://cdn.example.org/\(key).mkv", group: release)
+            expect(recovered([conflict]).isEmpty, "a delimited key must not conceal a contradictory release")
+        }
+        for suffix in ["French.WEB-DL.2160p", "WEB-DL.French.2160p", "2160p.French.WEB-DL",
+                       "2160p.WEB-DL.French", "NLD.WEB-DL.2160p", "French.x265.2160p"] {
+            let link = candidate(english, location: "https://cdn.example.org/Test.Series.S01E02.\(suffix).mkv")
+            expect(recovered([link]).isEmpty, "foreign audio remains a veto around technical markers \(suffix)")
+        }
+        let download = candidate(english, label: "[RD download] Test.Series.S01E02.2160p.English.mkv")
+        let queued = candidate(english, label: "[RD+] Test.Series.S01E02.[RD download].2160p.English.mkv")
+        expect(StreamRanking.deniesInstant(download, StreamRanking.signature(download)) &&
+               recovered([download]).isEmpty && recovered([queued]).isEmpty,
+               "a download status before or after the episode is never an instant candidate")
+        let before = candidate(english, location: "https://cdn.example.org/Test.Series.S01E02.French.English.WEB-DL.2160p.mkv")
+        expect(recovered([before]) == [before], "a bilingual technical prefix can still carry the selected language")
+        let series = "The French Harbor"
+        let playing = candidate("The.French.Harbor.S01E01.WEB-DL.2160p.mkv", location: mounted.url!, group: release)
+        let following = candidate("The.French.Harbor.S01E02.WEB-DL.2160p.mkv")
+        expect(recovered([following], watching: playing, title: series) == [following],
+               "a verified series name remains outside the technical prefix even without an English tag")
+        for leaf in [unrelated, "Another.Movie.2024.2160p.mkv", "Test.Series.S01E02.2160p.French.mkv",
+                     "Test.Series.S01E02.2160p.NLD.mkv", "Test.Series.S01E02.2160p.nl.mkv",
+                     "Test.Series.S01E02.Audio.FR.2160p.mkv", "Test.Series.S01E02.French.2160p.mkv",
+                     "Test.Series.S01E02.AllDebrid.2160p.mkv",
+                     "Test.Series.S01E02.CAMRip.2160p.mkv",
+                     "Test.Series.S01E02.1080p.mkv",
+                     "Test.Series.S01E02.2160p.%5BAD+%5D.mkv"] {
+            expect(recovered([candidate(english, location: "https://cdn.example.org/" + leaf)]).isEmpty,
+                   "a conflicting direct media name must not be hidden by the advertised English member")
+        }
+        expect(recovered([candidate(english, location: "https://cdn.example.org/" + english)]).count == 1,
+               "consistent episode evidence in the link and filename remains playable")
+        let dualLink = candidate(english, location: "https://cdn.example.org/Test.Series.S01E02.2160p.French.English.mkv")
+        expect(recovered([dualLink]) == [dualLink], "a multi-track link that explicitly includes English remains compatible")
+        for leaf in ["Unrelated.Show.S01E01.2160p.mkv", "Test.Series.S01E01.2160p.French.mkv",
+                     "Test.Series.S01E01.2160p.%5BAD+%5D.mkv"] {
+            let previous = candidate("Test.Series.S01E01.2160p.mkv", location: "https://cdn.example.org/" + leaf, group: release)
+            expect(recovered([row], watching: previous).isEmpty, "the mounted URL must also agree with its episode evidence")
+        }
+        expect(recovered([candidate(english, location: "https://cdn.example.org/Test.Series.2020.2160p.mkv")]).isEmpty,
+               "a movie-shaped direct member is not the named series episode")
+        expect(recovered([candidate(english, location: "https://cdn.example.org/play.mkv?episode=3&audio=fr")]).isEmpty,
+               "unknown query parameters may change the actual episode or audio")
+        expect(recovered([candidate(english, location: "https://cdn.example.org/Test.Series.S01E02.2160p.CAMRip.mkv")]).isEmpty,
+               "a direct link cannot conceal a lower quality source class")
+        let member = "Test.Series.S01E02.2160p.BluRay.x265-Team.mkv"
+        let team = StreamRanking.episodeFile(candidate(member)).teamKey
+        let edition = anchor(release, grade: "bluRay", team: team)
+        expect(team != nil && recovered([candidate(member)], as: edition).count == 1,
+               "a per-file token can change without changing edition")
+        for leaf in ["Test.Series.S01E02.2160p.WEB-DL.x265-Team.mkv", "Test.Series.S01E02.2160p.BluRay.x265-Other.mkv"] {
+            expect(recovered([candidate(member, location: "https://cdn.example.org/" + leaf)], as: edition).isEmpty,
+                   "a label cannot conceal a lower grade or changed team in the link")
+        }
+        for name in ["Test.Series.S01E02.2160p.WEB-DL.x265-Team.mkv", "Test.Series.S01E02.2160p.BluRay.x265-Other.mkv",
+                     "Test.Series.S01E02.2160p.BluRay.mkv", "Test.Series.S01E02.2160p.x265-Team.mkv"] {
+            expect(recovered([candidate(name)], as: edition).isEmpty, "missing or lower grade or changed team stays manual")
+        }
+        for bad in ["torrentio|", next + "b", String(next.dropLast()), next.uppercased(),
+                    "other|" + String(repeating: "a", count: 40), String(next.dropLast()) + "ｂ", "torrentio|rd|4k"] {
+            expect(recovered([candidate(filename, group: bad)]).isEmpty && recovered([row], as: anchor(bad)).isEmpty,
+                   "both token prefixes and all forty ASCII hex positions must match the per-file grammar")
+        }
+        for other in [anchor(release, addon: "Other"), anchor(release, language: "fr"), anchor(release, instant: false)] {
+            expect(recovered([row], as: other).isEmpty, "another add-on, observed language or source class stays manual")
+        }
+        for invalid in [
+            candidate("Test.Series.2160p.mkv"), candidate("Test.Series.S01E01.2160p.mkv"),
+            candidate("Test.Series.S01E02-03.2160p.mkv"), candidate("Test.Series.S01E02.2160p.sample.mkv"),
+            candidate("Test.Series.S01E02.1080p.mkv"), candidate("Test.Series.S01E02.2160p.720p.mkv"),
+            candidate(filename, label: "Test.S01E03.2160p"), candidate(filename, extra: ["title": "Test.S01E01.mkv"]),
+            candidate(filename, label: "Audio: FR\n2160p"), candidate(filename, label: "2160p French"),
+            candidate(filename, label: "2160p Spanish + French"), candidate(filename, label: "2160p 🇫🇷"),
+            candidate(filename, label: "2160p Polish"), candidate(filename, label: "2160p Turkish"),
+            candidate(filename, label: "2160p Dual Audio"), candidate(filename, label: "2160p [RD download]"),
+            candidate(filename, location: "http://cdn.example.org/video.mkv"),
+            candidate(filename, location: "https://cdn.example.org/no-media"),
+            candidate(filename, location: "https://cdn.example.org/S01E01.mkv"),
+            candidate(filename, location: "https://cdn.example.org/stream.m3u8"),
+            candidate(filename, location: "https://cdn.example.org/play.mkv?target=other"),
+            candidate(filename, location: "https://cdn.example.org/redirect/video.mkv"),
+            candidate(filename, location: "https://cdn.example.org/play.mkv?redirectUrl=other"),
+            candidate(filename, location: "https://cdn.example.org/play.mkv?token=opaque"),
+            candidate(filename, extra: ["infoHash": String(repeating: "a", count: 40), "fileIdx": 1]),
+            candidate(filename, extra: ["nzbUrl": "https://cdn.example.org/file.nzb"]),
+            candidate(filename, extra: ["live": true]), candidate(filename, extra: ["type": "trailer"])
+        ].enumerated() {
+            expect(recovered([invalid.element]).isEmpty, "reject contradictory member, audio, quality or transport case \(invalid.offset)")
+        }
+        let changedCredit = candidate(filename.replacingOccurrences(of: "Joy", with: "Other"))
+        expect(recovered([changedCredit], watching: mounted).isEmpty, "an explicit encoder credit after bit depth must not change on the next member")
+        expect(recovered([row], audio: "fr").isEmpty && recovered([row], audio: "").isEmpty,
+               "the observed audio must match the watched anchor")
+        expect(recovered([candidate(filename, label: "[TB+] Torrentio 4K")]).isEmpty,
+               "a different service within one configured installation cannot replace the one in use")
+        let prefs = SourcePreferences.stub
+        defer { SourcePreferences.stub = prefs }
+        SourcePreferences.stub.noFiltersActive = false
+        SourcePreferences.stub.preferredAudioOnly = true
+        expect(recovered([row]).isEmpty && recovered([tagged]) == [tagged], "a strict language preference still needs positive audio")
+        SourcePreferences.stub.preferredAudioOnly = false
+        SourcePreferences.stub.maxResolution = 1080
+        expect(recovered([row]).isEmpty, "source preference filters apply to recovered candidates")
+    }
+
     /// A release hint the detail page or Continue Watching remembered from before an in-player switch must never
     /// name the watched release when the anchored add-on carries no such group, and it earns no bonus there.
     private static func watchedSourcePermutations() {
@@ -641,6 +864,7 @@ enum BingeSourceMemoryRaceContractTests {
         let savedOwner = defaults.string(forKey: ownerKey)
         defer { defaults.set(savedOwner, forKey: ownerKey) }
         defaults.set("account-A", forKey: ownerKey)
+        coldAutomaticNext()
         let installed = [(base: other, name: "Same"), (base: wanted, name: "Same")]
         let watched = stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"2160p English","behaviorHints":{"bingeGroup":"cut"}}"#)
         let different = stream(#"{"url":"https://fixture.invalid/different.mkv","name":"2160p English REMUX HDR","behaviorHints":{"bingeGroup":"other"}}"#)

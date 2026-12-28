@@ -29,6 +29,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Brush
@@ -39,11 +42,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.profile.AdmittedPickerRoster
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.metadata.LocalizedMetadataStore
 import com.vortx.android.metadata.PosterArtwork
+import com.vortx.android.home.HOME_RECENT_ID
+import com.vortx.android.home.isHomeContinue
+import com.vortx.android.home.isRecommendationRow
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
+import com.vortx.android.trailer.offersReadOnlyTrailers
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.ui.PosterViewportGeometryPolicy
 import com.vortx.android.ui.theme.VortXGlass
@@ -103,7 +111,7 @@ fun BoxScope.PosterArt(
 
     FallbackArtwork(
         urls = listOf(resolved, base, posterUrl, fallbackUrl),
-        contentDescription = title,
+        contentDescription = title.displayLabel(),
         modifier = Modifier.fillMaxSize(),
         placeholder = { DefaultPosterArt(title) },
     )
@@ -124,7 +132,7 @@ fun BoxScope.PosterArt(
 
 /** Wide Cinema art with a readable poster inset when the provider supplied only portrait artwork. */
 @Composable
-fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
+fun BoxScope.CinemaLandscapeArt(item: MetaItem, showStatus: Boolean = true) {
     val backdrop = cinemaLandscapeArtwork(item).takeIf { !item.background.isNullOrBlank() }
     val poster = item.poster?.trim()?.takeIf { it.isNotEmpty() && it != backdrop?.trim() }
     val scrim = if (item.resumeLabel != null) VortXGlass.episodeShade
@@ -151,7 +159,7 @@ fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
         },
         preferredOverlay = { Box(Modifier.fillMaxSize().background(scrim)) },
     )
-    item.resumeLabel?.let { label ->
+    item.resumeLabel?.takeIf { showStatus }?.let { label ->
         Badge(label, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp), style = BadgeStyle.Status)
     }
     // The wide art here is never baked, so the title's scores ride on it as the live badge.
@@ -174,22 +182,19 @@ fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
 fun RailHeader(title: String, eyebrow: String? = null, modifier: Modifier = Modifier) {
     Column(modifier = modifier.padding(start = VortXTheme.spacing.edge, bottom = VortXTheme.spacing.sm)) {
         if (eyebrow != null) {
-            androidx.compose.material3.Text(text = eyebrow.uppercase(), style = VortXTheme.type.eyebrow)
+            androidx.compose.material3.Text(text = eyebrow.displayLabel().uppercase(), style = VortXTheme.type.eyebrow)
         }
-        androidx.compose.material3.Text(text = title, style = VortXTheme.type.sectionTitle)
+        androidx.compose.material3.Text(text = title.displayLabel(), style = VortXTheme.type.sectionTitle,
+            modifier = Modifier.semantics { heading() })
     }
 }
-
-/// The Continue Watching rail's stable id (the repository's `homeSnapshot` contract: id =
-/// "continue" is the CW rail, everything else is an add-on catalog row).
-private const val CONTINUE_WATCHING_ROW_ID = "continue"
 
 internal fun showEmptyCatalogContinuation(catalog: Catalog, nativeMode: Boolean = true): Boolean =
     nativeMode && catalog.hasNextPage && (catalog.items.isEmpty() || catalog.pagePrompt != null)
 
 internal fun posterMenuFor(catalog: Catalog): PosterCardMenu = when {
     catalog.readOnly -> PosterCardMenu.NONE
-    catalog.id == CONTINUE_WATCHING_ROW_ID -> PosterCardMenu.CONTINUE_WATCHING
+    isHomeContinue(catalog.id) -> PosterCardMenu.CONTINUE_WATCHING
     else -> PosterCardMenu.CATALOG
 }
 
@@ -205,13 +210,19 @@ fun PosterRail(
     onSeeAll: (() -> Unit)? = null,
     onQuickView: ((MetaItem) -> Unit)? = null,
     modifier: Modifier = Modifier,
+    rowLandscape: Boolean? = null,
+    onContinueDetails: (MetaItem) -> Unit = onItem,
 ) {
     // Poster width preset (item 5): the rail card width follows the user's Poster Style choice (Balanced
     // = 168dp compact / 224dp regular), read live so a change re-lays out the rail. Also enqueue this page
     // of ids for a localized-metadata resolve (item 9), a cheap no-op for English / when the feature is off.
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
-    LaunchedEffect(catalog.items) {
-        if (!catalog.readOnly) {
+    val watch = LocalHomeWatch.current
+    val menu = if (catalog.offersReadOnlyTrailers()) PosterCardMenu.TRAILER_ONLY else posterMenuFor(catalog)
+    val edits = LocalHomeRecommendations.current?.takeIf { catalog.isRecommendationRow() }
+    val releaseDay = LocalHomeReleaseDay.current
+    LaunchedEffect(catalog.items, releaseDay) {
+        if (releaseDay == null && !catalog.readOnly && !isHomeContinue(catalog.id)) {
             val ids = catalog.items.mapNotNull { if (it.serverTitleOnly) null else it.id }
             if (ids.isNotEmpty()) LocalizedMetadataStore.resolve(ids)
         }
@@ -226,6 +237,7 @@ fun PosterRail(
                 ) { androidx.compose.material3.Text("See all") }
             }
         }
+        if (isHomeContinue(catalog.id) && !catalog.readOnly) ContinueShelfHeader(catalog.id, tv = false)
         catalog.statusMessage?.let { message ->
             androidx.compose.material3.Text(message, style = VortXTheme.type.label,
                 modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
@@ -239,7 +251,7 @@ fun PosterRail(
         // regular tablets use the Apple-aligned regular ladder. Catalog and Continue Watching share a width
         // when they share an orientation; CW additionally carries its landscape, progress and action semantics.
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val cardKind = if (catalog.id == CONTINUE_WATCHING_ROW_ID) {
+            val cardKind = if (isHomeContinue(catalog.id)) {
                 PosterViewportGeometryPolicy.CardKind.CONTINUE_WATCHING
             } else {
                 PosterViewportGeometryPolicy.CardKind.CATALOG
@@ -249,50 +261,74 @@ fun PosterRail(
                 widthPreset = posterStyle.width,
                 surface = PosterViewportGeometryPolicy.Surface.TOUCH,
                 cardKind = cardKind,
-                landscape = posterStyle.landscape || cardKind == PosterViewportGeometryPolicy.CardKind.CONTINUE_WATCHING,
+                landscape = (rowLandscape ?: posterStyle.landscape) || cardKind == PosterViewportGeometryPolicy.CardKind.CONTINUE_WATCHING,
             )
+            val rowState = androidx.compose.foundation.lazy.rememberLazyListState()
+            BrowseMotion(rowState) {
             LazyRow(
+                state = rowState,
                 contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
                 horizontalArrangement = Arrangement.spacedBy(geometry.cardGap.dp),
             ) {
-                itemsIndexed(catalog.items, key = { _, item -> "${item.type.name}|${item.id}" }) { index, item ->
+                itemsIndexed(catalog.items, key = { index, item ->
+                    if (catalog.id.startsWith("search-rail:")) com.vortx.android.ui.search.indexedSearchResultKey(index, item)
+                    else "${item.type.name}|${item.id}"
+                }) { index, item ->
                     if (onEndReached != null && catalog.pagePrompt == null && index == catalog.items.lastIndex) {
                         LaunchedEffect(catalog.engineIndex, catalog.items.size, item.type, item.id) {
                             onEndReached()
                         }
                     }
-                    val menu = posterMenuFor(catalog)
-                    val continueWatching = catalog.id == CONTINUE_WATCHING_ROW_ID
-                    PosterCard(
-                        title = item.name,
-                        subtitle = item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item),
-                        onClick = { onItem(item) },
-                        // Continue Watching items carry a watched fraction; the card draws its accent
-                        // progress track for them (null on plain catalog items = no track).
-                        progress = item.progress,
-                        watched = item.watched,
-                        menuItem = item.takeIf { menu != PosterCardMenu.NONE },
-                        menu = menu,
-                        onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onItem(item) }) else null,
-                        onRemoveFromContinueWatching = if (
-                            menu == PosterCardMenu.CONTINUE_WATCHING && onRemoveFromContinueWatching != null
-                        ) ({ onRemoveFromContinueWatching(item) }) else null,
-                        onQuickView = onQuickView?.let { quickView -> { quickView(item) } },
-                        art = {
-                            if (item.serverTitleOnly) DefaultPosterArt(item.name)
-                            else if (continueWatching) CinemaLandscapeArt(item)
-                            else PosterArt(item.poster, item.name, id = item.id, type = item.type.id,
-                                fallbackUrl = item.background, fallbackIMDb = item.imdbRating)
-                            if (!continueWatching) TraktWatchedBadge(item)
-                        },
-                        cinema = true,
-                        landscape = true.takeIf { continueWatching },
-                        reserveLabelSpace = continueWatching,
-                        // The policy width is the artwork/card width. Keep the inter-card rhythm in the
-                        // LazyRow arrangement so the measured card never loses pixels to an end inset.
-                        modifier = Modifier.width(geometry.cardWidth.dp),
-                    )
+                    val continueWatching = isHomeContinue(catalog.id)
+                    val card = if (continueWatching && !catalog.readOnly) continueCard(item, tv = false) else null
+                    val movieFocus = rememberMovieFocus(item, inCatalog = releaseDay == null && !continueWatching && !catalog.readOnly)
+                    val edition = com.vortx.android.ui.search.searchEditionLine(item)
+                    RecommendationPoster(item, edits, Modifier.width(geometry.cardWidth.dp)) {
+                        PosterCard(
+                            title = item.name,
+                            subtitle = item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item),
+                            editionLabel = edition.takeIf { item.continueWatchingUnavailableMessage == null },
+                            onClick = {
+                                if (watch.canOpen(catalog) && releaseDay?.accepts(item) != false && edits?.current() != false) {
+                                    movieFocus?.open(); onItem(item)
+                                }
+                            },
+                            // Continue Watching items carry a watched fraction; the card draws its accent
+                            // progress track for them (null on plain catalog items = no track).
+                            moviePlayItem = item.takeUnless { continueWatching },
+                            progress = item.progress,
+                            watched = item.watched || watch?.board?.dimmed(releaseDay?.source(item) ?: catalog, item) == true,
+                            menuItem = item.takeIf { menu != PosterCardMenu.NONE },
+                            menu = menu,
+                            onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onContinueDetails(item) }) else null,
+                            onRemoveFromContinueWatching = if (
+                                menu == PosterCardMenu.CONTINUE_WATCHING && onRemoveFromContinueWatching != null
+                            ) ({ onRemoveFromContinueWatching(item) }) else null,
+                            onQuickView = onQuickView?.let { quickView -> { quickView(item) } },
+                            art = {
+                                if (releaseDay != null || catalog.id == HOME_RECENT_ID) HomeHistoryArt(item)
+                                else if (item.serverTitleOnly) DefaultPosterArt(item.name)
+                                else if (card != null) ContinueShelfArt(item, card) { CinemaLandscapeArt(item, showStatus = false) }
+                                else if (continueWatching) CinemaLandscapeArt(item)
+                                else if (rowLandscape == true) CinemaLandscapeArt(item, showStatus = false)
+                                else PosterArt(item.poster, item.name, id = item.id, type = item.type.id,
+                                    fallbackUrl = item.background, fallbackIMDb = item.imdbRating)
+                                if (!continueWatching) TraktWatchedBadge(item)
+                            },
+                            cinema = true,
+                            landscape = if (continueWatching) true else rowLandscape,
+                            reserveLabelSpace = continueWatching,
+                            showLabels = card?.options?.labels,
+                            description = card?.notes,
+                            // The policy width is the artwork/card width. Keep the inter-card rhythm in the
+                            // LazyRow arrangement so the measured card never loses pixels to an end inset.
+                            modifier = Modifier.width(geometry.cardWidth.dp).then(movieFocus?.modifier ?: Modifier)
+                                .then(if (edition != null) Modifier.semantics { contentDescription = "${item.name.displayLabel()}, $edition" }
+                                    else if (card != null) Modifier.semantics { contentDescription = card.accessibleName } else Modifier),
+                        )
+                    }
                 }
+            }
             }
         }
     }
@@ -330,7 +366,7 @@ fun Badge(text: String, modifier: Modifier = Modifier, style: BadgeStyle = Badge
     val colors = VortXTheme.colors
     val tint = colors.control
     androidx.compose.material3.Text(
-        text = text.uppercase(),
+        text = text.displayLabel().uppercase(),
         style = VortXTheme.type.eyebrow.copy(
             color = colors.textPrimary,
             shadow = if (style == BadgeStyle.Status) VortXGlass.inkShadow else null,

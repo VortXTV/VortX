@@ -68,6 +68,8 @@ private enum UsenetProviderCopyTests {
         }
         let screen = read("app/SourcesShared/UsenetProvider.swift")
         let settings = read("app/SourcesTV/SettingsView.swift")
+        require(screen.contains("Saved connection limit") && screen.contains("1–100") &&
+                screen.contains("other devices"), "saved server caps and practical per-device adjustment advice")
         require(screen.contains("Text(UsenetProviderCopy.intro)"), "the provider screen shows the build's description")
         let list = screen.components(separatedBy: "private var serverList: some View").last?
             .components(separatedBy: "private func serverCard(").first ?? ""

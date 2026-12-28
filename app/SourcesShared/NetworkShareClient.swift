@@ -59,7 +59,7 @@ enum NetworkShareClient {
             ? await propfind(folder, root: root, login: login)
             : await getIndex(folder, root: root, login: login)
         switch outcome {
-        case .listing(let entries, let direct): return NetworkShareDirectory(entries, direct: direct)
+        case .listing(let entries, let direct): return NetworkShareDirectory(entries, direct: direct, location: folder)
         case .unauthorized: throw NetworkShareError.unauthorized
         case .unreachable: throw NetworkShareError.unreachable
         case .notAListing: throw NetworkShareError.notAShare
@@ -75,6 +75,19 @@ enum NetworkShareClient {
               NetworkSharePolicy.permitsSubtitle(file, beside: video, root: root) else {
             throw NetworkShareError.redirectedAway
         }
+        return try await readSelectedFile(file, root: root, login: login,
+                                          limit: NetworkSharePolicy.maxSubtitleBytes, permitted: permitted)
+    }
+
+    static func readMusic(_ entry: NetworkMusicFile, login: Login, maxBytes: Int,
+                          permitted: @escaping @Sendable () -> Bool) async throws -> Data {
+        guard let root = entry.share.rootURL, root.scheme?.lowercased() == "https", maxBytes > 0,
+              NetworkSharePolicy.isInside(entry.url, root: root) else { throw NetworkShareError.invalidAddress }
+        return try await readSelectedFile(entry.url, root: root, login: login, limit: maxBytes, permitted: permitted)
+    }
+
+    private static func readSelectedFile(_ file: URL, root: URL, login: Login, limit: Int,
+                                         permitted: @escaping @Sendable () -> Bool) async throws -> Data {
         var get = request(file, root: root, login: login)
         get.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let configuration = URLSessionConfiguration.ephemeral
@@ -87,9 +100,8 @@ enum NetworkShareClient {
         let reader = URLSession(configuration: configuration)
         defer { reader.invalidateAndCancel() }
         guard !Task.isCancelled, permitted() else { throw CancellationError() }
-        let (bytes, response) = try await reader.bytes(for: get, delegate: NoSubtitleRedirect())
+        let (bytes, response) = try await reader.bytes(for: get, delegate: NoFileRedirect())
         defer { bytes.task.cancel() }
-        let limit = NetworkSharePolicy.maxSubtitleBytes
         guard permitted(), let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.url?.absoluteString == file.absoluteString, http.expectedContentLength <= Int64(limit),
               http.value(forHTTPHeaderField: "Content-Range") == nil else { throw NetworkShareError.unreachable }
@@ -103,7 +115,7 @@ enum NetworkShareClient {
         return data
     }
 
-    private final class NoSubtitleRedirect: NSObject, URLSessionTaskDelegate {
+    private final class NoFileRedirect: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest) async -> URLRequest? { nil }

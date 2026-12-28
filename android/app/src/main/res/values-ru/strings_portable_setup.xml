@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="setup_transfer">Перенести настройки</string>
+    <string name="setup_title">Перенос настроек</string>
+    <string name="setup_summary">Выберите настройки оформления для переноса. В код попадут только выбранные параметры. Остальные настройки не изменятся.</string>
+    <string name="setup_export">Экспорт параметров</string>
+    <string name="setup_reset">Посмотреть исходные значения</string>
+    <string name="setup_code">Код настроек</string>
+    <string name="setup_preview">Проверить код</string>
+    <string name="setup_open">Открыть текстовый файл</string>
+    <string name="setup_save">Сохранить текстовый файл</string>
+    <string name="setup_close">Закрыть</string>
+    <string name="setup_include">Включить в код</string>
+    <string name="setup_review">Текущие и новые параметры</string>
+    <string name="setup_defaults">Вернуть исходные значения выбранных параметров</string>
+    <string name="setup_create">Создать код</string>
+    <string name="setup_apply">Применить выбранные изменения</string>
+    <string name="setup_undo">Отменить изменения</string>
+    <string name="setup_on">Вкл.</string>
+    <string name="setup_off">Выкл.</string>
+    <string name="setup_change">Было %1$s, станет %2$s</string>
+    <string name="setup_same">%1$s · %2$s · Без изменений</string>
+    <string name="setup_skip">%1$s · Недоступно на этом устройстве</string>
+    <string name="setup_invalid">Неверный или неподдерживаемый код настроек. Ничего не изменилось.</string>
+    <string name="setup_ready">Введите этот код на другом устройстве.</string>
+    <string name="setup_saved">Выбранные параметры сохранены для этого профиля на этом устройстве.</string>
+    <string name="setup_restored">Предыдущие параметры восстановлены.</string>
+    <string name="setup_failed">Не удалось сохранить параметры. Снова откройте перенос настроек.</string>
+    <string name="setup_file_failed">Выберите локальный текстовый файл размером до 32 байт. Если файлы недоступны, введите код вручную.</string>
+    <string name="setup_file_saved">Файл настроек сохранён.</string>
+</resources>

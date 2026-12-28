@@ -3,6 +3,10 @@ package com.vortx.android.integrations
 import com.vortx.android.account.AccountWatchlistClient
 import com.vortx.android.account.providerWatchlistUrl
 import com.vortx.android.account.watchlistOperation
+import com.vortx.android.diagnostics.DeviceServiceHealth
+import com.vortx.android.diagnostics.HealthService
+import com.vortx.android.diagnostics.healthReply
+import com.vortx.android.diagnostics.healthTransportFailure
 import com.vortx.android.engine.NativeLibraryMirrorOrigin
 import com.vortx.android.sync.ProviderRetryOutbox
 import com.vortx.android.sync.ProviderRetryStart
@@ -101,10 +105,24 @@ internal object ProviderMirrorTransport {
         .writeTimeout(20, TimeUnit.SECONDS)
         .addInterceptor { chain ->
             val request = chain.request()
+            val observation = when (request.url.host) {
+                TraktAuth.API_BASE.removePrefix("https://") -> HealthService.TRAKT
+                SIMKLAuth.API_BASE.removePrefix("https://") -> HealthService.SIMKL
+                else -> null
+            }?.let(DeviceServiceHealth.history::begin)
             val firstIo = request.tag(FirstIo::class.java)
             if (chain.call().isCanceled() || firstIo == null || !firstIo.claim())
                 throw IOException("Provider request admission retired")
-            chain.proceed(request)
+            try {
+                chain.proceed(request).also { response ->
+                    if (!chain.call().isCanceled() && response.networkResponse != null &&
+                        response.cacheResponse == null && response.request.url == request.url)
+                        observation?.finish(healthReply(response.code))
+                }
+            } catch (error: IOException) {
+                if (!chain.call().isCanceled()) observation?.finish(healthTransportFailure(error))
+                throw error
+            }
         }
         .build()
 

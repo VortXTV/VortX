@@ -74,6 +74,7 @@ class SourceLimits private constructor(private val rules: Map<SourceRule, Interv
             source.fileMustInclude != null || source.communityJsTransport || source.sourceInstallation != null ||
             source.fileIdx != null) return true
         return when (fact) {
+            is SourceMeasurement.Nzb -> true
             is SourceMeasurement.File -> {
                 if (!source.isMediaServer || source.isTorrent || source.infoHash != null ||
                     fact.provider != source.vortxProvider || fact.sourceId != source.id || fact.bytes <= 0) return true

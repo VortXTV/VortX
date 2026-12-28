@@ -79,7 +79,7 @@ class DetailEpisodeTargetPolicyTest {
         assertTrue(load.substringAfter("if (error is CancellationException)").contains("currentCoroutineContext().ensureActive()"))
         val switching = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("return resolution")
         assertTrue(switching.contains("manualDetail?.let"))
-        assertTrue(switching.contains("watchPartyVideoId = episode?.id ?: id"))
+        assertTrue(switching.contains("watchPartyVideoId = (episode?.id ?: id).takeIf { titleActionsAllowed }"))
         assertTrue(switching.substringAfter("commitAuthorityIsCurrent = ").contains("manualSelectionCurrent()"))
         assertTrue(vm.substringAfter("private fun automaticChoice(").substringBefore("val mount").contains("hasEpisodeChoices"))
     }

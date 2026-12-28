@@ -1,11 +1,14 @@
 package com.vortx.android.notifications
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
@@ -23,7 +26,17 @@ import androidx.work.await
 import androidx.work.workDataOf
 import com.vortx.android.MainActivity
 import com.vortx.android.R
+import com.vortx.android.VortXApplication
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.sync.AccountSyncForeground
+import com.vortx.android.ui.tv.TvActivity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -74,8 +87,10 @@ object NewEpisodeNotifications {
     internal const val NOTIFY_TAG = "vortx.newepisode.notify"
 
     internal const val KEY_SERIES_ID = "seriesId"
-    internal const val KEY_SERIES_NAME = "seriesName"
-    internal const val KEY_EPISODE_LABEL = "episodeLabel"
+    internal const val KEY_QUEUE = "episodeQueue"
+    private const val QUEUE_TAG = "vortx.newepisode.queue/"
+    internal const val KEY_SEASON = "episodeSeason"
+    internal const val KEY_NUMBER = "episodeNumber"
     internal const val KEY_AIR_EPOCH_MILLIS = "airEpochMillis"
     internal const val KEY_OWNER_PROFILE = "ownerProfileId"
     internal const val KEY_OWNER_SCOPE = "ownerScopeDigest"
@@ -85,25 +100,94 @@ object NewEpisodeNotifications {
      * enable asks for the notification permission in context. Once the user flips the toggle, the stored
      * value wins. Read the exact Apple semantics from [ENABLED_KEY].
      */
-    fun isEnabled(context: Context): Boolean {
-        val prefs = prefs(context)
-        return if (!prefs.contains(ENABLED_KEY)) true else prefs.getBoolean(ENABLED_KEY, true)
+    fun isEnabled(context: Context): Boolean = try {
+        prefs(context).getBoolean(ENABLED_KEY, true)
+    } catch (_: ClassCastException) {
+        false
     }
 
-    /**
-     * Turn alerts on or off. Enabling (re)arms the periodic + an immediate sweep; disabling clears both and
-     * every pending per-series alert. Persists under the shared Apple key. The runtime POST_NOTIFICATIONS
-     * request is the caller's (a Composable owns the permission launcher); a denial does not un-persist the
-     * intent -- the sweep still runs, the alert just is not shown, exactly like the downloads notification.
-     */
     fun setEnabled(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean(ENABLED_KEY, on).apply()
-        if (on) scheduleSweep(context) else cancelAll(context)
     }
 
-    /** Called at process start (VortXApplication.onCreate) so the sweep is armed even with no UI opened. */
-    fun scheduleSweepIfEnabled(context: Context) {
-        if (isEnabled(context)) scheduleSweep(context)
+    /** The shared setting can also be replaced while a screen or worker is mounted. */
+    internal fun enabledChanges(context: Context): Flow<Boolean> = callbackFlow {
+        val source = prefs(context)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key == ENABLED_KEY) trySend(isEnabled(context))
+        }
+        source.registerOnSharedPreferenceChangeListener(listener)
+        trySend(isEnabled(context))
+        awaitClose { source.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.distinctUntilChanged()
+
+    internal fun reminders(context: Context): EpisodeReminderStore {
+        val local = context.applicationContext.getSharedPreferences(EpisodeReminderStore.PREFERENCES_FILE, Context.MODE_PRIVATE)
+        return EpisodeReminderStore(
+            read = { key -> try { local.getString(key, null) } catch (_: ClassCastException) { "" } },
+            persist = { entries ->
+                val editor = local.edit()
+                for ((key, value) in entries) editor.putString(key, value)
+                editor.commit()
+            },
+        )
+    }
+
+    internal fun canPost(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED) return false
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+        return manager.areNotificationsEnabled() &&
+            manager.getNotificationChannel(CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    /** IO only. A resume revalidates the local queue without starting another metadata sweep. */
+    internal suspend fun observe(app: VortXApplication, foreground: Flow<AccountSyncForeground>) {
+        enabledChanges(app).collectLatest { enabled ->
+            if (!enabled) {
+                cancelAll(app)
+                return@collectLatest
+            }
+            app.awaitAccountSyncStartup()
+            val manager = app.syncManager ?: return@collectLatest
+            val profiles = ProfileStore.sharedOrNull() ?: return@collectLatest
+            var armed: EpisodeNotificationOwner? = null
+            combine(foreground, manager.sessionUiState, profiles.pickerRoster,
+                app.nativeStreamingAccounts().changes) { _, _, _, _ -> Unit }.collect {
+                try {
+                    if (!isEnabled(app) || !canPost(app)) {
+                        cancelAll(app)
+                        armed = null
+                        return@collect
+                    }
+                    when (val viewer = captureEpisodeNotificationOwner(app)) {
+                        EpisodeNotificationOwnerObservation.Unavailable -> Unit
+                        EpisodeNotificationOwnerObservation.SignedOut -> {
+                            cancelAll(app)
+                            armed = null
+                        }
+                        is EpisodeNotificationOwnerObservation.Mounted -> {
+                            if (!applySchedules(app, viewer, null)) {
+                                armed = null
+                            } else if (viewer.owner != armed) {
+                                scheduleSweepIfEnabled(app)
+                                armed = viewer.owner
+                            }
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A transient mount or scheduler failure can recover at the next publication or resume.
+                    armed = null
+                }
+            }
+        }
+    }
+
+    internal fun scheduleSweepIfEnabled(context: Context) {
+        if (isEnabled(context) && canPost(context)) scheduleSweep(context)
     }
 
     private fun scheduleSweep(context: Context) {
@@ -124,28 +208,57 @@ object NewEpisodeNotifications {
         wm.enqueueUniqueWork(SWEEP_ONESHOT_NAME, ExistingWorkPolicy.REPLACE, immediate)
     }
 
+    private fun clearPosted(context: Context, titlesOnly: Boolean = false) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val generic = context.getString(R.string.new_episode_channel_name)
+        for (note in manager.activeNotifications) {
+            if (note.tag?.startsWith("vortx.newepisode/") != true) continue
+            if (titlesOnly && note.notification.extras.getCharSequence(Notification.EXTRA_TITLE) == generic) continue
+            manager.cancel(note.tag, note.id)
+        }
+    }
+
     private fun cancelAll(context: Context) {
+        reminders(context).retire()
         val wm = WorkManager.getInstance(context.applicationContext)
         wm.cancelUniqueWork(SWEEP_PERIODIC_NAME)
         wm.cancelUniqueWork(SWEEP_ONESHOT_NAME)
         wm.cancelAllWorkByTag(NOTIFY_TAG)
+        clearPosted(context)
     }
 
-    /** Reconcile exact WorkManager rows after the network fetch and outside the owner monitors. */
+    /** A null plan rechecks the current saves and settings without replacing eligible future work. */
     internal suspend fun applySchedules(
         context: Context,
         captured: EpisodeNotificationOwnerObservation.Mounted,
-        eligibleSeries: Set<String>,
-        alerts: List<UpcomingEpisodeAlert>,
+        alerts: List<UpcomingEpisodeAlert>?,
     ): Boolean = scheduleMutex.withLock {
         val wm = WorkManager.getInstance(context.applicationContext)
         val previous = wm.getWorkInfosByTagFlow(NOTIFY_TAG).first()
         val operation = currentCoroutineContext()
         val owner = captured.owner
-        val desiredEvents = alerts.mapTo(hashSetOf()) { owner.eventKey(it.seriesId, it.airEpochMillis) }
+        val current = captured.refreshForScheduling() ?: return@withLock false
+        val store = reminders(context)
+        val settings = store.settings(owner)
+        val series = settings?.let { current.savedSeries() }
+        if (settings == null || series == null) {
+            current.publishIfCurrent { cancelAll(context) }
+            return@withLock false
+        }
+        val eligibleSeries = series.mapNotNullTo(hashSetOf()) { it.id.takeIf(settings::enabled) }
+        val oldQueue = store.currentQueue()
+        var activated: String? = null
+        current.publishIfCurrent {
+            operation.ensureActive()
+            if (isEnabled(context) && canPost(context)) activated = store.activate(owner)
+        }
+        val queue = activated ?: return@withLock false
+        if (oldQueue != queue) clearPosted(context)
+        else if (!current.showTitle) clearPosted(context, titlesOnly = true)
+        val desiredEvents = alerts?.mapTo(hashSetOf()) { owner.eventKey(it.seriesId, it.airEpochMillis) }
         val planningTime = System.currentTimeMillis()
-        val requests = alerts.mapNotNull { alert ->
-            if (alert.airEpochMillis <= 0L) return@mapNotNull null
+        val requests = alerts.orEmpty().mapNotNull { alert ->
+            if (!alert.validEpisode || alert.seriesId !in eligibleSeries || alert.airEpochMillis <= 0L) return@mapNotNull null
             val delay = alert.airEpochMillis - planningTime
             if (delay <= 0L) return@mapNotNull null
             val event = owner.eventKey(alert.seriesId, alert.airEpochMillis)
@@ -154,30 +267,36 @@ object NewEpisodeNotifications {
                 .setInputData(
                     workDataOf(
                         KEY_SERIES_ID to alert.seriesId,
-                        KEY_SERIES_NAME to alert.seriesName,
-                        KEY_EPISODE_LABEL to alert.episodeLabel,
+                        KEY_QUEUE to queue,
+                        KEY_SEASON to alert.season,
+                        KEY_NUMBER to alert.episode,
                         KEY_AIR_EPOCH_MILLIS to alert.airEpochMillis,
                         KEY_OWNER_PROFILE to owner.profileId,
                         KEY_OWNER_SCOPE to owner.scopeDigest,
                     ),
                 )
                 .addTag(NOTIFY_TAG)
+                .addTag(QUEUE_TAG + queue)
                 .addTag(event)
                 .build()
             event to request
         }
-        val current = captured.refreshForScheduling() ?: return@withLock false
         val submitted = mutableListOf<Operation>()
         var allCommitted = true
         val admitted = try {
             current.publishIfCurrent {
                 operation.ensureActive()
-                if (!isEnabled(context)) return@publishIfCurrent
+                if (!isEnabled(context) || queue != store.currentQueue() || store.settings(owner) != settings) {
+                    allCommitted = false
+                    return@publishIfCurrent
+                }
                 val now = System.currentTimeMillis()
                 // Keep due work for the same owner and a still-saved series, even if the next sweep
                 // found a later episode. An unrelated or legacy job never receives this protection.
                 for (work in previous) {
-                    if (!work.state.isFinished && !owner.retainsWork(work.tags, eligibleSeries, desiredEvents, now)) {
+                    val token = work.tags.firstOrNull { it.startsWith(QUEUE_TAG) }?.removePrefix(QUEUE_TAG)
+                    if (!work.state.isFinished && (!matchesEpisodeQueue(queue, token) ||
+                            !owner.retainsWork(work.tags, eligibleSeries, desiredEvents, now))) {
                         submitted += wm.cancelWorkById(work.id)
                     }
                 }
@@ -223,34 +342,38 @@ object NewEpisodeNotifications {
     internal fun postEpisodeAlert(
         context: Context,
         seriesId: String,
-        seriesName: String,
-        episodeLabel: String,
+        seriesName: String?,
         notificationTag: String,
         admit: (() -> Unit) -> Boolean,
     ): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return true
-        }
+        if (!canPost(context)) return true
+        val tv = context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK ==
+            Configuration.UI_MODE_TYPE_TELEVISION
         ensureChannel(context)
         val open = PendingIntent.getActivity(
             context,
             0,
-            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            Intent(context, if (tv) TvActivity::class.java else MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setContentTitle(seriesName)
-            .setContentText(episodeLabel)
+            .setContentTitle(seriesName?.takeIf { it.isNotBlank() } ?: context.getString(R.string.new_episode_channel_name))
+            .setContentText(context.getString(R.string.reminders_episode_today))
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setOnlyAlertOnce(true)
             .setSmallIcon(android.R.drawable.stat_notify_more)
             .setAutoCancel(true)
             .setContentIntent(open)
             .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
             .build()
         val manager = NotificationManagerCompat.from(context)
-        return admit { manager.notify(notificationTag, notificationId(seriesId), notification) }
+        return admit {
+            try {
+                manager.notify(notificationTag, notificationId(seriesId), notification)
+            } catch (_: SecurityException) {
+                // The user can withdraw permission between the final check and notify().
+            }
+        }
     }
 
     /** The event tag distinguishes episodes within this numeric notification ID range. */
@@ -259,11 +382,3 @@ object NewEpisodeNotifications {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
 }
-
-/** One series' next-episode alert to schedule: the copy plus the wall-clock air time in epoch millis. */
-internal data class UpcomingEpisodeAlert(
-    val seriesId: String,
-    val seriesName: String,
-    val episodeLabel: String,
-    val airEpochMillis: Long,
-)

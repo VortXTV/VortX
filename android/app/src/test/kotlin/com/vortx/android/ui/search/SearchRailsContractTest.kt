@@ -41,5 +41,38 @@ class SearchRailsContractTest {
         assertTrue(rails.contains("TvSearchCollectionsRail("))
         assertTrue(screen.contains("errorMessage = (state as? UiState.Error)?.message"))
     }
+    @Test fun visibleSearchOwnsTheSameLocalEditorAndGuardedCorrectionOnBothLayouts() {
+        for (file in listOf("screens/SearchResultRails.kt", "tv/TvSearchResultRails.kt")) {
+            val rails = source(file)
+            assertTrue(rails.contains("rememberSearchTitleRefinement("))
+            assertTrue(rails.contains("SearchRefinementBar("))
+            assertTrue(rails.contains("RefinedTitleRail("))
+            assertTrue(rails.contains("refinement.activate("))
+            assertTrue(rails.contains("controls.acceptsTitle("))
+            assertTrue(rails.contains("controls.acceptsPeople()"))
+            assertTrue(rails.contains("rememberPeopleResults(query)"))
+            assertTrue(rails.contains("items(pageActions)"))
+        }
+        for (file in listOf("screens/OtherScreens.kt", "screens/MergedDiscoverSearchScreen.kt", "tv/TvSearchScreen.kt")) {
+            assertTrue(source(file).substringAfter("SearchResultRails(").contains("controls = controls,"))
+        }
+        val lookup = source("screens/SearchResultRails.kt").substringAfter("fun rememberPeopleResults(")
+        assertFalse("People already wait on the debounced search admission", lookup.contains("delay("))
+        val editor = source("search/SearchRefinementBar.kt")
+        assertTrue(editor.contains("remember(query, controls.viewerGeneration)"))
+        assertTrue(editor.contains("TvFilterChip("))
+        assertTrue(editor.contains("FocusRequester()"))
+        assertFalse(editor.contains("rememberSaveable"))
+        assertFalse(editor.contains("searchPeople("))
+        assertFalse(editor.contains("onQueryChange"))
+        assertFalse(editor.contains("submitQuery("))
+        assertTrue(editor.contains("rememberRecommendations()"))
+        val local = editor.substringAfter("fun RefinedTitleRail(")
+        assertFalse(local.contains("PosterRail("))
+        assertFalse(local.contains("PosterCard("))
+        assertFalse(local.contains("LocalizedMetadataStore"))
+        assertFalse(local.contains("AsyncImage("))
+    }
+
     private fun source(path: String) = File("src/main/kotlin/com/vortx/android/ui/$path").readText()
 }

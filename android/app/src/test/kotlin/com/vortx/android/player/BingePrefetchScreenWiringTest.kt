@@ -153,6 +153,10 @@ class BingePrefetchScreenWiringTest {
         assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"sleep\")"))
         assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"queue\")"))
         assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"junk\")"))
+        assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"postPlay\")"))
+        val handoff = ended.indexOf("sourceSwitchCoordinator.offerEpisodeHandoff(")
+        assertTrue(ended.indexOf("if (offerPostPlay(s))") in 0 until handoff)
+        assertTrue(handoff in 0 until ended.indexOf("currentOnEnded()"))
     }
 
     @Test fun `every natural end, the kept-open one included, meets the end-of-file guard before it can advance`() {
@@ -164,7 +168,7 @@ class BingePrefetchScreenWiringTest {
         val guard = ended.indexOf(guardLine)
         assertTrue("the end effect checks the end against the expected runtime", guard >= 0)
         assertTrue("the end effect reads the hasEnded state the engine publishes", ended.indexOf("!playerState.hasEnded") in 0 until guard)
-        val rejected = ended.substring(guard).substringBefore("\n        }\n")
+        val rejected = ended.substring(guard).substringBefore("\n            }\n")
         assertTrue("the current file's protected story tightens the same terminal guard",
             screen.contains("(mayReadTitle || playerState.hasEnded) && skipTitle != null && !skipLookupComplete") &&
                 rejected.substringBefore("{").contains("skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers))"))
@@ -178,7 +182,7 @@ class BingePrefetchScreenWiringTest {
             assertTrue("$effect can retire the mount only after the finish", at > accepted)
         }
         assertTrue("the advance is the last step of the guarded effect",
-            ended.trimEnd().endsWith("BingeHandoffTrace.recorder.armAtEof()\n        currentOnEnded()\n    }"))
+            ended.trimEnd().endsWith("BingeHandoffTrace.recorder.armAtEof()\n            currentOnEnded()\n        }"))
     }
 
     @Test fun `an accepted episode the engine already opens parks the engine before the new session key`() {

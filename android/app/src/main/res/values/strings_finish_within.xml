@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="finish_within">Finish within</string>
+    <string name="finish_off">Off</string>
+    <string name="finish_minutes">%1$d min</string>
+    <string name="finish_hours">%1$d hr</string>
+    <string name="finish_hours_minutes">%1$d hr %2$d min</string>
+    <string name="finish_time_left">%1$s left</string>
+    <string name="finish_episode_left">S%1$d E%2$d · %3$s left</string>
+    <string name="finish_time_unknown">Time unknown</string>
+    <string name="finish_matches">Within limit · %1$d   Time unknown · %2$d</string>
+    <string name="finish_random_paused">Turn off Finish within to use Random pick.</string>
+    <string name="finish_replay">Finished titles count as full replays.</string>
+    <string name="finish_series">Shows use the current unfinished episode. Finished movies count as full replays.</string>
+    <string name="finish_offline_known">Ready downloads · %1$s left for timed titles · %2$d untimed</string>
+    <string name="finish_offline_unknown">Ready downloads · Time unknown for %1$d</string>
+    <string name="finish_offline_unavailable">Could not check which downloads are ready.</string>
+    <string name="finish_retry">Try again</string>
+</resources>

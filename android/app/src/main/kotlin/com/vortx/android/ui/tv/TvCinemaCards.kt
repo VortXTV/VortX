@@ -21,6 +21,9 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items as railItems
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.ContinueShelfHeader
+import com.vortx.android.ui.components.ContinueShelfArt
+import com.vortx.android.ui.components.continueCard
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,9 +44,11 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.VortXApplication
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.canOfferCardTrailer
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.PosterQuickActionMenu
 import com.vortx.android.ui.components.cinemaCardFacts
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.search.SearchResultSection
 import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.search.searchResultSectionHeaderKey
@@ -65,13 +70,17 @@ internal fun TvCinemaCard(
     width: Dp? = null,
     viewportWidth: Float? = null,
     onFocused: () -> Unit = {},
+    onBlurred: () -> Unit = {},
     focusRequester: FocusRequester? = null,
     continueWatching: Boolean = false,
     onRemoveFromContinueWatching: (() -> Unit)? = null,
+    onDetails: () -> Unit = onClick,
 ) {
     val colors = VortXTheme.colors
     val appContext = LocalContext.current.applicationContext
-    var menuOpen by remember(item.type, item.id) { mutableStateOf(false) }
+    val card = if (continueWatching) continueCard(item, tv = true) else null
+    val hasMenu = continueWatching || canOfferCardTrailer(item)
+    var menuOpen by remember(item) { mutableStateOf(false) }
     val continueWatchingWidth = if (continueWatching) {
         if (viewportWidth == null) {
             TvPosterLayoutPolicy.continueWatchingWidth()
@@ -90,24 +99,27 @@ internal fun TvCinemaCard(
             },
         ),
     ) {
-        if (continueWatching) {
+        if (hasMenu) {
             PosterQuickActionMenu(
                 item = item,
-                menu = PosterCardMenu.CONTINUE_WATCHING,
+                menu = if (continueWatching) PosterCardMenu.CONTINUE_WATCHING else PosterCardMenu.TRAILER_ONLY,
                 expanded = menuOpen,
                 onDismiss = { menuOpen = false },
-                onDetails = onClick,
+                onDetails = onDetails,
                 onRemoveFromContinueWatching = onRemoveFromContinueWatching,
                 repository = { (appContext as? VortXApplication)?.catalogRepository },
             )
         }
         Surface(
             onClick = onClick,
-            onLongClick = if (continueWatching) ({ menuOpen = true }) else null,
+            onLongClick = if (hasMenu) ({ menuOpen = true }) else null,
             modifier = Modifier
                 .fillMaxWidth()
-                .semantics { contentDescription = listOfNotNull(item.name, cinemaCardFacts(item), item.resumeLabel).joinToString(". ") }
-                .onFocusChanged { if (it.isFocused) onFocused() }
+                .semantics {
+                    contentDescription = card?.accessibleName ?:
+                        listOfNotNull(item.name.displayLabel(), cinemaCardFacts(item)?.displayLabel(), item.resumeLabel).joinToString(". ")
+                }
+                .onFocusChanged { if (it.isFocused) onFocused() else onBlurred() }
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
             shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.card),
             colors = ClickableSurfaceDefaults.colors(
@@ -117,7 +129,7 @@ internal fun TvCinemaCard(
                 focusedContentColor = colors.textPrimary,
                 disabledContainerColor = colors.control,
             ),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.035f),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = if (continueWatching && VortXTheme.reducedMotion) 1f else 1.035f),
             border = ClickableSurfaceDefaults.border(
                 border = Border(BorderStroke(1.dp, colors.hairline), shape = VortXShapes.card),
                 focusedBorder = Border(BorderStroke(TvDimens.focusBorder, colors.accentBright), shape = VortXShapes.card),
@@ -125,8 +137,14 @@ internal fun TvCinemaCard(
         ) {
             Column {
                 Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)) {
-                    TvPosterArt(item, landscape = true)
-                    val status = if (continueWatching) item.resumeLabel?.let { "Resume $it" } else if (item.watched) "Watched" else null
+                    if (card != null) ContinueShelfArt(item, card) { TvPosterArt(item, landscape = true) }
+                    else TvPosterArt(item, landscape = true)
+                    val status = when {
+                        card != null -> null
+                        continueWatching -> item.resumeLabel?.let { "Resume $it" }
+                        item.watched -> "Watched"
+                        else -> null
+                    }
                     status?.let {
                         Box(modifier = Modifier.fillMaxSize().background(VortXGlass.episodeShade))
                         Text(it, style = VortXTheme.type.label.copy(color = colors.textPrimary, shadow = VortXGlass.inkShadow),
@@ -138,14 +156,21 @@ internal fun TvCinemaCard(
                         }
                     }
                 }
-                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(item.name, style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    cinemaCardFacts(item)?.let {
-                        Text(it, style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (card?.options?.labels != false) Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(item.name.displayLabel(), style = VortXTheme.type.cardTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    (item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item))?.let {
+                        Text(it.displayLabel(), style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    card?.notes?.let {
+                        Text(it, style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                            maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
                     if (!continueWatching) {
                         Text(
-                            item.description?.takeIf(String::isNotBlank) ?: item.genres.take(3).joinToString(" · "),
+                            item.description?.takeIf(String::isNotBlank)?.displayLabel(multiline = true)
+                                ?: item.genres.take(3).joinToString(" · ") { it.displayLabel() },
                             style = VortXTheme.type.label.copy(color = colors.textTertiary),
                             minLines = 2,
                             maxLines = 2,
@@ -199,12 +224,14 @@ internal fun TvContinueWatchingRail(
     items: List<MetaItem>,
     onItem: (MetaItem) -> Unit,
     onRemove: (MetaItem) -> Unit,
+    onDetails: (MetaItem) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
         Column(modifier = Modifier.padding(horizontal = TvDimens.edge)) {
             Text("Pick up where you left off", style = VortXTheme.type.eyebrow)
             Text("Continue Watching", style = VortXTheme.type.sectionTitle)
         }
+        ContinueShelfHeader("continue", tv = true)
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             // Library's TV rail is measured at the point where it is rendered. The card itself retains the
             // 390-unit Apple baseline on a normal TV, but this measured width bounds split-screen/narrow TV
@@ -220,6 +247,7 @@ internal fun TvContinueWatchingRail(
                         onClick = { onItem(item) },
                         viewportWidth = viewportWidth,
                         continueWatching = true,
+                        onDetails = { onDetails(item) },
                         onRemoveFromContinueWatching = { onRemove(item) },
                     )
                 }

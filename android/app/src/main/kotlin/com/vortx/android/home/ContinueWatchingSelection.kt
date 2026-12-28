@@ -110,13 +110,27 @@ class ContinueWatchingAdmission internal constructor(
     internal val downloadedResumeOwner: PlaybackOwnerToken? = null,
     internal val renderedDownloadId: String? = null,
     internal val peerTarget: com.vortx.android.downloads.PeerReselection? = null,
+    internal val sourceChoice: MetaItem? = null,
+    private val acceptsPosition: () -> Boolean = { true },
     private val acceptsCapture: () -> Boolean,
 ) {
+    // A mounted player may legitimately advance its own clock. Only a pending press requires the exact position.
+    internal fun canStart(): Boolean = isCurrent() && runCatching(acceptsPosition).getOrDefault(false)
+
     fun isCurrent(): Boolean = downloadedResumeOwner?.let(PlaybackOwnerEpoch::isCurrent) != false &&
         runCatching(acceptsCapture).getOrDefault(false)
 }
 
+// Widening Float to Double is exact. Primitive equality keeps signed zeros equal and NaN unequal.
+private fun samePlaybackPosition(first: Number?, second: Number?): Boolean =
+    if (first == null) second == null else second != null && first.toDouble() == second.toDouble()
+
 internal fun MetaItem.matchesContinueWatchingResume(other: MetaItem): Boolean =
+    matchesContinueWatchingTarget(other) && samePlaybackPosition(resumeSeconds, other.resumeSeconds) &&
+        samePlaybackPosition(progress, other.progress) &&
+        continueWatchingActivityAtMillis == other.continueWatchingActivityAtMillis
+
+internal fun MetaItem.matchesContinueWatchingTarget(other: MetaItem): Boolean =
     id == other.id && type == other.type && preferredEpisode == other.preferredEpisode &&
         watched == other.watched && continueWatchingUnavailableMessage == other.continueWatchingUnavailableMessage
 
@@ -152,7 +166,7 @@ internal fun continueWatchingPermitIsCurrent(captured: ContinueWatchingPermit?, 
         continueWatchingOwnerIsKnown(current.owner, current.profileId) && renderedOwner == current.owner
 
 internal fun continueWatchingHeroCatalogs(rows: List<Catalog>): List<Catalog> =
-    rows.filterNot { it.id == HomeRail.CONTINUE_CATALOG_ID && it.readOnly }
+    rows.filterNot { isHomeWatchRail(it.id) && it.readOnly }
 
 /** Generic metadata enrichment has no CW owner lease; use the captured CW presentation unchanged. */
 internal fun continueWatchingMayUseGenericEnrichment(item: MetaItem): Boolean = item.continueWatchingPermit == null

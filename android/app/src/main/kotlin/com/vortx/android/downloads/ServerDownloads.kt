@@ -16,6 +16,16 @@ import java.util.UUID
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 
+/** Count a fractional millisecond against the budget. Conflicting clocks cannot prove a duration. */
+internal fun serverTripRuntime(ticks: Long?, durationMs: Long?): Long? {
+    val fromTicks = ticks?.let {
+        if (it !in 1L..864_000_000_000L) return null
+        1 + (it - 1) / 10_000
+    }
+    if (fromTicks != null && durationMs != null && fromTicks != durationMs) return null
+    return (fromTicks ?: durationMs)?.takeIf { it in 1L..86_400_000L }
+}
+
 /** Only an original selected in the foreground can issue a single worker grant. */
 internal object ServerDownloads {
     const val MARKER = "vortx-offline:original-v1"
@@ -44,12 +54,13 @@ internal object ServerDownloads {
     }
 
     fun visible(row: DownloadRecord, viewer: String?): Boolean {
+        if (row.remoteURL == OfflineSource.MARKER) return OfflineSource.visible(row, OfflineOwner.currentKey())
         val ref = row.serverOriginal ?: return !scoped(row)
         return (row.remoteURL == MARKER || recovered(row)) && ref.owner == viewer && row.headers == null
     }
 
     fun scoped(row: DownloadRecord) = row.serverOriginal != null || row.remoteURL == UNBOUND ||
-        row.remoteURL == MARKER || row.remoteURL == RECOVERED
+        row.remoteURL == MARKER || row.remoteURL == RECOVERED || row.remoteURL == OfflineSource.MARKER
 
     /** A recovered copy uses only the viewer and opaque edition fields of the local index.
      * It can never be used as a server grant, a playback locator or a resumable job. */
@@ -62,7 +73,8 @@ internal object ServerDownloads {
     fun requiresConsent(source: StreamSource): Boolean = source.isMediaServer ||
         source.vortxProvider?.let { runCatching { UUID.fromString(it).toString().equals(it, true) }.getOrDefault(false) } == true
 
-    fun visible(row: DownloadRecord) = !scoped(row) || visible(row, viewer())
+    fun visible(row: DownloadRecord) = !scoped(row) ||
+        visible(row, if (row.remoteURL == OfflineSource.MARKER) null else viewer())
 
     fun visibleRows(rows: List<DownloadRecord>): List<DownloadRecord> {
         if (rows.none(::scoped)) return rows
@@ -104,11 +116,21 @@ internal object ServerDownloads {
         if (value == null) return null
         val owner = value.opt("owner") as? String ?: return null
         val edition = value.opt("edition") as? String ?: return null
-        return ServerOriginalReference(owner, edition).takeIf { digestPattern.matches(owner) && digestPattern.matches(edition) }
+        val duration = when (val raw = value.opt("playerDurationMs")) {
+            null -> null
+            is Int -> raw.toLong()
+            is Long -> raw
+            else -> return null
+        }
+        val witness = value.opt("playerFileWitness")?.let { (it as? String)?.takeIf(digestPattern::matches) ?: return null }
+        if ((duration == null) != (witness == null)) return null
+        return ServerOriginalReference(owner, edition, duration, witness)
+            .takeIf { digestPattern.matches(owner) && digestPattern.matches(edition) }
     }
 
     /** Old streaming records have no proven owner. Keep files and identity, strip reusable transport. */
     fun sanitize(row: DownloadRecord, declared: Boolean = false): DownloadRecord {
+        if (OfflineSource.duration(row) != null) return row
         if (recovered(row)) return row.copy(poster = null, sourceName = "Recovered copy", qualityText = null,
             taskIdentifier = null, retryNote = null, errorText = null)
         if (row.remoteURL == MARKER && row.serverOriginal != null && row.headers == null &&
@@ -153,6 +175,7 @@ internal object ServerDownloads {
             type = if (episode == null) "movie" else "series", season = file.season, episode = file.episode,
             episodeReleaseAtMs = episode?.automaticReleaseAtMs,
             name = name, sourceName = "Server original", qualityText = quality, remoteURL = MARKER, serverOriginal = ref,
+            tripRuntimeMs = serverTripRuntime(file.ticks, file.plex?.durationMs),
             localFilename = "$id.${file.container}", bytesTotal = file.bytes)
         val grant = ServerDownloadGrant(file, ref, token, snapshot.generation, config.id)
         return ServerDownloadOffer(row, previous, grant).takeIf { grant.config() != null && original.current() }

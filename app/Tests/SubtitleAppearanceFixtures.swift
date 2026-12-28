@@ -9,6 +9,19 @@ import SwiftUI
 }
 @MainActor final class VortXSyncManager: ObservableObject {
     static let shared = VortXSyncManager()
+    static func suppressHousekeeping(_ changes: @escaping @MainActor () -> Void) { changes() }
+}
+@MainActor final class RecommendationFeedback: ObservableObject {
+    static let shared = RecommendationFeedback()
+    struct Viewer: Equatable {
+        let stamp: String
+        let epoch = UUID()
+    }
+    @Published var revision = 0
+    @Published var viewer: Viewer? = Viewer(stamp: "adult") { didSet { revision &+= 1 } }
+}
+@MainActor enum PlayerActionSettings {
+    static var canEdit = true
 }
 enum PinnedHTTPClient {
     struct Limits {

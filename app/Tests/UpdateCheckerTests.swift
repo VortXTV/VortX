@@ -204,6 +204,169 @@ func waitForSleeper(_ sleeper: ControlledSleeper, _ count: Int) async {
     }
 }
 
+@MainActor
+private func testUpdateNotices(_ check: (Bool, String) -> Void) async {
+    let suite = "UpdateCheckerTests.notices.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let preference = "vortx.local.updateNotices.v1.channel"
+    let cache = "stremiox.update.cachedRelease"
+    let dismissed = "stremiox.update.dismissedVersion"
+    let installed = "0.3.15"
+    let installedBuild = 233
+    let betaTag = "v0.3.17-beta.2"
+    let stableTag = "v0.3.16"
+
+    func appcastFixture(_ tag: String, flag: Any? = false, build: Int = 235) -> Data {
+        let version = String(tag.dropFirst().prefix { $0 != "-" })
+        let template = appcast(version: version, build: build)
+        let text = String(decoding: template, as: UTF8.self).replacingOccurrences(of: "v\(version)", with: tag)
+        var object = try! JSONSerialization.jsonObject(with: Data(text.utf8)) as! [String: Any]
+        var entry = object["mac"] as! [String: Any]
+        entry["prerelease"] = flag
+        object["mac"] = entry
+        return try! JSONSerialization.data(withJSONObject: object)
+    }
+
+    func row(_ tag: String, _ build: Int, prerelease: Bool = false, lite: Bool = false) -> [String: Any] {
+        let asset = lite ? "VortX-tvOS-lite-\(tag)-ci.ipa" : nil
+        let data = release(build: build, tag: tag, assetName: asset)
+        var row = (try! JSONSerialization.jsonObject(with: data) as! [[String: Any]])[0]
+        row["prerelease"] = prerelease
+        return row
+    }
+
+    func checker(_ loader: RoutedLoader, lite: Bool = false, build: Int = 233, version: String = "0.3.15") -> UpdateChecker {
+        UpdateChecker(defaults: defaults, requestLoader: { try await loader.load($0) },
+                      currentBuild: build, currentVersion: version, isLite: lite)
+    }
+
+    let mixed = try! JSONSerialization.data(withJSONObject: [
+        row(betaTag, 235), row("v0.3.18", 236, prerelease: true), row("v0.3.19-rc.1", 237),
+        row("v0.3.14", 500), row("v0.3.20", 232), row(stableTag, 234)
+    ])
+    defaults.set("stableOnly", forKey: preference)
+    for (tag, flag) in [(betaTag, false as Any?), ("v0.3.17", true), ("v0.3.17", nil),
+                        ("v0.3.17", "false"), ("v0.3.17-rc.1", false)] {
+        defaults.removeObject(forKey: cache)
+        let loader = RoutedLoader(appcast: .success((appcastFixture(tag, flag: flag), response(200))),
+                                  github: .success((mixed, response(200))))
+        let subject = checker(loader)
+        subject.checkNow()
+        await waitForManualCheckToFinish(subject)
+        check(subject.available?.tag == stableTag && subject.available?.build == 234,
+              "stable notices filter before ranking, including \(tag) with flag \(String(describing: flag))")
+    }
+    defaults.removeObject(forKey: cache)
+    let downgrade = try! JSONSerialization.data(withJSONObject: [
+        row("v0.3.14", 500), row("v0.3.20", 232), row("v0.3.15", installedBuild), row(betaTag, 235)
+    ])
+    let older = checker(RoutedLoader(appcast: .success((appcastFixture("v0.3.20", build: 232), response(200))),
+                                     github: .success((downgrade, response(200)))))
+    older.checkNow()
+    await waitForManualCheckToFinish(older)
+    older.presentAvailableIfNeeded(force: true)
+    check(older.available == nil && older.prompt == nil && older.manualOutcome == .upToDate,
+          "switching from a beta to stable notices never suggests an older version or build")
+
+    defaults.removeObject(forKey: cache)
+    let liteRows = try! JSONSerialization.data(withJSONObject: [
+        row("v0.3.21", 240), row(betaTag, 235, lite: true), row(stableTag, 234, lite: true)
+    ])
+    let liteLoader = RoutedLoader(appcast: .success((appcastFixture("v0.3.21"), response(200))),
+                                  github: .success((liteRows, response(200))))
+    let lite = checker(liteLoader, lite: true)
+    lite.checkNow()
+    await waitForManualCheckToFinish(lite)
+    let liteHosts = await liteLoader.requestedHosts
+    check(lite.available?.tag == stableTag && liteHosts == ["api.github.com"],
+          "TV Lite selects only a stable Lite IPA and still bypasses the Full appcast")
+
+    defaults.removeObject(forKey: cache)
+    defaults.set("invalid", forKey: preference)
+    let invalid = checker(RoutedLoader(appcast: .success((appcastFixture(betaTag), response(200))),
+                                       github: .success((Data("invalid".utf8), response(200)))))
+    invalid.checkNow()
+    await waitForManualCheckToFinish(invalid)
+    check(invalid.manualOutcome == .failure && invalid.available == nil,
+          "malformed preferences cannot enable beta notices or turn invalid data into a successful check")
+
+    defaults.removeObject(forKey: cache)
+    defaults.removeObject(forKey: preference)
+    defaults.set("prior", forKey: dismissed)
+    let betaLoader = RoutedLoader(appcast: .success((appcastFixture(betaTag), response(200))),
+                                  github: .success((mixed, response(200))))
+    let original = checker(betaLoader)
+    original.checkNow()
+    await waitForManualCheckToFinish(original)
+    original.presentAvailableIfNeeded()
+    let betaCache = defaults.data(forKey: cache)
+    check(original.prompt?.tag == betaTag && betaCache != nil && defaults.object(forKey: preference) == nil,
+          "without a saved choice, published betas stay eligible without inventing a preference")
+    defaults.set("stableOnly", forKey: preference)
+    let restored = checker(betaLoader)
+    restored.checkIfStale()
+    restored.presentAvailableIfNeeded(force: true)
+    check(restored.prompt == nil && restored.available == nil && defaults.object(forKey: cache) == nil,
+          "a cached Latest beta is suppressed before an automatic or forced presentation")
+
+    defaults.set(betaCache, forKey: cache)
+    original.setNoticeChannel(.stableOnly)
+    original.presentAvailableIfNeeded(force: true)
+    check(original.available == nil && original.prompt == nil && original.manualOutcome == .idle &&
+          defaults.object(forKey: cache) == nil && defaults.string(forKey: dismissed) == "prior",
+          "choosing stable clears a beta and its manual result without recording a dismissal")
+    let relaunch = checker(betaLoader)
+    check(relaunch.noticeChannel == .stableOnly, "the stable choice survives an update or relaunch")
+    relaunch.setNoticeChannel(.includeBetas)
+    let again = checker(betaLoader)
+    check(again.noticeChannel == .includeBetas && defaults.string(forKey: preference) == "includeBetas",
+          "explicit beta consent is remembered locally")
+    let choiceHosts = await betaLoader.requestedHosts
+    check(choiceHosts == ["vortx.tv"], "changing a notice choice never starts a network check")
+    again.checkNow()
+    await waitForManualCheckToFinish(again)
+    check(again.available?.tag == betaTag && again.available?.prerelease == false,
+          "the next explicit check may show the Latest beta")
+
+    defaults.removeObject(forKey: cache)
+    let delayed = GateLoader((mixed, response(200)))
+    let waiting = UpdateChecker(defaults: defaults, requestLoader: { await delayed.load($0) },
+                                currentBuild: installedBuild, currentVersion: installed)
+    waiting.checkNow()
+    await waitForCalls(delayed, 1)
+    waiting.setNoticeChannel(.stableOnly)
+    check(waiting.isManualCheckInProgress, "a preference change preserves an in-flight check")
+    await delayed.resumeFirst()
+    await waitForManualCheckToFinish(waiting)
+    waiting.presentAvailableIfNeeded()
+    check(waiting.prompt?.tag == stableTag && waiting.available?.build == 234,
+          "a delayed response can only present the currently selected channel")
+    waiting.dismissPrompt()
+    waiting.setNoticeChannel(.includeBetas)
+    waiting.setNoticeChannel(.stableOnly)
+    waiting.presentAvailableIfNeeded()
+    check(waiting.available?.tag == stableTag && waiting.prompt == nil &&
+          defaults.string(forKey: dismissed) == "0.3.16.234",
+          "stable builds stay available and Later survives preference changes")
+    waiting.presentAvailableIfNeeded(force: true)
+    check(waiting.prompt?.tag == stableTag && waiting.prompt?.notes == waiting.available?.notes,
+          "explicit review reuses the chosen build and its release notes")
+
+    let trustedLoader = RoutedLoader(appcast: .success((appcastFixture(stableTag, build: 234), response(200))),
+                                     github: .failure(ScriptedLoader.Failure.exhausted))
+    let trusted = checker(trustedLoader)
+    trusted.checkNow()
+    await waitForManualCheckToFinish(trusted)
+    let checkedHosts = await trustedLoader.requestedHosts
+    check(trusted.available?.size == 103 && checkedHosts == ["vortx.tv"],
+          "stable appcast retains integrity data without an extra request")
+    let upgraded = checker(trustedLoader, build: 234, version: "0.3.16")
+    upgraded.checkIfStale()
+    check(upgraded.noticeChannel == .stableOnly && upgraded.available == nil && defaults.object(forKey: cache) == nil,
+          "updating over the offered build preserves notice consent and discards the old offer")
+}
+
 @main
 struct UpdateCheckerTests {
     static func main() async {
@@ -212,6 +375,7 @@ struct UpdateCheckerTests {
             if condition { print("PASS  \(message)") }
             else { failures += 1; print("FAIL  \(message)") }
         }
+        await testUpdateNotices(check)
 
         func previewRelease(_ notes: String) -> UpdateChecker.Release {
             .init(version: "0.3.16", build: 234, name: "VortX 0.3.16", notes: notes,

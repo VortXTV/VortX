@@ -1,6 +1,11 @@
 package com.vortx.android.debrid
 
+import com.vortx.android.diagnostics.DeviceServiceHealth
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.diagnostics.HealthStatus
+import com.vortx.android.diagnostics.healthExchangeResult
+import com.vortx.android.diagnostics.healthReply
+import com.vortx.android.diagnostics.healthTransportFailure
 import com.vortx.android.engine.SourceDecisions
 import com.vortx.android.usenet.AddonUsenetSelection
 import com.vortx.android.usenet.UsenetFallbackCreates
@@ -101,8 +106,15 @@ internal suspend fun claimProviderPlay(): Boolean {
     return play.current() && play.spent.compareAndSet(false, true)
 }
 
+/** Cache checks have no submission credential. Hold one anonymous lifetime across all chunks. */
+private class CacheService(service: DebridService) : AbstractCoroutineContextElement(Key) {
+    val health = DeviceServiceHealth.debrid(service)
+    companion object Key : CoroutineContext.Key<CacheService>
+}
+
 private class ProviderCredential(val service: DebridService, val snapshot: DebridCredentialSnapshot) :
     AbstractCoroutineContextElement(Key) {
+    val health = DeviceServiceHealth.debrid(service)
     companion object Key : CoroutineContext.Key<ProviderCredential>
 }
 
@@ -587,13 +599,14 @@ internal class DebridResolver(
         hashes: List<String>,
         expectedOwner: DebridOwnerToken? = null,
     ): Map<String, List<DebridFile>> {
+        val cacheService = CacheService(service)
         val owner = expectedOwner ?: keys.ownerToken() ?: return emptyMap()
         if (!keys.isCurrent(owner)) return emptyMap()
         if (hashes.isEmpty() || !keys.isConfigured(service, owner)) return emptyMap()
         val normalized = hashes.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         if (normalized.isEmpty()) return emptyMap()
         return try {
-            withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO + cacheService) {
                 when (service) {
                     DebridService.TOR_BOX -> torBoxCheckCache(normalized, owner)
                     DebridService.REAL_DEBRID -> emptyMap()   // removed upstream
@@ -1223,6 +1236,7 @@ internal class DebridResolver(
         nzbMd5s: List<String>,
         expectedOwner: DebridOwnerToken? = null,
     ): Map<String, List<DebridFile>> {
+        val cacheService = CacheService(DebridService.TOR_BOX)
         val owner = expectedOwner ?: keys.ownerToken() ?: return emptyMap()
         if (!keys.isCurrent(owner)) return emptyMap()
         if (nzbMd5s.isEmpty() || !keys.isConfigured(DebridService.TOR_BOX, owner)) {
@@ -1231,7 +1245,7 @@ internal class DebridResolver(
         val normalized = nzbMd5s.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         if (normalized.isEmpty()) return emptyMap()
         return try {
-            withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO + cacheService) {
                 val out = HashMap<String, List<DebridFile>>()
                 val apiKey = keys.key(DebridService.TOR_BOX, owner)
                 if (apiKey.isEmpty()) return@withContext emptyMap()
@@ -1599,7 +1613,7 @@ internal class DebridResolver(
                         conn.setRequestProperty("Authorization", "Bearer ${snapshot.key}")
                         sendCancellable(conn) {
                             try {
-                                if (conn.responseCodeSafe() != 200 ||
+                                if (received(conn.responseCodeSafe()) != 200 ||
                                     conn.getHeaderField("Age")?.trim()?.let { it != "0" } == true)
                                     throw DebridException.NotReady
                                 conn.inputStream.use(CloudLibraryComparison::envelope)
@@ -2055,6 +2069,15 @@ internal class DebridResolver(
     // entry point already switched context), and each connection sets finite connect/read timeouts.
     // ------------------------------------------------------------------------------------------------
 
+    // Classify the received code before 401 and 403 collapse into the same playback error.
+    private class ReceivedStatus {
+        var health: HealthStatus? = null
+        fun received(code: Int): Int {
+            health = healthReply(code)
+            return code
+        }
+    }
+
     /// Run a blocking request on [conn] such that a coroutine cancellation (a raced / timed-out resolve leg)
     /// DISCONNECTS the socket, so an in-flight connect/write/read is unblocked promptly instead of parking its
     /// IO thread until the finite connect/read timeout. [HttpURLConnection] reads are NOT interruptible by
@@ -2065,15 +2088,19 @@ internal class DebridResolver(
     /// execute()'s finally disconnects safely overlap. Mirrors the Apple URLSession task cancel tearing down
     /// the socket. Credential-bound calls are enqueued under the revision lock. No blocking I/O
     /// runs under that lock, and a retired action is checked again before the worker touches the socket.
-    private suspend fun <T> sendCancellable(conn: HttpURLConnection, block: () -> T): T =
+    private suspend fun <T> sendCancellable(conn: HttpURLConnection, block: ReceivedStatus.() -> T): T =
         sendCancellable(conn::disconnect, null, block)
 
-    private suspend fun <T> sendCancellable(disconnect: () -> Unit, beforeDispatch: (() -> Unit)?, block: () -> T): T =
+    private suspend fun <T> sendCancellable(disconnect: () -> Unit, beforeDispatch: (() -> Unit)?, block: ReceivedStatus.() -> T): T =
         suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { runCatching { disconnect() } }
             val credential = cont.context[ProviderCredential]
+            val permit = if (credential != null) credential.health else cont.context[CacheService]?.health
             val request = Runnable {
                 if (!cont.isActive) return@Runnable
+                val observation = permit?.begin()
+                val reply = ReceivedStatus()
+                var dispatched = false
                 val outcome = runCatching {
                     if (cont.context[ProviderPlay]?.current?.invoke() == false ||
                         cont.context[TorrentInstallation]?.let { credential == null || !it.permits(credential.service) } == true ||
@@ -2084,9 +2111,11 @@ internal class DebridResolver(
                     // A denied or cancelled worker must leave the one-use fallback available.
                     if (!cont.isActive) return@Runnable
                     beforeDispatch?.invoke()
-                    block()
+                    dispatched = true
+                    reply.block()
                 }
                 if (outcome.isFailure) runCatching { disconnect() }
+                if (cont.isActive) observation?.finish(healthExchangeResult(dispatched, outcome.exceptionOrNull(), reply.health))
                 cont.resumeWith(outcome)
             }
             if (credential == null) request.run()
@@ -2124,7 +2153,7 @@ internal class DebridResolver(
             return sendCancellable(conn::disconnect, beforeDispatch) {
                 if (bytes != null) conn.outputStream.use { it.write(bytes) }
                 if (!empty) execute(conn) else try {
-                    requireSuccess(conn.responseCodeSafe()) { conn.getHeaderField("Retry-After") }
+                    requireSuccess(received(conn.responseCodeSafe())) { conn.getHeaderField("Retry-After") }
                     JSONObject()
                 } finally { conn.disconnect() }
             }
@@ -2136,13 +2165,14 @@ internal class DebridResolver(
         return sendCancellable(call::cancel, beforeDispatch) {
             try {
                 call.execute().use { response ->
-                    requireSuccess(response.code) { response.header("Retry-After") }
+                    requireSuccess(received(response.code)) { response.header("Retry-After") }
                     if (empty) JSONObject() else JSONObject(
                         ProviderInventory.body(response.body.contentLength()) { response.body.byteStream() })
                 }
             } catch (error: DebridException) {
                 throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                healthTransportFailure(error)?.let { health = it }
                 throw DebridException.Provider("unconfirmed response")
             }
         }
@@ -2198,9 +2228,9 @@ internal class DebridResolver(
     }
 
     /// Decode only a bounded success response. The finally block closes failed connections too.
-    private fun execute(conn: HttpURLConnection): JSONObject {
+    private fun ReceivedStatus.execute(conn: HttpURLConnection): JSONObject {
         try {
-            requireSuccess(conn.responseCodeSafe()) { conn.getHeaderField("Retry-After") }
+            requireSuccess(received(conn.responseCodeSafe())) { conn.getHeaderField("Retry-After") }
             val text = ProviderInventory.body(conn.contentLengthLong) { conn.inputStream }
             return runCatching { JSONObject(text) }.getOrElse {
                 throw DebridException.Provider("decode: ${it.message}")
@@ -2220,9 +2250,9 @@ internal class DebridResolver(
     }
 
     /// The array twin of [execute] uses the same response limit.
-    private fun executeArray(conn: HttpURLConnection): Pair<JSONArray, Int?> {
+    private fun ReceivedStatus.executeArray(conn: HttpURLConnection): Pair<JSONArray, Int?> {
         try {
-            val code = conn.responseCodeSafe()
+            val code = received(conn.responseCodeSafe())
             requireSuccess(code) { conn.getHeaderField("Retry-After") }
             val total = conn.getHeaderField("X-Total-Count")?.trim()?.toIntOrNull()
             if (code == 204) return JSONArray() to total

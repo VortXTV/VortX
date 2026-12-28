@@ -47,7 +47,8 @@ export function playerShortcuts() {
 /** Nearby taps share a target. A held key never races an idle timer before keyup. */
 const TAP_WINDOW_MS = 200;
 
-export function createKeySeek(video: HTMLVideoElement, allowed: () => boolean, preview: (time: number | null) => void) {
+export function createKeySeek(video: HTMLVideoElement, allowed: () => boolean, preview: (time: number | null) => void,
+  seek: (time: number) => void = time => { video.currentTime = time; }) {
   let pending: { key: PlayerKey; time: number; repeats: number; released: boolean } | null = null;
   let timer = 0;
   function cancel(): boolean {
@@ -81,7 +82,7 @@ export function createKeySeek(video: HTMLVideoElement, allowed: () => boolean, p
     const commit = () => {
       if (request !== pending) return;
       if (allowed() && !isTypingTarget(document.activeElement) && Number.isFinite(video.duration) && video.duration > 0) {
-        video.currentTime = Math.min(request.time, video.duration);
+        seek(Math.min(request.time, video.duration));
       }
       cancel();
     };

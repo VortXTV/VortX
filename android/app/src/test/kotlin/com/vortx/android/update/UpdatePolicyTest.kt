@@ -22,7 +22,7 @@ class UpdatePolicyTest {
         currentBuild: Int = 188,
         flavor: String = "full",
     ): UpdatePolicy.UpdateDecision =
-        UpdatePolicy.evaluateFeed(feed, currentBuild, flavor, "com.vortx.android")
+        UpdatePolicy.evaluateFeed(feed, currentBuild, flavor, "com.vortx.android", currentVersion = "0.3.15")
 
     // ------------------------------------------------------------------
     // Split container builders (schemaVersion 2 is mandatory)
@@ -40,7 +40,7 @@ class UpdatePolicyTest {
         notes: String = "\"Stability fixes.\"",
         prerelease: String = "false",
         signed: String = "true",
-        apk: String = "https://github.com/VortXTV/VortX/releases/download/v0.3.15/VortX-0.3.15-$flavorKey-universal.apk",
+        apk: String = "https://github.com/VortXTV/VortX/releases/download/v0.3.15/VortX-0.3.15-$flavorKey-${if (flavorKey == "play") "media3" else "mpv"}-universal.apk",
         url: String? = apk,
         size: Any = 123_456_789L,
         sha256: String = "a".repeat(64),
@@ -312,7 +312,7 @@ class UpdatePolicyTest {
         assertTrue("artifact should be play flavor",
             offer.release.artifactUrl.contains("play"))
         assertFalse("artifact should NOT be full flavor",
-            offer.release.artifactUrl.contains("full-universal"))
+            offer.release.artifactUrl.contains("full-mpv-universal"))
     }
 
     @Test
@@ -529,6 +529,100 @@ class UpdatePolicyTest {
                 evaluate(splitAppcast(genuine.replace(value, replacement), null), currentBuild = 285)
                     is UpdatePolicy.UpdateDecision.Malformed,
             )
+        }
+    }
+
+    private fun publicBeta(flavor: String, prerelease: Boolean = false, build: Int = 189): String {
+        val tag = "v0.3.15-beta.2"
+        val engine = if (flavor == "full") "mpv" else "media3"
+        val url = "https://github.com/VortXTV/VortX/releases/download/$tag/VortX-0.3.15-$flavor-$engine-universal.apk"
+        return flavorEntry(flavor, tag = tag, build = build, prerelease = prerelease.toString(), apk = url)
+            .replace("\"apk\": \"$url\",", "")
+    }
+
+    @Test
+    fun stableOnlyFiltersBothKindsOfPublicBetaWithoutChangingDismissalsOrUpgradeOrder() {
+        for (flavor in listOf("full", "play")) {
+            val stable = (evaluate(splitAppcast(flavorEntry("full"), flavorEntry("play")), flavor = flavor)
+                as UpdatePolicy.UpdateDecision.Offer).release
+            assertFalse(stable.isPrerelease)
+            for (flag in listOf(true, false)) {
+                // Latest betas carry prerelease=false. The selected child, not the root, identifies our APK.
+                val feed = splitAppcast(publicBeta("full", flag), publicBeta("play", flag))
+                val beta = (evaluate(feed, flavor = flavor) as UpdatePolicy.UpdateDecision.Offer).release
+                assertTrue(beta.isPrerelease)
+                val memory = UpdateChecker.SurfaceMemory()
+                assertFalse(memory.shouldSurface(beta, includeBetas = false, dismissed = null))
+                assertTrue(memory.shouldSurface(stable, includeBetas = false, dismissed = null))
+                assertTrue(memory.shouldSurface(beta, includeBetas = true, dismissed = null))
+                assertFalse(memory.shouldSurface(beta, includeBetas = true, dismissed = beta.key))
+                assertTrue(memory.claimPopup(beta.key))
+                memory.later(beta.key)
+                assertFalse(memory.shouldSurface(beta, includeBetas = false, dismissed = null))
+                assertFalse(memory.shouldSurface(beta, includeBetas = true, dismissed = null))
+                assertFalse(memory.claimPopup(beta.key))
+                assertTrue(evaluate(feed, currentBuild = 189, flavor = flavor) is UpdatePolicy.UpdateDecision.None)
+                assertTrue(evaluate(feed, currentBuild = 190, flavor = flavor) is UpdatePolicy.UpdateDecision.None)
+                val next = splitAppcast(publicBeta("full", flag, 190), publicBeta("play", flag, 190))
+                val newer = (evaluate(next, currentBuild = 189, flavor = flavor) as UpdatePolicy.UpdateDecision.Offer).release
+                assertTrue(memory.shouldSurface(newer, includeBetas = true, dismissed = beta.key))
+            }
+        }
+    }
+
+    @Test
+    fun stableMustAlsoIdentifyTheExactInstalledEditionAndBuild() {
+        for ((flavor, edition) in mapOf("full" to "full-mpv", "play" to "play-media3")) {
+            val other = if (flavor == "play") "full-mpv" else "play-media3"
+            val entry = flavorEntry(flavor)
+            val wrong = listOf(
+                entry.replace(edition, other),
+                entry.replace("universal.apk", "arm64-v8a.apk"),
+                entry.replace("-universal.apk", ".aab"),
+                entry.replace("\"artifactType\": \"apk\"", "\"artifactType\": \"aab\""),
+                entry.replace("\"applicationId\": \"com.vortx.android\",", ""),
+                flavorEntry(flavor, extraFields = ", \"versionCode\": 182"),
+            )
+            for ((index, candidate) in wrong.withIndex()) {
+                val feed = splitAppcast(candidate, candidate)
+                assertTrue("accepted mismatched $flavor entry #$index",
+                    evaluate(feed, flavor = flavor) is UpdatePolicy.UpdateDecision.Malformed)
+            }
+        }
+    }
+
+    @Test
+    fun higherCodeCannotAdvertiseAnOlderMarketingVersion() {
+        for (flavor in listOf("full", "play")) {
+            val feed = splitAppcast(flavorEntry("full"), flavorEntry("play"))
+            fun against(version: String) = UpdatePolicy.evaluateFeed(
+                feed, 188, flavor, "com.vortx.android", currentVersion = version,
+            )
+            assertTrue(against("0.3.15") is UpdatePolicy.UpdateDecision.Offer)
+            assertTrue(against("0.3.9") is UpdatePolicy.UpdateDecision.Offer)
+            assertTrue(against("0.3.16") is UpdatePolicy.UpdateDecision.None)
+            assertTrue(against("0.10.1") is UpdatePolicy.UpdateDecision.None)
+            assertTrue(against("1.0.0") is UpdatePolicy.UpdateDecision.None)
+            assertTrue(against("invalid") is UpdatePolicy.UpdateDecision.Malformed)
+        }
+    }
+
+    @Test
+    fun malformedChannelOrPackageCannotMasqueradeAsStable() {
+        val beta = publicBeta("full")
+        val invalid = listOf(
+            beta.replace("\"prerelease\": false,", ""),
+            beta.replace("\"prerelease\": false", "\"prerelease\": null"),
+            beta.replace("\"tag\": \"v0.3.15-beta.2\",", ""),
+            beta.replace("\"tag\": \"v0.3.15-beta.2\"", "\"tag\": \"v0.3.15\""),
+            beta.replace("beta.2", "rc.1"),
+            beta.replace("/v0.3.15-beta.2/", "/v0.3.15-beta.1/"),
+            beta.replace("-full-mpv-", "-play-media3-"),
+            beta.replace("\"com.vortx.android\"", "42"),
+        )
+        invalid.forEachIndexed { index, entry ->
+            assertTrue("accepted ambiguous notice #$index",
+                evaluate(splitAppcast(entry, null)) is UpdatePolicy.UpdateDecision.Malformed)
         }
     }
 

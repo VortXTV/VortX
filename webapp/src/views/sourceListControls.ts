@@ -11,8 +11,9 @@ import {
   type SourceRangeFacet,
 } from "../lib/sourceQuickFilters";
 import type { RankedGroup } from "../lib/streamRanking";
+import { usenetOrders, type UsenetOrder } from "../lib/usenetSort";
 
-// The controls above a title's source list: the order (Best / Size / Seeders), the range and codec list
+// The controls above a title's source list: the order (Add-on / Best / Size / Seeders), the range and codec list
 // filters with their choices, a one-line note on what those filters mean, and the count of sources the Streams
 // settings hide. Markup only: the Detail view owns the state and the clicks. Every control is a button so the
 // TV remote can reach it.
@@ -21,6 +22,7 @@ import type { RankedGroup } from "../lib/streamRanking";
 export type QuickMenu = "range" | "codec";
 
 const SORT_CHOICES: readonly { id: SourceSort; label: string }[] = [
+  { id: "addon", label: "Add-on" },
   { id: "best", label: "Best" },
   { id: "size", label: "Size" },
   { id: "seeders", label: "Seeders" },
@@ -94,8 +96,11 @@ function menuChoices(menu: QuickMenu, filters: SourceQuickFilters, index: Source
 export interface SourceToolsView {
   sort: SourceSort;
   otherSort?: SourceSort;
+  usenet?: UsenetOrder;
   extra: number;
   limited: boolean;
+  compatibleOnly?: boolean;
+  showExplanations: boolean;
   filters: SourceQuickFilters;
   menu: QuickMenu | null;
   /** The listed groups before the range and codec filters, for the counts: only the chosen add-on's when one is. */
@@ -104,7 +109,7 @@ export interface SourceToolsView {
 
 /** The order buttons, the range and codec chips (plus Reset once one is used), the open choices, and the note. */
 export function sourceTools(view: SourceToolsView): string {
-  const active = quickFiltersActive(view.filters);
+  const active = quickFiltersActive(view.filters) || view.compatibleOnly;
   function sortButtons(sort: SourceSort, action: string, title: string): string {
     const buttons = SORT_CHOICES.map(({ id, label }) =>
       `<button class="seg${sort === id ? " selected" : ""}" data-action="${action}" data-sort="${id}" aria-pressed="${sort === id}">${label}</button>`
@@ -115,16 +120,26 @@ export function sourceTools(view: SourceToolsView): string {
     ? `<span class="muted small">Instant filter</span>${sortButtons(view.sort, "source-sort", "Sort links matching the Instant filter")}
        <span class="muted small">Other sources</span>${sortButtons(view.otherSort, "source-other-sort", "Sort other sources")}`
     : sortButtons(view.sort, "source-sort", "Sort sources by");
+  const usenet = view.usenet ? `<div class="source-quick usenet-order" role="group" aria-label="Sort direct Usenet links" aria-describedby="usenet-order-help">
+      <span>Usenet</span>${usenetOrders.map(({ id, title }) =>
+        `<button type="button" class="chip${view.usenet === id ? " selected" : ""}" data-action="usenet-sort" data-sort="${id}" aria-pressed="${view.usenet === id}">${title}</button>`
+      ).join("")}
+    </div><p class="source-guidance" id="usenet-order-help">${view.usenet === "availability"
+      ? "Links marked instant by the add-on come first. This does not confirm a cache hit."
+      : view.usenet === "status" ? "Previously played links come first when history is visible. Unavailable links come last."
+      : view.usenet === "original" ? "Original follows the list order above. Only direct Usenet links move."
+      : "Unknown sizes come last. Other sources keep their places."}</p>` : "";
   const limit = view.extra ? `<button class="chip" data-action="source-limit" aria-pressed="${view.limited}">${view.limited
     ? "Show " + view.extra + " more" : view.otherSort ? "Top 3 per add-on in each group" : "Top 3 per add-on"}</button>` : "";
   const reset = active ? `<button class="chip" data-action="quick-reset">Reset list filters</button>` : "";
-  const help = active || view.menu ? `<p class="muted small source-help">${escapeHtml(LIST_ONLY_HELP)}</p>` : "";
+  const help = view.showExplanations && (active || view.menu) ? `<p class="muted small source-help">${escapeHtml(LIST_ONLY_HELP)}</p>` : "";
   return `<div class="source-tools">
       ${order}
       <button class="chip" data-action="source-separate" aria-pressed="${!!view.otherSort}">${view.otherSort ? "Combine sources" : "Group by Instant filter"}</button>${limit}
       <div class="source-quick" role="group" aria-label="Source list filters">${
-        menuChip("range", view.filters, view.menu)}${menuChip("codec", view.filters, view.menu)}${reset}</div>
-    </div>${view.menu ? menuChoices(view.menu, view.filters, view.index) : ""}${help}`;
+        menuChip("range", view.filters, view.menu)}${menuChip("codec", view.filters, view.menu)}
+        <button class="chip${view.compatibleOnly ? " selected" : ""}" data-action="source-compatible" aria-pressed="${!!view.compatibleOnly}">${view.compatibleOnly ? "Show all formats" : "Likely compatible only"}</button>${reset}</div>
+    </div>${view.menu ? menuChoices(view.menu, view.filters, view.index) : ""}${help}${usenet}`;
 }
 
 /** "2 sources hidden by your filters." with Show them, or, while they are shown, how many and Hide them again. */

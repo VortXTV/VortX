@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sound_settings_title">Ночной режим и громкость</string>
+    <string name="sound_settings_search">ночной режим, громкость, ограничение, расписание, сквозная передача, ресивер, декодирование</string>
+    <string name="sound_night_schedule">Ночной режим по расписанию</string>
+    <string name="sound_night_detail">По местному времени устройства. Требуется моно или стерео PCM через встроенные динамики или HDMI.</string>
+    <string name="sound_start">Начало · %1$s</string>
+    <string name="sound_end">Конец · %1$s</string>
+    <string name="sound_equal_times">Чтобы включить расписание, укажите разное время начала и конца.</string>
+    <string name="sound_lower">Уменьшить значение «%1$s»</string>
+    <string name="sound_raise">Увеличить значение «%1$s»</string>
+    <string name="sound_ceiling">Предел громкости плеера · %1$d%%</string>
+    <string name="sound_ceiling_detail">Для этого профиля на данном устройстве. При снижении предела усиление отключается. Громкость устройства и ресивера регулируется отдельно.</string>
+    <string name="sound_decode_detail">Выберите форматы, которые VortX Player будет декодировать вместо отправки на ресивер при сквозной передаче звука.</string>
+    <string name="sound_decode">Декодировать %1$s</string>
+    <string name="sound_night_hours">Ночной режим · %1$s – %2$s</string>
+    <string name="sound_manual">Звук выбран вручную для этого видео. Вернуться к расписанию</string>
+    <string name="sound_auto">Ручной выбор звука отменяет расписание для этого видео.</string>
+    <string name="sound_player_encoded">Плеер передаёт кодированный звук. Декодирование и громкость на ресивере не подтверждены.</string>
+    <string name="sound_player_pcm">Плеер выводит декодированный звук PCM. Обработка на ресивере неизвестна.</string>
+    <string name="sound_player_unknown">Ожидание подтверждения формата вывода.</string>
+    <string name="sound_player_reset">Без расписания режим звука сбрасывается при паузе или смене выхода.</string>
+    <string name="sound_filters_missing">Режимы «Диалоги» и «Ночной» недоступны в VortX Player.</string>
+    <string name="sound_needs_pcm">Для режимов звука нужен моно или стерео PCM через встроенные динамики или HDMI.</string>
+</resources>

@@ -295,7 +295,7 @@ enum LocalNNTPPlaybackPolicyTests {
         let tvResume = section(tv, "private func maybeResume()", "private func saveProgress(")
         check(tvResume.contains("TVLocalNNTPShortResumePolicy.admits(")
               && tvResume.contains("ownerMatches: localNNTPShortResume?.owner == coordinator.player?.activeLoadToken")
-              && tvResume.contains("guard r > 5 || shortResumeAdmitted, midPlayRecovery || r < duration - 10"),
+              && tvResume.contains("guard r > 5 || shortResumeAdmitted || (isTrailer && midPlayRecovery && r > 0 && r < duration),\n              midPlayRecovery || r < duration - 10 else {"),
               "TV actual maybeResume uses tested short gate and preserves ordinary near-end behavior")
         check(tvResume.contains("else if shortResumeAdmitted, hasStartedPlaying")
               && tvResume.contains("coordinator.player?.seekForResume(to: target)"),

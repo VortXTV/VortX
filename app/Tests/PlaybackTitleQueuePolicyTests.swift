@@ -19,16 +19,39 @@ private enum PlaybackTitleQueuePolicyTests {
 
     static func main() {
         validation()
+        selectedEntryNext()
         orderingAndIdentity()
         boundedAdmission()
         playlistBatchImport()
         staleTickets()
         failureAndRetry()
         finishingAndManualSkip()
-        print("PlaybackTitleQueuePolicy: 7 groups, \(assertions) assertions passed")
+        print("PlaybackTitleQueuePolicy: 8 groups, \(assertions) assertions passed")
     }
 
     private static func validation() {
+        for unsafe in ["https://example.invalid/a", "magnet:?xt=example", "file:///example", "Bearer fixture", "token=fixture",
+                       "https%3A%2F%2Fexample.invalid", "access_token=fixture", "refresh_token=fixture",
+                       "passphrase: fixture", "//example.invalid/private", "https%253A%252F%252Fexample.invalid",
+                       "https%3A%2F%2Fexample.invalid 20%", "X-API-KEY: fixture", "Session=fixture", "Credentials: fixture"] {
+            expect(PlaybackTitleQueuePolicy.Candidate(contentID: unsafe, type: "movie", title: "Title") == nil,
+                   "refuse locator or credential as catalog identity")
+            expect(PlaybackTitleQueuePolicy.Candidate(contentID: "series", type: "series", title: "Title", videoIDHint: unsafe) == nil,
+                   "refuse locator or credential as video")
+            expect(PlaybackTitleQueuePolicy.Candidate(contentID: "series", type: "series", title: unsafe) == nil,
+                   "refuse locator or credential as title")
+        }
+        expect(PlaybackTitleQueuePolicy.Candidate(contentID: "show", type: "movie", title: "100% Ordinary") != nil,
+               "ordinary percent remains valid")
+        guard let legacy = PlaybackTitleQueuePolicy.Candidate(contentID: "show", type: "series",
+                title: "Show", episodeLabel: "S1E2") else { fatalError("legacy document must remain readable") }
+        var queue = PlaybackTitleQueuePolicy()
+        let id = UUID()
+        expect(!queue.enqueue(legacy, placement: .last) && !queue.appendCandidates([movie(), legacy]),
+               "coordinates without identity never enqueue a different episode or part of a playlist")
+        expect(queue.restorePending([.init(id: id, candidate: legacy)]) && queue.nextTicket() == nil,
+               "legacy coordinate row cannot mint playback authority")
+        expect(queue.remove(id) && queue.count == 0, "legacy entry remains removable")
         expect(PlaybackTitleQueuePolicy.Candidate(contentID: "", type: "movie", title: "Title") == nil, "empty ID")
         expect(PlaybackTitleQueuePolicy.Candidate(contentID: "a\n", type: "movie", title: "Title") == nil, "control character")
         expect(PlaybackTitleQueuePolicy.Candidate(contentID: "a", type: "live", title: "Title") == nil, "live is not finite queue media")
@@ -37,6 +60,28 @@ private enum PlaybackTitleQueuePolicyTests {
         expect(PlaybackTitleQueuePolicy.Candidate(contentID: "a", type: "movie", title: String(repeating: "é", count: 257)) == nil, "UTF8 title budget")
         expect(PlaybackTitleQueuePolicy.Candidate(contentID: "a", type: "movie", title: "Title", videoIDHint: "different") == nil, "movie cannot carry unrelated video")
         expect(PlaybackTitleQueuePolicy.Candidate(contentID: "kitsu:42", type: "series", title: "Series", videoIDHint: "kitsu:42:1:2", episodeLabel: "S1E2") != nil, "provider ID and exact episode survive")
+    }
+
+    private static func selectedEntryNext() {
+        var queue = PlaybackTitleQueuePolicy()
+        let repeated = movie("duplicate")
+        let a = UUID(), b = UUID(), c = UUID()
+        expect(queue.enqueue(repeated, placement: .last, id: a), "first duplicate")
+        expect(queue.enqueue(movie("other"), placement: .last, id: b), "middle item")
+        expect(queue.enqueue(repeated, placement: .last, id: c), "last duplicate")
+        guard let stale = queue.nextTicket() else { fatalError("missing old ticket") }
+        expect(queue.makeNext(c), "select exact duplicate")
+        expect(queue.upcoming.map(\.id) == [c, a, b] && !queue.accepts(stale), "only selected item moves and stale ticket retires")
+        let unchanged = queue.revision
+        expect(!queue.makeNext(c) && !queue.makeNext(UUID()) && queue.revision == unchanged, "no-op cannot revoke current order")
+        guard let current = queue.nextTicket() else { fatalError("missing selected ticket") }
+        expect(queue.acceptStarted(current) && queue.makeNext(b), "reorder around an active item")
+        expect(queue.active?.entry.id == c && queue.upcoming.map(\.id) == [b, a], "active item is preserved")
+        expect(!queue.makeNext(c), "active item cannot be queued twice")
+        expect(queue.appendCandidates([movie("episode"), repeated], placement: .next), "import at head")
+        expect(queue.upcoming.map(\.candidate.contentID) == ["episode", "duplicate", "other", "duplicate"],
+               "inserted order preserved ahead of original pending entries")
+        expect(queue.active?.ticket == current, "admission starts nothing and keeps current playback")
     }
 
     private static func orderingAndIdentity() {

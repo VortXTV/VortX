@@ -34,6 +34,91 @@ private func command(_ button: ControllerButton, on platform: ControllerPlatform
 
 @main enum PlayerGameControllerTests {
     @MainActor static func main() {
+        group("Back follows the invoking rows, even for a panel with several entry points") {
+            enum Page { case settings, audio, audioSettings, sources, quality, sleep, queue, item, subtitles, options }
+            var path = PlayerPanelHistory<Page, Int>()
+            func open(_ page: Page, from parent: Page? = nil, row: String? = nil, owner: Int? = 1) {
+                path.show(page, from: parent, invoking: row, owner: owner)
+            }
+            func back(_ page: Page) -> Page? {
+                guard let previous = path.parent(of: page, owner: 1) else { return nil }
+                open(previous.page, from: page)
+                return previous.page
+            }
+            open(.settings)
+            open(.audio, from: .settings, row: "more.audio")
+            open(.audioSettings, from: .audio, row: "audio.settings")
+            check("audio settings restores the audio action", path.parent(of: .audioSettings, owner: 1)?.row == "audio.settings")
+            check("only the deepest page leaves", back(.audioSettings) == .audio)
+            check("the preceding row is still present", path.parent(of: .audio, owner: 1)?.row == "more.audio")
+            check("audio returns to settings", back(.audio) == .settings)
+            check("then back to the player", back(.settings) == nil)
+            open(.sources, from: .settings, row: "more.sources")
+            open(.quality, from: .sources, row: "sources.quality")
+            check("quality keeps the exact row", path.parent(of: .quality, owner: 1)?.row == "sources.quality")
+            check("ordinary or failed source pickers unwind one step", back(.quality) == .sources && back(.sources) == .settings)
+            open(.quality)
+            check("direct quality has no sources ancestor", back(.quality) == nil)
+            open(.sleep)
+            check("direct sleep has no settings ancestor", back(.sleep) == nil)
+            open(.settings)
+            open(.queue, from: .settings, row: "queue")
+            open(.item, from: .queue, row: "item.4")
+            open(.queue, from: .item, row: "remove")
+            check("a completed item edit cannot replay the removed item", back(.queue) == .settings)
+            open(.audio, from: .settings, row: "more.audio")
+            open(.subtitles, from: .audio)
+            check("a controller panel switch replaces the trail", back(.subtitles) == nil)
+            open(.options)
+            open(.settings, from: .options, row: "settings")
+            open(.audio, from: .settings, row: "audio")
+            check("touch options survive nested settings", back(.audio) == .settings && back(.settings) == .options)
+            open(.sources)
+            open(.quality, from: .sources, row: "quality")
+            check("a stale event cannot pop the new panel", path.parent(of: .audio, owner: 1) == nil)
+            check("a changed or revoked owner cannot revive a parent",
+                  path.parent(of: .quality, owner: 2) == nil && path.parent(of: .quality, owner: nil) == nil)
+            open(.sources, from: .quality, row: "old", owner: 2)
+            check("a changed owner starts fresh", path.parent(of: .sources, owner: 2) == nil)
+            open(.quality, from: .sources, row: "quality", owner: 2)
+            path.reset()
+            check("deliberate dismissal drops the trail", path.parent(of: .quality, owner: 2) == nil)
+        }
+
+        group("hosted dialogs resume only the matching live settings panel") {
+            var path = PlayerPanelHistory<String, Int>()
+            path.show("options", from: nil, invoking: nil, owner: 1)
+            path.show("settings", from: "options", invoking: "settings", owner: 1)
+            path.suspend(.problem, from: "settings", invoking: "record", owner: 1)
+            check("a queued QR callback has no effect", path.resume(.streamQR, owner: 1) == nil)
+            check("Back from a report restores its launch row", path.resume(.problem, owner: 1)?.row == "record")
+            check("a duplicate callback cannot navigate again", path.resume(.problem, owner: 1) == nil)
+            check("the outer menu remains underneath", path.parent(of: "settings", owner: 1)?.page == "options")
+            path.suspend(.watchParty, from: "settings", invoking: "party", owner: 1)
+            path.invalidate(unless: nil)
+            check("revocation cannot be undone by returning to the same owner", path.resume(.watchParty, owner: 1) == nil)
+            path.show("settings", from: nil, invoking: nil, owner: 1)
+            path.suspend(.streamQR, from: "settings", invoking: "qr", owner: 1)
+            path.show("audio", from: nil, invoking: nil, owner: 1)
+            check("a direct opener supersedes the dialog", path.resume(.streamQR, owner: 1) == nil)
+        }
+
+        group("a pending source and transient timing tools keep only their own trail") {
+            var path = PlayerPanelHistory<String, Int>()
+            path.show("sources", from: nil, invoking: nil, owner: 1)
+            path.show("quality", from: "sources", invoking: "quality", owner: 1)
+            path.claimSelection(from: 1, to: 2)
+            check("cancelling a choice can return to Sources before a new load", path.parent(of: "quality", owner: 2)?.page == "sources")
+            path.claimSelection(from: 1, to: 3)
+            check("a stale choice cannot transfer the trail", path.parent(of: "quality", owner: 3) == nil)
+            path.show("timing", from: nil, invoking: nil, owner: 4)
+            path.suspend(.ear, from: "timing", invoking: "timing.tap", owner: 4)
+            check("Back from ear timing restores the original row", path.resume(.ear, owner: 4)?.row == "timing.tap")
+            path.suspend(.skip, from: "timing", invoking: "skip", owner: 4)
+            path.reset()
+            check("finished tools never reopen a parent", path.resume(.skip, owner: 4) == nil)
+        }
+
         group("the buttons every Apple player shares run the player's own commands") {
             for platform in [ControllerPlatform.appleTV, .apple] {
                 check("\(platform) Start plays or pauses", command(.start, on: platform) == .keyboard(.playPause))

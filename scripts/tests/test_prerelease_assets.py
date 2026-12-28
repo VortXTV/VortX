@@ -20,6 +20,7 @@ import prerelease_assets as assets
 import verify_prerelease_build as verify
 
 TAG = "v0.5.8-beta.3"
+LATEST = "v0.5.8-beta.4"
 SOURCE = "1" * 40
 RID = 717
 REPO = {"id": 111, "full_name": "VortXTV/VortX"}
@@ -75,6 +76,18 @@ class Admission(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 assets.validate_release(release(**changes), RID, TAG, SOURCE)
 
+    def test_only_exact_beta4_can_stage_before_publication(self):
+        row = release(tag_name=LATEST, draft=True, published_at=None, body=assets.MARKER + "\n<!-- vortx-build: 313 -->")
+        assets.validate_release(row, RID, LATEST, SOURCE, staging=True)
+        with self.assertRaises(ValueError):
+            assets.validate_release(row, RID, LATEST, SOURCE)
+        for change in ({"tag_name": TAG}, {"published_at": "today"}, {"immutable": True}, {"draft": False},
+                       {"body": row["body"].replace("313", "307")}, {"prerelease": False}, {"target_commitish": "main"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                assets.validate_release({**row, **change}, RID, LATEST, SOURCE, staging=True)
+        with self.assertRaises(ValueError):
+            assets.validate_release({**row, "tag_name": TAG}, RID, TAG, SOURCE, staging=True)
+
     def test_update_marker_cannot_advertise_a_different_build(self):
         self.assertEqual(assets.release_build(release()), "307")
         for suffix in ["", "<!-- vortx-build: 306 -->", "<!-- vortx-build: 0307 -->",
@@ -123,18 +136,21 @@ class Admission(unittest.TestCase):
             verify.reviewed_tag(TAG)
 
 
-def current_jni_contents(source, engine, *, replace_removal=False):
-    """Include the current four required mutation names and recompute both proof hashes."""
+def current_jni_contents(source, engine, *, replace_removal=False, tag=TAG, replace_import=False):
+    """Include the required mutation names and recompute both proof hashes."""
     d = verify.direct
-    classes, subset, _, _ = d.jni_tables(TAG)
+    classes, subset, _, _ = d.jni_tables(tag)
     contents = fixtures.NativeBeta058Beta2Contract.jni_contents(
-        TAG, source, classes, subset, engine, toolchain="nightly-2026-12-13")
+        tag, source, classes, subset, engine, toolchain="nightly-2026-12-13")
     suite = d.MUTATION_JNI_CLASS
     xml = f"test-results/testPlayDebugUnitTest/TEST-{suite}.xml"
     accepted = "reports/native-sync-host/host-jni-accepted.json"
     proof = json.loads(contents[accepted])
     names = proof["realJniCaseNames"][suite]
-    for index, name in enumerate([*sorted(d.BETA058_2_MUTATION_CASES),
+    extra = sorted(d.BETA058_4_MUTATION_CASES) if tag == LATEST else []
+    if replace_import:
+        extra[extra.index("offlineTraktPreviewRechecksOwnerAndDoesNotReplayHistory")] = "another import"
+    for index, name in enumerate([*extra, *sorted(d.BETA058_2_MUTATION_CASES),
                                   "another mutation" if replace_removal else
                                   "direct removal honours the exact reviewed installation and keeps configured peers"]):
         raw = contents[xml]
@@ -150,8 +166,9 @@ def current_jni_contents(source, engine, *, replace_removal=False):
 class IncrementalEvidence(unittest.TestCase):
     def test_incremental_pin_and_roster_do_not_change_direct_releases(self):
         d = verify.direct
-        self.assertEqual(verify.CURRENT, TAG)
-        self.assertEqual(verify.ENGINE, d.receipt_engine(TAG))
+        self.assertEqual(verify.CURRENT, LATEST)
+        self.assertEqual(verify.ENGINE, d.receipt_engine(LATEST))
+        self.assertEqual(d.jni_tables(LATEST)[2:], (130, 75))
         self.assertNotEqual(verify.ENGINE, d.expected_engine(verify.BASELINE))
         self.assertEqual(d.jni_tables(verify.BASELINE)[2:], (119, 64))
         self.assertEqual(d.jni_tables(TAG)[2:], (120, 65))
@@ -159,20 +176,29 @@ class IncrementalEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             d.expected_engine(TAG)
         with self.assertRaises(ValueError):
-            d.receipt_engine("v0.5.8-beta.4")
+            d.receipt_engine("v0.5.8-beta.5")
+
+    def test_beta4_requires_new_history_cases_even_after_xml_is_rehashed(self):
+        d = verify.direct
+        proof = current_jni_contents(SOURCE, verify.ENGINE, tag=LATEST)
+        row = d.protected_android_gate(proof, LATEST, SOURCE)
+        self.assertEqual((row["executed"], row["realJniCases"]), (130, 75))
+        for change in (dict(replace_import=True), dict(replace_removal=True)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                d.protected_android_gate(current_jni_contents(SOURCE, verify.ENGINE, tag=LATEST, **change), LATEST, SOURCE)
 
     def test_same_size_substitution_and_old_proofs_do_not_admit_release(self):
         d = verify.direct
-        row = d.protected_android_gate(current_jni_contents(SOURCE, verify.ENGINE), TAG, SOURCE)
+        row = d.protected_android_gate(current_jni_contents(SOURCE, d.receipt_engine(TAG)), TAG, SOURCE)
         self.assertEqual((row["executed"], row["realJniCases"]), (120, 65))
         old_classes, old_subset, _, _ = d.jni_tables(verify.BASELINE)
         old = fixtures.NativeBeta058Beta2Contract.jni_contents(
-            verify.BASELINE, SOURCE, old_classes, old_subset, verify.ENGINE)
+            verify.BASELINE, SOURCE, old_classes, old_subset, d.receipt_engine(TAG))
         for label, evidence in [
             ("old roster", old),
-            ("different method", current_jni_contents(SOURCE, verify.ENGINE, replace_removal=True)),
+            ("different method", current_jni_contents(SOURCE, d.receipt_engine(TAG), replace_removal=True)),
             ("old engine", current_jni_contents(SOURCE, d.expected_engine(verify.BASELINE))),
-            ("another revision", current_jni_contents("2" * 40, verify.ENGINE)),
+            ("another revision", current_jni_contents("2" * 40, d.receipt_engine(TAG))),
         ]:
             with self.subTest(label=label), self.assertRaises(ValueError):
                 d.protected_android_gate(evidence, TAG, SOURCE)
@@ -180,12 +206,14 @@ class IncrementalEvidence(unittest.TestCase):
     def test_development_inputs_and_frozen_beta_receipts_have_exact_revisions(self):
         project = (ROOT / "app/project.yml").read_text()
         gradle = (ROOT / "android/app/build.gradle.kts").read_text()
-        self.assertEqual(verify.source_build(TAG, project, gradle), "307")
+        self.assertEqual(verify.source_build(LATEST, project, gradle), "313")
         with self.assertRaises(ValueError):
-            verify.source_build(TAG, project.replace('"307"', '"308"'), gradle.replace("307", "308"))
+            verify.source_build(LATEST, project.replace('"313"', '"308"'), gradle.replace("313", "308"))
         # The published tag keeps its original proof. Pin the development inputs independently.
-        self.assertEqual(verify.ENGINE, "fcd724faaa237604e6309a83b09c471b0d847dc8")
-        development = "648d51c74fc6b92502f70e76185e319642e59447"
+        historical = verify.direct.receipt_engine(TAG)
+        self.assertEqual(historical, "fcd724faaa237604e6309a83b09c471b0d847dc8")
+        development = "a3664c3cbea4d76655b3a3524178fcad5f6e7cdb"
+        self.assertEqual(verify.ENGINE, development)
         for path, marker in [
             (assets.WORKFLOWS["apple"], "NORMAL_NATIVE_REVISION: "),
             (assets.WORKFLOWS["android"], "ref: "),
@@ -196,9 +224,9 @@ class IncrementalEvidence(unittest.TestCase):
             with self.subTest(path=path):
                 text = (ROOT / path).read_text()
                 self.assertIn(marker + development, text)
-                self.assertNotIn(marker + verify.ENGINE, text)
+                self.assertNotIn(marker + historical, text)
         accepted = (ROOT / "scripts/verify-native-android-artifacts.sh").read_text()
-        for revision in (verify.ENGINE, development):
+        for revision in (historical, development):
             self.assertIn(revision + ") abi_mode=protected-recovery ;;", accepted)
 
 
@@ -231,7 +259,13 @@ class Frameworks(unittest.TestCase):
             log = Path(temp) / "job.log"
             valid = "".join("2026-12-15T01:11:00Z " + marker + "\n" for marker in markers)
             log.write_text(valid)
-            verify.apple_build_log(steps, log)
+            verify.apple_build_log(steps, log, TAG)
+            history = ["Portable watch history round trips, escaping, limits, owner-free export and merge fields passed",
+                       "PASS history import is scoped, repeatable, preserves newer progress and survives reopening"]
+            with self.assertRaises(ValueError):
+                verify.apple_build_log(steps, log, LATEST)
+            log.write_text(valid + "".join("2026-12-15T01:11:00Z " + m + "\n" for m in history))
+            verify.apple_build_log(steps, log, LATEST)
             for marker in markers[-2:]:
                 for replacement in ["", marker.replace("30", "0").replace(": OK", ": FAILED"), marker + "\n2026-12-15T01:11:00Z " + marker]:
                     log.write_text(valid.replace(marker, replacement))
@@ -240,7 +274,7 @@ class Frameworks(unittest.TestCase):
             log.write_text(valid)
             steps["Verify complete native engine ABI"]["number"] = 0
             with self.assertRaisesRegex(ValueError, "precede packaging"):
-                verify.apple_build_log(steps, log)
+                verify.apple_build_log(steps, log, TAG)
 
     def test_aether_receipt_requires_future_tag_link_map_and_native_bytes(self):
         identity = {"schemaVersion": 1, "ref": "refs/tags/" + TAG, "sourceCommit": SOURCE, "workflowCommit": SOURCE,
@@ -465,6 +499,9 @@ class Workflow(unittest.TestCase):
         for lane, filename in assets.WORKFLOWS.items():
             workflow = (ROOT / filename).read_text()
             self.assertIn("environment: engine-ci", workflow)
+            start = "  attach-release:" if lane == "apple" else "- name: Create or append to the draft release"
+            condition = workflow.split(start)[1].split("    concurrency:" if lane == "apple" else "        env:")[0]
+            self.assertIn("github.ref != 'refs/tags/v0.5.8-beta.4' && inputs.release_tag != 'v0.5.8-beta.4'", condition)
             self.assertIn("VortX prerelease {0}", workflow)
             self.assertIn("verify_prerelease_build.py dispatch " + lane, workflow)
             self.assertLess(workflow.index("verify_prerelease_build.py dispatch " + lane),
@@ -563,6 +600,39 @@ class Attach(unittest.TestCase):
              patch.object(assets, "readback", side_effect=options.get("readback", self.readback)):
             assets.attach(payload, directory)
 
+    def test_draft_requires_authenticated_reads_before_publication_and_cannot_be_replaced(self):
+        def staged(payload):
+            return {**self.state(payload), "tag_name": LATEST, "published_at": None, "draft": True,
+                    "body": assets.MARKER + "\n<!-- vortx-build: 313 -->"}
+        def read(asset, file):
+            self.assertEqual(asset["name"], file.name)
+            self.assertEqual(self.remote[file.name], file.read_bytes())
+        for lane in ("apple", "android"):
+            payload, directory = self.stage(lane)
+            payload.update(tag=LATEST, build="313")
+            with patch.object(assets, "draft_readback", side_effect=read) as inspect:
+                self.attach(payload, directory, current=staged)
+                self.assertEqual(inspect.call_count, len(payload["files"]) + 2)
+            with self.assertRaises(ValueError):
+                self.attach(payload, directory, current=lambda p: {**staged(p), "draft": False})
+        self.assertEqual(len(self.remote), 11)
+        self.assertEqual(len(self.writes), 11)
+        row = {**staged(payload), "draft": False, "published_at": "2026-12-28T18:00:00Z"}
+        plans = {lane: json.loads(self.remote[assets.metadata(lane)[1]]) for lane in assets.WORKFLOWS}
+        def download(endpoint, path, size, accept):
+            self.assertEqual(accept, "application/octet-stream")
+            path.write_bytes(self.remote[path.name])
+        with patch.object(verify.direct, "api_download", side_effect=download), \
+             patch.object(assets, "release", return_value=row), patch.object(assets, "public_readback") as check:
+            verify.verify_public_files(row, SOURCE)
+            self.assertEqual({call.args[1] for call in check.call_args_list}, set(self.remote))
+        self.assertEqual(len(verify.distribution(row, SOURCE, plans)), 11)
+        for altered in ([*row["assets"][:-1]], [{**row["assets"][0], "digest": "sha256:" + "0"*64}, *row["assets"][1:]]):
+            with self.assertRaises(ValueError):
+                verify.distribution({**row, "assets": altered}, SOURCE, plans)
+        with self.assertRaises(ValueError):
+            verify.distribution(row, "a" * 40, plans)
+
     def test_independent_lanes_are_additive_and_replay_safe(self):
         for lane in ("android", "apple"):
             payload, directory = self.stage(lane)
@@ -621,7 +691,7 @@ class Attach(unittest.TestCase):
         job_run = run("android")
         snapshot = plan("android")
         d = verify.direct
-        evidence = current_jni_contents(source, verify.ENGINE)
+        evidence = current_jni_contents(source, d.receipt_engine(tag))
         stamp = "2026-12-15T01:11:00Z"
         job = {"name": "release-android", "run_id": 812, "run_attempt": 2, "head_sha": source, "id": 32,
                "status": "completed", "conclusion": "success",
@@ -641,7 +711,7 @@ class Attach(unittest.TestCase):
             zipped.writestr("SHA256SUMS-android.txt", sums)
             zipped.writestr("SIGNING_PROVENANCE.txt", "\n".join([
                 f"release tag: {tag}", f"release tag commit: {source}", f"source commit: {source}",
-                "native engine source commit: " + verify.ENGINE, "native engine Cargo features: jni,server,resource-host",
+                "native engine source commit: " + d.receipt_engine(tag), "native engine Cargo features: jni,server,resource-host",
                 "workflow run: https://github.com/VortXTV/VortX/actions/runs/812", "workflow run attempt: 2",
                 "Android versionName: 0.5.8", "Android versionCode: 307"]))
         size, sha = len(handoff.getvalue()), hashlib.sha256(handoff.getvalue()).hexdigest()

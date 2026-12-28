@@ -1,411 +1,91 @@
-import Foundation
 import Combine
+import Foundation
 
-/// Personal watch statistics ("year in review"), computed READ ONLY from the active profile's existing
-/// watch signal. This never dispatches an engine action, never writes an engine / profile / library
-/// document, and never mutates watched state: it only READS what is already persisted.
-///
-/// The deterministic aggregation (records -> stats) and record normalization live in the pure,
-/// dependency-free `WatchStatsAggregation.swift` (`WatchStats.compute`, `WatchStats.record(fromBucketItem:)`,
-/// and the small helpers). This type owns only the ENGINE-COUPLED orchestration: which sources to read and
-/// how to keep the screen from going empty for a user who has real history.
-///
-/// The active profile's native playback history contains one row per watched video. It does
-/// not contain an accumulated viewing clock. Keep each completion date for the year picker,
-/// then group by title. Library membership and title-wide badge flags are not watch events.
-///
-/// Genres are not stored in the library (a Stremio `LibraryItem` has no genres), so the genre breakdown is a
-/// best-effort join against whatever `CoreMeta` the app already holds in memory (Home rows, Discover, search,
-/// the open detail). Titles with no locally known genre simply do not contribute to the genre card; the
-/// screen labels the card accordingly. Everything is fail-soft: a missing / unreadable bucket contributes
-/// nothing rather than crashing.
-///
-/// The main actor owns requests, cached records and a serialized presentation mailbox.
-/// A request retains its original profile/account authority through every
-/// asynchronous hop; observation can enqueue newer intent but cannot enter a nested Published setter.
-@MainActor
-final class WatchStatsModel: ObservableObject {
-    private struct Presentation {
-        var authority: Authority?
-        var stats: WatchStats?
-        var availableYears: [Int] = []
-        var isLoading = true
-        var selectedYear: Int?
-    }
+/// One read-only visit to Watch Stats. Bind the destination to the viewer
+/// who opened it, including local profiles. A return to the same profile or a
+/// replacement of its underlying source must never revive a previous result.
+@MainActor struct WatchStatsModel {
+    struct Visit: Equatable {
+        let viewer: RecommendationFeedback.Viewer
+        private let epoch: UUID
 
-    // One Published assignment keeps the four visible values coherent. The existing view reads these
-    // properties and assigns selectedYear; it does not use the old synthesized $property publishers.
-    @Published private var presentation = Presentation()
-    var stats: WatchStats? { visiblePresentation.stats }
-    var availableYears: [Int] { visiblePresentation.availableYears }
-    var isLoading: Bool { visiblePresentation.isLoading }
-    var selectedYear: Int? {
-        get { visiblePresentation.selectedYear }
-        set {
-            guard desired.selectedYear != newValue else { return }
-            desired.selectedYear = newValue
-            retireStaleState()
-            recompute()
-            publish()
+        @MainActor static var current: Self? {
+            // This viewer is installed only after the acknowledged account,
+            // parental limits and profile selection have all been checked.
+            guard let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
+                  let viewer = RecommendationFeedback.shared.viewer,
+                  LegacyWatchOwnership.applicationEpochIsCurrent(epoch) else { return nil }
+            return Self(viewer: viewer, epoch: epoch)
         }
+
+        @MainActor var isCurrent: Bool { self == Self.current }
     }
 
-    private var visiblePresentation: Presentation {
-        // A Published willSet observer may retire the owner without calling this model. The setter
-        // can still physically store its old value before returning; public reads must refuse that
-        // value's ORIGINAL authority even before the bounded drain gets its next repair opportunity.
-        guard let authority = presentation.authority, !Self.authorityIsCurrent(authority) else {
-            return presentation
-        }
-        var unavailable = Presentation()
-        unavailable.isLoading = false
-        return unavailable
+    private let visit: Visit
+    private let reader: CoreBridge.NativePlaybackReadCapability
+    private let calendar: WatchHistoryCalendar
+
+    var current: WatchHistoryCalendar? {
+        guard visit.isCurrent, reader.isCurrent() else { return nil }
+        return calendar
     }
 
-    /// All fields are captured before the first publication or asynchronous hop. The legacy UID remains
-    /// optional: nil is an exact identity here, while the bucket reader retains its signed-out policy.
-    private struct Authority {
-        let epoch: UUID
-        let credential: CredentialScopeRegistry.Capture
-        let profileID: UUID?
-        let profile: LegacyWatchOwnership.ProfileBinding?
-        let keychainAccount: String
-        let usesEngineHistory: Bool
-        let target: PlaybackMutationTarget
-    }
-
-    private struct LoadRequest {
-        let generation = UUID()
-        let authority: Authority
-    }
-
-    /// The normalized records for the active profile, cached so a scope change is an in-memory recompute.
-    private var records: [WatchRecord] = []
-    /// metaId (and, where known, the title's imdb video id) -> genres, joined from in-memory `CoreMeta`.
-    private var genresByID: [String: [String]] = [:]
-    private var cachedAuthority: Authority?
-    private var activeRequest: LoadRequest?
-    private var libraryTask: Task<Void, Never>?
-    private var ownershipSubscription: AnyCancellable?
-
-    private var desired = Presentation()
-    private var publicationPending = false
-    private var isPublishing = false
-    private var publicationScheduled = false
-
-    init() {
-        // A settled profile/auth boundary also retires an already visible result, without asking the
-        // view to issue another load. Admission checks use the epoch directly and do not wait for this
-        // scheduled notification. A delayed notification cannot retire a newer, still-current request.
-        ownershipSubscription = NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                dispatchPrecondition(condition: .onQueue(.main))
-                MainActor.assumeIsolated {
-                    guard let self, self.retireStaleState() else { return }
-                    self.publish()
-                }
+    /// Keep the history, active positions and deletion clocks at one accepted
+    /// revision. Neither live service rails nor an earlier account's files qualify.
+    static func load(for visit: Visit) async -> Self? {
+        let core = CoreBridge.shared
+        guard !Task.isCancelled, visit.isCurrent,
+              let reader = core.captureNativePlaybackReadCapability(visit.viewer.target),
+              let snapshot = core.historyFileSnapshot(for: reader),
+              reader.isCurrent(), visit.isCurrent else { return nil }
+        let now = UInt64(max(0, Date().timeIntervalSince1970))
+        let calendar = await withTaskGroup(of: WatchHistoryCalendar?.self) { group in
+            group.addTask(priority: .userInitiated) {
+                try? WatchHistoryCalendar(playback: snapshot.playback, library: snapshot.library, now: now)
             }
-    }
-
-    private static func profileBinding(_ profiles: ProfileStore) -> LegacyWatchOwnership.ProfileBinding? {
-        profiles.active.map { .init(id: $0.id, isOwner: $0.isOwner, usesOwnAccount: $0.usesOwnAccount) }
-    }
-
-    private static func captureAuthority() -> Authority? {
-        guard let epoch = LegacyWatchOwnership.captureApplicationEpoch() else { return nil }
-        let profiles = ProfileStore.shared
-        let credential = CredentialScopeRegistry.shared.capture()
-        let authority = Authority(epoch: epoch, credential: credential, profileID: profiles.activeID,
-                                  profile: profileBinding(profiles), keychainAccount: profiles.activeKeychainAccount,
-                                  usesEngineHistory: profiles.activeUsesEngineHistory,
-                                  target: PlaybackMutationTarget.capture(core: .shared))
-        return authorityIsCurrent(authority) ? authority : nil
-    }
-
-    private static func authorityIsCurrent(_ authority: Authority) -> Bool {
-        let profiles = ProfileStore.shared
-        guard LegacyWatchOwnership.applicationEpochIsCurrent(authority.epoch),
-              CredentialScopeRegistry.shared.isCurrent(authority.credential),
-              profiles.activeID == authority.profileID, profileBinding(profiles) == authority.profile,
-              profiles.activeKeychainAccount == authority.keychainAccount,
-              profiles.activeUsesEngineHistory == authority.usesEngineHistory else { return false }
-        guard authority.target.stillOwnsCurrentContext(core: .shared) else { return false }
-        return LegacyWatchOwnership.applicationEpochIsCurrent(authority.epoch)
-            && CredentialScopeRegistry.shared.isCurrent(authority.credential)
-    }
-
-    private func isCurrent(_ request: LoadRequest) -> Bool {
-        activeRequest?.generation == request.generation && Self.authorityIsCurrent(request.authority)
-    }
-
-    /// Only transient presentation/cache state is retired; no history, account or epoch is mutated.
-    @discardableResult
-    private func retireStaleState() -> Bool {
-        var changed = false
-        if let request = activeRequest, !Self.authorityIsCurrent(request.authority) {
-            activeRequest = nil
-            libraryTask?.cancel()
-            libraryTask = nil
-            desired.isLoading = false
-            if cachedAuthority == nil { desired.authority = nil }
-            changed = true
+            return await group.next() ?? nil
         }
-        if let authority = cachedAuthority, !Self.authorityIsCurrent(authority) {
-            records = []
-            genresByID = [:]
-            cachedAuthority = nil
-            desired.authority = activeRequest?.authority
-            desired.stats = nil
-            desired.availableYears = []
-            changed = true
-        }
-        return changed
+        guard let calendar, !Task.isCancelled, visit.isCurrent, reader.isCurrent() else { return nil }
+        return Self(visit: visit, reader: reader, calendar: calendar)
     }
+}
 
-    // MARK: Load
+/// A history change can be invisible to both Library and Continue Watching.
+/// Retire synchronously before telling observers, even during a same-owner read.
+@MainActor final class WatchStatsSession: ObservableObject {
+    let visit: WatchStatsModel.Visit
+    private var publication: AnyCancellable?
+    private var request: UUID?
+    private var result: WatchStatsModel?
+    private var unavailable = false
+    @Published private(set) var revision = UUID()
 
-    /// Read the active profile's watch history (read only) and compute stats. Safe to call repeatedly;
-    /// it fully rebuilds from the current snapshot.
-    func load() {
-        // Retire the previous generation before any observer can run. Capture the ORIGINAL authority
-        // now, including UID and same-owner epoch, rather than borrowing it after the library wait.
-        activeRequest = nil
-        libraryTask?.cancel()
-        libraryTask = nil
-        retireStaleState()
-        guard let authority = Self.captureAuthority() else {
-            records = []
-            genresByID = [:]
-            cachedAuthority = nil
-            desired.authority = nil
-            desired.stats = nil
-            desired.availableYears = []
-            desired.isLoading = false
-            publish()
-            return
-        }
-        let request = LoadRequest(authority: authority)
-        activeRequest = request
-        genresByID = Self.buildGenreIndex()
-        // Keep the original cache lease while a same-context reload leaves its prior stats visible.
-        if cachedAuthority == nil { desired.authority = authority }
-        desired.isLoading = true
-        publish()
-        guard isCurrent(request) else { abandon(request); return }
-        guard let playback = CoreBridge.shared.nativePlaybackSnapshot() else {
-            guard isCurrent(request) else { abandon(request); return }
-            records = []
-            cachedAuthority = authority
-            desired.authority = authority
-            desired.stats = nil
-            desired.isLoading = false
-            publish()
-            return
-        }
-        let history = (playback["history"]?.array ?? []).compactMap { row -> WatchStats.HistoryUnit? in
-            guard case .string(let id) = row["metaId"], case .string(let type) = row["type"] else { return nil }
-            func text(_ field: String) -> String? {
-                guard case .string(let value) = row[field], !value.isEmpty else { return nil }
-                return value
-            }
-            return WatchStats.HistoryUnit(id: id, type: type, videoID: text("videoId"),
-                                          name: text("name") ?? id, poster: text("poster"),
-                                          durationMs: row["durationMs"]?.projectedUInt64 ?? 0,
-                                          offsetMs: row["offsetMs"]?.projectedUInt64 ?? 0,
-                                          timesWatched: row["timesWatched"]?.projectedUInt64 ?? 0,
-                                          updatedAt: row["updatedAt"]?.projectedUInt64 ?? 0)
-        }
-        finishLoad(WatchStats.historyRecords(history), request: request)
-    }
-
-    private func abandon(_ request: LoadRequest) {
-        guard activeRequest?.generation == request.generation else { return }
-        activeRequest = nil
-        libraryTask = nil
-        desired.isLoading = false
-        if cachedAuthority == nil { desired.authority = nil }
-        retireStaleState()
-        publish()
-    }
-
-    /// Common tail: accept only original-owner results, derive years, then use the newest scope intent.
-    private func finishLoad(_ loaded: [WatchRecord], request: LoadRequest) {
-        guard isCurrent(request) else { abandon(request); return }
-        records = loaded
-        cachedAuthority = request.authority
-        libraryTask = nil
-        let years = Set(records.compactMap { $0.lastWatched.map { WatchStats.calendar.component(.year, from: $0) } })
-        desired.availableYears = years.sorted(by: >)
-        // Drop a stale selection only when this profile's accepted data proves it unavailable.
-        if let year = desired.selectedYear, !desired.availableYears.contains(year) { desired.selectedYear = nil }
-        desired.isLoading = false
-        recompute()
-        publish()
-    }
-
-    /// Filter the cached records to the selected scope and compute. Pure + in-memory; runs on main.
-    private func recompute() {
-        desired.authority = cachedAuthority ?? activeRequest?.authority
-        let scoped: [WatchRecord]
-        if let year = desired.selectedYear {
-            scoped = records.filter { r in
-                guard let d = r.lastWatched else { return false }
-                return WatchStats.calendar.component(.year, from: d) == year
-            }
-        } else {
-            scoped = records
-        }
-        let label = desired.selectedYear.map(String.init) ?? String(localized: "All time")
-        desired.stats = WatchStats.compute(records: scoped, genresByID: genresByID, scopeLabel: label,
-                                          topTitles: WatchStats.topTitlesLimit, topGenres: WatchStats.topGenresLimit)
-    }
-
-    // MARK: Serialized observer publication
-
-    private func publish() {
-        publicationPending = true
-        guard !isPublishing, !publicationScheduled else { return }
-        schedulePublication()
-    }
-
-    private func drainPublications() {
-        guard !isPublishing else { return }
-        isPublishing = true
-        var remaining = 2
-        while publicationPending && remaining > 0 {
-            publicationPending = false
-            retireStaleState()
-            // No request/scope entry point writes presentation directly. Nested observers only
-            // replace desired and mark pending, so this setter cannot overwrite newer final storage.
-            presentation = desired
-            // Also repair a profile/auth change made by an observer that did not call this model.
-            if retireStaleState() { publicationPending = true }
-            remaining -= 1
-        }
-        isPublishing = false
-        guard publicationPending, !publicationScheduled else { return }
-        schedulePublication()
-    }
-
-    private func schedulePublication() {
-        publicationScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.publicationScheduled = false
-            self.drainPublications()
+    init(visit: WatchStatsModel.Visit) {
+        self.visit = visit
+        publication = CoreBridge.shared.homeHistoryPublished.sink { [weak self] target in
+            if target == visit.viewer.target { self?.retire() }
         }
     }
 
-    // MARK: Owner path (engine buckets, read only)
+    var current: WatchHistoryCalendar? { result?.current }
+    var failed: Bool { unavailable || (result != nil && current == nil) }
 
-    /// Full watch records from BOTH persisted engine buckets, gated on `expectedUID` like
-    /// `WatchedIndex.bucketWatchedIDs`. `library.json` (the whole library) is read first, then
-    /// `library_recent.json` (the fresher subset) overwrites shared ids. Fail-soft: an absent / unreadable
-    /// file contributes nothing. READ ONLY.
-    ///
-    /// UID GATE: a bucket persists `{ uid, items }`, where `uid` is the auth user id (null when signed out).
-    /// A file whose uid does not match `expectedUID` is skipped so a PREVIOUS account's bucket can never leak
-    /// into a DIFFERENT signed-in account's numbers (the engine's own `LibraryBucket::merge_bucket` refusal,
-    /// #111). The one relaxation: when signed OUT (`expectedUID == nil`) the on-disk bucket is the user's OWN
-    /// last-synced history with no other account to leak from -- and it is the same history the app already
-    /// shows in Continue Watching and the watched badges -- so it is accepted rather than dropped.
-    nonisolated private static func bucketRecords(expectedUID: String?) -> [String: WatchRecord] {
-        var out: [String: WatchRecord] = [:]
-        let dir = CoreBridge.storageDirURL
-        for name in ["library.json", "library_recent.json"] {
-            guard let data = try? Data(contentsOf: dir.appendingPathComponent(name)),
-                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let items = root["items"] as? [String: Any] else { continue }
-            let bucketUID = root["uid"] as? String
-            guard bucketUID == expectedUID || expectedUID == nil else { continue }
-            for (id, value) in items {
-                guard let item = value as? [String: Any],
-                      let record = WatchStats.record(fromBucketItem: id, item) else { continue }
-                out[id] = record
-            }
-        }
-        return out
+    func retire() {
+        request = nil
+        result = nil
+        unavailable = false
+        revision = UUID()
     }
 
-    /// Union in any live library / Continue-Watching title MISSING from the persisted buckets. This is both
-    /// the fresh-mark catch-up (a title whose async bucket persist has not landed) AND the whole-history
-    /// fallback when the buckets were skipped by the uid gate or never written on this device: the live
-    /// `library` model is the engine's current account, so unioning it keeps the screen showing the same
-    /// history that powers Continue Watching and the watched badges. Watch time is estimated from the live
-    /// state, since the published `CoreCWItem` carries no `overallTimeWatched`. Titles already in the buckets
-    /// are left on the authoritative bucket value.
-    nonisolated private static func mergeLive(into bucket: [String: WatchRecord],
-                                  library: [CoreCWItem], continueWatching: [CoreCWItem]) -> [WatchRecord] {
-        var out = bucket
-        for item in (library + continueWatching) {
-            guard out[item.id] == nil, WatchStats.isVODType(item.type), !WatchStats.isInternalID(item.id) else { continue }
-            guard item.isWatched || item.state.timeOffset > 0 else { continue }
-            let isSeries = item.type == "series"
-            let durationS = item.state.duration / 1000
-            let seconds = isSeries
-                ? durationS * Double(max(item.state.timesWatched, 1))       // episodes * per-episode duration
-                : (item.isWatched ? durationS : item.resumeSeconds)         // finished movie vs in-progress
-            out[item.id] = WatchRecord(id: item.id, type: item.type, name: item.name, poster: item.poster,
-                                       watchSeconds: WatchStats.clampSeconds(seconds), plays: item.state.timesWatched,
-                                       lastWatched: nil)
-        }
-        return Array(out.values)
-    }
-
-    // MARK: Overlay path (private overlay, read only)
-
-    /// Records from an overlay profile's private watch overlay. Watch time is estimated: the overlay stores a
-    /// per-title `durationMs` (the last-played video's duration) and the set of watched episode ids, so a
-    /// series is `watchedEpisodes * durationMs` and a movie is its full duration when finished or its resume
-    /// offset while in progress. READ ONLY (never writes the overlay).
-    private static func overlayRecords(_ watch: [String: WatchEntry]) -> [WatchRecord] {
-        var out: [WatchRecord] = []
-        for (metaId, entry) in watch {
-            guard WatchStats.isVODType(entry.type), !WatchStats.isInternalID(metaId) else { continue }
-            let isSeries = entry.type == "series"
-            let durationS = Double(entry.durationMs) / 1000
-            let episodes = entry.watchedVideoIds.count
-            let seconds: Double
-            let plays: Int
-            if isSeries {
-                seconds = durationS * Double(episodes)
-                plays = episodes
-            } else {
-                let finished = entry.progress >= 0.9 || entry.watchedVideoIds.contains(entry.videoId ?? metaId)
-                seconds = finished ? durationS : Double(entry.timeOffsetMs) / 1000
-                plays = (finished || seconds > 0) ? 1 : 0
-            }
-            guard seconds > 0 || plays > 0 else { continue }
-            out.append(WatchRecord(id: metaId, type: entry.type, name: entry.name, poster: entry.poster,
-                                   watchSeconds: WatchStats.clampSeconds(seconds), plays: plays,
-                                   lastWatched: WatchStats.parseISODate(entry.lastWatched)))
-        }
-        return out
-    }
-
-    // MARK: Genre index (best-effort, in-memory CoreMeta only)
-
-    /// Join whatever `CoreMeta` the app already holds in memory into a metaId -> genres lookup. This is the
-    /// only local source of genres (the library stores none), so coverage is partial by design: it reflects
-    /// titles whose catalog card or detail the user has loaded. Never fetches. MUST be called on the main
-    /// queue (it reads CoreBridge's published state); `load()` is, so this is too.
-    private static func buildGenreIndex() -> [String: [String]] {
-        var index: [String: [String]] = [:]
-        func add(_ id: String?, _ genres: [String]) {
-            guard let id, !id.isEmpty, !genres.isEmpty, index[id] == nil else { return }
-            index[id] = genres
-        }
-        let bridge = CoreBridge.shared
-        for row in bridge.boardRows {
-            for meta in row.items { add(meta.id, meta.genres ?? []) }
-        }
-        for meta in bridge.discover?.items ?? [] { add(meta.id, meta.genres ?? []) }
-        for meta in bridge.searchResults { add(meta.id, meta.genres ?? []) }
-        if let meta = bridge.metaDetails?.meta {
-            add(meta.id, meta.genres)
-            add(meta.behaviorHints?.defaultVideoId, meta.genres)
-        }
-        return index
+    func load() async {
+        guard visit.isCurrent, !Task.isCancelled else { return }
+        let original = UUID()
+        request = original
+        let next = await WatchStatsModel.load(for: visit)
+        guard request == original, visit.isCurrent, !Task.isCancelled else { return }
+        request = nil
+        result = next
+        unavailable = next == nil
+        objectWillChange.send()
     }
 }

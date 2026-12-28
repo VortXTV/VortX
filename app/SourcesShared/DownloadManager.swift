@@ -3,6 +3,8 @@ import AVFoundation
 import Combine
 #if canImport(UIKit)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 enum DownloadStartDisposition: Equatable {
@@ -100,6 +102,13 @@ enum DownloadSourceClassifier {
 struct NativeDownloadOwner {
     private let target = PlaybackMutationTarget.capture(core: CoreBridge.shared)
     private let peerPublication = currentPeerPublication
+    private let originalViewer = RecommendationFeedback.shared.viewer
+
+    var tripStamp: String? {
+        guard let originalViewer, originalViewer.target == target, isCurrent, ownsDevice,
+              originalViewer == RecommendationFeedback.shared.viewer else { return nil }
+        return originalViewer.stamp
+    }
     private static var currentPeerPublication: UUID? {
         #if VORTX_NO_EMBEDDED_SERVER
         return nil
@@ -226,15 +235,9 @@ final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var queueOrder: [UUID] = []
     static let queueOrderDefaultsKey = "vortx.downloads.queueOrder"
 
-    /// UserDefaults / `@AppStorage` key for the opt-in "auto-delete watched downloads" setting: when ON,
-    /// a downloaded title whose content becomes fully finished-watched has its file + record removed to
-    /// reclaim storage. DEFAULT OFF (an absent key reads `false`, so the feature is inert until the user
-    /// turns it on). This constant is the single source of truth for the key name; the Settings toggle is
-    /// wired separately on the SAME key, and it is read here at each finished-watched signal.
+    /// Existing portable policy. Local, viewer-specific confirmation is also required on this device.
     static let autoDeleteWatchedDefaultsKey = "vortx.downloads.autoDeleteWatched"
 
-    /// Live subscription to the app-wide finished-watched signal (`WatchedIndex.ids`). Each emission runs
-    /// the opt-in auto-delete sweep. Held for the life of the singleton, so it never needs tearing down.
     private var watchedCancellable: AnyCancellable?
 
     /// Maps a live URLSession task to the record it's filling, both ways, so a delegate callback (which
@@ -522,16 +525,23 @@ final class DownloadManager: NSObject, ObservableObject {
             Task { @MainActor in self?.retryDownloadsAwaitingUnlock() }
         }
         #endif
-        // Opt-in auto-delete: react to the app-wide finished-watched signal. WatchedIndex republishes
-        // `ids` (on the main queue) on every watched/unwatched transition AND on profile switch, and it is
-        // deliberately quiescent DURING playback (its catch-up rebuild only fires once the player is
-        // dismissed), so a currently-playing downloaded file is never yanked out from under the player.
-        // Read-only: we only observe the set, never write watch state. Touching WatchedIndex.shared here
-        // also materializes it so the signal is live. The initial replay covers already-watched titles.
-        watchedCancellable = WatchedIndex.shared.$ids
-            .sink { [weak self] _ in
-                Task { @MainActor in self?.autoDeleteFinishedWatchedIfEnabled() }
-            }
+        // An episode mark need not change the series badge. Re-read only the acknowledged
+        // watch snapshot, after player dismissal or foregrounding as well as native changes.
+        #if os(macOS)
+        let foreground = NSApplication.didBecomeActiveNotification
+        #else
+        let foreground = UIApplication.didBecomeActiveNotification
+        #endif
+        let core = CoreBridge.shared
+        watchedCancellable = Publishers.Merge3(
+            core.$revision.filter { _ in
+                !core.changedFields.isDisjoint(with: ["native_playback", "native_history"])
+            }.map { _ in () },
+            core.$playerActive.filter { !$0 }.map { _ in () },
+            NotificationCenter.default.publisher(for: foreground).map { _ in () }
+        )
+        .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
+        .sink { [weak self] _ in Task { @MainActor in self?.autoDeleteFinishedWatchedIfEnabled() } }
     }
 
     // MARK: Sessions
@@ -704,6 +714,10 @@ final class DownloadManager: NSObject, ObservableObject {
             macDownloadLocationID: location)
         record.episodeReleaseDate = [episodeReleaseDate, replaced?.episodeReleaseDate].compactMap { $0 }.max()
         if let account = nativeOwner.accountID { record.ownerAccountID = account } else { record.queuedSignedOut = true }
+        if let stamp = nativeOwner.tripStamp {
+            record.originProfileID = nativeOwner.peerProfileID
+            record.originViewerStamp = stamp
+        }
         if localPeer, !nativeAdmissionFailed {
             record.peerProfileID = nativeOwner.peerProfileID
             nativeSources[id] = NativeSource(url: resolvedURL, lease: nil, owner: nativeOwner,
@@ -802,7 +816,13 @@ final class DownloadManager: NSObject, ObservableObject {
         // A record whose removal is still pending, or was refused, must not be resumable meanwhile.
         forgetAddress(ids: plan.retire + plan.forgetAddress)
         if case .account(let account) = owner {
-            store.update(ids: plan.claim) { $0.ownerAccountID = account; $0.queuedSignedOut = nil }
+            store.update(ids: plan.claim) {
+                $0.ownerAccountID = account
+                $0.queuedSignedOut = nil
+                // Taking over the bytes grants no authority to delete or re-plan the original viewer's copy.
+                $0.originProfileID = nil
+                $0.originViewerStamp = nil
+            }
         }
         store.update(ids: plan.keepUnknown) { $0.ownerUnknown = true }
         // A held transfer starts again only with its account's credentials bound, as when a restored session's
@@ -874,6 +894,8 @@ final class DownloadManager: NSObject, ObservableObject {
     /// finished the transfer outside this process.
     private func discardUnrecordedFile(_ file: URL) {
         guard !store.records.contains(where: {
+            $0.macDownloadLocationID == nil && $0.localFilename == file.lastPathComponent
+        }), !store.recentlyRemoved.contains(where: {
             $0.macDownloadLocationID == nil && $0.localFilename == file.lastPathComponent
         }) else { return }
         try? FileManager.default.removeItem(at: file)
@@ -1084,6 +1106,28 @@ final class DownloadManager: NSObject, ObservableObject {
         fillAvailableSlots()
     }
 
+    /// A delayed queue gesture cannot permanently delete a file that finished
+    /// between rendering the pending action and receiving the tap.
+    func cancelPending(_ shown: DownloadRecord) {
+        guard shown.state != .completed, let current = store.record(id: shown.id),
+              current.state == shown.state, current.taskIdentifier == shown.taskIdentifier,
+              current.ownerAccountID == shown.ownerAccountID, current.queuedSignedOut == shown.queuedSignedOut,
+              current.originProfileID == shown.originProfileID, current.originViewerStamp == shown.originViewerStamp,
+              current.macDownloadAttemptID == shown.macDownloadAttemptID else { return }
+        cancel(id: shown.id)
+    }
+
+    /// A completion callback can still hold its file briefly after publishing the row.
+    func storageTransferIsIdle(_ id: UUID) -> Bool {
+        guard taskForRecord[id] == nil, nativeSources[id] == nil else { return false }
+        #if os(macOS)
+        guard macExternalTasks[id] == nil else { return false }
+        #elseif os(iOS)
+        guard assetTaskForRecord[id] == nil else { return false }
+        #endif
+        return true
+    }
+
     // MARK: Queue manager (concurrency cap + reorder)
 
     private static func clampConcurrency(_ value: Int) -> Int {
@@ -1207,12 +1251,39 @@ final class DownloadManager: NSObject, ObservableObject {
         #endif
     }
 
+    /// Re-evaluate every selected destination with all live commitments on that volume.
+    /// A paused request may have to restart, so a plan reserves its full size.
+    func tripSpace(for rows: [DownloadRecord]) -> Set<UUID> {
+        var result = Set<UUID>()
+        let pending = store.records.filter { $0.state == .queued || $0.state == .downloading || $0.state == .paused }
+        var checked = [URL: Bool]()
+        for row in rows {
+            guard row.state != .completed, row.state != .failed, mayTransfer(row),
+                  let directory = store.storedFileURL(for: row)?.deletingLastPathComponent() else { continue }
+            if checked[directory] == nil {
+                var claims: [(Int64, Int64)] = pending.compactMap { pending in
+                    guard let folder = store.storedFileURL(for: pending)?.deletingLastPathComponent(),
+                          sameVolume(directory, folder) else { return nil }
+                    return (pending.isHLSPackage ? 0 : pending.bytesTotal,
+                            pending.state == .downloading ? pending.bytesDone : 0)
+                }
+                let copying = store.reservedCopyBytes(on: directory)
+                if copying > 0 { claims.append((copying, 0)) }
+                checked[directory] = DownloadTrip.space(free: freeSpace(at: directory), pending: claims)
+            }
+            if checked[directory] == true { result.insert(row.id) }
+        }
+        return result
+    }
+
     /// Rebuild on the main actor from the live ownership maps. Releasing a task releases its claim,
     /// even when a cancelled worker later sends another delegate callback.
     private func storageShortfall(for record: DownloadRecord) -> Bool {
         guard let directory = store.storedFileURL(for: record)?.deletingLastPathComponent(),
               let free = freeSpace(at: directory) else { return false }
         var budget = DownloadStorageBudget(freeBytes: free)
+        let copying = store.reservedCopyBytes(on: directory)
+        if copying > 0, !budget.reserve(total: copying, done: 0) { return true }
         guard budget.reserve(total: record.bytesTotal, done: record.bytesDone) else { return true }
         #if os(macOS)
         let active = Set(taskForRecord.keys).union(macExternalTasks.keys)
@@ -1368,8 +1439,14 @@ final class DownloadManager: NSObject, ObservableObject {
         assetTaskForRecord[id] = nil
     }
 
-    private nonisolated func cleanupHLSAsset(at location: URL, taskIdentifier: Int) {
-        let succeeded = Self.removeHLSAsset(at: location)
+    private func cleanupHLSAsset(at location: URL, taskIdentifier: Int) {
+        // The callback ledger is process-local. A duplicate after relaunch can
+        // name a package already committed to the active or recoverable index.
+        let indexed = DownloadPackageSize.relativePath(for: location).map { path in
+            store.records.contains { $0.hlsRelativePath?.caseInsensitiveCompare(path) == .orderedSame } ||
+                store.recentlyRemoved.contains { $0.hlsRelativePath?.caseInsensitiveCompare(path) == .orderedSame }
+        } ?? false
+        let succeeded = indexed || Self.removeHLSAsset(at: location)
         hlsAssetLifecycle.finishCleanup(
             taskIdentifier: taskIdentifier,
             location: location,
@@ -2100,57 +2177,33 @@ final class DownloadManager: NSObject, ObservableObject {
 
     // MARK: Auto-delete watched downloads (opt-in)
 
-    /// Opt-in storage reclaim (DEFAULT OFF): when a downloaded title has become fully finished-watched,
-    /// delete its on-disk file and drop its record. Driven by the `WatchedIndex.ids` signal wired in
-    /// `init`. Read-only w.r.t. watch state; it only READS the finished-watched signal and calls the local
-    /// delete path (`DownloadStore.remove`, which unlinks the file and removes the row); it never marks,
-    /// unmarks, or otherwise mutates watch/progress/library state.
-    ///
-    /// SAFETY GUARDS: only a `.completed` record with NO live transfer is ever eligible, so a still
-    /// downloading, queued, paused, or failed item is never touched, and a partially-watched title is never
-    /// deleted (the watched signals we read are "finished" signals; `WatchedIndex.ids` holds only
-    /// watched/marked metas + fully-watched series, and an overlay's `watchedVideoIds` holds only finished
-    /// videos, so neither can report a partial watch). Fail-soft: `store.remove` swallows a missing/locked
-    /// file, and we snapshot the ids BEFORE deleting since `remove` mutates `store.records`.
     private func autoDeleteFinishedWatchedIfEnabled() {
-        guard UserDefaults.standard.bool(forKey: Self.autoDeleteWatchedDefaultsKey) else { return }
-        // Never reclaim a file while a player is up: a downloaded title could be the one playing right now.
-        // WatchedIndex is already quiescent during playback (so this method's own trigger won't fire then),
-        // but this makes the guarantee self-contained for any future caller that sweeps mid-session.
-        guard !CoreBridge.shared.playerActive else { return }
-        let idsToDelete: [UUID] = store.records.compactMap { record in
-            guard record.state == .completed else { return nil }        // never in-flight / queued / paused / failed
-            guard taskForRecord[record.id] == nil else { return nil }   // never a record with a live byte transfer
-            #if os(iOS)
-            guard assetTaskForRecord[record.id] == nil else { return nil }   // nor a live HLS asset transfer
+        #if os(macOS)
+        guard NSApplication.shared.isActive else { return }
+        #else
+        guard UIApplication.shared.applicationState == .active else { return }
+        #endif
+        guard UserDefaults.standard.bool(forKey: Self.autoDeleteWatchedDefaultsKey),
+              let viewer = DownloadTripViewer.current,
+              let consent = DownloadTripSettings.shared.read(viewer)?.preferences.consent,
+              let snapshot = viewer.snapshot() else { return }
+        let now = Date()
+        for record in store.records {
+            guard !record.isHLSPackage, record.taskIdentifier == nil, taskForRecord[record.id] == nil,
+                  snapshot.history.mayDelete(record, owner: viewer.owner, consent: consent, now: now),
+                  store.tripBytes(record) != nil else { continue }
+            #if os(macOS)
+            guard macExternalTasks[record.id] == nil else { continue }
+            #elseif os(iOS)
+            guard assetTaskForRecord[record.id] == nil else { continue }
             #endif
-            return isFinishedWatched(record) ? record.id : nil
-        }
-        for id in idsToDelete {
-            logDownload("auto-delete finished-watched download id=\(id.uuidString)")
-            store.remove(id: id)
+            guard viewer.isCurrent, mayTransfer(record),
+                  DownloadTripSettings.shared.read(viewer)?.preferences.consent == consent,
+                  UserDefaults.standard.bool(forKey: Self.autoDeleteWatchedDefaultsKey) else { return }
+            store.remove(id: record.id)
         }
     }
 
-    /// True when this completed download's content has been FULLY finished-watched by the ACTIVE profile.
-    /// Read-only, and it honors the per-profile watch-history invariant exactly as `WatchedIndex` does:
-    ///  - OWNER profile (`activeUsesEngineHistory`): the engine-derived `WatchedIndex.ids`. A movie matches
-    ///    on its own id; an episode is reclaimed only once its WHOLE series is finished (per-episode engine
-    ///    ticks are not exposed here, so this stays conservative; it never deletes a partly-watched show).
-    ///  - OVERLAY profile: that profile's PRIVATE overlay only (never the account/engine set). Per-episode
-    ///    exact (`watchedVideoIds` holds each finished episode id), and a finished movie records its own id.
-    private func isFinishedWatched(_ record: DownloadRecord) -> Bool {
-        let profiles = ProfileStore.shared
-        let isEpisode = record.usesSeriesLifecycle
-        if profiles.activeUsesEngineHistory {
-            let watched = WatchedIndex.shared.ids
-            // Movie: contentId == videoId == metaId; either matches. Episode: only the series-completion
-            // rollup (contentId) counts; an episode id is not carried in the engine watched set.
-            return watched.contains(record.contentId) || (!isEpisode && watched.contains(record.videoId))
-        }
-        let overlay = profiles.watchedVideoIds(forMeta: record.contentId)
-        return overlay.contains(record.videoId) || overlay.contains(record.contentId)
-    }
 }
 
 // MARK: - URLSessionDownloadDelegate
@@ -2649,7 +2702,11 @@ extension DownloadManager: AVAssetDownloadDelegate {
         // A stale duplicate or a cancellation may return a cleanup attempt for this system path; the ledger
         // commits it only after the filesystem deletion succeeds.
         if let cleanup = self.hlsAssetLifecycle.recordFinishedLocation(taskIdentifier: taskId, location: location) {
-            self.cleanupHLSAsset(at: cleanup, taskIdentifier: taskId)
+            let barrier = self.backgroundEventBarriers.beginWork(for: Self.hlsSessionIdentifier)
+            Task { @MainActor [weak self] in
+                defer { barrier.completeFinalization().forEach { $0() } }
+                self?.cleanupHLSAsset(at: cleanup, taskIdentifier: taskId)
+            }
         }
     }
 }

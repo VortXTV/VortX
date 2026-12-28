@@ -63,6 +63,14 @@ enum AccountRestoreState: Equatable { case idle, restoring }
     func sessionWillMutate() {}
 }
 
+@MainActor final class RecommendationFeedback {
+    static let shared = RecommendationFeedback()
+    func reconcile(retaining: Set<UUID>) {
+        precondition(retaining.isEmpty)
+        Ledger.events.append("viewer data retired")
+    }
+}
+
 /// The download manager's boundary, reduced to the owner it names. What that owner may run is the real
 /// policy's answer.
 @MainActor final class DownloadManager {

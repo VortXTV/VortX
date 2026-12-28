@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Live > TV guide on iPhone, iPad and Mac: the shared guide grid; tapping a programme opens its channel. A
-/// reminder that falls due shows as a banner above the guide. On a Mac, typing a channel number jumps to it.
+/// The shared guide and programme details on iPhone, iPad and Mac. A reminder appears above the grid.
+/// On a Mac, typing a channel number outside search jumps to it.
 struct iOSLiveGuideView: View {
     let channels: [LiveGuideChannel]
     let onOpen: (LiveGuideChannel) -> Void

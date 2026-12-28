@@ -152,7 +152,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     Log.w(TAG, "could not enter foreground for ${record.id}", it)
                 }
 
-            if (!server) activity = DownloadActivity.begin(id, generation, viewer, peer)
+            activity = DownloadActivity.begin(id, generation, viewer, peer)
             if (server) {
                 val permit = checkNotNull(DownloadManager.takeServerPermit(record, generation))
                 try {
@@ -233,6 +233,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val part = DownloadStore.partFileFor(record)
         val call = file.oneOpen(::current).newCall(file.request(config, offset))
         check(current())
+        activity?.connecting()
         call.execute().use { response ->
             var output: RandomAccessFile? = null
             var done = offset
@@ -249,8 +250,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         // The prefix validator must be durable before writing any bytes of this response.
                         check(DownloadStore.admitOriginal(record.copy(representationETag = validator), record, ::live))
                     }
+                    activity?.waiting(android.os.SystemClock.elapsedRealtime())
                 }) { buffer, count ->
                     write { checkNotNull(output).write(buffer, 0, count) }
+                    if (count > 0) activity?.received(android.os.SystemClock.elapsedRealtime(), count)
                     done += count
                     if (done - last >= PROGRESS_MIN_BYTES) {
                         last = done
@@ -512,7 +515,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         }.requireAccess()
                         written += read
                         responseBytes += read
-                        if (read > 0) activity?.received(android.os.SystemClock.elapsedRealtime())
+                        if (read > 0) activity?.received(android.os.SystemClock.elapsedRealtime(), read)
 
                         val now = System.currentTimeMillis()
                         if (written - lastPushBytes >= PROGRESS_MIN_BYTES || now - lastPushAt >= PROGRESS_MIN_INTERVAL_MS) {

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mini_player">Mini player</string>
+    <string name="mini_browse">Browse episodes and related titles</string>
+    <string name="mini_restore">Restore player</string>
+    <string name="mini_close">Close player</string>
+    <string name="mini_close_browser">Close browsing</string>
+    <string name="mini_pip">Picture in picture</string>
+    <string name="mini_pip_skip_back">Skip back</string>
+    <string name="mini_pip_skip_forward">Skip forward</string>
+    <string name="mini_pip_unavailable">Picture in picture is unavailable. Check your device settings.</string>
+</resources>

@@ -90,7 +90,7 @@ if ("RandomPickUIAccess.capture(" not in screen or "onPress(.select, slide, acce
 browse = screen.partition("struct BrowseAmbientHost: ViewModifier")[2]
 phone = Path("app/SourcesiOS/iOSRootView.swift").read_text()
 phone = (phone.partition(".modifier(BrowseAmbientHost")[2].partition("private var shellWithConnectivityRouting")[0]
-         + phone.partition("homeForYouObservers\n            .preference(key: ")[2].partition("private var homeForYouObservers")[0])
+         + phone.partition("homeForYouObservers\n")[2].partition("private var homeForYouObservers")[0])
 prefs = Path("app/SourcesiOS/iOSSettingsView.swift").read_text()
 phone_hero = Path("app/SourcesiOS/FeaturedHeroView.swift").read_text()
 preview = Path("app/SourcesShared/TrailerAutoplayView.swift").read_text()

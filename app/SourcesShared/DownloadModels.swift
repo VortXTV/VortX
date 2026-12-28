@@ -360,6 +360,7 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     var forLocalIndex: Self {
         guard state == .completed else { return self }
         var row = self
+        if row.isHLSOffline { row.taskIdentifier = nil }
         row.headers = nil
         switch remoteURL {
         case "vortx-offline://server", "vortx-native-usenet:reselect-required", "vortx-native-peer:reselect-required":
@@ -374,6 +375,8 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     /// ownership of the device. Nil when no account was signed in (then `queuedSignedOut` is set), and for
     /// an index written before this field (Codable-compatible).
     var ownerAccountID: String? = nil
+    var originProfileID: UUID? = nil
+    var originViewerStamp: String? = nil
 
     /// A fresh source may be selected only from the original viewer's own public catalog.
     /// Older transfers have no viewer proof and never gain this shortcut.
@@ -407,6 +410,24 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     var macDownloadStagedBytes: Int64? = nil
     /// The exact file identity is recorded before the transfer may write media.
     var macDownloadStagedFileID: UInt64? = nil
+
+    /// Logical removal is persisted in the same local index as the record. No file is
+    /// renamed or unlinked until a separate permanent removal is confirmed.
+    struct DiskRemoval: Codable, Hashable, Sendable {
+        struct Identity: Codable, Hashable, Sendable {
+            let device: Int32
+            let inode: UInt64
+            let bytes: Int64
+            let modified: Int
+            let nanos: Int
+            let created: Int
+            let birthNanos: Int
+        }
+        let profile: UUID
+        let viewer: String?
+        let identity: Identity?
+    }
+    var diskRemoval: DiskRemoval? = nil
 
     /// HLS offline downloads (iOS only, via `AVAssetDownloadTask`) land in a system-managed `.movpkg`
     /// bundle whose path we do not choose; we persist its path RELATIVE to the home directory (the

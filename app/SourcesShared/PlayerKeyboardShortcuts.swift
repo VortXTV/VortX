@@ -1,6 +1,6 @@
 /// Physical keyboard actions shared by the Apple player surfaces. The player decides which
 /// actions the current presentation and source can accept.
-enum PlayerKeyboardAction: Equatable {
+enum PlayerKeyboardAction: String, CaseIterable, Codable, Sendable {
     case playPause, seekBackward, seekForward, volumeUp, volumeDown
     case mute, subtitles, fullScreen, previousEpisode, nextEpisode, skipSegment, back
     case audioMenu, subtitleMenu, playbackInfo, cycleAspect, slower, faster

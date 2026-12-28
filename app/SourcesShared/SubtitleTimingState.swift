@@ -100,10 +100,10 @@ enum SubtitleTimingEvent: Hashable, Sendable {
     case delayResetFailed
     case communityShift(ms: Int64)
     case step(deltaSeconds: Double)
-    case toolDelta(SubtitleTimingTool, deltaSeconds: Double)
+    case toolDelta(SubtitleTimingTool, deltaSeconds: Double, measured: Bool = false)
     case toolRefused(SubtitleToolRefusal)
     /// A frame rate choice; nil is "Off".
-    case chooseRatio(SubtitleFrameRatio?)
+    case chooseRatio(SubtitleFrameRatio?, anchoredTenths: Int64? = nil)
     case useOriginal
     case backToAutomatic
     case subtitleOff
@@ -285,6 +285,9 @@ struct SubtitleTimingMachine: Sendable {
     private var lastAttempt = 0
     private var communityShiftMs: Int64?
     private var communityShown = false
+    // A release fingerprint can collide across edits. A measured rate and every
+    // value derived from it (including Ratio Off) belong to this mount alone.
+    private var measuredOnThisMount = false
     /// The attempt or result in progress was asked for by "Back to automatic timing".
     private var automaticRequested = false
 
@@ -348,9 +351,10 @@ struct SubtitleTimingMachine: Sendable {
         case .delayResetFailed: return delayResetFailed()
         case .communityShift(let ms): return communityShift(ms)
         case .step(let delta): return viewerChange(deltaSeconds: delta, tool: nil)
-        case .toolDelta(let tool, let delta): return viewerChange(deltaSeconds: delta, tool: tool)
+        case .toolDelta(let tool, let delta, let measured):
+            return viewerChange(deltaSeconds: delta, tool: tool, measured: measured)
         case .toolRefused(let refusal): return [.showNotice(SubtitleTimingLine(refusal.copy))]
-        case .chooseRatio(let ratio): return chooseRatio(ratio)
+        case .chooseRatio(let ratio, let offset): return chooseRatio(ratio, anchoredTenths: offset)
         case .useOriginal: return useOriginal()
         case .backToAutomatic: return backToAutomatic()
         }
@@ -361,6 +365,7 @@ struct SubtitleTimingMachine: Sendable {
     private mutating func endSubtitle(newLoad: Bool) -> Effects {
         state = .original(.none)
         activeMount = nil
+        measuredOnThisMount = false
         liveAttempt = nil
         automaticRequested = false
         if newLoad {
@@ -372,6 +377,7 @@ struct SubtitleTimingMachine: Sendable {
 
     private mutating func selected(_ mount: SubtitleTimingMount) -> Effects {
         activeMount = mount
+        measuredOnThisMount = false
         liveAttempt = nil
         automaticRequested = false
         var effects: Effects = [.cancelAttempt]
@@ -575,7 +581,7 @@ struct SubtitleTimingMachine: Sendable {
         }
     }
 
-    private mutating func viewerChange(deltaSeconds: Double, tool: SubtitleTimingTool?) -> Effects {
+    private mutating func viewerChange(deltaSeconds: Double, tool: SubtitleTimingTool?, measured: Bool = false) -> Effects {
         guard let mount = activeMount, context.delayAvailable,
               let delta = SubtitleTimingMath.tenths(fromSeconds: deltaSeconds),
               let start = handStart(for: mount) else { return [] }
@@ -583,6 +589,7 @@ struct SubtitleTimingMachine: Sendable {
         guard !overflow, sum.magnitude <= UInt64(Self.handBoundTenths) else {
             return tool == nil ? [] : [.showNotice(SubtitleTimingLine(C.N_TOO_FAR))]
         }
+        if measured && tool == .line { measuredOnThisMount = true }
         let record = Self.record(tenths: sum, base: start.base, ratioId: start.ratioId, shiftMs: start.shiftMs,
                                  folded: start.folded)
         enterHand(record)
@@ -593,13 +600,19 @@ struct SubtitleTimingMachine: Sendable {
         return effects
     }
 
-    private mutating func chooseRatio(_ ratio: SubtitleFrameRatio?) -> Effects {
+    private mutating func chooseRatio(_ ratio: SubtitleFrameRatio?, anchoredTenths: Int64?) -> Effects {
         guard let mount = activeMount, mount.kind.isExternal, mount.preparesFiles else { return [] }
         guard let ratio else { return ratioOff(mount) }
         if case .hand(let current) = state, current.baseKind == .ratio, current.ratio == ratio { return [] }
         guard let start = ratioStart(for: mount) else { return [] }
-        let record = Self.record(tenths: start.tenths, base: .ratio, ratioId: ratio.rawValue, shiftMs: start.shiftMs,
-                                 folded: start.folded)
+        if let anchoredTenths {
+            guard context.delayAvailable, toolStart?.base == .original,
+                  anchoredTenths.magnitude <= UInt64(Self.handBoundTenths) else { return [] }
+            measuredOnThisMount = true
+        }
+        let record = Self.record(tenths: anchoredTenths ?? start.tenths, base: .ratio, ratioId: ratio.rawValue,
+                                 shiftMs: anchoredTenths == nil ? start.shiftMs : 0,
+                                 folded: anchoredTenths == nil && start.folded)
         enterHand(record)
         return start.prefix + [.mountPrepared(subtitleKey: mount.subtitleKey, .ratio(ratio)), .applyDelay(record.handSeconds)]
             + persist(record, for: mount, posting: false)
@@ -653,8 +666,9 @@ struct SubtitleTimingMachine: Sendable {
         state = .hand(record)
     }
 
-    /// Saves every accepted hand change; posts only a plain value on the original file (H2, design 5.9).
+    /// Saves ordinary hand changes; posts only a plain value on the original file (H2, design 5.9).
     private func persist(_ record: SubtitleTimingRecord, for mount: SubtitleTimingMount, posting: Bool) -> Effects {
+        guard !measuredOnThisMount else { return [] }
         let posts = posting && context.postsCommunity && mount.kind != .file && record.baseKind == .none && !record.folded
         let save: SubtitleTimingEffect = .save(subtitleKey: mount.subtitleKey, record)
         return posts ? [save, .postCommunity(record.handSeconds)] : [save]

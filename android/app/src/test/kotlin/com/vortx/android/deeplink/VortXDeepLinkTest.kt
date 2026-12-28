@@ -281,13 +281,13 @@ class VortXDeepLinkTest {
         (route(deliveryId, rawUrl) as? DeepLinkDeliveryState.IntentAdmission.Accepted)?.event
 
     @Test
-    fun `phone and tv activities forward pre-S home presses to the shared PiP bridge`() {
+    fun `phone and tv leave picture in picture to the explicit player controls`() {
         listOf(
             readProjectFile("src/main/kotlin/com/vortx/android/MainActivity.kt"),
             readProjectFile("src/main/kotlin/com/vortx/android/ui/tv/TvActivity.kt"),
         ).forEach { source ->
-            assertTrue(source.contains("override fun onUserLeaveHint()"))
-            assertTrue(source.contains("PlayerPipBridge.onUserLeaveHint()"))
+            assertFalse(source.contains("PlayerPipBridge.onUserLeaveHint"))
+            assertFalse(source.contains("enterPictureInPictureMode("))
         }
     }
 
@@ -357,8 +357,8 @@ class VortXDeepLinkTest {
         assertTrue(tv.contains("prefix = \"tv-detail\""))
         assertTrue(tv.contains("typeId = current.type.id"))
         assertTrue(detail.contains("detail-nested-${'$'}{target.type.id}-${'$'}{target.id}"))
-        assertTrue(phone.contains("key(current.type, current.id, detailGeneration)"))
-        assertTrue(tv.contains("key(current.type, current.id, detailGeneration)"))
+        assertTrue(phone.contains("keyedContent(current.type, current.id, detailGeneration)"))
+        assertTrue(tv.contains("keyedContent(current.type, current.id, detailGeneration)"))
         assertTrue(phone.contains("detailGeneration += 1"))
         assertTrue(tv.contains("detailGeneration += 1"))
         assertFalse(Regex("viewModel\\([\\s\\S]{0,240}detailGeneration").containsMatchIn(phone))

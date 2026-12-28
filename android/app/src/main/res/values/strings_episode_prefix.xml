@@ -1,0 +1,16 @@
+<resources>
+    <string name="episode_prefix_action">Mark watched through this episode</string>
+    <string name="episode_prefix_short">Mark through here</string>
+    <string name="episode_prefix_endpoint">Mark watched through S%1$d · E%2$d?</string>
+    <string name="episode_prefix_checking">Checking episodes and saved progress…</string>
+    <string name="episode_prefix_saving">Saving watch marks…</string>
+    <string name="episode_prefix_error">Couldn’t verify the episode list or watch history. Reopen the series to check for changes or repeated episodes.</string>
+    <string name="episode_prefix_empty">No eligible episodes need a new watch mark.</string>
+    <plurals name="episode_prefix_count">
+        <item quantity="one">%1$d episode will be marked watched.</item>
+        <item quantity="other">%1$d episodes will be marked watched.</item>
+    </plurals>
+    <string name="episode_prefix_scope">Includes listed, released episodes in this and earlier seasons. Specials, saved positions, watch marks and earlier resets or removals stay unchanged.</string>
+    <string name="episode_prefix_gaps">Some episode numbers or release dates are missing or unconfirmed. Those episodes will be skipped.</string>
+    <string name="episode_prefix_confirm">Mark watched</string>
+</resources>

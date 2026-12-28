@@ -115,9 +115,17 @@ test('the ink floors protect text on a neutral black surround', () => {
   }
 });
 
+test('player panels keep text readable over a white frame and go solid with reduced transparency', () => {
+  assert.equal(rootValue('--glass-player-panel'), 'rgba(0, 0, 0, 0.6)');
+  assert.match(css, /@media \(prefers-reduced-transparency: reduce\)[^{]+\{\s*:root\s*\{[^}]*--glass-player-panel: var\(--bg\);/);
+  const whiteFrame = scrimOver(tokens.alpha.playerPanel);
+  for (const ink of [rootValue('--text'), '#eeeeee']) assert.ok(contrast(whiteFrame, rgb(ink)) >= 4.5);
+  assert.match(rule('.pl-menu'), /--muted: #eeeeee;/);
+});
+
 test('glass tint follows the role, with ordinary panels and fields staying light', () => {
   const roles = { partyChat: 0.65, partyChatControl: 0.80, navigation: 0.24, source: 0.24, playerControl: 0.22,
-    chipSelected: 0.84, primary: 0.94, episodeShade: 0.64,
+    chipSelected: 0.84, primary: 0.94, playerPanel: 0.60, episodeShade: 0.64,
     seekBuffered: 0.78, seekRemaining: 0.52, seekSegment: 0.90 };
   for (const [name, value] of Object.entries(roles)) assert.equal(tokens.alpha[name], value, name);
   for (const [name, value] of Object.entries(tokens.alpha)) assert.equal(value, roles[name] ?? 0.1, name);
@@ -133,9 +141,10 @@ test('glass tint follows the role, with ordinary panels and fields staying light
     assert.equal(rootValue('--accent-' + property), 'rgba(217, 119, 6, ' + alpha + ')');
   }
   for (const [role, selectors] of Object.entries({
-    fill: ['.field', '.settings-select', '.pl-earbar', '.pl-still-card', '.pl-notice',
+    fill: ['.field', '.settings-select', '.pl-notice',
       '.pl-timing-notice', '#source-badge-chooser', '.discover-preview-panel'],
-    navigation: ['.brandbar', '.search-suggest', '.ctx-menu', '.pl-menu', '.back', '.pl-back', '.player-close'],
+    navigation: ['.brandbar', '.search-suggest', '.ctx-menu', '.back', '.pl-back', '.player-close'],
+    'player-panel': ['.pl-earbar', '.pl-still-card', '.pl-menu'],
     player: ['.pl-icon', '.pl-skipseg-cancel', '.native-transport button', '.player-speed'],
     source: ['.quality-variant', '.stream', '.source-return'],
     primary: ['.btn-primary', '.pl-stage .pl-still-go', '.pl-stage .pl-skipseg, .pl-stage .pl-next'],

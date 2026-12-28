@@ -209,6 +209,7 @@ internal class MdbListMyListsModel(
     }
 
     private fun schedule(fetchLists: Boolean, rowMode: RowMode, throttled: Boolean) {
+        val health = MdbListRefreshHealth()
         scope.launch {
             bindViewer()
             if (boundViewer == null) {
@@ -225,7 +226,7 @@ internal class MdbListMyListsModel(
             generation += 1
             val ticket = generation
             _state.update { it.copy(loadingRows = emptySet()) }
-            work = scope.launch { perform(ticket, fetchLists, rowMode) }
+            work = scope.launch(health) { perform(ticket, fetchLists, rowMode) }
         }
     }
 

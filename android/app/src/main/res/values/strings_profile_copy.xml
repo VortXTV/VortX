@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="profile_copy_title">Copy from the current profile</string>
+    <string name="profile_copy_explain">Choose what to copy when you save. Catalogue settings apply to matching rows on this device. Accounts, history and parental controls stay separate.</string>
+    <string name="profile_copy_unavailable">To copy preferences, sign in and select an adult profile without a PIN or age restrictions.</string>
+    <string name="profile_copy_protected">Copying requires an adult profile without a PIN and a shared streaming account for the new viewer.</string>
+    <string name="profile_copy_empty">No compatible presentation preferences are available to copy.</string>
+    <string name="profile_copy_changed">The profile or its layout changed. Close this editor and open it again.</string>
+    <string name="profile_copy_failed">Could not confirm the new profile and its settings. Reopen Profiles and check before trying again.</string>
+    <string name="profile_copy_appearance">Appearance</string>
+    <string name="profile_copy_look">%1$s · %2$s · Text %3$d%%</string>
+    <string name="profile_copy_black">OLED Black</string>
+    <string name="profile_copy_warm">Warm</string>
+    <string name="profile_copy_layout">Tabs and Collections</string>
+    <string name="profile_copy_layout_detail">Optional tabs shown · %1$d of 4. Collections shown · %2$d of 2 screens.</string>
+    <string name="profile_copy_visibility">Catalogue visibility</string>
+    <string name="profile_copy_visibility_detail">Hidden rows · %1$d</string>
+    <string name="profile_copy_order">Catalogue order</string>
+    <string name="profile_copy_order_detail">Ordered rows · %1$d. Folders are flattened.</string>
+    <string name="profile_copy_selected">Selected · %1$s</string>
+    <string name="profile_copy_off">Off · %1$s</string>
+</resources>

@@ -3,6 +3,7 @@ package com.vortx.android.mediaserver
 import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.engine.OHJson
+import com.vortx.android.model.MediaType
 import com.vortx.android.profile.ProfileStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -20,13 +21,21 @@ import java.util.UUID
 /** Shelves are actions created from the signed-in server's reply. No server path, item key,
  *  playback token or external metadata identifier is passed to navigation or saved state. */
 internal class ServerShelf(val label: String, val television: Boolean = false, val archive: ServerShelf? = null,
-                           val page: suspend (Int) -> ServerPage)
+                           val creditShelf: String? = null,
+                           private val search: (suspend (Int, String) -> ServerPage)? = null,
+                           val page: suspend (Int) -> ServerPage) {
+    val browsable get() = creditShelf != null
+    val canSearchServer get() = search != null
+    suspend fun read(offset: Int, term: String?): ServerPage =
+        if (term == null) page(offset) else checkNotNull(search)(offset, term)
+}
 internal class LibraryRequestLimited : Exception()
 internal class ServerPage(
     val rows: List<ServerRow>,
     val next: Int?,
     val emptyMessage: String = "No available titles or folders on this page.",
     val notice: String? = null,
+    val total: Int? = null,
 )
 internal class ServerRow(
     val title: String,
@@ -36,6 +45,7 @@ internal class ServerRow(
     val endsAt: Instant? = null,
     val replay: RecordingReplay? = null,
     val openLabel: String = "Open",
+    val facts: ServerBrowseFacts? = null,
 )
 
 internal class ServerLibrary(
@@ -46,6 +56,7 @@ internal class ServerLibrary(
     private val http: MediaServerHttp = MediaServerHttp(),
     private val replayPolicy: (() -> ArchiveReplayPolicy?)? = null,
     private val elapsedMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
+    private val watchEligible: () -> Boolean = { false },
     private val now: () -> Instant = { Instant.now() },
 ) {
     companion object {
@@ -72,14 +83,17 @@ internal class ServerLibrary(
                 MediaServerRepository.refused(id, generation, viewer.owner, it, viewer)
             }, replayPolicy = native?.let { repo ->
                 { repo.captureArchiveReplay(roster.account.id, roster.activeID) }
+            }, watchEligible = {
+                watchProfileEligible(profiles.active, profiles.needsPicker || profiles.pickerRoster.value?.needsSelection != false)
             })
         }
     }
 
+    private val watchAllowed = watchEligible()
     @Volatile private var retired = false
 
     fun current(): Boolean {
-        if (!admitted()) retired = true
+        if (!admitted() || watchEligible() != watchAllowed) retired = true
         return !retired
     }
 
@@ -89,8 +103,8 @@ internal class ServerLibrary(
             shelf("DVR schedule", read = ::plexSchedule),
         )
         MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> buildList {
-            add(shelf("Movies") { offset -> items(offset, "Movie") })
-            add(shelf("Series") { offset -> items(offset, "Series") })
+            add(titleShelf("Movies", "movie") { offset, term -> items(offset, "Movie", term) })
+            add(titleShelf("Series", "series") { offset, term -> items(offset, "Series", term) })
             if (config.kind == MediaServerKind.JELLYFIN) {
                 add(tvShelf("TV guide", read = ::channels))
                 add(tvShelf("Recordings") { recordings(it) })
@@ -100,18 +114,39 @@ internal class ServerLibrary(
     }
 
     private fun shelf(label: String, television: Boolean = false, archive: ServerShelf? = null, read: suspend (Int) -> ServerPage) =
-        ServerShelf(label, television, archive) { offset ->
-            withContext(Dispatchers.IO) {
-                require(offset in 0..(Int.MAX_VALUE - PAGE_SIZE))
-                check(current() && validServerField(config.apiKey))
-                val result = read(offset)
-                currentCoroutineContext().ensureActive()
-                check(current())
-                result
+        ServerShelf(label, television, archive) { offset -> checkedPage(offset) { read(offset) } }
+
+    private fun titleShelf(label: String, key: String, searchable: Boolean = true,
+                           read: suspend (Int, String?) -> ServerPage): ServerShelf {
+        val search: (suspend (Int, String) -> ServerPage)? = if (!searchable) null else { offset, term ->
+            checkedPage(offset) {
+                require(validServerSearch(term) && !term.contains(config.apiKey, ignoreCase = true))
+                read(offset, term)
             }
         }
+        return ServerShelf(label, creditShelf = key, search = search) { offset -> checkedPage(offset) { read(offset, null) } }
+    }
 
-    private suspend fun get(path: String, headers: Map<String, String>, television: Boolean = false, optional: Boolean = false,
+    private suspend fun checkedPage(offset: Int, read: suspend () -> ServerPage) = withContext(Dispatchers.IO) {
+        require(offset in 0..(Int.MAX_VALUE - PAGE_SIZE))
+        check(current() && validServerField(config.apiKey))
+        val result = read()
+        currentCoroutineContext().ensureActive()
+        check(current())
+        result
+    }
+
+    /** Called only when a page has won the screen's cancellation and location checks. */
+    fun displayed(shelf: ServerShelf, cursor: ServerBrowseCursor, page: ServerPage) {
+        val source = shelf.creditShelf ?: return
+        val viewer = ServerCreditScope.current() ?: return
+        if (!current()) return
+        val bucket = if (cursor.term == null) source else "$source:search"
+        val ids = page.rows.flatMapTo(mutableSetOf()) { it.facts?.ids.orEmpty() }
+        ServerCreditIndex.shared.record(viewer, config.id, bucket, cursor.offset, ids)
+    }
+
+    private suspend fun get(path: String, headers: Map<String, String>, optional: Boolean = false,
                             owner: (() -> Boolean)? = null): JSONObject {
         val base = checkNotNull(MediaServerResolve.normalizedBase(config.baseUrl))
         val active = owner ?: ::current
@@ -127,32 +162,63 @@ internal class ServerLibrary(
             requireServerAccess(response.status)
         }
         check(response.status == 200)
-        if (television) OHJson.Obj(response.body.toByteArray(Charsets.UTF_8))
+        // Reject duplicate IDs and history flags before the platform parser can overwrite them.
+        OHJson.Obj(response.body.toByteArray(Charsets.UTF_8))
         return runCatching { JSONObject(response.body) }.getOrNull() ?: error("Invalid library page")
     }
 
-    private suspend fun items(offset: Int, kind: String): ServerPage {
+    private suspend fun items(offset: Int, kind: String, term: String?): ServerPage {
         check(config.userId.isNotBlank())
         val user = URLEncoder.encode(config.userId, "UTF-8")
+        val query = term?.let { "&SearchTerm=" + URLEncoder.encode(it, "UTF-8") }.orEmpty()
+        val access = if (config.kind == MediaServerKind.JELLYFIN) ",PlayAccess" else ""
         val data = get("/Items?UserId=$user&Recursive=true&IncludeItemTypes=$kind&StartIndex=$offset" +
-            "&Limit=$PAGE_SIZE&EnableTotalRecordCount=true&EnableImages=false&Fields=Overview", config.accessHeaders())
+            "&Limit=$PAGE_SIZE&EnableTotalRecordCount=true&EnableImages=false&EnableUserData=$watchAllowed" +
+            "&Fields=Overview,ProviderIds,Genres,DateCreated$access$query",
+            config.accessHeaders(), owner = if (term == null) null else ::current)
         val items = data.getJSONArray("Items")
         val next = nextOffset(items, offset, data, "StartIndex", "TotalRecordCount")
+        val duplicates = duplicatedKeys(items) { itemKey(it, "Id") }
         val rows = entries(items) { item ->
-            if (item.opt("Type") != kind || (item.opt("Id") as? String).isNullOrBlank()) return@entries null
+            val key = itemKey(item, "Id") ?: return@entries null
+            if (key in duplicates || item.opt("Type") != kind || !availableTitle(item, key)) return@entries null
             val title = text(item, "Name") ?: return@entries null
-            ServerRow(title, details(kind, item, "ProductionYear"), text(item, "Overview", 600))
+            val type = if (kind == "Movie") MediaType.MOVIE else MediaType.SERIES
+            ServerRow(title, details(kind, item, "ProductionYear"), text(item, "Overview", 600),
+                facts = ServerBrowseFacts.jellyfin(item, type, config.apiKey, watchAllowed))
         }
-        return if (config.kind == MediaServerKind.JELLYFIN && offset == 0 && items.length() == 0)
+        return if (term == null && config.kind == MediaServerKind.JELLYFIN && offset == 0 && items.length() == 0)
             ServerPage(rows, next, "No titles on this page. Open Access and limits to check your server permissions.")
-        else ServerPage(rows, next)
+        else ServerPage(rows, next, total = data.opt("TotalRecordCount") as? Int)
     }
+
+    private fun itemKey(item: JSONObject, field: String): String? =
+        item.serverId(field)?.let { if (guid.matches(it)) id(it) else it }
+
+    private fun availableTitle(item: JSONObject, key: String): Boolean {
+        fun sameUser(row: JSONObject) = !row.has("UserId") || row.opt("UserId") == config.userId ||
+            id(config.userId) != null && id(row.opt("UserId")) == id(config.userId)
+        if (!sameUser(item)) return false
+        item.optJSONObject("UserData")?.let { data ->
+            if (!sameUser(data) || data.has("ItemId") && itemKey(data, "ItemId") != key) return false
+        }
+        if (item.has("PlayAccess") && item.opt("PlayAccess") != "Full") return false
+        if (item.opt("LocationType") in setOf("Virtual", "Offline")) return false
+        return listOf("IsPlaceHolder", "IsPlaceholder", "IsMissing", "IsVirtualItem").none {
+            item.has(it) && item.opt(it) != false
+        }
+    }
+
+    // Ambiguous identities cannot establish membership. Paging still counts all wire rows.
+    private fun <T : Any> duplicatedKeys(items: JSONArray, key: (JSONObject) -> T?): Set<T> =
+        (0 until items.length()).mapNotNull { items.optJSONObject(it)?.let(key) }
+            .groupingBy { it }.eachCount().filterValues { it > 1 }.keys
 
     private fun id(value: Any?): String? = (value as? String)?.takeIf(guid::matches)
         ?.replace("-", "")?.lowercase()?.takeUnless { it.all { c -> c == '0' } }
 
     private suspend fun tvGet(path: String, owner: (() -> Boolean)? = null) =
-        get(path, config.accessHeaders() + ("Cache-Control" to "no-cache"), television = true, optional = true, owner = owner)
+        get(path, config.accessHeaders() + ("Cache-Control" to "no-cache"), optional = true, owner = owner)
 
     // A user-requested policy read is informational only. Never infer an active stream count,
     // network location or the cause of a prior playback error from these settings.
@@ -357,7 +423,7 @@ internal class ServerLibrary(
         }
     }
 
-    private suspend fun plex(path: String, offset: Int, schedule: Boolean = false): JSONObject {
+    private suspend fun plex(path: String, offset: Int, schedule: Boolean = false, searching: Boolean = false): JSONObject {
         check(validServerField(plexClientId))
         val headers = mutableMapOf(
             "X-Plex-Token" to config.apiKey,
@@ -368,7 +434,8 @@ internal class ServerLibrary(
             "Accept" to "application/json",
         )
         if (schedule) headers["Cache-Control"] = "no-cache"
-        return get(path, headers, television = schedule, optional = schedule).getJSONObject("MediaContainer")
+        return get(path, headers, optional = schedule,
+            owner = if (searching) ::current else null).getJSONObject("MediaContainer")
     }
 
     /** The schedule contains requests, not completed files. Never follow guide keys or Part links. */
@@ -449,7 +516,7 @@ internal class ServerLibrary(
             if (kind != "movie" && kind != "show") return@entries null
             val title = text(item, "title") ?: return@entries null
             ServerRow(title, if (kind == "movie") "Movie library" else "Series library", shelves = listOf(
-                shelf("Titles") { start -> plexTitles(section, kind, start) },
+                titleShelf("Titles", "$kind:$section") { start, term -> plexTitles(section, kind, start, term = term) },
                 shelf("Collections") { start -> plexCollections(section, kind, start) },
             ))
         }
@@ -467,29 +534,39 @@ internal class ServerLibrary(
             val id = number(item, "ratingKey") ?: return@entries null
             val title = text(item, "title") ?: return@entries null
             ServerRow(title, "Server collection", shelves = listOf(
-                shelf("Titles") { start -> plexTitles(section, kind, start, id) },
+                titleShelf("Titles", "$kind:$section:$id", searchable = false) { start, _ -> plexTitles(section, kind, start, id) },
             ))
         }, next)
     }
 
-    private suspend fun plexTitles(section: Long, kind: String, offset: Int, collection: Long? = null): ServerPage {
-        val path = if (collection == null) "/library/sections/$section/all" else "/library/collections/$collection/items"
-        val data = plex(path, offset)
+    private suspend fun plexTitles(section: Long, kind: String, offset: Int, collection: Long? = null,
+                                   term: String? = null): ServerPage {
+        val path = when {
+            collection != null -> "/library/collections/$collection/items?includeGuids=1"
+            term != null -> "/search?includeGuids=1&query=" + URLEncoder.encode(term, "UTF-8")
+            else -> "/library/sections/$section/all?includeGuids=1"
+        }
+        val data = plex(path, offset, searching = term != null)
         check(matchesSection(data, section))
         val items = plexArray(data, "Metadata")
         val next = nextOffset(items, offset, data, "offset", "totalSize")
+        val duplicates = duplicatedKeys(items) { number(it, "ratingKey") }
         val rows = entries(items) { item ->
             if (item.opt("type") != kind || !matchesSection(item, section)) return@entries null
-            // The collection route has no section in its path. Require a positive membership witness.
-            if (collection != null && !data.has("librarySectionID") && !item.has("librarySectionID")) return@entries null
+            // A search or collection route has no section in its path. Require positive membership.
+            if ((collection != null || term != null) && !data.has("librarySectionID") &&
+                !item.has("librarySectionID")) return@entries null
             val ratingKey = number(item, "ratingKey") ?: return@entries null
+            if (ratingKey in duplicates || !item.isNull("deletedAt")) return@entries null
             val title = text(item, "title") ?: return@entries null
             val shelves = if (kind == "show") listOf(
                 shelf("Episodes") { start -> plexEpisodes(section, ratingKey, start) }
             ) else emptyList()
-            ServerRow(title, details(if (kind == "movie") "Movie" else "Series", item, "year"), text(item, "summary", 600), shelves)
+            val type = if (kind == "movie") MediaType.MOVIE else MediaType.SERIES
+            ServerRow(title, details(if (kind == "movie") "Movie" else "Series", item, "year"),
+                text(item, "summary", 600), shelves, facts = ServerBrowseFacts.plex(item, type, config.apiKey, watchAllowed))
         }
-        return ServerPage(rows, next)
+        return ServerPage(rows, next, total = data.opt("totalSize") as? Int)
     }
 
     /** Saved DVR programmes live alongside ordinary episodes. A library title is no proof of DVR provenance. */

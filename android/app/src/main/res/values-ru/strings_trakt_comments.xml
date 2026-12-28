@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="trakt_comments_open">Отзывы на Trakt</string>
+    <string name="trakt_comments_show">Отзывы о сериале на Trakt</string>
+    <string name="trakt_comments_episode">Отзывы на Trakt · С%1$d Э%2$d</string>
+    <string name="trakt_comments_scope">Общедоступные комментарии и рецензии на Trakt. В тексте могут быть спойлеры без предупреждения.</string>
+    <string name="trakt_comments_popular">По популярности</string>
+    <string name="trakt_comments_newest">Сначала новые</string>
+    <string name="trakt_comments_oldest">Сначала старые</string>
+    <string name="trakt_comments_page">Страница %1$d</string>
+    <string name="trakt_comments_previous">Назад</string>
+    <string name="trakt_comments_next">Далее</string>
+    <string name="trakt_comments_loading">Загрузка комментариев с Trakt…</string>
+    <string name="trakt_comments_failed">Не удалось загрузить страницу с Trakt.</string>
+    <string name="trakt_comments_throttled">Trakt временно ограничил запросы. Повторить попытку можно будет в течение %1$d с.</string>
+    <string name="trakt_comments_retry">Повторить</string>
+    <string name="trakt_comments_empty">На этой странице нет комментариев.</string>
+    <string name="trakt_comments_close">Закрыть</string>
+    <string name="trakt_comments_author">Пользователь Trakt</string>
+    <string name="trakt_comments_review">Рецензия</string>
+    <string name="trakt_comments_comment">Комментарий</string>
+    <string name="trakt_comments_reveal">Читать комментарий</string>
+    <string name="trakt_comments_read_review">Читать рецензию</string>
+    <string name="trakt_comments_spoiler">Показать спойлеры</string>
+    <string name="trakt_comments_hide">Скрыть текст</string>
+    <string name="trakt_comments_action_by">%1$s · Автор — %2$s</string>
+    <plurals name="trakt_comments_likes">
+        <item quantity="one">%1$d отметка «Нравится»</item>
+        <item quantity="few">%1$d отметки «Нравится»</item>
+        <item quantity="many">%1$d отметок «Нравится»</item>
+        <item quantity="other">%1$d отметки «Нравится»</item>
+    </plurals>
+</resources>

@@ -6,11 +6,34 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.data.StreamLoadUpdate
+import com.vortx.android.model.Episode
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.model.StreamSource
+import com.vortx.android.player.warm.SourceWarmer
+
+/** Only the exact watched installation can settle ahead of the other stream requests.
+ * Playback still checks the current owner, release, quality and audio again at admission. */
+internal fun StreamLoadUpdate.readyForAdvance(target: Episode, installation: SourceInstallation?,
+    choose: (List<StreamGroup>) -> StreamSource?): Boolean {
+    if (timedOut || selectionOnly || sourcePublicationId == null || installation == null) return false
+    val confirmed = settledEpisodeSources[installation] ?: return false
+    if (confirmed.id != target.id || confirmed.season != target.season || confirmed.episode != target.episode) return false
+    val selected = choose(groups) ?: return false
+    return selected.sourceInstallation === installation && !selected.nativePlaybackToken.isNullOrBlank() &&
+        !selected.isMediaServer && selected.vortxProvider == null && SourceWarmer.canStageLocally(selected)
+}
 
 /** This signal is a network settlement, not an empty coalescer/UI publication. Tokens reject ABA. */
-internal data class EpisodeSourceSettlement(val request: SourceRequestFence.Token? = null, val settled: Boolean = false)
-internal suspend fun awaitEpisodeSourceSettlement(state: StateFlow<EpisodeSourceSettlement>, request: SourceRequestFence.Token) =
-    state.first { it.request === request && it.settled }
+internal data class EpisodeSourceSettlement(val request: SourceRequestFence.Token? = null, val settled: Boolean = false,
+    val partial: StreamLoadUpdate? = null, val freshPublication: String? = null) {
+    fun admitsFresh(request: SourceRequestFence.Token, publication: String?): Boolean =
+        this.request === request && settled && freshPublication != null && freshPublication == publication
+}
+internal suspend fun awaitEpisodeSourceSettlement(state: StateFlow<EpisodeSourceSettlement>, request: SourceRequestFence.Token,
+    earlyMatch: (StreamLoadUpdate) -> Boolean = { false }) =
+    state.first { it.request === request && (it.settled || it.partial?.let(earlyMatch) == true) }
 
 /** Monotonic target-owned budget. Queue/source settlement and candidate preparation cannot restart it. */
 internal class EpisodeResolutionBudget(
@@ -43,6 +66,7 @@ internal class EpisodeResolutionBudget(
         advance: Boolean,
         isCurrent: () -> Boolean,
         refresh: () -> Boolean,
+        afterFreshMiss: (() -> List<T>)? = null,
         collect: suspend (remaining: () -> Long) -> List<T>,
     ): List<T>? {
         currentCoroutineContext().ensureActive()
@@ -57,7 +81,11 @@ internal class EpisodeResolutionBudget(
         if (!refresh() || !isCurrent()) return null
         val fresh = collect { minOf(remainingMs(), (window - (nowMs() - refreshedAt).coerceAtLeast(0L)).coerceAtLeast(0L)) }
         currentCoroutineContext().ensureActive()
-        return fresh.takeIf { isCurrent() }
+        if (!isCurrent()) return null
+        if (fresh.isNotEmpty() || afterFreshMiss == null) return fresh
+        val recovered = afterFreshMiss()
+        currentCoroutineContext().ensureActive()
+        return recovered.takeIf { isCurrent() }
     }
 
     private class Produced<T>(val value: T)

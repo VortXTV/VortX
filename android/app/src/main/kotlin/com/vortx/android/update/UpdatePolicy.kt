@@ -42,7 +42,8 @@ internal object UpdatePolicy {
     const val MAX_REDIRECT_HOPS = 5
 
     private val HEX_64_ANY_CASE = Regex("^[0-9a-fA-F]{64}$")
-    private val PRERELEASE_TAG = Regex("""v([0-9]+\.[0-9]+\.[0-9]+)-[0-9A-Za-z.]+""")
+    private val RELEASE_TAG = Regex("""v([0-9]+\.[0-9]+\.[0-9]+)(?:-([0-9A-Za-z.]+))?""")
+    private val LATEST_BETA = Regex("""beta\.[0-9]+""")
 
     /** Field length caps; anything longer is hostile feed content, not prose. */
     private const val MAX_VERSION_CHARS = 64
@@ -162,6 +163,7 @@ internal object UpdatePolicy {
         val sizeBytes: Long,
         val sha256: String,
         val signerSha256: String,
+        val isPrerelease: Boolean = false,
     ) {
         /** Stable key distinguishing betas that share [version]; the Later/Skip + once-per-launch memory. */
         val key: String get() = "$version.$build"
@@ -192,7 +194,7 @@ internal object UpdatePolicy {
      *
      * Flavor and engine enforcement:
      *  - [currentFlavor] must be exactly "full" or "play"; any other value is rejected before parsing.
-     *  - The selected child's `flavor` field, when present, must equal [currentFlavor].
+     *  - The selected child's `flavor` field must equal [currentFlavor].
      *  - The selected child's `engine` field must equal "mpv" for full or "media3" for play; absent,
      *    mismatched, or mistyped engine is Malformed.
      *
@@ -203,13 +205,14 @@ internal object UpdatePolicy {
      *    A mistyped `prerelease` flag is Malformed.
      *  - `apk` and `url`, when both present, must agree; at least one must be present.
      *  - `signer` must normalize to [PINNED_SIGNER_SHA256]; anything else is refused before download.
-     *  - optional `applicationId`, when present, must equal [expectedApplicationId].
+     *  - `applicationId` must equal [expectedApplicationId] and the APK must identify this exact edition.
      */
     fun evaluateFeed(
         manifestText: String,
         currentBuild: Int,
         currentFlavor: String,
         expectedApplicationId: String,
+        currentVersion: String,
     ): UpdateDecision {
         if (currentFlavor !in ANDROID_FLAVOR_KEYS) {
             return UpdateDecision.Malformed("unsupported flavor \"$currentFlavor\"")
@@ -269,21 +272,21 @@ internal object UpdatePolicy {
         }
 
         val declaredApplicationId = optionalString(entry, "applicationId")
-        if (declaredApplicationId != null && declaredApplicationId != expectedApplicationId) {
+        if (declaredApplicationId != expectedApplicationId) {
             return UpdateDecision.Malformed(
                 "feed applicationId $declaredApplicationId does not match this app",
             )
         }
 
-        val isPrerelease = when (val prerelease = entry.opt("prerelease") ?: JSONObject.NULL) {
-            JSONObject.NULL -> false // absent reads as stable; the publisher always sends the field today
-            is Boolean -> prerelease
-            else -> return UpdateDecision.Malformed("prerelease is not a boolean")
-        }
+        val prerelease = entry.opt("prerelease") as? Boolean
+            ?: return UpdateDecision.Malformed("prerelease is not a boolean")
 
         val build = entry.opt("build")
         if (build !is Int) return UpdateDecision.Malformed("build is not an integer")
         if (build <= 0) return UpdateDecision.Malformed("build is not positive")
+        if (entry.has("versionCode") && entry.opt("versionCode") != build) {
+            return UpdateDecision.Malformed("versionCode does not match build")
+        }
         if (build <= currentBuild) return UpdateDecision.None
 
         if (entry.opt("signed") != true) return UpdateDecision.Malformed("android entry is not marked signed")
@@ -312,18 +315,31 @@ internal object UpdatePolicy {
             ?: return UpdateDecision.Malformed("no apk/url artifact URL")
         val artifactUrl = validateArtifactUrl(rawArtifactUrl)
             ?: return UpdateDecision.Malformed("artifact URL rejected by host policy")
-        if (isPrerelease) {
-            val tag = optionalString(entry, "tag")
-            if (tag == null || tag.length > MAX_VERSION_CHARS ||
-                PRERELEASE_TAG.matchEntire(tag)?.groupValues?.get(1) != version
-            ) {
-                return UpdateDecision.Malformed("prerelease tag does not match the marketing version")
-            }
-            val asset = "VortX-$version-$currentFlavor-$requiredEngine-universal.apk"
-            val canonicalUrl = "https://github.com/VortXTV/VortX/releases/download/$tag/$asset"
-            if (optionalString(entry, "artifactType") != "apk" || artifactUrl != canonicalUrl) {
-                return UpdateDecision.Malformed("prerelease does not identify the exact universal APK")
-            }
+        // A public beta marked Latest has prerelease=false. Classify the selected Android tag,
+        // since its build can also be carried forward under another platform's newer release.
+        val tag = optionalString(entry, "tag")?.takeIf { it.length <= MAX_VERSION_CHARS }
+            ?: return UpdateDecision.Malformed("missing or oversized release tag")
+        val match = RELEASE_TAG.matchEntire(tag)
+            ?: return UpdateDecision.Malformed("invalid release tag")
+        val suffix = match.groupValues[2]
+        val isPrerelease = suffix.isNotEmpty()
+        if (match.groupValues[1] != version || (prerelease != isPrerelease && !LATEST_BETA.matches(suffix))) {
+            return UpdateDecision.Malformed("release tag does not match the version and channel")
+        }
+        // A higher build can share the installed version, but must never move back a version.
+        val installed = currentVersion.split('.')
+        if (installed.size != 3) return UpdateDecision.Malformed("invalid installed version")
+        val components = version.split('.').zip(installed) { offered, running ->
+            val next = offered.toIntOrNull() ?: return UpdateDecision.Malformed("invalid offered version")
+            val current = running.toIntOrNull()?.takeIf { it >= 0 }
+                ?: return UpdateDecision.Malformed("invalid installed version")
+            next.compareTo(current)
+        }
+        if (components.firstOrNull { it != 0 } == -1) return UpdateDecision.None
+        val releaseBase = "https://github.com/VortXTV/VortX/releases/download/$tag/"
+        val asset = "VortX-$version-$currentFlavor-$requiredEngine-universal.apk"
+        if (optionalString(entry, "artifactType") != "apk" || artifactUrl != releaseBase + asset) {
+            return UpdateDecision.Malformed("release does not identify the exact universal APK")
         }
 
         val sizeRaw = entry.opt("size")
@@ -359,6 +375,7 @@ internal object UpdatePolicy {
                 sizeBytes = size,
                 sha256 = sha256,
                 signerSha256 = signer,
+                isPrerelease = isPrerelease,
             ),
         )
     }

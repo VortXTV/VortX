@@ -25,6 +25,96 @@ struct RandomPickEpisodeRoute {
     var intent: RandomPickPlayIntent? = nil
 }
 
+/// Snapshot the active viewer's filter rules at the deliberate pick. Recheck them and the
+/// selected video's watched status at handoff without constructing another random draw.
+@MainActor struct EpisodeShuffleAdmission {
+    let choice: RandomPickPolicy.Shuffle
+    private let snapshot: WholeEpisodeStore.Snapshot?
+    private let excluded: Set<String>
+    private let inPlayer: Bool
+    private let defaultVideoID: String?
+    private let title: String
+    private let videos: [CoreVideo]
+
+    init?(choice: RandomPickPolicy.Shuffle, meta: CoreMetaItem, core: CoreBridge, profiles: ProfileStore,
+          inPlayer: Bool = false) {
+        guard meta.type == "series", !meta.indicatesLive,
+              let videos = meta.videos, profiles.active?.isKids == false, !profiles.needsPicker,
+              profiles.pickerPresentation().pinChallenge == nil, !WatchPartyLobby.shared.connected else { return nil }
+        self.choice = choice
+        self.title = meta.id
+        self.videos = videos
+        self.inPlayer = inPlayer
+        defaultVideoID = meta.behaviorHints?.defaultVideoId
+        let snapshot = WholeEpisodeStore.shared.snapshot(.capture(core: core), core: core)
+        self.snapshot = snapshot
+        // The provider can expressly flag specials, trailers and unreleased videos even when a
+        // regular number and an old date are present. Refuse every copy of a vetoed identity.
+        var denied = Set(videos.lazy.filter {
+            $0.shuffleVeto || !$0.labelScope.allows(meta.id) || !ReleaseAgenda.episodeHasAired($0.released)
+        }.map(\.id))
+        guard !core.usesNativeProfileState || snapshot?.choices != nil else { return nil }
+        let rows = videos.map { AppleManualEpisodeNavigationCandidate(id: $0.id, season: $0.season, episode: $0.episode) }
+        let index = WholeEpisodeIndex(series: meta.id, rows: rows, choices: snapshot?.choices ?? .init(),
+                                      defaultVideoID: defaultVideoID, excluded: denied)
+        // Validate against the unfiltered series. Filtering a season first could hide a conflicting
+        // parent, duplicate video ID or a second video claiming the same numbered slot.
+        for row in rows where index.coordinate(row) == nil { denied.insert(row.id) }
+        denied.formUnion(index.hidden)
+        denied.formUnion(index.omitted)
+        excluded = denied
+    }
+
+    private func current(core: CoreBridge, profiles: ProfileStore) -> Bool {
+        guard core.playerActive == inPlayer, profiles.active?.isKids == false,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              !WatchPartyLobby.shared.connected, let item = core.metaDetails?.meta,
+              item.type == "series", item.id == title, !item.indicatesLive,
+              item.behaviorHints?.defaultVideoId == defaultVideoID else { return false }
+        if let snapshot {
+            let store = WholeEpisodeStore.shared
+            guard snapshot.revision == store.revision, store.key(snapshot.target, core: core) == snapshot.key else { return false }
+        }
+        return item.videos == videos
+    }
+
+    private func watched(_ rows: [CoreVideo], core: CoreBridge, profiles: ProfileStore) -> Set<String>? {
+        guard choice.avoidRepeats else { return [] }
+        guard let details = core.metaDetails else { return nil }
+        if core.usesNativeProfileState {
+            guard details.watchedVideoIds != nil,
+                  core.nativePlaybackTargetIsCurrent(.capture(core: core)) else { return nil }
+        }
+        let local = core.usesNativeProfileState || profiles.activeUsesEngineHistory
+            ? core.effectiveWatchedVideoIDs(for: details)
+            : profiles.watchedVideoIds(forMeta: title)
+        return local.union(TraktEpisodeShadow.watchedVideoIDs(showIdentity: title, videos: rows))
+    }
+
+    func candidates(core: CoreBridge, profiles: ProfileStore) -> [CoreVideo] {
+        guard current(core: core, profiles: profiles) else { return [] }
+        return choice.episodes(videos, watched: watched(videos, core: core, profiles: profiles),
+                               excluded: excluded, now: Date())
+    }
+
+    func permits(_ video: CoreVideo, core: CoreBridge, profiles: ProfileStore) -> Bool {
+        guard current(core: core, profiles: profiles), !excluded.contains(video.id),
+              let marks = watched([video], core: core, profiles: profiles)
+        else { return false }
+        return !marks.contains(video.id) && ReleaseAgenda.episodeHasAired(video.released)
+    }
+}
+
+extension View {
+    func episodeShuffleNotice(_ presented: Binding<Bool>) -> some View {
+        alert("Random episode", isPresented: presented) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("No eligible episodes. Wait for your watch history to load, choose the whole series or select Include watched.")
+        }
+    }
+}
+
 /// Uses the existing theme and focusable button styles. Vertical actions also
 /// accommodate compact phones, long labels and accessibility text sizes.
 struct RandomPickPreviewCard: View {
@@ -32,6 +122,13 @@ struct RandomPickPreviewCard: View {
     let onOpen: () -> Void
     var onPlay: (() -> Void)? = nil
     let onPickAgain: () -> Void
+    var shuffle: RandomPickPolicy.Shuffle? = nil
+    @State private var privateHelp = false
+    @Environment(\.dismiss) private var dismiss
+
+    private var cancelButton: some View {
+        Button("Cancel", role: .cancel) { dismiss() }.buttonStyle(ChipButtonStyle())
+    }
 
     var body: some View {
         ScrollView {
@@ -39,11 +136,11 @@ struct RandomPickPreviewCard: View {
                 Label("Random pick", systemImage: "shuffle")
                     .font(Theme.Typography.eyebrow)
                     .foregroundStyle(Theme.Palette.accent)
-                Text(ticket.record.title)
+                Text(shuffle == nil ? ticket.record.title : ticket.record.subtitle)
                     .font(Theme.Typography.screenTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(ticket.record.subtitle)
+                Text(shuffle?.label ?? ticket.record.subtitle)
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
@@ -53,8 +150,21 @@ struct RandomPickPreviewCard: View {
                         Button(action: onPlay) { Label("Play", systemImage: "play.fill") }
                             .buttonStyle(PrimaryActionStyle())
                     }
+                    if shuffle != nil {
+                        Button { privateHelp = true } label: {
+                            Label("How to play privately", systemImage: "eye.slash")
+                        }
+                        .buttonStyle(ChipButtonStyle())
+                        .alert("Private playback", isPresented: $privateHelp) {
+                            Button("Choose a source", action: onOpen)
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Open a direct video source’s menu, choose Play privately and confirm. Normal Play may save your progress.")
+                        }
+                    }
                     Button(action: onPickAgain) { Label("Pick again", systemImage: "shuffle") }
                         .buttonStyle(ChipButtonStyle())
+                    if shuffle != nil { cancelButton }
                 }
             }
             .padding(Theme.Space.lg)

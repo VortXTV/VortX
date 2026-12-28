@@ -375,9 +375,57 @@ struct RemoteCover: View {
         let tabTokens: [String: Int]
     }
 
+    private struct FilterChange {
+        let filter: [String]
+        let access: TVArtworkAccess
+        let tabTokens: [String: Int]
+        var down = false
+        var waitingForResults = false
+    }
+
+    private var change: FilterChange?
     private var selection: Selection?
     private var awaitingLayout = false
-    var hasSelection: Bool { selection != nil }
+    var hasSelection: Bool { selection != nil || change != nil }
+
+    mutating func changedFilter(_ filter: [String]) {
+        cancel()
+        guard let access = TVArtworkAccess() else { return }
+        change = FilterChange(filter: filter, access: access, tabTokens: TabScrollToTop.shared.tokens)
+    }
+
+    /// Let native focus traverse the controls. Only redirect its first entry into the
+    /// posters, or remember an unsuccessful Down while the new page is still loading.
+    mutating func remoteMove(down: Bool, failed: Bool) {
+        guard down, change != nil else { cancel(); return }
+        change?.down = true
+        change?.waitingForResults = failed
+    }
+
+    func wantsFirst(cardFocused: Bool) -> Bool {
+        guard let change, change.down else { return false }
+        return cardFocused || change.waitingForResults
+    }
+
+    mutating func beginFirst(_ route: Route, key: [String], filter: [String],
+                             _ visible: (Route) -> Bool) -> [String]? {
+        guard let change, change.down else { return nil }
+        // The old grid can accept Down just before it disappears. Keep that intent
+        // while the spinner replaces its card and focus temporarily returns to nil.
+        guard change.filter == filter else {
+            self.change?.waitingForResults = true
+            return nil
+        }
+        self.change = nil
+        selection = Selection(route: route, key: key, access: change.access, tabTokens: change.tabTokens)
+        return begin(visible)
+    }
+
+    func handlesBack(scrolled: Bool, detailOpen: Bool, focused: [String]?,
+                     firstRow: some Sequence<[String]>) -> Bool {
+        guard scrolled, !detailOpen, let focused else { return false }
+        return !firstRow.contains(focused)
+    }
 
     mutating func select(_ route: Route, key: [String]) {
         cancel()
@@ -418,6 +466,7 @@ struct RemoteCover: View {
     }
 
     mutating func cancel() {
+        change = nil
         selection = nil
         awaitingLayout = false
     }
@@ -444,12 +493,13 @@ extension View {
     }
 
     /// Observe a directional move without taking ownership of native remote navigation.
-    func onPosterRemoteMove(_ cancel: @escaping () -> Void) -> some View {
+    func onPosterRemoteMove(_ move: @escaping (_ down: Bool, _ failed: Bool) -> Void) -> some View {
         onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)
             .merge(with: NotificationCenter.default.publisher(for: UIFocusSystem.movementDidFailNotification))) { note in
             let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext
-            if note.name == UIFocusSystem.movementDidFailNotification || context?.focusHeading.isEmpty == false {
-                cancel()
+            let failed = note.name == UIFocusSystem.movementDidFailNotification
+            if failed || context?.focusHeading.isEmpty == false {
+                move(context?.focusHeading.contains(.down) == true, failed)
             }
         }
     }
@@ -486,6 +536,8 @@ struct TVCategoryBrowse: View {
     @State private var detail: Destination?
     @State private var posterReturn = TVPosterReturn<Destination>()
     @FocusState private var focusedTitle: [String]?
+    @FocusState private var focusedPill: String?
+    @State private var scrolled = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.engineObservationActive) private var engineActive
     @State private var page = 1
@@ -516,6 +568,7 @@ struct TVCategoryBrowse: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Space.md) {
                         Text(LocalizedStringKey(target.title)).screenTitleStyle().padding(.horizontal, Theme.Space.screenEdge)
+                            .scrollToTopAnchor()
                         pills
                         grid
                         if !items.isEmpty && done && canRetryPage {
@@ -524,6 +577,17 @@ struct TVCategoryBrowse: View {
                     }
                     .padding(.top, Theme.Space.sm)
                     .padding(.bottom, Theme.Space.xl)
+                }
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentOffset.y + geometry.contentInsets.top > 1
+                } action: { _, moved in scrolled = moved }
+                .onExitCommand(perform: topAction(proxy))
+                .onChange(of: firstRequestedPoster) { _, key in
+                    guard let key, let item = items.first, key == item.posterKey else { return }
+                    let target = destination(for: item)
+                    if let first = posterReturn.beginFirst(target, key: key, filter: [selectedID], visibleReturn) {
+                        proxy.scrollTo(first, anchor: .center)
+                    }
                 }
                 .task(id: detail) {
                     guard detail == nil, engineActive, scenePhase == .active,
@@ -537,7 +601,11 @@ struct TVCategoryBrowse: View {
         .navigationDestination(item: $detail) { destination in
             DetailView(type: destination.type, id: destination.id)
         }
-        .onPosterRemoteMove { if detail == nil && posterReturn.hasSelection { posterReturn.cancel() } }
+        .onPosterRemoteMove { down, failed in
+            if isVisible, detail == nil, posterReturn.hasSelection {
+                posterReturn.remoteMove(down: down, failed: failed)
+            }
+        }
         .onChange(of: focusedTitle) { previous, current in
             if posterReturn.hasSelection { posterReturn.focusMoved(from: previous, to: current) }
         }
@@ -547,7 +615,7 @@ struct TVCategoryBrowse: View {
         .onAppear {
             isVisible = true
             if selectedID.isEmpty {
-                if let first = subs.first { select(first.id) }
+                if let first = subs.first { select(first.id, userInitiated: false) }
             } else if items.isEmpty || resumePageOnAppear {
                 resumePageOnAppear = false
                 loadNext()
@@ -562,12 +630,30 @@ struct TVCategoryBrowse: View {
         }
     }
 
+    private var firstRequestedPoster: [String]? {
+        guard isVisible, detail == nil, engineActive, scenePhase == .active,
+              posterReturn.wantsFirst(cardFocused: focusedTitle != nil) else { return nil }
+        return items.first?.posterKey
+    }
+
+    private func topAction(_ proxy: ScrollViewProxy) -> (() -> Void)? {
+        guard isVisible, engineActive, scenePhase == .active,
+              posterReturn.handlesBack(scrolled: scrolled, detailOpen: detail != nil, focused: focusedTitle,
+                                       firstRow: items.prefix(columns.count).lazy.map(\.posterKey)) else { return nil }
+        return {
+            posterReturn.cancel()
+            proxy.scrollTo(ScrollToTopAnchor.id, anchor: .top)
+            focusedPill = selectedID
+        }
+    }
+
     private var pills: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(subs) { sub in
                     Button { select(sub.id) } label: { Text(LocalizedStringKey(sub.title)).lineLimit(1) }
                         .buttonStyle(ChipButtonStyle(selected: sub.id == selectedID))
+                        .focused($focusedPill, equals: sub.id)
                 }
             }
             .padding(.horizontal, Theme.Space.screenEdge).padding(.vertical, Theme.Space.xs)
@@ -584,8 +670,7 @@ struct TVCategoryBrowse: View {
         } else {
             LazyVGrid(columns: columns, spacing: Theme.Space.xl) {
                 ForEach(items, id: \.posterKey) { item in
-                    let destination = Destination(hub: target, source: selectedID, region: TMDBClient.deviceRegion,
-                                                  revision: revision, type: item.type, id: item.id)
+                    let destination = destination(for: item)
                     PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                                isWatched: watchedIndex.ids.contains(item.id),
                                width: TVGridMetrics.posterCellWidth, landscapeWidth: TVGridMetrics.landscapeCellWidth,
@@ -626,19 +711,25 @@ struct TVCategoryBrowse: View {
         .padding(Theme.Space.xxl)
     }
 
+    private func destination(for item: MetaPreview) -> Destination {
+        Destination(hub: target, source: selectedID, region: TMDBClient.deviceRegion,
+                    revision: revision, type: item.type, id: item.id)
+    }
+
     private func visibleReturn(_ destination: Destination) -> Bool {
         target == destination.hub && selectedID == destination.source && revision == destination.revision
             && TMDBClient.deviceRegion == destination.region
             && items.lazy.filter { $0.type == destination.type && $0.id == destination.id }.prefix(2).count == 1
     }
 
-    private func select(_ id: String) {
+    private func select(_ id: String, userInitiated: Bool = true) {
         posterReturn.cancel()
         guard id != selectedID || (items.isEmpty && loadTask == nil) else { return }
         focusModel.resetFocus()
         cancelLoad()
         revision = UUID()
         selectedID = id
+        if userInitiated { posterReturn.changedFilter([id]) }
         items = []; seen = []; page = 1; done = false; emptyCause = nil
         loadNext()
     }

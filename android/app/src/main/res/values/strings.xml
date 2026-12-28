@@ -298,6 +298,15 @@
     <string name="iptv_main_profile">Switch to Main to manage Live TV playlists.</string>
     <string name="iptv_cleanup_unverified">An older playlist cleanup is on hold because its account could not be verified. No action has been taken.</string>
     <string name="addon_shared_profile">This profile shares add-ons with Main. You can turn them on or off and change their order just for this profile. Switch to Main to install, configure or remove add-ons.</string>
+    <string name="addon_search_options">Search options</string>
+    <string name="addon_search_explanation">Choose which searches this add-on can receive for this profile on this device. Changes clear the current search. Home, playback and add-on order stay the same.</string>
+    <string name="addon_search_error">Couldn’t verify the search settings. Check device storage and reopen this add-on.</string>
+    <string name="addon_search_damaged">The saved settings are unreadable. Both searches are off. Save to replace the settings.</string>
+    <string name="addon_search_save">Save</string>
+    <string name="addon_search_close">Close</string>
+    <string name="addon_search_on">On</string>
+    <string name="addon_search_off">Off</string>
+    <string name="addon_search_state">%1$s · %2$s</string>
     <string name="addon_health_not_checked">Not checked</string>
     <string name="addon_health_checking">Checking…</string>
     <string name="addon_health_online_ms">Online %1$d ms</string>

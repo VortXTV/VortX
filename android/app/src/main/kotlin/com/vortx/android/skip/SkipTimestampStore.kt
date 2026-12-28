@@ -14,7 +14,7 @@ import java.nio.file.StandardCopyOption
 /// the clamped segment on read instead of baking one file's runtime into the cache. Mirrors Apple
 /// `StoredSpan`.
 data class StoredSpan(val kind: String, val startMs: Int?, val endMs: Int?, val confidence: Double? = null,
-                      val releaseMatched: Boolean = false)
+                      val releaseMatched: Boolean = false, val identityMatched: Boolean = false)
 
 /// Tiny disk cache for crowd skip timestamps: hits live 14 days, misses 1 day (the databases grow, so a
 /// missing title is worth re-asking tomorrow but not every single play). The Android analogue of the Apple
@@ -168,6 +168,7 @@ class SkipTimestampStore(private val file: File) {
             if (span.endMs != null) s.put("endMs", span.endMs) else s.put("endMs", JSONObject.NULL)
             span.confidence?.let { s.put("confidence", it) }
             if (span.releaseMatched) s.put("releaseMatched", true)
+            if (span.identityMatched) s.put("identityMatched", true)
             arr.put(s)
         }
         obj.put("spans", arr)
@@ -191,7 +192,8 @@ class SkipTimestampStore(private val file: File) {
                     val start = s.exactMs("startMs") ?: continue
                     val end = if (s.has("endMs") && s.isNull("endMs")) null else s.exactMs("endMs") ?: continue
                     val confidence = (s.opt("confidence") as? Number)?.toDouble()?.takeIf { it in 0.0..1.0 } ?: continue
-                    spans.add(StoredSpan(kind, start, end, confidence, releaseMatched = s.opt("releaseMatched") == true))
+                    spans.add(StoredSpan(kind, start, end, confidence, releaseMatched = s.opt("releaseMatched") == true,
+                        identityMatched = s.opt("identityMatched") == true))
                 } else {
                     spans.add(StoredSpan(s.optString("kind"), s.optIntOrNull("startMs"), s.optIntOrNull("endMs")))
                 }

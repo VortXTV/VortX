@@ -12,6 +12,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -21,6 +22,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.input.ImeAction
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
@@ -44,6 +46,7 @@ fun TvSearchScreen(
     modifier: Modifier = Modifier,
     signedIn: Boolean = true,
     restoreQuickActionsFocusSignal: Int = 0,
+    onLiveItem: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)? = null,
 ) {
     val searchState = viewModel.screenState.collectAsStateWithLifecycle().value
     val controls = viewModel.controls(searchState)
@@ -105,16 +108,20 @@ fun TvSearchScreen(
             )
         }
 
-        TvSearchResultRails(
-            query = query,
-            items = (state as? UiState.Success)?.data.orEmpty(),
-            isLoading = searchState.isLoading,
-            pageActions = searchState.pageActions,
-            onPage = viewModel::loadSearchPage,
-            onItem = openItem,
-            modifier = Modifier.weight(1f),
-            errorMessage = (state as? UiState.Error)?.message,
-        )
+        CompositionLocalProvider(LocalCardTrailerAdmission provides { _, _ -> controls.acceptsResult() }) {
+            TvSearchResultRails(
+                controls = controls,
+                query = query,
+                items = (state as? UiState.Success)?.data.orEmpty(),
+                isLoading = searchState.isLoading,
+                pageActions = searchState.pageActions,
+                onPage = viewModel::loadSearchPage,
+                liveRow = com.vortx.android.ui.components.rememberLiveSearchRow(viewModel, searchState, true, onLiveItem),
+                onItem = openItem,
+                modifier = Modifier.weight(1f),
+                errorMessage = (state as? UiState.Error)?.message,
+            )
+        }
     }
 }
 

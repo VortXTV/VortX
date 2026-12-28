@@ -1,6 +1,23 @@
 package com.vortx.android.ui.screens
 
+import com.vortx.android.ui.components.LiveMultiview
+import com.vortx.android.ui.components.LiveOnDemandBrowser
+import com.vortx.android.ui.components.LiveTransferPanel
+import com.vortx.android.ui.components.LiveBackupEditor
+import com.vortx.android.ui.components.LiveRecordLibraryButton
+import com.vortx.android.ui.components.LiveHistoryButton
+import com.vortx.android.ui.components.LocalLiveRecordViewModel
+import com.vortx.android.ui.components.LiveLockEditor
+import com.vortx.android.ui.components.LiveSettingsGate
+import com.vortx.android.ui.components.rememberLiveBackupAccess
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import com.vortx.android.ui.components.LiveNumberOverlay
+import com.vortx.android.ui.components.rememberLiveNumberInput
+import com.vortx.android.ui.components.rememberLiveNumbers
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -42,6 +59,7 @@ import coil3.compose.AsyncImage
 import com.vortx.android.R
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveStationBoard
+import com.vortx.android.ui.components.visibilityMessage
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.iptv.key
@@ -52,7 +70,17 @@ import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.ErrorState
 import com.vortx.android.ui.components.LiveChannelMenu
+import com.vortx.android.ui.components.LiveChannelEditor
+import com.vortx.android.ui.components.LocalLiveStationBoard
+import com.vortx.android.ui.components.LocalLiveTileNumbers
+import com.vortx.android.ui.components.rememberLiveBoard
+import com.vortx.android.ui.components.unreadableLiveBoard
+import com.vortx.android.ui.components.FixtureViewer
+import com.vortx.android.ui.components.guideListingText
+import com.vortx.android.ui.components.guideStationText
+import com.vortx.android.ui.components.LocalFixtureViewer
 import com.vortx.android.ui.components.LocalLiveBoardCurrent
+import com.vortx.android.ui.components.rememberLiveHistoryAccess
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.LoadingRail
 import com.vortx.android.ui.components.RailHeader
@@ -73,12 +101,14 @@ import com.vortx.android.ui.theme.VortXTheme
 /// nudges the user to the Add-ons tab rather than showing a blank surface.
 @Composable
 fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, modifier: Modifier = Modifier) {
+    com.vortx.android.ui.components.GuideSettingsSource(viewModel)
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val boardOwner by viewModel.boardOwner.collectAsStateWithLifecycle()
     when (val s = state) {
         is UiState.Loading -> LiveLoadingColumn(modifier)
         is UiState.Error -> ErrorState(s.message, onRetry = viewModel::retry, modifier = modifier)
         is UiState.Success ->
-            if (s.data.isEmpty()) {
+            if (s.data.isEmpty() && boardOwner == null) {
                 // Mirrors Apple `iOSLiveView.emptyState`: no CTA, just a nudge -- switching to the Add-ons
                 // tab is owned by the shell, so this stays guidance rather than a button.
                 EmptyState(
@@ -87,23 +117,61 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                     modifier,
                 )
             } else {
-                val publisher = viewModel.boardOwner.collectAsStateWithLifecycle().value
+                val publisher = boardOwner ?: return LiveLoadingColumn(modifier)
                 val live = rememberLiveTVPreferences(publisher)
-                val board = remember(s.data) { LiveStationBoard(s.data) }
                 val openedFor = live.state.collectAsStateWithLifecycle().value
+                val lockRevision = live.liveLocks?.changes?.collectAsStateWithLifecycle()?.value
                 val current = {
-                    viewModel.isCurrentBoard(s, publisher, openedFor.profileId) &&
-                        live.isCurrent(openedFor, publisher)
+                    live.liveLocks?.changes?.value === lockRevision &&
+                        viewModel.isCurrentBoard(s, publisher, openedFor.profileId) &&
+                        live.isCurrent(openedFor, publisher) && live.state.value.layoutRevision == openedFor.layoutRevision
                 }
+                if (!current()) return LiveLoadingColumn(modifier)
+                var showGuide by rememberSaveable { mutableStateOf(false) }
+                val board = rememberLiveBoard(s.data, live, openedFor, publisher, current) ?: return LiveLoadingColumn(modifier)
+                if (board === unreadableLiveBoard) return ErrorState(stringResource(R.string.live_station_read_error),
+                    onRetry = viewModel::retry, modifier = modifier)
+                var locking by remember(board) { mutableStateOf(false) }
+                var editing by remember(board) { mutableStateOf(false) }
+                val backupAccess = rememberLiveBackupAccess(publisher)
+                var onDemand by remember(board, backupAccess) { mutableStateOf(false) }
+                var transfer by remember(board, backupAccess) { mutableStateOf(false) }
+                var multiview by remember(board, backupAccess) { mutableStateOf(false) }
+                var editingBackups by remember(board, backupAccess, openedFor.backupRevision) { mutableStateOf(false) }
                 // The tile, guide, Previous and reminders all lead to source selection.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
                     if (current() && live.isCurrent(openedFor) && current()) onItem(listing.item, listing.channel.key)
                 }
-                var showGuide by rememberSaveable { mutableStateOf(false) }
-                if (!current()) return LiveLoadingColumn(modifier)
                 androidx.compose.runtime.key(publisher, openedFor.binding) {
-                    CompositionLocalProvider(LocalLiveBoardCurrent provides current) {
-                        if (showGuide) {
+                    CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board,
+                        LocalLiveRecordViewModel provides viewModel,
+                        LocalFixtureViewer provides backupAccess?.let { FixtureViewer(publisher, it) }) {
+                        if (onDemand && backupAccess != null) {
+                            LiveSettingsGate(publisher, false, modifier, current, { onDemand = false }) { allowed ->
+                                LiveOnDemandBrowser(viewModel, s, live, openedFor, publisher, backupAccess, allowed,
+                                    tv = false, modifier = modifier, open = onItem) { onDemand = false }
+                            }
+                        } else if (transfer && backupAccess != null) {
+                            LiveSettingsGate(publisher, false, modifier, current, { transfer = false }) { allowed ->
+                                LiveTransferPanel(viewModel, s, board, live, openedFor, publisher, { backupAccess() && allowed() },
+                                    tv = false, modifier = modifier) { transfer = false }
+                            }
+                        } else if (multiview && backupAccess != null) {
+                            LiveMultiview(viewModel, s, board, publisher, backupAccess, tv = false) { multiview = false }
+                        } else if (locking) {
+                            LiveLockEditor(publisher, s.data, board, false, modifier) { locking = false }
+                        } else if (editingBackups && backupAccess != null) {
+                            LiveSettingsGate(publisher, false, modifier, current, { editingBackups = false }) { allowed ->
+                                LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, { backupAccess() && allowed() },
+                                    tv = false, modifier = modifier) { editingBackups = false }
+                            }
+                        } else if (editing) {
+                            LiveSettingsGate(publisher, false, modifier, current, { editing = false }) { allowed ->
+                                CompositionLocalProvider(LocalLiveBoardCurrent provides allowed) {
+                                    LiveChannelEditor(board, live, openedFor, publisher, tv = false, modifier = modifier) { editing = false }
+                                }
+                            }
+                        } else if (showGuide && board.channels.isNotEmpty()) {
                             val channels = board.channels
                             LiveGuideScreen(
                                 channels = channels,
@@ -111,7 +179,36 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                                 onBack = { showGuide = false },
                             )
                         } else {
-                            LiveContent(board, live, open, modifier, onGuide = { showGuide = true })
+                            val numbers = rememberLiveNumbers(board.channels, live, openedFor, current)
+                            val input = rememberLiveNumberInput(numbers) { board.byKey[it.key]?.let(open) }
+                            BackHandler(enabled = input.isShowing) { input.cancel() }
+                            Box(modifier.fillMaxSize().onPreviewKeyEvent {
+                                it.type == KeyEventType.KeyDown && input.onKey(it.nativeKeyEvent.keyCode)
+                            }) {
+                                CompositionLocalProvider(LocalLiveTileNumbers provides numbers.byKey) {
+                                    LiveContent(board, live, open, Modifier, onGuide = { input.cancel(); showGuide = true },
+                                        onLocks = { input.cancel(); if (current()) locking = true },
+                                        onOpenRecordings = input::cancel,
+                                        onDemand = backupAccess?.let { allowed -> {
+                                            input.cancel()
+                                            if (allowed() && current()) onDemand = true
+                                        } },
+                                        onTransfer = backupAccess?.let { allowed -> {
+                                            input.cancel()
+                                            if (allowed() && current()) transfer = true
+                                        } },
+                                        onMultiview = backupAccess?.let { allowed -> {
+                                            input.cancel()
+                                            if (allowed() && current()) multiview = true
+                                        } },
+                                        onManage = { input.cancel(); if (current()) editing = true },
+                                        onBackups = backupAccess?.let { allowed -> {
+                                            input.cancel()
+                                            if (allowed() && current()) editingBackups = true
+                                        } })
+                                }
+                                LiveNumberOverlay(input, Modifier.align(Alignment.TopEnd).padding(VortXTheme.spacing.edge))
+                            }
                         }
                     }
                 }
@@ -126,15 +223,23 @@ private fun LiveContent(
     open: (LiveStationBoard.Listing) -> Unit,
     modifier: Modifier,
     onGuide: () -> Unit,
+    onOpenRecordings: () -> Unit,
+    onDemand: (() -> Unit)?,
+    onTransfer: (() -> Unit)?,
+    onMultiview: (() -> Unit)?,
+    onManage: () -> Unit,
+    onLocks: () -> Unit,
+    onBackups: (() -> Unit)?,
 ) {
     val current = LocalLiveBoardCurrent.current
     val rows = board.rows
     val byKey = board.byKey
     val state by live.state.collectAsStateWithLifecycle()
     val due = rememberDueReminder(live)
-    val favourites = remember(state.favourites, byKey) { board.saved(state.favourites) }
-    val recents = remember(state.recents, byKey) { board.saved(state.recents) }
-    val previous = state.previousKey?.let { byKey[it] }
+    val favourites = remember(state.favourites, byKey) { board.favourites(state.favourites) }
+    val history = rememberLiveHistoryAccess(live, state)
+    val recents = if (history?.invoke() == true) remember(state.recents, byKey) { board.saved(state.recents) } else emptyList()
+    val previous = state.previousKey?.takeIf { history?.invoke() == true }?.let { byKey[it] }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(top = VortXTheme.spacing.md, bottom = VortXTheme.spacing.xl),
@@ -161,19 +266,43 @@ private fun LiveContent(
                 modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = VortXTheme.spacing.edge),
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
             ) {
-                Chip("TV guide", selected = false, onClick = onGuide)
-                if (previous != null) {
-                    val description = stringResource(R.string.live_previous_description, previous.item.name)
-                    Chip(stringResource(R.string.live_previous, previous.item.name), selected = false, leadingIcon = VortXIcons.back,
-                        onClick = { open(previous) }, modifier = Modifier.semantics { contentDescription = description })
+                if (board.channels.isNotEmpty()) Chip(stringResource(R.string.live_guide_title), false, onGuide)
+                if (onDemand != null) Chip(stringResource(R.string.live_vod_title), false, onDemand)
+                if (onMultiview != null && board.channels.isNotEmpty()) {
+                    Chip(stringResource(R.string.live_wall_title), false, onMultiview)
                 }
+                if (board.playlists.isNotEmpty()) Chip(stringResource(R.string.live_manage_channels), false, onManage)
+                if (board.lockSources.isNotEmpty()) Chip(stringResource(R.string.live_locks), false, onLocks)
+                if (onBackups != null && board.channels.isNotEmpty()) {
+                    Chip(stringResource(R.string.live_backups), false, onBackups)
+                }
+                if (onTransfer != null && board.channels.isNotEmpty()) {
+                    Chip(stringResource(R.string.live_transfer_title), false, onTransfer)
+                }
+                LiveRecordLibraryButton(tv = false, beforeOpen = onOpenRecordings)
+                LiveHistoryButton(live, state, history, tv = false)
+                if (previous != null) {
+                    val description = stringResource(R.string.live_previous_description, guideStationText(previous.channel))
+                    Chip(stringResource(R.string.live_previous, guideStationText(previous.channel)), selected = false, leadingIcon = VortXIcons.back,
+                        onClick = { if (history?.invoke() == true) open(previous) }, modifier = Modifier.semantics { contentDescription = description })
+                }
+            }
+        }
+        (board.visibilityMessage() ?: R.string.live_vod_no_live.takeIf { board.channels.isEmpty() })?.let { message ->
+            item(key = "live-hidden") {
+                Text(stringResource(message), style = VortXTheme.type.body,
+                    modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
             }
         }
         if (favourites.isNotEmpty()) {
             item(key = "live-favourites") { ChannelRail(stringResource(R.string.live_favourites), favourites, state, live, open) }
         }
         if (recents.isNotEmpty()) {
-            item(key = "live-recents") { ChannelRail(stringResource(R.string.live_recent_channels), recents, state, live, open) }
+            item(key = "live-recents") {
+                ChannelRail(stringResource(R.string.live_recent_channels), recents, state, live) {
+                    if (history?.invoke() == true) open(it)
+                }
+            }
         }
         items(rows, key = { it.id }) { row ->
             ChannelRail(row.title, row.items, state, live, open)
@@ -184,7 +313,7 @@ private fun LiveContent(
 /// One Live row: a titled, horizontally-scrolling band of square [ChannelTile]s. The twin of `PosterRail`
 /// for live content -- same header language, but square channel tiles instead of 2:3 poster cards.
 @Composable
-private fun ChannelRail(
+internal fun ChannelRail(
     title: String,
     items: List<LiveStationBoard.Listing>,
     state: LiveTVPreferences.State,
@@ -192,7 +321,7 @@ private fun ChannelRail(
     open: (LiveStationBoard.Listing) -> Unit,
 ) {
     Column {
-        RailHeader(title = title)
+        RailHeader(title = guideListingText(title))
         LazyRow(
             contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -212,6 +341,8 @@ private fun ChannelRail(
 private fun ChannelTile(item: MetaItem, channel: LiveGuideChannel, state: LiveTVPreferences.State, live: LiveTVPreferences, onClick: () -> Unit) {
     val colors = VortXTheme.colors
     // Logo first (the channel mark), else poster; both are channel-identifying art.
+    val name = guideStationText(channel)
+    val caption = LocalLiveTileNumbers.current[channel.key]?.let { "$it · $name" } ?: name
     val artUrl = item.logo?.takeUnless { it.isBlank() } ?: item.poster?.takeUnless { it.isBlank() }
     val key = state.favouriteKey(channel)
     var menuOpen by remember(state.binding, channel.key) { mutableStateOf(false) }
@@ -239,10 +370,10 @@ private fun ChannelTile(item: MetaItem, channel: LiveGuideChannel, state: LiveTV
                 tint = colors.textTertiary,
                 modifier = Modifier.size(32.dp),
             )
-            if (artUrl != null) {
+            if (artUrl != null && name == channel.name) {
                 AsyncImage(
                     model = artUrl,
-                    contentDescription = item.name,
+                    contentDescription = null,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize().padding(VortXTheme.spacing.sm),
                 )
@@ -257,7 +388,7 @@ private fun ChannelTile(item: MetaItem, channel: LiveGuideChannel, state: LiveTV
             }
         }
         Text(
-            text = item.name,
+            text = caption,
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

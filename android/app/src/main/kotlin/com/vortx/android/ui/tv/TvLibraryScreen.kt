@@ -17,6 +17,11 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.LocalContinueShelf
+import com.vortx.android.ui.components.ContinueShelfDisplay
+import com.vortx.android.ui.components.ContinueShelfSurface
+import com.vortx.android.ui.components.activate
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
@@ -39,6 +44,10 @@ import com.vortx.android.model.LibraryFilters
 import com.vortx.android.model.LibraryResult
 import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
+import com.vortx.android.ui.library.FinishWithin
+import com.vortx.android.ui.library.FinishWithinControls
+import com.vortx.android.ui.library.finishLabel
 import com.vortx.android.ui.library.LibraryGenrePolicy
 import com.vortx.android.ui.library.LibrarySegment
 import com.vortx.android.ui.library.LibrarySmartFilter
@@ -81,6 +90,7 @@ fun TvLibraryScreen(
     onRandomPlay: (MetaItem, () -> Boolean) -> Unit = { item, _ -> onItem(item) },
     pickerActive: Boolean = true,
     onLocalResume: (MetaItem) -> Unit = onItem,
+    onMixPlay: ((com.vortx.android.ui.library.SeriesMixLaunch) -> Boolean)? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val landingState by landingViewModel.state.collectAsStateWithLifecycle()
@@ -93,6 +103,7 @@ fun TvLibraryScreen(
     var genreChoice by remember(viewModel, genreScope) { mutableStateOf(returning?.genre ?: LibraryGenrePolicy.Choice.All) }
     var segment by remember(viewModel, genreScope) { mutableStateOf(returning?.segment ?: LibrarySegment.ALL) }
     var smartSelected by remember(viewModel, genreScope) { mutableStateOf(returning?.filters.orEmpty()) }
+    var finish by remember(viewModel, genreScope) { mutableStateOf(returning?.finish ?: FinishWithin.OFF) }
     val pickerIsActive by rememberUpdatedState(pickerActive)
     DisposableEffect(viewModel, pickerActive) {
         if (!pickerActive) viewModel.clearRandomPick()
@@ -101,6 +112,7 @@ fun TvLibraryScreen(
     val randomPickHeader: @Composable () -> Unit = {
         RandomLibraryPickHeader(
             state = randomPick,
+            finishActive = finish != FinishWithin.OFF,
             onPick = { filter -> if (pickerIsActive) viewModel.pickRandom(filter) },
             onOpen = {
                 if (pickerIsActive) viewModel.randomPickForAction { item -> if (pickerIsActive) onItem(item) }
@@ -119,12 +131,13 @@ fun TvLibraryScreen(
     Column(modifier = modifier.fillMaxSize()) {
         if (state !is UiState.Success) {
             TvLibraryEntries(onDownloads, onWatchlist, onPreviouslyWatched, entryFocusRequesters, onSmartCollections, onNetworkShares)
+            if (pickerActive) com.vortx.android.ui.library.VideoShelfButton(tv = true)
             randomPickHeader()
         }
         when (val s = state) {
             is UiState.Loading -> TvLoading()
             is UiState.Error -> TvError(s.message, onRetry = viewModel::retry)
-            is UiState.Success -> TvLibraryContent(
+            is UiState.Success -> com.vortx.android.ui.components.LibraryMoviePlays(s.data.owner, genreScope.second) { TvLibraryContent(
                 result = s.data,
                 genreChoice = genreChoice,
                 onSelectGenre = { genreChoice = it },
@@ -132,6 +145,13 @@ fun TvLibraryScreen(
                 segment = segment,
                 onSelectSegment = { segment = it },
                 smartSelected = smartSelected,
+                finish = finish,
+                onFinish = { choice ->
+                    if (pickerIsActive && choice != finish) {
+                        viewModel.clearRandomPick()
+                        finish = choice
+                    }
+                },
                 onToggleSmart = { smartSelected = LibrarySmartFilter.toggle(smartSelected, it) },
                 onItem = onItem,
                 onSelectSort = viewModel::load,
@@ -141,23 +161,39 @@ fun TvLibraryScreen(
                     viewModel.finishTvFocus(focus)
                     if (restore === focus) restore = null
                 },
-                onRemember = { focus, item, open, mark ->
-                    if (pickerIsActive) viewModel.rememberTvCard(focus, item, open, mark) { restore = it }
+                onRemember = { focus, item, open, mark, choice ->
+                    if (pickerIsActive) viewModel.rememberTvCard(focus, item, open, mark, choice) { restore = it }
                 },
                 landingState = landingState,
+                landingCurrent = { published -> pickerIsActive && landingViewModel.state.value === published },
                 onRetryLanding = landingViewModel::retry,
-                onLocalResume = { owner, item ->
-                    landingViewModel.localContinueWatchingResume(owner, item)?.let(onLocalResume)
+                onLocalResume = { owner, item, shelf ->
+                    landingViewModel.localContinueWatchingResume(owner, item)?.let {
+                        shelf.activate(it, true, onLocalResume, onItem)
+                    }
                 },
-                onRemoveContinueWatching = landingViewModel::removeFromContinueWatching,
+                onContinueDetails = { owner, item ->
+                    landingViewModel.localContinueWatchingResume(owner, item)?.let(onItem)
+                },
+                onRemoveContinueWatching = { owner, item ->
+                    if (landingViewModel.localContinueWatchingResume(owner, item) != null) {
+                        landingViewModel.removeFromContinueWatching(item)
+                    }
+                },
                 onDownloads = onDownloads,
                 onWatchlist = onWatchlist,
                 onPreviouslyWatched = onPreviouslyWatched,
                 onSmartCollections = onSmartCollections,
                 entryFocusRequesters = entryFocusRequesters,
                 onNetworkShares = onNetworkShares,
-                randomPickHeader = randomPickHeader,
-            )
+                randomPickHeader = {
+                    Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                        if (pickerActive) com.vortx.android.ui.library.VideoShelfButton(tv = true)
+                        if (pickerActive) com.vortx.android.ui.library.SeriesMixButton(s.data.owner, onMixPlay, tv = true)
+                        randomPickHeader()
+                    }
+                },
+            ) }
         }
     }
 }
@@ -171,17 +207,21 @@ private fun TvLibraryContent(
     segment: LibrarySegment,
     onSelectSegment: (LibrarySegment) -> Unit,
     smartSelected: Set<LibrarySmartFilter>,
+    finish: FinishWithin,
+    onFinish: (FinishWithin) -> Unit,
     onToggleSmart: (LibrarySmartFilter) -> Unit,
     onItem: (MetaItem) -> Unit,
     onSelectSort: (String) -> Unit,
     active: Boolean,
     restore: TvLibraryFocus?,
     onRestore: (TvLibraryFocus) -> Unit,
-    onRemember: (TvLibraryFocus, MetaItem, (() -> Unit)?, Boolean?) -> Unit,
+    onRemember: (TvLibraryFocus, MetaItem, (() -> Unit)?, Boolean?, com.vortx.android.integrations.TrackerLibraryChoice?) -> Unit,
     landingState: UiState<LibraryLandingResult>,
+    landingCurrent: (UiState<LibraryLandingResult>) -> Boolean,
     onRetryLanding: () -> Unit,
-    onLocalResume: (com.vortx.android.data.ContinueWatchingOwner, MetaItem) -> Unit,
-    onRemoveContinueWatching: (MetaItem) -> Unit,
+    onLocalResume: (com.vortx.android.data.ContinueWatchingOwner, MetaItem, ContinueShelfDisplay?) -> Unit,
+    onContinueDetails: (com.vortx.android.data.ContinueWatchingOwner, MetaItem) -> Unit,
+    onRemoveContinueWatching: (com.vortx.android.data.ContinueWatchingOwner, MetaItem) -> Unit,
     onDownloads: () -> Unit,
     onWatchlist: () -> Unit,
     onPreviouslyWatched: () -> Unit,
@@ -203,8 +243,15 @@ private fun TvLibraryContent(
     // Only keep selected filters that still partition the current set, so a filter left over from another
     // segment can never blank the grid.
     val activeFilters = smartSelected intersect applicableFilters.toSet()
-    val shown = remember(afterSegment, genreChoice, activeFilters) { LibraryGenrePolicy.refine(afterSegment, genreChoice, activeFilters) }
+    val refined = remember(afterSegment, genreChoice, activeFilters) {
+        LibraryGenrePolicy.refine(afterSegment, genreChoice, activeFilters)
+    }
+    val times = result.takeIf { finish != FinishWithin.OFF && it.owner == filterScope.second }
+        ?.finishTimes?.current().orEmpty()
+    val plan = remember(refined, finish, times) { finish.library(refined, times) }
+    val shown = plan.items
 
+    val previewFocus = remember(filterScope, result.owner) { TvPreviewFocus() }
     var focusedItem by remember(filterScope) { mutableStateOf<MetaItem?>(null) }
     val heroItem = focusedItem?.let { focused -> shown.firstOrNull { it.id == focused.id && it.type == focused.type } }
         ?: shown.firstOrNull()
@@ -215,11 +262,12 @@ private fun TvLibraryContent(
     val keys = remember(shown) { shown.map(::searchResultItemKey).distinct() }
     val target = remember(restore, keys, result.owner) { restore?.target(result.owner, keys) }
     val requester = remember(restore, target) { FocusRequester() }
-    fun rememberTvCard(item: MetaItem, open: (() -> Unit)? = null, mark: Boolean? = null) {
+    fun rememberTvCard(item: MetaItem, open: (() -> Unit)? = null, mark: Boolean? = null,
+                       choice: com.vortx.android.integrations.TrackerLibraryChoice? = null) {
         val owner = result.owner ?: return
         val key = searchResultItemKey(item)
         val y = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }?.offset?.y ?: 0
-        onRemember(TvLibraryFocus(owner, keys, key, y, genreChoice, segment, smartSelected), item, open, mark)
+        onRemember(TvLibraryFocus(owner, keys, key, y, genreChoice, segment, smartSelected, finish), item, open, mark, choice)
     }
     LaunchedEffect(restore, keys, active, landingState, filterScope) {
         if (!active || restore == null) return@LaunchedEffect
@@ -254,11 +302,18 @@ private fun TvLibraryContent(
                 }
                 is UiState.Success -> if (landing.data.continueWatching.isNotEmpty()) {
                     item(key = "library-continue-watching", span = { GridItemSpan(maxLineSpan) }) {
-                        TvContinueWatchingRail(
-                            landing.data.continueWatching,
-                            { item -> onLocalResume(landing.data.owner, item) },
-                            onRemoveContinueWatching,
-                        )
+                        CompositionLocalProvider(LocalCardTrailerAdmission provides { _, owner -> owner == landing.data.owner }) {
+                            val row = com.vortx.android.model.Catalog("continue", "Continue Watching", landing.data.continueWatching)
+                            ContinueShelfSurface(landing.data.owner, listOf(row), current = { landingCurrent(landing) }) { rows ->
+                                val shelf = LocalContinueShelf.current
+                                TvContinueWatchingRail(
+                                    rows.single().items,
+                                    { item -> if (landingCurrent(landing)) onLocalResume(landing.data.owner, item, shelf) },
+                                    { item -> if (landingCurrent(landing)) onRemoveContinueWatching(landing.data.owner, item) },
+                                    { item -> if (landingCurrent(landing)) onContinueDetails(landing.data.owner, item) },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -273,7 +328,7 @@ private fun TvLibraryContent(
                     }
                 }
                 TvAmbientHero(enriched, modifier = Modifier.fillMaxWidth().height(heroHeight),
-                    trailerVisible = active && visible)
+                    previewFocus = previewFocus, trailerVisible = active && visible)
             }
             item(key = "library-controls", span = { GridItemSpan(maxLineSpan) }) {
                 TvLibraryControls(
@@ -290,6 +345,12 @@ private fun TvLibraryContent(
                     onSelectSort = onSelectSort,
                 )
             }
+            if (allItems.isNotEmpty() || finish != FinishWithin.OFF) {
+                item(key = "library-finish", span = { GridItemSpan(maxLineSpan) }) {
+                    FinishWithinControls(finish, plan.matching, plan.unknown, tv = true,
+                        modifier = Modifier.padding(horizontal = TvDimens.edge), onSelect = onFinish)
+                }
+            }
             item(key = "library-random-pick", span = { GridItemSpan(maxLineSpan) }) {
                 randomPickHeader()
             }
@@ -303,10 +364,12 @@ private fun TvLibraryContent(
     ) { item ->
         TvLibraryPosterCard(
             item = item,
+            modifier = Modifier.previewFocus(previewFocus, item),
             focusRequester = requester.takeIf { searchResultItemKey(item) == target },
+            timeLabel = if (finish == FinishWithin.OFF) null else finishLabel(plan.times[item.type to item.id]),
             onClick = { rememberTvCard(item, open = { onItem(item) }) },
             onFocused = { focusedItem = item },
-            onRemove = { rememberTvCard(item) },
+            onRemove = { rememberTvCard(item, choice = it) },
             onMarkWatched = { isWatched -> rememberTvCard(item, mark = isWatched) },
         )
     }

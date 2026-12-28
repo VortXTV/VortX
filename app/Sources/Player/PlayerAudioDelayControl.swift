@@ -36,23 +36,34 @@ struct PlayerAudioDelayControl {
         self.reading = reading
     }
 
-    /// True means the command was issued. The next menu reads the engine again.
-    func issue(_ step: Step, player: (any PlayerEngine)?, viewer: PlaybackMutationTarget,
-               core: CoreBridge, revision: UInt64) -> Bool {
-        guard let player, original === player, self.revision == revision,
-              self.viewer == viewer, viewer.stillOwnsCurrentContext(core: core),
-              player.activeLoadToken == load, let current = Self.read(player, load),
-              current == reading else { return false }
+    func requestedSeconds(_ step: Step) -> Double {
         let next: Double
         switch step {
         case .earlier: next = ((seconds - 0.1) * 10).rounded() / 10
         case .later: next = ((seconds + 0.1) * 10).rounded() / 10
         case .reset: next = 0
         }
-        guard next.isFinite, next != seconds || (step == .reset && canReset) else { return false }
+        return next
+    }
+
+    /// True means the command was issued. The next menu reads the engine again.
+    func issue(_ step: Step, player: (any PlayerEngine)?, viewer: PlaybackMutationTarget,
+               core: CoreBridge, revision: UInt64) -> Bool {
+        let next = requestedSeconds(step)
+        guard next != seconds || (step == .reset && canReset) else { return false }
+        return restore(next, player: player, viewer: viewer, core: core, revision: revision, current: { true })
+    }
+
+    func restore(_ next: Double, player: (any PlayerEngine)?, viewer: PlaybackMutationTarget,
+                 core: CoreBridge, revision: UInt64, current: @escaping () -> Bool) -> Bool {
+        guard next.isFinite, let player, original === player, self.revision == revision,
+              self.viewer == viewer, viewer.stillOwnsCurrentContext(core: core), current(),
+              player.activeLoadToken == load, let today = Self.read(player, load),
+              today == reading else { return false }
         #if VORTX_AETHER_ENGINE
         if let bridge = player as? AetherEngineController {
-            return bridge.requestAudioDelay(next, whileCurrent: { viewer.stillOwnsCurrentContext(core: core) })
+            guard (-2...2).contains(next) else { return false }
+            return bridge.requestAudioDelay(next, whileCurrent: { current() && viewer.stillOwnsCurrentContext(core: core) })
         }
         #endif
         player.setAudioDelay(next)

@@ -38,15 +38,17 @@ class NativeWatchStatsProjectionTest {
         val rows = project(listOf(early, later), listOf(later, partial), JSONObject().put("three", partial))
         assertEquals(3, rows.size)
         assertEquals(listOf(2024, 2025), rows.mapNotNull { it.lastWatched?.let { time -> WatchStats.yearOf(time) } }.distinct().sorted())
-        for ((year, seconds) in listOf(2024 to 100.0, 2025 to 134.0, null to 234.0)) {
+        for ((year, count) in listOf(2024 to 1, 2025 to 2, null to 3)) {
             val result = stats(rows, year)
             assertEquals(1, result.seriesCount)
             assertEquals(if (year == null) 2 else 1, result.episodesCount)
-            assertEquals(seconds, result.totalWatchSeconds, 0.0)
-            assertEquals(seconds, result.topTitles.single().seconds, 0.0)
+            assertEquals(count, result.recordCount)
+            assertEquals(0.0, result.totalWatchSeconds, 0.0)
+            assertEquals(0.0, result.topTitles.single().seconds, 0.0)
             assertEquals(1, result.genreCoverage)
-            assertEquals(seconds / 2, result.topGenres.first().seconds, 0.0)
-            assertEquals(result.episodesCount, result.longestBinge?.episodes)
+            assertEquals(1, result.topGenres.first().titles)
+            assertEquals(result.episodesCount, result.markCount)
+            assertNull(result.longestBinge)
         }
     }
 
@@ -59,7 +61,8 @@ class NativeWatchStatsProjectionTest {
             assertTrue(!stats(rows, 2024).hasData)
             val all = stats(rows)
             assertEquals(227, all.episodesCount)
-            assertEquals(22_700.0, all.totalWatchSeconds, 0.0)
+            assertEquals(227, all.markCount)
+            assertEquals(0.0, all.totalWatchSeconds, 0.0)
             assertEquals("show", all.topTitles.single().id)
         }
     }
@@ -73,11 +76,12 @@ class NativeWatchStatsProjectionTest {
         assertEquals(1, all.seriesCount)
         assertEquals(1, all.moviesCount)
         assertEquals(2, all.episodesCount)
-        assertEquals(750.0, all.totalWatchSeconds, 0.0)
+        assertEquals(4, all.recordCount)
+        assertEquals(0.0, all.totalWatchSeconds, 0.0)
         assertEquals(1, all.genreCoverage)
-        assertEquals(75.0, all.topGenres.first().seconds, 0.0)
+        assertEquals(1, all.topGenres.first().titles)
         assertEquals(listOf("movie", "series"), all.topTitles.map { it.type })
-        assertEquals(690.0, stats(rows, 2025).totalWatchSeconds, 0.0)
+        assertEquals(3, stats(rows, 2025).markCount)
     }
 
     @Test fun `off rail progress retains its own year and cannot revive removed or completed units`() {
@@ -94,9 +98,10 @@ class NativeWatchStatsProjectionTest {
         val completed = unit("ended", midnight, 90)
         val rows = project(listOf(completed), listOf(completed), points, library)
         assertEquals(2, rows.size)
-        assertEquals(25.25, stats(rows, 2024).totalWatchSeconds, 0.0)
+        assertEquals(1, stats(rows, 2024).recordCount)
+        assertEquals(0, stats(rows, 2024).markCount)
         assertEquals(0, stats(rows, 2024).episodesCount)
-        assertEquals(90.0, stats(rows, 2025).totalWatchSeconds, 0.0)
+        assertEquals(1, stats(rows, 2025).markCount)
         signals.put("show", JSONObject().put("removed_at", midnight - 1))
         assertTrue(project(emptyList(), points = points, library = library).isEmpty())
     }
@@ -108,7 +113,7 @@ class NativeWatchStatsProjectionTest {
             val result = stats(project(rows))
             assertEquals(1, result.titlesCount)
             assertEquals(1, result.episodesCount)
-            assertEquals(60.0, result.totalWatchSeconds, 0.0)
+            assertEquals(2, result.markCount)
         }
         val library = JSONObject().put("watchContexts", JSONObject().put("e1", episode))
         assertEquals("series", project(listOf(title), library = library).single().type)
@@ -126,7 +131,7 @@ class NativeWatchStatsProjectionTest {
         assertEquals(2, result.moviesCount)
         assertEquals(1, result.seriesCount)
         assertEquals(1, result.episodesCount)
-        assertEquals(300.0, result.totalWatchSeconds, 0.0)
+        assertEquals(3, result.recordCount)
     }
 
     @Test fun `resume lookup aliases do not duplicate active or completed units`() {
@@ -148,12 +153,14 @@ class NativeWatchStatsProjectionTest {
         for (rail in listOf(listOf(first), emptyList())) {
             val result = stats(project(emptyList(), rail, points, library))
             assertEquals(1, result.titlesCount)
-            assertEquals(71.234, result.totalWatchSeconds, 0.0001)
+            assertEquals(2, result.recordCount)
+            assertEquals(0, result.markCount)
         }
         val done = unit("tt123:1:1", midnight, 90, id = "tt123")
         val complete = stats(project(listOf(done), listOf(first), points, library))
         assertEquals(1, complete.episodesCount)
-        assertEquals(100.0, complete.totalWatchSeconds, 0.0)
+        assertEquals(2, complete.recordCount)
+        assertEquals(1, complete.markCount)
     }
 
     @Test fun `exact episode aliases are one unit even with unlinked parents and prefer the latest position`() {
@@ -164,9 +171,27 @@ class NativeWatchStatsProjectionTest {
             .put("resumeVault", JSONObject().put("aliases", JSONObject().put("kitsu:1:2", "tt123:1:1")))
         assertEquals("tt123", project(emptyList(), points = linked, library = library).single().id)
         alias.put("updatedAt", midnight + 1).put("offsetMs", 8000)
-        assertEquals(8.0, project(emptyList(), points = linked, library = library).single().watchSeconds, 0.0)
+        assertEquals(midnight + 1, project(emptyList(), points = linked, library = library).single().lastWatched?.epochSecond)
         for (rail in listOf(listOf(raw, alias), listOf(alias, raw))) {
-            assertEquals(8.0, project(emptyList(), rail, linked, library).single().watchSeconds, 0.0)
+            assertEquals(midnight + 1, project(emptyList(), rail, linked, library).single().lastWatched?.epochSecond)
+        }
+    }
+
+    @Test fun parentRemovalRetiresOnlyExactEpisodeAliasesEvenWhenOneHasLeftTheRail() {
+        val a = unit("kitsu:1:2", midnight, 90, id = "kitsu:1")
+        val b = unit("tt123:1:1", midnight, 90, id = "tt123")
+        for ((old, peer) in listOf(a to b, b to a)) {
+            val library = JSONObject()
+                .put("watchLog", JSONObject().put(old.getString("metaId"), JSONObject().put("removed_at", midnight)))
+                .put("resumeVault", JSONObject().put("aliases", JSONObject().put("kitsu:1:2", "tt123:1:1")))
+            assertTrue(project(listOf(peer, old), library = library).isEmpty())
+            assertTrue(project(listOf(old, peer), library = library).isEmpty())
+            library.put("watchContexts", JSONObject().put(old.getString("videoId"), old))
+            assertTrue(project(listOf(peer), library = library).isEmpty())
+            val sibling = unit(peer.getString("metaId") + ":4", midnight, 90, id = peer.getString("metaId"))
+            assertEquals(1, project(listOf(peer, sibling), library = library).size)
+            val newer = JSONObject(peer.toString()).put("updatedAt", midnight + 1)
+            assertEquals(midnight + 1, project(listOf(newer), library = library).single().lastWatched?.epochSecond)
         }
     }
 
@@ -176,7 +201,51 @@ class NativeWatchStatsProjectionTest {
         assertNull(rows.first().lastWatched)
         assertTrue(rows.all { it.lastWatched == null })
         assertEquals(1, stats(rows).episodesCount)
-        assertEquals(75.0, stats(rows).totalWatchSeconds, 0.0)
+        assertEquals(2, stats(rows).markCount)
+        assertEquals(0.0, stats(rows).totalWatchSeconds, 0.0)
         assertTrue(!stats(rows, 2025).hasData)
+    }
+
+    @Test fun paddedEpisodesDoNotRepeatAcrossYearsOrSurviveTheOtherSpellingsReset() {
+        for ((raw, canonical) in listOf("site:42:01:002" to "site:42:1:2", "site:42:003" to "site:42:3")) {
+            val before = unit(raw, midnight - 1, 500, id = "site:42")
+            val after = unit(canonical, midnight, 600, id = "site:42")
+            val result = project(listOf(after, before)).single()
+            assertEquals(canonical, result.unitId)
+            assertEquals(midnight, result.lastWatched?.epochSecond)
+            for ((mark, reset) in listOf(before to canonical, after to raw)) {
+                val library = JSONObject().put("watchLog", JSONObject().put(reset, JSONObject().put("reset_at", midnight)))
+                assertTrue(project(listOf(mark), library = library).isEmpty())
+            }
+        }
+    }
+
+    @Test fun paddedAliasesResolveOnlyAgainstTheAcceptedParentAndKeepOpaqueUnitsDistinct() {
+        val aliases = JSONObject().put("site:42", "show").put("remote:95:5", "show:1:2")
+        val library = JSONObject().put("resumeVault", JSONObject().put("aliases", aliases))
+        val raw = unit("site:42:01:002", midnight, 80, id = "site:42")
+        val alias = unit("remote:95:005", midnight - 1, 80, id = "remote:95")
+        val local = unit("show:1:2", midnight + 1, 80)
+        assertEquals("show:1:2", project(listOf(raw, alias, local), library = library).single().unitId)
+        library.put("watchLog", JSONObject().put("site:42:01:002", JSONObject().put("removed_at", midnight + 1)))
+        assertTrue(project(listOf(local), library = library).isEmpty())
+        val other = listOf("other:01:002", "other:1:2", "site:42:1:+2", "site:42:alt:02",
+            "site:42:alt:2", "site:42:0:0", "site:42:00:00", "site:42:2147483648:01")
+        assertEquals(other.size, project(other.map { unit(it, midnight, 50, id = "site:42") }, library = library).size)
+    }
+
+    @Test fun anExplicitAliasWithAPaddedDestinationSharesMarksAndResetsInEitherDirection() {
+        val aliases = JSONObject().put("other:01:04", "show:01:07")
+        fun library() = JSONObject().put("resumeVault", JSONObject().put("aliases", aliases))
+        val original = unit("show:1:7", midnight, 80)
+        for (linkedUnit in listOf("other:01:04", "other:1:4")) {
+            val linked = unit(linkedUnit, midnight - 1, 80, id = "other")
+            val entries = listOf(linked, original)
+            assertEquals("show:1:7", project(entries, library = library()).single().unitId)
+            for (reset in listOf("show:1:7", "show:01:07", "other:1:4", "other:01:04", "other")) {
+                val log = JSONObject().put(reset, JSONObject().put("reset_at", midnight))
+                assertTrue(reset, project(entries, library = library().put("watchLog", log)).isEmpty())
+            }
+        }
     }
 }

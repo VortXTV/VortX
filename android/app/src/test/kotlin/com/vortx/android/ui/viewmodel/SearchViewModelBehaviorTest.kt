@@ -10,6 +10,11 @@ import com.vortx.android.data.PagedCatalogSearch
 import com.vortx.android.data.SearchAdmission
 import com.vortx.android.data.SearchPageAction
 import com.vortx.android.data.SearchPageSnapshot
+import com.vortx.android.engine.NativeSearchBatchTest
+import com.vortx.android.engine.VortxAccountScope
+import com.vortx.android.engine.VortxNativeSession
+import com.vortx.android.engine.VortxResourceCancellation
+import com.vortx.android.engine.VortxResourceTransport
 import com.vortx.android.model.CoreSearchSuggestion
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
@@ -524,8 +529,10 @@ class SearchViewModelBehaviorTest {
             runCurrent()
             assertEquals(listOf("saved"), repo.queries)
             val results = model.controls(model.screenState.value)
+            assertTrue(results.acceptsResult())
             assertTrue("saved suggestion" in model.suggestions.value)
             results.pick("saved suggestion")
+            assertTrue(!results.acceptsResult())
             runCurrent()
             assertEquals(listOf("saved", "saved suggestion"), repo.queries)
             advanceUntilIdle()
@@ -537,6 +544,7 @@ class SearchViewModelBehaviorTest {
             original.pick("saved")
             original.type("stale")
             results.submit()
+            assertTrue(!results.acceptsResult())
             assertTrue(!results.open())
             advanceUntilIdle()
             assertEquals(listOf("other"), accounts.store.load())
@@ -605,6 +613,77 @@ class SearchViewModelBehaviorTest {
             accounts.changes.value++
             runCurrent()
             assertTrue(model.screenState.value.query.isEmpty())
+        } finally {
+            scope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun searchPreferenceChangeWithdrawsVisibleAndPendingQueriesWithoutResubmittingOrErasingRecents() = runTest {
+        val accounts = SearchAccounts()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val transport = object : VortxResourceTransport {
+            override fun makeCancellation(): VortxResourceCancellation = error("Unexpected network")
+            override fun load(requestJson: String, cancellation: VortxResourceCancellation): String = error("Unexpected network")
+        }
+        VortxNativeSession.open(VortxAccountScope("A", "owner"), "Owner", NativeSearchBatchTest.Runtime(),
+            NativeSearchBatchTest.Store(), transport, true).use { session ->
+            try {
+                accounts.roster.value = AdmittedPickerRoster(session, SessionOwnerSnapshot.Account("A", 1),
+                    listOf(accounts.first), accounts.first.id, false, true)
+                val repo = SearchWithControls()
+                val model = SearchViewModel(repo, accounts.store, scope)
+                backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.suggestions.collect() }
+                model.onQueryChange("bird")
+                advanceUntilIdle()
+                model.recordHistory()
+                val old = model.controls(model.screenState.value)
+                assertTrue(model.suggestions.value.isNotEmpty())
+                assertEquals(1, model.screenState.value.pageActions.size)
+                session.retireSearch()
+                assertTrue(!old.open())
+                runCurrent()
+                assertTrue(model.suggestions.value.isEmpty())
+                assertTrue(model.screenState.value.pageActions.isEmpty())
+                assertEquals("", model.screenState.value.query)
+                assertEquals(listOf("bird"), model.history.value)
+                model.onQueryChange("new")
+                advanceTimeBy(100)
+                session.retireSearch()
+                advanceUntilIdle()
+                assertEquals(listOf("bird"), repo.queries)
+                assertTrue(model.query.value.isEmpty())
+            } finally { scope.cancel() }
+        }
+    }
+
+    @Test fun refinementActionsRequireTheSameVisibleItemAndQueryAndNeverDispatch() = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(main)
+        val scope = CoroutineScope(SupervisorJob() + main)
+        try {
+            val repo = SearchWithControls()
+            val model = SearchViewModel(repo, SearchHistoryStore(SearchTestContext()) { "local" }, scope)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.screenState.collect() }
+            model.onQueryChange("Title")
+            advanceUntilIdle()
+            val screen = model.screenState.value
+            val controls = model.controls(screen)
+            val item = (screen.content as UiState.Success).data.single()
+            val saved = item.copy(id = "saved")
+            var current = true
+            val library = com.vortx.android.data.SearchSavedTitles(listOf(saved)) { current }
+            assertTrue(controls.acceptsTitle(item, null))
+            assertTrue(!controls.acceptsTitle(item.copy(year = "1998"), null))
+            assertTrue(controls.acceptsTitle(saved, library))
+            current = false
+            assertTrue(!controls.acceptsTitle(saved, library))
+            model.onQueryChange("New title")
+            assertTrue(!controls.acceptsTitle(item, null))
+            assertTrue(!controls.acceptsPeople())
+            assertEquals(listOf("Title"), repo.queries)
+            assertTrue(model.history.value.isEmpty())
         } finally {
             scope.cancel()
             runCurrent()

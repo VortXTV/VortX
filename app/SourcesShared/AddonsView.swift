@@ -52,10 +52,19 @@ final class AddonHealthStore: ObservableObject {
         for url in transportUrls where status[url] == nil || status[url] == .unknown {
             status[url] = .checking
         }
+        // Only installed add-ons belong in device status. Store previews use probeOne.
+        let observation = ServiceHealthHistory.shared.begin(.addons)
         Task { [weak self] in
-            await withTaskGroup(of: (String, AddonHealth).self) { group in
+            await withTaskGroup(of: (String, Check).self) { group in
                 for url in transportUrls { group.addTask { (url, await Self.check(url)) } }
-                for await (url, health) in group { self?.status[url] = health }
+                var batch = ServiceHealthHistory.Manifests()
+                for await (url, check) in group {
+                    self?.status[url] = check.status
+                    if let outcome = check.outcome { batch.include(outcome) }
+                }
+                if batch.total == transportUrls.count {
+                    ServiceHealthHistory.shared.finish(observation, batch.result, manifests: batch)
+                }
             }
         }
     }
@@ -66,20 +75,24 @@ final class AddonHealthStore: ObservableObject {
     func probeOne(_ transportUrl: String) {
         guard status[transportUrl] == nil || status[transportUrl] == .unknown else { return }
         status[transportUrl] = .checking
-        Task { let health = await Self.check(transportUrl); status[transportUrl] = health }
+        Task { let health = await Self.check(transportUrl); status[transportUrl] = health.status }
     }
 
-    nonisolated private static func check(_ transportUrl: String) async -> AddonHealth {
-        guard let url = URL(string: transportUrl) else { return .down }
+    private typealias Check = (status: AddonHealth, outcome: ServiceHealthHistory.Outcome?)
+
+    nonisolated private static func check(_ transportUrl: String) async -> Check {
+        guard let url = URL(string: transportUrl) else { return (.down, .requestFailed) }
         // Installed private add-ons must not be marked down merely because they use LAN/Tailscale.
         // Reuse bounded manifest transport and its per-hop origin checks, not automatic URLSession redirects.
         let start = Date()
         do {
             _ = try await AddonURLGuard.fetch(url, context: .manifest, access: .addon(origin: url), timeout: timeout)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
-            return ms <= okThresholdMs ? .ok(ms: ms) : .slow(ms: ms)
+            return (ms <= okThresholdMs ? .ok(ms: ms) : .slow(ms: ms), .responded)
+        } catch AddonURLGuard.Rejection.privateAddress {
+            return (.down, .blocked)
         } catch {
-            return .down
+            return (.down, .transport(error))
         }
     }
 
@@ -179,7 +192,8 @@ private struct AddonPanelScrollContainer<Content: View>: View {
             return Row(id: .init(digest: digest, occurrence: occurrence), index: index, addon: addon)
         }
         // The existing order schema cannot distinguish two identical installation keys.
-        canMove = ordered.count > 1 && viewer != nil && registryGeneration != nil && core.nativePlaybackTargetIsCurrent(target)
+        canMove = (!LiveStationPrivacy.settingsLocked || !ordered.contains(where: LiveStationPrivacy.isLive))
+            && ordered.count > 1 && viewer != nil && registryGeneration != nil && core.nativePlaybackTargetIsCurrent(target)
             && !profiles.needsPicker && profiles.active?.isKids == false
             && ProfileAddonPreferencesPolicy.unique(ordered.map(\.transportUrl)).count == ordered.count
     }
@@ -198,6 +212,7 @@ private struct AddonPanelScrollContainer<Content: View>: View {
 
     func editTarget(at index: Int, core: CoreBridge, profiles: ProfileStore, revision: Int, signedIn: Bool) -> CoreBridge.NativeAddonEditTarget? {
         guard !sharesMain, isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn),
+              !LiveStationPrivacy.settingsLocked || !LiveStationPrivacy.isLive(rows[index].addon),
               !rows[index].addon.isProtected, let viewer, let registryGeneration else { return nil }
         return .init(viewer: viewer, generation: registryGeneration)
     }
@@ -246,7 +261,8 @@ private struct AddonPanelScrollContainer<Content: View>: View {
 
     func move(from source: IndexSet, to destination: Int, core: CoreBridge, profiles: ProfileStore,
               revision: Int, signedIn: Bool) {
-        guard canMove, let profileID, let registryGeneration, let first = source.first, let last = source.last,
+        guard canMove, !LiveStationPrivacy.settingsLocked || !rows.contains(where: { LiveStationPrivacy.isLive($0.addon) }),
+              let profileID, let registryGeneration, let first = source.first, let last = source.last,
               rows.indices.contains(last), (0...rows.count).contains(destination),
               isCurrent(at: first, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return }
         let urls = rows.map(\.addon.transportUrl)
@@ -259,7 +275,8 @@ private struct AddonPanelScrollContainer<Content: View>: View {
     @discardableResult
     func move(at index: Int, by delta: Int, core: CoreBridge, profiles: ProfileStore,
               revision: Int, signedIn: Bool) -> PendingFocus? {
-        guard canMove, delta == -1 || delta == 1, let profileID, let registryGeneration,
+        guard canMove, !LiveStationPrivacy.settingsLocked || !rows.contains(where: { LiveStationPrivacy.isLive($0.addon) }),
+              delta == -1 || delta == 1, let profileID, let registryGeneration,
               isCurrent(at: index, core: core, profiles: profiles, revision: revision, signedIn: signedIn) else { return nil }
         let urls = rows.map(\.addon.transportUrl)
         guard let moved = AddonReorderMove.move(urls, key: urls[index], by: delta) else { return nil }
@@ -289,6 +306,7 @@ struct AddonsView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @ObservedObject private var health = AddonHealthStore.shared
+    @ObservedObject private var liveSettings = LiveTVPreferences.shared
     @State private var newAddonURL = ""
     @State private var installOwner: CoreBridge.NativeAddonEditTarget?
     @State private var installWork: Task<Void, Never>?
@@ -298,6 +316,10 @@ struct AddonsView: View {
     @State private var installFailed = false
     @State private var addonSheet: AddonSheet?   // the per-add-on Configure / Change-URL sheet
     @State private var updateReview: CoreBridge.AddonUpdateReview?
+    #if os(tvOS)
+    @FocusState private var manifestFocused: Bool
+    @State private var directEntryRequested = false
+    #endif
     @State private var showPairing = false         // the Install-by-QR "pair once, add many" sheet
     @State private var visibilityUpdate: String?
     @State private var visibilityOperation = UUID()
@@ -369,7 +391,7 @@ struct AddonsView: View {
                                         .font(Theme.Typography.cardTitle)
                                         .foregroundStyle(Theme.Palette.textPrimary)
                                     Spacer()
-                                    Image(systemName: "chevron.right").foregroundStyle(Theme.Palette.textTertiary)
+                                    Image(systemName: "chevron.forward").foregroundStyle(Theme.Palette.textTertiary).accessibilityHidden(true)
                                 }
                                 .padding(usesCompactAddonLayout ? Theme.Space.sm : Theme.Space.md)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -383,7 +405,8 @@ struct AddonsView: View {
                             .vortxCardButton()
                             // Both drag and remote-button reorder go through the same profile boundary:
                             // Main edits account order; a shared profile writes only its personal ranking.
-                            if core.addonsForManagement.count > 1 {
+                            if core.addonsForManagement.count > 1,
+                               !LiveStationPrivacy.settingsLocked || !core.addonsForManagement.contains(where: LiveStationPrivacy.isLive) {
                                 NavigationLink {
                                     #if os(tvOS)
                                     AddonReorderTVView()
@@ -396,7 +419,7 @@ struct AddonsView: View {
                                             .font(Theme.Typography.cardTitle)
                                             .foregroundStyle(Theme.Palette.textPrimary)
                                         Spacer()
-                                        Image(systemName: "chevron.right").foregroundStyle(Theme.Palette.textTertiary)
+                                        Image(systemName: "chevron.forward").foregroundStyle(Theme.Palette.textTertiary).accessibilityHidden(true)
                                     }
                                     .padding(usesCompactAddonLayout ? Theme.Space.sm : Theme.Space.md)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -436,7 +459,12 @@ struct AddonsView: View {
                             }
                             let cards = AddonCardOrder(core: core, profiles: profiles, revision: orderObserver.revision)
                             ForEach(cards.rows) { row in
-                                addonRow(row, cards: cards)
+                                if LiveStationPrivacy.settingsLocked && LiveStationPrivacy.isLive(row.addon) {
+                                    Label("Live source changes are locked. Open Live TV settings in Main.", systemImage: "lock")
+                                        .font(Theme.Typography.label)
+                                } else {
+                                    addonRow(row, cards: cards)
+                                }
                             }
                         }
                     }
@@ -445,11 +473,16 @@ struct AddonsView: View {
                 .padding(.vertical, usesCompactAddonLayout ? Theme.Space.md : Theme.Space.xl)
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            #if os(iOS)
+            #if os(tvOS)
+            .background(TVTabStackAnchor(tab: 3))
+            #elseif os(iOS)
             .phonePartyTitle(String(localized: "Add-ons"))
             #endif
             .task(id: core.addonsForManagement.count) { health.probe(core.addonsForManagement.map(\.transportUrl)) }
             .onValueChange(of: profiles.activeID) { _ in retireAddonViewer() }
+            .onValueChange(of: liveSettings.layoutRevision) { _ in
+                if LiveStationPrivacy.settingsLocked { retireAddonViewer() }
+            }
             .onReceive(profiles.$pickedThisLaunch.dropFirst()) { picked in if !picked { retireAddonViewer() } }
             .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)) { _ in retireAddonViewer() }
             .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)) { _ in retireAddonViewer() }
@@ -461,7 +494,17 @@ struct AddonsView: View {
                 case .services(let name, let selection): InstalledServiceEditor(name: name, selection: selection)
                 }
             }
+            #if os(tvOS)
+            .sheet(isPresented: $showPairing, onDismiss: {
+                guard directEntryRequested else { return }
+                directEntryRequested = false
+                manifestFocused = core.captureAddonPairingViewer() != nil
+            }) {
+                AddonPairingView(onDirectEntry: { directEntryRequested = true })
+            }
+            #else
             .sheet(isPresented: $showPairing) { AddonPairingView() }
+            #endif
             #if os(tvOS)
             .fullScreenCover(isPresented: $showSignIn) { LoginView(account: account).vortxDialogSurface() }
             #else
@@ -485,11 +528,15 @@ struct AddonsView: View {
         let field = installField(editor)
         let shown = field.wrappedValue
         return VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text("Add an add-on")
+            Text("Add an add-on").accessibilityAddTraits(.isHeader)
                 .font(Theme.Typography.cardTitle)
                 .foregroundStyle(Theme.Palette.textPrimary)
             HStack(spacing: Theme.Space.md) {
                 TextField("https://…/manifest.json", text: field)
+                    .accessibilityLabel("Add-on manifest URL").privacySensitive()
+                    #if os(tvOS)
+                    .focused($manifestFocused)
+                    #endif
                     .font(.system(size: 16, design: .monospaced))
                     .disableAutocorrection(true)
                     .frame(maxWidth: 560)
@@ -528,7 +575,7 @@ struct AddonsView: View {
                     .font(Theme.Typography.cardTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                 Spacer()
-                Image(systemName: "chevron.right").foregroundStyle(Theme.Palette.textTertiary)
+                Image(systemName: "chevron.forward").foregroundStyle(Theme.Palette.textTertiary).accessibilityHidden(true)
             }
             .padding(Theme.Space.md)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -554,6 +601,10 @@ struct AddonsView: View {
     private func retireAddonViewer() {
         addonSheet = nil
         showPairing = false
+        #if os(tvOS)
+        directEntryRequested = false
+        manifestFocused = false
+        #endif
         clearInstall()
         visibilityOperation = UUID()
         visibilityUpdate = nil
@@ -705,16 +756,16 @@ struct AddonsView: View {
                     .frame(width: usesCompactAddonLayout ? 20 : 28, alignment: .leading)
                     .accessibilityLabel("Add-on position \(row.index + 1)")
                 #endif
-                addonIcon(addon, isOff: isOff)
+                addonIcon(addon, isOff: isOff).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: usesCompactAddonLayout ? 3 : Theme.Space.xs) {
-                    Text(addon.manifest.name).font(Theme.Typography.cardTitle)
+                    Text(verbatim: addon.manifest.name.addonDisplayText).font(Theme.Typography.cardTitle)
                         .foregroundStyle(isOff ? Theme.Palette.textTertiary : Theme.Palette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)   // wrap by word, never by glyph
                         .accessibilityActions { moveActions(cards, index: row.index) }
-                    Text(isOff ? "Off for this profile" : addon.capabilities)
+                    Text(isOff ? String(localized: "Off for this profile") : addon.capabilities)
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(addon.host).font(.system(size: 16, design: .monospaced)).foregroundStyle(Theme.Palette.textTertiary)
+                    Text(verbatim: URL(string: addon.transportUrl)?.host ?? "").font(.system(size: 16, design: .monospaced)).foregroundStyle(Theme.Palette.textTertiary)
                         .lineLimit(1).truncationMode(.middle)
                     let h = health.status[addon.transportUrl] ?? .unknown
                     HStack(spacing: 6) {
@@ -723,6 +774,9 @@ struct AddonsView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)   // the text column owns the row width
+            }
+            if !isOff && !profiles.needsPicker && profiles.active?.isKids == false {
+                searchControls(row)
             }
             addonActions(row, cards: cards, isOff: isOff)
             if let message = visibilityMessages[addon.transportUrl] {
@@ -737,6 +791,45 @@ struct AddonsView: View {
         #if !os(tvOS)
         .contextMenu { moveActions(cards, index: row.index) }
         #endif
+    }
+
+    /// These are search permissions only. Other capabilities and order stay intact.
+    @ViewBuilder private func searchControls(_ row: AddonCardOrder.Row) -> some View {
+        let addon = row.addon
+        let kinds = addon.manifest.searchControlTypes
+        if !kinds.isEmpty, let choice = core.installedSearchChoice(for: addon.transportUrl),
+           !choice.explicitOnly || HomeCatalogueLayout.isBingeCat(addon.transportUrl) {
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                Text("Search only · This profile on this device")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if choice.explicitOnly {
+                    Text("BingeCat receives a search only when you choose it in Home layout.")
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) {
+                    ForEach(kinds, id: \.self) { type in
+                        let enabled = choice.allows(type)
+                        let title: LocalizedStringKey = type == "movie" ? "Movies" : "Series"
+                        Button {
+                            guard account.isSignedIn || vortxSync.isSignedIn else { return }
+                            let saved = core.setInstalledSearch(!enabled, type: type,
+                                for: addon.transportUrl, replacing: choice)
+                            visibilityMessages[addon.transportUrl] = saved ? nil :
+                                String(localized: "Couldn’t save search settings. Reopen Add-ons and try again.")
+                        } label: {
+                            Label(title, systemImage: enabled ? "checkmark.circle.fill" : "circle")
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: enabled))
+                        .disabled(visibilityUpdate != nil)
+                        .accessibilityLabel(type == "movie" ? Text("Search movies with add-on \(row.index + 1)") :
+                                                            Text("Search series with add-on \(row.index + 1)"))
+                        .accessibilityValue(enabled ? Text("On") : Text("Off"))
+                    }
+                }
+            }
+        }
     }
 
     /// The add-on's action chips, in their own row beneath the info so they never steal width from the name /
@@ -755,7 +848,7 @@ struct AddonsView: View {
                         Label("Move", systemImage: "arrow.up.arrow.down")
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
-                    .accessibilityLabel("Move \(row.addon.manifest.name), position \(row.index + 1)")
+                    .accessibilityLabel("Move \(row.addon.manifest.name.addonDisplayText), position \(row.index + 1)")
                 }
             }
         }
@@ -796,6 +889,7 @@ struct AddonsView: View {
                         addonSheet = .editURL(addon, target)
                     }
                 } label: { Image(systemName: "link") }
+                    .accessibilityLabel("Update manifest URL for \(addon.manifest.name.addonDisplayText)")
                     .buttonStyle(ChipButtonStyle(selected: false))
                     .fixedSize()
             }
@@ -824,17 +918,18 @@ struct AddonsView: View {
         .buttonStyle(ChipButtonStyle(selected: !isOff))
         .fixedSize()
         .disabled(visibilityUpdate != nil)
-        .accessibilityLabel(working ? "Saving add-on visibility" : (isOff ? "Show \(addon.manifest.name) for this profile" : "Hide \(addon.manifest.name) for this profile"))
+        .accessibilityLabel(working ? "Saving add-on visibility" : (isOff ? "Show \(addon.manifest.name.addonDisplayText) for this profile" : "Hide \(addon.manifest.name.addonDisplayText) for this profile"))
     }
 
     private func updateVisibility(_ addon: CoreDescriptor, disabled: Bool) {
-        guard visibilityUpdate == nil else { return }
+        guard visibilityUpdate == nil, !LiveStationPrivacy.settingsLocked || !LiveStationPrivacy.isLive(addon) else { return }
         let admission = core.captureNativeProfileActionAdmission()
         let operation = UUID()
         visibilityOperation = operation
         visibilityUpdate = addon.transportUrl
         visibilityMessages[addon.transportUrl] = nil
         Task { @MainActor in
+            guard !LiveStationPrivacy.settingsLocked || !LiveStationPrivacy.isLive(addon) else { return }
             let accepted = await profiles.setAddonDisabledForActive(base: addon.transportUrl,
                 disabled: disabled, admission: admission)
             guard visibilityOperation == operation, profiles.activeID == admission.profileID else { return }
@@ -978,17 +1073,17 @@ struct AddonReorderView: View {
                 let addon = row.addon
                 HStack(spacing: Theme.Space.md) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(addon.manifest.name)
+                        Text(verbatim: addon.manifest.name.addonDisplayText)
                             .font(Theme.Typography.cardTitle)
                             .foregroundStyle(Theme.Palette.textPrimary)
                             .lineLimit(1)
-                        Text(addon.host)
+                        Text(verbatim: URL(string: addon.transportUrl)?.host ?? "")
                             .font(.system(size: 14, design: .monospaced))
                             .foregroundStyle(Theme.Palette.textTertiary)
                             .lineLimit(1).truncationMode(.middle)
                     }
                     Spacer()
-                    Image(systemName: "line.3.horizontal").foregroundStyle(Theme.Palette.textTertiary)
+                    Image(systemName: "line.3.horizontal").foregroundStyle(Theme.Palette.textTertiary).accessibilityHidden(true)
                 }
                 .padding(.vertical, usesWideAddonLayout ? Theme.Space.sm : 4)
                 .listRowBackground(Color.clear.vortxGlassListRow(
@@ -1076,11 +1171,11 @@ struct AddonReorderTVView: View {
                 .frame(width: 44, alignment: .leading)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(addon.manifest.name)
+                Text(verbatim: addon.manifest.name.addonDisplayText)
                     .font(Theme.Typography.cardTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1)
-                Text(addon.host)
+                Text(verbatim: URL(string: addon.transportUrl)?.host ?? "")
                     .font(.system(size: 16, design: .monospaced))
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .lineLimit(1).truncationMode(.middle)
@@ -1091,13 +1186,13 @@ struct AddonReorderTVView: View {
                 .fixedSize()
                 .disabled(!AddonReorderMove.upEnabled(index: index, count: cards.rows.count))
                 .focused($focused, equals: .up(row.focusID))
-                .accessibilityLabel("Move \(addon.manifest.name) up")
+                .accessibilityLabel("Move \(addon.manifest.name.addonDisplayText) up")
             Button { move(cards, index: index, by: 1) } label: { Image(systemName: "arrow.down") }
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .fixedSize()
                 .disabled(!AddonReorderMove.downEnabled(index: index, count: cards.rows.count))
                 .focused($focused, equals: .down(row.focusID))
-                .accessibilityLabel("Move \(addon.manifest.name) down")
+                .accessibilityLabel("Move \(addon.manifest.name.addonDisplayText) down")
         }
         .padding(Theme.Space.md)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1123,9 +1218,9 @@ private struct ConfigureAddonView: View {
     var body: some View {
         VStack(spacing: Theme.Space.lg) {
             VStack(spacing: Theme.Space.xs) {
-                Text("Configure").font(.title2).fontWeight(.bold)
+                Text("Configure").font(.title2).accessibilityAddTraits(.isHeader).fontWeight(.bold)
                     .foregroundStyle(Theme.Palette.textPrimary)
-                Text(addon.manifest.name).font(.subheadline)
+                Text(verbatim: addon.manifest.name.addonDisplayText).font(.subheadline)
                     .foregroundStyle(Theme.Palette.textSecondary)
             }
             if let url = addon.configureURL {
@@ -1196,8 +1291,8 @@ private struct InstalledServiceEditor: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.md) {
-                Text("Playback services").font(.title2).bold()
-                Text(name).font(.headline)
+                Text("Playback services").font(.title2).accessibilityAddTraits(.isHeader).bold()
+                Text(verbatim: name.addonDisplayText).font(.headline)
                 Text("Choose which accounts VortX may use for this add-on on this device and profile. TorBox also applies to NZBs. Your saved Usenet servers and direct links stay available.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 ForEach(DebridService.allCases) { service in
@@ -1275,15 +1370,16 @@ private struct EditAddonURLView: View {
     var body: some View {
         VStack(spacing: Theme.Space.lg) {
             VStack(spacing: Theme.Space.xs) {
-                Text("Update add-on").font(.title2).fontWeight(.bold)
+                Text("Update add-on").font(.title2).accessibilityAddTraits(.isHeader).fontWeight(.bold)
                     .foregroundStyle(Theme.Palette.textPrimary)
-                Text(addon.manifest.name).font(.subheadline)
+                Text(verbatim: addon.manifest.name.addonDisplayText).font(.subheadline)
                     .foregroundStyle(Theme.Palette.textSecondary)
             }
             Text("Keep the current URL to refresh this add-on's latest manifest, or paste a new URL after reconfiguring it. Your existing add-on stays until the update confirms.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 .multilineTextAlignment(.center).frame(maxWidth: 520)
             TextField("https://…/manifest.json", text: $url)
+                .accessibilityLabel("Add-on manifest URL").privacySensitive()
                 .font(.system(size: 16, design: .monospaced))
                 .disableAutocorrection(true)
                 .frame(maxWidth: 560)

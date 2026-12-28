@@ -19,6 +19,9 @@ final class DownloadStore: ObservableObject {
 
     /// Newest-first, for direct binding into the SwiftUI list.
     @Published private(set) var records: [DownloadRecord] = []
+    @Published private(set) var recentlyRemoved: [DownloadRecord] = []
+    private(set) var diskOperation: UUID?
+    private var diskReservation: (volume: Int32, bytes: Int64)?
 
     private let fileManager = FileManager.default
     /// Bare progress callbacks are coalesced across every active download. Publishing one array snapshot at
@@ -140,7 +143,8 @@ final class DownloadStore: ObservableObject {
         guard let data = try? Data(contentsOf: indexURL),
               let decoded = try? JSONDecoder.downloads.decode([DownloadRecord].self, from: data) else { return }
         let clean = decoded.map(\.forLocalIndex)
-        records = clean.map { record in
+        recentlyRemoved = clean.filter { $0.diskRemoval != nil }
+        records = clean.filter { $0.diskRemoval == nil }.map { record in
             guard record.isHLSPackage else { return record }
             var migrated = record
             migrated.setHLSProgress(record.fractionComplete)
@@ -156,15 +160,16 @@ final class DownloadStore: ObservableObject {
             return migrated
         }.sorted { $0.addedAt > $1.addedAt }
         if clean != decoded { persist() }
-        for record in records where record.isHLSOffline { measureInstalledPackage(record) }
+        for record in records + recentlyRemoved where record.isHLSOffline { measureInstalledPackage(record) }
     }
 
     private func persist() {
         try? writeIndex(records)
     }
 
-    private func writeIndex(_ snapshot: [DownloadRecord]) throws {
-        try JSONEncoder.downloads.encode(snapshot).write(to: indexURL, options: .atomic)
+    private func writeIndex(_ snapshot: [DownloadRecord], removed: [DownloadRecord]? = nil) throws {
+        let all = snapshot + (removed ?? recentlyRemoved)
+        try JSONEncoder.downloads.encode(all).write(to: indexURL, options: .atomic)
     }
 
     /// Commit the full index before exposing an installed file or starting an external-volume attempt.
@@ -479,8 +484,22 @@ final class DownloadStore: ObservableObject {
     /// Remove a record AND its on-disk file. The caller (DownloadManager) is responsible for cancelling
     /// any live URLSession task first.
     func remove(id: UUID) {
+        remove(id: id, requiringFile: nil)
+    }
+
+    /// A confirmed deletion from Offline never drains the download queue. Keep the row on a
+    /// storage failure and refuse stale or ambiguous file selections.
+    func remove(id: UUID, requiringFile expected: URL?) {
         guard let idx = records.firstIndex(where: { $0.id == id }) else { return }
+        if records[idx].state == .completed {
+            guard diskOperation == nil, !FullscreenPlaybackGate.shared.playerActive,
+                  !CoreBridge.shared.playerActive else { return }
+        }
         let record = records[idx]
+        if let expected {
+            guard record.state == .completed, records.lastIndex(where: { $0.id == id }) == idx,
+                  validatedPlaybackURL(for: record) == expected else { return }
+        }
         if record.isHLSPackage {
             // An invalid index row can still be removed without unlinking an unowned asset.
             #if os(iOS)
@@ -493,7 +512,8 @@ final class DownloadStore: ObservableObject {
             }
             #endif
         } else {
-            guard let url = storedFileURL(for: record) else { return }
+            guard DownloadRecord.isManagedProgressiveFilename(record.localFilename, id: record.id),
+                  let url = storedFileURL(for: record) else { return }
             #if os(macOS)
             if let location = record.macDownloadLocationID {
                 let locations = MacDownloadLocations.shared
@@ -507,6 +527,7 @@ final class DownloadStore: ObservableObject {
             try? fileManager.removeItem(at: url)
             #endif
         }
+        if let expected, fileManager.fileExists(atPath: expected.path) { return }
         #if os(iOS) || os(macOS)
         DownloadSubtitleFile.removeDownload(id, in: DownloadSubtitleFile.applicationSupport)
         #endif
@@ -515,6 +536,126 @@ final class DownloadStore: ObservableObject {
         if packageSizes[id] != nil { packageSizes[id] = nil }
         records.remove(at: idx)
         persist()
+    }
+
+    // MARK: Storage review
+
+    var hasReviewableRemovals: Bool {
+        guard !recentlyRemoved.isEmpty, let access = DownloadDiskAccess() else { return false }
+        return recentlyRemoved.contains(where: access.viewer.admits)
+    }
+
+    func beginDiskOperation(_ token: UUID, volume: Int32, bytes: Int64) throws {
+        guard diskOperation == nil else { throw DownloadDisk.Failure.busy }
+        diskOperation = token
+        diskReservation = (volume, bytes)
+    }
+
+    func updateDiskReservation(_ token: UUID, remaining: Int64) {
+        if diskOperation == token { diskReservation?.bytes = remaining }
+    }
+
+    func reservedCopyBytes(on directory: URL) -> Int64 {
+        guard let reservation = diskReservation else { return 0 }
+        if let root = try? DownloadDisk.Local(directory, directory: true),
+           root.info.st_dev != reservation.volume { return 0 }
+        return reservation.bytes
+    }
+
+    func endDiskOperation(_ token: UUID) {
+        if diskOperation == token {
+            diskOperation = nil
+            diskReservation = nil
+        }
+    }
+
+    func diskEntry(_ row: DownloadRecord, playable: Bool = false) -> DownloadDisk.Entry {
+        if row.isHLSPackage {
+            #if os(iOS)
+            return DownloadDisk.package(row, home: URL(fileURLWithPath: NSHomeDirectory()), playable: playable,
+                                        measured: packageBytes(row))
+            #else
+            return .init(record: row, state: .unavailable)
+            #endif
+        }
+        guard DownloadDisk.managedName(row) != nil else { return .init(record: row, state: .unavailable) }
+        return DownloadDisk.inspect(row, directory: storedFileURL(for: row)?.deletingLastPathComponent())
+    }
+
+    func acceptsDiskEntry(_ item: DownloadDisk.Entry, access: DownloadDiskAccess, token: UUID? = nil) -> Bool {
+        let row = item.record
+        guard diskOperation == token, permitsLibrary, access.current, access.viewer.admits(row),
+              !FullscreenPlaybackGate.shared.playerActive, !CoreBridge.shared.playerActive,
+              DownloadManager.shared.storageTransferIsIdle(row.id),
+              row.state == .completed, row.taskIdentifier == nil, pendingProgressRecords[row.id] == nil,
+              (item.removed ? recentlyRemoved : records).contains(row) else { return false }
+        let all = records + recentlyRemoved
+        guard all.filter({ $0.id == row.id }).count == 1 else { return false }
+        if let relative = row.hlsRelativePath {
+            guard !all.contains(where: { $0.id != row.id && $0.hlsRelativePath == relative }) else { return false }
+        } else if let location = row.macDownloadLocationID {
+            guard !all.contains(where: { $0.id != row.id && $0.macDownloadLocationID == location &&
+                DownloadDisk.managedName($0) == DownloadDisk.managedName(row) }) else { return false }
+        }
+        let now = diskEntry(row, playable: item.state == .completed)
+        return now.identity == item.identity && now.state == item.state && access.current
+    }
+
+    /// Only the active slice feeds playback, scheduling and account adoption. Keep both
+    /// slices in one atomic index so an interrupted removal or restore cannot lose a row.
+    func changeDiskEntry(_ item: DownloadDisk.Entry, action: DownloadDisk.Action, access: DownloadDiskAccess,
+                         token: UUID? = nil) throws {
+        let row = item.record
+        guard acceptsDiskEntry(item, access: access, token: token),
+              let index = try? DownloadDisk.Local(directory, directory: true),
+              try index.identity(of: indexURL.lastPathComponent) != nil else { throw DownloadDisk.Failure.changed }
+        var active = records, removed = recentlyRemoved
+        switch action {
+        case .remove:
+            let hidden = try item.removing(for: access.viewer)
+            active.removeAll { $0.id == row.id }
+            removed.insert(hidden, at: 0)
+        case .restore:
+            let restored = try item.restoring(for: access.viewer)
+            guard !active.contains(where: { $0.videoId == row.videoId && $0.state != .failed })
+            else { throw DownloadDisk.Failure.duplicate }
+            removed.removeAll { $0.id == row.id }
+            active.append(restored)
+            active.sort { $0.addedAt > $1.addedAt }
+        case .delete:
+            guard item.canDelete, access.current else { throw DownloadDisk.Failure.changed }
+            if row.isHLSPackage {
+                #if os(iOS)
+                try item.deletePackage(home: URL(fileURLWithPath: NSHomeDirectory()), for: access.viewer)
+                #else
+                throw DownloadDisk.Failure.unavailable
+                #endif
+            } else {
+                guard let root = storedFileURL(for: row)?.deletingLastPathComponent() else {
+                    throw DownloadDisk.Failure.unavailable
+                }
+                try item.deleteFile(in: root, for: access.viewer)
+            }
+            removed.removeAll { $0.id == row.id }
+        }
+        do {
+            guard index.current, access.current else { throw DownloadDisk.Failure.changed }
+            try writeIndex(active, removed: removed)
+        } catch {
+            if action == .delete { throw DownloadDisk.Failure.receipt }
+            throw error
+        }
+        recentlyRemoved = removed
+        records = active
+        if action == .delete {
+            packageScans[row.id] = nil
+            packageSizes[row.id] = nil
+            #if os(iOS) || os(macOS)
+            DownloadSubtitleFile.removeDownload(row.id, in: DownloadSubtitleFile.applicationSupport)
+            #endif
+        } else if action == .restore, row.isHLSPackage {
+            measureInstalledPackage(row)
+        }
     }
 
     // MARK: Storage usage
@@ -539,14 +680,14 @@ final class DownloadStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.packageScans[id] == scan else { return }
                 self.packageScans[id] = nil
-                guard let size, let row = self.record(id: id), row.state == .completed,
-                      row.hlsRelativePath == path, row.addedAt == addedAt else { return }
+                guard let size, let row = self.record(id: id) ?? self.recentlyRemoved.first(where: { $0.id == id }),
+                      row.state == .completed, row.hlsRelativePath == path, row.addedAt == addedAt else { return }
                 self.packageSizes[id] = (path, addedAt, size)
             }
         }
     }
 
-    private func packageBytes(_ record: DownloadRecord) -> Int64? {
+    func packageBytes(_ record: DownloadRecord) -> Int64? {
         guard record.state == .completed, let item = packageSizes[record.id],
               item.addedAt == record.addedAt, item.path == record.hlsRelativePath else { return nil }
         return item.size.logicalBytes
@@ -582,6 +723,26 @@ final class DownloadStore: ObservableObject {
     func formattedTotalSize() -> String {
         guard let bytes = storageBytes(of: records, onDisk: true) else { return "—" }
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    /// A local media probe must be revalidated against the same row and selected volume.
+    func tripDuration(_ row: DownloadRecord) async -> UInt64? {
+        guard permitsLibrary, !row.isHLSPackage, row.state == .completed,
+              record(id: row.id) == row, let url = validatedPlaybackURL(for: row) else { return nil }
+        let measured = await DownloadTripDuration.read(url)
+        guard !Task.isCancelled, permitsLibrary, record(id: row.id) == row,
+              validatedPlaybackURL(for: row) == url else { return nil }
+        return measured
+    }
+
+    /// Called only for the exact verified inventory. Never use progress or a transfer estimate
+    /// to establish the size of a completed file, or fall back to another mounted directory.
+    func tripBytes(_ row: DownloadRecord) -> Int64? {
+        guard permitsLibrary, row.state == .completed, record(id: row.id) == row,
+              let url = validatedPlaybackURL(for: row) else { return nil }
+        if row.isHLSPackage { return packageBytes(row) }
+        guard let count = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, count > 0 else { return nil }
+        return Int64(count)
     }
 
     /// Rows and groups read the in-memory index and measurements only.
@@ -667,6 +828,17 @@ struct AppleDownloadedPlayback {
     private let isKids: Bool
     private let owner: PlaybackMutationTarget
     private var offlineInitialMount: DownloadedContinueWatchingInitialMount?
+    private(set) var offlineViewer: OfflineViewer?
+    private var savedSource: ServerSavedOriginal?
+    private var offlineFileStamp: OfflineFileStamp?
+
+    @MainActor func forOfflineViewer(_ viewer: OfflineViewer, source: ServerSavedOriginal? = nil) -> Self {
+        var copy = self
+        copy.offlineViewer = viewer
+        copy.savedSource = source
+        if source == nil { copy.offlineFileStamp = OfflineFileStamp(url, record: record) }
+        return copy
+    }
 
     @MainActor init(record: DownloadRecord, url: URL) {
         self.record = record
@@ -677,9 +849,16 @@ struct AppleDownloadedPlayback {
     }
 
     @MainActor func ownsCurrentContext(core: CoreBridge) -> Bool {
-        DownloadStore.shared.permitsLibrary && profileID == ProfileStore.shared.activeID
+        offlineViewer?.currentlyAdmitted != false && DownloadStore.shared.permitsLibrary && profileID == ProfileStore.shared.activeID
             && isKids == (ProfileStore.shared.active?.isKids == true)
             && owner.stillOwnsCurrentContext(core: core)
+    }
+
+    @MainActor func offlineSuccessor(_ next: Self?) -> Self? {
+        guard let offlineViewer else { return next }
+        guard offlineViewer.currentlyAdmitted, savedSource == nil, let next,
+              offlineViewer.includes(next.record) else { return nil }
+        return next.forOfflineViewer(offlineViewer)
     }
 
     @MainActor func requiringConfirmedOfflineAtInitialMount() -> Self {
@@ -697,9 +876,20 @@ struct AppleDownloadedPlayback {
     }
 
     @MainActor func revalidated() -> Self? {
-        guard ownsCurrentContext(core: CoreBridge.shared),
-              var current = DownloadStore.shared.playableDownload(id: record.id, expected: record.playbackMeta)
+        guard ownsCurrentContext(core: CoreBridge.shared) else { return nil }
+        if let savedSource {
+            guard let offlineViewer, savedSource.offlineRecord == record,
+                  OfflineLibrary.shared.open(savedSource, viewer: offlineViewer) == url else { return nil }
+            return self
+        }
+        guard var current = DownloadStore.shared.playableDownload(id: record.id, expected: record.playbackMeta)
         else { return nil }
+        if let offlineViewer {
+            guard current.record == record, current.url == url,
+                  let offlineFileStamp, OfflineFileStamp(url, record: record) == offlineFileStamp else { return nil }
+            current.offlineViewer = offlineViewer
+            current.offlineFileStamp = offlineFileStamp
+        }
         if let seasonRollover {
             guard DownloadStore.shared.stillAdmitsSeasonRollover(seasonRollover, candidate: current.record) else { return nil }
             current.seasonRollover = seasonRollover
@@ -727,7 +917,8 @@ struct AppleDownloadedPlayback {
             resume = ProfileStore.shared.resumeOffset(for: meta)
         }
         guard !Task.isCancelled, let final = current.revalidated() else { return nil }
-        if refreshSeasonBoundary, let season = final.record.season, season > 0,
+        if let duration = final.savedSource?.offlineDuration, resume >= duration { return (final, 0) }
+        if refreshSeasonBoundary, final.offlineViewer == nil, let season = final.record.season, season > 0,
            let episode = final.record.episode, episode > 0 {
             // Warm the reachable season finale even when the viewer starts on an earlier episode.
             DownloadStore.shared.refreshSeasonBoundaries(libraryID: meta.libraryId, type: meta.type,

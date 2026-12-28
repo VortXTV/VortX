@@ -11,12 +11,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -38,15 +40,24 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.ContinueShelfArt
+import com.vortx.android.ui.components.ContinueShelfSurface
+import com.vortx.android.ui.components.LocalContinueShelf
+import com.vortx.android.ui.components.activate
+import com.vortx.android.ui.components.continueCard
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -64,6 +75,14 @@ import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Catalog
+import com.vortx.android.home.HOME_RECENT_ID
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
+import com.vortx.android.ui.components.HomeHistoryArt
+import com.vortx.android.ui.components.LocalHomeWatch
+import com.vortx.android.home.isRecommendationRow
+import com.vortx.android.ui.components.LocalHomeRecommendations
+import com.vortx.android.ui.components.RecommendationPoster
+import com.vortx.android.ui.components.canOpen
 import com.vortx.android.model.DiscoverFilters
 import com.vortx.android.model.DiscoverResult
 import com.vortx.android.model.LibraryFilters
@@ -73,8 +92,10 @@ import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.model.MetaItem
 import com.vortx.android.player.AudioOutputMode
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.stats.rememberWatchStatsViewer
 import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.randompick.RandomLibraryPickHeader
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.CollectionsHub
@@ -82,15 +103,21 @@ import com.vortx.android.ui.components.CollectionsBrowseScreen
 import com.vortx.android.ui.components.cinemaCardFacts
 import com.vortx.android.ui.components.CinemaLandscapeArt
 import com.vortx.android.ui.components.rememberDiscoverHub
+import com.vortx.android.ui.components.rememberDiscoverTools
 import kotlinx.coroutines.launch
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.ErrorState
 import com.vortx.android.ui.components.PosterArt
 import com.vortx.android.ui.components.PosterCard
+import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.PosterRail
 import com.vortx.android.ui.components.LoadingRail
 import com.vortx.android.ui.components.SignedOutState
 import com.vortx.android.ui.components.shimmer
+import com.vortx.android.ui.library.FinishWithin
+import com.vortx.android.ui.library.FinishWithinControls
+import com.vortx.android.ui.library.finishLabel
+import com.vortx.android.ui.library.LibraryTimePlan
 import com.vortx.android.ui.library.LibraryGenrePolicy
 import com.vortx.android.ui.library.LibrarySegment
 import com.vortx.android.ui.library.LibrarySmartFilter
@@ -100,6 +127,11 @@ import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.search.searchResultSectionHeaderKey
 import com.vortx.android.ui.search.searchResultSections
 import com.vortx.android.ui.search.titleResourceId
+import com.vortx.android.ui.settings.LocalViewerLayout
+import com.vortx.android.ui.settings.SettingsMenu
+import com.vortx.android.ui.settings.SettingsOrderControls
+import com.vortx.android.ui.settings.SettingsSlot
+import com.vortx.android.ui.settings.rememberSettingsOrder
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXShapes
@@ -130,9 +162,7 @@ fun DiscoverScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val loadingMore by viewModel.loadingMore.collectAsStateWithLifecycle()
     val pageFailed by viewModel.pageFailed.collectAsStateWithLifecycle()
-    val advancedFilters by viewModel.advancedFilters.collectAsStateWithLifecycle()
     val filters = (state as? UiState.Success<DiscoverResult>)?.data?.filters
-    var showAdvancedFilters by remember { mutableStateOf(false) }
     val gridState = rememberLazyGridState()
     LaunchedEffect(reselectSignal) {
         if (reselectSignal > 0) gridState.animateScrollToItem(0)
@@ -161,23 +191,27 @@ fun DiscoverScreen(
         return
     }
 
+    val tools = rememberDiscoverTools(viewModel, (state as? UiState.Success)?.data, tv = false, onItem)
     Column(modifier = modifier.fillMaxSize()) {
         if (filters != null) {
             ChipScrollRow {
                 Chip(
-                    label = if (advancedFilters.isActive) {
-                        stringResource(R.string.discover_filters_count, advancedFilters.activeCount)
+                    label = if (tools.isActive) {
+                        stringResource(R.string.discover_filters_count, tools.query.activeCount)
                     } else {
                         stringResource(R.string.discover_filters)
                     },
-                    selected = advancedFilters.isActive,
-                    onClick = { showAdvancedFilters = true },
+                    selected = tools.isActive,
+                    onClick = tools.edit,
                 )
-                if (advancedFilters.isActive) {
+                tools.pick?.let { pick ->
+                    Chip(label = stringResource(R.string.discover_draw_pick), selected = false, onClick = pick)
+                }
+                if (tools.isActive) {
                     Chip(
                         label = stringResource(R.string.discover_clear),
                         selected = false,
-                        onClick = viewModel::clearAdvancedFilters,
+                        onClick = tools.clear,
                     )
                 }
             }
@@ -187,11 +221,11 @@ fun DiscoverScreen(
             is UiState.Loading -> ShimmerGrid()
             is UiState.Error -> ErrorState(s.message, onRetry = viewModel::retry)
             is UiState.Success -> {
-                val shown = viewModel.filteredItems(s.data)
-                if (advancedFilters.isActive && s.data.items.isNotEmpty()) {
-                    Row(
+                val shown = tools.shown
+                if (tools.isActive && s.data.items.isNotEmpty()) {
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = VortXTheme.spacing.edge),
-                        verticalAlignment = Alignment.CenterVertically,
+                        itemVerticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                     ) {
                         Text(
@@ -201,38 +235,33 @@ fun DiscoverScreen(
                         Chip(
                             label = stringResource(R.string.discover_clear_filters),
                             selected = false,
-                            onClick = viewModel::clearAdvancedFilters,
+                            onClick = tools.clear,
                         )
                     }
                 }
-                PosterGrid(
-                    items = shown,
-                    onItem = onItem,
-                    emptyHint = if (advancedFilters.isActive && s.data.items.isNotEmpty()) {
-                        stringResource(R.string.discover_no_matches_message)
-                    } else {
-                        stringResource(R.string.discover_catalog_empty)
-                    },
-                    showMenu = true,
-                    gridState = gridState,
-                    header = if (snapshot.isVisible) {
-                        { CollectionsHub(snapshot,
-                            onOpen = { target -> hubScope.launch { collectionsHub.open(target) } },
-                            onRetryProviders = { hubScope.launch { collectionsHub.load() } }) }
-                    } else null,
-                    footer = if (s.data.filters.hasNextPage) {
-                        { LoadMoreFooter(loading = loadingMore, failed = pageFailed, onClick = viewModel::loadMore) }
-                    } else {
-                        null
-                    },
-                )
-                if (showAdvancedFilters) {
-                    DiscoverFilterSheet(
-                        filters = advancedFilters,
-                        genreOptions = viewModel.advancedGenreOptions(s.data),
-                        showSeasons = viewModel.showsAdvancedSeasonFilters(s.data),
-                        onChange = viewModel::setAdvancedFilters,
-                        onDismiss = { showAdvancedFilters = false },
+                CompositionLocalProvider(LocalCardTrailerAdmission provides { item, _ ->
+                    viewModel.acceptsDiscoverItem(s.data, item, tools.query)
+                }) {
+                    PosterGrid(
+                        items = shown,
+                        onItem = { if (viewModel.acceptsDiscoverItem(s.data, it, tools.query)) onItem(it) },
+                        emptyHint = if (tools.isActive && s.data.items.isNotEmpty()) {
+                            stringResource(R.string.discover_no_matches_message)
+                        } else {
+                            stringResource(R.string.discover_catalog_empty)
+                        },
+                        showMenu = true,
+                        gridState = gridState,
+                        header = if (snapshot.isVisible) {
+                            { CollectionsHub(snapshot,
+                                onOpen = { target -> hubScope.launch { collectionsHub.open(target) } },
+                                onRetryProviders = { hubScope.launch { collectionsHub.load() } }) }
+                        } else null,
+                        footer = if (s.data.filters.hasNextPage) {
+                            { LoadMoreFooter(loading = loadingMore, failed = pageFailed, onClick = viewModel::loadMore) }
+                        } else {
+                            null
+                        },
                     )
                 }
             }
@@ -261,21 +290,21 @@ private fun DiscoverFilterChips(filters: DiscoverFilters?, hideLive: Boolean, on
         if (types.isNotEmpty()) {
             ChipScrollRow {
                 types.forEach { option ->
-                    Chip(label = option.label, selected = option.selected, onClick = { onSelect(option.requestJson) })
+                    Chip(label = option.label.displayLabel(), selected = option.selected, onClick = { onSelect(option.requestJson) })
                 }
             }
         }
         if (filters.catalogs.size > 1) {
             ChipScrollRow {
                 filters.catalogs.forEach { option ->
-                    Chip(label = option.label, selected = option.selected, onClick = { onSelect(option.requestJson) })
+                    Chip(label = option.label.displayLabel(), selected = option.selected, onClick = { onSelect(option.requestJson) })
                 }
             }
         }
         if (filters.genres.isNotEmpty()) {
             ChipScrollRow {
                 filters.genres.forEach { option ->
-                    Chip(label = option.label, selected = option.selected, onClick = { onSelect(option.requestJson) })
+                    Chip(label = option.label.displayLabel(), selected = option.selected, onClick = { onSelect(option.requestJson) })
                 }
             }
         }
@@ -298,6 +327,8 @@ fun LibraryScreen(
     onSmartCollections: (() -> Unit)? = null,
     onNetworkShares: (() -> Unit)? = null,
     onRandomPlay: (MetaItem, () -> Boolean) -> Unit = { item, _ -> onDirectResume(item) },
+    onMixPlay: ((com.vortx.android.ui.library.SeriesMixLaunch) -> Boolean)? = null,
+    onContinueDetails: (MetaItem) -> Unit = onItem,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val landingState by landingViewModel.state.collectAsStateWithLifecycle()
@@ -315,6 +346,13 @@ fun LibraryScreen(
     val applicableFilters = remember(segmentedItems) { LibrarySmartFilter.applicable(segmentedItems) }
     var selectedFilters by remember(viewModel, genreScope) { mutableStateOf(emptySet<LibrarySmartFilter>()) }
     val activeFilters = selectedFilters intersect applicableFilters.toSet()
+    var finish by remember(viewModel, genreScope) { mutableStateOf(FinishWithin.OFF) }
+    val refined = remember(segmentedItems, genreChoice, activeFilters) {
+        LibraryGenrePolicy.refine(segmentedItems, genreChoice, activeFilters)
+    }
+    val times = result?.takeIf { finish != FinishWithin.OFF && it.owner == genreScope.second }
+        ?.finishTimes?.current().orEmpty()
+    val plan = remember(refined, finish, times) { finish.library(refined, times) }
 
     DisposableEffect(viewModel) {
         onDispose { viewModel.clearRandomPick() }
@@ -325,18 +363,35 @@ fun LibraryScreen(
             if (onDownloads != null || onWatchlist != null || onPreviouslyWatched != null || onSmartCollections != null || onNetworkShares != null) {
                 LibraryEntryCards(onDownloads, onWatchlist, onPreviouslyWatched, onSmartCollections, onNetworkShares)
             }
+            com.vortx.android.ui.library.VideoShelfButton()
             when (val landing = landingState) {
                 is UiState.Loading -> Unit
                 is UiState.Error -> ErrorState(landing.message, onRetry = landingViewModel::retry)
                 is UiState.Success -> if (landing.data.continueWatching.isNotEmpty()) {
-                    PosterRail(
-                        catalog = Catalog("continue", "Continue Watching", landing.data.continueWatching),
-                        onItem = { item ->
-                            landingViewModel.localContinueWatchingResume(landing.data.owner, item)?.let(onDirectResume)
-                        },
-                        onRemoveFromContinueWatching = landingViewModel::removeFromContinueWatching,
-                        eyebrow = "Pick up where you left off",
-                    )
+                    CompositionLocalProvider(LocalCardTrailerAdmission provides { _, owner -> owner == landing.data.owner }) {
+                        val row = Catalog("continue", "Continue Watching", landing.data.continueWatching)
+                        ContinueShelfSurface(landing.data.owner, listOf(row), current = { landingViewModel.state.value === landing }) { rows ->
+                            val shelf = LocalContinueShelf.current
+                            PosterRail(
+                                catalog = rows.single(),
+                                onItem = { item ->
+                                    landingViewModel.localContinueWatchingResume(landing.data.owner, item)?.let {
+                                        shelf.activate(it, false, onDirectResume, onContinueDetails)
+                                    }
+                                },
+                                onContinueDetails = { item ->
+                                    landingViewModel.localContinueWatchingResume(landing.data.owner, item)?.let(onContinueDetails)
+                                },
+                                onRemoveFromContinueWatching = { item ->
+                                    if (landingViewModel.state.value === landing &&
+                                        landingViewModel.localContinueWatchingResume(landing.data.owner, item) != null) {
+                                        landingViewModel.removeFromContinueWatching(item)
+                                    }
+                                },
+                                eyebrow = "Pick up where you left off",
+                            )
+                        }
+                    }
                 }
             }
             LibraryFilterChips(filters = filters, onSelect = { viewModel.load(it) })
@@ -347,8 +402,19 @@ fun LibraryScreen(
                 active = activeFilters,
                 onToggle = { selectedFilters = LibrarySmartFilter.toggle(selectedFilters, it) },
             )
+            if (result != null && (allItems.isNotEmpty() || finish != FinishWithin.OFF)) {
+                FinishWithinControls(finish, plan.matching, plan.unknown, tv = false,
+                    modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) { choice ->
+                    if (choice != finish) {
+                        viewModel.clearRandomPick()
+                        finish = choice
+                    }
+                }
+            }
+            com.vortx.android.ui.library.SeriesMixButton(result?.owner, onMixPlay)
             RandomLibraryPickHeader(
                 state = randomPick,
+                finishActive = finish != FinishWithin.OFF,
                 onPick = viewModel::pickRandom,
                 onOpen = { viewModel.randomPickForAction(onItem) },
                 onPlay = {
@@ -369,14 +435,17 @@ fun LibraryScreen(
                 libraryHeader()
                 ErrorState(s.message, onRetry = viewModel::retry)
             }
-            is UiState.Success -> PosterGrid(
-                items = LibraryGenrePolicy.refine(segmentedItems, genreChoice, activeFilters),
-                onItem = onItem,
-                emptyHint = if (activeFilters.isEmpty() && genreChoice == LibraryGenrePolicy.Choice.All) "Titles you save appear here."
-                            else stringResource(R.string.library_no_matches),
-                onRemove = viewModel::remove,
-                header = libraryHeader,
-            )
+            is UiState.Success -> com.vortx.android.ui.components.LibraryMoviePlays(s.data.owner, genreScope.second) {
+                PosterGrid(
+                    items = plan.items,
+                    finishPlan = plan.takeIf { finish != FinishWithin.OFF },
+                    onItem = onItem,
+                    emptyHint = if (finish == FinishWithin.OFF && activeFilters.isEmpty() && genreChoice == LibraryGenrePolicy.Choice.All) "Titles you save appear here."
+                                else stringResource(R.string.library_no_matches),
+                    onRemove = viewModel::remove,
+                    header = libraryHeader,
+                )
+            }
         }
     }
 }
@@ -498,7 +567,7 @@ private fun LibraryFilterChips(filters: LibraryFilters?, onSelect: (String) -> U
     if (filters.sorts.isNotEmpty()) {
         ChipScrollRow {
             filters.sorts.forEach { option ->
-                Chip(label = option.label, selected = option.selected, onClick = { onSelect(option.requestJson) })
+                Chip(label = option.label.displayLabel(), selected = option.selected, onClick = { onSelect(option.requestJson) })
             }
         }
     }
@@ -520,6 +589,7 @@ fun SearchScreen(
     signedIn: Boolean = true,
     reselectSignal: Int = 0,
     leadingSlot: (@Composable () -> Unit)? = null,
+    onLiveItem: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)? = null,
 ) {
     val searchState = viewModel.screenState.collectAsStateWithLifecycle().value
     val controls = viewModel.controls(searchState)
@@ -566,17 +636,21 @@ fun SearchScreen(
         // SD-4: as-you-type suggestions under the field. Surfaced from one character (client-side); the
         // engine's own local-search index feeds in from two characters. Cleared when the query is empty.
         SearchSuggestionsRow(suggestions, controls::pick)
-        SearchResultRails(
-            query = query,
-            items = (state as? UiState.Success)?.data.orEmpty(),
-            isLoading = searchState.isLoading,
-            pageActions = searchState.pageActions,
-            onPage = viewModel::loadSearchPage,
-            onItem = openItem,
-            modifier = Modifier.weight(1f),
-            listState = listState,
-            errorMessage = (state as? UiState.Error)?.message,
-        )
+        CompositionLocalProvider(LocalCardTrailerAdmission provides { _, _ -> controls.acceptsResult() }) {
+            SearchResultRails(
+                controls = controls,
+                query = query,
+                items = (state as? UiState.Success)?.data.orEmpty(),
+                isLoading = searchState.isLoading,
+                pageActions = searchState.pageActions,
+                onPage = viewModel::loadSearchPage,
+                liveRow = com.vortx.android.ui.components.rememberLiveSearchRow(viewModel, searchState, false, onLiveItem),
+                onItem = openItem,
+                modifier = Modifier.weight(1f),
+                listState = listState,
+                errorMessage = (state as? UiState.Error)?.message,
+            )
+        }
     }
 }
 
@@ -723,8 +797,75 @@ fun SettingsScreen(
     }
     // The active profile name (with a Kids marker), read live rather than remembered so returning from the
     // profile switcher shows the profile just picked. Falls back to "Default" before ProfileStore is up.
-    val activeProfile = ProfileStore.sharedOrNull()?.active
+    val activeProfile = ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value
     val profilesValue = activeProfile?.let { if (it.isKids) "${it.name}  ·  Kids" else it.name } ?: "Default"
+    val arrangement = rememberSettingsOrder(tv = false)
+    val menu = SettingsMenu<@Composable (String) -> Unit>()
+    fun row(
+        slot: SettingsSlot,
+        icon: ImageVector,
+        title: String,
+        value: String,
+        onClick: () -> Unit,
+        modifier: Modifier = Modifier,
+    ) {
+        menu.section(slot, title) { label -> SettingRow(icon, label, value, onClick, modifier) }
+    }
+    row(SettingsSlot.PROFILES, VortXIcons.profiles, stringResource(R.string.settings_order_profiles), profilesValue, onProfilesClick)
+    onOpenProfilePickerTools?.let {
+        row(SettingsSlot.PICKER_TOOLS, VortXIcons.profiles, stringResource(R.string.settings_order_tools), "Check a retained backup restore", it)
+    }
+    row(SettingsSlot.APPEARANCE, VortXIcons.settings, stringResource(R.string.settings_order_appearance), "Theme, text size", onAppearanceScreenClick)
+    row(SettingsSlot.POSTERS, VortXIcons.settings, stringResource(R.string.settings_order_posters), "Card size, corners, layout", onPosterStyleClick)
+    row(SettingsSlot.HOME, VortXIcons.home, stringResource(R.string.settings_order_home), "Rows, collections, spoilers", onHomeDiscoverClick)
+    if (activeProfile?.isKids != true) {
+        menu.section(SettingsSlot.ALERTS, stringResource(R.string.reminders_master)) { NewEpisodeAlertsRow() }
+    }
+    row(SettingsSlot.TABS, VortXIcons.listBullet, stringResource(R.string.settings_order_tab_bar), "Choose visible tabs", onTabBarScreenClick)
+    if (vortxAccountValue != null) {
+        row(SettingsSlot.ACCOUNT, VortXIcons.account, stringResource(R.string.settings_order_vortx), vortxAccountValue, onVortxAccountClick)
+    }
+    row(SettingsSlot.STREMIO, VortXIcons.account, "Stremio", accountValue, onAccountClick)
+    row(SettingsSlot.ADDONS, VortXIcons.addon, stringResource(R.string.addons_title), "Manage", onAddonsClick)
+    row(SettingsSlot.METADATA, VortXIcons.lock, stringResource(R.string.settings_order_metadata), "TMDB, MDBList, fanart", onMetadataKeysClick)
+    row(SettingsSlot.INTEGRATIONS, VortXIcons.link, stringResource(R.string.settings_order_integrations), "Trakt, SIMKL", onIntegrationsClick)
+    row(SettingsSlot.SERVERS, VortXIcons.mediaServer, stringResource(R.string.settings_order_servers), "Plex, Jellyfin, Emby", onMediaServersClick)
+    row(SettingsSlot.LIVE, VortXIcons.playRectangle, stringResource(R.string.settings_order_live), "IPTV", onLiveTvClick)
+    row(SettingsSlot.PLAYBACK, VortXIcons.audioOutput, stringResource(R.string.settings_order_playback), playbackValue, onPlaybackClick)
+    row(SettingsSlot.SOURCES, VortXIcons.sources, stringResource(R.string.settings_order_sources), sourcesValue, onSourcesClick)
+    onUsenetServersClick?.let {
+        row(SettingsSlot.USENET, VortXIcons.mediaServer, stringResource(R.string.settings_order_usenet_servers), "Priority and fallback", it)
+    }
+    onNzbIndexersClick?.let {
+        row(SettingsSlot.INDEXERS, VortXIcons.search, stringResource(R.string.settings_order_indexers), "NZBGeek and Newznab", it)
+    }
+    row(
+        SettingsSlot.DEBRID, VortXIcons.lock, stringResource(R.string.tv_debrid_services_title), "API keys",
+        onClick = onDebridKeysScreenClick, modifier = Modifier.focusRequester(debridServicesFocusRequester),
+    )
+    if (DownloadManager.CREATE_PATH_WIRED) {
+        row(SettingsSlot.DOWNLOADS, VortXIcons.download, stringResource(R.string.downloads_channel_name), downloadsValue, onDownloadsClick)
+    }
+    row(SettingsSlot.LIBRARY, VortXIcons.library, stringResource(R.string.settings_order_library), "Watch history, export and import", onLibraryClick)
+    onImportedCollectionsClick?.let {
+        row(SettingsSlot.COLLECTIONS, VortXIcons.library, stringResource(R.string.xperience_title),
+            stringResource(R.string.xperience_settings_detail), it)
+    }
+    row(SettingsSlot.BACKUP, VortXIcons.download, stringResource(R.string.settings_order_backup), "Settings to a file", onBackupClick)
+    rememberWatchStatsViewer()?.let { viewer ->
+        row(SettingsSlot.STATS, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_stats),
+            stringResource(R.string.stats_entry), { if (viewer.current()) onWatchStatsClick() })
+    }
+    onDiagnosticsClick?.let {
+        row(SettingsSlot.DIAGNOSTICS, VortXIcons.download, stringResource(R.string.settings_order_diagnostics),
+            if (DiagnosticsLog.probeEnabled) "Logging on" else "Logging off", it)
+    }
+    row(SettingsSlot.ABOUT, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_news),
+        if (activeProfile?.isKids == false) stringResource(R.string.update_notices_entry, BuildConfig.VERSION_NAME)
+        else "VortX ${BuildConfig.VERSION_NAME}", onWhatsNewClick)
+    if (BuildConfig.DEBUG && onOpenGallery != null) {
+        row(SettingsSlot.GALLERY, VortXIcons.checkmarkCircle, stringResource(R.string.settings_order_gallery), "Debug", onOpenGallery)
+    }
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -733,105 +874,16 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
     ) {
         // The passive "update available" banner (sideloaded Android has no store channel). Renders nothing
-        // when up to date or when the user dismissed this build; tapping it opens the install channel.
+        // when up to date or when the user dismissed this build. Tap to review the release notes.
         UpdateAvailableBanner()
-        // Profiles first: it answers "who is watching" and is the entry to the "Who's watching?" switcher that
-        // makes the whole multi-profile subsystem reachable.
-        SettingRow(VortXIcons.profiles, "Profiles", profilesValue, onClick = onProfilesClick)
-        onOpenProfilePickerTools?.let {
-            SettingRow(VortXIcons.profiles, "Profile picker tools", "Check a retained backup restore", onClick = it)
+        SettingsOrderControls(arrangement, menu) { label, detail, focus, open ->
+            SettingRow(VortXIcons.listBullet, label, detail, open, Modifier.focusRequester(focus), stacked = true)
         }
-        SettingRow(
-            VortXIcons.settings,
-            "Appearance",
-            "Theme, text size",
-            onClick = onAppearanceScreenClick,
-        )
-        // Poster Style (poster-artwork lane): card width / corner-radius presets + landscape + hide-labels,
-        // on Apple's exact `stremiox.catalog.*` keys, with a live preview.
-        SettingRow(
-            VortXIcons.settings,
-            "Poster Style",
-            "Card size, corners, layout",
-            onClick = onPosterStyleClick,
-        )
-        // Home & Discover content settings (SET-3): editorial rows, collections hub, spoiler-safe, etc.
-        SettingRow(
-            VortXIcons.home,
-            "Home & Discover",
-            "Rows, collections, spoilers",
-            onClick = onHomeDiscoverClick,
-        )
-        // New-episode alerts (F5, Apple's `stremiox.notifyNewEpisodes`). An inline toggle rather than a
-        // sub-screen: it is a single on/off with nothing to configure. Owns the POST_NOTIFICATIONS request.
-        NewEpisodeAlertsRow()
-        SettingRow(
-            VortXIcons.listBullet,
-            "Tab bar",
-            "Choose visible tabs",
-            onClick = onTabBarScreenClick,
-        )
-        // VortX Account above the Stremio row: the VortX account is the primary login (sign in /
-        // create / recover + cross-device sync); Stremio below is the optional engine import.
-        if (vortxAccountValue != null) {
-            SettingRow(VortXIcons.account, "VortX Account", vortxAccountValue, onClick = onVortxAccountClick)
-        }
-        SettingRow(VortXIcons.account, "Stremio", accountValue, onClick = onAccountClick)
-        SettingRow(VortXIcons.addon, "Add-ons", "Manage", onClick = onAddonsClick)
-        // Metadata keys (SET-2): between Add-ons and Debrid, per the Apple placement.
-        SettingRow(VortXIcons.lock, "Metadata keys", "TMDB, MDBList, fanart", onClick = onMetadataKeysClick)
-        SettingRow(VortXIcons.link, "Integrations", "Trakt, SIMKL", onClick = onIntegrationsClick)
-        SettingRow(VortXIcons.mediaServer, "Media servers", "Plex, Jellyfin, Emby", onClick = onMediaServersClick)
-        // Live TV (IPTV): add an M3U playlist or Xtream login; the converter output installs as a normal
-        // add-on so channels flow through the existing catalog pipeline (com.vortx.android.iptv).
-        SettingRow(VortXIcons.playRectangle, "Live TV", "IPTV", onClick = onLiveTvClick)
-        SettingRow(VortXIcons.audioOutput, "Playback", playbackValue, onClick = onPlaybackClick)
-        SettingRow(VortXIcons.sources, "Sources", sourcesValue, onClick = onSourcesClick)
-        onUsenetServersClick?.let { SettingRow(VortXIcons.mediaServer, "Usenet servers", "Priority and fallback", onClick = it) }
-        onNzbIndexersClick?.let { SettingRow(VortXIcons.search, "NZB indexers", "NZBGeek and Newznab", onClick = it) }
-        SettingRow(
-            VortXIcons.lock,
-            "Debrid services",
-            "API keys",
-            onClick = onDebridKeysScreenClick,
-            modifier = Modifier.focusRequester(debridServicesFocusRequester),
-        )
-        // The Downloads summary reads the live index, so the row can never disagree with the screen it opens
-        // (the same rule the Playback row above follows). "None" rather than a byte count when empty: "0 B" reads
-        // like a broken measurement, not like an empty list.
-        // Shown now that DownloadManager.CREATE_PATH_WIRED is true: the detail-screen source-row "Download for
-        // offline" action calls DownloadManager.download(), so a tester can actually fill this screen. The gate
-        // is kept as a guard so the row and its create-path flip together in one place if it is ever revisited.
-        if (DownloadManager.CREATE_PATH_WIRED) {
-            SettingRow(VortXIcons.download, "Downloads", downloadsValue, onClick = onDownloadsClick)
-        }
-        // A fixed descriptor of what the screen holds, NOT a live summary like the three rows above it. A
-        // title count would have to come from an engine library read on every recomposition of Settings, and
-        // the two things a viewer might do here (export, import) are the honest summary anyway. Same rule as
-        // the Add-ons and Media servers rows.
-        SettingRow(VortXIcons.library, "Library", "Watch history, export and import", onClick = onLibraryClick)
-        onImportedCollectionsClick?.let {
-            SettingRow(VortXIcons.library, stringResource(R.string.xperience_title),
-                stringResource(R.string.xperience_settings_detail), onClick = it)
-        }
-        // Backup: a device-wide settings backup to a file (profiles included), distinct from the Library
-        // export above (which carries saved titles only). Neither routes through account sync.
-        SettingRow(VortXIcons.download, "Backup", "Settings to a file", onClick = onBackupClick)
-        // Watch Stats: a read-only "year in review" over the ACTIVE profile's existing watch history
-        // (com.vortx.android.stats). It reads the engine buckets (owner) or the private overlay (shared
-        // profile) per the history boundary and never writes any watched state.
-        SettingRow(VortXIcons.checkmarkCircle, "Watch Stats", "Your year in review", onClick = onWatchStatsClick)
-        onDiagnosticsClick?.let {
-            SettingRow(VortXIcons.download, "Diagnostics", if (DiagnosticsLog.probeEnabled) "Logging on" else "Logging off", onClick = it)
-        }
-        SettingRow(
-            VortXIcons.checkmarkCircle,
-            "What's New",
-            "Version ${BuildConfig.VERSION_NAME}",
-            onClick = onWhatsNewClick,
-        )
-        if (BuildConfig.DEBUG && onOpenGallery != null) {
-            SettingRow(VortXIcons.checkmarkCircle, "Design gallery", "Debug", onClick = onOpenGallery)
+        val viewer = LocalViewerLayout.current
+        val simple = viewer?.value?.simple == true
+        val showAll = if (simple) viewer.expanded else arrangement.showAll
+        menu.visible(arrangement.layout, showAll, simple = simple).forEach { section ->
+            key(section.slot) { section.body(section.title) }
         }
     }
 }
@@ -843,11 +895,13 @@ private fun SettingRow(
     value: String,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    stacked: Boolean = false,
 ) {
     val colors = VortXTheme.colors
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             // Settings is the compact touch control surface: a direct, high-contrast card edge makes
             // entries easy to scan without turning the page into a stack of floating shadows.
@@ -860,8 +914,15 @@ private fun SettingRow(
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
     ) {
         Icon(icon, contentDescription = null, tint = colors.accent)
-        Text(title, style = VortXTheme.type.cardTitle, modifier = Modifier.fillMaxWidth(0.6f))
-        Text(value, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+        if (stacked) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = VortXTheme.type.cardTitle)
+                Text(value, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+            }
+        } else {
+            Text(title, style = VortXTheme.type.cardTitle, modifier = Modifier.fillMaxWidth(0.6f))
+            Text(value, style = VortXTheme.type.label.copy(color = colors.textSecondary))
+        }
     }
 }
 
@@ -878,6 +939,15 @@ private fun ChipScrollRow(content: @Composable RowScope.() -> Unit) {
     )
 }
 
+@Composable
+private fun LibraryTimeCard(plan: LibraryTimePlan?, item: MetaItem, content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit) {
+    if (plan == null) Box(content = content) else Column {
+        Box(content = content)
+        Text(finishLabel(plan.times[item.type to item.id]), style = VortXTheme.type.label,
+            color = VortXTheme.colors.textSecondary)
+    }
+}
+
 /// The dense poster grid shared by Discover/Library/Search (DESIGN-SYSTEM.md §4: "dense poster grid
 /// (auto-fill minmax)"). [onRemove] non-null adds the Library "x" remove control per poster (§4
 /// "Library": "poster grid with the remove (x) control"); [footer] renders a full-width trailing row
@@ -889,10 +959,8 @@ internal fun PosterGrid(
     modifier: Modifier = Modifier,
     emptyHint: String,
     sectioned: Boolean = false,
-    onRemove: ((String) -> Unit)? = null,
-    // Attach the long-press catalog quick-action menu (Add to Library / Mark Watched / Unwatched)
-    // to each card and honor the item's watched flag. On for Discover/Search result cards, off for the
-    // Library grid (which uses its own remove ("x") badge instead).
+    onRemove: ((MetaItem, com.vortx.android.integrations.TrackerLibraryChoice?) -> Unit)? = null,
+    // Library and read-only grids offer only the trailer action. Catalogue grids also offer edits.
     showMenu: Boolean = false,
     // Hoisted so the shell's active-tab re-tap can scroll this grid to the top; null = the grid owns its
     // own scroll state (Library, the offline preview).
@@ -901,7 +969,14 @@ internal fun PosterGrid(
     header: (@Composable () -> Unit)? = null,
     /** Search keeps wide artwork, facts and synopsis together instead of reusing a catalog tile. */
     cinemaSearch: Boolean = false,
+    homeCatalog: Catalog? = null,
+    rowLandscape: Boolean? = null,
+    finishPlan: LibraryTimePlan? = null,
+    onContinueDetails: ((MetaItem) -> Unit)? = null,
+    onRemoveFromContinueWatching: ((MetaItem) -> Unit)? = null,
 ) {
+    val watch = LocalHomeWatch.current
+    val edits = LocalHomeRecommendations.current?.takeIf { homeCatalog?.isRecommendationRow() == true }
     if (items.isEmpty() && header == null && footer == null) {
         EmptyState(emptyHint, modifier)
         return
@@ -919,7 +994,7 @@ internal fun PosterGrid(
     // Always remember a fallback state (unconditional Composable call); use the hoisted one when supplied.
     val ownGridState = rememberLazyGridState()
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(minSize = if (cinemaSearch) 280.dp else 112.dp),
+        columns = GridCells.Adaptive(minSize = if (cinemaSearch || onContinueDetails != null) 280.dp else 112.dp),
         state = gridState ?: ownGridState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(VortXTheme.spacing.edge),
@@ -927,7 +1002,7 @@ internal fun PosterGrid(
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
     ) {
         if (header != null) item(span = { GridItemSpan(maxLineSpan) }) { header() }
-        if (items.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { EmptyState(emptyHint) }
+        if (items.isEmpty() && homeCatalog?.hasNextPage != true) item(span = { GridItemSpan(maxLineSpan) }) { EmptyState(emptyHint) }
         sections.forEach { section ->
             section.kind?.let { kind ->
                 item(key = searchResultSectionHeaderKey(kind), span = { GridItemSpan(maxLineSpan) }) {
@@ -939,27 +1014,46 @@ internal fun PosterGrid(
                 }
             }
             items(section.items, key = ::searchResultItemKey) { item ->
-                Box {
-                    PosterCard(
-                        title = item.name,
-                        subtitle = cinemaCardFacts(item),
-                        onClick = { onItem(item) },
-                        progress = item.progress,
-                        watched = item.watched,
-                        menuItem = if (showMenu) item else null,
-                        cinema = true,
-                        landscape = true.takeIf { cinemaSearch },
-                        showLabels = true.takeIf { cinemaSearch },
-                        description = item.description.takeIf { cinemaSearch },
-                        art = {
-                            if (item.serverTitleOnly) com.vortx.android.ui.components.DefaultPosterArt(item.name)
-                            else if (cinemaSearch) CinemaLandscapeArt(item)
-                            else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
-                        },
-                    )
+                LibraryTimeCard(finishPlan, item) {
+                    RecommendationPoster(item, edits) {
+                        val card = if (onContinueDetails != null) continueCard(item, tv = false) else null
+                        PosterCard(
+                            title = item.name,
+                            subtitle = item.continueWatchingUnavailableMessage ?: cinemaCardFacts(item),
+                            modifier = if (card != null) Modifier.semantics { contentDescription = card.accessibleName } else Modifier,
+                            onClick = { if (watch.canOpen(homeCatalog) && edits?.current() != false) onItem(item) },
+                            moviePlayItem = item.takeIf { card == null && (onRemove != null || homeCatalog != null) },
+                            progress = item.progress,
+                            watched = item.watched || homeCatalog != null && watch?.board?.dimmed(homeCatalog, item) == true,
+                            menuItem = item,
+                            menu = when {
+                                !showMenu -> PosterCardMenu.TRAILER_ONLY
+                                onContinueDetails != null -> PosterCardMenu.CONTINUE_WATCHING
+                                else -> PosterCardMenu.CATALOG
+                            },
+                            onDetails = onContinueDetails?.let { open -> { open(item) } },
+                            onRemoveFromContinueWatching = onRemoveFromContinueWatching?.let { remove -> { remove(item) } },
+                            cinema = true,
+                            landscape = if (cinemaSearch || card != null) true else rowLandscape,
+                            showLabels = card?.options?.labels ?: true.takeIf { cinemaSearch },
+                            description = card?.notes ?: item.description.takeIf { cinemaSearch },
+                            art = {
+                                if (homeCatalog?.id == HOME_RECENT_ID) HomeHistoryArt(item)
+                                else if (item.serverTitleOnly) com.vortx.android.ui.components.DefaultPosterArt(item.name)
+                                else if (card != null) ContinueShelfArt(item, card) { CinemaLandscapeArt(item, showStatus = false) }
+                                else if (cinemaSearch) CinemaLandscapeArt(item)
+                                else if (rowLandscape == true) CinemaLandscapeArt(item, showStatus = false)
+                                else PosterArt(item.poster, item.name, id = item.id, type = item.type.id, fallbackIMDb = item.imdbRating)
+                            },
+                        )
+                    }
                     if (onRemove != null) {
+                        var removing by remember(item) { mutableStateOf(false) }
+                        if (removing) com.vortx.android.ui.components.TrackerLibraryRemoval(item, { removing = false }) {
+                            onRemove(item, it)
+                        }
                         RemoveBadge(
-                            onClick = { onRemove(item.id) },
+                            onClick = { removing = true },
                             modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
                         )
                     }

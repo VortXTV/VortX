@@ -1,8 +1,7 @@
 package com.vortx.android.ui
 
 import com.vortx.android.ui.prefs.TabSlot
-
-internal const val CINEMA_TOP_NAVIGATION_MIN_WIDTH_DP = 760f
+import com.vortx.android.ui.settings.ViewerLayout
 
 /** Existing installs save names rather than ordinals; adding a destination cannot renumber them. */
 internal fun cinemaStoredTabSlot(savedName: String?): TabSlot =
@@ -23,8 +22,10 @@ internal data class CinemaWindowNavigation(
 internal fun cinemaWindowNavigation(
     availableWidthDp: Float,
     visible: List<TabSlot>,
+    viewer: ViewerLayout = ViewerLayout(),
+    fontScale: Float = 1f,
 ): CinemaWindowNavigation {
-    if (availableWidthDp.isFinite() && availableWidthDp >= CINEMA_TOP_NAVIGATION_MIN_WIDTH_DP) {
+    if (viewer.useTopBar(availableWidthDp, fontScale)) {
         return CinemaWindowNavigation(topNavigation = true, primary = visible, overflow = emptyList())
     }
     if (visible.size <= 5) {

@@ -102,5 +102,14 @@ struct PlaybackMutationTarget: Equatable {
         precondition(!row()!.issue(.reset, player: player, viewer: viewer, core: core, revision: 1))
         precondition(player.writes == [0.7, 0.6, 0])
         print("PASS audio delay ownership, readback, earlier, later and reset")
+        let firstFrame = row()!
+        precondition(firstFrame.requestedSeconds(.earlier) == -0.1 && firstFrame.requestedSeconds(.reset) == 0)
+        precondition(!firstFrame.restore(-0.4, player: player, viewer: viewer, core: core, revision: 1, current: { false }))
+        precondition(!firstFrame.restore(.nan, player: player, viewer: viewer, core: core, revision: 1, current: { true }))
+        precondition(!firstFrame.restore(-0.4, player: player, viewer: viewer, core: core, revision: 2, current: { true }))
+        precondition(firstFrame.restore(-0.4, player: player, viewer: viewer, core: core, revision: 1, current: { true }))
+        precondition(!firstFrame.restore(0.5, player: player, viewer: viewer, core: core, revision: 1, current: { true }))
+        precondition(player.writes == [0.7, 0.6, 0, -0.4])
+        print("PASS live sync recall checks session, finite offset, revision and current readback")
     }
 }

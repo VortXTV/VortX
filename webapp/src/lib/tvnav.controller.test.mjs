@@ -186,3 +186,176 @@ test("on a TV, back from Home leaves for the launcher like the remote", async ()
   assert.deepEqual(exits, ["platformBack"]);
   delete globalThis.window.webOS;
 });
+
+test("Home Back dismisses the open layout and folder before leaving, and the D-pad can reach paste", () => {
+  reset();
+  const main = document.getElementById("main");
+  main.innerHTML = '<button id="edit-catalogs" aria-expanded="true">Home layout</button><textarea id="paste"></textarea><button id="home-folder-0" data-home-folder aria-expanded="true">Movies</button>';
+  const editor = document.getElementById("edit-catalogs"), folder = document.getElementById("home-folder-0");
+  const closed = [];
+  for (const button of [editor, folder]) button.addEventListener("click", () => {
+    closed.push(button.id);
+    button.setAttribute("aria-expanded", "false");
+  });
+  document.getElementById("paste").getBoundingClientRect = () => ({ left: 0, top: 40, right: 100, bottom: 80, width: 100, height: 40 });
+  editor.focus();
+  browser.controllerNavigate("moveDown");
+  assert.equal(focused(), "paste");
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(closed, ["edit-catalogs", "home-folder-0"]);
+});
+
+
+test("Home Back closes a genre chooser before leaving the layout editor", () => {
+  reset();
+  document.getElementById("main").innerHTML = '<button id="edit-catalogs" aria-expanded="true">Done editing</button>' +
+    '<div id="catalog-dashboard"><button data-genre-cancel>Cancel</button></div>';
+  const editor = document.getElementById("edit-catalogs");
+  const cancel = document.getElementById("catalog-dashboard").querySelector("[data-genre-cancel]");
+  const closed = [];
+  cancel.addEventListener("click", () => { closed.push("chooser"); cancel.remove(); });
+  editor.addEventListener("click", () => { closed.push("editor"); editor.setAttribute("aria-expanded", "false"); });
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(closed, ["chooser"]);
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(closed, ["chooser", "editor"]);
+});
+
+test("controller Back cancels badge edits and then closes preferences before leaving Settings", () => {
+  reset({ route: "settings" });
+  const main = document.getElementById("main");
+  main.innerHTML = '<div data-badge-editor><button data-badge-op="cancel">Cancel</button><button data-badge-op="done">Done</button></div>';
+  const cancel = main.querySelector('[data-badge-op="cancel"]'), done = main.querySelector('[data-badge-op="done"]');
+  cancel.addEventListener("click", () => { cancel.hidden = true; });
+  done.addEventListener("click", () => { main.querySelector("[data-badge-editor]").hidden = true; });
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.ok(cancel.hidden);
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.ok(main.querySelector("[data-badge-editor]").hidden);
+  assert.deepEqual(state.calls, []);
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(state.calls, ["navigate:home"]);
+});
+
+test("a TV search clears before leaving Detail and a held OK cannot open the newly focused episode", async () => {
+  const { keydown } = await import("./fixtures/fakeDom.mjs");
+  reset({ route: "detail" });
+  const detail = document.getElementById("detail-host");
+  detail.classList.add("active");
+  detail.innerHTML = '<div class="episodes-section"><input class="episode-query" type="text"><button class="episode-clear">Clear</button><button class="episode" data-action="open-episode">S1E9</button></div>';
+  const field = detail.querySelector("input"), clear = detail.querySelector(".episode-clear");
+  const row = detail.querySelector(".episode");
+  row.addEventListener("click", () => state.calls.push("play"));
+  clear.addEventListener("click", () => { clear.hidden = true; field.value = ""; field.focus(); });
+  globalThis.window.webOS = {};
+  try {
+    const tv = await import("./tvnav.ts?tv=1");
+    tv.initTvPlatform();
+    field.value = "9";
+    field.focus();
+    const composing = keydown("ArrowDown", { isComposing: true });
+    field.dispatchEvent(composing);
+    assert.equal(composing.defaultPrevented, false);
+    assert.equal(document.activeElement, field);
+    row.focus();
+    row.dispatchEvent(keydown("Enter", { repeat: true }));
+    assert.deepEqual(state.calls, []);
+    row.dispatchEvent(keydown("Unidentified", { keyCode: 461 }));
+    assert.equal(document.activeElement, field);
+    assert.equal(field.value, "");
+    field.dispatchEvent(keydown("Unidentified", { keyCode: 461, repeat: true }));
+    assert.deepEqual(state.calls, []);
+    field.dispatchEvent(keydown("Unidentified", { keyCode: 10009 }));
+    assert.deepEqual(state.calls, ["navigate:home"]);
+  } finally { delete globalThis.window.webOS; }
+});
+
+test("controller Back closes the season chart before clearing episode search or leaving Detail", () => {
+  reset({ route: "detail" });
+  const detail = document.getElementById("detail-host");
+  detail.classList.add("active");
+  detail.innerHTML = '<button data-action="season-chart" aria-expanded="true">Episodes</button><button class="episode-clear">Clear</button>';
+  const actions = [];
+  detail.addEventListener("click", event => actions.push(event.target.textContent));
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(actions, ["Episodes"]);
+  assert.deepEqual(state.calls, []);
+});
+
+test("controller Back above the season chart dismisses the trailer first", () => {
+  reset({ route: "detail" });
+  const detail = document.getElementById("detail-host");
+  detail.classList.add("active");
+  detail.innerHTML = '<button data-action="season-chart" aria-expanded="true">Episodes</button>' +
+    '<div class="trailer-overlay"><button data-action="close-trailer">Close</button></div>';
+  const actions = [];
+  detail.addEventListener("click", event => actions.push(event.target.textContent));
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(actions, ["Close"]);
+  assert.deepEqual(state.calls, []);
+});
+
+test("Back dismisses the playback review before leaving Settings", () => {
+  reset({ route: "settings" });
+  const main = document.getElementById("main");
+  main.innerHTML = '<div id="playback-check"><button data-check-close>Done</button></div>';
+  const review = main.querySelector("#playback-check");
+  review.querySelector("button").addEventListener("click", () => { review.hidden = true; });
+  assert.ok(browser.controllerNavigate("back"));
+  assert.ok(review.hidden);
+  assert.equal(state.route, "settings");
+  assert.ok(browser.controllerNavigate("back"));
+  assert.equal(state.route, "home");
+});
+
+test("controller Back clears episode search, closes label editing and cancels a pending settings reset", () => {
+  reset({ route: "detail" });
+  const detail = dom.document.getElementById("detail-host");
+  detail.classList.add("active");
+  detail.innerHTML = '<button data-action="episode-options" aria-expanded="true">Done labelling</button>' +
+    '<button class="episode-clear">Clear</button>';
+  const clicks = [];
+  detail.addEventListener("click", event => { clicks.push(event.target.textContent); event.target.remove(); });
+  browser.controllerNavigate("back");
+  browser.controllerNavigate("back");
+  assert.deepEqual(clicks, ["Clear", "Done labelling"]);
+  assert.deepEqual(state.calls, []);
+  reset({ route: "settings" });
+  const main = dom.document.getElementById("main");
+  main.innerHTML = '<div data-episode-reset><button data-action="cancel-episode-reset">Cancel</button></div>';
+  main.addEventListener("click", event => clicks.push(event.target.textContent));
+  browser.controllerNavigate("back");
+  assert.equal(clicks.at(-1), "Cancel");
+  assert.deepEqual(state.calls, []);
+});
+
+test("controller Back retreats from the shortcut choice before leaving Settings", () => {
+  reset({ route: "settings" });
+  const main = document.getElementById("main");
+  main.innerHTML = '<div id="playback-shortcuts"><button data-shortcut-op="back">Back</button></div>';
+  const panel = document.getElementById("playback-shortcuts");
+  const button = panel.querySelector("button");
+  button.addEventListener("click", () => { panel.hidden = true; });
+  button.focus();
+  browser.controllerNavigate("back");
+  assert.equal(panel.hidden, true);
+  assert.equal(state.route, "settings");
+  browser.controllerNavigate("back");
+  assert.equal(state.route, "home");
+});
+
+test("expanded featured trailer keeps controller focus inside its controls and owns Back", () => {
+  reset();
+  const layer = document.getElementById("main").appendChild(document.createElement("div"));
+  layer.id = "featured-expanded";
+  layer.innerHTML = '<button id="close-preview" data-trailer-back>Back</button><button id="pause-preview">Pause</button>';
+  let closed = 0;
+  layer.querySelector("[data-trailer-back]").addEventListener("click", () => { closed++; });
+  document.getElementById("p2").focus();
+  assert.equal(browser.controllerNavigate("select"), true);
+  assert.equal(focused(), "close-preview");
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.equal(closed, 1);
+  assert.deepEqual(state.calls, []);
+});

@@ -403,7 +403,8 @@ final class VortxResourceBridge: @unchecked Sendable {
 
     func load(ownerID: String, request: VortxResourceRequest, addons: [VortxResourceAddon],
               budgetMs: UInt64 = 5000, maxResponseBytes: UInt64 = 8_388_608,
-              maxTotalResponseBytes: UInt64 = 33_554_432) async throws -> VortxResourceSnapshot {
+              maxTotalResponseBytes: UInt64 = 33_554_432,
+              permitted: @escaping @Sendable () -> Bool = { true }) async throws -> VortxResourceSnapshot {
         guard !ownerID.isEmpty, Set(addons.map(\.id)).count == addons.count,
               addons.allSatisfy({ !$0.id.isEmpty }), request.extra.allSatisfy({ $0.count == 2 }),
               (1...60_000).contains(budgetMs), (1...33_554_432).contains(maxResponseBytes),
@@ -432,6 +433,7 @@ final class VortxResourceBridge: @unchecked Sendable {
             return try await withCheckedThrowingContinuation { continuation in
                 workers.async { [self] in
                     do {
+                        guard permitted(), lock.withLock({ current == lease }) else { throw VortxNativeError.superseded }
                         let output = try transport.load(json, cancellation: token)
                         let data = Data(output.utf8)
                         let result = try JSONDecoder().decode(WireResult.self, from: data)

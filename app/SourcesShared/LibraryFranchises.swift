@@ -77,6 +77,8 @@ struct LibraryFranchise: Equatable, Sendable {
         return Self(imdb: imdb, movie: id, collection: collection, name: name, siblings: siblings)
     }
 
+    func contains(movie id: Int) -> Bool { id == movie || siblings.contains(id) }
+
     func identifies(_ id: String) -> Bool {
         id == imdb || id == "tmdb:\(movie)" || id == "tmdb:movie:\(movie)"
     }

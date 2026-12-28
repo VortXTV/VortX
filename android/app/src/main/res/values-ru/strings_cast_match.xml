@@ -1,0 +1,14 @@
+<resources>
+    <string name="cast_match_title">Ещё с этими актёрами</string>
+    <string name="cast_match_no_cast">Нет подтверждённых сведений об актёрском составе.</string>
+    <string name="cast_match_no_titles">Откройте другой фильм или сериал с этими актёрами, чтобы увидеть совпадения.</string>
+    <string name="cast_match_choose">Из открытых за этот сеанс. Выберите одного или двух актёров, чтобы сузить список.</string>
+    <string name="cast_match_session">Из открытых за этот сеанс.</string>
+    <string name="cast_match_all">Все актёры</string>
+    <string name="cast_match_no_pair">Пока нет общих работ этой пары. Выберите другого актёра.</string>
+    <string name="cast_match_open">Открыть описание</string>
+    <string name="cast_match_film">Фильм</string>
+    <string name="cast_match_series">Сериал</string>
+    <string name="cast_match_with">В обеих работах играют %1$s</string>
+    <string name="cast_match_genres">Общие жанры · %1$s</string>
+</resources>

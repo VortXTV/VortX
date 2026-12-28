@@ -1,6 +1,7 @@
 package com.vortx.android.engine
 
 import kotlinx.coroutines.suspendCancellableCoroutine
+import okio.utf8Size
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -54,6 +55,10 @@ internal data class VortxResourceGroup(
     val addonId: String, val status: String, val contentJson: String?, val errorCode: String?,
     val httpStatus: Int? = null,
 ) {
+    // Share the immutable reply's size between body and batch checks. A copied group
+    // gets its own count, and embedded resources that skip both checks pay no scan.
+    val contentBytes: Long? by lazy { contentJson?.utf8Size() }
+
     /** Exact protocol objects; includes every source/subtitle option and unknown provider extension. */
     fun items(resource: VortxResourceRequest.Resource): List<JSONObject> {
         if (status != "ready") return emptyList()
@@ -258,7 +263,7 @@ internal class VortxResourceBridge(
             .put("budgetMs", budgetMs).put("maxResponseBytes", maxResponseBytes)
         val marked = candidate?.let {
             envelope.put("streamRows", JSONObject().put("version", 1).put("nonce", it))
-            envelope.toString().takeIf { text -> text.toByteArray().size <= 2 * 1024 * 1024 }
+            envelope.toString().takeIf { text -> text.utf8Size() <= 2 * 1024 * 1024 }
         }
         val nonce = candidate?.takeIf { marked != null }
         val wire = marked ?: run {
@@ -304,7 +309,7 @@ internal class VortxResourceBridge(
                                 array.getJSONObject(index).getJSONObject("content").resourceItems(capturedRequest.resource)
                             } else emptyList()
                             if (sizes != null) sizes[index] = items.size
-                            if (group.status == "ready") require(requireNotNull(group.contentJson).toByteArray(Charsets.UTF_8).size <= maxResponseBytes) {
+                            if (group.status == "ready") require(requireNotNull(group.contentBytes) <= maxResponseBytes) {
                                 "Resource response exceeded body limit"
                             }
                             if (capturedRequest.resource == VortxResourceRequest.Resource.META) require(items.all {

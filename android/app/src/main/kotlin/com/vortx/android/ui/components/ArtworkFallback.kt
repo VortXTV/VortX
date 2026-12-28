@@ -1,21 +1,61 @@
 package com.vortx.android.ui.components
 
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImage
 import coil3.compose.LocalPlatformContext
+import coil3.compose.rememberConstraintsSizeResolver
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import coil3.request.maxBitmapSize
+import coil3.size.Dimension
+import coil3.size.Size
+import coil3.size.SizeResolver
+import com.vortx.android.ui.prefs.LocalVisualEffects
+import com.vortx.android.ui.prefs.artworkDecodeSize
+import kotlinx.coroutines.flow.first
+
+private val LocalBrowseMovement = compositionLocalOf<(() -> Boolean)?> { null }
+
+/** A nested rail may be moving in either axis. Read scroll state only when a new image needs a size. */
+@Composable
+internal fun BrowseMotion(state: ScrollableState, content: @Composable () -> Unit) {
+    val outer = LocalBrowseMovement.current
+    val moving = remember(state, outer) { { state.isScrollInProgress || outer?.invoke() == true } }
+    CompositionLocalProvider(LocalBrowseMovement provides moving, content = content)
+}
+
+internal class BrowsingArtworkSize(
+    private val measured: SizeResolver,
+    private val limit: Int,
+    private val moving: (() -> Boolean)?,
+) : SizeResolver {
+    override suspend fun size(): Size {
+        // The requested cell can change dimensions while entering a rail. Sample it only at rest.
+        if (moving != null) snapshotFlow { moving() }.first { !it }
+        val bounds = measured.size()
+        val edge = artworkDecodeSize(
+            (bounds.width as? Dimension.Pixels)?.px ?: 0,
+            (bounds.height as? Dimension.Pixels)?.px ?: 0,
+            limit,
+        )
+        return Size(edge, edge)
+    }
+}
 
 internal fun artworkCandidates(urls: List<String?>): List<String> =
     urls.mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }.distinct()
@@ -50,21 +90,30 @@ internal fun FallbackArtwork(
             placeholder()
             candidates.getOrNull(requestIndex)?.let { url ->
                 val context = LocalPlatformContext.current
-                val model = if (maxDecodePx != null || crossfade != null) {
-                    ImageRequest.Builder(context).data(url).apply {
-                        maxDecodePx?.let {
-                            size(it).scale(decodeScale).precision(coil3.size.Precision.INEXACT)
+                // A fixed startup or picker request must match the dimensions already preloaded.
+                val effects = if (maxDecodePx == null) LocalVisualEffects.current else null
+                val limit = effects?.artworkLimitPx
+                val moving = if (effects?.lightweight == true) LocalBrowseMovement.current else null
+                val measured = if (limit != null) rememberConstraintsSizeResolver() else null
+                val fade = if (effects?.lightweight == true) false else crossfade
+                val model = remember(context, url, measured, limit, moving, maxDecodePx, decodeScale, fade) {
+                    if (limit == null && maxDecodePx == null && fade == null) url
+                    else ImageRequest.Builder(context).data(url).apply {
+                        if (limit != null && measured != null) {
+                            size(BrowsingArtworkSize(measured, limit, moving))
+                            scale(coil3.size.Scale.FIT).precision(coil3.size.Precision.EXACT)
+                            maxBitmapSize(Size(limit, limit))
+                        } else if (maxDecodePx != null) {
+                            size(maxDecodePx).scale(decodeScale).precision(coil3.size.Precision.INEXACT)
                         }
-                        crossfade?.let { requested -> crossfade(requested) }
+                        fade?.let { requested -> crossfade(requested) }
                     }.build()
-                } else {
-                    url
                 }
                 AsyncImage(
                     model = model,
                     contentDescription = contentDescription,
                     contentScale = contentScale,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().then(measured ?: Modifier),
                     onSuccess = { if (index == requestIndex) onLoaded?.invoke() },
                     onError = { index = nextArtworkCandidate(index, requestIndex, candidates.size) },
                 )

@@ -54,6 +54,18 @@ internal object ProviderWatchlistReceipt {
         }
     }
 
+    /** Keep a manual status change separate from the durable plan-to-watch operation. */
+    fun confirmsDrop(body: String, status: Int, response: String): Boolean {
+        if (status != Operation.SIMKL_ADD.successStatus || body.length !in 1..MAX_REQUEST_BYTES ||
+            response.length !in 1..MAX_RESPONSE_BYTES) return false
+        return try {
+            val item = parseSubmittedItem(Operation.SIMKL_ADD,
+                NativeProfileOverlayWitness.parseDocument(body.toByteArray()), "dropped")
+            item.bucket == "shows" && simkl(item, NativeProfileOverlayWitness.parseDocument(response.toByteArray()),
+                "dropped") == Outcome.STATUS_CONFIRMED
+        } catch (_: Exception) { false }
+    }
+
     private data class SubmittedItem(val bucket: String, val idKey: String, val id: String) {
         val type: String get() = if (bucket == "movies") "movie" else "show"
 
@@ -61,14 +73,14 @@ internal object ProviderWatchlistReceipt {
             identityValue(idKey, ids.opt(idKey), allowStringTmdb) == id
     }
 
-    private fun parseSubmittedItem(operation: Operation, body: JSONObject): SubmittedItem {
+    private fun parseSubmittedItem(operation: Operation, body: JSONObject, destination: String = PLAN_TO_WATCH): SubmittedItem {
         val bucket = body.namesSet().single()
         require(bucket == "movies" || bucket == "shows")
         val rows = body.getJSONArray(bucket)
         require(rows.length() == 1)
         val item = rows.getJSONObject(0)
         if (operation == Operation.SIMKL_ADD) {
-            require(item.namesSet() == setOf("ids", "to") && item.opt("to") == PLAN_TO_WATCH)
+            require(item.namesSet() == setOf("ids", "to") && item.opt("to") == destination)
         } else {
             require(item.namesSet() == setOf("ids"))
         }
@@ -125,14 +137,14 @@ internal object ProviderWatchlistReceipt {
         return matched
     }
 
-    private fun simkl(request: SubmittedItem, response: JSONObject): Outcome {
+    private fun simkl(request: SubmittedItem, response: JSONObject, destination: String = PLAN_TO_WATCH): Outcome {
         require(response.namesSet() == setOf("added", "not_found"))
         val added = soleItem(response.getJSONObject("added"), request.bucket, simklAddedBuckets)
         val missing = soleItem(response.getJSONObject("not_found"), request.bucket, simklMissingBuckets)
         require(added == null || missing == null)
         if (added != null) {
             require(added.namesSet().all { it in simklPositiveFields })
-            require(added.opt("to") == PLAN_TO_WATCH && added.opt("type") == request.type)
+            require(added.opt("to") == destination && added.opt("type") == request.type)
             validateSimklMetadata(added, request.bucket)
             val ids = added.getJSONObject("ids")
             validateSimklIds(ids, request.bucket)
@@ -141,7 +153,7 @@ internal object ProviderWatchlistReceipt {
         }
         if (missing == null) return Outcome.UNVERIFIED
         require(missing.namesSet() == setOf("ids", "to") || missing.namesSet() == setOf("ids", "to", "type"))
-        require(missing.opt("to") == PLAN_TO_WATCH && (!missing.has("type") || missing.opt("type") == request.type))
+        require(missing.opt("to") == destination && (!missing.has("type") || missing.opt("type") == request.type))
         val ids = missing.getJSONObject("ids")
         require(ids.namesSet() == setOf(request.idKey) && request.matches(ids, allowStringTmdb = false))
         return Outcome.ITEM_REPORTED_NOT_FOUND

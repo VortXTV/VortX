@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="health_title">Состояние сервисов</string>
+    <string name="health_hint">Последние проверки дополнений и ответы трекеров и дебрид-сервисов на этом устройстве.</string>
+    <string name="health_back">Назад</string>
+    <string name="health_about">Последние 15 минут в этом профиле. Здесь видна только активность на этом устройстве. Экран не отправляет запросов. Ответ сервиса не гарантирует воспроизведение.</string>
+    <string name="health_offline">Подключение к интернету не подтверждено. Здесь показаны предыдущие результаты.</string>
+    <string name="health_addons">Установленные дополнения</string>
+    <string name="health_trackers">Трекеры и списки</string>
+    <string name="health_debrid">Дебрид-сервисы</string>
+    <string name="health_unknown">Неизвестно · ещё нет данных</string>
+    <string name="health_stale">История устарела</string>
+    <string name="health_unsupported">В этой сборке не поддерживается</string>
+    <string name="health_reachable">Получен ответ</string>
+    <string name="health_redirect">Перенаправление</string>
+    <string name="health_auth">Требуется авторизация</string>
+    <string name="health_blocked">Доступ заблокирован</string>
+    <string name="health_signed_out">Вход не выполнен</string>
+    <string name="health_expired">Срок действия токена доступа истёк</string>
+    <string name="health_limited">Слишком много запросов</string>
+    <string name="health_quota">Дневной лимит исчерпан</string>
+    <string name="health_timeout">Время ожидания истекло</string>
+    <string name="health_server">Ошибка сервера</string>
+    <string name="health_unavailable">Сервис недоступен</string>
+    <string name="health_no_response">Не удалось подключиться</string>
+    <string name="health_failed">Запрос отклонён</string>
+    <string name="health_no_addons">Нет дополнений для проверки</string>
+    <string name="health_checks_failed">Все проверки завершились неудачно</string>
+    <string name="health_partial">Часть проверок завершилась неудачно</string>
+    <string name="health_slow">Медленный ответ</string>
+    <string name="health_batch">Успешных проверок %1$d из %2$d · Медленных ответов %3$d</string>
+    <string name="health_recent">Только что</string>
+    <string name="health_minutes">%1$d мин назад</string>
+    <string name="health_latency">%1$d мс</string>
+    <string name="health_slowest">Самый медленный ответ %1$d мс</string>
+    <string name="health_clear">Очистить историю сервисов</string>
+    <string name="health_cleared">История сервисов на этом устройстве очищена.</string>
+    <string name="health_private">В памяти хранится только последний результат для каждого сервиса. Очистка не затронет учётные записи, настройки и журналы.</string>
+</resources>

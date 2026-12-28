@@ -49,6 +49,15 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         let later = try direct("Film 2160p English", "https://cdn.example/later")
         let current = StreamRanking.WorkerPreferences(source: prefs(addonOrder: true),
                                                       audioLanguages: ["en"], isKids: false)
+        let supplied = CoreStreamSourceGroup(id: "demo", addon: "Demo", streams: [lower, later])
+        let (unchanged, winner, _, _) = StreamRanking.capturedPresentation([supplied], preferences: current,
+            continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+        let manual = StreamRanking.manualBestScore(preferences: current, pin: nil, debridCachedHashes: [])
+        check(unchanged == [supplied] && winner == lower && (manual?(supplied, later) ?? 0) > (manual?(supplied, lower) ?? 0),
+              "an explicit manual Best scores the stronger file while add-on Watch keeps its first row")
+        check(StreamRanking.manualBestScore(preferences: .init(source: prefs(), audioLanguages: [], isKids: false),
+                                           pin: nil, debridCachedHashes: []) == nil,
+              "already ranked publications need no extra scoring pass")
         let index = "https://index.example/manifest.json"
         let profile = UUID()
         let access = InstalledDebridAccess(read: { _ in nil }, write: { _, _ in })

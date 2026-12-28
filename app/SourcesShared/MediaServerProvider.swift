@@ -62,6 +62,39 @@ struct ServerDownloadPermission: Decodable, Sendable {
     }
 }
 
+/// Read language tags only from the stream table for this exact edition.
+/// A malformed optional tag must not discard a playable server result.
+struct ServerEmbeddedTracks: Equatable, Sendable {
+    struct Language: Decodable {
+        let code: String?
+        init(from decoder: Decoder) {
+            let tag = try? decoder.singleValueContainer().decode(String.self)
+            if let tag, tag.utf8.count <= 16,
+               tag.wholeMatch(of: #/[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})?/#) != nil {
+                code = String(tag.prefix(while: \.isLetter)).lowercased()
+            } else { code = nil }
+        }
+    }
+    struct Index: Decodable {
+        let valid: Bool
+        init(from decoder: Decoder) {
+            let index = try? decoder.singleValueContainer().decode(Int.self)
+            valid = index.map { (0...16384).contains($0) } ?? false
+        }
+    }
+    enum Track { case audio(String), caption(String) }
+    var audio = [String]()
+    var captions = [String]()
+    init(_ tracks: [Track] = []) {
+        for track in tracks.prefix(128) {
+            switch track {
+            case .audio(let code): if !audio.contains(code) { audio.append(code) }
+            case .caption(let code): if !captions.contains(code) { captions.append(code) }
+            }
+        }
+    }
+}
+
 /// A matched media-server item with its resolved direct-play URL. The `streamURL` is the static
 /// direct-play endpoint (`?static=true`), i.e. the original file streamed without transcoding.
 struct MediaServerHit: Sendable, Equatable {
@@ -91,6 +124,7 @@ struct MediaServerHit: Sendable, Equatable {
     let durationMS: Int64?
     let externalSubtitleCount: Int
     let formatDetails: [String]
+    var embeddedTracks = ServerEmbeddedTracks()
     var editionDigest: String?
     var originalPart: String?
     var originalRevision: String?
@@ -506,9 +540,16 @@ actor JellyfinProvider: MediaServerProviding {
         let type, range, rangeType, profile: String?
         let width, height: Int?
         let external: Bool?
+        let language: ServerEmbeddedTracks.Language?
+        var embedded: ServerEmbeddedTracks.Track? {
+            guard external == false, let code = language?.code else { return nil }
+            if type == "Audio" { return .audio(code) }
+            if type == "Subtitle" { return .caption(code) }
+            return nil
+        }
         enum CodingKeys: String, CodingKey {
             case type = "Type", width = "Width", height = "Height", range = "VideoRange"
-            case rangeType = "VideoRangeType", profile = "Profile", external = "IsExternal"
+            case rangeType = "VideoRangeType", profile = "Profile", external = "IsExternal", language = "Language"
         }
     }
 
@@ -645,7 +686,8 @@ actor JellyfinProvider: MediaServerProviding {
             durationMS: source.ticks.flatMap { $0 >= 10000 ? $0 / 10000 : nil }, externalSubtitleCount: subtitles,
             formatDetails: MediaServerResolve.format(width: video?.width, height: video?.height,
                 range: video?.rangeType ?? video?.range, profile: video?.profile, bitrate: source.bitrate,
-                subtitles: subtitles, token: apiKey))
+                subtitles: subtitles, token: apiKey),
+            embeddedTracks: ServerEmbeddedTracks(source.mediaStreams?.prefix(128).compactMap(\.embedded) ?? []))
             .boundEdition(token: apiKey, user: userId, part: id, version: item.etag,
                           count: item.mediaSources?.count, ticks: source.ticks,
                           canDownload: item.canDownload?.allowed == true && source.canDownload?.allowed != false)

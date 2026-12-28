@@ -43,5 +43,5 @@ facade="$shared/VortxNativeCoreFacade.swift"
 } > "$out/Fixture.swift"
 nice -n 15 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
     "$shared/TopShelfSnapshot.swift" "$shared/TopShelfPlan.swift" "$shared/ProfileAddonPreferences.swift" \
-    "$out/Fixture.swift" -o "$out/check"
+    "$shared/HomeCatalogueLayout.swift" "$out/Fixture.swift" -o "$out/check"
 "$out/check" "$out"

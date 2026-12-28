@@ -1,9 +1,22 @@
 package com.vortx.android.engine
 
+import com.vortx.android.iptv.liveEvidence
+import com.vortx.android.iptv.liveAliases
+import com.vortx.android.iptv.guideDigest
+import com.vortx.android.home.GroupPreview
+import com.vortx.android.home.withGroupEvidence
+import com.vortx.android.iptv.LiveGuidePolicy
+import com.vortx.android.iptv.LivePublicationAccess
 import com.vortx.android.model.AddonOrder
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Catalog
+import com.vortx.android.model.creditText
+import com.vortx.android.model.creditRoles
+import com.vortx.android.model.roleLabel
+import com.vortx.android.model.ContinueSchedule
+import com.vortx.android.model.ContinueTiming
 import com.vortx.android.model.cwItemIsFinished
+import com.vortx.android.model.mergeDiscoverPreviews
 import com.vortx.android.model.DiscoverCatalogOption
 import com.vortx.android.model.DiscoverFilters
 import com.vortx.android.model.DiscoverGenreOption
@@ -15,10 +28,12 @@ import com.vortx.android.model.LibraryItemInfo
 import com.vortx.android.model.LibraryPortability
 import com.vortx.android.model.LibrarySortOption
 import com.vortx.android.model.LibraryTypeOption
+import com.vortx.android.model.LiveTypes
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MediaRelation
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
+import com.vortx.android.model.SearchTitleFacts
 import com.vortx.android.model.continueWatchingEpisodeFromVideoIdentity
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
@@ -57,14 +72,30 @@ internal object EngineState {
     /// (outer = catalog, inner = pages). We flatten pages and title each row from [titleMap] (the
     /// installed add-ons' real manifest + catalog names, see [parseAddonCatalogTitles]) when a match
     /// exists, falling back to the bare request path otherwise (a still-loading/unofficial catalog).
-    fun parseCatalogs(json: String, titleMap: Map<String, String> = emptyMap()): List<Catalog> {
+    fun parseCatalogs(json: String, titleMap: Map<String, String> = emptyMap()): List<Catalog> =
+        parseCatalogs(json, titleMap, discover = false)
+
+    internal fun parseHomeCatalogs(
+        json: String, limits: Map<String, GroupPreview>, titles: Map<String, String> = emptyMap(),
+    ) = parseCatalogs(json, titles, discover = false, homeLimits = limits)
+
+    internal fun parseDiscoverCatalogs(json: String, catalogue: GroupPreview? = null): List<Catalog> =
+        parseCatalogs(json, emptyMap(), discover = true, catalogue = catalogue)
+
+    internal fun parseSearchCatalogs(json: String, providers: Map<String, String>): List<Catalog> =
+        parseCatalogs(json, providers, discover = false, search = true)
+
+    private fun parseCatalogs(
+        json: String, titleMap: Map<String, String>, discover: Boolean, catalogue: GroupPreview? = null, search: Boolean = false,
+        homeLimits: Map<String, GroupPreview>? = null,
+    ): List<Catalog> {
         val root = json.toJsonObjectOrNull() ?: return emptyList()
         val catalogs = root.optJSONArray("catalogs") ?: return emptyList()
         val rows = mutableListOf<Catalog>()
         for (catalogIdx in 0 until catalogs.length()) {
             val pages = catalogs.optJSONArray(catalogIdx) ?: continue
             val items = mutableListOf<MetaItem>()
-            val seenIds = mutableSetOf<Pair<MediaType, String>>()
+            val indices = mutableMapOf<Pair<MediaType, String>, Int>()
             var title: String? = null
             var rowId: String? = null
             // The catalog's declared content type (`request.path.type`), mirroring Apple `CoreBoardRow.type`.
@@ -84,16 +115,49 @@ internal object EngineState {
                     pageLoading = true
                 }
                 val content = page.readyArray("content") ?: continue
+                val displayDenied = page.optJSONObject("content")?.optBoolean("displayDenied") == true
+                // Live entries are already bound to a playlist by the board. General cards
+                // travel separately through Search, Discover and other presentation caches.
+                val source = if (rowType?.let(LiveTypes::contains) == true) null
+                    else page.optJSONObject("request")?.optStringOrNull("base")?.let(::guideDigest)
+                // A Home page can narrow its own titles only. Unknown sources cannot seed a public shelf.
+                val limits = if (homeLimits == null) catalogue else homeLimits[rowId] ?: GroupPreview(null, null, sensitive = true)
                 for (metaIdx in 0 until content.length()) {
-                    val item = content.optJSONObject(metaIdx)?.let { parseMetaPreview(it) } ?: continue
-                    if (seenIds.add(item.type to item.id)) items += item
+                    val raw = content.optJSONObject(metaIdx) ?: continue
+                    // Ordinary stations have no movie limits. Retain a provider veto through
+                    // projection and pagination so local transfers cannot expose a denied station.
+                    val live = LiveTypes.contains(raw.optString("type"))
+                    val evidence = when {
+                        !discover && (displayDenied || !LivePublicationAccess.catalogItem(raw, live)) -> GroupPreview(null, null, true)
+                        !discover && live -> null
+                        else -> GroupPreview.from(raw).withinCatalogue(limits)
+                    }
+                    val item = parseMetaPreview(raw, evidence, discover, source)
+                    if (search) {
+                        if (SearchTitleFacts.visible(raw)) {
+                            items += item.copy(searchFacts = SearchTitleFacts.read(raw, source, titleMap[rowId]))
+                        }
+                        continue
+                    }
+                    if (discover) {
+                        items += item
+                        continue
+                    }
+                    val first = indices.putIfAbsent(item.type to item.id, items.size)
+                    if (first == null) items += item
+                    else {
+                        // Keep the first display hints. A later page can revoke a limit or a live schedule.
+                        val merged = items[first].withGroupEvidence(item)
+                        items[first] = if (item.liveScheduleDisabled && !merged.liveScheduleDisabled)
+                            merged.copy(liveScheduleDisabled = true) else merged
+                    }
                 }
             }
             if (items.isNotEmpty()) {
                 rows += Catalog(
                     id = rowId ?: "row-$catalogIdx",
                     title = title ?: "Catalog",
-                    items = items,
+                    items = if (discover) mergeDiscoverPreviews(items) else items,
                     engineIndex = catalogIdx,
                     hasNextPage = true,
                     pageLoading = pageLoading,
@@ -187,7 +251,6 @@ internal object EngineState {
         // after "Load more" appended the offending page. Dedupe by id HERE, at the single place every
         // page gets flattened into one list, so no caller (Discover today, any future consumer) can ever
         // see a repeated id regardless of which page the duplicate came from.
-        val seenIds = mutableSetOf<String>()
         var title: String? = null
         var rowId: String? = selected?.second
         for (pageIdx in 0 until pages.length()) {
@@ -202,12 +265,13 @@ internal object EngineState {
             }
             val content = page.readyArray("content") ?: continue
             for (metaIdx in 0 until content.length()) {
-                val meta = content.optJSONObject(metaIdx)?.let { parseMetaPreview(it) } ?: continue
-                if (seenIds.add(meta.id)) items += meta
+                val raw = content.optJSONObject(metaIdx) ?: continue
+                items += parseMetaPreview(raw, GroupPreview.from(raw), discover = true)
             }
         }
         if (items.isEmpty()) return emptyList()
-        return listOf(Catalog(id = rowId ?: "discover", title = title ?: "Discover", items = items))
+        return listOf(Catalog(id = rowId ?: "discover", title = title ?: "Discover",
+            items = mergeDiscoverPreviews(items, byIdOnly = true)))
     }
 
     /// The selected entry of `selectable.catalogs` (the engine marks exactly one `selected: true`),
@@ -269,6 +333,8 @@ internal object EngineState {
             val duration = state?.optDouble("duration", 0.0) ?: 0.0
             val clockedRewind = activity != null && timeOffset == 0.0 && duration.isFinite() && duration > 0 && preferredEpisode != null
             val item = MetaItem(
+                liveEvidence = obj.liveEvidence(),
+                liveAliases = obj.liveAliases(),
                 id = obj.optString("_id").ifEmpty { obj.optString("id") },
                 type = type,
                 name = obj.optString("name"),
@@ -283,7 +349,7 @@ internal object EngineState {
             }
             // Treat a finished engine row as a terminal state for its alias component. Otherwise an older alias
             // can survive the prune and resurrect the movie/episode the engine just removed from the rail.
-            candidates += item to ContinueWatchingDedupe.Identity(
+            candidates += item.copy(continueTiming = ContinueTiming.from(item, obj, legacy = true)) to ContinueWatchingDedupe.Identity(
                 id = item.id,
                 type = typeRaw,
                 aliases = listOfNotNull(videoId),
@@ -537,7 +603,21 @@ internal object EngineState {
         val type = MediaType.fromId(metaObj.optString("type", "movie"))
         val youtube = parseTrailerYouTubeId(metaObj)
         val cast = parseCredits(metaObj, "cast", "actors", "actor")
+        val genres = parseGenres(metaObj)
+        val provider = ready.singleOrNull { it.value === metaObj }?.base?.takeIf { it.isNotBlank() }?.let(::guideDigest)
         return MetaDetail(
+            liveSource = provider,
+            numbering = com.vortx.android.model.EpisodeNumbering.from(metaObj, root, provider),
+            // A series can contain both open and restricted episodes. Check the chosen row separately.
+            queueBlocked = when {
+                metaObj.opt("id") !is String || metaObj.opt("type") != type.id -> true
+                type == MediaType.SERIES -> !LivePublicationAccess.permits(metaObj, onDemand = true)
+                else -> !LivePublicationAccess.metadata(metaObj)
+            },
+            liveAliases = metaObj.liveAliases(),
+            liveEvidence = metaObj.liveEvidence() || metaObj.optJSONArray("videos")?.let { videos ->
+                (0 until videos.length()).any { videos.optJSONObject(it)?.liveEvidence() == true }
+            } == true,
             id = metaObj.optString("id"),
             type = type,
             name = metaObj.optString("name"),
@@ -550,18 +630,23 @@ internal object EngineState {
             // Read the rating from `links` (mirroring Apple `CoreMetaItem.imdbRating`); the engine emits
             // no top-level `imdbRating`, so the old top-level read decoded null every time.
             imdbRating = parseImdbRating(metaObj),
-            genres = parseGenres(metaObj),
+            genres = genres,
+            trackFacts = com.vortx.android.model.TrackTitleFacts.from(metaObj, genres),
             cast = cast.map { it.name },
             castCredits = cast,
             directors = parseCredits(metaObj, "director", "directors").map { it.name },
             writers = parseCredits(metaObj, "writer", "writers").map { it.name },
             videos = parseVideos(metaObj),
+            continueSchedule = ContinueSchedule.from(metaObj),
             libraryItem = parseLibraryItemInfo(root.optJSONObject("libraryItem")),
             watchedVideoIds = parseWatchedVideoIds(root),
             trailerYouTubeId = youtube,
             directTrailer = if (youtube == null) com.vortx.android.trailer.DirectTrailer.from(metaObj, type, archiveKeys.keys) else null,
             relations = parseRelations(metaObj),
             movieVideoId = VortxResourceProjection.movieVideoId(metaObj),
+            information = com.vortx.android.model.DetailInformation.selected(metaObj),
+            contentAdvisories = com.vortx.android.advisories.ContentAdvisories.selected(metaObj),
+            seriesFinaleId = if (type == MediaType.SERIES) metaObj.seriesFinaleId() else null,
         )
     }
 
@@ -880,10 +965,30 @@ internal object EngineState {
 
     // ---- element parsers ----
 
+    private fun JSONObject.previewRelease(): String? {
+        if (opt("type") != "movie" && opt("type") != "series") return null
+        for (field in listOf("released", "releaseDate", "releaseInfo")) {
+            if (isNull(field)) continue
+            val raw = opt(field)
+            if (raw is Int && raw in 1000..9999) continue
+            val value = (raw as? String)?.trim() ?: return null
+            if (value.isEmpty() || value.length == 4 && value.all { it in '0'..'9' }) continue
+            return value.takeIf { it.length in 10..40 }
+        }
+        return null
+    }
+
     /// Mirrors Apple `CoreMeta`: `posterShape`/`logo`/`background` are top-level preview fields, while
     /// `imdbRating`/`genres` are read from `links` (the engine emits no top-level rating/genres for a
     /// preview -- category "imdb" carries the rating in its name, category "Genres" carries each genre).
-    private fun parseMetaPreview(obj: JSONObject): MetaItem = MetaItem(
+    private fun parseMetaPreview(
+        obj: JSONObject, groupPreview: GroupPreview? = null, discover: Boolean = false, source: String? = null,
+    ): MetaItem = MetaItem(
+        groupPreview = groupPreview,
+        liveSource = source,
+        liveAliases = obj.liveAliases(),
+        liveEvidence = obj.liveEvidence(),
+        liveScheduleDisabled = LiveTypes.contains(obj.optString("type")) && LiveGuidePolicy.scheduleDisabled(obj),
         providerNumbers = listOf(obj.opt("channelNumber"), obj.opt("tvg-chno")).mapNotNull { field ->
             when (field) {
                 is String -> field.takeIf { it.length in 1..4 && it.all { digit -> digit in '0'..'9' } }
@@ -897,6 +1002,8 @@ internal object EngineState {
         name = obj.optString("name"),
         poster = obj.optStringOrNull("poster"),
         year = obj.optStringOrNull("releaseInfo"),
+        previewRelease = obj.previewRelease(),
+        discoverFacts = if (discover) groupPreview?.shelfFacts ?: com.vortx.android.model.DiscoverFacts.read(obj) else null,
         description = obj.optStringOrNull("description"),
         posterShape = obj.optStringOrNull("posterShape"),
         logo = obj.optStringOrNull("logo"),
@@ -916,6 +1023,8 @@ internal object EngineState {
     private fun parseLibraryItem(obj: JSONObject): MetaItem {
         val state = obj.optJSONObject("state")
         return MetaItem(
+            liveEvidence = obj.liveEvidence(),
+            liveAliases = obj.liveAliases(),
             id = obj.optString("_id").ifEmpty { obj.optString("id") },
             type = MediaType.fromId(obj.optString("type", "movie")),
             name = obj.optString("name"),
@@ -978,11 +1087,46 @@ internal object EngineState {
         return out
     }
 
+    // Keep only a transient veto. Providers may use either casing or snake case in hints.
+    private val parentKeys = listOf("series", "title", "parent", "meta", "show").flatMap { listOf("${it}Id", "${it}ID", "${it}_id") }
+    private val videoKeys = listOf("videoId", "videoID", "video_id", "episodeId", "episodeID", "episode_id")
+    private val partKeys = listOf("partId", "partID", "part_id", "partNumber", "part_number")
+    private val specialFlags = listOf("special", "isSpecial", "is_special", "isTrailer", "is_trailer", "isPart", "is_part")
+    private val scheduleAliases = listOf("is_live", "is_scheduled", "has_scheduled_videos")
+
+    private fun JSONObject.shuffleOnDemand(): Boolean {
+        fun allowed(row: JSONObject) = scheduleAliases.all { row.isNull(it) || row.opt(it) == false }
+        return onDemandMetadata() && allowed(this) && optJSONObject("behaviorHints")?.let(::allowed) != false &&
+            (isNull("behavior_hints") || optJSONObject("behavior_hints")?.let { it.onDemandMetadata() && allowed(it) } == true)
+    }
+
+    private fun JSONObject.shuffleAllowed(parent: String): Boolean {
+        val video = opt("id") as? String ?: return false
+        fun matches(row: JSONObject, key: String, actual: String) =
+            row.isNull(key) || row.opt(key)?.toString()?.toIntOrNull()?.let { it == opt(actual)?.toString()?.toIntOrNull() } == true
+        fun allowed(row: JSONObject) = row.onDemandEpisode(parent) &&
+            (row.isNull("id") || row.opt("id") == video) &&
+            matches(row, "season", "season") && matches(row, "seasonNumber", "season") &&
+            matches(row, "season_number", "season") && matches(row, "episode", "episode") &&
+            matches(row, "episodeNumber", "episode") && matches(row, "episode_number", "episode") &&
+            parentKeys.all { row.isNull(it) || row.opt(it) == parent } &&
+            videoKeys.all { row.isNull(it) || row.opt(it) == video } && partKeys.all(row::isNull) &&
+            specialFlags.all { row.isNull(it) || row.opt(it) == false } && row.opt("trailer") != true &&
+            (!row.has("isReleased") || row.opt("isReleased") == true) &&
+            (!row.has("is_released") || row.opt("is_released") == true)
+        return shuffleOnDemand() && allowed(this) && optJSONObject("behaviorHints")?.let(::allowed) != false &&
+            (isNull("behavior_hints") || optJSONObject("behavior_hints")?.let(::allowed) == true)
+    }
+
     private fun parseVideos(meta: JSONObject): List<Episode> {
         val videos = meta.optJSONArray("videos") ?: return emptyList()
+        val series = meta.opt("type") == "series"
+        val parent = (meta.opt("id") as? String)?.takeIf { series && meta.shuffleOnDemand() }
+        val titleVisible = SearchTitleFacts.visible(meta)
         val out = mutableListOf<Episode>()
         for (i in 0 until videos.length()) {
             val v = videos.optJSONObject(i) ?: continue
+            val previewAllowed = titleVisible && SearchTitleFacts.visible(v)
             out += Episode(
                 id = v.optString("id"),
                 title = v.optStringOrNull("title") ?: "Episode ${v.optInt("episode", i + 1)}",
@@ -990,8 +1134,10 @@ internal object EngineState {
                 episode = v.optInt("episode", 0),
                 hasExplicitSeason = v.opt("season")?.toString()?.toIntOrNull() != null,
                 hasExplicitEpisode = v.opt("episode")?.toString()?.toIntOrNull() != null,
-                overview = v.optStringOrNull("overview"),
-                thumbnail = v.optStringOrNull("thumbnail"),
+                shuffleBlocked = series && (parent == null || !v.shuffleAllowed(parent)),
+                queueBlocked = !LivePublicationAccess.metadata(v),
+                overview = if (previewAllowed) v.optStringOrNull("overview") else null,
+                thumbnail = if (previewAllowed) v.optStringOrNull("thumbnail") else null,
                 released = v.optStringOrNull("released"),
             )
         }
@@ -1087,27 +1233,19 @@ internal object EngineState {
         return null
     }
 
-    private val unsafeCredit = Regex("""^[A-Za-z][A-Za-z0-9+.-]*:|[<>@\\\p{Cc}\p{Cf}]""")
-
-    private fun creditText(raw: Any?): String? {
-        if (raw !is String || raw.length > 160 || raw.toByteArray().size > 160) return null
-        return raw.trim().takeUnless {
-            it.isEmpty() || it.equals("null", ignoreCase = true) || it.startsWith("/") ||
-                "://" in it || unsafeCredit.containsMatchIn(it)
-        }
-    }
-
     // Read only the selected item's display fields. Its IDs and photos never become person actions.
     private fun parseCredits(meta: JSONObject, vararg categories: String): List<CastMember> {
-        val people = linkedMapOf<String, CastMember>()
+        if (!SearchTitleFacts.visible(meta)) return emptyList()
+        val people = linkedMapOf<Pair<String, String?>, CastMember>()
+        val cast = "cast" in categories
         fun add(raw: Any?) {
             val row = raw as? JSONObject
+            if (row != null && (!SearchTitleFacts.visible(row) ||
+                    cast && !com.vortx.android.person.TMDBPersonClient.performance(row))) return
             val name = creditText(row?.opt("name") ?: raw) ?: return
-            val prior = people[name]
-            if (prior?.character != null || (prior == null && people.size >= 64)) return
-            val character = creditText(row?.opt("character")) ?: creditText(row?.opt("role"))
-                ?: creditText(row?.optJSONArray("roles")?.optJSONObject(0)?.opt("character"))
-            people[name] = CastMember(prior?.id ?: -(people.size + 1), name, character, null)
+            if (people.size >= 64) return
+            val character = if (cast) row?.creditRoles()?.roleLabel() else null
+            if (name to character !in people) people[name to character] = CastMember(-(people.size + 1), name, character, null)
         }
         for (key in categories) {
             val raw = meta.opt(key)
@@ -1176,6 +1314,7 @@ internal object EngineState {
             else -> "This archive format is unsupported."
         }
         return StreamSource(id = "archive:$ordinal:$key", addon = addon, title = "${archiveKeys.getValue(key)} archive",
+            liveEvidence = obj.liveEvidence(), liveAliases = obj.liveAliases(),
             description = "Unavailable · $reason", archive = StreamSource.Archive(ordinal, member, lengths.orEmpty()))
     }
 
@@ -1238,6 +1377,7 @@ internal object EngineState {
             },
             requestHeaders = parseProxyRequestHeaders(behaviorHints),
             streamSubtitles = streamSubtitles(obj, transport, behaviorHints),
+            liveEvidence = obj.liveEvidence(), liveAliases = obj.liveAliases(),
         ).withDeclaredIndex(if (obj.opt("infoHash") is String) obj.opt("fileIdx") else null)
     }
 

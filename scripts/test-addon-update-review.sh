@@ -25,7 +25,7 @@ bridge=app/SourcesShared/CoreBridge.swift
     sed -n 's/^ *\.onReceive(.*VortXSyncManager\.credentialScopeDidChangeNote)) { _ in \(.*\) }$/    func accountChanged() { \1 }/p
             s/^ *\.onReceive(.*LegacyWatchOwnership\.sessionDidChange)) { _ in \(.*\) }$/    func sessionChanged() { \1 }/p
             s/^ *\.onReceive(profiles\.\$pickedThisLaunch\.dropFirst()) { picked in \(.*\) }$/    func picker(_ picked: Bool) { \1 }/p
-            s/^ *\.onDisappear { \(.*\) }$/    func leave() { \1 }/p' "$view"
+            s/^ *\.onDisappear { \(clearInstall()\) }$/    func leave() { \1 }/p' "$view"
     sed -n '/^    private func install(_ editor:/,/^    }/p; /^    private func runInstall(/,/^    }/p' "$view"
     echo 'func dialog() -> some View { EmptyView()'
     sed -n '/^            \.confirmationDialog("Add-on already installed"/,/^            }$/p' "$view"

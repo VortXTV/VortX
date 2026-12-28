@@ -832,6 +832,15 @@ final class MPVMetalViewController: PlatformViewController {
     }
     /// UI/main-actor-owned and intentionally not persisted; ordinary loadfile/source changes retain it.
     private(set) var sessionAudioPreset = PlayerSessionAudioPresetState()
+    var openingSound = PlayerSoundOpening()
+    var previewSoundProfile: PlayerSoundProfile?
+    var soundCeiling: Int { openingSound.preferences.ceiling }
+    private(set) var volumeWriteFailed = false
+    private(set) var soundMode = AudioOutputMode.auto
+    private(set) var soundRequestFailed = false
+    #if os(tvOS)
+    private var pinnedBitstreamOutput = false
+    #endif
     // Protected by loadTokenLock: load admission, raw event reads, and explicit UI seeks all
     // participate. An origin is one-shot configuration for the next load, never inherited.
     private nonisolated var requestedFreshOrigin: Double? {
@@ -875,6 +884,7 @@ final class MPVMetalViewController: PlatformViewController {
     }
     private var seekEOFRecovery = SeekEOFRecoveryPolicy<PlayerLoadToken>()
     private var seekEOFTerminalPark = SeekEOFTerminalParkPolicy<PlayerLoadToken>()
+    private var lateOpenGrace = PlayerLateOpenGrace<PlayerLoadToken>()
     /// Protected by loadTokenLock, including command admission and raw event dequeue.
     private nonisolated var seekSettlement: MPVSeekSettlementPolicy<PlayerLoadToken> {
         get { native.read { $0.seekSettlement } }
@@ -992,6 +1002,23 @@ final class MPVMetalViewController: PlatformViewController {
     /// admitted into mpv.
     private var trailerPreparationGeneration: UInt64 = 0
     private var trailerPreparationTask: Task<Void, Never>?
+    private var trailerOutputOwner: PlayerLoadToken?
+
+    /// A time-pos sample alone can belong to the audio sidecar. Require a live
+    /// video track and a mounted layer before attributing drawables to this file.
+    func trailerDrawableCount(for owner: PlayerLoadToken) -> UInt64? {
+        guard mpv != nil, isViewLoaded, view.window != nil, activeLoadToken == owner,
+              callbackLoadToken(requiresLoadedFile: true) == owner else { return nil }
+        #if os(macOS)
+        guard view.window?.occlusionState.contains(.visible) == true else { return nil }
+        #endif
+        if trailerOutputOwner != owner {
+            guard getInt("video-params/w") > 0 else { return 0 }
+            trailerOutputOwner = owner
+        }
+        return metalLayer.drawableGeneration
+    }
+
     private static let seekEOFRecoveryTimeoutSeconds: TimeInterval = 12
     nonisolated var activeLoadToken: PlayerLoadToken? {
         loadTokenLock.lock(); defer { loadTokenLock.unlock() }
@@ -1042,6 +1069,11 @@ final class MPVMetalViewController: PlatformViewController {
     /// All previews start muted and remain isolated from the full player's display,
     /// route and transport policy. Audio is enabled separately for opted-in previews.
     var previewAudio = false
+    private var previewSound = TrailerPreviewAudio()
+    private var previewOutput: TrailerPreviewAudio.Output?
+    private var previewVolumeReady = false
+    private var previewSampleRate: Int?
+    private var previewSidecar: URL?
     nonisolated var startMuted: Bool {
         get { native.read { $0.startMuted } }
         set { native.update { $0.startMuted = newValue } }
@@ -1335,6 +1367,7 @@ final class MPVMetalViewController: PlatformViewController {
     }
     
     private var lastLaidOutSize: CGSize = .zero
+    private var subtitlePortrait = false
 
     /// Preserve the unsized embedded Mac preview rescue, without applying it to a surface that
     /// was already usable when mpv initialized. Ordinary layout/scale changes use native resize.
@@ -1398,6 +1431,7 @@ final class MPVMetalViewController: PlatformViewController {
         metalLayer.drawableSize = pixels
         CATransaction.commit()
 
+        if mpv != nil { updateSubtitlePlacement(size) }
         lastLaidOutSize = size
 
         if initialVideoSurface.consumeInitialRebuild() {
@@ -1661,6 +1695,14 @@ final class MPVMetalViewController: PlatformViewController {
     func setupMpv() {
         native.retireContributionLoad()
         sessionAudioPreset = PlayerSessionAudioPresetState()
+        soundMode = AudioOutputMode.current
+        if !openingSound.allowsReceiverRequests, soundMode == .passthrough { soundMode = .auto }
+        #if os(macOS)
+        soundMode = soundMode == .stereo ? .stereo : .auto
+        #elseif os(tvOS)
+        pinnedBitstreamOutput = false
+        #endif
+        soundRequestFailed = false
         // Previews never claim the main player's route-aware .playback policy.
         if !startMuted { configureAudioSession() }
         mpv = mpv_create()
@@ -1715,7 +1757,8 @@ final class MPVMetalViewController: PlatformViewController {
         checkError(mpv_set_option_string(mpv, "embeddedfonts", "yes"))
         // User-configured subtitle appearance (font / size / colour / background), see SubtitleStyle.
         // sub-font is part of mpvOptions; the bundled Noto fonts above stay the non-Latin fallback.
-        for (name, value) in SubtitleStyle.mpvOptions(for: SubtitleStyle.activeLook) {
+        subtitlePortrait = SubtitleStyle.isPortrait(view.bounds.size)
+        for (name, value) in SubtitleStyle.mpvOptions(for: SubtitleStyle.activeLook, viewport: view.bounds.size) {
             checkError(mpv_set_option_string(mpv, name, value))
         }
         checkError(mpv_set_option_string(mpv, "vo", "gpu-next"))
@@ -1889,8 +1932,9 @@ final class MPVMetalViewController: PlatformViewController {
         // never arm spdif on tvOS by default. iOS keeps it, gated off stereo-only / AirPods routes that can't
         // take it.
         #if !os(tvOS)
-        if !routeIsStereoOnly, !routeIsAirPods, let spdif = AudioOutputMode.current.spdifCodecs {
-            checkError(mpv_set_option_string(mpv, "audio-spdif", spdif))
+        if !startMuted, soundMode == .passthrough, outputPortType == .HDMI, !soundCodecs.isEmpty,
+           !PlayerSoundRequest.custom(PlaybackSettings.parsedCustomMpvOptions.map { $0.key }) {
+            checkError(mpv_set_option_string(mpv, "audio-spdif", soundCodecs))
         }
         #else
         // tvOS bitstream EXPERIMENT (Atmos survival on the libmpv fallback lane; see
@@ -1904,12 +1948,13 @@ final class MPVMetalViewController: PlatformViewController {
         // the avfoundation AO refuses the compressed format, mpv falls back to decoding the same track to
         // PCM (the documented spdif fallback; also asserted by AudioOutputMode.detail), i.e. the worst case
         // is exactly today's behavior.
-        if !startMuted, !routeIsStereoOnly, !routeIsAirPods,
-           AudioOutputMode.current == .passthrough, AudioOutputMode.tvosSpdifExperimentEnabled,
-           let spdif = AudioOutputMode.current.spdifCodecs {
-            checkError(mpv_set_option_string(mpv, "ao", "avfoundation"))   // never audiounit with spdif armed
-            checkError(mpv_set_option_string(mpv, "audio-spdif", spdif))
-            DiagnosticsLog.log("player", "tvOS bitstream experiment ARMED: audio-spdif=\(spdif), ao pinned to avfoundation (Passthrough + tvosSpdif flag, multichannel route)")
+        if !startMuted, outputPortType == .HDMI,
+           soundMode == .passthrough, AudioOutputMode.tvosSpdifExperimentEnabled,
+           !PlayerSoundRequest.custom(PlaybackSettings.parsedCustomMpvOptions.map { $0.key }) {
+            pinnedBitstreamOutput = mpv_set_option_string(mpv, "ao", "avfoundation") >= 0
+            if pinnedBitstreamOutput, !soundCodecs.isEmpty {
+                checkError(mpv_set_option_string(mpv, "audio-spdif", soundCodecs))
+            }
         }
         #endif
         // AO-open failure handling, route-aware. On a stereo-only route (TV built-in / AirPlay) the
@@ -2007,32 +2052,41 @@ final class MPVMetalViewController: PlatformViewController {
 
         guard applyRequiredTLSPolicy() else { return }
 
-        // Reassert the silent start after custom options. If a viewer muted mpv,
-        // or the ambient session cannot be established, leave audio disabled.
+        // Clamp after custom options and before mpv_initialize. A rejected cap must not
+        // start the item at the engine default while the UI is still waiting for a frame.
+        if !startMuted {
+            volumeWriteFailed = false
+            let requested = PlaybackSettings.parsedCustomMpvOptions.last { $0.key == "volume" }
+                .flatMap { Double($0.value) } ?? openingSound.level
+            let initial = openingSound.preferences.volume(min(openingSound.level, requested))
+            guard mpv_set_option_string(mpv, "volume", String(initial)) >= 0,
+                  !openingSound.muted || mpv_set_option_string(mpv, "mute", "yes") >= 0 else {
+                initializationFailure.fail(String(localized: "Couldn’t apply the player volume limit."))
+                let failedContext = mpv
+                mpv = nil
+                mpv_terminate_destroy(failedContext)
+                return
+            }
+        }
+
+        // A viewer mute permanently excludes the audio leg. A temporarily unavailable
+        // session instead keeps the authorized leg attached behind a verified mute.
         if startMuted {
             if previewAudio {
-                let silenceRequested = PlaybackSettings.parsedCustomMpvOptions.contains { option in
-                    let key = option.key.lowercased(), value = option.value.lowercased()
-                    return (key == "mute" && !["no", "false", "0"].contains(value))
-                        || (key == "volume" && Double(value) == 0)
-                        || (["aid", "audio"].contains(key) && value == "no")
-                }
-                previewAudio = !silenceRequested && !FullscreenPlaybackGate.shared.playerActive
+                previewSound = TrailerPreviewAudio(options: PlaybackSettings.parsedCustomMpvOptions)
+                previewAudio = previewSound.permitted && !FullscreenPlaybackGate.shared.playerActive
                     && mpv_set_option_string(mpv, "mute", "yes") >= 0
                 #if canImport(UIKit)
                 if UIApplication.shared.applicationState != .active { previewAudio = false }
                 if previewAudio {
-                    do {
-                        let session = AVAudioSession.sharedInstance()
-                        try session.setCategory(.ambient, mode: .default)
-                        try session.setActive(true)
-                    } catch {
-                        previewAudio = false
-                    }
+                    reportPreviewAudio(restorePreviewSession(initial: true) ? .prepared : .sessionPending)
                 }
+                #else
+                if previewAudio { reportPreviewAudio(.prepared) }
                 #endif
             }
             if !previewAudio {
+                reportPreviewAudio(previewSound.permitted ? .disabled : .customMute)
                 playAudioSidecarURL = nil
                 let disabledAudio = mpv_set_option_string(mpv, "aid", "no")
                 guard disabledAudio >= 0 else {
@@ -2085,7 +2139,7 @@ final class MPVMetalViewController: PlatformViewController {
         let context = MPVNativeHandle(handle: mpv, queue: queue)
         native.update { $0.context = context }
         let relay = WakeupRelay(self, context: context,
-            coalescesPreviewWakeups: startMuted && loopPlayback)
+            coalescesPreviewWakeups: startMuted && (loopPlayback || previewAudio))
         context.install(relay)
 
         setupNotification()
@@ -2142,24 +2196,17 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     #if canImport(UIKit)
-    /// Whether playback was actually playing when we backgrounded, so `enterForeground` resumes only a title
-    /// that was playing and never un-pauses one the user paused (or one that never started).
-    private var wasPlayingBeforeBackground = false
+    var continuitySource: URL? { seekEOFReloadSource?.url }
+    private(set) var replacedMediaForAudio = false
+    private var backgroundPreview: PlayerLoadToken?
 
     @objc public func enterBackground() {
-        // Remember the play state BEFORE we pause below, so foregrounding does not silently resume a
-        // user-paused title.
-        wasPlayingBeforeBackground = mpv != nil && !getFlag(MPVProperty.pause)
-        // Always drop video decode (fixes the black screen on return and saves GPU). On iOS, whether
-        // AUDIO keeps going is the keep-alive choice (#74): continuing audio holds the AVAudioSession
-        // active so iOS won't suspend the app and freeze the embedded streaming server mid-stream; opting
-        // out pauses so the app can suspend and save battery/data. On tvOS, leaving the app should always
-        // stop playback (there is no screen-lock-keep-listening case).
-        #if os(iOS)
-        if startMuted || !PlaybackSettings.keepPlayingInBackground { pause() }
-        #else
-        pause()
-        #endif
+        guard mpv != nil else { return }
+        backgroundPreview = startMuted && !getFlag(MPVProperty.pause) ? activeLoadToken : nil
+        // The full-screen owner alone knows about viewer intent, PiP and permission changes.
+        if !ApplePlaybackLifecycle.shared.manages(self) {
+            pause()
+        }
         // `vid` is toggled at RUNTIME here, so it must go through the PROPERTY setter: mpv_set_option_string
         // is a silent no-op after mpv_initialize (see applyChannelPolicy), so the option-string form left the
         // background "drop video decode" doing nothing.
@@ -2180,19 +2227,23 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     @objc public func enterForeground() {
-        // A silent hero preview never claimed the audio session (setupMpv skips configureAudioSession when
-        // startMuted), so it must not reactivate the session or reapply the channel policy here either.
-        if !startMuted {
-            // Reclaim the session in case another app deactivated it while we were backgrounded,
-            // then re-evaluate the audio route (it may have changed off-screen).
-            do { try AVAudioSession.sharedInstance().setActive(true) } catch {
-                mpvLog.error("AVAudioSession reactivate on foreground failed: \(error.localizedDescription, privacy: .public)")
-            }
+        guard mpv != nil else { return }
+        checkError(mpv_set_property_string(mpv, "vid", "auto"))
+        applyVideoSize { self.setString($0, $1) }
+        defer { backgroundPreview = nil }
+        if startMuted, let backgroundPreview, backgroundPreview == activeLoadToken,
+           !FullscreenPlaybackGate.shared.playerActive { play() }
+    }
+
+    func restorePlaybackAudio() {
+        guard !startMuted, mpv != nil, activeLoadToken != nil, nativeMediaAdmission?() != false,
+              !requestedPauseIntent, replayAudioMuted == false, getDouble("volume") > 0 else { return }
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
             applyChannelPolicy()
+        } catch {
+            mpvLog.error("Could not restore the active playback audio session")
         }
-        checkError(mpv_set_property_string(mpv, "vid", "auto"))   // runtime toggle: property, not option (no-op post-init)
-        applyVideoSize { self.setString($0, $1) }   // re-apply size after the rebuild
-        if wasPlayingBeforeBackground { play() }   // only resume a title that was actually playing
     }
 
     /// The (channels, sampleRate) last pushed to mpv, so a route-change storm does not reinit the
@@ -2209,6 +2260,7 @@ final class MPVMetalViewController: PlatformViewController {
     private func applyChannelPolicy(force: Bool = false) {
         guard !startMuted, mpv != nil else { return }
         refreshAudioSessionPolicy()
+        refreshBitstreamPolicy()
         let next = (channelPolicy, sampleRatePolicy ?? 0)
         if !force, let applied = appliedAudioPolicy, applied == next { return }   // no real change: don't churn the AO
         appliedAudioPolicy = next
@@ -2226,7 +2278,10 @@ final class MPVMetalViewController: PlatformViewController {
         // AVAudioSession read + log ordering deterministic.)
         DispatchQueue.main.async { [weak self] () -> Void in
             guard let self else { return }
-            MainActor.assumeIsolated { () -> Void in self.applyChannelPolicy() }
+            MainActor.assumeIsolated {
+                guard ApplePlaybackLifecycle.shared.manages(self) else { return }
+                self.applyChannelPolicy()
+            }
         }
     }
     #endif   // canImport(UIKit): audio-session + lifecycle observers are iOS/tvOS only
@@ -2240,6 +2295,32 @@ final class MPVMetalViewController: PlatformViewController {
         // controller may still be using the shared native listener.
         VXTrailerProxy.shared.release(owner: owner)
         trailerProxyOwnerID = nil
+    }
+
+    private static func needsTrailerProxy(video: URL, audio: URL?) -> Bool {
+        (video.host?.contains("googlevideo") == true && !YouTubeDirectResolver.isManifestURL(video))
+            || audio?.host?.contains("googlevideo") == true
+    }
+
+    /// Backgrounding invalidates the listener even if its controller survives.
+    /// Rebind before a retry mutates the UI. Never replace a file after a synchronous
+    /// caller already rejected its not-yet-admitted token.
+    func deferTrailerRetryIfNeeded(video: URL, audio: URL?,
+                                    completion: @escaping @MainActor (Bool) -> Void) -> Bool {
+        guard Self.needsTrailerProxy(video: video, audio: audio) else { return false }
+        guard let owner = ensureTrailerProxyOwnerID() else { completion(false); return true }
+        guard !VXTrailerProxy.shared.isReady(for: owner) else { return false }
+        retirePendingTrailerPreparation()
+        let generation = trailerPreparationGeneration
+        let token = activeLoadToken
+        trailerPreparationTask = Task { @MainActor [weak self] in
+            _ = await VXTrailerProxy.shared.prepare(video: video, audio: audio, owner: owner)
+            guard let self, !Task.isCancelled, self.trailerPreparationGeneration == generation,
+                  self.activeLoadToken == token else { return }
+            self.trailerPreparationTask = nil
+            completion(VXTrailerProxy.shared.isReady(for: owner))
+        }
+        return true
     }
 
     private func ensureTrailerProxyOwnerID() -> UInt64? {
@@ -2641,16 +2722,18 @@ final class MPVMetalViewController: PlatformViewController {
             requestedLoadStartOrigin = nil
             return PlexMultipartPlayback.load(url, on: self, origin: start, live: live, headers: headers, sidecar: audioSidecar)
         }
-        let isGoogleVideo = { (u: URL?) in u?.host?.contains("googlevideo") ?? false }
-        let needsTrailerProxy =
-            (isGoogleVideo(url) && !YouTubeDirectResolver.isManifestURL(url)) ||
-            isGoogleVideo(audioSidecar)
+        let needsTrailerProxy = Self.needsTrailerProxy(video: url, audio: audioSidecar)
         if needsTrailerProxy {
             requestedFinalTransportOrigin = nil
             retirePendingTrailerPreparation()
             let issuedToken = PlayerLoadToken()
             let generation = trailerPreparationGeneration
             guard let owner = ensureTrailerProxyOwnerID() else { return issuedToken }
+            if let prepared = VXTrailerProxy.shared.prepareIfReady(video: url, audio: audioSidecar, owner: owner) {
+                return loadFile(url, headers: headers, live: live, audioSidecar: audioSidecar,
+                                reusing: nil, preservingSeekEOFRecovery: false,
+                                preparedTrailer: prepared, preissuedToken: issuedToken)
+            }
             trailerPreparationTask = Task { @MainActor [weak self] in
                 let prepared = await VXTrailerProxy.shared.prepare(video: url, audio: audioSidecar, owner: owner)
                 guard let self, !Task.isCancelled,
@@ -2877,6 +2960,8 @@ final class MPVMetalViewController: PlatformViewController {
         // `change-list append` hands the URL to mpv as ONE argument: setting the property as a string
         // would re-parse it against the path-list separator (":"), which every https URL contains.
         command("change-list", args: ["audio-files", "clr", ""])
+        // Retain the final proxy-bound leg only for the opted-in preview that owns it.
+        previewSidecar = startMuted && previewAudio ? sidecar : nil
         if !startMuted || previewAudio, let sidecar {
             command("change-list", args: ["audio-files", "append", sidecar.absoluteString])
         }
@@ -3083,6 +3168,9 @@ final class MPVMetalViewController: PlatformViewController {
                 // old source parked; captured requestedPauseIntent remains the viewer's prior choice.
                 if let paused = seekEOFTerminalPark.acceptedFreshLoad() { _ = setFlag(MPVProperty.pause, paused) }
             }
+            #if canImport(UIKit)
+            replacedMediaForAudio = seekEOFReloadSource != nil
+            #endif
             seekEOFReloadSource = SeekEOFReloadSource(
                 url: finalTransportOrigin ?? url, headers: headers, live: live, audioSidecar: audioSidecar
             )
@@ -5033,7 +5121,9 @@ final class MPVMetalViewController: PlatformViewController {
                   fields.pointee.num >= 0,
                   fields.pointee.num == 0 || (fields.pointee.keys != nil && fields.pointee.values != nil) else { return nil }
             var id = 0, type = "", title = "", lang = ""
-            var selected = false, forced = false, dependent = false
+            var selected = false, forced = false, dependent = false, external = false
+            var hearingImpaired = false, original = false
+            var subtitleCodec: String?
             var seen = Set<String>()
             for field in 0..<Int(fields.pointee.num) {
                 guard let keyPointer = fields.pointee.keys[field] else { return nil }
@@ -5051,18 +5141,27 @@ final class MPVMetalViewController: PlatformViewController {
                     if key == "type" { type = text }
                     else if key == "title" { title = text }
                     else { lang = text }
-                case "selected", "forced", "dependent":
+                case "codec":
+                    if value.format == MPV_FORMAT_STRING, let codec = value.u.string {
+                        subtitleCodec = String(cString: codec)
+                    }
+                case "selected", "forced", "dependent", "external", "hearing-impaired", "original":
                     guard seen.insert(key).inserted, value.format == MPV_FORMAT_FLAG else { return nil }
                     let flag = value.u.flag > 0
                     if key == "selected" { selected = flag }
                     else if key == "forced" { forced = flag }
+                    else if key == "external" { external = flag }
+                    else if key == "hearing-impaired" { hearingImpaired = flag }
+                    else if key == "original" { original = flag }
                     else { dependent = flag }
                 default: break
                 }
             }
             guard matches(type), !dependent else { continue }
             result.append(MPVTrack(id: id, type: type, title: title, lang: lang,
-                                   selected: selected, forced: forced))
+                                   selected: selected, forced: forced, isAddedSubtitle: type == "sub" && external,
+                                   hearingImpaired: hearingImpaired, original: original,
+                                   subtitleCodec: type == "sub" ? subtitleCodec : nil))
         }
         return result
     }
@@ -5087,7 +5186,10 @@ final class MPVMetalViewController: PlatformViewController {
                 title: getString("track-list/\(i)/title") ?? "",
                 lang: getString("track-list/\(i)/lang") ?? "",
                 selected: getFlag("track-list/\(i)/selected"),
-                forced: getFlag("track-list/\(i)/forced")   // AV_DISPOSITION_FORCED, for forced-subtitle auto-select
+                forced: getFlag("track-list/\(i)/forced"),
+                isAddedSubtitle: type == "sub" && getFlag("track-list/\(i)/external"),
+                hearingImpaired: getFlag("track-list/\(i)/hearing-impaired"),
+                original: getFlag("track-list/\(i)/original")
             ))
         }
         return result
@@ -5116,6 +5218,26 @@ final class MPVMetalViewController: PlatformViewController {
         #endif
         setString(MPVProperty.aid, id < 0 ? "no" : String(id))
     }
+
+    var replayMediaEligible: Bool {
+        !startMuted && nativeMediaAdmission?() != false && callbackLoadToken(requiresLoadedFile: true) != nil &&
+            diagnosticFlag(MPVProperty.seekable) == true && diagnosticFlag("eof-reached") == false
+    }
+
+    var replayTransportReady: Bool { replayMediaEligible && diagnosticFlag("seeking") == false }
+
+    var replayStepReady: Bool {
+        replayTransportReady && requestedPauseIntent && diagnosticFlag(MPVProperty.pause) == true &&
+            (diagnosticInt("vid") ?? 0) > 0 && (diagnosticInt("video-params/w") ?? 0) > 0
+    }
+
+    var replayAudioMuted: Bool? { diagnosticFlag("mute") }
+
+    func replaySubtitleAvailable(_ id: Int) -> Bool {
+        guard id > 0, let handle = mpv, let load = callbackLoadToken(requiresLoadedFile: true) else { return false }
+        return permitsSubtitleTrack(id, load: load, handle: handle)
+    }
+
     /// Viewer picks: a negative id is Off, any other id is shown.
     func setSubtitleTrack(_ id: Int) {
         setSubtitleTrack(id, visible: id >= 0)
@@ -5151,6 +5273,15 @@ final class MPVMetalViewController: PlatformViewController {
     /// stable selected-id and the track-list `selected` flag is true for BOTH the primary and secondary
     /// tracks once dual subtitles are on, so it can't tell them apart.
     private(set) var secondarySubtitleID: Int = -1
+
+    /// Only the reading aid asks for visible text, never diagnostics or the property event stream.
+    var readingCaptionText: String? {
+        guard let handle = mpv, let load = callbackLoadToken(requiresLoadedFile: true),
+              activeLoadToken == load, getFlag(MPVProperty.subVisibility, handle: handle) else { return nil }
+        let id = getInt(MPVProperty.sid, handle: handle)
+        guard id > 0, permitsSubtitleTrack(id, load: load, handle: handle) else { return nil }
+        return getString("sub-text", handle: handle)
+    }
 
     /// The current PRIMARY subtitle id (mpv `sid`), or -1 when subtitles are off. Read back so the chrome can
     /// distinguish the primary track from the secondary one when building the dual-subtitle pickers. mpv
@@ -6688,9 +6819,9 @@ final class MPVMetalViewController: PlatformViewController {
     private(set) var macVolumeBoost: Int?
 
     var macVolumeLevels: [Int] {
-        guard !startMuted, let owner = activeLoadToken, callbackLoadToken(requiresLoadedFile: true) == owner,
+        guard !startMuted, !exclusiveSoundOutput, let owner = activeLoadToken, callbackLoadToken(requiresLoadedFile: true) == owner,
               getDouble("volume") == Double(macVolumeBoost ?? 100) else { return [] }
-        return MacVolumeHeadroom.levels(maximum: getDouble("options/volume-max"),
+        return MacVolumeHeadroom.levels(maximum: min(getDouble("options/volume-max"), Double(soundCeiling)),
             format: getString("audio-out-params/format"), spdif: getString("audio-spdif"),
             volume: Double(macVolumeBoost ?? 100), audible: getString("mute") == "no" &&
                 getInt("audio-out-params/channel-count") > 0 && getInt("audio-out-params/samplerate") > 0)
@@ -6726,12 +6857,13 @@ final class MPVMetalViewController: PlatformViewController {
             setFlag("mute", true)
             return false
         }
-        if current <= 100 {
+        let limit = min(soundCeiling, 100)
+        if current <= Double(limit) {
             macVolumeBoost = nil
             return true
         }
-        guard mpv_set_property_string(handle, "volume", "100") >= 0,
-              getDouble("volume") == 100 else {
+        guard mpv_set_property_string(handle, "volume", String(limit)) >= 0,
+              getDouble("volume") == Double(limit) else {
             setFlag("mute", true)
             return false
         }
@@ -6746,20 +6878,52 @@ final class MPVMetalViewController: PlatformViewController {
         #if os(macOS)
         guard resetMacVolumeBoost() else { return }
         #endif
-        let v = max(0, min(100, volume0to100))
-        setString("volume", String(format: "%.0f", v))
+        if startMuted {
+            previewVolumeReady = false
+            guard previewAudio, let capped = previewSoundProfile?.previewVolume(volume0to100), let handle = mpv else {
+                setMuted(true)
+                return
+            }
+            let level = min(previewSound.volumeLimit, capped)
+            previewVolumeReady = mpv_set_property_string(handle, "volume", String(level)) >= 0
+            if !previewVolumeReady { setMuted(true) }
+            return
+        }
+        guard let handle = mpv else { return }
+        let v = openingSound.preferences.volume(volume0to100)
+        volumeWriteFailed = mpv_set_property_string(handle, "volume", String(v)) < 0
+        if volumeWriteFailed { setFlag("mute", true) }
+    }
+
+    private func reportPreviewAudio(_ state: TrailerPreviewAudio.Output) {
+        guard state != previewOutput else { return }
+        previewOutput = state
+        let source = playAudioSidecarURL == nil ? "single" : "paired"
+        DiagnosticsLog.log("trailer", "preview-audio state=\(state.rawValue) source=\(source)")
     }
 
     #if canImport(UIKit)
-    /// The audio output can reselect .playback when it opens. Respect the silent
-    /// switch before revealing a preview and after an output reconfiguration.
-    private func restorePreviewSession() -> Bool {
-        guard mpv != nil, UIApplication.shared.applicationState == .active,
+    /// On TV use a mixable media session and resample to the active HDMI route.
+    /// On iPhone/iPad respect the silent switch. Never take the fullscreen route.
+    private func restorePreviewSession(initial: Bool = false, reconfigured: Bool = false) -> Bool {
+        guard startMuted, previewAudio, let handle = mpv, UIApplication.shared.applicationState == .active,
               !FullscreenPlaybackGate.shared.playerActive else { return false }
         let session = AVAudioSession.sharedInstance()
-        if session.category == .ambient { return true }
         do {
-            try session.setCategory(.ambient, mode: .default)
+            #if os(tvOS)
+            let changed = session.category != .playback || !session.categoryOptions.contains(.mixWithOthers)
+            if changed { try session.setCategory(.playback, mode: .default, options: [.mixWithOthers]) }
+            #else
+            let changed = session.category != .ambient
+            if changed { try session.setCategory(.ambient, mode: .default) }
+            #endif
+            // A matching category alone says nothing about activation after an interruption.
+            if changed || !reconfigured { try session.setActive(true) }
+            if let rate = previewSound.routeRate(session.sampleRate), rate != previewSampleRate {
+                let result = initial ? mpv_set_option_string(handle, "audio-samplerate", String(rate))
+                    : mpv_set_property_string(handle, "audio-samplerate", String(rate))
+                if result >= 0 { previewSampleRate = rate }
+            }
             return true
         } catch {
             return false
@@ -6767,16 +6931,70 @@ final class MPVMetalViewController: PlatformViewController {
     }
     #endif
 
+    /// Late audio can become ready after the video. A decoded stream or null
+    /// driver alone cannot certify that the preview has a real audio output.
+    var trailerSoundEnabled: Bool {
+        guard startMuted, previewAudio, previewSound.requested else { return false }
+        let state = TrailerPreviewAudio.output(muted: diagnosticFlag("mute"), volume: diagnosticDouble("volume"),
+                                               driver: diagnosticString("current-ao"),
+                                               rate: diagnosticInt("audio-out-params/samplerate"))
+        if state != .muted || previewOutput != .sessionPending { reportPreviewAudio(state) }
+        return state == .ready
+    }
+
+    private func deferPreviewSound() {
+        setFlag("mute", true)
+        previewSound.activationFailed()
+        reportPreviewAudio(.sessionPending)
+    }
+
+    private func activatePreviewSound() {
+        guard previewSound.requested, previewVolumeReady, !FullscreenPlaybackGate.shared.playerActive else { return }
+        guard previewSoundProfile?.current == true else { setMuted(true); return }
+        #if canImport(UIKit)
+        guard restorePreviewSession() else { deferPreviewSound(); return }
+        #endif
+        if !setFlag("mute", false) { deferPreviewSound() }
+    }
+
+    /// Only reached from the visible preview's advancing video. A pause, disappearance,
+    /// user mute or new owner cancels permission to retry. Never block the UI opening audio.
+    func repairTrailerSound(for owner: PlayerLoadToken) {
+        guard startMuted, previewAudio, previewSound.requested, let handle = mpv,
+              activeLoadToken == owner, callbackLoadToken(requiresLoadedFile: true) == owner,
+              !FullscreenPlaybackGate.shared.playerActive else { return }
+        #if canImport(UIKit)
+        guard UIApplication.shared.applicationState == .active else { return }
+        #endif
+        guard previewSoundProfile?.current == true else { setMuted(true); return }
+        if previewSound.takeActivationRetry() { activatePreviewSound(); return }
+        guard previewOutput == .noOutput, !previewSound.customTrack, let sidecar = previewSidecar else { return }
+        previewSidecar = nil  // inspect this leg at most once, including when the track already exists
+        guard let count = diagnosticInt("track-list/count"), (1...64).contains(count) else { return }
+        let hasTrack = (0..<count).contains { diagnosticString("track-list/\($0)/type") == "audio" }
+        guard previewSound.takeSidecarRetry(hasTrack: hasTrack) else { return }
+        let status = "audio-add".withCString { command in
+            sidecar.absoluteString.withCString { url in
+                var args: [UnsafePointer<CChar>?] = [command, url, nil]
+                return mpv_command_async(handle, 0, &args)
+            }
+        }
+        reportPreviewAudio(status >= 0 ? .retrySidecar : .sidecarRejected)
+    }
+
     /// Mute / unmute the live audio output (mpv `mute`) without disturbing the `volume` level.
     func setMuted(_ muted: Bool) {
         guard muted || !startMuted || previewAudio else { return }
-        #if canImport(UIKit)
-        if startMuted, !muted, !restorePreviewSession() { return }
-        #endif
+        if startMuted {
+            previewSound.requestSound(!muted && previewVolumeReady)
+            if previewSound.requested { activatePreviewSound(); return }
+            setFlag("mute", true)
+            return
+        }
         #if os(macOS)
         guard resetMacVolumeBoost() else { return }
         #endif
-        setFlag("mute", muted)
+        setFlag("mute", muted || volumeWriteFailed)
     }
 
     /// Whether VideoToolbox hardware decoding is currently requested (the player's Decoder option).
@@ -6895,33 +7113,102 @@ final class MPVMetalViewController: PlatformViewController {
         sessionAudioPreset = next
         return accepted
     }
-    /// Switch the audio output policy (Auto / Stereo / Surround / Passthrough) on the playing file.
-    /// Persists the choice, then re-applies the channel layout and the spdif bitstream list live so it
-    /// takes effect without a reload; mpv re-opens the audio output when these properties change.
-    /// `channelPolicy` reads `AudioOutputMode.current`, so persisting first makes it reflect `mode`.
-    /// Setting `audio-spdif` to "" (when leaving Passthrough) tells mpv to decode to PCM again.
+    private var soundCodecs: String { openingSound.preferences.codecs }
+
+    var soundRoute: PlayerSoundRoute {
+        guard !startMuted, let load = callbackLoadToken(requiresLoadedFile: true),
+              let track = diagnosticInt(MPVProperty.aid), track > 0, nativeMediaAdmission?() != false
+        else { return .unknown }
+        let sample = PlayerSoundRoute(driver: diagnosticString("current-ao"),
+                                     format: diagnosticString("audio-out-params/format"),
+                                     channels: diagnosticInt("audio-out-params/channel-count") ?? 0,
+                                     sampleRate: diagnosticInt("audio-out-params/samplerate") ?? 0)
+        guard load == callbackLoadToken(requiresLoadedFile: true), diagnosticInt(MPVProperty.aid) == track
+        else { return .unknown }
+        return sample
+    }
+
+    var customSoundOutput: Bool {
+        PlayerSoundRequest.custom(appliedCustomOptionKeys) || diagnosticFlag("options/audio-exclusive") == true
+    }
+
+    var exclusiveSoundOutput: Bool {
+        diagnosticString("current-ao") == "coreaudio_exclusive" || diagnosticFlag("options/audio-exclusive") == true
+    }
+
+    /// A candidate route allows the viewer to request passthrough. It proves nothing
+    /// about the receiver's capabilities or the format the OS will ultimately deliver.
+    var offersBitstream: Bool {
+        guard !startMuted, openingSound.allowsReceiverRequests, !customSoundOutput, getString("audio-spdif") != nil,
+              callbackLoadToken(requiresLoadedFile: true) != nil else { return false }
+        #if canImport(UIKit)
+        let ports = AVAudioSession.sharedInstance().currentRoute.outputs
+        guard outputPortType == .HDMI, ports.count == 1, ports.first?.portType == .HDMI else { return false }
+        #if os(tvOS)
+        return pinnedBitstreamOutput && AudioOutputMode.tvosSpdifExperimentEnabled
+            && diagnosticString("current-ao") == "avfoundation"
+        #else
+        return diagnosticString("current-ao") == "audiounit"
+        #endif
+        #else
+        guard let driver = diagnosticString("current-ao"), MPVOutputPolicy.isCoreAudioOutput(driver),
+              driver != "coreaudio_exclusive" || soundMode == .passthrough,
+              getString("audio-device") == "auto", let transport = ApplePlaybackOutput.rows().first?.1
+        else { return false }
+        return transport == "HDMI" || transport == "DisplayPort"
+        #endif
+    }
+
+    private func writeSoundCodecs(_ requested: String) -> Bool {
+        guard let handle = mpv, !customSoundOutput else { return false }
+        let accepted = PlayerSoundRequest.change(to: requested, read: { getString("audio-spdif") },
+            write: { mpv_set_property_string(handle, "audio-spdif", $0) >= 0 })
+        soundRequestFailed = !accepted
+        return accepted
+    }
+
+    /// Never use an automatic route change to remove a viewer's manually chosen filter.
+    func refreshBitstreamPolicy() {
+        guard soundMode == .passthrough, !customSoundOutput, !startMuted,
+              callbackLoadToken(requiresLoadedFile: true) != nil else { return }
+        let next = offersBitstream ? soundCodecs : ""
+        guard next.isEmpty || sessionAudioPreset.selected == .normal else { return }
+        _ = writeSoundCodecs(next)
+    }
+
+    func setSoundExceptions(_ rules: PlayerSoundPreferences) -> Bool {
+        guard soundMode == .passthrough, offersBitstream,
+              rules.codecs.isEmpty || sessionAudioPreset.selected == .normal,
+              writeSoundCodecs(rules.codecs) else { return false }
+        openingSound.preferences.decode = rules.decode
+        return true
+    }
+
+    /// An explicit output choice may disable our own DSP. Refused native changes
+    /// must not persist a choice the current player did not accept.
     func setAudioOutputMode(_ mode: AudioOutputMode) {
+        guard !customSoundOutput, !startMuted, mode != .passthrough || offersBitstream else { return }
         #if os(macOS)
         guard resetMacVolumeBoost() else { return }
-        #endif
-        // Determine effective bitstream intent first, preserving tvOS's decoded-PCM safety fallback.
-        #if os(tvOS)
-        let spdif: String? = nil
         #elseif canImport(UIKit)
-        // Match setup-time policy: AirPods must never receive raw spdif either.
-        let spdif = routeIsStereoOnly || routeIsAirPods ? nil : mode.spdifCodecs
-        #else
-        let spdif = mode.spdifCodecs
+        if mode == .passthrough, routeIsStereoOnly || routeIsAirPods { return }
         #endif
-        // An explicit output choice may disable our own session DSP, but must never silently force
-        // PCM to make a preset work. Failed cleanup leaves the saved/output mode unchanged.
-        if !(spdif ?? "").isEmpty, sessionAudioPreset.selected != .normal {
+        let next = mode == .passthrough ? soundCodecs : ""
+        let previous = sessionAudioPreset.selected
+        if !next.isEmpty, previous != .normal {
             guard setSessionAudioPreset(.normal) else { return }
         }
+        guard writeSoundCodecs(next) else {
+            if let previous, previous != .normal { setSessionAudioPreset(previous) }
+            return
+        }
+        soundMode = mode
+        #if os(macOS)
+        if mode != .passthrough { UserDefaults.standard.set(mode.rawValue, forKey: AudioOutputMode.key) }
+        #else
         UserDefaults.standard.set(mode.rawValue, forKey: AudioOutputMode.key)
+        #endif
         #if canImport(UIKit)
-        // Refresh AVAudioSession before mpv reopens its audio output. This makes an explicit Stereo
-        // switch withdraw multichannel support and request two channels on the live route.
         applyChannelPolicy(force: true)
         #elseif os(macOS)
         // macOS CoreAudio owns normal route negotiation. Stereo is the supported persistent
@@ -6930,24 +7217,31 @@ final class MPVMetalViewController: PlatformViewController {
         #else
         setString("audio-channels", channelPolicy)
         #endif
-        // Never arm spdif on a stereo-only route (TV built-in / AirPlay) or AirPods. tvOS never
-        // arms raw spdif here (#78/#101); its existing system-managed multichannel PCM remains intact.
-        setString("audio-spdif", spdif ?? "")
     }
 
-    /// Live numbers for the player's "Playback info" overlay. Deliberately verbose: this panel is the field
-    /// diagnostic for the audio (#78/#101) and HDR/DV (#76) reports, so it surfaces the player, the active
-    /// audio output (AO) + what it actually opened, the route, and passthrough state - not just the source.
+    var playbackInfoGeneration: UInt64? { loadProvenance.activeEntryID.map { UInt64(bitPattern: $0) } }
+
+    /// A read-only sample of this mounted file. Do not consume the frame-presentation
+    /// receipt or use requested output settings as evidence of what actually opened.
     func playbackStats() -> [(String, String)] {
-        guard mpv != nil else { return [] }
-        var rows: [(String, String)] = []
-        rows.append(("Player", "libmpv"))   // this overlay is the libmpv path; the AVPlayer path (HLS/DV) has its own
-        // --- Video ---
+        playbackStats(readMeter: nil)
+    }
+
+    func playbackStats(readMeter: ((PlaybackMeterInput) -> Void)?) -> [(String, String)] {
+        guard mpv != nil, let owner = activeLoadToken, callbackLoadToken(requiresLoadedFile: true) == owner,
+              nativeMediaAdmission?() != false else { return [] }
+        var rows = [("Player", "VortX Player (mpv)")]
+        func add(_ key: String, _ value: String?) {
+            if let value { rows.append((key, value)) }
+        }
+        add("Container", PlaybackInfo.container(getString("file-format")))
         let w = getInt("video-params/w"), h = getInt("video-params/h")
-        if w > 0 { rows.append(("Video", "\(w)×\(h)  \(getString("video-format") ?? getString("video-codec") ?? "")")) }
+        add("Resolution", PlaybackInfo.resolution(w, h))
+        add("Video codec", PlaybackInfo.videoCodec(getString("video-format")))
+        add("Decoded pixels", PlaybackInfo.pixels(getString("video-params/hw-pixelformat"))
+            ?? PlaybackInfo.pixels(getString("video-params/pixelformat")))
         let gamma = getString("video-params/gamma") ?? ""
         if w > 0, h > 0, callbackLoadToken(requiresLoadedFile: true) != nil {
-            let primaries = getString("video-params/primaries") ?? ""
             let range = switch PlaybackMetadataFacts.mpvRange(gamma) {
             case .pq: "HDR (PQ)"
             case .hlg: "HLG"
@@ -6955,7 +7249,9 @@ final class MPVMetalViewController: PlatformViewController {
             case .dolbyVision: "Dolby Vision"
             case .unknown: "Unknown"
             }
-            rows.append(("Input range", primaries.isEmpty ? range : "\(range)  \(primaries)"))
+            let primaries = getString("video-params/primaries") ?? ""
+            let known = ["bt.709", "bt.2020", "display-p3", "dci-p3"].contains(primaries)
+            rows.append(("Input range", known && range != "Unknown" ? "\(range) · \(primaries)" : range))
             if let appliedDynamicRange {
                 let target = appliedDynamicRange == .dolbyVision ? "Dolby Vision" : appliedDynamicRange.rawValue.uppercased()
                 rows.append(("Renderer request", target))
@@ -6963,52 +7259,86 @@ final class MPVMetalViewController: PlatformViewController {
             rows.append(("Display HDR output", "Unknown"))
         }
         let activeDecoder = getString("hwdec-current")
-        if MPVHardwareDecodePolicy.isSoftwareFallback(
-            requested: requestedHardwareDecoder, active: activeDecoder) {
-            rows.append(("Decode", "software (VideoToolbox unavailable)"))
-        } else {
-            rows.append(("Decode", activeDecoder ?? "software"))
+        if w > 0, h > 0 {
+            if MPVHardwareDecodePolicy.isSoftwareFallback(requested: requestedHardwareDecoder, active: activeDecoder) {
+                add("Video decoder", String(localized: "software (VideoToolbox unavailable)"))
+            } else {
+                switch activeDecoder {
+                case "no": add("Video decoder", String(localized: "Software"))
+                case "videotoolbox": add("Video decoder", String(localized: "Hardware · VideoToolbox"))
+                case "videotoolbox-copy": add("Video decoder", String(localized: "Hardware · VideoToolbox copy"))
+                default: break
+                }
+            }
+            add("Frame rate", PlaybackInfo.fps(diagnosticDouble("container-fps")))
+            add("Measured FPS", PlaybackInfo.fps(diagnosticDouble("estimated-vf-fps")))
+            add("Video bitrate", PlaybackInfo.bitrate(diagnosticDouble("video-bitrate")))
+            if let count = diagnosticInt("decoder-frame-drop-count"), count >= 0 {
+                add("Decoder drops", String(count))
+            }
         }
-        let fps = getDouble("container-fps")
-        if fps > 0 { rows.append(("FPS", String(format: "%.3f", fps))) }
-        // TOTAL AND RATE. This row used to show the bare cumulative frame-drop count, which reads as a burst:
-        // the Beta 13 report was "57 dropped frames" on a title that had been playing for 51 minutes with the
-        // last drop long behind it. The rate comes from the delta the 30-second receipt path already computes
-        // (FramePresentationDiagnosticsSnapshot.frameDropsPerMinute); no counter is added here, and before the
-        // first receipt of a mount (or off tvOS, where the receipt carries no frame-presentation snapshot) the
-        // row honestly shows the total alone rather than inventing a rate.
-        let dropped = getInt("frame-drop-count")
-        #if os(tvOS)
-        if let rate = lastReceiptFrameDropsPerMinute {
-            rows.append(("Dropped", "\(dropped) total, \(String(format: "%.0f", rate))/min"))
-        } else {
+        // tvOS already measures a rate on its separate 30-second receipt.
+        if let dropped = diagnosticInt("frame-drop-count"), dropped >= 0 {
+            #if os(tvOS)
+            if let rate = lastReceiptFrameDropsPerMinute {
+                rows.append(("Dropped", "\(dropped) total, \(String(format: "%.0f", rate))/min"))
+            } else {
+                rows.append(("Dropped", "\(dropped) total"))
+            }
+            #else
             rows.append(("Dropped", "\(dropped) total"))
+            #endif
         }
-        #else
-        rows.append(("Dropped", "\(dropped) total"))
-        #endif
-        // --- Audio (the soundbar / Atmos / passthrough diagnosis) ---
-        if let audio = getString("audio-codec-name") {
-            let ch = getInt("audio-params/channel-count"), sr = getInt("audio-params/samplerate")
-            var s = audio
-            if ch > 0 { s += "  \(ch)ch" }
-            if sr > 0 { s += "  \(sr / 1000)kHz" }
-            rows.append(("Audio in", s))
+        // --- Audio ---
+        if let track = diagnosticInt(MPVProperty.aid), track > 0 {
+            let audioStart = rows.count
+            add("Audio codec", PlaybackInfo.audioCodec(getString("audio-codec-name")))
+            // Encoded IEC carriers can report stereo at 192 kHz regardless of the
+            // programme. Only a known PCM format describes decoded samples.
+            let pcm = ["u8", "u8p", "s16", "s16p", "s32", "s32p", "float", "floatp", "double", "doublep"]
+            func pcmFormat(_ key: String) -> String? {
+                PlaybackInfo.audioFormat(channels: diagnosticInt("\(key)/channel-count"),
+                    layout: getString("\(key)/channels"), rate: diagnosticDouble("\(key)/samplerate"))
+            }
+            if let format = getString("audio-params/format"), pcm.contains(format) {
+                add("Audio format", pcmFormat("audio-params"))
+            }
+            add("Audio bitrate", PlaybackInfo.bitrate(diagnosticDouble("audio-bitrate")))
+            let driver = getString("current-ao")
+            switch driver {
+            case "avfoundation": add("Audio driver", "AVFoundation")
+            case "audiounit": add("Audio driver", "Audio Unit")
+            case "coreaudio", "coreaudio_exclusive": add("Audio driver", "Core Audio")
+            case "null": add("Audio driver", String(localized: "No audio output"))
+            default: break
+            }
+            if let driver, !driver.isEmpty, driver != "null", let format = getString("audio-out-params/format") {
+                if pcm.contains(format) {
+                    let parts = ["PCM", pcmFormat("audio-out-params")].compactMap { $0 }
+                    add("Audio output", parts.joined(separator: " · "))
+                } else if ["spdif-ac3", "spdif-dts", "spdif-dts-hd", "spdif-eac3", "spdif-truehd",
+                           "spdif-aac", "spdif-mp3"].contains(format) {
+                    add("Audio output", "IEC 61937")
+                }
+            }
+            if diagnosticInt(MPVProperty.aid) != track { rows.removeSubrange(audioStart...) }
         }
-        // The active AO is THE discriminator for #78/#101: "avfoundation" = the route opened via Apple's path
-        // (the fix), "audiounit" = the old path that goes silent on continuous-audio HDMI / "null" = no sound.
-        if let ao = getString("current-ao") { rows.append(("Audio out (AO)", ao)) }
-        let oc = getInt("audio-out-params/channel-count"), osr = getInt("audio-out-params/samplerate")
-        if oc > 0 { rows.append(("AO opened", osr > 0 ? "\(oc)ch  \(osr / 1000)kHz" : "\(oc)ch")) }
-        #if canImport(UIKit)
-        if let port = outputPortType?.rawValue { rows.append(("Route", port)) }
-        #endif
-        let spdif = getString("audio-spdif") ?? ""
-        rows.append(("Passthrough", spdif.isEmpty ? "off (decoding to PCM)" : "on"))
-        let cache = getDouble("demuxer-cache-duration")
-        if cache > 0 { rows.append(("Buffer", String(format: "%.0fs ahead", cache))) }
-        let speed = getDouble("speed")
-        if speed > 0, abs(speed - 1) > 0.01 { rows.append(("Speed", "\(speed.formatted())×")) }
+        if let readMeter {
+            if let handle = mpv, let transport = localNNTPPlaybackSample(owner: owner), transport.seekSettled {
+                let cache = MPVDemuxerCacheSnapshot.read(from: handle, includeMeterData: true)
+                let range = transport.position.flatMap { PlaybackMeterInput.bounds(at: $0, ranges: cache.meterRanges) }
+                readMeter(.init(path: .demux, revision: transport.seekGeneration, running: transport.playbackRequested,
+                                ahead: transport.cachedAhead, cached: range, inputBytesPerSecond: cache.integer("raw-input-rate"),
+                                dropped: diagnosticInt("frame-drop-count"),
+                                outputCount: w > 0 && h > 0 ? metalLayer.drawableGeneration : nil))
+            }
+        } else {
+            add("Buffer", PlaybackInfo.buffer(diagnosticDouble("demuxer-cache-duration")))
+        }
+        if let speed = diagnosticDouble("speed"), speed > 0, speed <= 100, abs(speed - 1) > 0.01 {
+            add("Speed", "\(speed.formatted())×")
+        }
+        guard callbackLoadToken(requiresLoadedFile: true) == owner, nativeMediaAdmission?() != false else { return [] }
         return rows
     }
 
@@ -7062,9 +7392,21 @@ final class MPVMetalViewController: PlatformViewController {
         )
     }
 
+    private func updateSubtitlePlacement(_ size: CGSize) {
+        let vertical = SubtitleStyle.isPortrait(size)
+        guard vertical != subtitlePortrait else { return }
+        subtitlePortrait = vertical
+        let style = SubtitleStyle.activeLook.adjustments
+        guard let portrait = style.portrait, portrait != style.position else { return }
+        let position = style.position(in: size)
+        setString("sub-pos", position.mpv)
+        setString("secondary-sub-pos", position.secondaryMPV)
+    }
+
     /// Re-apply the current subtitle appearance to a running player (used after a settings change).
     func applySubtitleStyle() {
-        for (name, value) in SubtitleStyle.mpvOptions(for: SubtitleStyle.activeLook) { setString(name, value) }
+        subtitlePortrait = SubtitleStyle.isPortrait(view.bounds.size)
+        for (name, value) in SubtitleStyle.mpvOptions(for: SubtitleStyle.activeLook, viewport: view.bounds.size) { setString(name, value) }
     }
 
     func command(
@@ -7309,7 +7651,8 @@ final class MPVMetalViewController: PlatformViewController {
     /// semantics. A failed reopen becomes an error so the UI can offer source recovery without marking the
     /// episode watched or advancing it.
     private func handleEndFileEOF(loadToken: PlayerLoadToken, seekEvidence: MPVSeekSettlementEvidence?) {
-        guard !previewSeekStormHasFailed(owner: loadToken) else { return }
+        guard seekEOFTerminalPark.owner != loadToken,
+              !previewSeekStormHasFailed(owner: loadToken) else { return }
         guard acceptsCurrentTerminalSeekEvent(seekEvidence, owner: loadToken), mpv != nil,
               PlayerLoadProvenanceState.accepts(
                 callbackToken: loadToken, activeToken: activeLoadToken
@@ -7361,9 +7704,23 @@ final class MPVMetalViewController: PlatformViewController {
     func parkAfterExhaustedSeekEOF(_ exhaustion: SeekEOFRecoveryExhaustion) {
         guard let owner = activeLoadToken, mpv != nil,
               seekEOFRecovery.acceptsExhaustion(exhaustion, owner: owner) else { return }
+        parkAfterTerminalFailure(owner: owner)
+    }
+
+    /// Keep Retry usable. Destroying the core here would make a fresh load a no-op.
+    func parkAfterTerminalFailure(owner: PlayerLoadToken) {
+        guard activeLoadToken == owner, mpv != nil else { return }
+        retirePendingTrailerPreparation()
         let paused = requestedPauseIntent
         seekEOFTerminalPark.park(owner: owner, pausedIntent: paused)
+        seekEOFRecoveryTimeout?.cancel(); seekEOFRecoveryTimeout = nil
+        seekEOFRecovery.cancel(owner: owner)
         _ = setFlag(MPVProperty.pause, true)
+    }
+
+    func takeLateOpenGrace(owner: PlayerLoadToken) -> Bool {
+        activeLoadToken == owner && lateOpenGrace.take(
+            owner: owner, now: ProcessInfo.processInfo.systemUptime)
     }
 
     private func beginSeekEOFRecoveryReloadSeek(loadToken: PlayerLoadToken) {
@@ -7389,6 +7746,7 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     private func failSeekEOFRecovery(loadToken: PlayerLoadToken, reason: String) {
+        guard seekEOFTerminalPark.owner != loadToken else { return }
         seekEOFRecoveryTimeout?.cancel(); seekEOFRecoveryTimeout = nil
         let intent = seekEOFRecovery.current
         if intent?.owner == loadToken, seekEOFRecovery.reloadIsInFlight(owner: loadToken),
@@ -8023,8 +8381,11 @@ final class MPVMetalViewController: PlatformViewController {
                         self?.framePresentationFileLoaded(loadToken: loadedToken)
                     }
                     #endif
+                    let openedAt = ProcessInfo.processInfo.systemUptime
                     DispatchQueue.main.async { [weak self] in
-                        self?.beginSeekEOFRecoveryReloadSeek(loadToken: loadedToken)
+                        guard let self, self.activeLoadToken == loadedToken else { return }
+                        self.lateOpenGrace.opened(owner: loadedToken, now: openedAt)
+                        self.beginSeekEOFRecoveryReloadSeek(loadToken: loadedToken)
                     }
                     #if os(macOS)
                     // The container already names the selected video track's size here, ahead of the
@@ -8058,13 +8419,18 @@ final class MPVMetalViewController: PlatformViewController {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.activeLoadToken == owner else { return }
                         self.resetMacVolumeBoost()
+                        NotificationCenter.default.post(name: PlayerSoundClock.routeChanged, object: self)
                     }
                 #elseif canImport(UIKit)
                 case MPV_EVENT_AUDIO_RECONFIG:
-                    guard self.startMuted, let owner = self.callbackLoadToken() else { break }
+                    guard let owner = self.callbackLoadToken() else { break }
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, self.activeLoadToken == owner, self.previewAudio else { return }
-                        if !self.restorePreviewSession() { self.setMuted(true) }
+                        guard let self, self.activeLoadToken == owner else { return }
+                        if !self.startMuted {
+                            NotificationCenter.default.post(name: PlayerSoundClock.routeChanged, object: self)
+                        } else if self.previewAudio, !self.restorePreviewSession(reconfigured: true) {
+                            self.deferPreviewSound()
+                        }
                     }
                 #endif
                 case MPV_EVENT_VIDEO_RECONFIG:

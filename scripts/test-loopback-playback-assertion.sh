@@ -118,7 +118,7 @@ const fs = require('node:fs'), path = require('node:path'), crypto = require('no
 const [sourcePath, output] = process.argv.slice(2);
 const bytes = fs.readFileSync(sourcePath), source = bytes.toString('utf8');
 const sha = value => crypto.createHash('sha256').update(value).digest('hex');
-if (sha(bytes) !== '93dbeab9d98a9293ddc9142a1edae531ece2e87d5f3f11a5762555eaa86ffd2f')
+if (sha(bytes) !== '6191960f74fdea48c12603950922a8b074fa61311b216464e4d4c76911d96f30')
   throw new Error('Actual helper changed: review complete source and deliberately repin, never rewrite methods');
 const selector = '#if canImport(UIKit)', selected = '#if LOOPBACK_PLAYBACK_ASSERTION_RAM_UIKIT';
 const importLine = 'import UIKit\n', seamLine = '// UIKit supplied only by the explicit RAM test seam.\n';

@@ -10,6 +10,7 @@ import AppKit
 /// Mac/wide iPad and a compact bottom bar on phones/narrow iPad. One route owner still drives
 /// every destination; overflow never creates a second Settings or Add-ons presentation host.
 struct iOSRootView: View {
+    @Environment(\.simpleViewOptions) private var simpleViewOptions
     let launchReady: Bool
 
     /// The seven destinations, in display order: Home · Discover · Live · Library · Search · Add-ons
@@ -105,6 +106,7 @@ struct iOSRootView: View {
     @FocusState private var tabFocus: MacBrowseFocus?
     /// The persistent desktop search field's text and focus state.
     @State private var macQuery = ""
+    @State private var macQueryViewer: SearchHistoryStore.Viewer?
     @State private var macSearchPresented = false
     @FocusState private var macSearchFocused: Bool
     #endif
@@ -293,14 +295,33 @@ struct iOSRootView: View {
         .onValueChange(of: controllerTabs) { _ in controllerMenuOpen = false }
     }
 
+    private var posterTrailerShellVisible: Bool {
+        guard launchReady, shellVisible, !controllerMenuOpen, quickViewPresenter.presentation == nil,
+              updates.prompt == nil, !showSeedingNag else { return false }
+        #if os(macOS)
+        return !macSearchPresented && !macSearchFocused && updateCheckFeedback == nil
+        #else
+        return true
+        #endif
+    }
+
     /// Keeps the base presentation subtree in its own inferred type so the root's long-lived
     /// observation and presentation modifiers do not all participate in one SwiftUI type-check.
     private var shellPresentation: some View {
         controllerNavigationShell
+        .modifier(ViewerTypography())
+        .modifier(PosterTrailerHost(enabled: posterTrailerShellVisible))
         .trailerAutoplayCovered(!launchReady || !shellVisible || controllerMenuOpen
                                 || quickViewPresenter.presentation != nil || updates.prompt != nil || showSeedingNag)
         #if os(macOS)
         .trailerAutoplayCovered(macSearchPresented || updateCheckFeedback != nil)
+        .modifier(SearchViewerObserver {
+            macQuery = ""
+            macQueryViewer = nil
+            macSearchPresented = false
+            macSearchFocused = false
+            MacSearchBridge.shared.pending = nil
+        })
         #endif
         .environment(\.cinemaQuickViewPresenter, quickViewPresenter)
         .vortxNativeNavigationAppearance()
@@ -376,7 +397,9 @@ struct iOSRootView: View {
             #if !os(tvOS)
             // Never route to a hidden tab (#117 x #120): with Library hidden the offline launch
             // falls through to Settings, which is unhideable.
-            if !hideLibraryTab, downloads.permitsLibrary, downloads.records.contains(where: { $0.state == .completed }) {
+            if !hideLibraryTab, downloads.permitsLibrary,
+               downloads.records.contains(where: { $0.state == .completed }) ||
+                OfflineViewer.current.map({ !OfflineLibrary.shared.copies(for: $0).isEmpty }) == true {
                 // The Downloads screen lives INSIDE the Library tab's NavigationStack (the pill's
                 // value route), which the shell cannot reach directly: stage the push for the stack
                 // to consume when it mounts, then switch to Library.
@@ -659,7 +682,10 @@ struct iOSRootView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.Palette.textSecondary)
-            TextField(text: $macQuery) {
+            TextField(text: Binding(get: { macQuery }, set: { value in
+                macQueryViewer = SearchHistoryStore.currentViewer(includingKids: true)
+                macQuery = value
+            })) {
                 Text("Search movies or series").foregroundStyle(Theme.Palette.textTertiary)
             }
             .textFieldStyle(.plain)
@@ -699,9 +725,10 @@ struct iOSRootView: View {
 
     private func submitMacSearch() {
         let query = macQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return }
+        guard !query.isEmpty, let viewer = macQueryViewer,
+              viewer == SearchHistoryStore.currentViewer(includingKids: true) else { return }
         let destination = searchDestination
-        if destination != .home { MacSearchBridge.shared.pending = query }
+        if destination != .home { MacSearchBridge.shared.pending = .init(query: query, viewer: viewer) }
         selectTab(destination)
         macSearchPresented = false
     }
@@ -731,6 +758,7 @@ struct iOSRootView: View {
                     } navigation: {
                         bottomTabBarRow
                     }
+                    .environment(\.cinemaCompactTopNavigation, simpleViewOptions.compactTop)
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
@@ -875,13 +903,13 @@ struct iOSRootView: View {
                         }
                     }
                 Text(item.title)
-                    .font(.system(size: 14, weight: selected ? .bold : .semibold))
+                    .font(.system(size: simpleViewOptions.comfortable ? 16 : 14, weight: selected ? .bold : .semibold))
                     .fixedSize(horizontal: true, vertical: false)
             }
             .foregroundStyle(selected ? Theme.Palette.onAccent : .white)
             .vortxGlassInk(!selected)
             .padding(.horizontal, 14)
-            .frame(minHeight: 44)
+            .frame(minHeight: simpleViewOptions.controlHeight(44))
             .vortxGlassActive(selected, in: Capsule())
             .contentShape(Rectangle())
         }
@@ -948,7 +976,8 @@ struct iOSRootView: View {
 
     private var compactTabLayout: (primary: [Tab], overflow: [Tab]) {
         TabBarPrefs.compactLayout(visible: visibleTabs, preferred: [.home, .discover, .library, .search],
-                                  maximumItems: controllerEnabled ? 4 : 5)
+                                  maximumItems: simpleViewOptions.compactTabLimit(controller: controllerEnabled,
+                                                                                   label: compactLabelSize))
     }
 
     private var overflowTabMenu: some View {
@@ -994,7 +1023,8 @@ struct iOSRootView: View {
                                  downloadBadge: Bool = false) -> some View {
         CinemaCompactTabLabel(title: title, icon: icon, selected: selected,
                               downloadBadge: downloadBadge ? activeDownloadCount : nil,
-                              fontSize: compactLabelSize)
+                              fontSize: simpleViewOptions.comfortable ? max(13, compactLabelSize) : compactLabelSize,
+                              minimumHeight: simpleViewOptions.controlHeight(44))
     }
 
     /// Quiet, persistent "You're offline" strip (#120), shown across every tab while the device has no
@@ -1027,7 +1057,7 @@ struct iOSRootView: View {
     }
 
     /// Quiet update strip shown across every tab when a newer release is available and not yet
-    /// dismissed for that version. Tapping opens the downloads page; the × remembers this version.
+    /// dismissed for that version. Open only its exact release page. The × remembers this version.
     @ViewBuilder private var updateBanner: some View {
         // Suppress while the modal popup is pending so the user isn't nagged twice; the banner is the quiet
         // fallback for after the popup is dismissed (dismissing it sets dismissedUpdateVersion, so the banner
@@ -1038,15 +1068,25 @@ struct iOSRootView: View {
             // matches the offline strip's treatment (surface fill + bottom hairline) while still reading as
             // actionable via the accent icon and title.
             HStack(spacing: 10) {
-                Image(systemName: "arrow.down.circle.fill").font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(Theme.Palette.accent)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Update available").font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Theme.Palette.accent)
-                    Text("\(u.name) · tap to get it")
-                        .font(.system(size: 12)).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+                Button {
+                    guard updates.available == u, let url = u.releasePageURL else { return }
+                    openURL(url)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.down.circle.fill").font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(Theme.Palette.accent)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Update available").font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(Theme.Palette.accent)
+                            Text("\(u.name) · tap to get it")
+                                .font(.system(size: 12)).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                    }
+                    .contentShape(Rectangle())
                 }
-                Spacer(minLength: 8)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Update available: \(u.name). Opens the downloads page.")
                 Button { dismissedUpdateVersion = u.key } label: {
                     Image(systemName: "xmark").font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Theme.Palette.textSecondary)
@@ -1062,20 +1102,8 @@ struct iOSRootView: View {
                         Rectangle().fill(Theme.Palette.hairline).frame(height: 0.5)
                     }
             }
-            .contentShape(Rectangle())
-            .onTapGesture { openReleasesPage() }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Update available: \(u.name). Opens the downloads page.")
-            .accessibilityAddTraits(.isButton)
             .transition(.move(edge: .top).combined(with: .opacity))
         }
-    }
-
-    /// Open the GitHub releases page (where the signed IPA / dmg lives) in the browser. Cross-platform
-    /// via SwiftUI's openURL, so no UIKit/AppKit import is needed here.
-    private func openReleasesPage() {
-        guard let url = URL(string: "https://github.com/VortXTV/VortX/releases/latest") else { return }
-        openURL(url)
     }
 
     #if !os(tvOS)
@@ -1130,6 +1158,8 @@ private enum CinemaCompactBottomInsetKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    @Entry var cinemaCompactTopNavigation = false
+
     var cinemaCompactBottomInset: CGFloat {
         get { self[CinemaCompactBottomInsetKey.self] }
         set { self[CinemaCompactBottomInsetKey.self] = newValue }
@@ -1139,6 +1169,7 @@ extension EnvironmentValues {
 /// Shipping and offline render fixtures share the same inset owner, so the floating pill reserves
 /// scroll clearance while the screen's safe-area background can continue behind and around it.
 struct CinemaCompactNavigationShell<Screen: View, Navigation: View>: View {
+    @Environment(\.cinemaCompactTopNavigation) private var compactTop
     @ViewBuilder let screen: Screen
     @ViewBuilder let navigation: Navigation
 
@@ -1148,7 +1179,7 @@ struct CinemaCompactNavigationShell<Screen: View, Navigation: View>: View {
                 .environment(\.cinemaCompactBottomInset, viewport.safeAreaInsets.bottom)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { navigation }
+        .safeAreaInset(edge: compactTop ? .top : .bottom, spacing: 0) { navigation }
     }
 }
 
@@ -1180,6 +1211,7 @@ struct CinemaCompactTabLabel: View {
     let selected: Bool
     var downloadBadge: Int? = nil
     var fontSize: CGFloat = 12
+    var minimumHeight: CGFloat = 44
 
     var body: some View {
         VStack(spacing: 4) {
@@ -1210,7 +1242,7 @@ struct CinemaCompactTabLabel: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
-        .frame(maxWidth: .infinity, minHeight: 44)
+        .frame(maxWidth: .infinity, minHeight: minimumHeight)
         .padding(.bottom, 2)
         .contentShape(Rectangle())
     }
@@ -1253,6 +1285,20 @@ private struct iOSCWDetailTarget: Hashable {
     let intent: HomeContinueWatchingSelection.Intent
 }
 
+private struct iOSLibraryCWDetailTarget: Hashable {
+    let item: FeaturedHeroItem
+    let resumeSeconds: Double?
+    let videoID: String?
+    let owner: PlaybackMutationTarget
+
+    init(_ rail: RailItem, owner: PlaybackMutationTarget) {
+        item = .from(rail: rail)
+        resumeSeconds = rail.resumeSeconds
+        videoID = rail.cwVideoId
+        self.owner = owner
+    }
+}
+
 /// A quick-view Watch intent. Detail owns authoritative metadata/source settlement; this value only says
 /// that the viewer explicitly chose Watch, keeping it distinct from a plain Details navigation. It remains
 /// module-visible so the paginated category browser can preserve that distinction after resolving a `tmdb:` id.
@@ -1287,6 +1333,25 @@ private struct iOSCWRenderSnapshot {
     let status: String?
 }
 
+private struct iOSCWDisplayedRows {
+    let display: CWDisplayProjection
+    let provenance: iOSCWProducerProvenance
+    let items: [RailItem]
+    let unknownSections: [HomeContinueSection<RailItem>]
+    let status: String?
+    let hasQueue: Bool
+}
+
+private extension iOSCWRenderSnapshot {
+    @MainActor func displaying(_ calendar: ReleaseCalendarModel, active: Bool) -> iOSCWDisplayedRows {
+        let display = CWDisplayProjection(source: provenance.source, target: provenance.intent.context.nativeTarget,
+                                          calendar: calendar, active: active && !items.isEmpty)
+        let grouped = display.groups(items)
+        return .init(display: display, provenance: provenance, items: grouped.items,
+                     unknownSections: display.unknownSections(grouped.unknown), status: status, hasQueue: !items.isEmpty)
+    }
+}
+
 private struct iOSCWPresentationSnapshot {
     let selection: HomeContinueWatchingSelection.Snapshot
     let render: iOSCWRenderSnapshot
@@ -1319,6 +1384,7 @@ private struct HomeCinemaAtmosphere: View {
 }
 
 struct iOSHomeView: View {
+    @Environment(\.browseDecorations) private var decorations
     /// True only when this is the visible tab; gates the macOS window-titlebar wordmark (#46).
     var isActive: Bool = true
     var onBrowse: (() -> Void)? = nil
@@ -1340,6 +1406,14 @@ struct iOSHomeView: View {
     @StateObject private var heroOwner = HomeHeroOwner()
     private var hero: FeaturedHeroModel { heroOwner.model }
     @ObservedObject private var homeTaste = HomeTaste.shared
+    @ObservedObject private var feedback = RecommendationFeedback.shared
+    @State private var recommendationNotice: RecommendationNotice?
+    private var recommendationActions: RecommendationActions? {
+        RecommendationActions(feedback.viewer, notice: $recommendationNotice)
+    }
+    private var visibleInterests: [ForYouRowsModel.Row] {
+        feedback.visibleInterests(forYouRows, store: forYou)
+    }
     @StateObject private var topPicks = TopPicksModel()   // local recommendations from this profile's history
     @StateObject private var becauseYouWatched = BecauseYouWatchedModel()   // "Because you watched <title>" rail, seeded from recent watches
     @StateObject private var traktRails = TraktRailsModel()   // Trakt watchlist as a client-side rail (dormant with empty creds)
@@ -1355,6 +1429,23 @@ struct iOSHomeView: View {
     @AppStorage("vortx.home.showCuratedRails") private var showCuratedRails = true   // owner-toggleable: hide the built-in editorial rails
     @ObservedObject private var collectionsHub = CollectionsHubModel.shared   // Collections hub (shared singleton)
     @ObservedObject private var imported = ImportedCatalogs.shared   // user-imported list catalogs, rendered as Home rows
+    @ObservedObject private var homeLayout = HomeCatalogueStore.shared
+    @State private var homeWatchSnapshot: HomeWatchSnapshot?
+    private var catalogueVisibility: HomeCatalogueVisibility {
+        .init(revision: homeLayout.revision, owner: homeLayout.owner?.id, expanded: homeLayout.window.expanded,
+              railHidden: railPrefs.isHidden(.addonCatalogs), hidden: homeCatalogPrefs.hidden)
+    }
+    private var cataloguePresentation: HomeCataloguePresentation {
+        .init(board: core.boardRows, layout: homeLayout.layout, hidden: homeCatalogPrefs.hidden,
+              demand: core.homeCatalogueDemand)
+    }
+    private var visibleHomeRows: [CoreBoardRow] {
+        // Stations use the filtered Live shelf. Bare catalogue IDs are never
+        // hero, recommendation, warm-up or keyboard candidates.
+        guard !profiles.needsPicker, !railPrefs.isHidden(.addonCatalogs) else { return [] }
+        return cataloguePresentation.visibleRows(expanded: homeLayout.window.expanded)
+            .filter { !LiveGuideChannel.isLinearType($0.type) }
+    }
     @ObservedObject private var railPrefs = HomeRailPreferences.shared   // user's Home row order + hidden set (Continue Watching stays pinned first)
     @ObservedObject private var homeCatalogPrefs = CatalogPreferences.shared
     private var showCollectionsHub: Bool { homeCatalogPrefs.showCollectionsHome }
@@ -1379,16 +1470,23 @@ struct iOSHomeView: View {
         Binding(get: { player }, set: { player = $0 })
     }
     @State private var continueWatchingRequestID: UUID?
+    @State private var resumeTask: Task<Void, Never>?
     /// Owns the post-playback source contribution started by a direct resume.
     /// Cancellation must follow Home teardown instead of escaping in a detached task.
     @State private var resumeHoardTask: Task<Void, Never>?
     #if os(macOS)
     /// macOS keyboard browse: which Home poster card is focused. Passed to each rail so its cards become
     /// `.focusable()` and join native arrow traversal; nil on iOS (this whole member is macOS-only).
+    @Environment(\.layoutDirection) private var layoutDirection
     @FocusState private var macFocus: MacBrowseFocus?
+    @State private var macGenreIDs: [String: [String]] = [:]
+    @State private var macCatalogueIDs: [String: [String]] = [:]
     /// Debounces the focus -> hero feature: focus churns rapidly as the rails enrich, so we wait for ~300ms
     /// of focus stability before cross-fading the billboard (otherwise the hero flickers every 0.3-0.5s).
     @State private var macFocusDebounceTask: Task<Void, Never>?
+    @State private var macReleaseIDs: [String] = []
+    @State private var macDiscoveryRows: [DiscoverShelfKeyboard.Targets] = []
+    @State private var macStationIDs: [String: [String]] = [:]
     #endif
 
     /// All Home rail items in display order (Continue Watching first, then catalog rows), as
@@ -1463,7 +1561,7 @@ struct iOSHomeView: View {
                 localItemsOverride: incoming)
         }
         let selection = snapshot.selection
-        let residentCatalog = core.boardRows.flatMap(\.items)
+        let residentCatalog = visibleHomeRows.flatMap(\.items)
         let items = selection.items.map {
             // Remote private history keeps its own bounded snapshot. Local history can reuse public
             // metadata already resident in the catalog/detail; drawing a shelf never fetches anything.
@@ -1471,7 +1569,7 @@ struct iOSHomeView: View {
                 return RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster,
                                 progress: selection.displayProgress[$0.id] ?? $0.progress,
                                 cwVideoId: $0.state.videoId, cwUpNext: $0.isUpNext, caption: selection.captions[$0.id],
-                                resumeSeconds: $0.resumeSeconds)
+                                resumeSeconds: $0.resumeSeconds, permitsFocusLookup: false, cwState: $0.state)
             }
             return cinemaHistoryRailItem($0, catalog: residentCatalog, residentMeta: core.metaDetails?.meta)
         }
@@ -1509,7 +1607,7 @@ struct iOSHomeView: View {
         var out = continueWatching.provenance.source.isPrivate ? [] : continueWatching.items
         let suggestions = homeSuggestions
         out += (suggestions.top + (suggestions.watched?.items ?? [])).map { RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0) }
-        out += core.boardRows.flatMap { $0.items }.map {
+        out += visibleHomeRows.flatMap { $0.items }.map {
             RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0,
                      background: $0.background, description: $0.description, releaseInfo: $0.releaseInfo,
                      imdbRating: $0.imdbRating, genres: $0.genres)
@@ -1525,7 +1623,22 @@ struct iOSHomeView: View {
     private var macRails: [(title: String, ids: [String])] {
         var rails: [(String, [String])] = []
         // Continue Watching is pinned first (not part of HomeRailPreferences), matching the render order.
-        if !continueWatchingItems.isEmpty { rails.append((String(localized: "Continue Watching"), continueWatchingItems.map(\.id))) }
+        let watchHistory = homeWatchSnapshot?.presentation(for: continueWatchingSnapshot) ?? .init()
+        let rendered = continueWatchingRenderSnapshot.displaying(releaseCalendar, active: isActive && path.isEmpty)
+        for group in HomeContinueSection.sections(items: rendered.items, split: homeLayout.layout.watching.split)
+            + rendered.unknownSections {
+            rails.append((group.title, group.items.map(\.id)))
+        }
+        if let ids = macStationIDs[LiveStationKeyboard.pinned], !ids.isEmpty {
+            rails.append((LiveStationKeyboard.pinned, ids))
+        }
+        if !watchHistory.recent.isEmpty {
+            rails.append((String(localized: "Recently Watched"), watchHistory.recent.map(\.homeFocusID)))
+        }
+        func add<Card: HomeWatchCard>(_ title: String, _ items: [Card]) {
+            let ids = watchHistory.visible(items).map(\.id)
+            if !ids.isEmpty { rails.append((title, ids)) }
+        }
         // Walk the SAME arranged, non-hidden order the body renders so keyboard traversal matches the screen.
         // Only the keyboard-navigable card rails contribute (the hub/upcoming/etc. rails were never in this
         // nav model); the rest are skipped, exactly as before, just now honoring order + hidden.
@@ -1533,18 +1646,35 @@ struct iOSHomeView: View {
         for section in railPrefs.arrange(HomeRail.iOSDefaultOrder) where !railPrefs.isHidden(section) {
             switch section {
             case .forYou:
-                if forYouEnabled { for row in forYouRows.interestRows { rails.append((row.title, row.items.map(\.id))) } }
+                if forYouEnabled { for row in visibleInterests { add(row.title, row.items) } }
             case .smartCollections:
                 for row in forYouRows.collectionRows { rails.append((row.title, row.items.map(\.id))) }
             case .topPicks:
-                if !suggestions.top.isEmpty { rails.append((String(localized: "Top Picks for you"), suggestions.top.map(\.id))) }
+                add(String(localized: "Top Picks for you"), suggestions.top)
             case .becauseYouWatched:
-                if let rail = suggestions.watched { rails.append((rail.title, rail.items.map(\.id))) }
+                if let rail = suggestions.watched { add(rail.title, rail.items) }
             case .addonCatalogs:
-                for row in core.boardRows where !row.items.isEmpty { rails.append((row.title, row.items.map(\.id))) }
+                if !profiles.needsPicker, !macReleaseIDs.isEmpty {
+                    rails.append((HomeReleaseKeyboard.rail, macReleaseIDs))
+                }
+                if !profiles.needsPicker {
+                    rails += macDiscoveryRows.map { ($0.rail, $0.ids) }
+                    rails += cataloguePresentation.keyboardRails(expanded: homeLayout.window.expanded,
+                        genreIDs: macGenreIDs, boardLabel: { row in
+                            LiveGuideChannel.isLinearType(row.type) ? LiveStationKeyboard.provider(row.id)
+                                : HomeCatalogueLayout.catalogue(row.id)
+                        }) { row in
+                            if LiveGuideChannel.isLinearType(row.type) {
+                                return macStationIDs[LiveStationKeyboard.provider(row.id)] ?? []
+                            }
+                            if let ids = macCatalogueIDs[HomeCatalogueLayout.catalogue(row.id)] { return ids }
+                            let cards = LiveTypes.contains(row.type) ? row.items : watchHistory.visible(row.items)
+                            return cards.map(\.id)
+                        }
+                }
             case .editorialCollections:
                 if showCuratedRails {
-                    for c in curated.collections where !c.items.isEmpty { rails.append((c.title, c.items.map(\.id))) }
+                    for c in curated.collections { add(c.title, c.items) }
                 }
             default: break
             }
@@ -1569,8 +1699,9 @@ struct iOSHomeView: View {
             macFocus = .card(rail: rails[0].title, item: rails[0].ids[0]); return
         }
         switch direction {
-        case .left:  i = max(0, i - 1)
-        case .right: i = min(rails[r].ids.count - 1, i + 1)
+        case .left, .right:
+            let forward = (direction == .right) != (layoutDirection == .rightToLeft)
+            i = max(0, min(rails[r].ids.count - 1, i + (forward ? 1 : -1)))
         case .up:    if r > 0 { r -= 1; i = min(i, rails[r].ids.count - 1) }
         case .down:  if r < rails.count - 1 { r += 1; i = min(i, rails[r].ids.count - 1) }
         @unknown default: break
@@ -1578,9 +1709,26 @@ struct iOSHomeView: View {
         macFocus = .card(rail: rails[r].title, item: rails[r].ids[i])
     }
 
+    /// Splitting the resume queue changes rail titles, and Hide may retire the focused card.
+    /// Preserve the item when it still has a visible target. Never take focus from the tab bar.
+    private func restoreWatchingFocus() {
+        if case .tab = macFocus { return }
+        let rails = macRails
+        if case let .card(rail, item) = macFocus {
+            if rails.contains(where: { $0.title == rail && $0.ids.contains(item) }) { return }
+            if let next = rails.first(where: { $0.ids.contains(item) }) {
+                macFocus = .card(rail: next.title, item: item)
+                return
+            }
+        }
+        if let first = rails.first, let id = first.ids.first {
+            macFocus = .card(rail: first.title, item: id)
+        } else { macFocus = nil }
+    }
+
     /// Changes whenever the Home rails gain/lose content, so focus-seeding can retry once rails hydrate.
     private var macRailSeedKey: Int {
-        continueWatchingItems.count + homeSuggestions.top.count + (homeSuggestions.watched?.items.count ?? 0) + core.boardRows.count
+        continueWatchingItems.count + homeSuggestions.top.count + (homeSuggestions.watched?.items.count ?? 0) + visibleHomeRows.count
             + (showCuratedRails ? curated.collections.count : 0) + railPrefs.hidden.count
     }
 
@@ -1603,15 +1751,15 @@ struct iOSHomeView: View {
         // If the same title is ALSO in a loaded catalog row, seed from that CoreMeta instead: it carries
         // the links-derived rating/year/genres (and a synopsis), so the hero shows its meta immediately,
         // no network round-trip. Falls back to the bare CW seed + enrichment for titles not in a catalog.
-        let metaByID = Dictionary(core.boardRows.flatMap { $0.items }.map { ($0.id, $0) },
+        let metaByID = Dictionary(visibleHomeRows.flatMap { $0.items }.map { ($0.id, $0) },
                                   uniquingKeysWith: { first, _ in first })
         // Overlay profiles seed from their own watch overlay, never the account's CW.
-        let cwSource = localContinueWatchingItems
+        let cwSource = localContinueWatchingItems.filter { !LiveGuideChannel.isLinearType($0.type) }
         var items: [FeaturedHeroItem] = cwSource.prefix(3).map { cw in
             if let meta = metaByID[cw.id] { return FeaturedHeroItem.from(meta: meta) }
             return FeaturedHeroItem.from(cw: cw)
         }
-        if let row = core.boardRows.first(where: { !$0.items.isEmpty }) {
+        if let row = visibleHomeRows.first(where: { !$0.items.isEmpty }) {
             items += row.items.prefix(3).map(FeaturedHeroItem.from(meta:))
         }
         return items
@@ -1664,11 +1812,15 @@ struct iOSHomeView: View {
         }
     }
 
-    private var homeAmbientCanvas: some View {
-        HomeHeroBackdrop(model: hero, tint: heroOwner.tint,
-                         canvas: theme.canvas, fallbackAccent: theme.accent,
-                         reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased,
-                         reach: FeaturedHeroView.heroHeight + Self.homeHeroExtension + 180)
+    @ViewBuilder private var homeAmbientCanvas: some View {
+        if decorations {
+            HomeHeroBackdrop(model: hero, tint: heroOwner.tint,
+                             canvas: theme.canvas, fallbackAccent: theme.accent,
+                             reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased,
+                             reach: FeaturedHeroView.heroHeight + Self.homeHeroExtension + 180)
+        } else {
+            theme.canvas
+        }
     }
 
     #if os(macOS)
@@ -1692,8 +1844,10 @@ struct iOSHomeView: View {
 
     @ViewBuilder
     private var homeNavigation: some View {
-        let renderedContinueWatching = continueWatchingRenderSnapshot
+        let renderedContinueWatching = continueWatchingRenderSnapshot.displaying(releaseCalendar,
+            active: isActive && scenePhase == .active && path.isEmpty && player == nil)
         let renderedNextEpisodes = continueWatchingSnapshot.nextEpisodes.filter(TraktNextEpisodeHomeRow.permitsOpening)
+        let watchHistory = homeWatchSnapshot?.presentation(for: continueWatchingSnapshot) ?? .init()
         NavigationStack(path: pathBinding) {
             // The hero is the first scrolling element (an ambient billboard header), not a
             // behind-the-scroll backdrop: that keeps its Play / Trailer buttons + the tappable poster
@@ -1739,21 +1893,26 @@ struct iOSHomeView: View {
                     #else
                     Color.clear.frame(height: 0).backToTopMarker(key: TabScrollKeys.home, active: isActive)
                     #endif
-                    HStack {
+                    FlowLayout(spacing: Theme.Space.sm) {
                         HomeSurpriseButton(isActive: isActive, candidates: homeSurpriseCandidates) { homeSurpriseRoute = $0 }
-                        Spacer(minLength: 0)
+                        HomeCatalogueEditorLink()
                     }
                     .padding(.horizontal, Theme.Space.md)
-                    if !renderedContinueWatching.items.isEmpty {
+                    if renderedContinueWatching.hasQueue {
+                        CWDisplayBar(display: renderedContinueWatching.display, hasMatches: !renderedContinueWatching.items.isEmpty)
+                    }
+                    ForEach(HomeContinueSection.sections(items: renderedContinueWatching.items,
+                                                          split: homeLayout.layout.watching.split)
+                            + renderedContinueWatching.unknownSections) { group in
                         // Continue Watching is PINNED first (not part of HomeRailPreferences): it is a resume
                         // queue stepped through in recency order, not a browse surface. A CW card tap resumes
-                        // the exact last-played stream straight into the player (#11), falling back to opening
-                        // detail when no remembered link fits. Long-press offers "Remove from Continue Watching".
-                        homeRail(PosterRail(title: String(localized: "Continue Watching"),
+                        // the exact last-played stream or finds a fresh source for the same target.
+                        // Long-press still offers Details and Remove from Continue Watching.
+                        homeRail(PosterRail(title: group.title,
                                             eyebrow: renderedContinueWatching.provenance.source.isPrivate
                                                 ? "From \(renderedContinueWatching.provenance.source.label)"
                                                 : String(localized: "Pick up where you left off"),
-                                            items: renderedContinueWatching.items,
+                                            items: group.items,
                                             onTap: {
                                                 handleContinueWatchingTap(
                                                     $0,
@@ -1777,6 +1936,8 @@ struct iOSHomeView: View {
                                                 renderedContinueWatching.provenance.source.isPrivate
                                                 ? "From \(renderedContinueWatching.provenance.source.label)"
                                                 : nil))
+                            .environment(\.cwDisplay, renderedContinueWatching.display)
+                            .posterTrailerWhile { renderedContinueWatching.provenance.intent.isCurrent() }
                     }
                     if let status = renderedContinueWatching.status {
                         Text(status).font(.caption).foregroundStyle(.secondary).padding(.horizontal, Theme.Space.md)
@@ -1785,17 +1946,21 @@ struct iOSHomeView: View {
                         guard TraktNextEpisodeHomeRow.permitsOpening(offer) else { return }
                         path.append(TraktNextEpisodeHomeRoute(offer: offer))
                     }
+                    LiveStationShelf(source: .home, active: isActive) { path.append($0) }
+                    if let snapshot = homeWatchSnapshot, !watchHistory.recent.isEmpty {
+                        recentlyWatchedRail(watchHistory.recent, snapshot: snapshot)
+                    }
                     // Every other Home section renders in the user's arranged order, minus the hidden ones
                     // (HomeRailPreferences). Default order + nothing hidden == today's Home exactly, so this is
                     // a no-op until the user customizes via the "Customize Home" editor.
                     ForEach(railPrefs.arrange(HomeRail.iOSDefaultOrder)) { section in
                         if !railPrefs.isHidden(section) {
-                            homeSection(section)
+                            homeSection(section, watchHistory: watchHistory)
                         }
                     }
                     // Use the profile-aware CW source so an overlay profile WITH history never reads as
                     // empty, and one with none still shows the empty state honestly.
-                    if core.boardRows.isEmpty && renderedContinueWatching.items.isEmpty && renderedNextEpisodes.isEmpty {
+                    if core.boardRows.isEmpty && !renderedContinueWatching.hasQueue && renderedNextEpisodes.isEmpty && watchHistory.recent.isEmpty && core.homeCatalogueDemand == nil {
                         emptyState
                     }
                 }
@@ -1804,6 +1969,7 @@ struct iOSHomeView: View {
             // A scroll gesture quiets the ambient hero rotation (resumes after inactivity), the
             // billboard never yanks the page while the user is browsing (#53).
             .scrollDismissesHeroRotation(model: hero)
+            .homeWatchReading(isActive && !playbackGate.playerActive ? homeLayout.watchRequest : nil, into: $homeWatchSnapshot)
             .task(id: isActive && scenePhase == .active && continueWatchingSource == "trakt") {
                 guard isActive, scenePhase == .active, continueWatchingSource == "trakt" else { return }
                 HomeContinueWatchingSelection.refreshVisibleTraktNextEpisodes(core: core, profiles: profiles)
@@ -1817,6 +1983,9 @@ struct iOSHomeView: View {
             }
             // Re-tapping the active Home tab scrolls back to the top anchor above the hero.
             .scrollToTopOnBump(TabScrollKeys.home)
+            .disablePosterTrailers(!isActive || !path.isEmpty || homeSurpriseRoute != nil || showSignIn
+                || showCustomizeHome || interestsPresentation != nil || unavailableContinueWatching != nil
+                || player != nil || continueWatchingRequestID != nil)
             // A floating back-to-top button appears once you scroll past the fold (#8); it bumps the same
             // signal as a tab re-tap, so it shares the anchor and animation above.
             .backToTopButton(key: TabScrollKeys.home, active: isActive)
@@ -1826,7 +1995,37 @@ struct iOSHomeView: View {
             // keys, so onMoveCommand attached to the stack never fired (the "Mac arrow-key nav dead" report).
             // On plain SwiftUI/macOS, .focusable() + .focusSection() join the Tab loop but do NOT bind arrows
             // to focus movement (unlike tvOS). advanceMacFocus walks the rails and sets macFocus.
-            .onMoveCommand { advanceMacFocus($0) }
+            .environment(\.sourceFocusVisible, isActive && scenePhase == .active && path.isEmpty && player == nil)
+            .onMoveCommand {
+                SourceFocus.shared.directionMoved()
+                advanceMacFocus($0)
+            }
+            .environment(\.homeReleaseFocus, $macFocus)
+            .onPreferenceChange(LiveStationKeyboard.self) { ids in
+                macStationIDs = ids
+                if isActive { restoreWatchingFocus() }
+            }
+            .onPreferenceChange(HomeReleaseKeyboard.self) { ids in
+                macReleaseIDs = ids
+                if isActive { restoreWatchingFocus() }
+            }
+            .onPreferenceChange(DiscoverShelfKeyboard.self) { rows in
+                let previous = macDiscoveryRows
+                macDiscoveryRows = rows
+                guard isActive, path.isEmpty else { return }
+                if case let .card(rail, id) = macFocus, let old = previous.first(where: { $0.rail == rail }),
+                   let next = rows.first(where: { $0.rail == rail })?.restoring(id, from: old) {
+                    macFocus = .card(rail: rail, item: next)
+                } else { restoreWatchingFocus() }
+            }
+            .onPreferenceChange(HomeGenreKeyboard.self) { ids in
+                macGenreIDs = ids
+                if isActive { restoreWatchingFocus() }
+            }
+            .onPreferenceChange(HomeCatalogueKeyboard.self) { ids in
+                macCatalogueIDs = ids
+                if isActive && path.isEmpty { restoreWatchingFocus() }
+            }
             // Escape steps focus up a level: drop the focused card so the keyboard browse returns to a
             // neutral state (the bottom tab strip is its own focus space, reachable via Tab / arrows).
             .onExitCommand { macFocus = nil }
@@ -1849,8 +2048,14 @@ struct iOSHomeView: View {
             // and again when the rails first hydrate (boardRows / CW arrive async after onAppear).
             .onAppear { seedMacFocusIfNeeded() }
             .onValueChange(of: macRailSeedKey) { _ in seedMacFocusIfNeeded() }
+            .onValueChange(of: homeWatchSnapshot?.request) { _ in if isActive { restoreWatchingFocus() } }
+            .onValueChange(of: homeLayout.layout.watching.split) { _ in if isActive { restoreWatchingFocus() } }
+            .onValueChange(of: renderedContinueWatching.display.options.mode) { _ in
+                if isActive && path.isEmpty { restoreWatchingFocus() }
+            }
+            .onValueChange(of: feedback.revision) { _ in if isActive && path.isEmpty { restoreWatchingFocus() } }
             #endif
-            .background(homeAmbientCanvas.ignoresSafeArea())
+            .background(homeAmbientCanvas.viewerBackground().ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Home"), isActive: isActive, showsPhoneParty: false)
             // iOS-only: a runtime insert/remove of this trailing toolbar item when sign-in flips also
             // trips the shared-window NSToolbar on macOS (same crash class as the principal item). On
@@ -1907,6 +2112,10 @@ struct iOSHomeView: View {
                 if let route = homeSurpriseRoute, !route.access.isNavigationCurrent(profiles: profiles, core: core) { homeSurpriseRoute = nil }
             }
             .onReceive(account.$credentialBoundaryGeneration) { _ in homeSurpriseRoute = nil }
+            .liveTVProfileBinding()
+            .navigationDestination(for: LiveStationChoice.self) { choice in
+                LiveChannelPage(choice: choice, title: choice.channel.guideName)
+            }
             .navigationDestination(isPresented: homeSurprisePresented) {
                 if let route = homeSurpriseRoute {
                     HomeSurpriseDestination(route: route).id(route.id)
@@ -1918,6 +2127,7 @@ struct iOSHomeView: View {
                 iOSDetailView(id: item.id, type: item.type, title: item.name,
                               seedBackdrop: item.backdrop, seedLogo: item.logo)
             }
+            .navigationDestination(for: CWManualSourceRequest.self) { CWManualSourcePage(request: $0) }
             .navigationDestination(for: iOSCWDetailTarget.self) { target in
                 if target.intent.permitsDetails(id: target.item.id, type: target.item.type, videoID: target.videoID), target.traktSessionID == nil
                     || TraktAuth.storedSessionID == target.traktSessionID {
@@ -1953,6 +2163,13 @@ struct iOSHomeView: View {
                     #if os(macOS)
                     .macBackAffordance()
                     #endif
+            }
+            .modifier(AppleCWProgress(pending: continueWatchingRequestID != nil) {
+                continueWatchingRequestID = nil
+                resumeTask?.cancel()
+            })
+            .onValueChange(of: continueWatchingRequestID) { id in
+                if id == nil { resumeTask?.cancel(); resumeTask = nil }
             }
             .iOSPlayerCover(playerBinding, account: account, core: core)
         }
@@ -2005,8 +2222,8 @@ struct iOSHomeView: View {
             // fill Home even when SIGNED OUT; the landing screen shows a real backdrop hero + rails
             // instead of a bare empty state. The Sign In button stays in the toolbar. Guarded on empty
             // so a signed-in session (board already loaded at bootstrap) isn't re-fetched.
-            if core.boardRows.isEmpty { core.loadBoard() }
-            FeaturedHeroModel.configureMetaSources(core.addons)
+            if !profiles.needsPicker && core.boardRows.isEmpty && !core.homeCatalogueAdmitted { core.loadBoard() }
+            else { core.refreshHomeCatalogueDemand() }
             if isActive, scenePhase == .active { HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles) }
             hero.seed(heroCandidates, reduceMotion: reduceMotion)
             refreshTopPicks()
@@ -2154,6 +2371,20 @@ struct iOSHomeView: View {
         .onValueChange(of: account.isSignedIn) { _ in refreshTopPicks() }
         .onValueChange(of: homeTaste.revision) { _ in refreshHistorySuggestions() }
         .onValueChange(of: railPrefs.hidden) { _ in refreshHistorySuggestions() }
+        .onValueChange(of: catalogueVisibility) { _ in
+            core.refreshHomeCatalogueDemand()
+            #if os(macOS)
+            macFocusDebounceTask?.cancel()
+            macFocus = nil
+            #endif
+            // Remove the previous pool immediately, including any hidden title waiting
+            // behind the ordinary hero seed debounce.
+            hero.seed([], reduceMotion: reduceMotion)
+            if isActive && !playbackGate.playerActive {
+                refreshContinueWatchingPresentation(selectionChanged: false)
+                hero.seed(heroCandidates, reduceMotion: reduceMotion)
+            }
+        }
         .onValueChange(of: becauseYouWatchedOwnerKey) { _ in refreshTopPicks() }
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
         // replacement. Email is published by the successful sign-in path, so observe that event directly.
@@ -2172,6 +2403,7 @@ struct iOSHomeView: View {
 
     var body: some View {
         homeForYouObservers
+            .recommendationNotice($recommendationNotice)
             .preference(key: BrowseAmbientHomeKey.self, value: ambientViewer)
     }
 
@@ -2216,12 +2448,11 @@ struct iOSHomeView: View {
         // catalogs I can't remove from Home" report). The render + hero pool are gated on the same flag.
         .onValueChange(of: showCuratedRails) { show in if show { curated.load() } else { curated.clear() } }
         .onValueChange(of: showCollectionsHub) { show in if show { collectionsHub.load() } }   // no clear() on toggle-off: the render is already gated on showCollectionsHub, and clear() blanked the shared hub for the OTHER surface (Home vs Discover)
-        // Addons hydrate ASYNC, after onAppear, so configureMetaSources(core.addons) above often ran with
-        // an empty set, leaving tmdb:/tvdb:/kitsu: hero items un-enriched (no rating/logo/backdrop on Home,
-        // Discover, Library CW). Re-configure + re-seed once addons arrive so enrichment can reach the
-        // installed meta add-on, and rebuild Upcoming Episodes (its sweep also needs the meta add-ons).
-        // tvOS already does this (HomeView/LiveView .onChange(of: core.addons.count)).
-        .onValueChange(of: core.addons.count) { _ in FeaturedHeroModel.configureMetaSources(core.addons); if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }; refreshReleaseCalendar() }
+        // A replacement provider registry may have the same count. Read it after publication.
+        .onValueChange(of: core.addons.count) { _ in refreshReleaseCalendar() }
+        .onReceive(core.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
+        }
         // Trakt disconnect: drop the watchlist rail immediately rather than waiting for the refresh window.
         .onReceive(NotificationCenter.default.publisher(for: TraktRailsModel.disconnectedNote)) { _ in traktRails.clear() }
         // SIMKL disconnect: same contract as Trakt above, drop the plan-to-watch rail now.
@@ -2233,21 +2464,37 @@ struct iOSHomeView: View {
 
     private func stopHomeTasks() {
         continueWatchingRequestID = nil
+        resumeTask?.cancel()
+        resumeTask = nil
         hero.stop()
         resumeHoardTask?.cancel()
         resumeHoardTask = nil
     }
 
+    private func recentlyWatchedRail(_ entries: [HomeWatchHistory.Recent], snapshot: HomeWatchSnapshot) -> some View {
+        let title = String(localized: "Recently Watched")
+        let items = entries.map {
+            RailItem(id: $0.id, type: $0.type, name: $0.name, poster: nil, progress: 0, recentFocusID: $0.homeFocusID)
+        }
+        return homeRail(PosterRail(title: title, items: items, onTap: { item in
+            guard let route = snapshot.detail(for: item) else { return }
+            continueWatchingRequestID = nil
+            resumeHoardTask?.cancel()
+            resumeHoardTask = nil
+            homeSurpriseRoute = route
+        }, accessibilityProvenance: title, serverRow: true))
+    }
+
     /// Keep the recommendation adapter separate from the large Home section switch so native Mac and
     /// phone builds do not have to solve its nested optional/map/view-builder types in that expression.
     @ViewBuilder
-    private var becauseYouWatchedHomeRail: some View {
+    private func becauseYouWatchedHomeRail(_ watchHistory: HomeWatchHistory) -> some View {
         if let rail = homeSuggestions.watched {
-            let items: [RailItem] = rail.items.map {
-                RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0)
+            let items = watchHistory.visible(rail.items)
+            if !items.isEmpty {
+                homeRail(PosterRail(title: rail.title, items: items.map(forYouRailItem),
+                                    onTap: handleTap, showWatchedBadges: true, recommendation: recommendationActions), dimming: watchHistory)
             }
-            homeRail(PosterRail(title: rail.title, items: items,
-                                onTap: handleTap, showWatchedBadges: true))
         }
     }
 
@@ -2256,10 +2503,10 @@ struct iOSHomeView: View {
     /// pinned separately (above), so it has no case here. The internal gates (empty checks, `showCollectionsHub`,
     /// `showCuratedRails`, pagination) all still apply, so a hidden-off section is byte-identical to today.
     @ViewBuilder
-    private func homeSection(_ section: HomeRail) -> some View {
+    private func homeSection(_ section: HomeRail, watchHistory: HomeWatchHistory) -> some View {
         switch section {
         case .forYou:
-            forYouHomeRails
+            forYouHomeRails(watchHistory)
         case .smartCollections:
             smartCollectionHomeRails
         case .collectionsHub:
@@ -2270,9 +2517,9 @@ struct iOSHomeView: View {
                 iOSCollectionsHub(model: collectionsHub)
             }
         case .topPicks:
-            topPicksHomeRail
+            topPicksHomeRail(watchHistory)
         case .becauseYouWatched:
-            becauseYouWatchedHomeRail
+            becauseYouWatchedHomeRail(watchHistory)
         case .traktWatchlist:
             traktWatchlistHomeRail
         case .simklWatchlist:
@@ -2284,11 +2531,11 @@ struct iOSHomeView: View {
         case .upcomingMovies:
             upcomingMoviesHomeRail
         case .addonCatalogs:
-            addonCatalogHomeRails
+            addonCatalogHomeRails(watchHistory)
         case .editorialCollections:
-            editorialCollectionHomeRails
+            editorialCollectionHomeRails(watchHistory)
         case .importedLists:
-            importedListHomeRails
+            importedListHomeRails(watchHistory)
         }
     }
 
@@ -2297,13 +2544,14 @@ struct iOSHomeView: View {
     /// Rows built from the profile's stated interests, each labelled with its reason. Never on a kids
     /// profile, and never before this profile's saved choices are known on this device.
     @ViewBuilder
-    private var forYouHomeRails: some View {
+    private func forYouHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
         if forYouEnabled {
-            if !forYouRows.interestRows.isEmpty {
+            let rows = watchHistory.interestRows(visibleInterests)
+            if !rows.isEmpty {
                 iOSForYouHeader(onTune: { tuneInterests() })
-                ForEach(forYouRows.interestRows) { row in
+                ForEach(rows) { row in
                     homeRail(PosterRail(title: row.title, eyebrow: row.eyebrow, items: row.items.map(forYouRailItem),
-                                        onTap: handleTap, showWatchedBadges: true))
+                                        onTap: handleTap, showWatchedBadges: true, recommendation: recommendationActions), dimming: watchHistory)
                 }
             } else if forYou.interests?.isEmpty ?? true {
                 iOSForYouInvite(onTune: { tuneInterests() })
@@ -2342,8 +2590,7 @@ struct iOSHomeView: View {
     private func homeSurpriseCandidates() -> HomeSurprisePool {
         var pool = HomeSurprisePool()
         if !railPrefs.isHidden(.forYou), forYouEnabled {
-            pool.recommendations += forYouRows.currentInterestItems(profileID: profiles.activeID,
-                interests: forYou.interests).map(HomeSurpriseItem.init)
+            pool.recommendations += visibleInterests.flatMap(\.items).map(HomeSurpriseItem.init)
         }
         if profiles.active?.isKids != true, !railPrefs.isHidden(.topPicks) {
             pool.recommendations += homeSuggestions.top.map(HomeSurpriseItem.init)
@@ -2352,9 +2599,12 @@ struct iOSHomeView: View {
             // Re-apply current visibility at action time: preference changes may precede the
             // coalesced board publication. allCatalogs retains disabled/tombstone admission.
             let allowed = Set(core.allCatalogs.map(\.key)).subtracting(CatalogPrefsStore.hidden())
-            pool.catalogs = core.boardRows.filter { allowed.contains($0.id) }
+            pool.catalogs = visibleHomeRows.filter { allowed.contains($0.id) }
                 .flatMap(\.items).map(HomeSurpriseItem.init)
         }
+        // The random choice is generated too. Leave the normal catalog rows untouched.
+        guard let mask = feedback.mask else { return HomeSurprisePool() }
+        pool.catalogs.removeAll { !mask.allows(type: $0.type, id: $0.id) }
         return pool
     }
 
@@ -2391,10 +2641,10 @@ struct iOSHomeView: View {
     }
 
     @ViewBuilder
-    private var topPicksHomeRail: some View {
+    private func topPicksHomeRail(_ watchHistory: HomeWatchHistory) -> some View {
         // Local recommendations seeded from this profile's recent watch history (#0.3.9). Hidden when
         // there's no TMDB key, no history to seed from, or no results.
-        let picks = homeSuggestions.top
+        let picks = watchHistory.visible(homeSuggestions.top)
         if !picks.isEmpty {
             homeRail(PosterRail(title: String(localized: "Top Picks for you"),
                                 eyebrow: String(localized: "Based on what you watch"),
@@ -2402,7 +2652,7 @@ struct iOSHomeView: View {
                                     RailItem(id: $0.id, type: $0.type, name: $0.name,
                                              poster: $0.poster, progress: 0)
                                 },
-                                onTap: handleTap, showWatchedBadges: true))
+                                onTap: handleTap, showWatchedBadges: true, recommendation: recommendationActions), dimming: watchHistory)
         }
     }
 
@@ -2441,6 +2691,8 @@ struct iOSHomeView: View {
     private var mediaServerHomeRails: some View {
         // "Recently added on <server>": client-side rails from the user's own Plex/Jellyfin/Emby
         // servers, imdb-keyed cards that open the normal detail page. Hidden with no server.
+        ServerLibraryLinks()
+            .padding(.horizontal, Theme.Space.screenInset)
         ForEach(mediaServerRails.notices) { notice in
             Text("\(notice.name) · \(notice.state.message)").font(Theme.Typography.label)
         }
@@ -2448,7 +2700,7 @@ struct iOSHomeView: View {
             homeRail(PosterRail(title: rail.title,
                                 items: rail.items.map {
                                     RailItem(id: $0.id, type: $0.type, name: $0.name,
-                                             poster: $0.poster, progress: 0)
+                                             poster: $0.poster, progress: 0, permitsFocusLookup: false)
                                 },
                                 onTap: handleTap, serverRow: true))
         }
@@ -2486,14 +2738,27 @@ struct iOSHomeView: View {
     }
 
     @ViewBuilder
-    private var addonCatalogHomeRails: some View {
-        // Each installed add-on catalog as a horizontal rail. Per-catalog order/hiding is owned by
-        // CatalogPreferences; this section moves the whole block. #95 horizontal + vertical pagination
-        // stay attached exactly as before.
-        ForEach(core.boardRows) { row in
-            if !row.items.isEmpty {
+    private func addonCatalogHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
+        HomeCatalogueRows(presentation: cataloguePresentation, isActive: isActive, watchHistory: watchHistory,
+                          watchRequest: homeWatchSnapshot?.request, onRelease: { route in
+            continueWatchingRequestID = nil
+            resumeHoardTask?.cancel()
+            resumeHoardTask = nil
+            homeSurpriseRoute = route
+        }) { row, projected, needsPage in
+            let history = LiveTypes.contains(row.type) ? HomeWatchHistory() : watchHistory
+            let cards = projected ?? history.visible(row.items)
+            if LiveGuideChannel.isLinearType(row.type) {
+                LiveStationShelf(source: .provider(row.id), active: isActive,
+                                 loadMore: { core.loadBoardRowNextPage(row) }) { path.append($0) }
+                    .onAppear {
+                        if !cataloguePresentation.customised, row.id == core.boardRows.last?.id {
+                            core.loadBoardNextPage()
+                        }
+                    }
+            } else if !cards.isEmpty {
                 homeRail(PosterRail(title: row.title,
-                                    items: row.items.map {
+                                    items: cards.map {
                                         RailItem(id: $0.id, type: $0.type, name: $0.name,
                                                  poster: $0.poster, progress: 0,
                                                  background: $0.background, description: $0.description,
@@ -2503,57 +2768,69 @@ struct iOSHomeView: View {
                                     onTap: handleTap,
                                     onSeeAll: {
                                         path.append(CinemaBoardCatalogTarget(rowID: row.id, title: row.title,
-                                                                             engineIndex: row.engineIndex))
+                                                                             engineIndex: row.engineIndex,
+                                                                             viewer: homeLayout.owner?.id))
                                     },
                                     showWatchedBadges: true,
-                                    onReachEnd: { core.loadBoardRowNextPage(row) }))
+                                    onReachEnd: { core.loadBoardRowNextPage(row) }), dimming: history,
+                         catalogueID: HomeCatalogueLayout.catalogue(row.id))
                     .onAppear {
-                        if row.id == core.boardRows.last?.id {
+                        if !cataloguePresentation.customised, row.id == core.boardRows.last?.id {
                             core.loadBoardNextPage()
                         }
                     }
             }
+            if needsPage || history.needsPageControl(row.items) {
+                HomeWatchPageControl(row: row, lastBoardRow: cards.isEmpty && !cataloguePresentation.customised
+                    && row.id == core.boardRows.last?.id, owner: homeLayout.owner)
+            }
             if row.pageFailed {
                 Button { core.loadBoardRowNextPage(row, retry: true) } label: {
-                    Label("Retry \(row.title)", systemImage: "arrow.clockwise")
+                    Label("Retry \(row.title.addonDisplayText)", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .padding(.horizontal, Theme.Space.md)
                 .onAppear {
-                    if row.items.isEmpty && row.id == core.boardRows.last?.id { core.loadBoardNextPage() }
+                    if !cataloguePresentation.customised, row.items.isEmpty, row.id == core.boardRows.last?.id {
+                        core.loadBoardNextPage()
+                    }
+                }
+            }
+        }
+        .environment(\.homeGenreHistory, watchHistory)
+        #if os(macOS)
+        .environment(\.homeGenreFocus, $macFocus)
+        #endif
+    }
+
+    @ViewBuilder
+    private func editorialCollectionHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
+        // Editorial collections (B3, Nuvio-style): hand-curated Cinemeta-backed rails below the add-on
+        // rows. Each fails soft (an empty collection is dropped). Gated on the existing showCuratedRails.
+        if showCuratedRails {
+            ForEach(curated.collections) { collection in
+                let items = watchHistory.visible(collection.items)
+                if !items.isEmpty {
+                    homeRail(PosterRail(title: collection.title, items: items.map(forYouRailItem),
+                                        onTap: handleTap, showWatchedBadges: true), dimming: watchHistory)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private var editorialCollectionHomeRails: some View {
-        // Editorial collections (B3, Nuvio-style): hand-curated Cinemeta-backed rails below the add-on
-        // rows. Each fails soft (an empty collection is dropped). Gated on the existing showCuratedRails.
-        if showCuratedRails {
-            ForEach(curated.collections) { collection in
-                homeRail(PosterRail(title: collection.title,
-                                    items: collection.items.map {
-                                        RailItem(id: $0.id, type: $0.type, name: $0.name,
-                                                 poster: $0.poster, progress: 0)
-                                    },
-                                    onTap: handleTap, showWatchedBadges: true))
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var importedListHomeRails: some View {
+    private func importedListHomeRails(_ watchHistory: HomeWatchHistory) -> some View {
         // Imported lists (Integrations -> Import a list): each public Letterboxd / MDBList / Trakt list
         // paints as its own Home row. Items are engine-safe ids, so a tap routes through the engine.
         ForEach(imported.catalogs) { catalog in
-            if !catalog.isEmpty {
+            let items = watchHistory.visible(catalog.items)
+            if !items.isEmpty {
                 homeRail(PosterRail(title: catalog.title,
-                                    items: catalog.items.map {
+                                    items: items.map {
                                         RailItem(id: $0.id, type: $0.type, name: $0.name,
                                                  poster: $0.poster, progress: 0)
                                     },
-                                    onTap: handleTap, showWatchedBadges: true))
+                                    onTap: handleTap, showWatchedBadges: true), dimming: watchHistory)
             }
         }
     }
@@ -2562,11 +2839,20 @@ struct iOSHomeView: View {
     /// (`.focusable()` + native traversal). On iOS this is a transparent pass-through, so iPhone / iPad
     /// rails are byte-for-byte unchanged. Returns the (possibly reconfigured) `PosterRail` directly so
     /// the `@ViewBuilder` parents see a plain View, not a `()` from a mutating statement.
-    private func homeRail(_ rail: PosterRail) -> PosterRail {
+    private func homeRail(_ rail: PosterRail, dimming history: HomeWatchHistory? = nil,
+                          catalogueID: String? = nil) -> PosterRail {
         var configured = rail
+        if let history, history.dimsArtwork {
+            configured.items = rail.items.map { item in
+                var card = item
+                card.dimHomeArtwork = history.dims(item)
+                return card
+            }
+        }
         if rail.upcomingCalendar == nil { configured.onWatch = watchFromQuickView }
         #if os(macOS)
         configured.macFocus = $macFocus
+        configured.macCatalogueID = catalogueID
         #endif
         return configured
     }
@@ -2637,9 +2923,9 @@ struct iOSHomeView: View {
         guard !top.isEmpty || watched != nil else { return .init() }
         let interests = forYouEnabled && !railPrefs.isHidden(.forYou)
             ? forYouRows.currentInterestItems(profileID: profiles.activeID, interests: forYou.interests) : []
-        return homeTaste.visible(top: top, watched: watched, interests: interests,
+        return feedback.visibleSuggestions(homeTaste.visible(top: top, watched: watched, interests: interests,
                                  editorial: showCuratedRails ? curated.collections : [],
-                                 order: railPrefs.arrange(HomeRail.iOSDefaultOrder))
+                                 order: railPrefs.arrange(HomeRail.iOSDefaultOrder)))
     }
 
     private func refreshTopPicks() {
@@ -2723,20 +3009,43 @@ struct iOSHomeView: View {
         releaseCalendar.refreshUpcoming(core: core, account: account, profiles: profiles)
     }
 
-    /// Continue-Watching one-tap direct resume (#11): play the exact last-played stream straight away
-    /// when one is remembered for this title/episode; otherwise fall back to opening the detail page so
-    /// the user picks a source. (Direct resume needs a remembered link, which the player records as it
-    /// plays; the first watch from the detail page seeds it.)
+    /// Keep the rendered producer and position throughout the press, including a cold source lookup.
+    private func permitsDisplayedCard(_ item: RailItem, provenance: iOSCWProducerProvenance) -> Bool {
+        guard !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              let rendered = cachedContinueWatching?.render, rendered.provenance.intent == provenance.intent,
+              rendered.items.contains(where: { $0.resumeCard == item.resumeCard }) else { return false }
+        return provenance.source != .local || item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles)
+    }
+
     private func handleContinueWatchingTap(
         _ item: RailItem,
         provenance: iOSCWProducerProvenance
     ) {
         hero.noteInteraction()
         guard provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID) else { return }
+        guard isActive, path.isEmpty, player == nil, !playbackGate.playerActive, !profiles.needsPicker,
+              profiles.pickerPresentation().pinChallenge == nil, !showSignIn, !showCustomizeHome,
+              homeSurpriseRoute == nil, interestsPresentation == nil else { return }
+        resumeTask?.cancel()
         continueWatchingRequestID = nil
         if let reason = provenance.intent.unavailableReason(id: item.id, type: item.type, videoID: item.cwVideoId) {
             unavailableContinueWatching = reason
             return
+        }
+        guard let action = homeLayout.watchingDisplay.action(local: provenance.source == .local,
+            knownType: item.type == "movie" || item.type == "series",
+            permitted: permitsDisplayedCard(item, provenance: provenance))
+        else { return }
+        switch action {
+        case .details:
+            if let target = cwDetailTarget(for: item, provenance: provenance) { path.append(target) }
+            return
+        case .sources:
+            guard let owner = provenance.intent.context.nativeTarget else { return }
+            let request = CWManualSourceRequest(card: item.resumeCard, title: item.name, owner: owner, intent: provenance.intent)
+            if request.isCurrent { path.append(request) }
+            return
+        case .play: break
         }
         if provenance.source == .simkl {
             if let target = cwDetailTarget(for: item, provenance: provenance) { path.append(target) }
@@ -2751,8 +3060,13 @@ struct iOSHomeView: View {
             !Task.isCancelled && continueWatchingRequestID == requestID
                 && start.isCurrent(profiles: profiles, playerPresented: player != nil)
                 && provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID)
+                && (provenance.source != .local || item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles))
+                && path.isEmpty && !playbackGate.playerActive && !showSignIn && !showCustomizeHome
+                && homeSurpriseRoute == nil && interestsPresentation == nil
         }
-        Task { @MainActor in
+        resumeTask?.cancel()
+        resumeTask = Task { @MainActor in
+            defer { if continueWatchingRequestID == requestID { continueWatchingRequestID = nil } }
             guard stillCurrent() else { return }
             let launch = await iOSDirectResume(
                 for: item,
@@ -2797,7 +3111,8 @@ struct iOSHomeView: View {
         for item: RailItem,
         provenance: iOSCWProducerProvenance
     ) -> iOSCWDetailTarget? {
-        guard provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID) else { return nil }
+        guard provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID),
+              permitsDisplayedCard(item, provenance: provenance) else { return nil }
         if let reason = provenance.intent.unavailableReason(id: item.id, type: item.type, videoID: item.cwVideoId) {
             unavailableContinueWatching = reason
             return nil
@@ -2842,6 +3157,8 @@ struct HomeRailEditorView: View {
     var body: some View {
         NavigationStack {
             List {
+                HomeCatalogueEditorLink()
+                    .listRowBackground(Color.clear)
                 if let viewer = homeTaste.viewer {
                     Section {
                         Toggle("Use my history and Library for recommendations", isOn: Binding(
@@ -2987,6 +3304,7 @@ private enum LibrarySmartFilter: String, CaseIterable, Identifiable {
 /// hero. Refreshes as the library changes; reloads while empty since it syncs asynchronously after
 /// sign-in.
 struct iOSLibraryView: View {
+    @ObservedObject private var watchingLayout = HomeCatalogueStore.shared
     /// True only when this is the visible tab; gates the macOS window-titlebar wordmark (#46).
     var isActive: Bool = true
     @VisibleCore private var core   // not observed while the player covers it (EngineObservation.swift)
@@ -3008,6 +3326,7 @@ struct iOSLibraryView: View {
         Binding(get: { path }, set: { path = $0 })
     }
     @State private var continueWatchingRequestID: UUID?
+    @State private var resumeTask: Task<Void, Never>?
     /// Active client-side type segment (Movies / TV / Anime); `.all` keeps the flat, mixed grid.
     @State private var segment: LibrarySegment = .all
     @State private var showAccountRecovery = false
@@ -3016,6 +3335,7 @@ struct iOSLibraryView: View {
     @State private var activeFilters: Set<LibrarySmartFilter> = []
     @State private var genreChoice: LibraryGenreFilter.Choice = .all
     @State private var genreOwner: PlaybackMutationTarget?
+    @State private var finishWithin: FinishWithin = .off
 
     // BEGIN RANDOM PICK LIBRARY STATE
     @State private var randomLibrarySession = RandomPickPolicy.Session()
@@ -3029,6 +3349,7 @@ struct iOSLibraryView: View {
     @State private var overlayHeroCandidates: [FeaturedHeroItem] = []
     #if !os(tvOS)
     @ObservedObject private var downloads = DownloadStore.shared   // offline downloads section (#30)
+    @ObservedObject private var offlineFeedback = RecommendationFeedback.shared
     @ObservedObject private var serverDownloads = ServerOriginalStore.shared
     private var savedCount: Int {
         downloads.permitsLibrary ? downloads.records.count + serverDownloads.copies.count : 0
@@ -3045,10 +3366,13 @@ struct iOSLibraryView: View {
     enum LibraryRoute: Hashable {
         case downloads
         case readyDownloads(ReadyDownloadsViewer)
+        case offline(OfflineViewer)
         case peerSource(DownloadManager.PeerReturn)
         case queue        // the download-queue manager (reorder / pause / concurrency), pushed from Downloads
         case watchlist
         case smartCollections
+        case seriesMixes
+        case videos(VideoShelfViewer)
         case networkShares   // Network shares (NAS / WebDAV / web folder), saved on this device
     }
 
@@ -3137,6 +3461,14 @@ struct iOSLibraryView: View {
                 // Cinema Library leads with durable destinations before the saved-title grid. They retain
                 // the existing value route / local filters: nothing here creates a second data source.
                 VStack(spacing: Theme.Space.sm) {
+                    if let viewer = OfflineViewer.current {
+                        NavigationLink(value: LibraryRoute.offline(viewer)) {
+                            iOSLibraryHubCard(title: String(localized: "Offline"),
+                                              subtitle: String(localized: "Watch saved videos and check storage on this device"),
+                                              systemImage: "play.rectangle.on.rectangle.fill")
+                        }
+                        .buttonStyle(.plain)
+                    }
                     NavigationLink(value: LibraryRoute.downloads) {
                         iOSLibraryHubCard(
                             title: "Downloads",
@@ -3153,7 +3485,21 @@ struct iOSLibraryView: View {
                         iOSLibraryHubCard(title: "Watchlist", subtitle: "Titles bookmarked to watch later", systemImage: "bookmark.fill")
                     }
                     .buttonStyle(.plain)
+                    if let viewer = VideoShelfViewer.current {
+                        NavigationLink(value: LibraryRoute.videos(viewer)) {
+                            iOSLibraryHubCard(title: String(localized: "Videos"),
+                                              subtitle: String(localized: "YouTube videos, channels and playlists saved on this device"),
+                                              systemImage: "play.square.stack")
+                        }
+                        .buttonStyle(.plain)
+                    }
                     if profiles.active?.isKids != true {
+                        NavigationLink(value: LibraryRoute.seriesMixes) {
+                            iOSLibraryHubCard(title: String(localized: "Series Mixes"),
+                                              subtitle: String(localized: "Take turns watching episodes from your saved shows"),
+                                              systemImage: "rectangle.stack.play.fill")
+                        }
+                        .buttonStyle(.plain)
                         NavigationLink(value: LibraryRoute.smartCollections) {
                             iOSLibraryHubCard(title: "Collections", subtitle: "VortX, your rules, folders and optional imports",
                                               systemImage: "line.3.horizontal.decrease.circle.fill")
@@ -3176,15 +3522,24 @@ struct iOSLibraryView: View {
                 }
                 .padding(.horizontal, Theme.Space.md)
                 .padding(.bottom, Theme.Space.lg)
-                .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent))
+                .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).viewerBackground())
                 #endif
                 if let shelf = libraryContinueWatching, !shelf.items.isEmpty {
-                    PosterRail(title: "Continue Watching", eyebrow: "Pick up where you left off",
-                               items: shelf.items, onTap: { resumeLibraryContinueWatching($0, producer: shelf.owner) },
-                               menu: .continueWatching, onDetails: { item in
-                        guard shelf.owner.stillOwnsCurrentContext(core: core) else { return }
-                        path.append(FeaturedHeroItem.from(rail: item))
-                    })
+                    let display = CWDisplayProjection(source: .local, target: shelf.owner, active: isActive && path.isEmpty)
+                    let grouped = display.groups(shelf.items)
+                    CWDisplayBar(display: display, hasMatches: !grouped.items.isEmpty)
+                    ForEach(HomeContinueSection.sections(items: grouped.items, split: false)
+                            + display.unknownSections(grouped.unknown)) { group in
+                        PosterRail(title: group.title, eyebrow: String(localized: "Pick up where you left off"),
+                                   items: group.items, onTap: { resumeLibraryContinueWatching($0, producer: shelf.owner) },
+                                   menu: .continueWatching, onDetails: { item in
+                            guard shelf.owner.stillOwnsCurrentContext(core: core),
+                                  item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles) else { return }
+                            path.append(iOSLibraryCWDetailTarget(item, owner: shelf.owner))
+                        })
+                        .environment(\.cwDisplay, display)
+                        .posterTrailerWhile { shelf.owner.stillOwnsCurrentContext(core: core) }
+                    }
                 }
                 // The owner profile's Library is the account library (engine), with its type/sort filter
                 // chips; an overlay profile's Library is its own private watch overlay, with no engine
@@ -3223,20 +3578,9 @@ struct iOSLibraryView: View {
                             let genres = genreProjection(source)
                             genreFilterBar(genres)
                             smartFilterBar(source)
-                            Button(action: selectRandomLibraryItem) {
-                                Label("Random pick", systemImage: "shuffle")
-                            }
-                            .buttonStyle(ChipButtonStyle())
-                            .padding(.horizontal, Theme.Space.md)
-                            let shown = smartFiltered(genres.filter(segmented(libraryItems), selected: genreChoice,
-                                                                   key: { .init(id: $0.id, type: $0.type) }), pass: smartPassIDs(source))
-                            if shown.isEmpty {
-                                Text("Nothing matches these filters.").foregroundStyle(Theme.Palette.textSecondary)
-                                    .padding(.horizontal, Theme.Space.md)
-                            }
-                            LibraryFranchiseGrid(items: shown, key: { ($0.id, $0.type) }) { titles in
-                                PosterGrid(items: titles, onTap: handleTap, onWatch: watchFromQuickView, menu: .library)
-                            }
+                            let rows = smartFiltered(genres.filter(segmented(libraryItems), selected: genreChoice,
+                                                                  key: { .init(id: $0.id, type: $0.type) }), pass: smartPassIDs(source))
+                            timedGrid(rows)
                         }
                     }
                     .padding(.bottom, Theme.Space.md)
@@ -3275,13 +3619,24 @@ struct iOSLibraryView: View {
             .scrollDismissesHeroRotation(model: hero)
             // Re-tapping the active Library tab scrolls back to the top.
             .scrollToTopOnBump(TabScrollKeys.library)
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .disablePosterTrailers(!isActive || !path.isEmpty || showAccountRecovery
+                || randomLibraryPreview != nil || randomLibraryRoute != nil
+                || downloadPlayer != nil || continueWatchingRequestID != nil)
+            .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Library"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
                 iOSDetailView(id: item.id, type: item.type, title: item.name,
                               seedBackdrop: item.backdrop, seedLogo: item.logo)
+            }
+            .navigationDestination(for: CWManualSourceRequest.self) { CWManualSourcePage(request: $0) }
+            .navigationDestination(for: iOSLibraryCWDetailTarget.self) { target in
+                if target.owner.stillOwnsCurrentContext(core: core) {
+                    iOSDetailView(id: target.item.id, type: target.item.type, title: target.item.name,
+                                  seedBackdrop: target.item.backdrop, seedLogo: target.item.logo,
+                                  initialResumeSeconds: target.resumeSeconds, initialVideoID: target.videoID)
+                }
             }
             .navigationDestination(isPresented: randomLibraryPresented) { randomLibraryDestination }
             .navigationDestination(for: CinemaDetailTarget.self) { target in
@@ -3296,11 +3651,21 @@ struct iOSLibraryView: View {
                 case .downloads: iOSDownloadsScreen()
                 case .queue: DownloadQueueView()
                 case .readyDownloads(let viewer): iOSDownloadsScreen(readyViewer: viewer)
+                case .offline(let viewer): OfflineHome(viewer: viewer)
                 case .peerSource(let selection): PeerDownloadDestination(selection: selection)
                 case .watchlist: CinemaWatchlist(onOpen: handleTap, onWatch: watchFromQuickView)
                 case .smartCollections: iOSSmartCollectionsView(onOpen: handleTap)
+                case .seriesMixes: SeriesMixLibraryView()
+                case .videos(let viewer): VideoShelfView(viewer: viewer).id(viewer)
                 case .networkShares: iOSNetworkSharesView(onPlay: { downloadPlayer = $0 })
                 }
+            }
+            .modifier(AppleCWProgress(pending: continueWatchingRequestID != nil) {
+                continueWatchingRequestID = nil
+                resumeTask?.cancel()
+            })
+            .onValueChange(of: continueWatchingRequestID) { id in
+                if id == nil { resumeTask?.cancel(); resumeTask = nil }
             }
             .iOSPlayerCover(downloadPlayerBinding, account: account, core: core)
             #endif
@@ -3323,6 +3688,7 @@ struct iOSLibraryView: View {
         }
         .onReceive(profiles.$activeID) { profileID in
             genreChoice = .all
+            finishWithin = .off
             if let ticket = randomLibrarySession.ticket, ticket.profileID != profileID { clearRandomLibraryPick() }
         }
         .onReceive(profiles.$profiles) { incoming in
@@ -3335,10 +3701,11 @@ struct iOSLibraryView: View {
         .onReceive(profiles.$pickedThisLaunch) { picked in
             if !picked, profiles.profiles.count > 1 { clearRandomLibraryPick() }
         }
-        .onValueChange(of: account.credentialBoundaryGeneration) { _ in genreOwner = nil; genreChoice = .all; clearRandomLibraryPick() }
+        .onValueChange(of: account.credentialBoundaryGeneration) { _ in genreOwner = nil; genreChoice = .all; finishWithin = .off; clearRandomLibraryPick() }
         .onValueChange(of: segment) { _ in clearRandomLibraryPick() }
         .onValueChange(of: activeFilters) { _ in clearRandomLibraryPick() }
         .onValueChange(of: genreChoice) { _ in clearRandomLibraryPick() }
+        .onValueChange(of: finishWithin) { _ in clearRandomLibraryPick() }
         .onReceive(core.$revision) { _ in
             resetGenreOwnerIfNeeded()
             if let route = randomLibraryRoute {
@@ -3378,7 +3745,11 @@ struct iOSLibraryView: View {
             // can never fire twice.
             if active, Self.pendingDownloadsPush {
                 Self.pendingDownloadsPush = false
-                path.append(LibraryRoute.downloads)
+                if let viewer = OfflineViewer.current, !OfflineLibrary.shared.copies(for: viewer).isEmpty {
+                    path.append(LibraryRoute.offline(viewer))
+                } else {
+                    path.append(LibraryRoute.downloads)
+                }
             }
             #endif
             if active { hero.seed(heroCandidates, reduceMotion: reduceMotion) } else { hero.stop() }
@@ -3390,11 +3761,14 @@ struct iOSLibraryView: View {
             // screen when the shell staged it (the app opened offline and a completed download exists).
             if Self.pendingDownloadsPush {
                 Self.pendingDownloadsPush = false
-                path.append(LibraryRoute.downloads)
+                if let viewer = OfflineViewer.current, !OfflineLibrary.shared.copies(for: viewer).isEmpty {
+                    path.append(LibraryRoute.offline(viewer))
+                } else {
+                    path.append(LibraryRoute.downloads)
+                }
             }
             #endif
             let refreshed = refreshOverlayHeroCandidates()
-            FeaturedHeroModel.configureMetaSources(core.addons)
             hero.seed(usesOverlayLibrary ? refreshed : heroCandidates, reduceMotion: reduceMotion)
         }
         .onValueChange(of: heroCandidateSignature) { _ in
@@ -3410,14 +3784,15 @@ struct iOSLibraryView: View {
             let refreshed = refreshOverlayHeroCandidates()
             if isActive { hero.seed(usesOverlayLibrary ? refreshed : heroCandidates, reduceMotion: reduceMotion) }
         }
-        // Addons hydrate ASYNC, after onAppear, so configureMetaSources(core.addons) above often ran with
-        // an empty set, leaving tmdb:/tvdb:/kitsu: hero items un-enriched (no rating/logo/backdrop on Home,
-        // Discover, Library CW). Re-configure + re-seed once addons arrive so enrichment can reach the
-        // installed meta add-on. tvOS already does this (HomeView/LiveView .onChange(of: core.addons.count)).
-        .onValueChange(of: core.addons.count) { _ in FeaturedHeroModel.configureMetaSources(core.addons); if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) } }
+        // A replacement provider registry may have the same count. Read it after publication.
+        .onReceive(core.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
+        }
         .onDisappear {
             #if !os(tvOS)
             continueWatchingRequestID = nil
+            resumeTask?.cancel()
+            resumeTask = nil
             #endif
             hero.stop()
         }
@@ -3435,9 +3810,37 @@ struct iOSLibraryView: View {
     }
 
 
+    @ViewBuilder private func timedGrid(_ rows: [RailItem]) -> some View {
+        let timed = watchTime.library(rows, limit: finishWithin, key: { ($0.id, $0.type) })
+        let shown = timed.matches
+        FinishWithinBar(limit: $finishWithin, timedTitles: timed.matches.count)
+            .padding(.horizontal, Theme.Space.md)
+        Button(action: selectRandomLibraryItem) {
+            Label("Random pick", systemImage: "shuffle")
+        }
+        .buttonStyle(ChipButtonStyle())
+        .disabled(finishWithin != .off && shown.isEmpty)
+        .padding(.horizontal, Theme.Space.md)
+        if finishWithin == .off && shown.isEmpty {
+            Text("Nothing matches these filters.").foregroundStyle(Theme.Palette.textSecondary)
+                .padding(.horizontal, Theme.Space.md)
+        }
+        LibraryFranchiseGrid(items: shown, key: { ($0.id, $0.type) }) { titles in
+            PosterGrid(items: titles, onTap: handleTap, onWatch: watchFromQuickView, menu: .library)
+        }
+        if !timed.unknown.isEmpty {
+            UnknownDurationHeading(count: timed.unknown.count)
+            PosterGrid(items: timed.unknown, onTap: handleTap, onWatch: watchFromQuickView, menu: .library)
+        }
+    }
+
+    private var watchTime: WatchTimePlan {
+        .current(core: core, profiles: profiles, enabled: finishWithin != .off)
+    }
+
     // BEGIN RANDOM PICK LIBRARY HELPERS
     private var randomLibraryScope: String {
-        "library:\(segment.rawValue):\(activeFilters.map(\.rawValue).sorted().joined(separator: ",")):\(genreChoice.id)"
+        "library:\(segment.rawValue):\(activeFilters.map(\.rawValue).sorted().joined(separator: ",")):\(genreChoice.id):\(finishWithin.rawValue)"
     }
 
     /// Runs on an explicit pick/revalidation, never as a body signature.
@@ -3445,7 +3848,8 @@ struct iOSLibraryView: View {
         let source = segmentedSource()
         let items = genreProjection(source).filter(source, selected: genreChoice, key: genreKey)
         let pass = smartPassIDs(source)
-        return RandomPickPolicy.eligibleLibraryItems(items.filter { pass?.contains(genreKey($0)) ?? true })
+        let filtered = items.filter { pass?.contains(genreKey($0)) ?? true }
+        return RandomPickPolicy.eligibleLibraryItems(watchTime.library(filtered, limit: finishWithin, key: { ($0.id, $0.type) }).matches)
     }
 
     private func selectRandomLibraryItem() {
@@ -3529,8 +3933,26 @@ struct iOSLibraryView: View {
 
     private func resumeLibraryContinueWatching(_ item: RailItem, producer: PlaybackMutationTarget) {
         let owner = PlaybackMutationTarget.capture(core: core)
-        guard isActive, owner == producer, owner.stillOwnsCurrentContext(core: core) else { return }
+        guard isActive, owner == producer, owner.stillOwnsCurrentContext(core: core),
+              path.isEmpty, downloadPlayer == nil, !FullscreenPlaybackGate.shared.playerActive,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              !showAccountRecovery, randomLibraryPreview == nil, randomLibraryRoute == nil,
+              let action = watchingLayout.watchingDisplay.action(local: true,
+                knownType: item.type == "movie" || item.type == "series",
+                permitted: item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles)) else { return }
         hero.noteInteraction()
+        resumeTask?.cancel()
+        continueWatchingRequestID = nil
+        switch action {
+        case .details:
+            path.append(iOSLibraryCWDetailTarget(item, owner: owner))
+            return
+        case .sources:
+            let request = CWManualSourceRequest(card: item.resumeCard, title: item.name, owner: owner, intent: nil)
+            if request.isCurrent { path.append(request) }
+            return
+        case .play: break
+        }
         #if !os(tvOS)
         let requestID = UUID()
         let profileID = profiles.activeID
@@ -3542,8 +3964,13 @@ struct iOSLibraryView: View {
                 && start.isCurrent(profiles: profiles, playerPresented: downloadPlayer != nil)
                 && owner.stillOwnsCurrentContext(core: core) && profiles.activeID == profileID
                 && account.credentialBoundaryGeneration == accountBoundary
+                && item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles)
+                && path.isEmpty && !FullscreenPlaybackGate.shared.playerActive && !showAccountRecovery
+                && randomLibraryPreview == nil && randomLibraryRoute == nil
         }
-        Task { @MainActor in
+        resumeTask?.cancel()
+        resumeTask = Task { @MainActor in
+            defer { if continueWatchingRequestID == requestID { continueWatchingRequestID = nil } }
             guard stillCurrent() else { return }
             let launch = await iOSDirectResume(
                 for: item, core: core, account: account, expectedTraktSession: nil,
@@ -3559,11 +3986,11 @@ struct iOSLibraryView: View {
             if let launch {
                 downloadPlayer = launch
             } else {
-                path.append(FeaturedHeroItem.from(rail: item))
+                path.append(iOSLibraryCWDetailTarget(item, owner: owner))
             }
         }
         #else
-        path.append(FeaturedHeroItem.from(rail: item))
+        path.append(iOSLibraryCWDetailTarget(item, owner: owner))
         #endif
     }
 
@@ -3636,7 +4063,7 @@ struct iOSLibraryView: View {
     }
     private func resetGenreOwnerIfNeeded() {
         let owner = PlaybackMutationTarget.capture(core: core)
-        if genreOwner != owner { genreOwner = owner; genreChoice = .all }
+        if genreOwner != owner { genreOwner = owner; genreChoice = .all; finishWithin = .off }
     }
     private func genreFilterBar(_ genres: LibraryGenreFilter.Projection) -> some View {
         chipScroll { ForEach(genres.choices) { choice in
@@ -3808,7 +4235,15 @@ struct DownloadsView: View {
     let onPlay: (DownloadRecord) -> Void
     var readyOnly = false
     @State private var readyGroups: [DownloadGroup] = []
+    @State private var missingDownload = false
 
+    @VisibleCore private var core
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var serverDownloads = ServerOriginalStore.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.engineObservationActive) private var visible
+    @State private var finishWithin: FinishWithin = .off
+    @State private var readyFor: DownloadTimeQuery?
     @ObservedObject private var store = DownloadStore.shared
     @ObservedObject private var manager = DownloadManager.shared
     #if os(macOS)
@@ -3817,6 +4252,11 @@ struct DownloadsView: View {
     #endif
 
     var body: some View {
+        let query = DownloadTimeQuery(core: core, profiles: profiles, store: store, active: visible && scenePhase == .active)
+        let checked = readyFor == query && query.enabled
+        let available = checked ? readyGroups : []
+        let plan = WatchTimePlan.current(core: core, profiles: profiles, enabled: !available.isEmpty)
+        let offline = plan.offline(ready: available, serverCount: readyOnly ? 0 : serverDownloads.copies.count, checked: checked)
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             HStack {
                 Text(readyOnly ? "Ready to watch" : "Downloads")
@@ -3835,28 +4275,48 @@ struct DownloadsView: View {
                         .foregroundStyle(Theme.Palette.textTertiary)
                 }
             }
+            if !readyOnly { DownloadDiskButton() }
             // Grouped: each series is ONE folder holding its episodes sorted season-then-episode (regardless
             // of download order); a movie renders as a standalone row. The grouping is derived from the shared
             // store, so this iOS/Mac screen renders the SAME per-show folders as the Apple TV downloads screen.
-            if !readyOnly { ServerOriginalDownloads(onPlay: onPlay) }
-            if readyOnly && readyGroups.isEmpty {
-                Text("No downloads are ready to watch on this device.")
-                    .foregroundStyle(Theme.Palette.textSecondary)
+            if query.enabled {
+                DownloadTimeSummary(offline: offline, limit: $finishWithin, checking: !checked && !query.completed.isEmpty)
+                if !readyOnly { DownloadTripLink(list: .device) }
             }
-            ForEach(readyOnly ? readyGroups : store.groupedDownloads()) { group in
+            if !readyOnly { ServerOriginalDownloads(onPlay: onPlay) }
+            if readyOnly && available.isEmpty {
+                if checked {
+                    Text("No downloads are ready to watch on this device.")
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                } else {
+                    ProgressView()
+                }
+            }
+            ForEach(offline.groups(readyOnly ? available : store.groupedDownloads(), limit: finishWithin)) { group in
                 if group.isShow {
-                    showFolder(group)
+                    showFolder(group, offline: offline)
                 } else if let movie = group.records.first {
-                    row(movie)
+                    row(movie, offline: offline)
                 }
             }
         }
-        // Check local files on entry and completed-list changes, never on each progress tick.
-        .task(id: readyOnly ? store.records.filter { $0.state == .completed } : []) {
-            guard readyOnly else { return }
+        .onValueChange(of: query.owner) { _ in finishWithin = .off }
+        .onValueChange(of: query.profile) { _ in finishWithin = .off }
+        .task(id: query) {
+            guard !Task.isCancelled else { return }
+            readyFor = nil
+            readyGroups = []
+            guard query.enabled else { return }
             let available = await store.readyDownloads()
             guard !Task.isCancelled else { return }
             readyGroups = available
+            readyFor = query
+        }
+        .onDisappear { readyFor = nil; readyGroups = [] }
+        .alert("Download unavailable", isPresented: $missingDownload) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Open Manage storage to check this file. Its download entry has been kept.")
         }
         #if os(macOS)
         .alert("Download unavailable", isPresented: $showsUnavailableExternalDownload) {
@@ -3874,12 +4334,12 @@ struct DownloadsView: View {
     /// `TVDownloadsView` so both surfaces render the same per-show folders from `groupedDownloads()`. Each
     /// episode reuses the standard row, titled "S1E2" (the header carries the show name), so the existing
     /// per-item play / retry / delete actions stay intact.
-    @ViewBuilder private func showFolder(_ group: DownloadGroup) -> some View {
+    @ViewBuilder private func showFolder(_ group: DownloadGroup, offline: WatchTimePlan.Offline) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             folderHeader(group)
             VStack(spacing: Theme.Space.sm) {
                 ForEach(group.records) { record in
-                    row(record, title: episodeTitle(record))
+                    row(record, title: episodeTitle(record), offline: offline)
                 }
             }
             .padding(.leading, Theme.Space.md)   // indent the episodes under their folder
@@ -3926,7 +4386,7 @@ struct DownloadsView: View {
 
     /// `title` overrides the row heading (a show folder titles each episode "S1E2" instead of repeating the
     /// show name); nil uses the record's own display title (movies + standalone rows).
-    @ViewBuilder private func row(_ record: DownloadRecord, title: String? = nil) -> some View {
+    @ViewBuilder private func row(_ record: DownloadRecord, title: String? = nil, offline: WatchTimePlan.Offline) -> some View {
         HStack(alignment: .top, spacing: Theme.Space.md) {
             leadingGlyph(record)
             VStack(alignment: .leading, spacing: 4) {
@@ -3935,9 +4395,11 @@ struct DownloadsView: View {
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(2)
                 subtitle(record)
+                DownloadTimeLabel(record: record, offline: offline)
                 if !readyOnly, record.state == .completed {
                     DownloadSubtitleButton(record: record)
                 }
+                if record.state == .downloading { DownloadRateLabel(record: record) }
                 if record.state == .downloading || record.state == .paused {
                     ProgressView(value: record.fractionComplete)
                         .tint(Theme.Palette.accent)
@@ -4043,14 +4505,18 @@ struct DownloadsView: View {
             case .queued:
                 EmptyView()
             }
-            iconButton("trash", "Delete") {
-                #if os(macOS)
-                if let location = record.macDownloadLocationID, downloadLocations.directory(for: location) == nil {
-                    showsUnavailableExternalDownload = true
-                    return
+            if record.state == .completed {
+                DownloadDiskButton(record: record)
+            } else {
+                iconButton("trash", "Delete") {
+                    #if os(macOS)
+                    if let location = record.macDownloadLocationID, downloadLocations.directory(for: location) == nil {
+                        showsUnavailableExternalDownload = true
+                        return
+                    }
+                    #endif
+                    manager.cancelPending(record)
                 }
-                #endif
-                manager.cancel(id: record.id)
             }
         }
     }
@@ -4079,7 +4545,7 @@ struct DownloadsView: View {
                 return
             }
             #endif
-            manager.cancel(id: record.id)   // Missing default-folder file: clean up the stale row.
+            missingDownload = true
             return
         }
         onPlay(record)
@@ -4261,11 +4727,40 @@ struct iOSDownloadsScreen: View {
 }
 #endif
 
+/// A shell or merged field can stay mounted while two accounts use the same profile ID.
+private struct SearchViewerObserver: ViewModifier {
+    @EnvironmentObject private var profiles: ProfileStore
+    @State private var viewer: SearchHistoryStore.Viewer?
+    @State private var initialized = false
+    let retire: () -> Void
+
+    init(retire: @escaping () -> Void) { self.retire = retire }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { refresh() }
+            .onValueChange(of: profiles.activeID) { _ in refresh() }
+            .onValueChange(of: profiles.needsPicker) { _ in refresh() }
+            .onReceive(CoreBridge.shared.homeProfilePublished) { _ in refresh() }
+            .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)
+                .merge(with: NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote))
+                .receive(on: DispatchQueue.main)) { _ in refresh() }
+    }
+
+    private func refresh() {
+        let next = SearchHistoryStore.currentViewer(includingKids: true)
+        guard !initialized || viewer != next else { return }
+        let previous = initialized
+        viewer = next
+        initialized = true
+        if previous { retire() }
+    }
+}
+
 /// One shared presentation subscriber for both Apple search surfaces. CoreBridge owns query/
 /// owner fencing; only its accepted result publisher can rebuild the card projection.
 @MainActor
 final class AppleSearchPresentation: ObservableObject {
-    static let shared = AppleSearchPresentation()
     @Published private(set) var results = AppleSearchResultProjection([])
     @Published private(set) var isLoading = false
     @Published private(set) var suggestionTitles: [String] = []
@@ -4329,6 +4824,14 @@ final class AppleSearchPresentation: ObservableObject {
     }
 }
 
+private extension AppleSearchPresentation {
+    // Station cards need the exact provider. Keep unbound IDs out of both generic
+    // result grids at their shared publication edge, before converting any cards.
+    static let shared = AppleSearchPresentation { items in
+        AppleSearchResultProjection(items.filter { !LiveGuideChannel.isLinearType($0.type) })
+    }
+}
+
 /// Search across every installed add-on, on the engine (debounced). Mirrors the tvOS `SearchView`:
 /// results are grouped into Movies / Series / Other rail sections (#16) rather than one flat grid, a
 /// "Play a link or magnet" entry sits at the top (the touch/Mac `OpenLinkView`), inline suggestions
@@ -4345,6 +4848,7 @@ struct iOSSearchView: View {
     @EnvironmentObject private var profiles: ProfileStore   // per-profile recent searches (#90, ported from tvOS)
     @State private var query = ""
     @State private var submittedSuggestion: String?
+    @State private var stationMatches: String?
     #if os(iOS)
     @FocusState private var searchFocused: Bool
     #elseif os(macOS)
@@ -4356,7 +4860,8 @@ struct iOSSearchView: View {
     @State private var showOpenLink = false
     @State private var pastedPlayer: iOSPlayerLaunch?   // paste-a-link player, presented from here (not the sheet)
     @State private var pendingLaunch: iOSPlayerLaunch?  // staged while the link sheet dismisses, presented in onDismiss
-    @State private var history: [String] = []           // recent searches for the active profile (#90)
+    @State private var recentSearches = SearchHistoryStore()
+    private var history: [String] { recentSearches.terms }
     @AppStorage(PlaybackSettings.Key.directLinksOnly) private var directLinksOnly = false
 
     init(isActive: Bool = true, core: CoreBridge = .shared) {
@@ -4386,6 +4891,11 @@ struct iOSSearchView: View {
             }
             // Re-tapping the active Search tab scrolls back to the top.
             .scrollToTopOnBump(TabScrollKeys.search)
+            .liveTVProfileBinding()
+            .navigationDestination(for: LiveStationChoice.self) { choice in
+                LiveChannelPage(choice: choice, title: choice.channel.guideName)
+            }
+            .disablePosterTrailers(!isActive || !path.isEmpty || showOpenLink || pendingLaunch != nil || pastedPlayer != nil)
             #if os(iOS)
             // Own the field's position instead of letting searchable place it in an OS bottom
             // accessory, where it competes with our custom navigation on newer iOS versions.
@@ -4394,7 +4904,7 @@ struct iOSSearchView: View {
             #elseif os(macOS)
             .safeAreaInset(edge: .top, spacing: 0) { macInlineSearchField }
             #endif
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Search"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
@@ -4418,7 +4928,7 @@ struct iOSSearchView: View {
                 searchPresentation.bind(to: core)
                 searchPresentation.setQuery(query)
                 core.loadSearchSuggestions()
-                history = SearchHistoryStore.load(profileID: profiles.activeID)
+                refreshRecentSearches()
             }
             .onValueChange(of: query) { value in
                 searchPresentation.setQuery(value)
@@ -4434,9 +4944,12 @@ struct iOSSearchView: View {
             .onValueChange(of: isActive) { active in if !active { macInlineSearchFocused = false } }
             .onValueChange(of: path.count) { count in if count > 0 { macInlineSearchFocused = false } }
             #endif
-            .onValueChange(of: profiles.activeID) { _ in
-                history = SearchHistoryStore.load(profileID: profiles.activeID)
-            }
+            .onValueChange(of: profiles.activeID) { _ in refreshRecentSearches() }
+            .onValueChange(of: profiles.needsPicker) { _ in refreshRecentSearches() }
+            .onReceive(core.homeProfilePublished) { _ in refreshRecentSearches() }
+            .onReceive(NotificationCenter.default.publisher(for: LegacyWatchOwnership.sessionDidChange)
+                .merge(with: NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote))
+                .receive(on: DispatchQueue.main)) { _ in refreshRecentSearches() }
             .onDisappear { searchTask?.cancel() }
             .sheet(isPresented: $showOpenLink, onDismiss: {
                 // Present the player only AFTER the link sheet has fully dismissed. On macOS a still-open
@@ -4463,7 +4976,7 @@ struct iOSSearchView: View {
         // so a submit that lazily mounts this screen still lands: onReceive gets the pending value on
         // subscribe). Runs the engine search exactly like a local submit, then clears the handoff.
         .onReceive(MacSearchBridge.shared.$pending) { pending in
-            guard let q = pending, !q.isEmpty else { return }
+            guard let q = SearchHistoryStore.currentQuery(pending), !q.isEmpty else { return }
             searchTask?.cancel()
             searchDebouncePending = false
             if query != q {
@@ -4558,7 +5071,7 @@ struct iOSSearchView: View {
                         query = title
                         submitTouchSearch(title)
                     } label: {
-                        Label(title, systemImage: "magnifyingglass").lineLimit(1)
+                        Label(title.addonDisplayText, systemImage: "magnifyingglass").lineLimit(1)
                     }
                     .buttonStyle(ChipButtonStyle())
                     .fixedSize(horizontal: true, vertical: false)
@@ -4612,17 +5125,26 @@ struct iOSSearchView: View {
     /// is long enough it groups the results into rail sections, falling back to a loading / no-results
     /// line. Gating at ≥2 chars stops a single-char query showing a misleading "No results".
     @ViewBuilder private var results: some View {
+        let owner = recentSearches.viewer, term = query
+        if hasSearchQuery && !searchDebouncePending {
+            TitleSearchRefinementLink(query: term)
+                .padding(.horizontal, Theme.Space.md)
+            LiveStationShelf(source: .search(term), active: isActive, matched: { stationMatches = $0 ? term : nil }) {
+                path.append($0)
+            }
+            .id(term)
+        }
         if hasSearchQuery { CinemaSearchCollections(query: query) { path.append($0) } }
         if hasSearchQuery {
             CinemaPeopleResults(query: query) { person in
-                saveToHistory(query)
+                recentSearches.add(term, for: owner)
                 path.append(person)
             }
         }
         if !hasSearchQuery {
             ContentUnavailableViewCompat(title: "Search", systemImage: "magnifyingglass",
                 message: "Search across everything your add-ons cover.").frame(minHeight: 360)
-        } else if searchPresentation.results.isEmpty {
+        } else if searchPresentation.results.isEmpty && stationMatches != query {
             let unavailable = core.searchPages(for: query).contains(where: \.retry)
             ContentUnavailableViewCompat(
                 title: isWaitingForCurrentQuery ? "Searching…" : (unavailable ? "Search incomplete" : "No results"),
@@ -4635,9 +5157,12 @@ struct iOSSearchView: View {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 ForEach(resultSections, id: \.title) { section in
                     PosterRail(title: section.title, items: section.items, onTap: { item in
-                            saveToHistory(query)
+                            recentSearches.add(term, for: owner)
                             path.append(FeaturedHeroItem.from(rail: item))
-                        }, onWatch: watchFromQuickView, menu: .catalog, showWatchedBadges: true)
+                        }, onWatch: { item in
+                            recentSearches.add(term, for: owner)
+                            watchFromQuickView(item)
+                        }, menu: .catalog, showWatchedBadges: true)
                 }
             }
         }
@@ -4660,10 +5185,11 @@ struct iOSSearchView: View {
 
     private var suggestionTitles: [String] { searchPresentation.suggestionTitles }
 
-    /// Recent searches (per profile, sync-backed) shown when the field is empty, the touch/Mac twin of
+    /// Recent searches for this viewer on this device shown when the field is empty, the touch/Mac twin of
     /// the tvOS SearchView history row (#90). Tap a chip to re-run it; Clear wipes the list.
     private var historySection: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+        let owner = recentSearches.viewer
+        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("Recent Searches")
                 .font(Theme.Typography.sectionTitle)
                 .foregroundStyle(Theme.Palette.textPrimary)
@@ -4671,12 +5197,13 @@ struct iOSSearchView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(history, id: \.self) { term in
-                        Button { query = term } label: { Label(term, systemImage: "clock") }
-                            .buttonStyle(ChipButtonStyle(selected: false))
+                        Button {
+                            if recentSearches.isCurrent(owner) { query = term }
+                        } label: { Label(term, systemImage: "clock") }
+                        .buttonStyle(ChipButtonStyle(selected: false))
                     }
                     Button {
-                        SearchHistoryStore.clear(profileID: profiles.activeID)
-                        history = []
+                        recentSearches.clear(for: owner)
                     } label: { Label("Clear", systemImage: "trash") }
                         .buttonStyle(ChipButtonStyle(selected: false))
                 }
@@ -4690,16 +5217,16 @@ struct iOSSearchView: View {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Record a query the user actually engaged with (opened a result for), mirroring tvOS.
-    private func saveToHistory(_ value: String) {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2 else { return }
-        SearchHistoryStore.add(trimmed, profileID: profiles.activeID)
-        history = SearchHistoryStore.load(profileID: profiles.activeID)
+    private func refreshRecentSearches() {
+        guard recentSearches.refresh() else { return }
+        searchTask?.cancel()
+        searchDebouncePending = false
+        submittedSuggestion = nil
+        query = ""
+        searchPresentation.setQuery("")
     }
 
     private func watchFromQuickView(_ item: RailItem) {
-        saveToHistory(query)
         path.append(CinemaDetailTarget(item: FeaturedHeroItem.from(rail: item), autoPlay: true))
     }
 
@@ -4714,13 +5241,14 @@ struct iOSSearchView: View {
     private func scheduleSearch(_ value: String) {
         searchTask?.cancel()
         let q = value.trimmingCharacters(in: .whitespaces)
-        core.prepareSearch(q)
+        let current = core.prepareSearch(q)
         core.suggestSearch(q)
         searchDebouncePending = q.count >= 2
         guard !q.isEmpty else { searchDebouncePending = false; core.search(""); return }
         searchTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
+            guard current() else { searchDebouncePending = false; return }
             core.search(q)
             searchDebouncePending = false
         }
@@ -4758,17 +5286,18 @@ struct iOSDiscoverView: View {
     @State private var searchQuery = ""
     @FocusState private var controllerSearchFocused: Bool
     @State private var submittedSuggestion: String?
+    @State private var stationMatches: String?
     @State private var searchTask: Task<Void, Never>?
     @State private var searchDebouncePending = false
     @StateObject private var searchPresentation = AppleSearchPresentation.shared
     @State private var path = NavigationPath()
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     /// Presents the advanced filter panel (genre / year / age rating / duration / seasons / upcoming).
-    @State private var showFilters = false
+    @State private var showTogether = false
+    @StateObject private var draws = DiscoverDrawSession()
+    private var showFilters: Bool { draws.editor != nil }
+    private var query: DiscoverQuery { draws.query }
     @State private var filteredFill = CoreDiscover.FilteredFill()
-    /// Current calendar year, used by the year-window + upcoming-only filters.
-    private static let currentYear = Calendar.current.component(.year, from: Date())
-
     /// The hero pool: the first few items of the currently selected catalog. Catalog metas carry their
     /// own `background` + preview fields, so the hero is rich immediately and enriches for logo/trailer.
     private var heroCandidates: [FeaturedHeroItem] {
@@ -4807,7 +5336,7 @@ struct iOSDiscoverView: View {
                         mergedSearchResults
                     } else {
                     FeaturedHeroView(model: hero, onOpen: { path.append($0) })
-                        .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters)
+                        .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters || showTogether || draws.route != nil)
                     // Below the hero: once this marker scrolls away the back-to-top button appears (#8).
                     // This marker lives only in the browse branch, so `active: isActive` suffices here.
                     Color.clear.frame(height: 0).backToTopMarker(key: TabScrollKeys.discover, active: isActive)
@@ -4853,13 +5382,19 @@ struct iOSDiscoverView: View {
             .scrollDismissesHeroRotation(model: hero)
             // Re-tapping the active Discover tab scrolls back to the top.
             .scrollToTopOnBump(TabScrollKeys.discover)
+            .disablePosterTrailers(!isActive || !path.isEmpty || showFilters || showTogether || draws.route != nil)
             // Floating back-to-top button once you scroll past the fold (#8); bumps the same signal.
             // Suppressed while the inline-search results are up (that mode drops the browse marker), so the
             // button can't strand over search results.
             .backToTopButton(key: TabScrollKeys.discover,
                              active: isActive && !(mergeDiscoverSearch && hasSearchQuery))
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive, showsPhoneParty: path.isEmpty)
+            .modifier(DiscoverDrawDestination(draws: draws))
+            .liveTVProfileBinding()
+            .navigationDestination(for: LiveStationChoice.self) { choice in
+                LiveChannelPage(choice: choice, title: choice.channel.guideName)
+            }
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -4886,19 +5421,20 @@ struct iOSDiscoverView: View {
             // Advanced filter panel. Presented as a sheet (never a `.toolbar` item, which realizes on the
             // single shared macOS window toolbar and crashes in _insertNewItemWithItemIdentifier, the same
             // NSToolbar-insert crash class the wordmark/search items are gated for).
-            .sheet(isPresented: $showFilters) {
+            .sheet(item: $draws.editor) { draft in
                 if let discover = core.discover {
-                    iOSDiscoverFilterPanel(prefs: catalogPrefs,
-                                           genreOptions: genreOptions(discover),
-                                           showSeasons: isSeriesContext(discover)) { showFilters = false }
+                    DiscoverFilterEditor(draft: draft, draws: draws) { filters in
+                        iOSDiscoverFilterPanel(f: filters, genreOptions: genreOptions(discover), showSeasons: isSeriesContext(discover))
+                    }
                 }
             }
         }
         // Re-tapping the active Discover tab pops a pushed detail/category browse back to root (#22).
         .popToRootOnBump(TabScrollKeys.discover, path: $path)
         .controllerMenuShortcut(when: isActive && path.isEmpty
-            && !showFilters && !controllerSearchFocused && searchQuery.isEmpty)
+            && !showFilters && !showTogether && draws.route == nil && !controllerSearchFocused && searchQuery.isEmpty)
         .onValueChange(of: path.count) { onNavigationDepthChanged?($0) }
+        .onValueChange(of: draws.route?.id) { _ in onNavigationDepthChanged?(draws.route == nil ? path.count : 1) }
         .onAppear { onNavigationDepthChanged?(path.count) }
         // Keep the filtered grid full: when a page settles or the filter set changes, pull the next page
         // while too few cards match and more pages exist (loadDiscoverNextPage self-guards duplicate loads).
@@ -4907,7 +5443,7 @@ struct iOSDiscoverView: View {
             if core.discover?.catalog.count == 1 { filteredFill = .init() }
             autoFillFilteredGrid()
         }
-        .onValueChange(of: catalogPrefs.discoverFilters) { _ in
+        .onValueChange(of: query) { _ in
             filteredFill = .init()
             autoFillFilteredGrid()
         }
@@ -4917,7 +5453,6 @@ struct iOSDiscoverView: View {
             if active { hero.seed(heroCandidates, reduceMotion: reduceMotion) } else { hero.stop() }
         }
         .onAppear {
-            FeaturedHeroModel.configureMetaSources(core.addons)
             hero.seed(heroCandidates, reduceMotion: reduceMotion)
             if showCollectionsHub { collectionsHub.load() }
         }
@@ -4927,16 +5462,15 @@ struct iOSDiscoverView: View {
         .onValueChange(of: heroCandidateSignature) { _ in
             if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
         }
-        // Addons hydrate ASYNC, after onAppear, so configureMetaSources(core.addons) above often ran with
-        // an empty set, leaving tmdb:/tvdb:/kitsu: hero items un-enriched (no rating/logo/backdrop on Home,
-        // Discover, Library CW). Re-configure + re-seed once addons arrive so enrichment can reach the
-        // installed meta add-on. tvOS already does this (HomeView/LiveView .onChange(of: core.addons.count)).
-        .onValueChange(of: core.addons.count) { _ in FeaturedHeroModel.configureMetaSources(core.addons); if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) } }
+        // A replacement provider registry may have the same count. Read it after publication.
+        .onReceive(core.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
+        }
         #if os(macOS)
         // Merged Discover+Search mode: the Search tab is dropped, so the persistent top bar's submit
         // routes here. Consume the pending query into the inline merged search (same engine contract).
         .onReceive(MacSearchBridge.shared.$pending) { pending in
-            guard mergeDiscoverSearch, let q = pending, !q.isEmpty else { return }
+            guard mergeDiscoverSearch, let q = SearchHistoryStore.currentQuery(pending), !q.isEmpty else { return }
             searchTask?.cancel()
             searchDebouncePending = false
             if searchQuery != q {
@@ -4952,6 +5486,13 @@ struct iOSDiscoverView: View {
             MacSearchBridge.shared.pending = nil
         }
         #endif
+        .modifier(SearchViewerObserver {
+            searchTask?.cancel()
+            searchDebouncePending = false
+            submittedSuggestion = nil
+            searchQuery = ""
+            if mergeDiscoverSearch { searchPresentation.setQuery("") }
+        })
         // Merged search: debounce the query into the engine (same contract as iOSSearchView), and clear the
         // field/results when the user turns the merge off so Discover returns to the plain catalog browse.
         .onValueChange(of: searchQuery) { value in
@@ -5016,8 +5557,17 @@ struct iOSDiscoverView: View {
     /// Grouped Movies / Series / Other rails for the merged-mode query, reusing the same engine results +
     /// rail layout as iOSSearchView so behavior is identical whether search lives in its own tab or here.
     @ViewBuilder private var mergedSearchResults: some View {
+        let term = searchQuery
+        if !searchDebouncePending {
+            TitleSearchRefinementLink(query: term)
+                .padding(.horizontal, Theme.Space.md)
+            LiveStationShelf(source: .search(term), active: isActive, matched: { stationMatches = $0 ? term : nil }) {
+                path.append($0)
+            }
+            .id(term)
+        }
         CinemaSearchCollections(query: searchQuery) { path.append($0) }
-        if searchPresentation.results.isEmpty {
+        if searchPresentation.results.isEmpty && stationMatches != term {
             let waiting = searchDebouncePending || searchPresentation.isLoading
             let unavailable = core.searchPages(for: searchQuery).contains(where: \.retry)
             ContentUnavailableViewCompat(
@@ -5063,13 +5613,14 @@ struct iOSDiscoverView: View {
     private func scheduleMergedSearch(_ value: String) {
         searchTask?.cancel()
         let q = value.trimmingCharacters(in: .whitespaces)
-        core.prepareSearch(q)
+        let current = core.prepareSearch(q)
         core.suggestSearch(q)
         searchDebouncePending = q.count >= 2
         guard !q.isEmpty else { searchDebouncePending = false; core.search(""); return }
         searchTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
+            guard current() else { searchDebouncePending = false; return }
             core.search(q)
             searchDebouncePending = false
         }
@@ -5098,20 +5649,23 @@ struct iOSDiscoverView: View {
     /// The Filters entry: an active-count badge, plus a one-tap Clear when a filter is on. Sits above the
     /// engine type/catalog/genre chip rows so it reads as the "advanced" layer over the catalog's own extras.
     private func filterBar(_ discover: CoreDiscover) -> some View {
-        let filters = catalogPrefs.discoverFilters
-        return HStack(spacing: Theme.Space.sm) {
-            Button { showFilters = true } label: {
+        let filters = query
+        return chipScroll {
+            Button { draws.edit() } label: {
                 Label(filters.isActive ? "Filters (\(filters.activeCount))" : "Filters",
                       systemImage: "line.3.horizontal.decrease.circle")
             }
             .buttonStyle(ChipButtonStyle(selected: filters.isActive))
-            if filters.isActive {
-                Button { catalogPrefs.discoverFilters = .empty } label: { Text("Clear") }
-                    .buttonStyle(ChipButtonStyle(selected: false))
+            PickTogetherButton(presented: $showTogether, draws: draws, isActive: isActive && path.isEmpty && !showFilters && draws.route == nil && !hasSearchQuery) { item in
+                guard isActive, path.isEmpty else { return }
+                hero.noteInteraction()
+                path.append(FeaturedHeroItem.from(meta: item))
             }
-            Spacer(minLength: 0)
+            DiscoverPickButton(draws: draws, page: discover.pageGeneration, query: filters,
+                               isActive: isActive && path.isEmpty && !showFilters && !showTogether && !hasSearchQuery)
+            DiscoverReviewButton(draws: draws, page: discover.pageGeneration, query: filters,
+                                 isActive: isActive && path.isEmpty && !showFilters && !showTogether && !hasSearchQuery && draws.route == nil)
         }
-        .padding(.horizontal, Theme.Space.md)
     }
 
     /// The visible catalog cards: `discover.items` narrowed by the active filters (shared
@@ -5119,26 +5673,24 @@ struct iOSDiscoverView: View {
     /// grid `ForEach` keyed by id would warn and drop later cells). Identical to the old path when no filter
     /// is active, so the unfiltered browse is byte-for-byte unchanged.
     private func shownMetas(_ discover: CoreDiscover) -> [CoreMeta] {
-        let filters = catalogPrefs.discoverFilters
-        let raw = filters.isActive
-            ? discover.items.filter { filters.matches($0, currentYear: Self.currentYear) }
-            : discover.items
-        return dedupedMetasById(raw)
+        dedupedMetasById(draws.matching(discover))
     }
 
     /// The results band: a "N shown / Clear" summary while a filter is on, a clear empty state when a filter
     /// matches none of the loaded items, otherwise the poster grid. Mirrors the tvOS Discover results.
     @ViewBuilder private func discoverResults(_ discover: CoreDiscover) -> some View {
-        let filters = catalogPrefs.discoverFilters
+        let filters = query
         let shown = shownMetas(discover)
-        if filters.isActive, !discover.items.isEmpty {
+        if filters.isActive {
+            let viewer = SearchHistoryStore.currentViewer(includingKids: true)
             HStack(spacing: Theme.Space.sm) {
                 Text("\(shown.count) shown").font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                Button { catalogPrefs.discoverFilters = .empty } label: { Text("Clear filters") }
+                Button { draws.clear(for: viewer) } label: { Text("Clear filters") }
                     .buttonStyle(ChipButtonStyle(selected: false))
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, Theme.Space.md)
+            .task(id: draws.expiration) { await draws.refreshAtBoundary() }
         }
         if filters.isActive, shown.isEmpty, !discover.items.isEmpty {
             ContentUnavailableViewCompat(title: "No matches", systemImage: "line.3.horizontal.decrease.circle",
@@ -5149,7 +5701,9 @@ struct iOSDiscoverView: View {
                          background: $0.background, description: $0.description,
                          releaseInfo: $0.releaseInfo, imdbRating: $0.imdbRating, genres: $0.genres)
             }, onTap: handleTap, onWatch: watchFromQuickView, showWatchedBadges: true,
-               onReachEnd: { core.loadDiscoverNextPage(for: discover) })
+               onReachEnd: {
+                   if query.permitsAutomaticPaging { core.loadDiscoverNextPage(for: discover) }
+               })
         }
         if discover.hasFailedPage, !discover.isLoadingPage {
             Button("Retry") { core.retryDiscover(discover) }
@@ -5166,9 +5720,9 @@ struct iOSDiscoverView: View {
     /// Load another Discover page when an active filter has left the visible grid thin and the catalog still
     /// has pages. No-op with no filters, at the catalog end, or while a page is already loading.
     private func autoFillFilteredGrid() {
-        let filters = catalogPrefs.discoverFilters
-        guard filters.isActive, let discover = core.discover, core.discoverHasNextPage else { return }
-        let shownCount = discover.items.filter { filters.matches($0, currentYear: Self.currentYear) }.count
+        let filters = query
+        guard filters.isActive, filters.permitsAutomaticPaging, let discover = core.discover, core.discoverHasNextPage else { return }
+        let shownCount = draws.matching(discover).count
         if filteredFill.claim(visibleCount: shownCount) { core.loadDiscoverNextPage(for: discover) }
     }
 
@@ -5209,59 +5763,24 @@ struct iOSDiscoverView: View {
 
 // MARK: - Discover filter panel (iOS / macOS)
 
-/// The touch/Mac advanced Discover filter sheet: genre include/exclude (tri-state chips), a release-year
-/// window (decade chips read as a range), an upcoming-only switch, age ratings, a runtime window, and a
-/// season-count window (series). Every control binds to the shared `CatalogPreferences.discoverFilters`, so a
-/// change persists and the grid behind the sheet re-filters live. Mirrors the tvOS `DiscoverFilterPanel` on
-/// the same shared model / option catalogs / `ChipButtonStyle`, presented as a sheet (never a `.toolbar`
-/// item, which crashes the single shared macOS window toolbar).
+/// Classic chips participate in the same cancellable draft as terms and metadata.
 struct iOSDiscoverFilterPanel: View {
-    @ObservedObject var prefs: CatalogPreferences
+    @Binding var f: DiscoverFilters
     let genreOptions: [String]
     let showSeasons: Bool
-    let onClose: () -> Void
 
-    private var f: DiscoverFilters { prefs.discoverFilters }
     private func update(_ change: (inout DiscoverFilters) -> Void) {
-        var next = prefs.discoverFilters
+        var next = f
         change(&next)
-        prefs.discoverFilters = next
+        f = next
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                headerRow
-                if !genreOptions.isEmpty { genreSection }
-                yearSection
-                ageSection
-                durationSection
-                if showSeasons { seasonSection }
-            }
-            .padding(.horizontal, Theme.Space.md)
-            .padding(.vertical, Theme.Space.lg)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .vortxDialogSurface()
-        #if os(iOS)
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        #endif
-    }
-
-    // MARK: sections
-
-    private var headerRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
-            Text("Filters").font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
-            Spacer(minLength: Theme.Space.md)
-            if f.isActive {
-                Button { prefs.discoverFilters = .empty } label: { Text("Clear all") }
-                    .buttonStyle(ChipButtonStyle(selected: false, accent: Theme.Palette.danger, accentText: Theme.Palette.danger))
-            }
-            Button { onClose() } label: { Text("Done") }
-                .buttonStyle(ChipButtonStyle(selected: true))
-        }
+        if !genreOptions.isEmpty { genreSection }
+        yearSection
+        ageSection
+        durationSection
+        if showSeasons { seasonSection }
     }
 
     private var genreSection: some View {
@@ -5284,7 +5803,7 @@ struct iOSDiscoverFilterPanel: View {
     }
 
     private var yearSection: some View {
-        section("Release years", caption: "Pick a decade, or two to span a range. Upcoming keeps this year and later.") {
+        section("Release years", caption: "Pick a decade, or two to span a range. Upcoming requires a known future release date.") {
             ForEach(DiscoverFilterOptions.decades) { d in
                 Button { toggleDecade(d) } label: { Text(d.label) }
                     .buttonStyle(ChipButtonStyle(selected: selectedDecades.contains(d.id)))
@@ -5398,7 +5917,7 @@ struct RailItem: Identifiable {
     /// is parked on (mirrors the tvOS `directResume` series guard). Nil for catalog/library cards.
     var cwVideoId: String? = nil
     /// The Continue-Watching entry is a series whose latest episode is finished (`CoreCWItem.isUpNext`): a tap
-    /// opens detail on the next episode instead of resuming the remembered link.
+    /// requests the next verified episode instead of resuming the remembered link.
     var cwUpNext: Bool = false
     /// A small secondary caption shown UNDER the card title (e.g. "S2E5 · Jun 30" on the Upcoming
     /// Episodes rail). Nil on every other rail, so their cards are byte-for-byte unchanged.
@@ -5406,6 +5925,16 @@ struct RailItem: Identifiable {
     /// The saved resume position in seconds, so a Continue Watching card can show the "1:03" resume
     /// timecode badge. Nil on every non-CW rail, so their cards are byte-for-byte unchanged.
     var resumeSeconds: Double? = nil
+    /// Private history and media server rows stay excluded when a preview leaves its rail.
+    var permitsFocusLookup = true
+
+    var dimHomeArtwork = false
+    var recentFocusID: String? = nil
+    var cwState: CoreLibState? = nil
+
+    var resumeCard: AppleCWCard {
+        AppleCWCard(id: id, type: type, videoID: cwVideoId, seconds: resumeSeconds, upNext: cwUpNext)
+    }
 
     var offlineDownloadTarget: DownloadedContinueWatchingTarget? {
         DownloadedContinueWatchingTarget(libraryID: id, type: type, cardVideoID: cwVideoId,
@@ -5444,14 +5973,15 @@ private func cinemaHistoryRailItem(_ item: CoreCWItem, catalog: [CoreMeta], resi
                     cwVideoId: includesResume ? item.state.videoId : nil,
                     cwUpNext: includesResume && item.isUpNext,
                     caption: includesResume ? coordinate : nil,
-                    resumeSeconds: includesResume ? item.resumeSeconds : nil)
+                    resumeSeconds: includesResume ? item.resumeSeconds : nil,
+                    cwState: includesResume ? item.state : nil)
 }
 
 // MARK: - Poster context menu (#14, ported from tvOS PosterCard.menuItems)
 
 /// Which long-press (context) menu a `PosterCardiOS` shows, mirroring the tvOS `PosterMenu`.
 /// `.continueWatching` offers a dismiss; `.catalog` offers add-to-library plus mark watched /
-/// unwatched; `.library` swaps add for remove-from-library; `.none` attaches no menu at all. The
+/// unwatched; `.library` swaps add for remove-from-library; `.none` omits all engine actions. The
 /// actions fire straight at the engine (`CoreBridge.shared`); Continue Watching and the catalogs
 /// both refresh on their own when the engine re-emits the affected fields.
 enum iOSPosterMenu { case none, continueWatching, catalog, library }
@@ -5484,6 +6014,7 @@ struct iOSPlayerLaunch: Identifiable {
     /// to reresolve a fresh link on a later CW resume. Carried on a CW debrid-reresolve; nil for torrent/direct.
     var debridRef: DebridPlaybackRef? = nil
     var sourceStream: CoreStream? = nil
+    var sourceAddon: String? = nil
     var sourceInstallation: String? = nil
     /// Exact series engine identity confirmed by the launch path. nil keeps engine writes closed.
     var enginePlayerVideoId: String? = nil
@@ -5545,6 +6076,7 @@ extension View {
                 // launch paths (paste-a-link, downloads) unchanged.
                 recordDebridRef: item.debridRef,
                 initialSourceStream: item.sourceStream,
+                initialSourceAddon: item.sourceAddon,
                 initialSourceInstallation: item.sourceInstallation,
                 initialEnginePlayerVideoId: item.enginePlayerVideoId,
                 startedFromExplicitPick: item.wasExplicitPick,
@@ -5592,15 +6124,14 @@ extension View {
 }
 
 /// Home and Library recheck this press after each wait and before presenting either a player or detail.
-/// An ordinary resume keeps its existing player check. Up next also requires the original unlocked
-/// profile and the live keep-source choice, even when the profile ID has not changed.
+/// Every press requires the same unlocked profile. Up next also requires the live keep-source choice.
 @MainActor private struct iOSContinueWatchingStart {
     private let lock: PreparedEpisodePickPolicy.ProfileLock?
     private let choice: SeriesSourceSticky.Snapshot?
 
     init(for item: RailItem, profiles: ProfileStore) {
         choice = item.cwUpNext ? SeriesSourceSticky.currentSnapshot(for: item.id) : nil
-        lock = item.cwUpNext && !profiles.needsPicker ? Self.currentLock(profiles) : nil
+        lock = !profiles.needsPicker ? Self.currentLock(profiles) : nil
     }
 
     private static func currentLock(_ profiles: ProfileStore) -> PreparedEpisodePickPolicy.ProfileLock? {
@@ -5610,11 +6141,10 @@ extension View {
     }
 
     func isCurrent(profiles: ProfileStore, playerPresented: Bool) -> Bool {
-        guard let choice else { return !playerPresented }
         return PreparedEpisodePickPolicy.admitsUpNextStart(
             captured: lock, current: Self.currentLock(profiles),
             pickerOwed: profiles.needsPicker, playerPresented: playerPresented
-        ) && SeriesSourceSticky.admits(choice)
+        ) && (choice == nil || SeriesSourceSticky.admits(choice))
     }
 }
 
@@ -5660,11 +6190,136 @@ private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) ->
     return PreparedEpisodeLaunch(entry: entry, choice: sticky)
 }
 
-/// Resume the EXACT link a Continue-Watching title last played, straight into the player, instead of
-/// routing through the detail page and re-resolving sources, the touch/Mac twin of the tvOS
-/// `CoreContinueWatchingRow.directResume`. Returns nil (caller then opens detail) when no remembered
-/// link fits: never played on this device, the link is a torrent while torrents are disabled, or the
-/// engine moved the series on to a different episode than the one we remembered.
+/// Both resume paths must supply the same Next, Prev and request-owned preparation callbacks.
+@MainActor
+private struct iOSCWNavigation {
+    var episodes: [PlayerEpisodeRef] = []
+    var loadEpisode: ((String) async -> PlayerEpisodeStream?)? = nil
+    var loadEpisodeWithMetadata: ((CoreVideo) async -> PlayerEpisodeStream?)? = nil
+    var warmNextEpisode: ((NextEpisodePreparationRequest) async -> PlayerEpisodeStream?)? = nil
+    var rewarmNextEpisode: ((PlayerEpisodeStream, NextEpisodePreparationRequest) async -> PreparedEpisodeRewarm)? = nil
+    var cancelNextEpisodePreparation: (() -> Void)? = nil
+
+    init() {}
+
+    init(item: RailItem, entry: PlaybackMeta, qualityText: String?, bingeGroup: String?,
+         launchVideos: [CoreVideo], expectedTraktSession: TraktSessionID?, core: CoreBridge,
+         account: StremioAccount, pid: UUID?) {
+        let accountBoundary = account.credentialBoundaryGeneration
+        let season = entry.season ?? 1
+        let allSeriesVideos = launchVideos.orderedBySeasonEpisode
+        // Keep this exact-metadata path alive even when the launch inventory is empty or partial. PlayerScreen
+        // supplies only a CoreVideo admitted by its request-owned authoritative refresh, so a later S2E1 cannot
+        // be rejected merely because this direct-resume snapshot was mounted before that backfill arrived.
+        loadEpisodeWithMetadata = { video in
+            guard expectedTraktSession == nil
+                    || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
+            let resolved = await iOSResolveEpisodeStream(
+                videoId: video.id,
+                in: [video],
+                seriesId: item.id,
+                seriesName: entry.name,
+                defaultSeason: season,
+                fallbackPoster: entry.poster,
+                continuity: qualityText,
+                binge: bingeGroup,
+                preserveChosenRelease: true,
+                core: core,
+                account: account
+            )
+            guard expectedTraktSession == nil
+                    || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
+            return resolved
+        }
+        if !allSeriesVideos.isEmpty {
+            episodes = allSeriesVideos.map {
+                PlayerEpisodeRef(
+                    id: $0.id,
+                    label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
+                    season: $0.season,
+                    episode: $0.episode, released: $0.released,
+                    thumbnail: $0.thumbnail, overview: $0.overview, labelScope: $0.labelScope
+                )
+            }
+            loadEpisode = { vid in
+                guard expectedTraktSession == nil
+                        || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
+                let resolved = await iOSResolveEpisodeStream(
+                    videoId: vid,
+                    in: allSeriesVideos,
+                    seriesId: item.id,
+                    seriesName: entry.name,
+                    defaultSeason: season,
+                    fallbackPoster: entry.poster,
+                    continuity: qualityText,
+                    binge: bingeGroup,
+                    preserveChosenRelease: true,
+                    core: core,
+                    account: account
+                )
+                guard expectedTraktSession == nil
+                        || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
+                return resolved
+            }
+        }
+        // Do not freeze `allSeriesVideos`: a direct-resume player can mount before the series inventory
+        // settles, then run for many minutes before PlayerScreen reaches its preparation threshold. The
+        // supplier reads the exact current title metadata at THAT point and the captured owner/profile/
+        // credential fence rejects a replacement account or profile before and after every async stage.
+        let preparer = iOSNextEpisodePreparer()
+        cancelNextEpisodePreparation = { preparer.cancel() }
+        // Built fresh for every request, so its fence captures the account and add-on inventory of that moment.
+        func preparationContext() -> iOSNextEpisodePreparationContext {
+            let expectedSources = account.streamSources
+            let expectedAddonCapabilities = EpisodeSourceInventory(legacyAddons: account.addons)
+            let valid = {
+                ProfileStore.shared.activeID == pid
+                    && account.credentialBoundaryGeneration == accountBoundary
+                    && account.streamSources == expectedSources
+                    && EpisodeSourceInventory(legacyAddons: account.addons) == expectedAddonCapabilities
+                    && (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession)
+            }
+            return iOSNextEpisodePreparationContext(
+                seriesID: item.id, seriesName: entry.name, defaultSeason: season,
+                poster: entry.poster, sources: expectedSources,
+                legacyAddons: account.addons,
+                continuity: qualityText, binge: bingeGroup, pin: SourcePinStore.shared.effectivePin(
+                    SourcePinContext(metaId: item.id, isSeries: true)), cachedHashes: [],
+                videos: {
+                    // CW navigation has a request-owned alias payload. It is authoritative even when the
+                    // global active meta slot has moved, and it proves both library and current video identity.
+                    let navigation = core.appleCWMetaRefreshDetails?.appleCWNavigationMeta(
+                        for: item.id, streamID: entry.videoId
+                    ) ?? core.metaDetails?.appleCWNavigationMeta(for: item.id, streamID: entry.videoId)
+                    guard let navigation else {
+                        return []
+                    }
+                    return (navigation.videos ?? []).orderedBySeasonEpisode
+                },
+                resumeOffset: { playbackMeta in
+                    if let engine = core.engineResumeSeconds(for: playbackMeta) { return engine }
+                    return await account.resumeOffset(for: playbackMeta)
+                },
+                isCurrent: valid
+            )
+        }
+        warmNextEpisode = { (request: NextEpisodePreparationRequest) async -> PlayerEpisodeStream? in
+            let context = preparationContext()
+            guard context.isCurrent() else { return nil }
+            return await preparer.warm(request, context: context)
+        }
+        // A refresh re-warms the retained value's own source; it never re-runs fetch or ranking.
+        rewarmNextEpisode = { (retained: PlayerEpisodeStream, request: NextEpisodePreparationRequest) async
+            -> PreparedEpisodeRewarm in
+            let context = preparationContext()
+            guard context.isCurrent() else { return .unconfirmed(failureStatus: nil) }
+            return await preparer.rewarm(retained, request: request, context: context)
+        }
+    }
+}
+
+/// Prefer a managed download or exact remembered request. A local press can also
+/// resolve its own episode when this device never held the original request.
 @MainActor
 private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                              account: StremioAccount,
@@ -5675,13 +6330,48 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
             || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
     let pid = ProfileStore.shared.activeID
     let accountBoundary = account.credentialBoundaryGeneration
-    // Up next: the remembered link is the finished episode. A pick the player prepared for its successor
-    // starts directly; without a valid one, detail picks the next episode as before.
+    let saved = LastStreamStore.entry(for: item.id, profileID: pid)
+    @MainActor func resolveFresh() async -> iOSPlayerLaunch? {
+        guard expectedTraktSession == nil, stillCurrent(), account.credentialBoundaryGeneration == accountBoundary,
+              ProfileStore.shared.activeID == pid, LastStreamStore.entry(for: item.id, profileID: pid) == saved,
+              let launch = await AppleCWSourceResolver.resolve(item.resumeCard, core: core, stillCurrent: stillCurrent)
+        else { return nil }
+        var handedOff = false
+        defer { if !handedOff { launch.ref?.nativeUsenetLease?.close() } }
+        let meta = launch.meta
+        let resume: Double
+        if let seconds = launch.seconds { resume = seconds }
+        else if let engine = core.engineResumeSeconds(for: meta) { resume = engine }
+        else { resume = await account.resumeOffset(for: meta) }
+        guard stillCurrent(), account.credentialBoundaryGeneration == accountBoundary, launch.isCurrent(),
+              resume.isFinite, resume >= 0 else { return nil }
+        let stream = ServerEditionPlayback.shared.launch(launch.stream, meta: meta)
+        let quality = StreamRanking.signature(stream)
+        let binge = stream.behaviorHints?.bingeGroup
+        let engineID = launch.bind(core)
+        if launch.ref == nil, stream.isTorrent { _ = prepareTorrentStream(stream) }
+        let nav = meta.usesSeriesLifecycle ? iOSCWNavigation(item: item, entry: meta, qualityText: quality,
+            bingeGroup: binge, launchVideos: launch.videos, expectedTraktSession: nil,
+            core: core, account: account, pid: pid) : iOSCWNavigation()
+        let contentID = SourceIndexClient.resumeContentID(itemID: item.id, videoID: meta.videoId,
+                                                          season: meta.season, episode: meta.episode)
+        handedOff = true
+        return iOSPlayerLaunch(url: launch.url, title: launch.title, headers: launch.ref == nil ? stream.requestHeaders : nil,
+            resume: resume, meta: meta, qualityText: quality, bingeGroup: binge,
+            isTorrent: launch.ref == nil && stream.isTorrent, debridRef: launch.ref,
+            sourceStream: stream, sourceAddon: launch.origin.addon, sourceInstallation: launch.installation,
+            enginePlayerVideoId: engineID, wasResume: launch.seconds != nil, episodes: nav.episodes,
+            loadEpisode: nav.loadEpisode, loadEpisodeWithMetadata: nav.loadEpisodeWithMetadata,
+            warmNextEpisode: nav.warmNextEpisode, rewarmNextEpisode: nav.rewarmNextEpisode,
+            cancelNextEpisodePreparation: nav.cancelNextEpisodePreparation,
+            resumeHoardContentID: contentID, resumeHoardStreamID: contentID == nil ? nil : meta.videoId)
+    }
+    // The remembered link of an Up next card belongs to the completed episode.
     var startsPreparedUpNext = false
     var preparedChoice: SeriesSourceSticky.Snapshot?
     let remembered: LastStreamStore.Entry?
     if item.cwUpNext {
-        guard let upNext = iOSPreparedUpNextEntry(for: item, profileID: pid) else { return nil }
+        guard let upNext = iOSPreparedUpNextEntry(for: item, profileID: pid) else { return await resolveFresh() }
         remembered = upNext.entry
         preparedChoice = upNext.choice
         startsPreparedUpNext = true
@@ -5708,9 +6398,10 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         }
     }
     guard let entry = remembered else {
-        LastStreamStore.logResume("noEntry", libraryId: item.id, profileID: pid); return nil
+        LastStreamStore.logResume("noEntry", libraryId: item.id, profileID: pid)
+        return await resolveFresh()
     }
-    guard !entry.url.isEmpty || entry.canRenew else { return nil }
+    guard !entry.url.isEmpty || entry.canRenew else { return await resolveFresh() }
     if let url = rememberedURL, url.isFileURL {
         let meta = PlaybackMeta(libraryId: item.id, videoId: entry.videoId, type: entry.type,
                                 name: entry.name, poster: entry.poster,
@@ -5718,26 +6409,30 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         guard item.type == entry.type,
               let candidate = DownloadStore.shared.rememberedPlayableDownload(
                   for: meta, cardVideoID: item.cwVideoId, file: url
-              ) else { return nil }
-        let displayedResume = item.resumeSeconds.flatMap { $0 > 0 ? $0 : nil }
-        guard let prepared = await candidate.prepareForPlayback(core: core, displayedResume: displayedResume),
-              stillCurrent(), ProfileStore.shared.activeID == pid,
+              ) else { return await resolveFresh() }
+        let displayedResume = item.resumeSeconds.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        guard let prepared = await candidate.prepareForPlayback(core: core, displayedResume: displayedResume)
+        else { return await resolveFresh() }
+        guard stillCurrent(), ProfileStore.shared.activeID == pid,
               account.credentialBoundaryGeneration == accountBoundary,
               expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession,
               prepared.copy.ownsCurrentContext(core: core),
               LastStreamStore.entry(for: item.id, profileID: pid) == entry else { return nil }
         return .downloaded(prepared.copy, resume: prepared.resume)
     }
+    if !startsPreparedUpNext, !item.resumeCard.acceptsRemembered(entry) || item.resumeSeconds == 0 {
+        return await resolveFresh()
+    }
     if PlaybackSettings.torrentsDisabled && entry.torrent == true {
-        LastStreamStore.logResume("torrentDisabled", libraryId: item.id, profileID: pid); return nil
+        LastStreamStore.logResume("torrentDisabled", libraryId: item.id, profileID: pid); return await resolveFresh()
     }
     let hasEpisodicPhysicalIdentity = EpisodePlaybackIdentity.isEpisodicContext(
         type: entry.type, season: entry.season, episode: entry.episode,
         videoID: entry.videoId
     )
     let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
-    if !startsPreparedUpNext, hasEpisodicPhysicalIdentity, let cwVideo = item.cwVideoId, cwVideo != entry.videoId {
-        LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return nil
+    if hasEpisodicPhysicalIdentity, let cwVideo = item.cwVideoId, !startsPreparedUpNext, cwVideo != entry.videoId {
+        LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return await resolveFresh()
     }
     LastStreamStore.logResume("hit", libraryId: item.id, profileID: pid)
     // Seed the community pool with the FULL assembled source groups this resume produces. A card resume never
@@ -5770,16 +6465,18 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
-    guard !resolvedURL.isFileURL, resolvedURL.scheme != nil,
-          startsPreparedUpNext || LastStreamStore.entry(for: item.id, profileID: pid) == entry else { return nil }
+    guard startsPreparedUpNext || (LastStreamStore.entry(for: item.id, profileID: pid) == entry
+        && item.resumeCard.acceptsRemembered(entry)) else { return nil }
+    guard AppleCWCard.permitsPlaybackURL(resolvedURL), refreshed || !entry.canRenew,
+          AppleCWCard.permitsMediaLocation(resolvedURL, season: entry.season, episode: entry.episode) else { return await resolveFresh() }
     let playURL = resolvedURL
     if EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
                                                        isEpisode: hasEpisodicPhysicalIdentity, refreshed: refreshed) {
-        return nil
+        return await resolveFresh()
     }
     if hasEpisodicPhysicalIdentity, entry.torrent == true, entry.fileIdx == nil, !refreshed {
         LastStreamStore.logResume("episodeTorrentMissingFileIdx", libraryId: item.id, profileID: pid)
-        return nil
+        return await resolveFresh()
     }
     let hashShort = (entry.infoHash?.prefix(8)).map(String.init) ?? "-"
     var explicitDebridRef: DebridPlaybackRef? = nil
@@ -5810,7 +6507,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     // consulting the engine/account instead would display one remote offset and play from another.
     // Older/non-CW callers with no card offset retain the existing engine/account fallback.
     let resume: Double
-    if let displayed = item.resumeSeconds, displayed.isFinite, displayed > 0 {
+    if let displayed = item.resumeSeconds, !startsPreparedUpNext, displayed.isFinite, displayed > 0 {
         resume = displayed
     } else if let engine = core.engineResumeSeconds(for: meta) {
         resume = engine
@@ -5832,12 +6529,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     // in-player Next / Prev / episode-list as the detail page. The CW item's videos may not be resident,
     // so wait briefly (~1.5s) for the launch meta; if it doesn't arrive, the recorded stream still resumes
     // and the exact-metadata resolver remains available for a later request-owned authoritative backfill.
-    var episodes: [PlayerEpisodeRef] = []
-    var loadEpisode: ((String) async -> PlayerEpisodeStream?)? = nil
-    var loadEpisodeWithMetadata: ((CoreVideo) async -> PlayerEpisodeStream?)? = nil
-    var warmNextEpisode: ((NextEpisodePreparationRequest) async -> PlayerEpisodeStream?)? = nil
-    var rewarmNextEpisode: ((PlayerEpisodeStream, NextEpisodePreparationRequest) async -> PreparedEpisodeRewarm)? = nil
-    var cancelNextEpisodePreparation: (() -> Void)? = nil
+    var navigation = iOSCWNavigation()
     var enginePlayerVideoId: String? = nil
     var launchSource: CoreStream? = nil
     if usesSeriesLifecycle {
@@ -5847,134 +6539,49 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         // Both stream surfaces count as resident: an episode whose sources are meta-embedded (metaStreams,
         // the HTTP/HLS add-on shape, #122) must not force a redundant re-dispatch here.
         let hasEpStreams = core.metaDetails?.allStreamGroups.contains { $0.request.path.id == entry.videoId } ?? false
-        if core.metaDetails?.meta?.id != item.id || (core.metaDetails?.meta?.videos?.isEmpty ?? true) || !hasEpStreams {
+        let launchVideos: [CoreVideo]
+        let needsLaunchMetadata = core.metaDetails?.meta?.id != item.id
+            || (core.metaDetails?.meta?.videos?.isEmpty ?? true) || !hasEpStreams
+        if needsLaunchMetadata {
             core.loadMeta(type: "series", id: item.id, streamType: "series", streamId: entry.videoId)
-            for _ in 0 ..< 6 {
-                if let rows = core.metaDetails?.appleCWLaunchEpisodes(for: item.id), !rows.isEmpty { break }
-                try? await Task.sleep(for: .milliseconds(250))
-                guard stillCurrent() else { return nil }
-            }
         }
-        let season = entry.season ?? 1
-        let allSeriesVideos = (core.metaDetails?.appleCWLaunchEpisodes(for: item.id) ?? []).orderedBySeasonEpisode
-        // Keep this exact-metadata path alive even when the launch inventory is empty or partial. PlayerScreen
-        // supplies only a CoreVideo admitted by its request-owned authoritative refresh, so a later S2E1 cannot
-        // be rejected merely because this direct-resume snapshot was mounted before that backfill arrived.
-        loadEpisodeWithMetadata = { video in
-            guard expectedTraktSession == nil
-                    || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
-            let resolved = await iOSResolveEpisodeStream(
-                videoId: video.id,
-                in: [video],
-                seriesId: item.id,
-                seriesName: entry.name,
-                defaultSeason: season,
-                fallbackPoster: entry.poster,
-                continuity: entry.qualityText,
-                binge: entry.bingeGroup,
-                preserveChosenRelease: true,
-                core: core,
-                account: account
-            )
-            guard expectedTraktSession == nil
-                    || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
-            return resolved
-        }
-        if !allSeriesVideos.isEmpty {
-            episodes = allSeriesVideos.map {
-                PlayerEpisodeRef(
-                    id: $0.id,
-                    label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
-                    season: $0.season,
-                    episode: $0.episode, released: $0.released
-                )
-            }
-            loadEpisode = { vid in
-                guard expectedTraktSession == nil
-                        || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
-                let resolved = await iOSResolveEpisodeStream(
-                    videoId: vid,
-                    in: allSeriesVideos,
-                    seriesId: item.id,
-                    seriesName: entry.name,
-                    defaultSeason: season,
-                    fallbackPoster: entry.poster,
-                    continuity: entry.qualityText,
-                    binge: entry.bingeGroup,
-                    preserveChosenRelease: true,
-                    core: core,
-                    account: account
-                )
-                guard expectedTraktSession == nil
-                        || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
-                return resolved
-            }
-        }
-        // Do not freeze `allSeriesVideos`: a direct-resume player can mount before the series inventory
-        // settles, then run for many minutes before PlayerScreen reaches its preparation threshold. The
-        // supplier reads the exact current title metadata at THAT point and the captured owner/profile/
-        // credential fence rejects a replacement account or profile before and after every async stage.
-        let preparer = iOSNextEpisodePreparer()
-        cancelNextEpisodePreparation = { preparer.cancel() }
-        // Built fresh for every request, so its fence captures the account and add-on inventory of that moment.
-        func preparationContext() -> iOSNextEpisodePreparationContext {
-            let expectedSources = account.streamSources
-            let expectedAddonCapabilities = EpisodeSourceInventory(legacyAddons: account.addons)
-            let valid = {
-                ProfileStore.shared.activeID == pid
-                    && account.credentialBoundaryGeneration == accountBoundary
-                    && account.streamSources == expectedSources
-                    && EpisodeSourceInventory(legacyAddons: account.addons) == expectedAddonCapabilities
+        // A resident group can still be loading, or belong to a different provider.
+        if needsLaunchMetadata || startsPreparedUpNext {
+            let proof = startsPreparedUpNext ? EpisodeSourceOwner(core: core, account: account).watchedRelease(preparedChoice) : nil
+            guard let videos = await core.awaitCWLaunchEpisodes(for: item.id, isCurrent: {
+                stillCurrent() && ProfileStore.shared.activeID == pid && account.credentialBoundaryGeneration == accountBoundary
                     && (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession)
-            }
-            return iOSNextEpisodePreparationContext(
-                seriesID: item.id, seriesName: entry.name, defaultSeason: season,
-                defaultVideoID: nil, poster: entry.poster, sources: expectedSources,
-                legacyAddons: account.addons,
-                continuity: entry.qualityText, binge: entry.bingeGroup, pin: SourcePinStore.shared.effectivePin(
-                    SourcePinContext(metaId: item.id, isSeries: true)), cachedHashes: [],
-                signedInToVortX: VortXSyncManager.shared.isSignedIn,
-                videos: {
-                    // CW navigation has a request-owned alias payload. It is authoritative even when the
-                    // global active meta slot has moved, and it proves both library and current video identity.
-                    let navigation = core.appleCWMetaRefreshDetails?.appleCWNavigationMeta(
-                        for: item.id, streamID: entry.videoId
-                    ) ?? core.metaDetails?.appleCWNavigationMeta(for: item.id, streamID: entry.videoId)
-                    guard let navigation else {
-                        return []
-                    }
-                    return (navigation.videos ?? []).orderedBySeasonEpisode
-                },
-                resumeOffset: { playbackMeta in
-                    if let engine = core.engineResumeSeconds(for: playbackMeta) { return engine }
-                    return await account.resumeOffset(for: playbackMeta)
-                },
-                isCurrent: valid
-            )
+            }, sourceReady: {
+                guard startsPreparedUpNext else { return true }
+                let groups = core.streamGroups(forStreamId: entry.videoId)
+                guard let exact = proof?.preparedRow(in: groups, url: playURL, season: entry.season, episode: entry.episode)
+                else { return false }
+                return (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:])
+            }) else { return nil }
+            guard stillCurrent(), !Task.isCancelled, ProfileStore.shared.activeID == pid,
+                  account.credentialBoundaryGeneration == accountBoundary,
+                  expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
+            launchVideos = videos
+        } else {
+            launchVideos = core.metaDetails?.appleCWLaunchEpisodes(for: item.id) ?? []
         }
-        warmNextEpisode = { (request: NextEpisodePreparationRequest) async -> PlayerEpisodeStream? in
-            let context = preparationContext()
-            guard context.isCurrent() else { return nil }
-            return await preparer.warm(request, context: context)
-        }
-        // A refresh re-warms the retained value's own source; it never re-runs fetch or ranking.
-        rewarmNextEpisode = { (retained: PlayerEpisodeStream, request: NextEpisodePreparationRequest) async
-            -> PreparedEpisodeRewarm in
-            let context = preparationContext()
-            guard context.isCurrent() else { return .unconfirmed(failureStatus: nil) }
-            return await preparer.rewarm(retained, request: request, context: context)
-        }
+        navigation = iOSCWNavigation(item: item, entry: meta, qualityText: entry.qualityText,
+            bingeGroup: entry.bingeGroup, launchVideos: launchVideos, expectedTraktSession: expectedTraktSession,
+            core: core, account: account, pid: pid)
     }
     if hasEpisodicPhysicalIdentity {
         var groups = core.streamGroups(forStreamId: entry.videoId)
         if startsPreparedUpNext {
             guard stillCurrent(), ProfileStore.shared.activeID == pid,
                   account.credentialBoundaryGeneration == accountBoundary,
+                  let details = core.metaDetails, let next = item.resumeCard.target(in: details, core: core),
+                  next.id == entry.videoId, next.episode?.season == entry.season, next.episode?.episode == entry.episode,
                   let fresh = iOSPreparedUpNextEntry(for: item, profileID: pid),
                   fresh.entry == entry, fresh.choice == preparedChoice,
                   let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(preparedChoice),
                   let exact = proof.preparedRow(in: groups, url: playURL, season: entry.season, episode: entry.episode),
-                  (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else { return nil }
+                  item.resumeCard.acceptsPrepared(exact, target: next),
+                  (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else { return await resolveFresh() }
             groups = [exact]
         }
         let flattened = groups.flatMap(\.streams)
@@ -6007,7 +6614,8 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
             )
         }
     }
-    guard startsPreparedUpNext || LastStreamStore.entry(for: item.id, profileID: pid) == entry else { return nil }
+    guard startsPreparedUpNext || (LastStreamStore.entry(for: item.id, profileID: pid) == entry
+        && item.resumeCard.acceptsRemembered(entry)) else { return nil }
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
@@ -6022,11 +6630,11 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                            wasExplicitPick: !startsPreparedUpNext && wasExplicitPick,
                            wasResume: !startsPreparedUpNext, preparedUpNext: startsPreparedUpNext,
                            preparedChoice: preparedChoice,
-                           episodes: episodes, loadEpisode: loadEpisode,
-                           loadEpisodeWithMetadata: loadEpisodeWithMetadata,
-                           warmNextEpisode: warmNextEpisode,
-                           rewarmNextEpisode: rewarmNextEpisode,
-                           cancelNextEpisodePreparation: cancelNextEpisodePreparation,
+                           episodes: navigation.episodes, loadEpisode: navigation.loadEpisode,
+                           loadEpisodeWithMetadata: navigation.loadEpisodeWithMetadata,
+                           warmNextEpisode: navigation.warmNextEpisode,
+                           rewarmNextEpisode: navigation.rewarmNextEpisode,
+                           cancelNextEpisodePreparation: navigation.cancelNextEpisodePreparation,
                            resumeHoardContentID: resumeHoardContentID,
                            resumeHoardStreamID: resumeHoardContentID == nil ? nil : entry.videoId)
 }
@@ -6442,6 +7050,8 @@ private enum OpenLinkMagnet {
 /// the left and left a ragged right gutter, which read as "left-aligned". Centering the columns and
 /// the trailing remainder keeps the grid even across the width at every breakpoint (iPhone → Mac).
 struct PosterGrid: View {
+    @Environment(\.movieWatchCounts) private var movieCounts
+    @Environment(\.homeCatalogueShape) private var homeCatalogueShape
     let items: [RailItem]
     let onTap: (RailItem) -> Void
     /// Explicit Watch is distinct from Details: callers can route it through the detail owner's
@@ -6480,19 +7090,21 @@ struct PosterGrid: View {
         #endif
         let minTrack = iOSPillMetrics.gridPosterWidth(preset: catalogPrefs.posterWidth, compact: compact,
                                                     container: viewportWidth,
-                                                    landscape: catalogPrefs.landscapeCards)
+                                                    landscape: homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards))
         return [GridItem(.adaptive(minimum: minTrack), spacing: Theme.Space.sm, alignment: .center)]
     }
     var body: some View {
         LazyVGrid(columns: columns, alignment: .center, spacing: Theme.Space.md) {
             ForEach(items, id: \.catalogIdentity) { item in
+                let moviePlays = movieCounts.count(type: item.type, id: item.id)
                 Button {
                     if shouldPresentQuickView(for: item) { presentQuickView(item) }
                     else { onTap(item) }
                 } label: {
                     PosterCardiOS(id: item.id, type: item.type, name: item.name, poster: item.poster, fallbackArt: item.background, imdbRating: item.imdbRating,
-                                  releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds, menu: menu,
-                                  isWatched: showWatchedBadges && watchedIndex.ids.contains(item.id))
+                                  releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds,
+                                  isWatched: showWatchedBadges && watchedIndex.ids.contains(item.id),
+                                  moviePlays: moviePlays, homeCatalogueShape: homeCatalogueShape)
                 }
                 // S3: the shared card treatment (resting depth shadow, Mac pointer-hover lift, designed
                 // press, Reduce-Motion aware) instead of a flat button. scale 1.04 is touch-tuned, gentler
@@ -6501,9 +7113,10 @@ struct PosterGrid: View {
                 .buttonStyle(CardFocusStyle(scale: 1.04))
                 .environment(\.cinemaCardHasExternalLift, true)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(item.name)
+                .accessibilityLabel(Text(MovieWatchBadge.title(item.name.addonDisplayText, count: moviePlays)))
                 .accessibilityHint("Opens details")
                 .accessibilityValue(item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : "")
+                .modifier(PosterContextMenu(item: item, menu: menu))
                 // Infinite scroll: when the last card materializes (LazyVGrid only builds visible
                 // cells), ask the caller to load the next page. The engine + CoreBridge guards make
                 // this a no-op at the end or while a page is already in flight.
@@ -6548,7 +7161,8 @@ struct iOSGroupHeader: View {
                     .font(Theme.Typography.eyebrow).tracking(1.5).textCase(.uppercase)
                     .foregroundStyle(Theme.Palette.accent)
             }
-            Text(title)
+            Text(verbatim: title.addonDisplayText)
+                .accessibilityAddTraits(.isHeader)
                 .font(Theme.Typography.screenTitle).tracking(-1)
                 .foregroundStyle(Theme.Palette.textPrimary)
             Rectangle()
@@ -6562,7 +7176,56 @@ struct iOSGroupHeader: View {
     }
 }
 
+#if os(macOS)
+private struct MacPosterSourceLookup: ViewModifier {
+    let item: RailItem
+    let focused: Bool
+    let eligible: Bool
+    @State private var ticket: UUID?
+    @State private var pointerEntered = false
+    @Environment(\.sourceFocusVisible) private var visible
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: focused) { _, active in
+                if active { begin(.navigation) } else { leave() }
+            }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    // A scroll can move a new card under a stationary pointer.
+                    if !pointerEntered, NSApp.currentEvent?.type == .mouseMoved {
+                        pointerEntered = true
+                        begin(.pointer)
+                    }
+                case .ended:
+                    if pointerEntered { leave() }
+                    pointerEntered = false
+                }
+            }
+            .onChange(of: visible && eligible) { _, active in if !active { leave() } }
+            .onChange(of: item.cwVideoId) { _, _ in leave() }
+            .onDisappear(perform: leave)
+    }
+
+    private func begin(_ interest: SourceFocus.Interest) {
+        guard visible, eligible else { return }
+        if let next = SourceFocus.shared.begin(interest, type: item.type, id: item.id, videoID: item.cwVideoId) {
+            ticket = next
+        }
+    }
+    private func leave() {
+        SourceFocus.shared.leave(ticket)
+        ticket = nil
+    }
+}
+#endif
+
 private struct PosterRailBody: View {
+    @Environment(\.homeCatalogueShape) private var homeCatalogueShape
+    @Environment(\.accessibilityReduceMotion) private var reduceRailMotion
+    @Environment(\.cwDisplay) private var cwDisplay
+    @Environment(\.movieWatchCounts) private var movieCounts
     let title: String
     /// An optional dim uppercase kicker above the shelf title (the redesign mockup's "Pick up where you left
     /// off" style eyebrow). Tertiary-toned to match the mockup's shelf eyebrows and the tvOS RailHeader
@@ -6588,6 +7251,7 @@ private struct PosterRailBody: View {
     /// cards carry the resume timecode + progress stripe, not a watched badge).
     /// Declared before `onReachEnd` so the synthesized memberwise init accepts the call-site argument order.
     var showWatchedBadges: Bool = false
+    var recommendation: RecommendationActions? = nil
     /// Live wrappers pass the active-profile watched set; fixture callers pass an inert empty set.
     let watchedIDs: Set<String>
     /// Supplying a static presentation bypasses the live preference/localization/card owners.
@@ -6601,6 +7265,7 @@ private struct PosterRailBody: View {
     /// fires the card's tap). Other callers (Search) and all of iOS leave this nil, so their cards are
     /// byte-for-byte unchanged (no `.focusable`, no ring). The rail is keyed by its `title`.
     var macFocus: FocusState<MacBrowseFocus?>.Binding? = nil
+    var macCatalogueID: String?
     #endif
     @Environment(\.cinemaQuickViewPresenter) private var quickViewPresenter
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
@@ -6624,21 +7289,21 @@ private struct PosterRailBody: View {
             // Watching" exactly as the mockup and the tvOS home do.
             HStack(alignment: .lastTextBaseline, spacing: Theme.Space.sm) {
                 VStack(alignment: .leading, spacing: 4) {
-                    if let eyebrow { Text(eyebrow).eyebrowStyle() }
-                    Text(title).sectionTitleStyle()
+                    if let eyebrow { Text(verbatim: eyebrow.addonDisplayText).eyebrowStyle() }
+                    Text(verbatim: title.addonDisplayText).sectionTitleStyle()
                 }
                 Spacer(minLength: Theme.Space.sm)
                 if let upcomingCalendar {
                     UpcomingCalendarLink(model: upcomingCalendar)
                 } else if let onSeeAll {
                     Button(action: onSeeAll) {
-                        Label("See all", systemImage: "chevron.right")
+                        Label("See all", systemImage: "chevron.forward")
                             .font(Theme.Typography.label.weight(.semibold))
                             .foregroundStyle(Theme.Palette.accent)
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityHint("Opens the full \(title) catalog")
+                    .accessibilityHint("Opens the full \(title.addonDisplayText) catalog")
                 }
             }
             .padding(.horizontal, Theme.Space.md)
@@ -6680,11 +7345,19 @@ private struct PosterRailBody: View {
     /// into view, all additive modifiers so touch / VoiceOver / the existing tap + long-press are unchanged.
     @ViewBuilder private func railCard(_ item: RailItem, proxy: ScrollViewProxy) -> some View {
         let titleOnly = serverRow && item.poster == nil
+        let watching = cwDisplay?.decoration(item)
+        let moviePlays = movieCounts.count(type: item.type, id: item.id,
+            privateArtwork: accessibilityProvenance != nil || serverRow || fixtureCardPresentation != nil)
         let base = Button {
             // Continue Watching carries a concrete resumed source and must never be interposed by a
             // generic preview. Catalog and Library cards can use the quick view, which routes back to
             // this exact `onTap` closure for the existing detail path.
             let isUpcoming = upcomingCalendar != nil
+            #if os(macOS)
+            if !isUpcoming && accessibilityProvenance == nil && !serverRow && !item.cwUpNext {
+                SourceFocus.shared.adopt(type: item.type, id: item.id, videoID: item.cwVideoId)
+            }
+            #endif
             if !isUpcoming && shouldPresentQuickView(for: item) {
                 if let quickViewPresenter {
                     quickViewPresenter.present(item, onWatch: {
@@ -6699,17 +7372,17 @@ private struct PosterRailBody: View {
                     CinemaPosterCardBody(id: item.id, type: item.type, name: item.name, poster: item.poster,
                                          fallbackArt: item.background, caption: item.caption, imdbRating: item.imdbRating,
                                          releaseInfo: item.releaseInfo, progress: item.progress,
-                                         resumeSeconds: item.resumeSeconds, menu: menu,
+                                         resumeSeconds: item.resumeSeconds,
                                          isWatched: showWatchedBadges && watchedIDs.contains(item.id),
-                                         onDetails: onDetails.map { od in { od(item) } },
                                          privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly,
                                          presentation: fixtureCardPresentation(item))
                 } else {
                     PosterCardiOS(id: item.id, type: item.type, name: item.name, poster: item.poster, fallbackArt: item.background, caption: item.caption, imdbRating: item.imdbRating,
-                                  releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds, menu: menu,
+                                  releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds,
                                   isWatched: showWatchedBadges && watchedIDs.contains(item.id),
-                                  onDetails: onDetails.map { od in { od(item) } },
-                                  privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly)
+                                  dimHomeArtwork: item.dimHomeArtwork, moviePlays: moviePlays,
+                                  privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly,
+                                  watching: watching, homeCatalogueShape: homeCatalogueShape)
                 }
             }
         }
@@ -6719,15 +7392,25 @@ private struct PosterRailBody: View {
         .environment(\.cinemaCardHasExternalLift, true)
         .id(item.catalogIdentity)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-            accessibilityProvenance.map { "\(item.name), \($0)" } ?? item.name
-        )
-        .accessibilityHint("Opens details")
-        .accessibilityValue(item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : "")
+        .accessibilityLabel(Text(MovieWatchBadge.title(
+            accessibilityProvenance.map { "\(item.name.addonDisplayText), \($0)" } ?? item.name.addonDisplayText, count: moviePlays
+        )))
+        .accessibilityHint(watching?.hint(play: menu == .continueWatching)
+            ?? (menu == .continueWatching
+                ? (item.cwUpNext ? Text("Plays the next episode") : Text("Resumes playback")) : Text("Opens details")))
+        .accessibilityValue(watching?.value(item.progress)
+            ?? (item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : ""))
+        .modifier(PosterContextMenu(item: item, menu: menu,
+                                    restricted: accessibilityProvenance != nil || serverRow || fixtureCardPresentation != nil,
+                                    onDetails: onDetails.map { od in { od(item) } },
+                                    onNotInterested: recommendation.map { actions in
+            { actions.hide(MetaPreview(id: item.id, type: item.type, name: item.name,
+                                       poster: nil, posterShape: nil, popularity: nil)) }
+        }))
 
         #if os(macOS)
         if let macFocus {
-            let target = MacBrowseFocus.card(rail: title, item: item.id)
+            let target = MacBrowseFocus.card(rail: macCatalogueID ?? title, item: item.recentFocusID ?? item.id)
             // Compare the shared focus once while constructing the cell, then give this poster a plain value.
             // The ring and scroll observer no longer subscribe every realized poster to the shared binding.
             let isFocused = macFocus.wrappedValue == target
@@ -6735,9 +7418,11 @@ private struct PosterRailBody: View {
                 .focusable()
                 .focused(macFocus, equals: target)
                 .macCardFocus(isFocused)
+                .modifier(MacPosterSourceLookup(item: item, focused: isFocused,
+                    eligible: accessibilityProvenance == nil && !serverRow && upcomingCalendar == nil && !item.cwUpNext))
                 // Only the old and new focused cells receive a changed Bool as focus walks the row.
                 .onValueChange(of: isFocused) { focused in
-                    if focused { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(item.catalogIdentity, anchor: .center) } }
+                    if focused { withAnimation(reduceRailMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo(item.catalogIdentity, anchor: .center) } }
                 }
         } else {
             base
@@ -6748,7 +7433,7 @@ private struct PosterRailBody: View {
     }
 
     private func shouldPresentQuickView(for item: RailItem) -> Bool {
-        quickViewEnabled && menu != .continueWatching && item.cwVideoId == nil && item.resumeSeconds == nil
+        quickViewEnabled && item.recentFocusID == nil && menu != .continueWatching && item.cwVideoId == nil && item.resumeSeconds == nil
     }
 
     /// Arrows matter only when a pointer is present and the row actually overflows a page.
@@ -6757,7 +7442,7 @@ private struct PosterRailBody: View {
     private func page(by direction: Int, _ proxy: ScrollViewProxy) {
         let next = max(0, min(items.count - 1, pageIndex + direction * Self.pageStride))
         pageIndex = next
-        withAnimation(.easeOut(duration: 0.28)) {
+        withAnimation(reduceRailMotion ? nil : .easeOut(duration: 0.28)) {
             proxy.scrollTo(items[next].catalogIdentity, anchor: .leading)
         }
     }
@@ -6769,7 +7454,7 @@ private struct PosterRailBody: View {
             // liquid-glass material (redesign) instead of a flat black plate. White chevron for contrast on
             // the warm-dark glass; under Reduce Transparency the primitive stands down to an opaque warm
             // surface, so the control stays legible. Appearance only: the paging action is unchanged.
-            Image(systemName: forward ? "chevron.right" : "chevron.left")
+            Image(systemName: forward ? "chevron.forward" : "chevron.backward")
                 .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 38, height: 60)
@@ -6778,7 +7463,7 @@ private struct PosterRailBody: View {
         .buttonStyle(.plain)
         .padding(.horizontal, Theme.Space.xs)
         .transition(.opacity)
-        .accessibilityLabel(forward ? "Scroll right" : "Scroll left")
+        .accessibilityLabel(forward ? Text("Scroll forward") : Text("Scroll back"))
     }
 }
 
@@ -6788,7 +7473,7 @@ private struct PosterRailBody: View {
 struct PosterRail: View {
     let title: String
     var eyebrow: String? = nil
-    let items: [RailItem]
+    var items: [RailItem]
     let onTap: (RailItem) -> Void
     var onWatch: ((RailItem) -> Void)? = nil
     var onSeeAll: (() -> Void)? = nil
@@ -6798,9 +7483,11 @@ struct PosterRail: View {
     var accessibilityProvenance: String? = nil
     var serverRow = false
     var showWatchedBadges: Bool = false
+    var recommendation: RecommendationActions? = nil
     var onReachEnd: (() -> Void)? = nil
     #if os(macOS)
     var macFocus: FocusState<MacBrowseFocus?>.Binding? = nil
+    var macCatalogueID: String?
     #endif
     @ObservedObject private var watchedIndex = WatchedIndex.shared
 
@@ -6809,14 +7496,14 @@ struct PosterRail: View {
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
                        onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
                        accessibilityProvenance: accessibilityProvenance, serverRow: serverRow,
-                       showWatchedBadges: showWatchedBadges, watchedIDs: watchedIndex.ids,
-                       onReachEnd: onReachEnd, macFocus: macFocus
+                       showWatchedBadges: showWatchedBadges, recommendation: recommendation, watchedIDs: watchedIndex.ids,
+                       onReachEnd: onReachEnd, macFocus: macFocus, macCatalogueID: macCatalogueID
         )
         #else
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
                        onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
                        accessibilityProvenance: accessibilityProvenance, serverRow: serverRow,
-                       showWatchedBadges: showWatchedBadges, watchedIDs: watchedIndex.ids,
+                       showWatchedBadges: showWatchedBadges, recommendation: recommendation, watchedIDs: watchedIndex.ids,
                        onReachEnd: onReachEnd)
         #endif
     }
@@ -6869,27 +7556,36 @@ private typealias PlatformPosterImage = NSImage
 /// treats a cancel as not-a-failure so the next appear retries, and shows a film placeholder only on a real
 /// failure. The caller keeps its own frame / crop / clip so the fill-crop framing (F37) is unchanged.
 struct CachedPosterImage: View {
+    @Environment(\.browseRendering) private var rendering
     let url: String?
     var fallbackURLs: [String?] = []
     @State private var result: LoadResult?
     @Environment(\.cinemaFixtureDisablesArtworkLoading) private var disablesArtworkLoading
 
-    private struct LoadResult {
+    private struct Request: Equatable {
         let candidates: [String]
+        let pixels: Int
+    }
+
+    private struct LoadResult {
+        let request: Request
         let image: VXPosterImage?
     }
 
     /// Paint instantly (no task hop, no blank frame) when the decoded image is already in memory. The
     /// `.task` still runs to load a cold poster; on a warm one it returns immediately.
     private func synchronousCache(_ candidates: [String]) -> VXPosterImage? {
-        candidates.lazy.compactMap(URL.init(string:)).compactMap { PosterImageLoader.cached($0) }.first
+        candidates.lazy.compactMap(URL.init(string:)).compactMap {
+            PosterImageLoader.cached($0, maxPixel: CGFloat(rendering.posterPixels))
+        }.first
     }
 
     var body: some View {
         let candidates = fallbackURLs.isEmpty
             ? [url].compactMap { $0 }.filter { !$0.isEmpty }
             : ArtworkFallbackPolicy.candidates([url] + fallbackURLs)
-        let current = result.flatMap { $0.candidates == candidates ? $0 : nil }
+        let request = Request(candidates: candidates, pixels: rendering.posterPixels)
+        let current = result.flatMap { $0.request == request ? $0 : nil }
         let renderedImage = Group {
             if let image = current?.image ?? synchronousCache(candidates) {
                 imageView(image).resizable().scaledToFill()
@@ -6903,7 +7599,7 @@ struct CachedPosterImage: View {
         if disablesArtworkLoading {
             renderedImage
         } else {
-            renderedImage.task(id: candidates) { await load(candidates) }
+            renderedImage.task(id: request) { await load(request) }
         }
     }
 
@@ -6915,29 +7611,41 @@ struct CachedPosterImage: View {
         #endif
     }
 
-    private func load(_ candidates: [String]) async {
-        var image = await ArtworkFallbackPolicy.firstAvailable(candidates) { await PosterImageLoader.load($0) }
+    private func load(_ request: Request) async {
+        let candidates = request.candidates
+        if let cached = synchronousCache(candidates) {
+            result = .init(request: request, image: cached)
+            return
+        }
+        guard !candidates.isEmpty, await rendering.readyForArtwork() else { return }
+        var image = await ArtworkFallbackPolicy.firstAvailable(candidates) {
+            await PosterImageLoader.load($0, maxPixel: CGFloat(request.pixels))
+        }
         guard !Task.isCancelled else { return }
         if image == nil, !candidates.isEmpty {
             // Keep one bounded retry for a card that stays visible after a short network interruption.
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
-            image = await ArtworkFallbackPolicy.firstAvailable(candidates) { await PosterImageLoader.load($0) }
+            image = await ArtworkFallbackPolicy.firstAvailable(candidates) {
+                await PosterImageLoader.load($0, maxPixel: CGFloat(request.pixels))
+            }
         }
         guard !Task.isCancelled else { return }
-        result = .init(candidates: candidates, image: image)
+        result = .init(request: request, image: image)
     }
 }
 
 /// Privacy-preserving image for account-private remote rows. It paints only an already-decoded local
 /// poster and never starts a request or writes the shared artwork caches.
 private struct WarmCachedPosterImage: View {
+    @Environment(\.browseRendering) private var rendering
+    @Environment(\.browseDecorations) private var decorations
     let url: String?
     var landscape = false
 
     private var image: VXPosterImage? {
         guard let url, let parsed = URL(string: url) else { return nil }
-        return PosterImageLoader.cached(parsed)
+        return PosterImageLoader.cached(parsed, maxPixel: CGFloat(rendering.posterPixels))
     }
 
     var body: some View {
@@ -6949,7 +7657,8 @@ private struct WarmCachedPosterImage: View {
                 let poster = Image(nsImage: image)
                 #endif
                 if landscape {
-                    LandscapePosterFallback(image: poster, background: Theme.Palette.surface1, posterInset: 6)
+                    LandscapePosterFallback(image: poster, background: Theme.Palette.surface1,
+                                            blurRadius: decorations ? 18 : nil, posterInset: 6)
                 } else {
                     poster.resizable().scaledToFill()
                 }
@@ -6968,6 +7677,8 @@ private struct WarmCachedPosterImage: View {
 /// TEXTLESS TMDB backdrop resolved by id via `LandscapeBackdropCache`. The card can paint its supplied
 /// art while the backdrop lookup is pending or unavailable, using a blurred fill behind a fit copy.
 private struct LandscapeArtiOS: View {
+    @Environment(\.browseRendering) private var rendering
+    @Environment(\.browseDecorations) private var decorations
     let id: String
     let type: String
     let title: String
@@ -6982,6 +7693,7 @@ private struct LandscapeArtiOS: View {
         let type: String
         let posters: [String]
         let ratedPoster: String?
+        let pixels: Int
     }
 
     private struct ArtworkResult {
@@ -6990,11 +7702,10 @@ private struct LandscapeArtiOS: View {
         var url: String? = nil
     }
 
-    private static let maxPixel: CGFloat = 1280
-
     private var request: Request {
         let candidates = PosterArtwork.landscapePosters(id: id, originals: posters)
-        return .init(id: id, type: type, posters: candidates.urls, ratedPoster: candidates.ratedPoster)
+        return .init(id: id, type: type, posters: candidates.urls, ratedPoster: candidates.ratedPoster,
+                     pixels: rendering.landscapePixels)
     }
 
     var body: some View {
@@ -7004,7 +7715,7 @@ private struct LandscapeArtiOS: View {
         let logo = titleLogo.flatMap { $0.request == request ? $0.image : nil }
         let cached = request.posters.lazy.compactMap { raw -> ArtworkResult? in
             guard let url = URL(string: raw),
-                  let image = PosterImageLoader.cached(url, maxPixel: Self.maxPixel) else { return nil }
+                  let image = PosterImageLoader.cached(url, maxPixel: CGFloat(request.pixels)) else { return nil }
             return ArtworkResult(request: request, image: image, url: raw)
         }.first
         let visiblePoster = poster?.image == nil ? cached : poster
@@ -7015,7 +7726,8 @@ private struct LandscapeArtiOS: View {
                 if let image = backdrop?.image {
                     imageView(image).resizable().scaledToFill()
                 } else if let image = visiblePoster?.image {
-                    LandscapePosterFallback(image: imageView(image), background: Theme.Palette.surface1)
+                    LandscapePosterFallback(image: imageView(image), background: Theme.Palette.surface1,
+                                            blurRadius: decorations ? 18 : nil)
                 } else if backdrop != nil, poster != nil {
                     Image(systemName: "film").font(.system(size: 24)).foregroundStyle(Theme.Palette.textTertiary)
                 }
@@ -7028,8 +7740,15 @@ private struct LandscapeArtiOS: View {
                                 textSize: 10, reservedTrailing: 28, fallbackIMDb: fallbackIMDb)
                     .padding(6)
             }
-            .task(id: request) { await loadPoster(request) }
-            .task(id: request) { await loadBackdrop(request) }
+            .task(id: request) {
+                if !rendering.lightweight { await loadPoster(request) }
+            }
+            .task(id: request) {
+                guard await rendering.readyForArtwork() else { return }
+                await loadBackdrop(request)
+                // Only fetch fallback art after a real miss in lightweight mode.
+                if rendering.lightweight, !Task.isCancelled { await loadPoster(request) }
+            }
     }
 
     /// The title ON the backdrop: the clean TMDB clearlogo when one resolves, else styled text, over a
@@ -7043,7 +7762,7 @@ private struct LandscapeArtiOS: View {
                         .frame(maxWidth: geo.size.width * 0.62, maxHeight: geo.size.height * 0.44, alignment: .bottomLeading)
                         .padding(8)
                 } else {
-                    Text(title)
+                    Text(verbatim: title.addonDisplayText)
                         .font(.system(size: 13, weight: .bold)).lineLimit(2)
                         .foregroundStyle(.white).shadow(color: .black.opacity(0.6), radius: 3, y: 1)
                         .padding(8)
@@ -7064,7 +7783,7 @@ private struct LandscapeArtiOS: View {
         if backdropResult?.request == request, backdropResult?.image != nil { return }
         if posterResult?.request == request, posterResult?.image != nil { return }
         let loaded: ArtworkResult? = await ArtworkFallbackPolicy.firstAvailable(request.posters) { url in
-            guard let image = await PosterImageLoader.load(url, maxPixel: Self.maxPixel) else { return nil }
+            guard let image = await PosterImageLoader.load(url, maxPixel: CGFloat(request.pixels)) else { return nil }
             return ArtworkResult(request: request, image: image, url: url)
         }
         guard !Task.isCancelled else { return }
@@ -7076,7 +7795,7 @@ private struct LandscapeArtiOS: View {
             let backdrop = await LandscapeBackdropCache.backdrop(id: request.id, type: request.type)
             guard !Task.isCancelled else { return }
             let image: PlatformPosterImage? = if let backdrop {
-                await PosterImageLoader.load(backdrop, maxPixel: Self.maxPixel)
+                await PosterImageLoader.load(backdrop, maxPixel: CGFloat(request.pixels))
             } else {
                 nil
             }
@@ -7084,11 +7803,12 @@ private struct LandscapeArtiOS: View {
             backdropResult = .init(request: request, image: image)
         }
         // A scroll-away may have cancelled the logo after the backdrop was already painted.
+        guard !rendering.lightweight else { return }
         if titleLogo?.request == request, titleLogo?.image != nil { return }
         guard backdropResult?.request == request, backdropResult?.image != nil, !Task.isCancelled,
               let logo = await LandscapeBackdropCache.logo(id: request.id, type: request.type),
               !Task.isCancelled else { return }
-        let loadedLogo = await PosterImageLoader.load(logo, maxPixel: Self.maxPixel)
+        let loadedLogo = await PosterImageLoader.load(logo, maxPixel: CGFloat(request.pixels))
         guard !Task.isCancelled else { return }
         titleLogo = .init(request: request, image: loadedLogo)
     }
@@ -7147,18 +7867,18 @@ private struct CinemaPosterCardBody: View {
     /// the progress stripe) so Continue Watching cards say where playback resumes. Nil on every non-CW
     /// card, so their tiles are byte-for-byte unchanged.
     var resumeSeconds: Double? = nil
-    /// Which long-press menu to attach (#14). `.none` attaches none.
-    var menu: iOSPosterMenu = .none
     /// Watched state (#111, iOS mirror of the tvOS PosterCard): 55% opacity plus a check badge, exactly the
     /// tvOS treatment. Data-bearing catalog callers (Home rails + browse grids) pass it from the shared
     /// per-profile `WatchedIndex` set; the default keeps every other card pixel-identical.
     var isWatched: Bool = false
-    /// Per-card "open details" action, wired into the Continue Watching menu's Details item.
-    var onDetails: (() -> Void)? = nil
+    var dimHomeArtwork = false
+    var moviePlays: Int? = nil
+    var onNotInterested: (() -> Void)? = nil
     /// Account-private remote rows may reuse only already-warm local art. They must not enrich, resolve,
     /// fetch, or persist artwork based on private playback history.
     var privateArtwork = false
     var serverTitleOnly = false
+    var watching: CWDisplayDecoration? = nil
     let presentation: CinemaPosterCardPresentation
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
     @Environment(\.horizontalSizeClass) private var hSize
@@ -7175,11 +7895,6 @@ private struct CinemaPosterCardBody: View {
     /// The existing Appearance control remains authoritative. When Landscape is selected it applies to
     /// every card, including private history rows; those rows use an already-warm-only renderer below.
     private var landscape: Bool { presentation.landscape }
-    /// Preserve this card's actual catalog identity for its context menu. CoreBridge uses it only if
-    /// board/discover/search no longer has the engine's resident raw preview, then validates id/type.
-    private var catalogPreview: LibraryWatchedMutationPolicy.MetaPreview {
-        .init(id: id, type: type, name: name, poster: poster)
-    }
     // Card WIDTH comes from the user's Poster Style preset (default `.balanced` = today's 224 / 116). The
     // grid derives its adaptive column width from the SAME preset (iOSPillMetrics.gridPosterWidth), so grid
     // + cards stay in lockstep and the responsive column count recomputes from the chosen width. The height
@@ -7206,7 +7921,15 @@ private struct CinemaPosterCardBody: View {
     }
 
     var body: some View {
-        card.modifier(PosterContextMenu(id: id, menu: menu, catalogPreview: catalogPreview, onDetails: onDetails))
+        // Grid and rail buttons own their menu outside their accessibility grouping.
+        // Plain detail and filmography links keep it on the shared label.
+        if hasExternalLift {
+            card
+        } else {
+            card.modifier(PosterContextMenu(item: RailItem(id: id, type: type, name: name, poster: poster, progress: progress),
+                                            menu: .none, restricted: privateArtwork || serverTitleOnly || presentation.usesInertArtwork,
+                                            onNotInterested: onNotInterested))
+        }
     }
 
     private var card: some View {
@@ -7216,8 +7939,8 @@ private struct CinemaPosterCardBody: View {
                 // retries, the blank-poster cause). Landscape uses a clean TMDB backdrop (LandscapeArtiOS);
                 // portrait crops the poster to the card so non-2:3 add-on posters fill cleanly (F37).
                 Group {
-                    if serverTitleOnly {
-                        ServerTitleArt(title: displayName, type: type, accent: Theme.Palette.accent,
+                    if serverTitleOnly || watching?.options.art == .title {
+                        ServerTitleArt(title: displayName.addonDisplayText, type: type, accent: Theme.Palette.accent,
                                        showTitle: presentation.hidesLabels)
                     } else if presentation.usesInertArtwork {
                         WarmCachedPosterImage(url: nil)
@@ -7248,7 +7971,7 @@ private struct CinemaPosterCardBody: View {
                         // the native overlay to avoid a double badge. Also skipped on a watched card, whose
                         // topTrailing corner carries the check badge instead (mirror of tvOS PosterCard).
                         if !presentation.usesInertArtwork,
-                           !isWatched, let rating = imdbRating, !rating.isEmpty,
+                           !isWatched, moviePlays == nil, let rating = imdbRating, !rating.isEmpty,
                            (landscape && privateArtwork || !PosterArtwork.bakesRatings(forID: id)) {
                             HStack(spacing: 2) {
                                 Image(systemName: "star.fill").font(.system(size: 8))
@@ -7268,10 +7991,13 @@ private struct CinemaPosterCardBody: View {
                             .padding(5)
                         }
                     }
+                    .overlay(alignment: .topLeading) {
+                        CWStatusBadge(decoration: watching).padding(.top, landscape && !privateArtwork ? 28 : 0)
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         // Continue Watching: the resume timecode ("1:03") sits just above the progress
                         // stripe so the card says where playback picks up, not only how far it got.
-                        if let resumeSeconds, let timecode = resumeTimecode(resumeSeconds) {
+                        if watching?.showsTimecode != false, let resumeSeconds, let timecode = resumeTimecode(resumeSeconds) {
                             Text(timecode)
                                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.white)
@@ -7288,7 +8014,7 @@ private struct CinemaPosterCardBody: View {
                     .overlay(alignment: .topTrailing) {
                         // Watched check badge (#111, exact mirror of tvOS PosterCard's treatment): a filled
                         // accent checkmark in the topTrailing corner. The whole poster dims to 55% below.
-                        if isWatched {
+                        if isWatched, moviePlays == nil {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.title3).foregroundStyle(Theme.Palette.accent)
                                 .padding(6).shadow(radius: 3)
@@ -7296,6 +8022,10 @@ private struct CinemaPosterCardBody: View {
                         }
                     }
                     .opacity(isWatched ? 0.55 : 1)   // mirror tvOS: a watched poster (and its badges) reads at 55%
+                    .opacity(dimHomeArtwork ? 0.62 : 1)
+                    .overlay(alignment: .topTrailing) {
+                        if let moviePlays { MovieWatchBadge(count: moviePlays) }
+                    }
                 if !isWatched, progress > 0.01 {
                     // A rounded progress track inset from the card edges (a capsule, not a square-cornered
                     // bar flush to the rounded poster) so it reads as an intentional part of the card.
@@ -7320,20 +8050,25 @@ private struct CinemaPosterCardBody: View {
             // shown). The caption (Upcoming Episodes "S2E5 · Jun 30") is a functional date, not a title, so
             // it stays visible even with labels hidden.
             if !presentation.hidesLabels {
-                Text(displayName)
+                Text(verbatim: displayName.addonDisplayText)
                     .font(Theme.Typography.cardTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1).frame(width: cardW, alignment: .leading)
             }
+            if let episode = watching?.episodeLabel {
+                Text(verbatim: episode.addonDisplayText).font(Theme.Typography.eyebrow)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true).frame(width: cardW, alignment: .leading)
+            }
             if !cinemaFacts.isEmpty {
-                Text(cinemaFacts.joined(separator: "  ·  "))
+                Text(verbatim: cinemaFacts.map(\.addonDisplayText).joined(separator: "  ·  "))
                     .font(Theme.Typography.eyebrow)
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .lineLimit(1).frame(width: cardW, alignment: .leading)
             }
             // Optional secondary caption (Upcoming Episodes: "S2E5 · Jun 30"); absent on every other rail.
             if let caption, !cinemaFacts.contains(caption) {
-                Text(caption)
+                Text(verbatim: caption.addonDisplayText)
                     .font(Theme.Typography.eyebrow)
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .lineLimit(1).frame(width: cardW, alignment: .leading)
@@ -7363,11 +8098,14 @@ struct PosterCardiOS: View {
     var releaseInfo: String? = nil
     let progress: Double
     var resumeSeconds: Double? = nil
-    var menu: iOSPosterMenu = .none
     var isWatched: Bool = false
-    var onDetails: (() -> Void)? = nil
+    var dimHomeArtwork = false
+    var moviePlays: Int? = nil
+    var onNotInterested: (() -> Void)? = nil
     var privateArtwork = false
     var serverTitleOnly = false
+    var watching: CWDisplayDecoration? = nil
+    var homeCatalogueShape = HomeCatalogueLayout.RowStyle.Shape.profile
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @ObservedObject private var l10n = LocalizedMetadataStore.shared
     @EnvironmentObject private var theme: ThemeManager
@@ -7376,11 +8114,14 @@ struct PosterCardiOS: View {
         CinemaPosterCardBody(
             id: id, type: type, name: name, poster: poster, fallbackArt: fallbackArt, caption: caption,
             imdbRating: imdbRating, releaseInfo: releaseInfo, progress: progress, resumeSeconds: resumeSeconds,
-            menu: menu, isWatched: isWatched, onDetails: onDetails, privateArtwork: privateArtwork,
-            serverTitleOnly: serverTitleOnly,
+            isWatched: isWatched, dimHomeArtwork: dimHomeArtwork, moviePlays: moviePlays,
+            onNotInterested: onNotInterested, privateArtwork: privateArtwork,
+            serverTitleOnly: serverTitleOnly, watching: watching,
             presentation: .init(
-                landscape: catalogPrefs.landscapeCards, width: catalogPrefs.posterWidth,
-                radius: catalogPrefs.posterRadius, hidesLabels: catalogPrefs.hidePosterLabels,
+                landscape: watching?.options.art != .poster && homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards),
+                width: catalogPrefs.posterWidth,
+                radius: catalogPrefs.posterRadius,
+                hidesLabels: watching?.hidesLabels(catalogPrefs.hidePosterLabels) ?? catalogPrefs.hidePosterLabels,
                 displayName: privateArtwork ? name : (l10n.title(for: id) ?? name),
                 displayPoster: privateArtwork ? poster : (l10n.poster(for: id) ?? poster)
             )
@@ -7391,23 +8132,38 @@ struct PosterCardiOS: View {
 /// The long-press (`.contextMenu`) actions for a poster, ported from the tvOS `PosterCard.menuItems`.
 /// Actions fire straight at the engine (`CoreBridge.shared`), exactly like tvOS; the affected rails
 /// (Continue Watching / Library / catalog) refresh on their own when the engine re-emits the changed
-/// fields. Only the actions that apply to the card's surface are shown. `.none` attaches no menu, so
-/// a plain card on a hero-driven rail keeps its tap-only behaviour.
+/// fields. Rows with no mutation menu can still offer the explicit trailer action.
 private struct PosterContextMenu: ViewModifier {
-    let id: String
+    let item: RailItem
     let menu: iOSPosterMenu
-    let catalogPreview: LibraryWatchedMutationPolicy.MetaPreview
+    var restricted = false
+    private var id: String { item.id }
+    @State private var pendingLibraryRemoval: TrackerLibrarySelection?
+    private var catalogPreview: LibraryWatchedMutationPolicy.MetaPreview {
+        .init(id: item.id, type: item.type, name: item.name, poster: item.poster)
+    }
     /// Opens the title's detail page. On a Continue Watching card a tap RESUMES the remembered stream,
     /// so the menu offers "Details" to reach the detail page instead (to pick a different episode or
     /// source), the touch/Mac twin of what the user expects from a long-press on the tvOS row.
     var onDetails: (() -> Void)? = nil
+    var onNotInterested: (() -> Void)? = nil
 
     func body(content: Content) -> some View {
-        if menu == .none {
-            content
-        } else {
-            content.contextMenu { items }
+        content.posterTitleMenu(type: item.type, id: item.id, title: item.name,
+                                restricted: restricted || !item.permitsFocusLookup || item.recentFocusID != nil,
+                                hasItems: menu != .none, onNotInterested: onNotInterested) { items }
+        .trackerLibraryConfirmation($pendingLibraryRemoval, id: id, type: item.type) { routes in
+            guard routes == librarySelection(removing: true) else { return }
+            TrackerLibrarySelection.$intent.withValue(routes) {
+                CoreBridge.shared.removeFromLibraryFromMenu(catalogPreview)
+            }
         }
+    }
+
+    private func librarySelection(removing: Bool) -> TrackerLibrarySelection {
+        let watchedOnly = removing && CoreBridge.shared.library?.catalog.first { $0.id == id }?.previouslyWatched == true
+        return .capture(id: id, type: item.type, removing: removing,
+                        localOnly: watchedOnly || restricted || !item.permitsFocusLookup || item.recentFocusID != nil)
     }
 
     @ViewBuilder private var items: some View {
@@ -7427,10 +8183,14 @@ private struct PosterContextMenu: ViewModifier {
                 Label("Remove from Continue Watching", systemImage: "minus.circle")
             }
         case .catalog:
+            let routes = librarySelection(removing: false)
             Button {
-                CoreBridge.shared.addToLibraryFromMenu(catalogPreview)
+                guard routes == librarySelection(removing: false), routes.current else { return }
+                TrackerLibrarySelection.$intent.withValue(routes) {
+                    CoreBridge.shared.addToLibraryFromMenu(catalogPreview)
+                }
             } label: {
-                Label("Add to Library", systemImage: "plus.circle")
+                Label(routes.menuLabel, systemImage: "plus.circle")
             }
             Button {
                 CoreBridge.shared.setCatalogWatched(metaId: id, true, fallbackPreview: catalogPreview)
@@ -7454,10 +8214,12 @@ private struct PosterContextMenu: ViewModifier {
                 Label("Mark as Unwatched", systemImage: "circle")
             }
             Divider()
+            let routes = librarySelection(removing: true)
             Button(role: .destructive) {
-                CoreBridge.shared.removeFromLibraryFromMenu(catalogPreview)
+                guard routes == librarySelection(removing: true), routes.current else { return }
+                pendingLibraryRemoval = routes
             } label: {
-                Label("Remove from Library", systemImage: "trash")
+                Label(routes.menuLabel, systemImage: "trash")
             }
         }
     }
@@ -7635,7 +8397,7 @@ private struct MacBackAffordance: ViewModifier {
 
     private var backButton: some View {
         Button { dismiss() } label: {
-            Label("Back", systemImage: "chevron.left")
+            Label("Back", systemImage: "chevron.backward")
                 .labelStyle(.titleAndIcon)
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.white)

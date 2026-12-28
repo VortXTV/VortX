@@ -25,12 +25,18 @@ internal data class TrailerAutoplay(
     val order: TrailerAutoplayOrder = TrailerAutoplayOrder.ANY,
     val teasersOnly: Boolean = false,
     val phoneEnabled: Boolean = false,
+    val delay: PreviewDelay = PreviewDelay.AUTO,
+    val framing: PreviewFraming = PreviewFraming.FILL,
+    val focal: PreviewFocal = PreviewFocal.CENTER,
 ) {
     fun encode(): String = JSONObject()
         .put("trailerAutoplaySound", sound)
         .put("trailerAutoplayOrder", order.storageValue)
         .put("trailerAutoplayTeasersOnly", teasersOnly)
         .put("phoneEnabled", phoneEnabled)
+        .put("delay", delay.name)
+        .put("framing", framing.name)
+        .put("focal", focal.name)
         .toString()
 
     companion object {
@@ -41,13 +47,16 @@ internal data class TrailerAutoplay(
                 order = TrailerAutoplayOrder.fromStorage(obj.opt("trailerAutoplayOrder") as? String),
                 teasersOnly = obj.opt("trailerAutoplayTeasersOnly") == true,
                 phoneEnabled = obj.opt("phoneEnabled") == true,
+                delay = PreviewDelay.entries.firstOrNull { it.name == obj.opt("delay") } ?: PreviewDelay.AUTO,
+                framing = PreviewFraming.entries.firstOrNull { it.name == obj.opt("framing") } ?: PreviewFraming.FILL,
+                focal = PreviewFocal.entries.firstOrNull { it.name == obj.opt("focal") } ?: PreviewFocal.CENTER,
             )
         }
     }
 }
 
-private val trailerKey = Regex("[A-Za-z0-9_-]{11}")
-private val teaserName = Regex("""\bteaser\b""", RegexOption.IGNORE_CASE)
+internal val trailerKey = Regex("[A-Za-z0-9_-]{11}")
+private val teaserName = Regex("""(?:^|[^\p{L}\p{N}])teaser(?![\p{L}\p{N}])""", RegexOption.IGNORE_CASE)
 private val promotion = Regex(
     """\b(?:shorts?|vertical|reels?|social|tiktok|promo(?:tion(?:al)?)?|tickets?|book\s+now|now\s+playing|(?:tv\s*)?spot|commercial|advert(?:isement)?)\b|9\s*[:x/]\s*16""",
     RegexOption.IGNORE_CASE,
@@ -68,7 +77,8 @@ private fun published(value: String?): Instant? {
 }
 
 internal fun MetaItem.mayAutoplayTrailer(): Boolean =
-    !serverTitleOnly && continueWatchingMayUseGenericEnrichment(this)
+    !serverTitleOnly && !inferredEditorialType && continueWatchingUnavailableMessage == null &&
+        continueWatchingAdmission == null && continueWatchingMayUseGenericEnrichment(this)
 
 /**
  * The ordinary TV path uses the existing trailer verbatim. Filtered choices need the catalogue's
@@ -89,7 +99,7 @@ internal suspend fun autoplayTrailerId(
         else -> return null
     }
     if (options.order == TrailerAutoplayOrder.ANY && !options.teasersOnly) {
-        val existing = item.trailerYouTubeId?.takeIf { it.isNotBlank() }
+        val existing = item.trailerYouTubeId?.takeIf(trailerKey::matches)
         if (existing != null || !discoverMissing) return existing
     }
     val id = item.id
@@ -113,8 +123,9 @@ internal suspend fun autoplayTrailerId(
         val type = row.optString("type").lowercase()
         if (type != "trailer" && type != "teaser") continue
         val name = row.opt("name") as? String ?: ""
-        if (promotion.containsMatchIn(name) || imaxAdvert.containsMatchIn(name)) continue
-        if (options.teasersOnly && type != "teaser" && !teaserName.containsMatchIn(name)) continue
+        val label = if (options.teasersOnly) name.replace('_', ' ') else name
+        if (promotion.containsMatchIn(label) || imaxAdvert.containsMatchIn(label)) continue
+        if (options.teasersOnly && (type != "trailer" || !teaserName.containsMatchIn(label))) continue
         val languageRank = when (row.optString("iso_639_1").lowercase()) {
             preferred -> 0
             "en" -> 1

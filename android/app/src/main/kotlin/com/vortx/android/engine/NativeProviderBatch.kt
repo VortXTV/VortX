@@ -2,6 +2,7 @@ package com.vortx.android.engine
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
@@ -10,7 +11,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
-import okio.utf8Size
 import kotlin.time.TimeSource
 
 internal const val NATIVE_PROVIDER_METADATA_BUDGET_MS = 20_000L
@@ -68,8 +68,7 @@ internal class NativeProviderResultBudget(private val limit: Long = NATIVE_RESOU
     private val used = mutableMapOf<VortxResourceRequest.Resource, Long>()
     fun admit(page: VortxResourceSnapshot): VortxResourceSnapshot = page.copy(groups = page.groups.map { group ->
         if (group.status != "ready") group else {
-            // Count the original UTF-8 bytes without allocating a second copy of the reply.
-            val bytes = requireNotNull(group.contentJson).utf8Size()
+            val bytes = requireNotNull(group.contentBytes)
             val prior = used[page.request.resource] ?: 0L
             if (bytes > NATIVE_PROVIDER_BODY_BYTES || bytes > limit - prior) {
                 group.copy(status = "error", contentJson = null, errorCode = "response_budget_exceeded")
@@ -125,7 +124,7 @@ internal class NativeProviderAdmission {
     }
 }
 
-/** Ten independent host calls at most: eight streams and two metadata, each queue admitted in registry order.
+/** Ten independent host calls at most: eight streams and two metadata, admitted in registry order by default.
  * Eight stream slots keep one or two slow add-ons from holding every later add-on's first answer behind them.
  * Queue time is NOT request time. Settlements are serialized and receipts remain in registry order. Only
  * admitted content is retained.
@@ -134,6 +133,7 @@ internal suspend fun collectNativeProviderBatch(
     legs: List<NativeProviderLeg>,
     load: suspend (NativeProviderLeg) -> VortxResourceSnapshot,
     remainingPeerMs: (() -> Long?)? = null,
+    advanceStream: VortxResourceAddon? = null,
     onUpdate: suspend (NativeProviderUpdate) -> Unit,
 ) = coroutineScope {
     if (legs.isEmpty()) { onUpdate(NativeProviderUpdate(emptyList(), 0, 0)); return@coroutineScope }
@@ -164,18 +164,46 @@ internal suspend fun collectNativeProviderBatch(
         catch (error: LinkageError) { Result.failure(error) }
         settled.send(index to result)
     }
-    val jobs = MutableList(if (remainingPeerMs == null) legs.size else minOf(2, legs.size), ::start)
+    // Next can admit one exact stream first. Keep every receipt at its original registry
+    // index and leave metadata, other streams, and the shared session limits untouched.
+    val advance = advanceStream?.let { addon ->
+        legs.indices.singleOrNull { i ->
+            val leg = legs[i]
+            leg.addon === addon && leg.request.resource == VortxResourceRequest.Resource.STREAM && leg.request.type == "series"
+        }
+    }
+    val firstStream = if (advance == null) -1 else legs.indexOfFirst { it.request.resource == VortxResourceRequest.Resource.STREAM }
+    val initial = if (remainingPeerMs == null) legs.size else minOf(2, legs.size)
+    val jobs = ArrayList<Job>(initial)
+    for (index in 0 until initial) {
+        if (advance != null && index == firstStream) jobs += start(advance)
+        if (index != advance) jobs += start(index)
+    }
     try {
-        for (completed in legs.indices) {
+        // Source lookup can queue many replies while the last list is being bound and ranked.
+        // Keep the first receipt and first stream immediate. Combine only already waiting peers,
+        // with no timer and no change to single-resource or metadata grace-period callbacks.
+        val mixed = legs.any { it.request.resource == VortxResourceRequest.Resource.STREAM } &&
+            legs.any { it.request.resource == VortxResourceRequest.Resource.META }
+        var completed = 0
+        while (completed < legs.size) {
             val wait = remainingPeerMs?.invoke()
             if (wait != null && (wait <= 0 || completed == jobs.size)) break
             if (completed > 0 && wait == null && jobs.size < legs.size) jobs += start(jobs.size)
-            val (index, result) = if (wait == null) settled.receive()
+            var reply = if (wait == null) settled.receive()
                 else withTimeoutOrNull(wait) { settled.receive() } ?: break
-            result.getOrNull()?.let { page -> pages[index] = budget.admit(page) }
-            val resource = legs[index].request.resource
-            settledByResource[resource] = (settledByResource[resource] ?: 0) + 1
-            onUpdate(NativeProviderUpdate(pages.filterNotNull(), completed + 1, legs.size, settledByResource.toMap()))
+            val limit = completed + if (mixed && completed > 0) MAX_ACTIVE_STREAMS else 1
+            while (true) {
+                val (index, result) = reply
+                result.getOrNull()?.let { page -> pages[index] = budget.admit(page) }
+                val resource = legs[index].request.resource
+                val count = (settledByResource[resource] ?: 0) + 1
+                settledByResource[resource] = count
+                completed++
+                if (completed >= limit || resource == VortxResourceRequest.Resource.STREAM && count == 1) break
+                reply = settled.tryReceive().getOrNull() ?: break
+            }
+            onUpdate(NativeProviderUpdate(pages.filterNotNull(), completed, legs.size, settledByResource.toMap()))
         }
     } finally { jobs.forEach { it.cancel() }; settled.close() }
 }

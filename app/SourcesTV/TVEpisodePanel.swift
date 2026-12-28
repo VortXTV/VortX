@@ -60,12 +60,12 @@ struct TVPlayerEpisodePanel: View {
                                 .foregroundStyle(Theme.Palette.accent)
                         }
                     }
-                    Text(episode.episodeTitle)
+                    Text(verbatim: episode.episodeTitle.addonDisplayText)
                         .font(.title3.weight(.medium))
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     if let overview = episode.overview, !overview.isEmpty {
-                        Text(overview)
+                        Text(verbatim: overview.addonDisplayParagraph)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -100,7 +100,7 @@ struct TVPlayerSourcesPanel: View {
                 ForEach(groups, id: \.id) { group in
                     VStack(alignment: .leading, spacing: 12) {
                         if !group.addon.isEmpty {
-                            Text(group.addon)
+                            Text(verbatim: group.addon.addonDisplayText).accessibilityAddTraits(.isHeader)
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
                         }
@@ -129,7 +129,7 @@ struct TVPlayerSourcesPanel: View {
                 if isCurrent {
                     Image(systemName: "play.fill").font(.caption).foregroundStyle(Theme.Palette.accent)
                 }
-                Text(label)
+                Text(verbatim: label.addonDisplayText)
                     .font(.title3.weight(isCurrent ? .semibold : .regular))
                     .foregroundStyle(isCurrent ? Theme.Palette.accent : .primary)
                     .lineLimit(2)
@@ -181,7 +181,7 @@ func tvResolveEpisodeRequest(video v: CoreVideo, in episodes: [CoreVideo], serie
         season: v.season, episode: v.episode, title: seriesName,
         providers: owner.providers(seriesID: seriesId, videoID: v.id, preferring: choice), wantedAddon: choice.addon,
         deadline: budget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: choice.addon, ordinary: SourceSettlementPolicy.maximumWait),
-        isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return nil }
+        isSignedIn: VortXSyncManager.shared.isSignedIn, purpose: .advance(nil), isCurrent: admitted), admitted() else { return nil }
     let groups = owner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode)
     let pin = SourcePinStore.shared.effectivePin(SourcePinContext(metaId: seriesId, isSeries: true))
     // The SAME sticky + provider-health terms the player and the preload rank with (diag-21). This is the lane

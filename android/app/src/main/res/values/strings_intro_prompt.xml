@@ -1,0 +1,17 @@
+<resources>
+    <string name="intro_prompt_title">Skip Intro button timing</string>
+    <string name="intro_prompt_early">−%1$d s · Earlier</string>
+    <string name="intro_prompt_late">+%1$d s · Later</string>
+    <string name="intro_prompt_default">0 s · At the start of the intro</string>
+    <string name="intro_prompt_earlier">1 s earlier</string>
+    <string name="intro_prompt_later">1 s later</string>
+    <string name="intro_prompt_reset">Reset to 0 s</string>
+    <string name="intro_prompt_example">For an intro from 0:20 to 0:50, the manual button appears at 0:%1$d and skips to 0:50.</string>
+    <string name="intro_prompt_countdown">You can cancel from the start of the countdown. Auto-skip may happen before the manual button appears.</string>
+    <string name="intro_prompt_local">For this profile on this device. Automatic skips keep their usual timing.</string>
+    <string name="intro_prompt_cancel_timer">Cancel auto-skip · %1$d s</string>
+    <plurals name="intro_prompt_remaining">
+        <item quantity="one">%1$d second remaining</item>
+        <item quantity="other">%1$d seconds remaining</item>
+    </plurals>
+</resources>

@@ -381,6 +381,7 @@ internal fun UsenetServersSettingsScreen(
                     Column(Modifier.weight(1f)) {
                         Text(server.redactedSummary)
                         Text("Priority ${index + 1}")
+                        Text(stringResource(R.string.nzb_connections_saved, server.maxConnections))
                     }
                     Switch(checked = server.enabled, enabled = server.useSSL || server.enabled, onCheckedChange = { enabled ->
                         persist(renderedServers.map { if (it.id == server.id) it.copy(enabled = enabled) else it })
@@ -427,6 +428,7 @@ internal fun UsenetServersSettingsScreen(
             OutlinedTextField(username, { if (isRenderedCurrent()) username = it }, label = { Text("Username") }, modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
             OutlinedTextField(password, { if (isRenderedCurrent()) password = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
             OutlinedTextField(connections, { if (isRenderedCurrent()) connections = it }, label = { Text("Connections") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
+            Text(stringResource(R.string.nzb_connections_advice))
             Text(stringResource(R.string.usenet_usage_title))
             Column(Modifier.selectableGroup()) {
                 UsenetAutomaticUse.entries.forEach { choice ->

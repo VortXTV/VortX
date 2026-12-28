@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -38,7 +37,10 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.R
+import com.vortx.android.ui.components.CardTrailerMenu
+import com.vortx.android.ui.components.MoviePlayBadge
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.ui.theme.VortXTheme
@@ -58,19 +60,22 @@ internal fun TvLibraryPosterCard(
     item: MetaItem,
     onClick: () -> Unit,
     onFocused: () -> Unit,
-    onRemove: () -> Unit,
+    onRemove: (com.vortx.android.integrations.TrackerLibraryChoice?) -> Unit,
     onMarkWatched: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     focusRequester: FocusRequester? = null,
+    timeLabel: String? = null,
 ) {
     val colors = VortXTheme.colors
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     val layout = TvPosterLayoutPolicy.layout(posterStyle)
     val cardShape = if (layout.cornerRadius == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerRadius)
     var focused by remember { mutableStateOf(false) }
-    var menuOpen by remember { mutableStateOf(false) }
+    var menuOpen by remember(item) { mutableStateOf(false) }
+    var removing by remember(item) { mutableStateOf(false) }
+    if (removing) com.vortx.android.ui.components.TrackerLibraryRemoval(item, { removing = false }, onRemove)
     Column(modifier = modifier.fillMaxWidth()) {
-        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+        CardTrailerMenu(item, menuOpen, onDismiss = { menuOpen = false }) {
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.library_action_mark_watched)) },
                 onClick = {
@@ -89,7 +94,7 @@ internal fun TvLibraryPosterCard(
                 text = { Text(stringResource(R.string.library_action_remove)) },
                 onClick = {
                     menuOpen = false
-                    onRemove()
+                    removing = true
                 },
             )
         }
@@ -99,7 +104,7 @@ internal fun TvLibraryPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(layout.aspectRatio)
-                .semantics { contentDescription = item.name }
+                .semantics { contentDescription = timeLabel?.let { "${item.name.displayLabel()}, $it" } ?: item.name.displayLabel() }
                 .onFocusChanged {
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
@@ -131,6 +136,7 @@ internal fun TvLibraryPosterCard(
                     modifier = Modifier.align(Alignment.TopEnd).padding(8.dp).size(24.dp),
                 )
             }
+            MoviePlayBadge(item)
             val progress = item.progress
             if (progress != null && progress in 0f..1f) {
                 Box(
@@ -151,7 +157,7 @@ internal fun TvLibraryPosterCard(
         }
         if (layout.showLabels) {
             Text(
-                text = item.name,
+                text = item.name.displayLabel(),
                 style = VortXTheme.type.cardTitle.copy(
                     color = if (focused) colors.textPrimary else colors.textPrimary.copy(alpha = 0.85f),
                 ),
@@ -160,5 +166,6 @@ internal fun TvLibraryPosterCard(
                 modifier = Modifier.padding(top = 8.dp),
             )
         }
+        if (timeLabel != null) Text(timeLabel, style = VortXTheme.type.label, color = colors.textSecondary)
     }
 }

@@ -111,7 +111,7 @@ private enum Fixture {
     }
 
     static let captionPrefix = "vortx.preferAddonSDH."
-    static let skipPrefixes = ["vortx.autoSkipIntro.", "vortx.autoSkipRecap."]
+    static let skipPrefixes = ["vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes."]
     static func captionKey(_ profile: UUID) -> String { captionPrefix + profile.uuidString }
 
     static func soundKey(_ profile: UUID) -> String { DeviceAudioPresetSlot.audioPresetPrefix + profile.uuidString }
@@ -123,8 +123,9 @@ private enum Fixture {
     static func lastStreamKey(_ profile: UUID) -> String { LastStreamStore.keyPrefix + profile.uuidString }
 
     /// The Live TV memory's key families, `<base>.<profile id>`: favourite channels, recent channels, reminders.
-    static let livePrefixes = [LiveTVPreferences.favouritesKey, LiveTVPreferences.recentsKey,
-                               LiveTVPreferences.remindersKey, LiveTVPreferences.numbersKey].map { $0 + "." }
+    static let liveLists = [LiveTVPreferences.favouritesKey, LiveTVPreferences.recentsKey,
+                            LiveTVPreferences.remindersKey, LiveTVPreferences.numbersKey].map { $0 + "." }
+    static let livePrefixes = liveLists + [LiveTVPreferences.layoutKey + "."]
     /// A reminder for a programme a day ahead, on whole seconds as the store saves it.
     static let liveReminder: LiveReminder = {
         let start = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 + 86_400).rounded())
@@ -140,6 +141,11 @@ private enum Fixture {
         let channel = LiveGuideChannel(id: "news", type: "tv", name: "News", logo: nil,
                                        addonBase: "https://example.invalid/manifest.json", providerNumbers: [701])
         _ = live.numbering(for: [channel], binding: live.binding)
+        let scope = LiveChannelLayout.Scope(binding: live.binding, viewer: profile, owner: "test",
+                                            playlist: LiveGuideChannel.digest(channel.addonBase))
+        var layout = LiveChannelLayout()
+        layout.toggleChannel(channel.key)
+        _ = live.save(layout, replacing: LiveChannelLayout(), for: scope, current: { true })
         if !live.isFavourite("tv|news") { live.toggleFavourite("tv|news") }
         live.recordOpened("tv|sport")
         live.recordOpened("tv|news")
@@ -151,7 +157,12 @@ private enum Fixture {
     /// The owner profile's Live TV memory as the store reads it back, in memory.
     static var liveIntact: Bool {
         let live = LiveTVPreferences.shared
-        return live.profileID == owner.uuidString && live.favourites == ["tv|news"]
+        let scope = LiveChannelLayout.Scope(binding: live.binding, viewer: owner, owner: "test",
+                                            playlist: LiveGuideChannel.digest("https://example.invalid/manifest.json"))
+        let channel = LiveGuideChannel(id: "news", type: "tv", name: "News", logo: nil,
+                                       addonBase: "https://example.invalid/manifest.json")
+        return live.layout(for: scope, current: { true })?.hidesChannel(channel.key) == true
+            && live.profileID == owner.uuidString && live.favourites == ["tv|news"]
             && live.recents == ["tv|news", "tv|sport"] && live.reminders == [liveReminder]
     }
 
@@ -340,28 +351,130 @@ struct DevicePlaybackMemoryTests {
         let classPrefixes = [
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
-            "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix,
-        ] + Fixture.skipPrefixes + Fixture.livePrefixes
+            "vortx.streams.shortlist.v1.", "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix, "vortx.local.trackOptions.v1.",
+            "vortx.local.movieWatchCounts.v1.", "vortx.local.cinemaIntro.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
+        ] + Fixture.skipPrefixes + ["vortx.local.episodeEnd.v1.", "vortx.local.episodeLinks.v1.", "vortx.local.videoShelf.v1.", "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.", "vortx.local.postPlay.v1.", "vortx.local.seekPreviews.v1.", "vortx.local.rewindCaptions.v1.", "vortx.local.downloadTrips.v1.", "vortx.local.detailPresentation.v1."] + Fixture.livePrefixes
         Fixture.removeEverything()
+
+        let looks = "stremiox.profile.subtitleLooks.v1.synthetic." + owner.uuidString
+        let secondLooks = "stremiox.profile.subtitleLooks.v1.synthetic." + second.uuidString
+        defaults.set(Data([1]), forKey: looks)
+        defaults.set(Data([2]), forKey: secondLooks)
+        DevicePlaybackMemory.purge(profileID: second, defaults: defaults)
+        expect(defaults.data(forKey: looks) == Data([1]) && defaults.data(forKey: secondLooks) == nil,
+               "deletion removes only the selected profile's caption looks")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.data(forKey: looks) == nil, "account purge forgets viewer-named caption presets")
+
+        let shelf = "vortx.local.videoShelf.v1." + owner.uuidString + ".binding"
+        let otherShelf = "vortx.local.videoShelf.v1." + second.uuidString + ".binding"
+        defaults.set(Data([1]), forKey: shelf)
+        defaults.set(Data([2]), forKey: otherShelf)
+        DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.data(forKey: shelf) == nil && defaults.data(forKey: otherShelf) == Data([2]),
+               "deletion removes only the selected profile's video shelf")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.data(forKey: otherShelf) == nil, "sign-out forgets every local video shelf")
+
+        let trips = "vortx.local.downloadTrips.v1." + owner.uuidString + ".binding"
+        let otherTrips = "vortx.local.downloadTrips.v1." + second.uuidString + ".binding"
+        defaults.set(Data([1]), forKey: trips)
+        defaults.set(Data([2]), forKey: otherTrips)
+        DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.data(forKey: trips) == nil && defaults.data(forKey: otherTrips) == Data([2]),
+               "deleting one viewer removes only their trip preferences and deletion consent")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.data(forKey: otherTrips) == nil, "sign-out forgets local trip preferences and consent")
+
+        let counts = "vortx.local.movieWatchCounts.v1." + owner.uuidString
+        let secondCounts = "vortx.local.movieWatchCounts.v1." + second.uuidString
+        defaults.set(Data([1]), forKey: counts)
+        defaults.set(Data([2]), forKey: secondCounts)
+        DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.data(forKey: counts) == nil && defaults.data(forKey: secondCounts) == Data([2]),
+               "profile deletion removes its own movie counts and consent")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.data(forKey: secondCounts) == nil, "sign-out forgets local movie counts and consent")
+
+        let shortlistKey = "vortx.streams.shortlist.v1." + owner.uuidString + ".viewer."
+        let otherShortlistKey = "vortx.streams.shortlist.v1." + second.uuidString + ".viewer."
+        defaults.set(Data([1]), forKey: shortlistKey)
+        defaults.set(Data([2]), forKey: otherShortlistKey)
 
         let patternKey = "vortx.streams.sourceLimits.patternSync." + owner.uuidString + ".viewer"
         let otherPatternKey = "vortx.streams.sourceLimits.patternSync." + second.uuidString + ".viewer"
+        let hiddenKey = "vortx.local.hiddenRecommendations.v1." + owner.uuidString
+        let otherHiddenKey = "vortx.local.hiddenRecommendations.v1." + second.uuidString
+        let guideKey = "vortx.local.contentAdvisories.v1." + owner.uuidString + ".account"
+        let otherGuideKey = "vortx.local.contentAdvisories.v1." + second.uuidString + ".account"
+        defaults.set("one", forKey: guideKey)
+        defaults.set("two", forKey: otherGuideKey)
+        let drawKey = "vortx.local.discoverDraws.v1." + owner.uuidString + ".slot"
+        let otherDrawKey = "vortx.local.discoverDraws.v1." + second.uuidString + ".slot"
+        defaults.set("one", forKey: drawKey)
+        defaults.set("two", forKey: otherDrawKey)
+        let sceneKey = "vortx.local.sceneCare.v1." + owner.uuidString
+        let otherSceneKey = "vortx.local.sceneCare.v1." + second.uuidString
+        defaults.set("one", forKey: sceneKey)
+        defaults.set("two", forKey: otherSceneKey)
+        let postPlayKey = "vortx.local.postPlay.v1." + owner.uuidString
+        let otherPostPlayKey = "vortx.local.postPlay.v1." + second.uuidString
+        defaults.set(true, forKey: postPlayKey)
+        defaults.set(true, forKey: otherPostPlayKey)
+        let rewindKey = "vortx.local.rewindCaptions.v1." + owner.uuidString
+        let otherRewindKey = "vortx.local.rewindCaptions.v1." + second.uuidString
+        defaults.set("one", forKey: rewindKey)
+        defaults.set("two", forKey: otherRewindKey)
+        let previewKey = "vortx.local.seekPreviews.v1." + owner.uuidString
+        let otherPreviewKey = "vortx.local.seekPreviews.v1." + second.uuidString
+        defaults.set(Data([1]), forKey: previewKey)
+        defaults.set(Data([2]), forKey: otherPreviewKey)
+        defaults.set("one", forKey: hiddenKey)
+        defaults.set("two", forKey: otherHiddenKey)
         defaults.set(true, forKey: patternKey)
         defaults.set("v1\nremux", forKey: patternKey + ".except")
         defaults.set(true, forKey: otherPatternKey)
         DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.object(forKey: guideKey) == nil && defaults.string(forKey: otherGuideKey) == "two",
+               "deleting a profile purges only its local content advisories")
+        expect(defaults.object(forKey: drawKey) == nil && defaults.string(forKey: otherDrawKey) == "two",
+               "deleting a profile purges its own Discover draws")
+        expect(defaults.object(forKey: sceneKey) == nil && defaults.string(forKey: otherSceneKey) == "two",
+               "only the deleted viewer loses their personal scene rules")
+        expect(defaults.object(forKey: rewindKey) == nil && defaults.string(forKey: otherRewindKey) == "two",
+               "only the deleted viewer loses their rewind caption preference")
+        expect(defaults.object(forKey: previewKey) == nil && defaults.data(forKey: otherPreviewKey) == Data([2]),
+               "only the deleted viewer loses seek preview choices")
+        expect(defaults.object(forKey: postPlayKey) == nil && defaults.bool(forKey: otherPostPlayKey),
+               "post-play opt-in is removed for the deleted profile alone")
+        expect(defaults.object(forKey: shortlistKey) == nil && defaults.data(forKey: otherShortlistKey) == Data([2]),
+               "deleting a profile forgets only its own shortlist")
+        expect(defaults.object(forKey: hiddenKey) == nil && defaults.string(forKey: otherHiddenKey) == "two",
+               "deleting a profile purges its hidden recommendation labels alone")
         expect(defaults.object(forKey: patternKey) == nil && defaults.object(forKey: patternKey + ".except") == nil
                && defaults.bool(forKey: otherPatternKey), "deleting a profile forgets only its own consent and source exceptions")
+        let playbackUndo = "vortx.playbackCheck.undo.v1"
+        defaults.set(Data([1, 2, 3]), forKey: playbackUndo)
         DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.object(forKey: otherGuideKey) == nil, "sign-out purges local content advisories")
+        expect(defaults.object(forKey: otherDrawKey) == nil, "sign-out purges local Discover draws")
+        expect(defaults.object(forKey: otherSceneKey) == nil, "account sign-out forgets scene and word choices")
+        expect(defaults.object(forKey: otherRewindKey) == nil, "sign-out forgets local rewind captions")
+        expect(defaults.object(forKey: otherPreviewKey) == nil, "sign-out removes all remaining seek preview choices")
+        expect(defaults.object(forKey: otherPostPlayKey) == nil, "sign-out forgets post-play opt-ins")
+        expect(defaults.object(forKey: otherShortlistKey) == nil, "sign-out forgets every profile’s shortlist")
+        expect(defaults.object(forKey: otherHiddenKey) == nil, "sign-out purges hidden recommendation labels")
+        expect(defaults.object(forKey: playbackUndo) == nil, "sign-out forgets local playback check undo")
+        defaults.removeObject(forKey: playbackUndo)
         expect(defaults.object(forKey: otherPatternKey) == nil, "sign-out forgets all local source pattern choices")
         Fixture.removeEverything()
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, source pattern choices, add-on caption preference, skip choices and the Live TV favourites, recent channels and reminders")
+               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, shortlist, source pattern choices, add-on caption preference, regional tracks, skip and episode end choices, hidden recommendations, content advisories and the Live TV favourites, recent channels and reminders")
         expect(DevicePlaybackMemory.deviceKeys
-                == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey],
-               "the device-wide family is the pending external player handoffs, the remembered usenet releases and the verified track facts")
+                == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey, playbackUndo],
+               "the device-wide family is the pending external player handoffs, the remembered usenet releases, the verified track facts and playback check undo")
 
         // 1. The account purge.
         Fixture.populate()
@@ -437,7 +550,7 @@ struct DevicePlaybackMemoryTests {
                    "the account purge forgets this profile’s add-on caption preference")
             expect(defaults.object(forKey: Fixture.chipsKey(profile)) == nil,
                    "the account purge forgets the source list chips Remember filters kept for \(name)")
-            expect(Fixture.savedKeys(ofClass: Fixture.livePrefixes).allSatisfy { !$0.hasSuffix(profile.uuidString) },
+            expect(Fixture.savedKeys(ofClass: Fixture.livePrefixes).allSatisfy { !$0.contains(profile.uuidString) },
                    "the account purge forgets the Live TV favourites, recent channels and reminders of \(name)")
         }
         expect(Fixture.liveEmpty,
@@ -497,7 +610,7 @@ struct DevicePlaybackMemoryTests {
                 defaults.object(forKey: $0 + second.uuidString) == nil
         }, "deleting a profile removes only that viewer's intro and recap choices")
         expect(Fixture.liveIntact
-                && Fixture.livePrefixes.allSatisfy { defaults.data(forKey: $0 + owner.uuidString) != nil },
+                && Fixture.liveLists.allSatisfy { defaults.data(forKey: $0 + owner.uuidString) != nil },
                "deleting one profile keeps every other profile's Live TV memory")
         expect(LastStreamStore.entry(for: "tt0001", profileID: owner) == Fixture.savedEntry("first")
                 && LastStreamStore.entry(for: "tt0002", profileID: owner) == Fixture.savedEntry("second")

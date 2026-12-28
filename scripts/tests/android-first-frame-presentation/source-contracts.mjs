@@ -99,13 +99,19 @@ contract('one-window-null-to-built-and-engine-keyed-collection', f =>
 
 contract('static-cover-below-gestures-chrome-and-error-back', f => {
   const pre = block(f.screen, '\n    if (engine == null)');
+  const connecting = block(f.screen, 'private fun ConnectingPlayer(');
   const video = f.screen.slice(uniqueIndex(f.screen, 'engine.VideoSurface('));
   const cover = block(f.cover, 'internal fun PlayerStartupCover(');
   return has(f.screen, 'BackHandler(enabled = !playerExitRequested) { exitPlayer() }') &&
-    ordered(pre, 'PlayerStartupCover(startupArtwork)', 'CircularProgressIndicator(') &&
+    ordered(pre, 'ConnectingPlayer(modifier, gamepad, controllerEnabled, startupWindow, subtitleProfileRevision,',
+      'playerExitRequested, hostActivity, currentPlayable, emberAccent, problem)', 'return') &&
+    ordered(connecting, 'val showStartup = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,',
+      'if (showStartup) PlayerStartupCover(startupArtwork)', 'CircularProgressIndicator(') &&
     ordered(video, 'engine.VideoSurface(', 'if (showStartupCover) PlayerStartupCover(startupArtwork)', 'PlayerChrome(') &&
     !/\.clickable\(|\.pointerInput\(|\.focusable\(|BackHandler\(/.test(cover);
-}, [['screen', 'if (showStartupCover) PlayerStartupCover(startupArtwork)', 'REMOVED_STARTUP_LAYER'],
+}, [['screen', 'ConnectingPlayer(modifier, gamepad, controllerEnabled, startupWindow, subtitleProfileRevision,', 'REMOVED_CONNECTING_PLAYER('],
+    ['screen', 'if (showStartup) PlayerStartupCover(startupArtwork)', 'REMOVED_CONNECTING_LAYER'],
+    ['screen', 'if (showStartupCover) PlayerStartupCover(startupArtwork)', 'REMOVED_STARTUP_LAYER'],
     ['screen', 'BackHandler(enabled = !playerExitRequested) { exitPlayer() }', 'REMOVED_BACK']]);
 
 contract('owner-deadline-pip-terminal-and-unsupported-fail-open', f =>
@@ -132,8 +138,10 @@ contract('canonical-only-public-logo-and-supplied-poster', f =>
 
 contract('bounded-once-only-post-engine-artwork-with-cancellation', f => {
   const pre = block(f.screen, '\n    if (engine == null)');
+  const connecting = block(f.screen, 'private fun ConnectingPlayer(');
   const artwork = block(f.cover, 'internal fun rememberPlayerStartupArtwork(');
-  return has(pre, 'playerStartupPlaceholder(currentPlayable)') && !pre.includes('rememberPlayerStartupArtwork(') &&
+  return has(connecting, 'playerStartupPlaceholder(currentPlayable)') &&
+    !pre.includes('rememberPlayerStartupArtwork(') && !connecting.includes('rememberPlayerStartupArtwork(') &&
     has(f.cover, 'private const val STARTUP_LOGO_TIMEOUT_MS = 2_500L', 'loadState.attempted = true',
       'withTimeoutOrNull(STARTUP_LOGO_TIMEOUT_MS)', 'if (resolved == null || !latestEnabled) return@LaunchedEffect',
       'if (currentRevision == ownerRevision && latestEnabled) loadState.logoUrl = resolved',
@@ -143,7 +151,8 @@ contract('bounded-once-only-post-engine-artwork-with-cancellation', f => {
       'withTimeoutOrNull(STARTUP_LOGO_TIMEOUT_MS)') &&
     (artwork.match(/currentCoroutineContext\(\)\.ensureActive\(\)/g) ?? []).length >= 3 &&
     !has(f.cover, 'crossfade = true') && (f.cover.match(/crossfade = false/g) ?? []).length >= 2;
-}, [['cover', 'if (loadState.attempted) return@LaunchedEffect', 'REMOVED_ONCE_LATCH'],
+}, [['screen', 'val startupArtwork = playerStartupPlaceholder(currentPlayable)', 'val startupArtwork = rememberPlayerStartupArtwork(currentPlayable)'],
+    ['cover', 'if (loadState.attempted) return@LaunchedEffect', 'REMOVED_ONCE_LATCH'],
     ['cover', 'if (currentRevision == ownerRevision && latestEnabled) loadState.logoUrl = resolved', 'loadState.logoUrl = resolved'],
     ['cover', 'if (!latestEnabled || !ContinueWatchingOwnerGate.serialized { it == ownerRevision }) return@LaunchedEffect', 'REMOVED_BEFORE_REQUEST_OWNER_GUARD']]);
 

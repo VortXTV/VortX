@@ -52,6 +52,29 @@ class VortxNativeBridgeTest {
     private fun registry() = listOf("a", "b").map { VortxResourceAddon(it, "https://$it.example/manifest.json", "{}") }
     private fun request(resource: VortxResourceRequest.Resource, id: String = "tt-fixture") = VortxResourceRequest(resource, "series", id)
 
+    @Test fun `bridge and batch enforce the same UTF8 size even after a reply is replaced`() = runBlocking {
+        val transport = Transport()
+        val stream = request(VortxResourceRequest.Resource.STREAM, "tt-fixture:1:2")
+        val content = transport.fixture.getJSONObject("stream").put("note", "é字幕🎧")
+        val bytes = content.toString().toByteArray(Charsets.UTF_8).size.toLong()
+        VortxResourceBridge(transport).use { bridge ->
+            val page = bridge.load("owner", stream, registry(), maxResponseBytes = bytes)
+            val ready = page.groups.first()
+            assertEquals(bytes, ready.contentBytes)
+            assertNull(page.groups.last().contentBytes)
+            assertEquals(page.groups, NativeProviderResultBudget(bytes).admit(page).groups)
+            val larger = ready.copy(contentJson = requireNotNull(ready.contentJson) + " ")
+            val refused = NativeProviderResultBudget(bytes).admit(page.copy(groups = listOf(larger)))
+            assertEquals("response_budget_exceeded", refused.groups.single().errorCode)
+            assertNull(refused.groups.single().contentBytes)
+            val failure = runCatching {
+                bridge.load("owner", stream, registry(), maxResponseBytes = bytes - 1)
+            }.exceptionOrNull()
+            if (failure !is IllegalArgumentException) throw AssertionError("Expected an oversized response rejection", failure)
+            assertEquals("Resource response exceeded body limit", failure.message)
+        }
+    }
+
     @Test fun `failed hydration preserves old account and close frees each handle once`() {
         val abi = Runtime()
         val runtime = VortxNativeRuntime.create(abi, "account/profile", "Owner")

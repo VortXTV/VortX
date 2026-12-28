@@ -137,6 +137,7 @@ class CredentialBackupRulesTest {
             "vortx_usenet_release_memory.xml",
             // The Live TV favourites, recent channels and reminders: what this device's owner chose here.
             "vortx_live.xml",
+            com.vortx.android.notifications.EpisodeReminderStore.PREFERENCES_FILE + ".xml",
             // The tracks this device's players verified inside the files its owner played here
             // (VerifiedTrackFactsStore.PREFERENCES_FILE).
             "vortx_verified_track_facts.xml",
@@ -144,14 +145,18 @@ class CredentialBackupRulesTest {
             "vortx_prepared_episode_picks.xml",
             // The active viewer's local caption looks and accessibility priorities.
             "vortx_caption_looks.xml",
+            // Home folders and catalogue visibility are private to this installation.
+            "vortx_home_layout.xml",
             "vortx_track_priorities.xml",
             com.vortx.android.model.TrackPreferencesStore.AUTO_SKIP_KINDS_FILE + ".xml",
             com.vortx.android.model.TrackPreferencesStore.TRAILER_AUTOPLAY_FILE + ".xml",
+            "vortx_browsing_effects.xml",
             "vortx_torrent_order.xml",
             // Watch Party visibility belongs to this installation, even across device transfer.
             "vortx_watch_party_device.xml",
             // Preview uploads need an explicit grant for the viewer on this device.
             "vortx_preview_consent.xml",
+            "vortx_update_observations.xml",
         )
 
         val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles

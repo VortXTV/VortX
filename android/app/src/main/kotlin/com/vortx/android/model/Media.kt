@@ -215,6 +215,16 @@ data class MetaItem(
     /** Home server titles must not trigger automatic artwork, rating or hero lookups. */
     @Transient internal val serverTitleOnly: Boolean = false,
     @Transient internal val providerNumbers: Set<Int> = emptySet(),
+    @Transient internal val liveScheduleDisabled: Boolean = false,
+    /** Full release value from this catalogue preview only. Never infer a date from the display year. */
+    @Transient internal val previewRelease: String? = null,
+    @Transient internal val groupPreview: com.vortx.android.home.GroupPreview? = null,
+    @Transient internal val discoverFacts: DiscoverFacts? = null,
+    @Transient internal val searchFacts: SearchTitleFacts? = null,
+    @Transient internal val continueTiming: ContinueTiming? = null,
+    @Transient internal val liveEvidence: Boolean = LiveTypes.contains(type.id),
+    @Transient internal val liveAliases: Set<String> = emptySet(),
+    @Transient internal val liveSource: String? = null,
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).
@@ -259,6 +269,9 @@ data class Episode(
     /** Keep missing catalogue coordinates distinct from the display defaults of zero. */
     val hasExplicitSeason: Boolean = true,
     val hasExplicitEpisode: Boolean = true,
+    /** A client-only provider veto for shuffle and automatic episode transitions. Manual browsing retains the original row. */
+    @Transient internal val shuffleBlocked: Boolean = false,
+    @Transient internal val queueBlocked: Boolean = false,
 ) {
     /** UTC lower bound for automatic selection. A supplied but invalid date cannot become an
      * undated legacy episode when the local download index is saved. */
@@ -348,6 +361,18 @@ data class MetaDetail(
     @Transient internal val directTrailer: com.vortx.android.trailer.DirectTrailer? = null,
     val castCredits: List<CastMember> = emptyList(),
     @Transient internal val movieVideoId: String? = null,
+    @Transient internal val contentAdvisories: com.vortx.android.advisories.ContentAdvisories? = null,
+    @Transient internal val filmGuide: com.vortx.android.catalog.FilmWatchOrders.Match? = null,
+    /** Positive evidence from this exact catalogue response. Absence of a successor proves nothing. */
+    @Transient internal val seriesFinaleId: String? = null,
+    @Transient internal val continueSchedule: ContinueSchedule? = null,
+    @Transient internal val trackFacts: TrackTitleFacts? = null,
+    @Transient internal val liveEvidence: Boolean = LiveTypes.contains(type.id),
+    @Transient internal val liveAliases: Set<String> = emptySet(),
+    @Transient internal val liveSource: String? = null,
+    @Transient internal val information: DetailInformation? = null,
+    @Transient internal val numbering: EpisodeNumbering? = null,
+    @Transient internal val queueBlocked: Boolean = false,
 ) {
     // Keep a role-bearing cast intact when a separate TMDB lookup finishes later.
     internal fun displayCast(enriched: List<CastMember>): List<CastMember> = when {
@@ -368,10 +393,23 @@ data class MetaDetail(
     internal fun withEpisodeChoices(current: () -> List<Episode>): MetaDetail =
         copy().also { it.episodeChoices = current }
 
+    /** A pending automatic handoff may see a progress-only refresh while waiting on the preload. */
+    internal fun sameEpisodeProgress(live: MetaDetail?, outgoing: String?): Boolean {
+        if (live == null || outgoing == null || live.libraryItem?.videoId != outgoing ||
+            hasEpisodeChoices || live.hasEpisodeChoices || videos !== live.videos) return false
+        return copy(libraryItem = live.libraryItem) == live
+    }
+
     // A library tick can see a newer stream page. Keep the displayed description and its
     // manual-only status until this screen makes a new metadata request.
     internal fun refreshingLibrary(fresh: MetaDetail): MetaDetail {
-        val choices = episodeChoices ?: return fresh
+        val choices = episodeChoices ?: run {
+            // A library projection can decode a new list of the same rows on each progress tick.
+            // Preserve the displayed inventory's identity only for an exact, ordinary refresh.
+            if (fresh.id == id && fresh.type == type && !fresh.hasEpisodeChoices &&
+                videos !== fresh.videos && videos == fresh.videos) return fresh.copy(videos = videos)
+            return fresh
+        }
         if (fresh.id != id || fresh.type != type) return this
         return copy(libraryItem = fresh.libraryItem, watchedVideoIds = fresh.watchedVideoIds)
             .also { it.episodeChoices = choices }
@@ -617,6 +655,8 @@ data class StreamSource(
     @Transient internal val communityJsAdmission: ((StreamSource) -> Boolean)? = null,
     @Transient internal val streamSubtitles: List<StreamSubtitle> = emptyList(),
     @Transient val archive: Archive? = null,
+    @Transient internal val liveEvidence: Boolean = false,
+    @Transient internal val liveAliases: Set<String> = emptySet(),
 ) {
     /** Refusal only. No volume handles, playback metadata or add-on filters. */
     data class Archive(val ordinal: Int, val member: Int?, val lengths: List<Long?>)
@@ -714,6 +754,9 @@ class ExternalSubtitle(
 
 /** Evidence from the exact result that created this row. Never populated by the add-on decoder. */
 sealed class SourceMeasurement {
+    /** Exact enclosure size from a direct indexer, never a measured video or evidence of availability. */
+    internal data class Nzb(val bytes: Long?) : SourceMeasurement()
+
     internal data class File(
         val sourceId: String, val provider: String, val type: String, val height: Int, val bytes: Long,
         val durationMs: Long?, val durationTicks: Long?,
@@ -762,6 +805,9 @@ data class StreamGroup(
     /// to filter by. Empty for a group whose request carried no base (kept, never filtered).
     val base: String = "",
     @Transient internal val pinOrigin: com.vortx.android.sources.SourcePinOrigin? = null,
+    /// Presentation coordinates only. Never retain provider records removed by a filter.
+    @Transient internal val addonSlot: Int = Int.MAX_VALUE,
+    @Transient internal val addonPositions: List<Int> = emptyList(),
 ) {
     /// Exact configured transport identity, including configuration path/query. Never render or log it.
     /// Older local/synthetic groups without a base retain label-scoped identity; equal such labels cannot
@@ -904,10 +950,15 @@ data class Playable(
     private val providerAdmission: (() -> Boolean)? = null,
     /** Timing reads only. Never persisted or used for progress, tracking or contributions. */
     @Transient val skipIdentity: com.vortx.android.skip.MountedSkipIdentity? = null,
+    @Transient internal val contentAdvisories: com.vortx.android.advisories.ContentAdvisories? = null,
+    @Transient internal val trackFacts: TrackTitleFacts? = null,
     @Transient val torrentObservation: com.vortx.android.engine.LocalTorrentObservation? = null,
     @Transient val liveProgramme: com.vortx.android.iptv.LiveProgrammeAccess? = null,
+    /** Bound once before launch and retained across decoder changes. Never serialized or restored. */
+    @Transient val privateSession: com.vortx.android.player.PrivatePlaybackSession? = null,
 ) {
-    internal fun providerIsCurrent(): Boolean = runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
+    internal fun providerIsCurrent(): Boolean =
+        privateSession?.alive != false && runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
 
     override fun toString(): String =
         "Playable(url=${redactedTransportUrl(url)}, title=$title, viaStreamingServer=$viaStreamingServer, " +

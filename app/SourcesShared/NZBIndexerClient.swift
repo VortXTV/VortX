@@ -121,25 +121,30 @@ enum NZBIndexerClient {
     /// how many releases came back, how many items had no usable NZB link, and any failure.
     static func search(config: NZBIndexerConfig, apiKey: String, search: Search,
                        scope: NZBIndexerStore.Scope?, revision: Int,
-                       isCurrent: @MainActor @Sendable () -> Bool) async throws -> [Release] {
+                       isCurrent: @MainActor @Sendable () -> Bool,
+                       permitted: @Sendable () -> Bool = { true }) async throws -> [Release] {
         let host = URL(string: config.endpoint)?.host?.lowercased() ?? "invalid"
         let kind = search.isSeries ? "tv" : "movie"
         let started = Date()
+        let observations = NZBQuotaObservation()
         func elapsed() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
         do {
-            let outcome = try await performSearch(config: config, apiKey: apiKey, search: search, isCurrent: isCurrent)
+            let outcome = try await performSearch(config: config, apiKey: apiKey, search: search,
+                                                  observations: observations, isCurrent: isCurrent, permitted: permitted)
             DiagnosticsLog.log("usenet", "indexer host=\(host) search=\(kind) result=ok releases=\(outcome.releases.count) "
                 + "unlinked=\(outcome.unlinked) fallback=\(outcome.usedFallback) elapsed=\(elapsed())ms")
             if let scope, outcome.didSearch {
                 await NZBIndexerActivity.session.record(scope: scope, revision: revision, id: config.id,
-                                                        results: outcome.releases.count, isCurrent: isCurrent)
+                                                        results: outcome.releases.count, isCurrent: isCurrent,
+                                                        quota: observations.latest)
             }
             return outcome.releases
         } catch {
             if let scope, !(error is CancellationError), (error as? URLError)?.code != .cancelled,
                (error as? Failure) != .invalidRequest {
                 await NZBIndexerActivity.session.record(scope: scope, revision: revision, id: config.id,
-                                                        results: nil, isCurrent: isCurrent)
+                                                        results: nil, isCurrent: isCurrent,
+                                                        quota: observations.latest)
             }
             let reason: String
             switch error as? Failure {
@@ -153,7 +158,8 @@ enum NZBIndexerClient {
     }
 
     private static func performSearch(config: NZBIndexerConfig, apiKey: String, search: Search,
-                                      isCurrent: @MainActor @Sendable () -> Bool) async throws
+                                      observations: NZBQuotaObservation, isCurrent: @MainActor @Sendable () -> Bool,
+                                      permitted: @Sendable () -> Bool) async throws
         -> SearchResponse {
         guard case .success(let endpoint) = NZBIndexerEndpointPolicy.validate(config.endpoint) else { throw Failure.invalidRequest }
         let deadline = Date().addingTimeInterval(timeout)
@@ -165,7 +171,8 @@ enum NZBIndexerClient {
             guard Date() < deadline else { throw Failure.transport }
             var request = URLRequest(url: url)
             request.timeoutInterval = max(1, deadline.timeIntervalSinceNow)
-            return try await fetch(session: session, request: request, delegate: delegate, deadline: deadline)
+            return try await fetch(session: session, request: request, delegate: delegate,
+                                   deadline: deadline, observations: observations, permitted: permitted)
         }
     }
 
@@ -261,9 +268,15 @@ enum NZBIndexerClient {
         return (releases, unlinked, mode == .auto, true)
     }
 
-    private static func fetch(session: URLSession, request: URLRequest, delegate: SameOriginRedirectDelegate, deadline: Date) async throws -> Data {
+    private static func fetch(session: URLSession, request: URLRequest, delegate: SameOriginRedirectDelegate,
+                              deadline: Date, observations: NZBQuotaObservation,
+                              permitted: @Sendable () -> Bool) async throws -> Data {
+        guard !Task.isCancelled, permitted() else { throw CancellationError() }
         let (bytes, response) = try await session.bytes(for: request)
-        guard !delegate.rejectedRedirect, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw Failure.transport }
+        guard !delegate.rejectedRedirect, let http = response as? HTTPURLResponse,
+              !(300..<400).contains(http.statusCode) else { throw Failure.transport }
+        observations.accept(http)
+        guard (200..<300).contains(http.statusCode) else { throw Failure.transport }
         var data = Data(); data.reserveCapacity(min(maxResponseBytes, 64 * 1024))
         for try await byte in bytes {
             guard Date() < deadline else { throw Failure.transport }
@@ -306,11 +319,22 @@ enum NZBIndexerClient {
     }
 }
 
+/// One bounded search (possibly with fallback) or one explicit test. Retain only the last
+/// reported quota, never a header dictionary or credential-bearing response.
+final class NZBQuotaObservation: Sendable {
+    private let value = OSAllocatedUnfairLock<NZBQuota?>(initialState: nil)
+    var latest: NZBQuota? { value.withLock { $0 } }
+    func accept(_ response: HTTPURLResponse) {
+        if let quota = NZBQuota(response: response) { value.withLock { $0 = quota } }
+    }
+}
+
 /// One connection test's network session: requests stay on the saved address's origin (a redirect anywhere
 /// else is reported, never followed), answers are bounded, and every transport failure has a typed reason.
 final class NZBIndexerTestSession: Sendable {
     private let session: URLSession
     private let delegate: SameOriginRedirectDelegate
+    let observations = NZBQuotaObservation()
 
     init(origin: URL) {
         delegate = SameOriginRedirectDelegate(origin: origin)
@@ -345,6 +369,7 @@ final class NZBIndexerTestSession: Sendable {
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { return .failed(.unreachable) }
             if delegate.rejectedRedirect || (300..<400).contains(http.statusCode) { return .failed(.redirected) }
+            observations.accept(http)
             var data = Data()
             for try await byte in bytes {
                 guard data.count < NZBIndexerClient.maxResponseBytes else { return .failed(.tooLarge) }
@@ -397,6 +422,7 @@ private final class NewznabXMLParser: NSObject, XMLParserDelegate {
     private let indexerHost: String?
     private var itemTitle: String?; private var itemURL: URL?; private var itemSize: Int64?; private var readingTitle = false
     private var itemLink: String?; private var readingLink = false
+    private var releaseBytes: Int64?
     init(indexerHost: String?) { self.indexerHost = indexerHost?.lowercased() }
 
     /// An https NZB link, or the indexer's own plain-http link upgraded to https. Anything else is unusable.
@@ -439,7 +465,12 @@ private final class NewznabXMLParser: NSObject, XMLParserDelegate {
             return
         }
         if n == "item" { inItem = true; itemTitle = nil; itemURL = nil; itemSize = nil; readingTitle = false; itemLink = nil; readingLink = false }
-        if n == "item" { itemTitle = attributes["title"] }
+        if n == "item" { itemTitle = attributes["title"]; releaseBytes = nil }
+        if inItem, n == "newznab:attr", attributes["name"]?.lowercased() == "size",
+           let raw = attributes["value"], raw.utf8.count <= 19,
+           raw.utf8.allSatisfy({ (48...57).contains($0) }), let size = Int64(raw), size > 0 {
+            releaseBytes = size
+        }
         if inItem, n == "title", itemTitle == nil { itemTitle = ""; readingTitle = true }
         if inItem, n == "link", itemLink == nil { itemLink = ""; readingLink = true }
         if inItem, n == "enclosure", let raw = attributes["url"], let url = usableLink(raw) {
@@ -464,7 +495,7 @@ private final class NewznabXMLParser: NSObject, XMLParserDelegate {
         guard let title = itemTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return }
         guard let url else { unlinked += 1; return }
         guard releases.count < NZBIndexerClient.maxResults else { return }
-        releases.append(.init(title: title, enclosureURL: url, size: itemSize))
+        releases.append(.init(title: title, enclosureURL: url, size: releaseBytes ?? itemSize))
     }
 }
 

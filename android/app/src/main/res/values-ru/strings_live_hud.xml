@@ -1,0 +1,26 @@
+<resources>
+    <string name="live_hud_button">Каналы</string>
+    <string name="live_hud_now">В эфире · %1$s</string>
+    <string name="live_hud_next">Далее · %1$s · %2$s</string>
+    <string name="live_hud_no_guide">Нет подтверждённого расписания</string>
+    <string name="live_hud_recent_empty">Здесь появятся другие каналы, которые вы смотрели.</string>
+    <string name="live_hud_location">%1$s · Список %2$d · %3$d</string>
+    <string name="live_hud_audio">Звуковая дорожка</string>
+    <string name="live_hud_sync">Синхронизация звука</string>
+    <string name="live_hud_saved">Язык дорожки и размер изображения сохраняются для этого канала на этом устройстве.</string>
+    <string name="live_hud_saved_sync">Язык дорожки, синхронизация звука и размер изображения сохраняются для этого канала на этом устройстве.</string>
+    <string name="live_hud_clear">Сбросить настройки канала</string>
+    <string name="live_hud_cleared">При следующем просмотре канала будут использованы настройки по умолчанию.</string>
+    <string name="live_hud_error">Данные канала изменились. Закройте и снова откройте «Каналы».</string>
+    <string name="live_hud_checking">Проверяем доступность канала…</string>
+    <string name="live_history_on">История каналов включена</string>
+    <string name="live_history_off">История каналов выключена</string>
+    <string name="live_history_explain">При очистке или отключении истории с этого устройства удалятся недавние каналы, настройки каналов и время просмотра профиля. Учёт времени можно снова включить в статистике. Избранное и напоминания останутся.</string>
+    <string name="live_history_paused">Недавние каналы и настройки каналов не сохраняются. После включения истории запись начнётся со следующего канала.</string>
+    <string name="live_history_enable">Включить историю каналов</string>
+    <string name="live_history_disable">Очистить и выключить</string>
+    <string name="live_history_clear">Очистить и оставить включённой</string>
+    <string name="live_history_disabled">История каналов очищена и выключена.</string>
+    <string name="live_history_enabled">История будет вестись со следующего канала.</string>
+    <string name="live_history_cleared">Недавние каналы и их настройки удалены.</string>
+</resources>

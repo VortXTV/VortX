@@ -15,6 +15,7 @@ class RandomEpisodeAccessTest {
     @Test fun actualProfilePickerAndSourceBindingAreRequired() {
         assertEquals(RandomEpisodeAccess(owner, profile, "tt123"), access)
         assertNull(capture(currentProfile = null))
+        assertNull(capture(currentProfile = profile.copy(isKids = true)))
         assertNull(capture(needsPicker = true))
         assertNull(capture(routeAdmitted = false))
         assertNull(capture(metaId = ""))

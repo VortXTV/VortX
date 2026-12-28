@@ -131,7 +131,7 @@ internal class ProviderRetryCoordinator(
         add: Boolean,
         ref: TitleRef,
     ): Submit = AccountFileProviderWriters.withEffectfulWriter(Submit.Unavailable) {
-        if (!AccountWatchlistClient.isDurableWatchlistSupported(provider, add, ref))
+        if (!validIdentifier(ref.imdb) || !AccountWatchlistClient.isDurableWatchlistSupported(provider, add, ref))
             return@withEffectfulWriter Submit.UnsupportedTitle
         val lane = ProviderRetryOutbox.Lane(session.owner, provider)
         withLane(lane) {
@@ -154,73 +154,100 @@ internal class ProviderRetryCoordinator(
                     when (appended) {
                         ProviderRetryOutbox.Append.Capacity -> Submit.Capacity
                         ProviderRetryOutbox.Append.Unavailable -> Submit.UnconfirmedPersistence
-                        ProviderRetryOutbox.Append.Enqueued, ProviderRetryOutbox.Append.AlreadyQueued ->
-                            if (drainRecorded(session, lane, credential, proof, requireCurrent, row.operationId)) Submit.Settled
+                        ProviderRetryOutbox.Append.AlreadyQueued -> Submit.RecordedUnsettled
+                        ProviderRetryOutbox.Append.Enqueued -> {
+                            val first = (session.withDataKey { outbox.readHead(lane, it, requireCurrent) }
+                                as? ProviderRetryOutbox.Read.Pending)?.head
+                            if (first != null && first.row.same(row) &&
+                                sendOne(session, first, credential, proof, requireCurrent)) Submit.Settled
                             else Submit.RecordedUnsettled
+                        }
                     }
                 } finally { proof.fill(0) }
             }
         }
     }
 
-    suspend fun drain(session: ProviderRetrySession, provider: ProviderRetryOutbox.Provider) {
-        AccountFileProviderWriters.withEffectfulWriter(Unit) {
+    class Status(val pending: Int, val uncertain: Int, val retry: Retry?)
+
+    /** One foreground confirmation refers to one reviewed revision. Never substitute the new head. */
+    class Retry internal constructor(private val head: ProviderRetryOutbox.Snapshot) {
+        private val used = java.util.concurrent.atomic.AtomicBoolean()
+        val add get() = head.row.add
+        val isSeries get() = head.row.isSeries == true
+        val reference get() = head.row.imdb ?: "TMDB " + head.row.tmdb
+        internal fun take(lane: ProviderRetryOutbox.Lane) = head.takeIf {
+            used.compareAndSet(false, true) && it.lane == lane
+        }
+    }
+
+    suspend fun review(session: ProviderRetrySession, provider: ProviderRetryOutbox.Provider): Status? =
+        AccountFileProviderWriters.withEffectfulWriter<Status?>(null) {
             val lane = ProviderRetryOutbox.Lane(session.owner, provider)
             withLane(lane) {
-                if (!session.isEnabled(provider)) return@withLane
-                val requireCurrent = currentAssertion(session)
-                requireCurrent()
-                val original = (session.withDataKey { outbox.readHead(lane, it, requireCurrent) }
-                    as? ProviderRetryOutbox.Read.Pending)?.head ?: return@withLane
-                if (!supports(original)) return@withLane
-                val credential = session.prepareCredential(provider) ?: return@withLane
+                val current = currentAssertion(session)
+                current()
+                val credential = session.prepareCredential(provider) ?: return@withLane null
                 credential.use {
                     val proof = credential.copyProof()
                     try {
-                        if (proof.size == PROOF_BYTES)
-                            drainRecorded(session, lane, credential, proof, requireCurrent, target = null, first = original)
+                        if (proof.size != PROOF_BYTES) return@withLane null
+                        val report = session.withDataKey { outbox.inspect(lane, it, proof, current) }
+                            ?: return@withLane null
+                        val first = report.unstarted?.takeIf { supports(it) && session.isEnabled(provider) }
+                        current()
+                        Status(report.pending, report.uncertain, first?.let(::Retry))
                     } finally { proof.fill(0) }
                 }
             }
         }
+
+    suspend fun retry(session: ProviderRetrySession, provider: ProviderRetryOutbox.Provider, retry: Retry): Boolean {
+        val lane = ProviderRetryOutbox.Lane(session.owner, provider)
+        val head = retry.take(lane) ?: return false
+        return try {
+            AccountFileProviderWriters.withEffectfulWriter(false) {
+                withLane(lane) {
+                    val current = currentAssertion(session)
+                    current()
+                    if (!session.isEnabled(provider) || !supports(head)) return@withLane false
+                    val credential = session.prepareCredential(provider) ?: return@withLane false
+                    credential.use {
+                        val proof = credential.copyProof()
+                        try {
+                            proof.size == PROOF_BYTES && sendOne(session, head, credential, proof, current)
+                        } finally { proof.fill(0) }
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { false }
     }
 
-    private suspend fun drainRecorded(
+    private suspend fun sendOne(
         session: ProviderRetrySession,
-        lane: ProviderRetryOutbox.Lane,
+        head: ProviderRetryOutbox.Snapshot,
         credential: ProviderRetryCredential,
         proof: ByteArray,
         requireCurrent: () -> Unit,
-        target: UUID?,
-        first: ProviderRetryOutbox.Snapshot? = null,
     ): Boolean {
         try {
-            repeat(MAX_PER_PASS) { step ->
-                requireCurrent()
-                if (!session.isEnabled(lane.provider)) return false
-                val head = if (step == 0 && first != null) first else {
-                    (session.withDataKey { outbox.readHead(lane, it, requireCurrent) }
-                        as? ProviderRetryOutbox.Read.Pending)?.head ?: return false
-                }
-                if (!supports(head)) return false
-                val original = head.row.credentialProof()
-                val matches = try { MessageDigest.isEqual(original, proof) } finally { original.fill(0) }
-                // A different proof can also mean unavailable or ambiguous origin. Preserve FIFO and
-                // every original byte; this coordinator never infers credential replacement from it.
-                if (!matches) return false
-                val start = session.withDataKey { startLedger.claimBeforeIo(lane, it, head, requireCurrent) }
-                    ?: return false
-                if (start.head !== head || start.wasClaimed()) return false
-                requireCurrent()
-                val outcome = credential.dispatch(lane, head.row, start)
-                if (!start.wasClaimed() || outcome !is ProviderRetryDispatchOutcome.Accepted || !outcome.matches(start))
-                    return false
-                requireCurrent()
-                val retired = session.withDataKey { startLedger.retireAccepted(lane, it, start, outcome, requireCurrent) }
-                if (retired != ProviderRetryOutbox.Retire.Retired) return false
-                if (head.row.operationId == target) return true
-            }
-            return false
+            val lane = head.lane
+            requireCurrent()
+            if (!session.isEnabled(lane.provider) || !supports(head)) return false
+            val original = head.row.credentialProof()
+            val matches = try { MessageDigest.isEqual(original, proof) } finally { original.fill(0) }
+            if (!matches) return false
+            val start = session.withDataKey { startLedger.claimBeforeIo(lane, it, head, requireCurrent) } ?: return false
+            if (start.head !== head || start.wasClaimed()) return false
+            requireCurrent()
+            val outcome = credential.dispatch(lane, head.row, start)
+            if (!start.wasClaimed() || outcome !is ProviderRetryDispatchOutcome.Accepted || !outcome.matches(start))
+                return false
+            requireCurrent()
+            return session.withDataKey {
+                startLedger.retireAccepted(lane, it, start, outcome, requireCurrent)
+            } == ProviderRetryOutbox.Retire.Retired
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -229,8 +256,12 @@ internal class ProviderRetryCoordinator(
         }
     }
 
+    private fun validIdentifier(imdb: String?) = imdb == null ||
+        imdb.matches(Regex("tt[0-9]{7,10}")) && imdb.any { it in '1'..'9' }
+
     private fun supports(head: ProviderRetryOutbox.Snapshot): Boolean = with(head.row) {
-        AccountWatchlistClient.isDurableWatchlistSupported(head.lane.provider, add, TitleRef(imdb, tmdb, isSeries))
+        validIdentifier(imdb) &&
+            AccountWatchlistClient.isDurableWatchlistSupported(head.lane.provider, add, TitleRef(imdb, tmdb, isSeries))
     }
 
     private suspend fun currentAssertion(session: ProviderRetrySession): () -> Unit {
@@ -249,6 +280,5 @@ internal class ProviderRetryCoordinator(
 
     private companion object {
         const val PROOF_BYTES = 32
-        const val MAX_PER_PASS = 200
     }
 }

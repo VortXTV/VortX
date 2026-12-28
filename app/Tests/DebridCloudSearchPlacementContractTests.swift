@@ -56,8 +56,9 @@ require(iosSearch.contains("ViewThatFits(in: .horizontal)"),
         "phone Search preserves both actions at compact widths")
 
 let tvSearch = source("app/SourcesTV/SearchView.swift")
-require(containsInOrder(tvSearch, ["Button { showOpenLink = true }", "NavigationLink { DebridLibraryView() }"]),
-        "Apple TV Search places Debrid Cloud beside Play Link")
+require(containsInOrder(tvSearch, ["Button {", "dismissSearch()", "showOpenLink = true",
+                                     "OpenLinkView().vortxDialogSurface()", "NavigationLink { DebridLibraryView() }"]),
+        "Apple TV Search dismisses the keyboard before Play Link and keeps Debrid Cloud beside it")
 require(tvSearch.contains("#if !VORTX_NO_EMBEDDED_SERVER"),
         "Apple TV Lite excludes the Debrid Cloud destination that is not in its target sources")
 require(tvSearch.contains(".focusSection()"), "Apple TV action row participates in remote focus")

@@ -133,7 +133,7 @@ struct PreparedEpisodeRefreshWiringTests {
             && precedes(rewarm, "selection.speculativeURL == retained.url", "prepareRemuxTransport(")
             && rewarm.contains("rangeNotHonored(let statusCode)"),
             "an unverified retained URL cannot enter range or remux transport")
-        let prepare = region(preparer, from: "private func prepare(", to: "private struct AuxiliarySnapshot")
+        let prepare = region(preparer, from: "private func prepare(", to: "\n}")
         expect(prepare.contains("let best = candidates.first")
             && !prepare.contains("iOSResolveRankedEpisodeCandidate(")
             && !prepare.contains("prepareWarmTorrentEngine(")
@@ -155,7 +155,8 @@ struct PreparedEpisodeRefreshWiringTests {
         )
         expect(
             rootView.contains("rewarmNextEpisode: item.rewarmNextEpisode")
-                && rootView.contains("rewarmNextEpisode: rewarmNextEpisode")
+                && rootView.contains("rewarmNextEpisode: navigation.rewarmNextEpisode")
+                && rootView.contains("rewarmNextEpisode: nav.rewarmNextEpisode")
                 && rootView.contains("preparer.rewarm("),
             "the Continue Watching lane wires rewarm next to warmNextEpisode"
         )

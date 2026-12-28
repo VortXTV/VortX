@@ -49,6 +49,8 @@ import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.model.VideoUpscaling
 import com.vortx.android.moat.MoatConsent
 import com.vortx.android.player.AudioOutputMode
+import com.vortx.android.player.SoundSettingsRows
+import com.vortx.android.player.rememberSoundSettings
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.DiskCacheSetting
@@ -61,10 +63,17 @@ import com.vortx.android.player.PlayerTimeLabel
 import com.vortx.android.player.PlayerTimeLabelSettings
 import com.vortx.android.player.PlayerVolumeSettings
 import com.vortx.android.player.SeekStepSetting
+import com.vortx.android.player.PlaybackKeyEditor
+import com.vortx.android.player.PlayerControlEditor
+import com.vortx.android.player.rememberPlayerControlStore
 import com.vortx.android.player.PlayerInputSettings
 import com.vortx.android.player.PlayerSeekSteps
 import com.vortx.android.player.StillWatchingSettings
 import com.vortx.android.player.CaptionEditor
+import com.vortx.android.player.CaptionEditPreview
+import com.vortx.android.player.CaptionFontControls
+import com.vortx.android.player.CaptionInk
+import com.vortx.android.player.captionPortrait
 import com.vortx.android.player.SubtitlePreview
 import com.vortx.android.player.captionGroups
 import com.vortx.android.player.rememberCaptionSettings
@@ -72,13 +81,18 @@ import com.vortx.android.player.savedCaptionActions
 import com.vortx.android.player.SubtitleStyle
 import com.vortx.android.skip.SkipConfig
 import com.vortx.android.sources.TrackViewer
+import com.vortx.android.trailer.PreviewDelay
+import com.vortx.android.trailer.PreviewFocal
+import com.vortx.android.trailer.PreviewFraming
 import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.TrailerAutoplayOrder
-import com.vortx.android.trickplay.CommunityTrickplay
+import com.vortx.android.player.PreviewDensity
 import com.vortx.android.trickplay.PreviewSharing
 import com.vortx.android.ui.tv.TvActivity
 import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.components.IntroPromptSetting
 import com.vortx.android.ui.prefs.AppLanguage
+import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.NavigationBackIcon
 import com.vortx.android.ui.theme.VortXTheme
 import kotlin.math.roundToInt
@@ -117,6 +131,7 @@ fun PlaybackSettingsScreen(
     /// The time label, clock and hold speed rows. The TV host shows its own label and clock rows on the
     /// settings root and has no hold, so it opens this screen with them hidden.
     showPlayerTime: Boolean = true,
+    onOpenDownloads: () -> Unit,
 ) {
     val appContext = LocalContext.current.applicationContext
 
@@ -131,10 +146,11 @@ fun PlaybackSettingsScreen(
         TrackPreferencesStore(appContext, PerformanceMode.isConstrainedDevice(appContext))
     }
 
-    var audioMode by remember { mutableStateOf(AudioOutputMode.current(appContext)) }
+    var audioMode by remember(viewer, roster) { mutableStateOf(AudioOutputMode.current(appContext)) }
     var cacheBytes by remember { mutableStateOf(DiskCacheSetting.storedBytes(appContext)) }
     var perfOverride by remember { mutableStateOf(PerformanceMode.currentOverride(appContext)) }
     val captions = rememberCaptionSettings()
+    val soundSettings = rememberSoundSettings(captions.viewer)
     val subtitleStyle = captions.style
     var editingCaptions by remember(captions.viewer) { mutableStateOf(false) }
     var trackPrefs by remember(trackStore) { mutableStateOf(trackStore.current) }
@@ -167,16 +183,19 @@ fun PlaybackSettingsScreen(
         steps = next
         PlayerInputSettings.setSteps(appContext, next)
     }
-    var defaultVolume by remember { mutableStateOf(PlayerVolumeSettings.volume(appContext)) }
+    val volumeRules = soundSettings?.rules ?: com.vortx.android.player.SoundRules()
+    var defaultVolume by remember(captions.viewer, volumeRules.ceiling) {
+        mutableStateOf(volumeRules.limit(PlayerVolumeSettings.volume(appContext)))
+    }
     var stillWatchingPrompt by remember { mutableStateOf(StillWatchingSettings.promptEnabled(appContext)) }
     var timeLabelMode by remember { mutableStateOf(PlayerTimeLabelSettings.mode(appContext)) }
     var showClock by remember { mutableStateOf(PlayerTimeLabelSettings.showClock(appContext)) }
     var holdSpeed by remember { mutableStateOf(PlayerTimeLabelSettings.holdSpeed(appContext)) }
     var stillWatchingAfter by remember { mutableStateOf(StillWatchingSettings.afterEpisodes(appContext)) }
-    var communityScrub by remember { mutableStateOf(CommunityTrickplay.isEnabled(appContext)) }
     val previewSharing = remember(viewer, roster) {
         TrackViewer.current(appContext as? VortXApplication)?.let { PreviewSharing(appContext, it) }
     }
+    var seekPreviews by remember(previewSharing) { mutableStateOf(previewSharing?.previews()) }
     var sharePreviews by remember(previewSharing) { mutableStateOf(previewSharing?.enabled() == true) }
     var communityPool by remember { mutableStateOf(MoatConsent.contributeAndConsume(appContext)) }
 
@@ -195,19 +214,40 @@ fun PlaybackSettingsScreen(
         captions.apply(next) { SubtitleStyle.save(appContext, next) }
     }
 
-    fun updateTracks(next: TrackPreferences) {
+    fun updateTracks(next: TrackPreferences, localOnly: Boolean = false) {
+        if (localOnly) {
+            if (!trackStore.canEditPriorities) return
+            trackStore.savePriorities(next)
+        } else trackStore.save(next)
         trackPrefs = next
-        trackStore.save(next)
     }
 
+    val controlStore = rememberPlayerControlStore(captions.viewer)
+    var editingControls by remember(controlStore) { mutableStateOf(false) }
+    if (editingControls) PlayerControlEditor(tv, controlStore) { editingControls = false }
+    var editingKeys by remember(controlStore) { mutableStateOf(false) }
+    if (editingKeys) PlaybackKeyEditor(tv, controlStore, controllerEnabled) { editingKeys = false }
+
     if (editingCaptions && captions.available) {
+        val vertical = captionPortrait(tv)
+        var portrait by remember(captions.viewer, vertical) { mutableStateOf(vertical) }
         CaptionEditor(
             onClose = { editingCaptions = false },
             preview = {
-                SubtitlePreview(style = subtitleStyle)
+                CaptionEditPreview(captions, portrait, if (tv) null else { value -> portrait = value }, ::updateSubtitles)
                 TextButton(onClick = { editingCaptions = false }) { Text(stringResource(R.string.caption_done)) }
             },
             controls = {
+                if (!tv) {
+                    Text(stringResource(R.string.caption_gestures), style = VortXTheme.type.label)
+                    ToggleRow(stringResource(R.string.caption_lock_position), null, captions.looks.lockPosition) {
+                        captions.locks(it, captions.looks.lockSize)
+                    }
+                    ToggleRow(stringResource(R.string.caption_lock_size), null, captions.looks.lockSize) {
+                        captions.locks(captions.looks.lockPosition, it)
+                    }
+                }
+                CaptionFontControls(captions, tv)
                 PickerRow(
                     label = "Font",
                     options = SubtitleStyle.fonts,
@@ -237,8 +277,8 @@ fun PlaybackSettingsScreen(
                 PickerRow(
                     label = "Color",
                     options = SubtitleStyle.colors,
-                    selectedId = subtitleStyle.colorId,
-                    onSelect = { updateSubtitles(subtitleStyle.copy(colorId = it)) },
+                    selectedId = subtitleStyle.colorId.takeIf { subtitleStyle.adjustments.ink == CaptionInk.ORIGINAL }.orEmpty(),
+                    onSelect = { updateSubtitles(subtitleStyle.withBaseColor(it)) },
                 )
                 PickerRow(
                     label = "Brightness",
@@ -252,7 +292,7 @@ fun PlaybackSettingsScreen(
                     selectedId = subtitleStyle.backgroundId,
                     onSelect = { updateSubtitles(subtitleStyle.copy(backgroundId = it)) },
                 )
-                captionGroups(subtitleStyle).forEach { group ->
+                captionGroups(subtitleStyle, portrait, captions).forEach { group ->
                     PickerRow(
                         label = group.title,
                         options = group.choices.mapIndexed { index, choice -> index.toString() to choice.title },
@@ -263,7 +303,9 @@ fun PlaybackSettingsScreen(
                 Text(stringResource(R.string.caption_saved), style = VortXTheme.type.sectionTitle)
                 Text(stringResource(R.string.caption_local), style = VortXTheme.type.label)
                 savedCaptionActions(captions, ::updateSubtitles).forEach { action ->
-                    TextButton(onClick = action.run) { Text(action.title) }
+                    TextButton(onClick = action.run) {
+                        Text(if (action.selected) stringResource(R.string.caption_applied_named, action.title) else action.title)
+                    }
                 }
                 Text(stringResource(R.string.caption_limits), style = VortXTheme.type.label)
             },
@@ -290,11 +332,15 @@ fun PlaybackSettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
+            PlaybackCheckSection(onOpenDownloads) { audioMode = AudioOutputMode.current(appContext) }
+
+            com.vortx.android.preshow.PreshowSettingsSection()
+
             StreamingServerSettingsSection()
 
             com.vortx.android.player.ProtectedReferenceControl()
 
-            SettingsSection(
+            if (MpvEngineFactory.isBundled) SettingsSection(
                 title = "Audio output",
                 footer = audioOutputFooter(),
             ) {
@@ -310,6 +356,14 @@ fun PlaybackSettingsScreen(
                     )
                 }
             }
+            if (soundSettings != null) SettingsSection(
+                title = stringResource(R.string.sound_settings_title),
+                footer = null,
+            ) {
+                SoundSettingsRows(soundSettings, audioMode) { label, detail, checked, change ->
+                    ToggleRow(label, detail, checked) { change() }
+                }
+            }
 
             SettingsSection(
                 title = "Loudness normalization",
@@ -322,6 +376,20 @@ fun PlaybackSettingsScreen(
                 title = "Player controls",
                 footer = stringResource(R.string.seek_controls_detail),
             ) {
+                if (controlStore.editable) GlassButton(onClick = { editingControls = true },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = VortXTheme.spacing.sm)) {
+                    Column(Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.player_controls_edit), style = VortXTheme.type.body)
+                        Text(stringResource(R.string.player_controls_detail), style = VortXTheme.type.label)
+                    }
+                }
+                if (controlStore.editable) GlassButton(onClick = { editingKeys = true },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = VortXTheme.spacing.sm)) {
+                    Column(Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.playback_keys_title), style = VortXTheme.type.body)
+                        Text(stringResource(R.string.playback_keys_detail), style = VortXTheme.type.label)
+                    }
+                }
                 ToggleRow(
                     label = stringResource(R.string.player_auto_retry),
                     detail = stringResource(R.string.player_auto_retry_detail),
@@ -357,12 +425,12 @@ fun PlaybackSettingsScreen(
                 }
                 PickerRow(
                     label = "Default volume",
-                    options = PlayerVolumeSettings.pickerSteps(appContext).map { pct ->
+                    options = volumeRules.volumeSteps(PlayerVolumeSettings.pickerSteps(appContext)).map { pct ->
                         pct.toString() to if (pct == 100) "Max" else "$pct%"
                     },
                     selectedId = defaultVolume.roundToInt().toString(),
                     onSelect = {
-                        val pct = it.toIntOrNull() ?: return@PickerRow
+                        val pct = it.toIntOrNull()?.takeIf { pct -> pct in 0..volumeRules.ceiling } ?: return@PickerRow
                         defaultVolume = pct.toDouble()
                         PlayerVolumeSettings.setVolume(appContext, pct.toDouble())
                     },
@@ -411,6 +479,9 @@ fun PlaybackSettingsScreen(
                 }
             }
 
+            com.vortx.android.player.EpisodeEndSettings(captions.viewer)
+            com.vortx.android.player.PostPlaySetting()
+
             SettingsSection(
                 title = "Still watching",
                 footer = "Pauses and asks if you are still watching after a long idle stretch or many " +
@@ -452,18 +523,19 @@ fun PlaybackSettingsScreen(
                         communityPool = MoatConsent.contributeAndConsume(appContext)
                     },
                 )
-                ToggleRow(
-                    label = "Community scrub previews",
-                    detail = stringResource(R.string.community_scrub_preview_sharing),
-                    checked = communityScrub,
-                    onCheckedChange = {
-                        communityScrub = it
-                        CommunityTrickplay.setEnabled(appContext, it)
-                    },
-                )
                 if (previewSharing != null) {
                     ToggleRow(
-                        label = "Contribute scrub previews",
+                        label = stringResource(R.string.picture_preview_density),
+                        detail = stringResource(R.string.community_scrub_preview_sharing),
+                        checked = seekPreviews?.density?.let { it != PreviewDensity.OFF } == true,
+                        onCheckedChange = { show ->
+                            val density = if (show) PreviewDensity.STANDARD else PreviewDensity.OFF
+                            previewSharing.setPreviews(previewSharing.previews().copy(density = density))
+                            seekPreviews = previewSharing.previews()
+                        },
+                    )
+                    ToggleRow(
+                        label = stringResource(R.string.picture_preview_contribute),
                         detail = stringResource(R.string.community_scrub_preview_contribution),
                         checked = sharePreviews,
                         onCheckedChange = {
@@ -543,6 +615,12 @@ fun PlaybackSettingsScreen(
                 )
             }
 
+            if (trackStore.canEditPriorities) key(trackStore) {
+                RegionalTrackSettings(trackPrefs.regional, matchAudioSub) {
+                    updateTracks(trackPrefs.copy(regional = it), localOnly = true)
+                }
+            }
+
             if (trackStore.canEditPriorities) SettingsSection(
                 title = stringResource(R.string.track_priority_title),
                 footer = stringResource(R.string.track_priority_detail),
@@ -560,10 +638,15 @@ fun PlaybackSettingsScreen(
                     detail = stringResource(R.string.track_default_audio_detail),
                     checked = trackPrefs.preferDefaultAudio,
                     onCheckedChange = { updateTracks(trackPrefs.copy(preferDefaultAudio = it)) })
-                ToggleRow(label = stringResource(R.string.track_prefer_sdh),
-                    detail = stringResource(R.string.track_prefer_sdh_detail),
-                    checked = trackPrefs.preferSdh,
-                    onCheckedChange = { updateTracks(trackPrefs.copy(preferSdh = it)) })
+                fun setSdh(prefer: Boolean, avoid: Boolean) {
+                    updateTracks(trackPrefs.copy(preferSdh = prefer, regional = trackPrefs.regional.copy(avoidSdh = avoid)), localOnly = true)
+                }
+                OptionRow(stringResource(R.string.track_region_sdh_auto), stringResource(R.string.track_region_sdh_auto_detail),
+                    !trackPrefs.preferSdh && !trackPrefs.regional.avoidSdh) { setSdh(false, false) }
+                OptionRow(stringResource(R.string.track_prefer_sdh), stringResource(R.string.track_prefer_sdh_detail),
+                    trackPrefs.preferSdh) { setSdh(true, false) }
+                OptionRow(stringResource(R.string.track_region_sdh_avoid), stringResource(R.string.track_region_sdh_avoid_detail),
+                    trackPrefs.regional.avoidSdh) { setSdh(false, true) }
             }
 
             SettingsSection(
@@ -662,7 +745,10 @@ fun PlaybackSettingsScreen(
                     "The countdown runs only during playback. Turning off automatic skipping keeps the manual Skip button.",
                     style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
                 )
+                IntroPromptSetting(trackStore, autoSkipDelaySeconds > 0 && autoSkipKinds.intro, tv)
             }
+
+            com.vortx.android.ui.episodes.EpisodeChoiceSettings(tv)
 
             SettingsSection(
                 title = "Library",
@@ -679,6 +765,8 @@ fun PlaybackSettingsScreen(
                     },
                 )
             }
+
+            if (trackStore.canEditPriorities) NetworkUseSettings(tv) { trackStore.canEditPriorities }
 
             SettingsSection(
                 title = "Trailers",
@@ -701,10 +789,31 @@ fun PlaybackSettingsScreen(
                 if (trackStore.canEditPriorities) {
                     ToggleRow(
                         label = "Autoplay with sound",
-                        detail = "Start trailer previews with sound when media volume is on.",
+                        detail = stringResource(R.string.preview_sound_detail),
                         checked = autoplay.sound,
                         onCheckedChange = { updateAutoplay(autoplay.copy(sound = it)) },
                     )
+                    BrowseChoice(
+                        tv, stringResource(R.string.preview_delay), autoplay.delay,
+                        PreviewDelay.entries.map { option ->
+                            option to if (option == PreviewDelay.AUTO) stringResource(R.string.preview_delay_auto)
+                            else stringResource(R.string.preview_delay_seconds, option.millis / 1_000)
+                        },
+                    ) { updateAutoplay(autoplay.copy(delay = it)) }
+                    BrowseChoice(
+                        tv, stringResource(R.string.preview_framing), autoplay.framing,
+                        listOf(PreviewFraming.FIT to stringResource(R.string.preview_fit),
+                            PreviewFraming.FILL to stringResource(R.string.preview_fill),
+                            PreviewFraming.ZOOM to stringResource(R.string.preview_zoom)),
+                    ) { updateAutoplay(autoplay.copy(framing = it)) }
+                    if (autoplay.framing != PreviewFraming.FIT) BrowseChoice(
+                        tv, stringResource(R.string.preview_focal), autoplay.focal,
+                        listOf(PreviewFocal.CENTER to stringResource(R.string.preview_center),
+                            PreviewFocal.TOP to stringResource(R.string.preview_top),
+                            PreviewFocal.BOTTOM to stringResource(R.string.preview_bottom),
+                            PreviewFocal.LEFT to stringResource(R.string.preview_left),
+                            PreviewFocal.RIGHT to stringResource(R.string.preview_right)),
+                    ) { updateAutoplay(autoplay.copy(focal = it)) }
                     PickerRow(
                         label = "Which trailer to autoplay",
                         options = TrailerAutoplayOrder.entries.map { it.storageValue to it.label },

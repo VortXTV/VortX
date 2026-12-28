@@ -12,6 +12,51 @@ episode_test_dir=$(mktemp -d app/build/episode-source-isolation.XXXXXX)
           /^struct SourceOrigin: Equatable, Sendable {$/,/^}$/p' app/SourcesShared/CoreModels.swift
 } > "$episode_test_dir/SourceOrigin.swift"
 xcrun swiftc --version
+sed -n '/^struct MetaPreview:/,/^}$/p' app/SourcesShared/Addon.swift > "$episode_test_dir/MetaPreview.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+  "$episode_test_dir/MetaPreview.swift" app/SourcesShared/ArtworkFallbackPolicy.swift \
+  app/SourcesShared/EpisodeNavigator.swift app/SourcesShared/PlayerBrowsePolicy.swift app/Tests/PlayerBrowsePolicyTests.swift \
+  -o "$episode_test_dir/player-browser"
+"$episode_test_dir/player-browser"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+  "$episode_test_dir/MetaPreview.swift" app/SourcesShared/ArtworkFallbackPolicy.swift \
+  app/SourcesShared/EpisodeNavigator.swift app/SourcesShared/PlayerBrowsePolicy.swift \
+  app/Tests/EpisodeNavigatorTests.swift -o "$episode_test_dir/episode-navigator"
+"$episode_test_dir/episode-navigator"
+{
+  echo 'import Foundation'
+  echo 'enum CoreMetaItem { enum Credit {'
+  sed -n '/^        static func text(_ raw: String?)/,/^        }$/p' app/SourcesShared/CoreModels.swift
+  echo '} }'
+  sed -n '/^struct CoreLink:/,/^}$/p; /^struct CoreVideo:/,/^}$/p; /^extension ISO8601DateFormatter {/,/^}$/p' app/SourcesShared/CoreModels.swift
+  sed -n '/^struct EpisodeScores:/,/^}$/p' app/SourcesShared/VortXRatings.swift | sed '/^    var ratings: MDBListRatings {/,/^    }/d'
+} > "$episode_test_dir/EpisodeDetailModels.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+  "$episode_test_dir/EpisodeDetailModels.swift" app/SourcesShared/EpisodeNavigator.swift \
+  app/SourcesShared/EpisodeDetailPage.swift app/Tests/EpisodeDetailPageTests.swift -o "$episode_test_dir/episode-page"
+"$episode_test_dir/episode-page"
+# Read-only saved movie list. Compile the genuine register and authority models against the
+# existing synthetic CoreBridge up to the read/seed boundary, with no write or export APIs.
+{
+  echo 'import Foundation'
+  sed -n '/^indirect enum VortxJSON:/,/^}$/p' app/SourcesShared/VortxResourceBridge.swift
+  sed -n '/^enum VortxNativeError:/,/^}$/p' app/SourcesShared/VortxNativeRuntime.swift
+  sed -n '/^struct NativePlaylistReceiptOwner:/,/^}$/p' app/SourcesShared/NativePlaylistCloudReceiptLedger.swift
+  echo 'enum VortxNativeHostPreferences {'
+  sed -n '/^    static let maxClock:/p; /^    static func validActor(/p' app/SourcesShared/VortxNativeHostPreferences.swift
+  echo '}'
+  sed '/^    func prepareNativePlaylistExportBudget(/,$d' app/Tests/SavedPlaylistStoreHostCollaborators.swift
+  echo '    var nativePlaylistChangeRevision: UInt64 = 0'
+  echo '}'
+} > "$episode_test_dir/PlayerSavedOrderHost.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+  "$episode_test_dir/MetaPreview.swift" "$episode_test_dir/PlayerSavedOrderHost.swift" \
+  app/SourcesShared/ArtworkFallbackPolicy.swift app/SourcesShared/EpisodeNavigator.swift app/SourcesShared/PlayerBrowsePolicy.swift \
+  app/SourcesShared/PlaybackTitleQueuePolicy.swift \
+  app/SourcesShared/VortxNativeHostFieldMutation.swift app/SourcesShared/VortxNativePlaylist.swift \
+  app/SourcesShared/PlayerSavedOrder.swift app/Tests/PlayerSavedOrderTests.swift \
+  -o "$episode_test_dir/player-saved-order"
+"$episode_test_dir/player-saved-order"
 xcodebuild -version
 sw_vers -productVersion
 uname -m

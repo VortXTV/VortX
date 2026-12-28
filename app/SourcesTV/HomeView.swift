@@ -1,5 +1,6 @@
 import Combine
 import SwiftUI
+import UIKit
 
 /// Native tvOS Home, driven by the **stremio-core** engine (via `CoreBridge`): a "Continue Watching"
 /// rail plus every catalog of every installed addon, on the StremioX design system (Theme.swift).
@@ -21,6 +22,14 @@ struct HomeView: View {
     private var focusModel: FocusedItemModel { focusModels.focus }
     private var heroTrailer: HomeHeroTrailerModel { focusModels.trailer }
     @ObservedObject private var homeTaste = HomeTaste.shared
+    @ObservedObject private var feedback = RecommendationFeedback.shared
+    @State private var recommendationNotice: RecommendationNotice?
+    private var recommendationActions: RecommendationActions? {
+        RecommendationActions(feedback.viewer, notice: $recommendationNotice)
+    }
+    private var visibleInterests: [ForYouRowsModel.Row] {
+        feedback.visibleInterests(forYouRows, store: forYou)
+    }
     @StateObject private var topPicks = TopPicksModel()   // local recommendations from this profile's history
     @StateObject private var becauseYouWatched = BecauseYouWatchedModel()   // "Because you watched <title>" rail, seeded from recent watches
     @StateObject private var traktRails = TraktRailsModel()   // Trakt watchlist as a client-side rail (dormant with empty creds)
@@ -34,6 +43,23 @@ struct HomeView: View {
     @State private var interestsOffered: Set<UUID> = []
     @ObservedObject private var collectionsHub = CollectionsHubModel.shared   // Collections hub (shared singleton): Discover cards + Streaming-service tiles + Genre tiles
     @ObservedObject private var imported = ImportedCatalogs.shared   // user-imported list catalogs, rendered as Home rows
+    @ObservedObject private var homeLayout = HomeCatalogueStore.shared
+    @State private var homeWatchSnapshot: HomeWatchSnapshot?
+    private var catalogueVisibility: HomeCatalogueVisibility {
+        .init(revision: homeLayout.revision, owner: homeLayout.owner?.id, expanded: homeLayout.window.expanded,
+              railHidden: railPrefs.isHidden(.addonCatalogs), hidden: catalogPrefs.hidden)
+    }
+    private var cataloguePresentation: HomeCataloguePresentation {
+        .init(board: core.boardRows, layout: homeLayout.layout, hidden: catalogPrefs.hidden,
+              demand: core.homeCatalogueDemand)
+    }
+    private var visibleHomeRows: [CoreBoardRow] {
+        // Stations use the filtered Live shelf. Bare catalogue IDs are never
+        // hero, recommendation, warm-up or keyboard candidates.
+        guard !profiles.needsPicker, !railPrefs.isHidden(.addonCatalogs) else { return [] }
+        return cataloguePresentation.visibleRows(expanded: homeLayout.window.expanded)
+            .filter { !LiveGuideChannel.isLinearType($0.type) }
+    }
     @ObservedObject private var railPrefs = HomeRailPreferences.shared   // user's Home row order + hidden set (Continue Watching stays pinned first)
     private var showCollectionsHub: Bool { catalogPrefs.showCollectionsHome }
     @AppStorage(ContinueWatchingPreferences.sourceKey) private var continueWatchingSource = "local"
@@ -41,6 +67,10 @@ struct HomeView: View {
     @State private var traktContinueWatchingRevision = 0
     @State private var traktNextEpisodeTarget: TraktNextEpisodeHomeRoute?
     @State private var homeSurpriseRoute: HomeSurpriseRoute?
+    @State private var liveStation: LiveStationChoice?
+    @State private var continueWatchingRequestID: UUID?
+    @State private var resumeHoardTask: Task<Void, Never>?
+    @Environment(\.browseRendering) private var rendering
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared   // #105: rails vs poster-wall Home layout
     @ReducedMotion private var reduceMotion
@@ -118,6 +148,7 @@ struct HomeView: View {
     /// as its own expression.
     private var homeShell: some View {
         let renderedContinueWatching = continueWatchingSnapshot
+        let watchHistory = homeWatchSnapshot?.presentation(for: renderedContinueWatching) ?? .init()
         let shelfContinueWatching = TopShelfSnapshotWriter.publicationSnapshot(
             core: core, profiles: profiles, renderedHome: renderedContinueWatching
         )
@@ -174,6 +205,9 @@ struct HomeView: View {
                             // HomeRailPreferences), so "Customize Home" never moves or hides it.
                             CoreContinueWatchingRow(
                                 items: renderedContinueWatching.selection.items,
+                                split: homeLayout.layout.watching.split,
+                                continueWatchingRequestID: $continueWatchingRequestID,
+                                resumeHoardTask: $resumeHoardTask,
                                 // Private remote rows never seed generic hero enrichment, trailer, or
                                 // artwork caches. The rail remains actionable and visibly sourced.
                                 focusModel: renderedContinueWatching.selection.source.isPrivate ? nil : focusModel,
@@ -193,9 +227,10 @@ struct HomeView: View {
                                             DownloadedContinueWatchingTarget(item: $0) == target
                                         }
                                 },
-                                isActive: isActive,
+                                isActive: engineOpen && scenePhase == .active && interestsPresentation == nil,
                                 displayProgress: renderedContinueWatching.selection.displayProgress,
-                                captions: renderedContinueWatching.selection.captions
+                                captions: renderedContinueWatching.selection.captions,
+                                calendar: releaseCalendar
                             )
                         }
                         if let status = renderedContinueWatching.selection.status {
@@ -206,24 +241,37 @@ struct HomeView: View {
                             guard TraktNextEpisodeHomeRow.permitsOpening(offer) else { return }
                             traktNextEpisodeTarget = TraktNextEpisodeHomeRoute(offer: offer)
                         }
+                        LiveStationShelf(source: .home, active: isActive) { liveStation = $0 }
+                        if let snapshot = homeWatchSnapshot, !watchHistory.recent.isEmpty {
+                            recentlyWatchedRail(watchHistory.recent, snapshot: snapshot)
+                        }
                         // Every other Home section renders in the user's arranged order, minus the hidden ones
                         // (HomeRailPreferences). Default order + nothing hidden == today's Home exactly, so this
                         // is a no-op until the user customizes via the "Customize Home" manage screen.
                         ForEach(railPrefs.arrange(HomeRail.tvDefaultOrder)) { section in
                             if !railPrefs.isHidden(section) {
-                                homeSection(section)
+                                homeSection(section, watchHistory: watchHistory)
                             }
                         }
-                        if renderedContinueWatching.selection.items.isEmpty && renderedNextEpisodes.isEmpty && core.boardRows.isEmpty {
+                        if renderedContinueWatching.selection.items.isEmpty && renderedNextEpisodes.isEmpty && watchHistory.recent.isEmpty && core.boardRows.isEmpty && core.homeCatalogueDemand == nil {
                             if account.isSignedIn || vortxSync.isSignedIn { LoadingRail() } else { CoreEmptyState.signedOut }
                         }
                     }
                     .padding(.top, Theme.Space.sm)
                     .padding(.bottom, Theme.Space.xl)
                 }
+                .environment(\.sourceFocusVisible, engineOpen && scenePhase == .active && interestsPresentation == nil)
+                .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { note in
+                    guard engineOpen, scenePhase == .active,
+                          let update = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext,
+                          update.focusHeading.isEmpty == false else { return }
+                    SourceFocus.shared.directionMoved()
+                }
                 .heroBottomStrip(height: stripHeight)
+                .trailerChrome()
                 // Re-selecting the active Home tab scrolls the rail strip back to the top.
                 .scrollToTopOnBump(TabScrollKeys.home)
+                .homeWatchReading(engineOpen ? homeLayout.watchRequest : nil, into: $homeWatchSnapshot)
                 .task(id: isActive && scenePhase == .active && continueWatchingSource == "trakt") {
                     guard isActive, scenePhase == .active, continueWatchingSource == "trakt" else { return }
                     HomeContinueWatchingSelection.refreshVisibleTraktNextEpisodes(core: core, profiles: profiles)
@@ -238,11 +286,16 @@ struct HomeView: View {
             }
             .overlay(alignment: .topLeading) {
                 header
+                    .trailerChrome()
                     .padding(.top, 44)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .ignoresSafeArea()   // absolute top-left, clear of the hero title below
             }
+            .trailerExpandControl()
+            .trailerIdleScope()
+            .environment(\.homeTrailerFocus, focusModels.liveFocus)
             .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(TVTabStackAnchor(tab: 0))
             .navigationDestination(for: XperienceHomeRoute.self) { _ in
                 XperienceCollectionsBrowserView()
             }
@@ -260,6 +313,10 @@ struct HomeView: View {
                 if let route = homeSurpriseRoute, !route.access.isNavigationCurrent(profiles: profiles, core: core) { homeSurpriseRoute = nil }
             }
             .onReceive(account.$credentialBoundaryGeneration) { _ in homeSurpriseRoute = nil }
+            .liveTVProfileBinding()
+            .navigationDestination(item: $liveStation) { choice in
+                LiveChannelPage(choice: choice, title: choice.channel.guideName)
+            }
             .navigationDestination(item: $homeSurpriseRoute) { route in
                 HomeSurpriseDestination(route: route)
             }
@@ -273,16 +330,13 @@ struct HomeView: View {
         }
     }
 
-    // The `.onAppear` plus nine `.onChange` handlers used to hang off `body` as one chain, which
-    // overran the SwiftUI type checker's budget. They are applied in two passes across `some View`
-    // boundaries below so each group type-checks as its own expression; triggers and closures are
-    // unchanged, and the pass order preserves the original modifier order.
-
-    /// First pass: initial seed on appear, plus the row / Continue Watching / profile re-seed triggers.
+    // Keep each group of Home modifiers in its own SwiftUI expression. A single
+    // chain exceeds the tvOS type checker's budget once layout changes are observed.
+    /// Seed on appear and respond to catalogue and layout changes.
     private var homeSeedHandlers: some View {
         homeShell
         .onAppear {
-            configureMetaSources()
+            core.refreshHomeCatalogueDemand()
             if isActive, scenePhase == .active { HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles) }
             seed()
             refreshTopPicks()
@@ -296,13 +350,22 @@ struct HomeView: View {
             if phase == .active, isActive { HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles) }
         }
         .onChange(of: showCollectionsHub) { _, show in if show { collectionsHub.load() } }   // no clear() on toggle-off: render is gated on showCollectionsHub, and clear() blanked the shared hub for Discover too
-        .onChange(of: core.boardRows.first(where: { !$0.items.isEmpty })?.id) { seed() }
+        .onChange(of: visibleHomeRows.first(where: { !$0.items.isEmpty })?.id) { seed() }
+        .onChange(of: catalogueVisibility) {
+            core.refreshHomeCatalogueDemand()
+            focusModel.resetFocus()
+            if isActive { seedHeroIfEmpty() }
+        }
         // Built-in titles may arrive after an add-on has claimed the first
         // row. Coalesce board work separately from hero selection.
         .onReceive(core.$boardRows.dropFirst()) { _ in
             guard isActive else { return }
             TopShelfSnapshotWriter.publishAfterForYouSettles()
         }
+    }
+
+    private var homeHistoryHandlers: some View {
+        homeSeedHandlers
         .onChange(of: core.continueWatching.first?.id) { seed(); refreshTopPicks() }
         // The old `.onChange(of: core.revision)` hook observed every board/meta event. Observe the
         // durable history-receipt revision instead: Home first appearing after a board event reads the
@@ -360,7 +423,7 @@ struct HomeView: View {
 
     /// Second pass: the release-calendar / meta-source triggers and the focus-settled hero trailer.
     private var homeChangeHandlers: some View {
-        homeSeedHandlers
+        homeHistoryHandlers
         // A profile change or a same-size replacement can invalidate the entire release schedule.
         .onValueChange(of: ReleaseCalendarModel.scope(core, account, profiles)) { _ in refreshReleaseCalendar() }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshReleaseCalendar() }
@@ -380,7 +443,7 @@ struct HomeView: View {
         // non-secret account-boundary generation is published by StremioAccount and is the refresh edge
         // for that replacement; CoreBridge rotates its settled binding before a history receipt is accepted.
         .onReceive(account.$credentialBoundaryGeneration) { _ in refreshTopPicks() }
-        .onChange(of: core.addons.count) { configureMetaSources(); refreshReleaseCalendar() }
+        .onChange(of: core.addons.count) { refreshReleaseCalendar() }
         // Trakt disconnect: drop the watchlist rail immediately rather than waiting for the refresh window.
         .onReceive(NotificationCenter.default.publisher(for: TraktRailsModel.disconnectedNote)) { _ in traktRails.clear() }
         // SIMKL disconnect: same contract as Trakt above, drop the plan-to-watch rail now.
@@ -393,6 +456,7 @@ struct HomeView: View {
     /// picker is offered once per profile the first time its choices are known and still undecided.
     private var homeForYouHandlers: some View {
         homeChangeHandlers
+        .recommendationNotice($recommendationNotice)
         .onAppear { engineGate.setOpen(engineOpen, announce: false) }
         .onChange(of: engineOpen) { _, open in engineGate.setOpen(open, announce: true) }
         .onChange(of: forYou.interests) { refreshForYou() }
@@ -402,6 +466,7 @@ struct HomeView: View {
         .onChange(of: isActive) { offerInterestsIfNeeded() }
         .onChange(of: presenter.request == nil) { offerInterestsIfNeeded() }
         .onChange(of: profiles.needsPicker) { offerInterestsIfNeeded() }
+        .disablePosterTrailers(interestsPresentation != nil || continueWatchingRequestID != nil)
         .fullScreenCover(item: $interestsPresentation) { presentation in
             ForYouInterestsView(session: presentation.session, firstRun: presentation.firstRun) {
                 if interestsPresentation?.id == presentation.id { interestsPresentation = nil }
@@ -447,8 +512,8 @@ struct HomeView: View {
         guard !top.isEmpty || watched != nil else { return .init() }
         let interests = forYouEnabled && !railPrefs.isHidden(.forYou)
             ? forYouRows.currentInterestItems(profileID: profiles.activeID, interests: forYou.interests) : []
-        return homeTaste.visible(top: top, watched: watched, interests: interests,
-                                 order: railPrefs.arrange(HomeRail.tvDefaultOrder))
+        return feedback.visibleSuggestions(homeTaste.visible(top: top, watched: watched, interests: interests,
+                                 order: railPrefs.arrange(HomeRail.tvDefaultOrder)))
     }
 
     private func refreshTopPicks() {
@@ -530,16 +595,11 @@ struct HomeView: View {
         releaseCalendar.refreshUpcoming(core: core, account: account, profiles: profiles)
     }
 
-    /// The hero enrichment asks the user's own meta add-ons, so every id scheme resolves.
-    private func configureMetaSources() {
-        let metaUrls = core.addons.filter(\.providesMeta).map(\.transportUrl)
-        heroTrailer.configureMetaSources(transportUrls: metaUrls)
-    }
-
     private var canSeedHero: Bool { engineOpen && scenePhase == .active && !profiles.needsPicker }
 
     private var localHeroHistory: [CoreCWItem] {
-        core.usesNativeProfileState || profiles.activeUsesEngineHistory ? core.continueWatching : profiles.cwItems
+        let history = core.usesNativeProfileState || profiles.activeUsesEngineHistory ? core.continueWatching : profiles.cwItems
+        return history.filter { !LiveGuideChannel.isLinearType($0.type) }
     }
 
     /// The first item can predate its profile grant. Retry with the current viewer's data
@@ -547,12 +607,12 @@ struct HomeView: View {
     private func seedHeroIfEmpty() {
         guard canSeedHero else { return }
         focusModel.seedIfEmpty(localHeroHistory.first?.focusedHero
-                               ?? core.boardRows.first(where: { !$0.items.isEmpty })?.items.first?.focusedHero)
+                               ?? visibleHomeRows.first(where: { !$0.items.isEmpty })?.items.first?.focusedHero)
     }
 
     private func seed() {
         seedHeroIfEmpty()
-        focusModel.warm(localHeroHistory.map(\.focusedHero))
+        if !rendering.lightweight { focusModel.warm(localHeroHistory.map(\.focusedHero)) }
         // Mirror Continue Watching onto the tvOS Home screen's Top Shelf. Hooked HERE because `seed()`
         // is already the point every input the shelf cares about converges on: it runs on appear and on
         // each of the Continue Watching / overlay-profile-history / active-profile changes, so the shelf
@@ -595,8 +655,7 @@ struct HomeView: View {
     private func homeSurpriseCandidates() -> HomeSurprisePool {
         var pool = HomeSurprisePool()
         if !railPrefs.isHidden(.forYou), forYouEnabled {
-            pool.recommendations += forYouRows.currentInterestItems(profileID: profiles.activeID,
-                interests: forYou.interests).map(HomeSurpriseItem.init)
+            pool.recommendations += visibleInterests.flatMap(\.items).map(HomeSurpriseItem.init)
         }
         if profiles.active?.isKids != true, !railPrefs.isHidden(.topPicks) {
             pool.recommendations += homeSuggestions.top.map(HomeSurpriseItem.init)
@@ -605,9 +664,12 @@ struct HomeView: View {
             // Re-apply current visibility at action time: preference changes may precede the
             // coalesced board publication. allCatalogs retains disabled/tombstone admission.
             let allowed = Set(core.allCatalogs.map(\.key)).subtracting(CatalogPrefsStore.hidden())
-            pool.catalogs = core.boardRows.filter { allowed.contains($0.id) }
+            pool.catalogs = visibleHomeRows.filter { allowed.contains($0.id) }
                 .flatMap(\.items).map(HomeSurpriseItem.init)
         }
+        // The random choice is generated too. Leave the normal catalog rows untouched.
+        guard let mask = feedback.mask else { return HomeSurprisePool() }
+        pool.catalogs.removeAll { !mask.allows(type: $0.type, id: $0.id) }
         return pool
     }
 
@@ -616,15 +678,16 @@ struct HomeView: View {
     /// separately (above), so it has no case here. Every internal gate (empty checks, `showCollectionsHub`,
     /// pagination) still applies, so a not-hidden section in default order is byte-identical to today.
     @ViewBuilder
-    private func homeSection(_ section: HomeRail) -> some View {
+    private func homeSection(_ section: HomeRail, watchHistory: HomeWatchHistory) -> some View {
         switch section {
         case .forYou:
             // Rows built from the profile's stated interests, each labelled with its reason. Never on a
             // kids profile, and never before this profile's saved choices are known on this device.
             if forYouEnabled {
-                ForYouHomeSectionTV(rows: forYouRows.interestRows, showInvite: forYou.interests?.isEmpty ?? true,
-                                    focusModel: focusModel,
+                ForYouHomeSectionTV(rows: watchHistory.interestRows(visibleInterests), showInvite: forYou.interests?.isEmpty ?? true,
+                                    focusModel: focusModel, watchHistory: watchHistory,
                                     onTune: { tuneInterests() })
+                    .environment(\.recommendationActions, recommendationActions)
             }
         case .smartCollections:
             if forYouEnabled {
@@ -639,14 +702,19 @@ struct HomeView: View {
             }
         case .topPicks:
             // Local recommendations seeded from this profile's recent watch history (#0.3.9).
-            let picks = homeSuggestions.top
+            let picks = watchHistory.visible(homeSuggestions.top)
             if !picks.isEmpty {
-                TopPicksRow(items: picks, focusModel: focusModel)
+                TopPicksRow(items: picks, focusModel: focusModel, watchHistory: watchHistory)
+                    .environment(\.recommendationActions, recommendationActions)
             }
         case .becauseYouWatched:
             // "Because you watched <title>": recommendations named after the most recent seed.
             if let rail = homeSuggestions.watched {
-                StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel)
+                let items = watchHistory.visible(rail.items)
+                if !items.isEmpty {
+                    StreamingRow(title: rail.title, items: items, focusModel: focusModel, watchHistory: watchHistory)
+                        .environment(\.recommendationActions, recommendationActions)
+                }
             }
         case .traktWatchlist:
             // Trakt watchlist as a client-side rail. Zero engine writes; dormant with empty creds.
@@ -666,17 +734,21 @@ struct HomeView: View {
             }
         case .mediaServers:
             // "Recently added on <server>": client-side rails from the user's own Plex/Jellyfin/Emby servers.
+            ServerLibraryLinks()
+                .padding(.horizontal, Theme.Space.screenInset)
             ForEach(mediaServerRails.notices) { notice in
                 Text("\(notice.name) · \(notice.state.message)").font(Theme.Typography.label)
             }
             ForEach(mediaServerRails.rails) { rail in
                 StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel, serverRowID: rail.id)
+                    .environment(\.sourceFocusVisible, false)
             }
         case .importedLists:
             // Imported lists (Integrations -> Import a list): each imported public list paints as its own row.
             ForEach(imported.catalogs) { catalog in
-                if !catalog.isEmpty {
-                    StreamingRow(title: catalog.title, items: catalog.previews, focusModel: focusModel)
+                let items = watchHistory.visible(catalog.previews)
+                if !items.isEmpty {
+                    StreamingRow(title: catalog.title, items: items, focusModel: focusModel, watchHistory: watchHistory)
                 }
             }
         case .upcomingEpisodes:
@@ -690,15 +762,46 @@ struct HomeView: View {
                 upcomingMoviesSection
             }
         case .addonCatalogs:
-            // Each add-on catalog as a rail (or poster-wall). Per-catalog order/hiding is owned by
-            // CatalogPreferences; this section moves the whole block. Vertical pagination stays attached.
-            ForEach(core.boardRows) { row in
-                boardSection(row)
+            HomeCatalogueRows(presentation: cataloguePresentation, isActive: isActive, watchHistory: watchHistory,
+                              watchRequest: homeWatchSnapshot?.request, onRelease: { route in
+                continueWatchingRequestID = nil
+                resumeHoardTask?.cancel()
+                resumeHoardTask = nil
+                homeSurpriseRoute = route
+            }) { row, projected, needsPage in
+                boardSection(row, projected: projected, needsPage: needsPage, watchHistory: watchHistory)
             }
+            .environment(\.homeGenreHistory, watchHistory)
         case .editorialCollections:
             // No editorial rails on tvOS (iOS-only); never in tvDefaultOrder, so this never renders.
             EmptyView()
         }
+    }
+
+    private func recentlyWatchedRail(_ entries: [HomeWatchHistory.Recent], snapshot: HomeWatchSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.md) {
+            RailHeader(title: String(localized: "Recently Watched"))
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
+                    ForEach(entries, id: \.homeFocusID) { item in
+                        PosterCard(title: item.name, poster: nil, type: item.type, id: item.id,
+                                   privateArtwork: true, serverTitleOnly: true,
+                                   onDetails: {
+                                       guard let route = snapshot.detail(for: item) else { return }
+                                       continueWatchingRequestID = nil
+                                       resumeHoardTask?.cancel()
+                                       resumeHoardTask = nil
+                                       homeSurpriseRoute = route
+                                   })
+                            .accessibilityLabel(Text(verbatim: item.name.addonDisplayText))
+                            .accessibilityHint("Opens details")
+                    }
+                }
+                .padding(.horizontal, Theme.Space.screenEdge)
+                .padding(.vertical, Theme.Space.lg)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// "Upcoming Movies" rail (extracted from the body so the section switch stays small).
@@ -731,21 +834,39 @@ struct HomeView: View {
     /// the LAST populated section. Unchanged from the previous inline `ForEach(core.boardRows)` body; see the
     /// long note there (kept below) for why the `.onAppear` sits at the section level for both layouts.
     @ViewBuilder
-    private func boardSection(_ row: CoreBoardRow) -> some View {
+    private func boardSection(_ row: CoreBoardRow, projected: [CoreMeta]?, needsPage: Bool,
+                              watchHistory: HomeWatchHistory) -> some View {
+        let history = LiveTypes.contains(row.type) ? HomeWatchHistory() : watchHistory
+        let cards = projected ?? history.visible(row.items)
         Group {
-            if catalogPrefs.homeLayout == .wall {
-                CoreCatalogWallSection(row: row, focusModel: focusModel)
-            } else {
-                CoreCatalogRowView(row: row, focusModel: focusModel)
+            if !cards.isEmpty || row.pageFailed {
+                if LiveGuideChannel.isLinearType(row.type) {
+                    LiveStationShelf(source: .provider(row.id), active: isActive,
+                                     loadMore: { core.loadBoardRowNextPage(row) }) { liveStation = $0 }
+                    if row.pageFailed {
+                        Button { core.loadBoardRowNextPage(row, retry: true) } label: {
+                            Label("Retry", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: false))
+                    }
+                } else if catalogPrefs.homeLayout == .wall {
+                    CoreCatalogWallSection(row: row, focusModel: focusModel, cards: cards, watchHistory: history)
+                } else {
+                    CoreCatalogRowView(row: row, focusModel: focusModel, cards: cards, watchHistory: history)
+                }
             }
         }
         // Vertical board widening (mirrors iOS Home): when the LAST populated board section appears, load the
         // next window of Home catalogs. At the SECTION level so it fires in BOTH the rail and wall layouts;
         // repeats are gated inside CoreBridge.loadBoardNextPage (boardHasNextPage + boardPageInFlight).
         .onAppear {
-            if row.id == core.boardRows.last?.id {
+            if !cards.isEmpty || row.pageFailed, !cataloguePresentation.customised, row.id == core.boardRows.last?.id {
                 core.loadBoardNextPage()
             }
+        }
+        if needsPage || history.needsPageControl(row.items) {
+            HomeWatchPageControl(row: row, lastBoardRow: cards.isEmpty && !row.pageFailed
+                && !cataloguePresentation.customised && row.id == core.boardRows.last?.id, owner: homeLayout.owner)
         }
     }
 
@@ -782,7 +903,6 @@ private struct TVHomeActions: View {
 
     var body: some View {
         HStack(spacing: Theme.Space.md) {
-            HomeSurpriseButton(isActive: isActive, candidates: candidates, onOpen: onOpen)
             if isActive, lobby.eligible, let activation {
                 Button { activation.wrappedValue = UUID() } label: {
                     Label("Watch Party", systemImage: "person.2.fill")
@@ -791,6 +911,8 @@ private struct TVHomeActions: View {
                 .fixedSize()
                 .accessibilityHint("Start or join a party, or return to your room")
             }
+            HomeCatalogueEditorLink()
+            HomeSurpriseButton(isActive: isActive, candidates: candidates, onOpen: onOpen)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, Theme.Space.screenEdge)
@@ -848,11 +970,13 @@ private struct TopShelfHandoff: ViewModifier {
 @MainActor final class HomeFocusModels: ObservableObject {
     let focus = FocusedItemModel()
     let trailer = HomeHeroTrailerModel()
+    let liveFocus = TrailerFocus()
 
     init() {
-        // Drive the focus-settled hero trailer (#44): every hero change re-arms the 3s debounce and tears
+        // Drive the focus-settled hero trailer (#44): every hero change re-arms the focus debounce and tears
         // down the current trailer, so scrolling catalog-to-catalog never loads a clip.
         focus.onHeroIDChange = { [weak trailer] hero in trailer?.focusChanged(to: hero) }
+        liveFocus.onChange = { [weak trailer] title in trailer?.updateFocus(title) }
     }
 }
 
@@ -861,6 +985,8 @@ private struct TopShelfHandoff: ViewModifier {
 private struct HomeHeroTrailerLayer: View {
     @Environment(\.ambientShowing) private var ambientShowing
     @ObservedObject var model: HomeHeroTrailerModel
+    @ObservedObject private var stationPrivacy = LiveStationPrivacy.shared
+    @AppStorage(BrowseRendering.delayKey) private var delay = "auto"
     @EnvironmentObject private var presenter: PlayerPresenter
     let enabled: Bool
 
@@ -870,17 +996,21 @@ private struct HomeHeroTrailerLayer: View {
 
     var body: some View {
         ZStack {
-            if let presentation, let hero = model.settledHero(for: presentation) {
+            if let presentation, let hero = model.settledHero(for: presentation), model.sourceStillCurrent() {
                 TrailerAutoplayView(metaID: hero.id, type: hero.type, fetchDefault: {
                     await model.fetchTrailer(for: hero, generation: presentation)
+                }, stillFocused: {
+                    model.settledHero(for: presentation) == hero && model.sourceStillCurrent()
                 })
                 .id(presentation)
                 .ignoresSafeArea()
             }
         }
         .onChange(of: presentation, initial: true) { _, generation in
+            model.updateTiming(TrailerTiming(delay))
             model.updatePresentation(presenter, generation: generation)
         }
+        .onChange(of: delay) { _, choice in model.updateTiming(TrailerTiming(choice)) }
         .onDisappear { model.updatePresentation(presenter, generation: nil) }
     }
 }
@@ -889,24 +1019,39 @@ private struct HomeHeroTrailerLayer: View {
     /// The settled item owns the entire preview, including the metadata lookup.
     @Published private var settled: FocusedHero?
 
-    /// Seconds focus must rest on one item before its trailer loads, so flicking past catalogs never loads.
-    private static let settleDelay: Duration = .seconds(3)
+    private var liveFocus: TrailerFocus.Title?
+    private var timing = TrailerTiming("auto")
+    private let clock: any Clock<Duration>
+
+    init(clock: any Clock<Duration> = ContinuousClock()) {
+        self.clock = clock
+    }
+
+    func updateTiming(_ choice: TrailerTiming) {
+        guard timing != choice else { return }
+        timing = choice
+        restartPreview()
+    }
+
+    func updateFocus(_ title: TrailerFocus.Title?) {
+        guard liveFocus != title else { return }
+        liveFocus = title
+        restartPreview()
+    }
 
     private var pending: Task<Void, Never>?
     private var focusedHero: FocusedHero?
     private weak var presenter: PlayerPresenter?
     private var presentationGeneration: UUID?
-    /// Base URLs of the user's meta-serving add-ons (set by HomeView via `configureMetaSources`), walked to
-    /// resolve the focused item's meta the same way `FocusedItemModel` enriches the backdrop.
-    private var metaSourceBases: [String] = []
+    private var resolvedSources: (title: PosterTrailer, endpoints: [URL], revision: UUID)?
 
-    func configureMetaSources(transportUrls: [String]) {
-        metaSourceBases = transportUrls.map { url in
-            url.hasSuffix("manifest.json") ? String(url.dropLast("manifest.json".count)) : url
-        }
+    func sourceStillCurrent() -> Bool {
+        guard let resolvedSources else { return true }
+        return resolvedSources.revision == LiveStationPrivacy.shared.revision &&
+            PosterTrailerSession.sources(resolvedSources.title) == resolvedSources.endpoints
     }
 
-    /// Focus settled on (or moved to) an item. Tear down any current trailer immediately, then arm the 3s
+    /// Focus settled on (or moved to) an item. Tear down any current trailer immediately, then arm the
     /// settle timer; if focus moves again before it fires the timer is cancelled, so no request is made.
     /// `hero == nil` (focus left the rails) just tears down.
     func focusChanged(to hero: FocusedHero?) {
@@ -929,92 +1074,55 @@ private struct HomeHeroTrailerLayer: View {
     }
 
     private func restartPreview() {
+        resolvedSources = nil
         pending?.cancel()
         pending = nil
         if settled != nil { settled = nil }
         guard let hero = focusedHero, let generation = presentationGeneration,
               mayResolve(hero, generation: generation) else { return }
-        pending = Task { [weak self] in
-            try? await Task.sleep(for: Self.settleDelay)
+        let delay = timing.beforeRequest(homeTV: true)
+        pending = Task { [weak self, clock] in
+            do { try await clock.sleep(for: delay) } catch { return }
             guard let self, self.mayResolve(hero, generation: generation) else { return }
             self.settled = hero
         }
     }
 
     private func mayResolve(_ hero: FocusedHero, generation: UUID) -> Bool {
-        !Task.isCancelled && focusedHero?.id == hero.id && focusedHero?.type == hero.type &&
+        !Task.isCancelled && liveFocus == .init(id: hero.id, type: hero.type) &&
+            focusedHero?.id == hero.id && focusedHero?.type == hero.type &&
             presentationGeneration == generation &&
             presenter?.request == nil && presenter?.requestGeneration == generation
     }
 
-    /// Walk Cinemeta (for tt ids) + every installed meta add-on for this item's meta, building a
-    /// `TrailerRequest` from the first response that carries a trailer. Mirrors `FocusedItemModel`'s
-    /// enrichment fetch (short timeout, cache-first), so it is cheap and never blocks.
+    /// Use the same live registry and title admission as the explicit poster action. An IMDb id
+    /// alone grants no provider access. Preserve the Home cache policy and stop at the first match.
     func fetchTrailer(for hero: FocusedHero, generation: UUID) async -> TrailerRequest? {
-        var bases = metaSourceBases
-        if hero.id.hasPrefix("tt") { bases.insert("https://v3-cinemeta.strem.io/", at: 0) }
-        let candidates = bases.compactMap { URL(string: "\($0)meta/\(hero.type)/\(hero.id).json") }
-        let imdbID = hero.id.hasPrefix("tt") ? hero.id : nil
-        for url in candidates {
-            guard mayResolve(hero, generation: generation) else { return nil }
+        struct Response: Decodable { let meta: CoreMetaItem? }
+        guard let title = PosterTrailer(type: hero.type, id: hero.id, title: hero.title) else { return nil }
+        let owner = PlaybackMutationTarget.capture(core: .shared)
+        let sources = PosterTrailerSession.sources(title)
+        let revision = LiveStationPrivacy.shared.revision
+        func current() -> Bool {
+            revision == LiveStationPrivacy.shared.revision && mayResolve(hero, generation: generation) && owner.stillOwnsCurrentContext(core: .shared)
+                && PosterTrailerSession.permitted(.shared) && PosterTrailerSession.sources(title) == sources
+        }
+        for url in sources {
+            guard current() else { return nil }
             var request = URLRequest(url: url)
             request.timeoutInterval = 6
             request.cachePolicy = .returnCacheDataElseLoad
             guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  mayResolve(hero, generation: generation),
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let decoded = try? JSONDecoder().decode(TrailerMetaResponse.self, from: data),
-                  let meta = decoded.meta else { continue }
-            if var trailer = meta.trailerRequest(title: hero.title) {
-                // Attach the hero's id / type / year for any downstream keying; the ambient in-hero clip now
-                // plays the meta's own YouTube trailer through the `/yt` native resolver (via `playableURL` ->
-                // `nativeFullTrailerURL`), the SAME path the full Trailer button uses. The retired R2 `/clip`
-                // pool no longer factors in, so a trailer with no direct stream and no YouTube id resolves to
-                // nil and the still backdrop stays (fail-soft).
-                trailer.imdbID = imdbID
-                trailer.mediaType = hero.type
-                trailer.year = meta.year
-                return trailer
-            }
+                  current(), response.url == url, (response as? HTTPURLResponse)?.statusCode == 200,
+                  let meta = (try? JSONDecoder().decode(Response.self, from: data))?.meta,
+                  meta.type == title.type, meta.id == title.id, !meta.indicatesLive,
+                  LiveStationPrivacy.permitsPreview(meta, endpoint: url),
+                  let trailer = TrailerRequest.from(meta: meta) else { continue }
+            resolvedSources = (title, sources, revision)
+            return trailer
         }
-        // No add-on-listed trailer (or no meta at all, e.g. a hub title Cinemeta doesn't know): with the R2
-        // `/clip` pool retired there is no id-only ambient source, so `playableURL` would resolve to nil and
-        // the hero keeps its still backdrop + Ken Burns. Return nil rather than a trailer-less request.
         return nil
     }
-}
-
-/// The add-on meta response, narrowed to the trailer fields (parity with `TrailerRequest.from(meta:)` over
-/// the same shape the engine decodes into `CoreMetaItem`).
-private struct TrailerMetaResponse: Decodable {
-    struct Link: Decodable { let name: String; let category: String; let url: String? }
-    struct Meta: Decodable {
-        let trailerStreams: [CoreStream.Trailer]?
-        let links: [Link]?
-        let releaseInfo: String?
-
-        /// 4-digit release year from releaseInfo ("2024", "2024-2025", "2024-"): the /clip resolver's
-        /// title+year disambiguator for heroes without an imdb id. Nil when not parseable.
-        var year: String? {
-            let yr = (releaseInfo?.prefix(4)).map(String.init)
-            return (yr?.count == 4 && yr?.allSatisfy(\.isNumber) == true) ? yr : nil
-        }
-
-        /// Build a `TrailerRequest`: prefer a direct (non-YouTube) trailer stream, else a YouTube id from
-        /// `trailerStreams` or a "Trailer" link. Nil when neither exists (so the still art stays).
-        func trailerRequest(title: String) -> TrailerRequest? {
-            let direct = (trailerStreams ?? [])
-                .compactMap { $0.ytId == nil ? $0.url : nil }
-                .compactMap { URL(string: $0) }
-                .first
-            let yt = (trailerStreams ?? []).compactMap(\.ytId).first { !$0.isEmpty }
-                ?? (links ?? []).first { $0.category.caseInsensitiveCompare("Trailer") == .orderedSame }?
-                    .url.flatMap(CoreMetaItem.youTubeID(from:))
-            guard direct != nil || yt != nil else { return nil }
-            return TrailerRequest(title: title, youTubeID: yt, directURL: direct)
-        }
-    }
-    let meta: Meta?
 }
 
 /// Eyebrow kicker + section title, the shared header for every rail.
@@ -1024,8 +1132,8 @@ struct RailHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let eyebrow { Text(eyebrow).eyebrowStyle() }
-            Text(title).sectionTitleStyle()
+            if let eyebrow { Text(verbatim: eyebrow.addonDisplayText).eyebrowStyle() }
+            Text(verbatim: title.addonDisplayText).sectionTitleStyle()
         }
         .padding(.horizontal, Theme.Space.screenEdge)
     }
@@ -1040,8 +1148,8 @@ struct GroupHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let eyebrow { Text(eyebrow).eyebrowStyle(Theme.Palette.accent) }
-            Text(title).screenTitleStyle()
+            if let eyebrow { Text(verbatim: eyebrow.addonDisplayText).eyebrowStyle(Theme.Palette.accent) }
+            Text(verbatim: title.addonDisplayText).screenTitleStyle()
             Rectangle()
                 .fill(Theme.Palette.accent)
                 .frame(width: 64, height: 4)
@@ -1085,6 +1193,9 @@ struct CWDetailTarget: Identifiable, Hashable {
 /// resume-progress stripe on each poster.
 struct CoreContinueWatchingRow: View {
     let items: [CoreCWItem]
+    let split: Bool
+    @Binding var continueWatchingRequestID: UUID?
+    @Binding var resumeHoardTask: Task<Void, Never>?
     var focusModel: FocusedItemModel? = nil
     var menu: PosterMenu = .continueWatching   // .none on overlay-profile rails (engine menu doesn't apply)
     var traktSessionID: TraktSessionID?
@@ -1093,6 +1204,9 @@ struct CoreContinueWatchingRow: View {
     var isActive: Bool = true
     var displayProgress: [String: Double] = [:]
     var captions: [String: String] = [:]
+    let calendar: ReleaseCalendarModel
+    @ObservedObject private var watchingLayout = HomeCatalogueStore.shared
+    @State private var manualSource: CWManualSourceRequest?
     @EnvironmentObject private var theme: ThemeManager   // observe so the rail's cards repaint on a theme change
     @EnvironmentObject private var presenter: PlayerPresenter
     @EnvironmentObject private var profiles: ProfileStore
@@ -1103,59 +1217,34 @@ struct CoreContinueWatchingRow: View {
     private var detailTargetBinding: Binding<CWDetailTarget?> {
         Binding(get: { detailTarget }, set: { detailTarget = $0 })
     }
-    @State private var continueWatchingRequestID: UUID?
     @State private var unavailableContinueWatching: String?
-    @State private var resumeHoardTask: Task<Void, Never>?
+    @State private var resumeTask: Task<Void, Never>?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.md) {
-            RailHeader(
-                eyebrow: intent?.source.isPrivate != true && traktSessionID == nil
-                    ? String(localized: "Pick up where you left off")
-                    : "From \(intent?.source.label ?? "Trakt")",
-                title: String(localized: "Continue Watching")
-            )
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(items) { item in
-                        let play = directResume(item)
-                        VStack(alignment: .leading) {
-                        PosterCard(title: item.name, poster: item.poster,
-                                   type: item.type, id: item.id, progress: displayProgress[item.id] ?? item.progress,
-                                   resumeSeconds: item.resumeSeconds,
-                                   menu: menu,
-                                   privateArtwork: intent?.source.isPrivate == true || traktSessionID != nil,
-                                   onFocus: Self.permitsHeroEnrichment(source: intent?.source, traktSessionID: traktSessionID)
-                                       ? focusModel.map { model in
-                                           {
-                                               guard intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-                                               model.focus(item.focusedHero)
-                                           }
-                                       } : nil,
-                                   directPlay: play,
-                                   onDetails: { openDetails(item) })
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(
-                                intent?.source.isPrivate != true && traktSessionID == nil
-                                    ? item.name
-                                    : "\(item.name), From \(intent?.source.label ?? "Trakt")"
-                            )
-                            // An Up next card with a prepared episode plays it rather than opening the title.
-                            .accessibilityHint(item.isUpNext && play != nil ? Text("Plays the next episode") : Text(verbatim: ""))
-                        if let caption = captions[item.id] {
-                            Text(caption).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                        }
-                        }
-                    }
-                }
-                .padding(.horizontal, Theme.Space.screenEdge)
-                .padding(.vertical, Theme.Space.lg)   // room for the focus halo
+        // Both rails share one request, detail destination and cancellation lifetime.
+        // A second press in another section must supersede an in-flight first press.
+        let display = CWDisplayProjection(source: intent?.source ?? .local, target: intent?.context.nativeTarget,
+                                          calendar: calendar, active: isActive)
+        let grouped = display.groups(items)
+        VStack(alignment: .leading, spacing: Theme.Space.lg) {
+            CWDisplayBar(display: display, hasMatches: !grouped.items.isEmpty)
+            ForEach(HomeContinueSection.sections(items: grouped.items, split: split)
+                    + display.unknownSections(grouped.unknown)) { group in
+                rail(group, display: display)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(AppleCWProgress(pending: resumeTask != nil && continueWatchingRequestID != nil) {
+            continueWatchingRequestID = nil
+            resumeTask?.cancel()
+            resumeHoardTask?.cancel()
+        })
+        .onChange(of: continueWatchingRequestID) { _, request in
+            if request == nil { resumeTask?.cancel(); resumeTask = nil }
+        }
         .alert("Playback unavailable", isPresented: Binding(get: { unavailableContinueWatching != nil }, set: { if !$0 { unavailableContinueWatching = nil } })) {
             Button("OK", role: .cancel) { unavailableContinueWatching = nil }
         } message: { Text(unavailableContinueWatching ?? "") }
+        .navigationDestination(item: $manualSource) { CWManualSourcePage(request: $0) }
         .navigationDestination(item: detailTargetBinding) {
             if $0.intent?.permitsDetails(id: $0.id, type: $0.type, videoID: $0.videoID) != false,
                $0.traktSessionID == nil || TraktAuth.storedSessionID == $0.traktSessionID {
@@ -1174,13 +1263,113 @@ struct CoreContinueWatchingRow: View {
         }
         .onDisappear {
             continueWatchingRequestID = nil
+            resumeTask?.cancel()
+            resumeTask = nil
             resumeHoardTask?.cancel()
             resumeHoardTask = nil
         }
     }
 
+    private func rail(_ group: HomeContinueSection<CoreCWItem>, display: CWDisplayProjection) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.md) {
+            RailHeader(
+                eyebrow: intent?.source.isPrivate != true && traktSessionID == nil
+                    ? String(localized: "Pick up where you left off")
+                    : "From \(intent?.source.label ?? "Trakt")",
+                title: group.title
+            )
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
+                    ForEach(group.items) { item in
+                        let watching = display.decoration(item)
+                        let play = primaryAction(item, display: display)
+                        VStack(alignment: .leading) {
+                        PosterCard(title: item.name, poster: item.poster,
+                                   type: item.type, id: item.id, progress: displayProgress[item.id] ?? item.progress,
+                                   resumeSeconds: item.resumeSeconds,
+                                   menu: menu,
+                                   privateArtwork: intent?.source.isPrivate == true || traktSessionID != nil,
+                                   focusedVideoID: item.isUpNext ? nil : item.state.videoId,
+                                   onFocus: Self.permitsHeroEnrichment(source: intent?.source, traktSessionID: traktSessionID)
+                                       ? focusModel.map { model in
+                                           {
+                                               guard intent?.isCurrent(core: core, profiles: profiles) != false else { return }
+                                               model.focus(item.focusedHero)
+                                           }
+                                       } : nil,
+                                   directPlay: play,
+                                   onDetails: { openCardDetails(item) }, watching: watching)
+                            .posterTrailerWhile { intent?.isCurrent(core: core, profiles: profiles) != false }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel(
+                                intent?.source.isPrivate != true && traktSessionID == nil
+                                    ? item.name.addonDisplayText
+                                    : "\(item.name.addonDisplayText), From \(intent?.source.label ?? "Trakt")"
+                            )
+                            .accessibilityValue(watching.value(displayProgress[item.id] ?? item.progress))
+                            .accessibilityHint(watching.hint(play: play != nil))
+                            .accessibilityAction(named: Text("Details")) { openCardDetails(item) }
+                        if let caption = captions[item.id] {
+                            Text(verbatim: caption.addonDisplayText).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        }
+                        }
+                    }
+                }
+                .padding(.horizontal, Theme.Space.screenEdge)
+                .padding(.vertical, Theme.Space.lg)   // room for the focus halo
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func permitsCard(_ item: CoreCWItem) -> Bool {
+        guard isActive, detailTarget == nil, manualSource == nil, presenter.request == nil,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              let intent, intent.isCurrent(core: core, profiles: profiles) else { return false }
+        let card = AppleCWCard(item)
+        if intent.source == .local { return card.isLocalHistoryCurrent(core: core, profiles: profiles) }
+        // A provider can withdraw a card without changing sessions. Only validate the
+        // original press against the current in-memory queue, never adopt its replacement.
+        let current = HomeContinueWatchingSelection.current(core: core, profiles: profiles)
+        return current.intent == intent && current.selection.items.contains { AppleCWCard($0) == card }
+    }
+
+    private func openCardDetails(_ item: CoreCWItem) {
+        guard permitsCard(item) else { return }
+        openDetails(item)
+    }
+
+    private func primaryAction(_ item: CoreCWItem, display: CWDisplayProjection) -> (() -> Void)? {
+        let action = display.options.action(local: intent?.source == .local,
+            knownType: item.type == "movie" || item.type == "series", permitted: true)
+        switch action {
+        case .play:
+            guard let resume = directResume(item) else { return nil }
+            return {
+                guard permitsCard(item), watchingLayout.watchingDisplay.activation == .play else { return }
+                resume()
+            }
+        case .details: return nil
+        case .sources:
+            return {
+                guard permitsCard(item), watchingLayout.watchingDisplay.activation == .sources,
+                      let owner = display.target, let intent, intent.source == .local, traktSessionID == nil else { return }
+                let request = CWManualSourceRequest(card: AppleCWCard(item), title: item.name, owner: owner, intent: intent)
+                guard request.isCurrent else { return }
+                continueWatchingRequestID = nil
+                resumeTask?.cancel()
+                resumeHoardTask?.cancel()
+                resumeHoardTask = nil
+                manualSource = request
+            }
+        case nil: return nil
+        }
+    }
+
     private func openDetails(_ item: CoreCWItem) {
         continueWatchingRequestID = nil
+        resumeHoardTask?.cancel()
+        resumeHoardTask = nil
         guard intent?.isCurrent(core: core, profiles: profiles) != false,
               traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID else { return }
         if let reason = intent?.unavailableReason(id: item.id, type: item.type, videoID: item.state.videoId) {
@@ -1198,19 +1387,71 @@ struct CoreContinueWatchingRow: View {
     }
 
     private func directResume(_ item: CoreCWItem) -> (() -> Void)? {
-        guard intent?.source == .local, traktSessionID == nil,
-              let target = DownloadedContinueWatchingTarget(item: item) else { return rememberedDirectResume(item) }
+        guard intent?.source == .local, traktSessionID == nil else { return rememberedDirectResume(item) }
         return {
+            guard isActive, detailTarget == nil, presenter.request == nil, !profiles.needsPicker,
+                  intent?.isCurrent(core: core, profiles: profiles) == true,
+                  AppleCWCard(item).isLocalHistoryCurrent(core: core, profiles: profiles) else { return }
+            resumeTask?.cancel()
             let profileID = profiles.activeID
             let remembered = LastStreamStore.entry(for: item.id, profileID: profileID)
             let rememberedURL = remembered.flatMap { $0.url.isEmpty ? nil : URL(string: $0.url) }
             if ConnectivityMonitor.shared.hasConfirmedOfflinePath,
-               rememberedURL?.isFileURL != true {
+               rememberedURL?.isFileURL != true, let target = DownloadedContinueWatchingTarget(item: item) {
                 resumeOfflineDownload(item, target: target, profileID: profileID, remembered: remembered)
             } else if let resume = rememberedDirectResume(item) {
                 resume()
             } else {
-                openDetails(item)
+                resolveResume(item)
+            }
+        }
+    }
+
+    private func resolveResume(_ item: CoreCWItem) {
+        guard intent?.source == .local, traktSessionID == nil, !ConnectivityMonitor.shared.hasConfirmedOfflinePath
+        else { openDetails(item); return }
+        let card = AppleCWCard(item)
+        let request = UUID(), presentation = presenter.requestGeneration
+        guard let lock = currentProfileLock(), upNextStartIsCurrent(lock),
+              intent?.isCurrent(core: core, profiles: profiles) == true else { return }
+        let remembered = LastStreamStore.entry(for: item.id, profileID: lock.profileID)
+        let current: @MainActor () -> Bool = {
+            !Task.isCancelled && continueWatchingRequestID == request && detailTarget == nil
+                && presenter.requestGeneration == presentation && upNextStartIsCurrent(lock)
+                && intent?.isCurrent(core: core, profiles: profiles) == true
+                && card.isLocalHistoryCurrent(core: core, profiles: profiles)
+                && LastStreamStore.entry(for: item.id, profileID: lock.profileID) == remembered
+        }
+        continueWatchingRequestID = request
+        resumeHoardTask?.cancel()
+        resumeHoardTask = nil
+        resumeTask?.cancel()
+        resumeTask = Task { @MainActor in
+            defer { if continueWatchingRequestID == request { continueWatchingRequestID = nil } }
+            guard current() else { return }
+            guard let launch = await AppleCWSourceResolver.resolve(card, core: core, stillCurrent: current) else {
+                if current() { openDetails(item) }
+                return
+            }
+            guard current(), launch.isCurrent() else { launch.ref?.nativeUsenetLease?.close(); return }
+            let meta = launch.meta
+            let stream = ServerEditionPlayback.shared.launch(launch.stream, meta: meta)
+            let engineID = launch.bind(core)
+            if launch.ref == nil, stream.isTorrent { tvPrimeTorrentStream(stream) }
+            presenter.request = PlaybackRequest(url: launch.url, title: launch.title, meta: meta,
+                episodes: launch.videos, sourceHint: StreamRanking.signature(stream),
+                torrent: launch.ref == nil && stream.isTorrent, bingeGroup: stream.behaviorHints?.bingeGroup,
+                headers: launch.ref == nil ? stream.requestHeaders : nil, debridRef: launch.ref, sourceStream: stream,
+                sourceAddon: launch.origin.addon, sourceInstallation: launch.installation,
+                debridProviders: launch.providers, enginePlayerVideoId: engineID,
+                wasResume: launch.seconds != nil, startAtSeconds: launch.seconds)
+            if let cid = SourceIndexClient.resumeContentID(itemID: item.id, videoID: meta.videoId,
+                                                            season: meta.season, episode: meta.episode) {
+                resumeHoardTask = Task(priority: .utility) {
+                    await SourceIndexClient.hoardResumedGroupsAfterPlayback(contentID: cid) {
+                        CoreBridge.shared.streamGroups(forStreamId: meta.videoId)
+                    }
+                }
             }
         }
     }
@@ -1241,7 +1482,7 @@ struct CoreContinueWatchingRow: View {
                 if !ConnectivityMonitor.shared.hasConfirmedOfflinePath, let resume = rememberedDirectResume(item) {
                     resume()
                 } else {
-                    openDetails(item)
+                    resolveResume(item)
                 }
             }, stillCurrent: {
                 continueWatchingRequestID == requestID && ownsRoute() && candidate.ownsCurrentContext(core: core)
@@ -1249,17 +1490,13 @@ struct CoreContinueWatchingRow: View {
         )
     }
 
-    /// Continue Watching resumes the exact link that was playing last time, straight
-    /// into the player, instead of routing through the detail page and re-resolving
-    /// sources. Falls back to the detail page when no remembered link fits: never
-    /// played here, or the engine moved the series on to a different episode.
+    /// A matching download or saved link skips the cold source lookup.
     private func rememberedDirectResume(_ item: CoreCWItem) -> (() -> Void)? {
         // SIMKL supplies percentages/next-episode identity, not a truthful seconds offset.
         // Resolve its captured target through Detail; never borrow this device's last stream.
         guard intent?.source != .simkl else { return nil }
         let pid = profiles.activeID
-        // Up next: the remembered link is the finished episode. The next episode the player prepared starts
-        // directly while it still fits this profile and source choice; otherwise Detail picks the next one.
+        // The remembered link belongs to the finished episode. Only a prepared successor can skip lookup.
         if item.isUpNext {
             guard let entry = preparedUpNextEntry(item, profileID: pid) else { return nil }
             return { startPreparedUpNext(item, entry: entry, profileID: pid) }
@@ -1271,6 +1508,7 @@ struct CoreContinueWatchingRow: View {
         if let url = URL(string: entry.url), url.isFileURL {
             return { resumeDownloaded(item, entry: entry, file: url, profileID: pid) }
         }
+        guard AppleCWCard(item).acceptsRemembered(entry), item.resumeSeconds > 0 else { return nil }
         if PlaybackSettings.torrentsDisabled && entry.torrent == true {
             LastStreamStore.logResume("torrentDisabled", libraryId: item.id, profileID: pid); return nil
         }
@@ -1348,13 +1586,12 @@ struct CoreContinueWatchingRow: View {
     }
 
     private func currentProfileLock() -> PreparedEpisodePickPolicy.ProfileLock? {
-        guard let profile = profiles.active, profiles.activeID == profile.id else { return nil }
+        guard let profile = profiles.active, profiles.activeID == profile.id,
+              profile.isKids == ProfileStore.activeIsKids() else { return nil }
         return PreparedEpisodePickPolicy.ProfileLock(profileID: profile.id, pin: profile.pin, isKids: profile.isKids)
     }
 
-    /// An ordinary resume carries no lock. An Up next start goes on only under the profile, PIN and Kids setting it
-    /// was pressed under, with no profile picker or PIN owed and no player already up (one start at a time keeps
-    /// Apple TV inside one player's memory budget).
+    /// Ownership covers the profile and its PIN and Kids settings. Only one player may start at a time.
     private func upNextStartIsCurrent(_ lock: PreparedEpisodePickPolicy.ProfileLock?) -> Bool {
         guard let lock else { return true }
         return PreparedEpisodePickPolicy.admitsUpNextStart(
@@ -1374,9 +1611,13 @@ struct CoreContinueWatchingRow: View {
         )
         let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
         let startsUpNext = upNextLock != nil
+        guard let pressLock = currentProfileLock(), pressLock.profileID == pid, upNextStartIsCurrent(pressLock) else { return }
+        let selectionEpoch = ContinueWatchingPreferences.selectionEpoch
+        let credential = CredentialScopeRegistry.shared.capture()
         // This action may have been captured while rendering a card long before the actual tap.
         func ownsRememberedRequest() -> Bool {
-            startsUpNext || LastStreamStore.entry(for: item.id, profileID: pid) == entry
+            startsUpNext || (LastStreamStore.entry(for: item.id, profileID: pid) == entry
+                && AppleCWCard(item).acceptsRemembered(entry))
         }
         // The card's offset belongs to the finished episode; the next one starts at its own resume point.
         let startAt: Double? = startsUpNext ? nil : item.resumeSeconds
@@ -1385,6 +1626,8 @@ struct CoreContinueWatchingRow: View {
         let requestID = UUID()
         let presentation = presenter.requestGeneration
         continueWatchingRequestID = requestID
+        resumeHoardTask?.cancel()
+        resumeHoardTask = nil
         guard traktSessionID == nil
                 || TraktAuth.storedSessionID == traktSessionID else { return }
         let meta = PlaybackMeta(libraryId: item.id, videoId: entry.videoId, type: entry.type,
@@ -1412,7 +1655,6 @@ struct CoreContinueWatchingRow: View {
            let cid = SourceIndexClient.resumeContentID(itemID: item.id, videoID: entry.videoId,
                                                        season: entry.season, episode: entry.episode) {
             let streamId = entry.videoId
-            resumeHoardTask?.cancel()
             resumeHoardTask = Task(priority: .utility) {
                 await SourceIndexClient.hoardResumedGroupsAfterPlayback(
                     contentID: cid
@@ -1421,8 +1663,10 @@ struct CoreContinueWatchingRow: View {
                 }
             }
         }
-        Task { @MainActor in
-            guard !Task.isCancelled, continueWatchingRequestID == requestID,
+        resumeTask?.cancel()
+        resumeTask = Task { @MainActor in
+            defer { if continueWatchingRequestID == requestID { continueWatchingRequestID = nil } }
+            guard !Task.isCancelled, continueWatchingRequestID == requestID, upNextStartIsCurrent(pressLock),
                   presenter.requestGeneration == presentation, presenter.request == nil,
                   upNextStartIsCurrent(upNextLock),
                   intent?.isCurrent(core: core, profiles: profiles) != false,
@@ -1436,18 +1680,20 @@ struct CoreContinueWatchingRow: View {
             let (resolvedURL, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)
             guard !Task.isCancelled, continueWatchingRequestID == requestID,
                   presenter.requestGeneration == presentation, presenter.request == nil,
-                  profiles.activeID == pid, upNextStartIsCurrent(upNextLock),
+                  profiles.activeID == pid, upNextStartIsCurrent(upNextLock), upNextStartIsCurrent(pressLock),
                   intent?.isCurrent(core: core, profiles: profiles) != false else { return }
             guard traktSessionID == nil
                     || TraktAuth.storedSessionID == traktSessionID else { return }
-            guard ownsRememberedRequest(), !resolvedURL.isFileURL, resolvedURL.scheme != nil else {
-                openDetails(item)
+            guard ownsRememberedRequest() else { return }
+            guard AppleCWCard.permitsPlaybackURL(resolvedURL), refreshed || !entry.canRenew,
+                  AppleCWCard.permitsMediaLocation(resolvedURL, season: entry.season, episode: entry.episode) else {
+                resolveResume(item)
                 return
             }
             let bridge = CoreBridge.shared   // this row has no `core` env-object; use the shared engine bridge
             if EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
                                                                isEpisode: hasEpisodicPhysicalIdentity, refreshed: refreshed) {
-                openDetails(item)
+                resolveResume(item)
                 return
             }
             if hasEpisodicPhysicalIdentity, entry.torrent == true,
@@ -1455,8 +1701,32 @@ struct CoreContinueWatchingRow: View {
                 LastStreamStore.logResume(
                     "episodeTorrentMissingFileIdx", libraryId: item.id, profileID: pid
                 )
+                resolveResume(item)
                 return
             }
+            @MainActor func launchIsCurrent() -> Bool {
+                !Task.isCancelled && continueWatchingRequestID == requestID
+                    && presenter.requestGeneration == presentation && presenter.request == nil
+                    && profiles.activeID == pid && ContinueWatchingPreferences.selectionEpoch == selectionEpoch
+                    && CredentialScopeRegistry.shared.isCurrent(credential)
+                    && upNextStartIsCurrent(upNextLock) && upNextStartIsCurrent(pressLock)
+                    && (intent?.source != .local || AppleCWCard(item).isLocalHistoryCurrent(core: core, profiles: profiles))
+                    && intent?.isCurrent(core: core, profiles: profiles) != false
+                    && (traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID)
+            }
+            @MainActor func launchEpisodes(requirePreparedRow: Bool) async -> [CoreVideo]? {
+                guard usesSeriesLifecycle else { return [] }
+                let proof = requirePreparedRow
+                    ? EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).watchedRelease(preparedChoice) : nil
+                return await bridge.awaitCWLaunchEpisodes(for: item.id, isCurrent: launchIsCurrent, sourceReady: {
+                    guard requirePreparedRow else { return true }
+                    let groups = bridge.streamGroups(forStreamId: entry.videoId)
+                    guard let exact = proof?.preparedRow(in: groups, url: resolvedURL, season: entry.season, episode: entry.episode)
+                    else { return false }
+                    return (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:])
+                })
+            }
+            guard launchIsCurrent() else { return }
             if refreshed, let service = entry.debridService.flatMap(DebridService.init(rawValue:)),
                let hash = entry.infoHash, !hash.isEmpty {
                 // Fresh link for the SAME source: play it as an EXPLICIT pick (no silent hop) so the resume
@@ -1466,15 +1736,8 @@ struct CoreContinueWatchingRow: View {
                 let requestType = usesSeriesLifecycle ? "series" : entry.type
                 bridge.loadMeta(type: requestType, id: item.id,
                                 streamType: requestType, streamId: entry.videoId)
-                let eps = await prefetchEpisodes(bridge, itemID: item.id,
-                                                 usesSeriesLifecycle: usesSeriesLifecycle)
-                guard !Task.isCancelled, continueWatchingRequestID == requestID,
-                      presenter.requestGeneration == presentation, presenter.request == nil,
-                      upNextStartIsCurrent(upNextLock),
-                      intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-                guard traktSessionID == nil
-                        || TraktAuth.storedSessionID == traktSessionID else { return }
-                guard profiles.activeID == pid, ownsRememberedRequest() else { return }
+                guard let eps = await launchEpisodes(requirePreparedRow: false),
+                      launchIsCurrent(), ownsRememberedRequest() else { return }
                 let groups = bridge.streamGroups(forStreamId: entry.videoId)
                 let source = resumeSource(entry: entry, url: resolvedURL, groups: groups,
                                           forceDirect: true)
@@ -1513,24 +1776,21 @@ struct CoreContinueWatchingRow: View {
                 bridge.loadMeta(type: requestType, id: item.id,
                                 streamType: requestType, streamId: entry.videoId)
             }
-            let eps = await prefetchEpisodes(bridge, itemID: item.id,
-                                             usesSeriesLifecycle: usesSeriesLifecycle)
-            guard !Task.isCancelled, continueWatchingRequestID == requestID,
-                  presenter.requestGeneration == presentation, presenter.request == nil,
-                  upNextStartIsCurrent(upNextLock),
-                  intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-            guard traktSessionID == nil
-                    || TraktAuth.storedSessionID == traktSessionID else { return }
-            guard profiles.activeID == pid, ownsRememberedRequest() else { return }
+            guard let eps = await launchEpisodes(requirePreparedRow: startsUpNext),
+                  launchIsCurrent(), ownsRememberedRequest() else { return }
             var groups = bridge.streamGroups(forStreamId: entry.videoId)
             if startsUpNext {
                 guard isActive, detailTarget == nil, upNextStartIsCurrent(upNextLock) else { return }
-                guard let fresh = preparedUpNextEntry(item, profileID: pid),
+                guard let details = bridge.metaDetails,
+                      let next = AppleCWCard(item).target(in: details, core: bridge),
+                      next.id == entry.videoId, next.episode?.season == entry.season, next.episode?.episode == entry.episode,
+                      let fresh = preparedUpNextEntry(item, profileID: pid),
                       fresh.entry == entry, fresh.choice == preparedChoice,
                       let proof = EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).watchedRelease(preparedChoice),
                       let exact = proof.preparedRow(in: groups, url: resolvedURL, season: entry.season, episode: entry.episode),
+                      AppleCWCard(item).acceptsPrepared(exact, target: next),
                       (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else {
-                    openDetails(item)
+                    resolveResume(item)
                     return
                 }
                 groups = [exact]
@@ -1567,12 +1827,13 @@ struct CoreContinueWatchingRow: View {
         guard item.type == entry.type,
               let candidate = DownloadStore.shared.rememberedPlayableDownload(
                   for: meta, cardVideoID: item.state.videoId, file: file
-              ) else { openDetails(item); return }
+              ) else { resolveResume(item); return }
         let requestID = UUID()
         continueWatchingRequestID = requestID
         presenter.presentDownloaded(candidate, core: core, displayedResume: item.resumeSeconds,
-                                    onUnavailable: { openDetails(item) }, stillCurrent: {
+                                    onUnavailable: { resolveResume(item) }, stillCurrent: {
             continueWatchingRequestID == requestID && detailTarget == nil && profiles.activeID == profileID
+                && (intent?.source != .local || AppleCWCard(item).isLocalHistoryCurrent(core: core, profiles: profiles))
                 && LastStreamStore.entry(for: item.id, profileID: profileID) == entry
                 && candidate.ownsCurrentContext(core: core)
                 && intent?.isCurrent(core: core, profiles: profiles) != false
@@ -1623,28 +1884,15 @@ struct CoreContinueWatchingRow: View {
             requestedVideoID: entry.videoId, bindingSucceeded: succeeded
         )
     }
-
-    /// Direct-resume episode prefetch (mirrors iOSRootView's CW-resume prefetch): hand the player its
-    /// episode list BEFORE it mounts so auto-advance never depends on the in-player backfill race.
-    /// Bounded ~1.5s; a miss returns [] and playback starts exactly as today (the player's own loader
-    /// plus the EOF last-chance retry remain the backstop). The raw unsorted videos are byte-equivalent
-    /// to what the in-player backfill sets (loadedEpisodes = vids), the proven 0.3.11 behavior.
-    @MainActor
-    private func prefetchEpisodes(_ bridge: CoreBridge, itemID: String,
-                                  usesSeriesLifecycle: Bool) async -> [CoreVideo] {
-        guard usesSeriesLifecycle else { return [] }
-        for _ in 0 ..< 6 {
-            if let vids = bridge.metaDetails?.appleCWLaunchEpisodes(for: itemID), !vids.isEmpty { return vids }
-            try? await Task.sleep(for: .milliseconds(250))
-        }
-        return []
-    }
 }
 
 /// One engine catalog row from the board (all installed-addon catalogs).
 struct CoreCatalogRowView: View {
+    @Environment(\.homeCatalogueShape) private var homeCatalogueShape
     let row: CoreBoardRow
     var focusModel: FocusedItemModel? = nil
+    let cards: [CoreMeta]
+    let watchHistory: HomeWatchHistory
     @EnvironmentObject private var theme: ThemeManager
     private var core: CoreBridge { CoreBridge.shared }   // actions only; not observed, so engine events do not re-render it
     // Watched check + dim on catalog covers (#111): one shared per-profile id set, O(1) per card.
@@ -1655,16 +1903,16 @@ struct CoreCatalogRowView: View {
             RailHeader(title: row.title)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(row.items, id: \.catalogIdentity) { item in
+                    ForEach(cards, id: \.catalogIdentity) { item in
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
-                                   isWatched: watchedIndex.ids.contains(item.id),
-                                   menu: .catalog,
+                                   isWatched: watchedIndex.ids.contains(item.id), dimHomeArtwork: watchHistory.dims(item),
+                                   homeCatalogueShape: homeCatalogueShape, menu: .catalog,
                                    onFocus: focusModel.map { model in
                                        { model.focus(item.focusedHero) }
                                    })
                             // #95: horizontal infinite scroll. The last card asks the engine for this
                             // catalog's next page, so a Home row keeps loading instead of capping at ~20.
-                            .onAppear { if item.catalogIdentity == row.items.last?.catalogIdentity { core.loadBoardRowNextPage(row) } }
+                            .onAppear { if item.catalogIdentity == cards.last?.catalogIdentity { core.loadBoardRowNextPage(row) } }
                     }
                     if row.pageFailed {
                         Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }
@@ -1689,8 +1937,11 @@ struct CoreCatalogRowView: View {
 /// `PosterCard` is reused unchanged (no extra shadows). Each wall's grid is a `.focusSection()`; see the
 /// comment on that modifier below for why grids get one while rails deliberately do not.
 struct CoreCatalogWallSection: View {
+    @Environment(\.homeCatalogueShape) private var homeCatalogueShape
     let row: CoreBoardRow
     var focusModel: FocusedItemModel? = nil
+    let cards: [CoreMeta]
+    let watchHistory: HomeWatchHistory
     @EnvironmentObject private var theme: ThemeManager
     private var core: CoreBridge { CoreBridge.shared }   // actions only; not observed, so engine events do not re-render it
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
@@ -1700,7 +1951,7 @@ struct CoreCatalogWallSection: View {
     /// `TVCategoryBrowse` so the wall and the browse grid can never drift apart; see its doc comment for
     /// the #104 footprint math and the 145 cell-vs-card overlap regression.
     private var columns: [GridItem] {
-        catalogPrefs.landscapeCards && apiKeys.hasTMDB
+        homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards && apiKeys.hasTMDB)
             ? Array(repeating: GridItem(.fixed(TVGridMetrics.landscapeCellWidth), spacing: Theme.Space.lg), count: TVGridMetrics.landscapeColumns)
             : Array(repeating: GridItem(.fixed(TVGridMetrics.posterCellWidth), spacing: Theme.Space.lg), count: TVGridMetrics.posterColumns)
     }
@@ -1709,10 +1960,11 @@ struct CoreCatalogWallSection: View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             RailHeader(title: row.title)
             LazyVGrid(columns: columns, spacing: Theme.Space.xl) {
-                ForEach(row.items, id: \.catalogIdentity) { item in
+                ForEach(cards, id: \.catalogIdentity) { item in
                     PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
+                               dimHomeArtwork: watchHistory.dims(item),
                                width: TVGridMetrics.posterCellWidth, landscapeWidth: TVGridMetrics.landscapeCellWidth,
-                               menu: .catalog,
+                               homeCatalogueShape: homeCatalogueShape, menu: .catalog,
                                onFocus: focusModel.map { model in
                                    { model.focus(item.focusedHero) }
                                })
@@ -1720,7 +1972,7 @@ struct CoreCatalogWallSection: View {
                         // materializes cells as D-pad focus scrolls the section toward its end, so the last
                         // card's onAppear asks the engine for this catalog's next page and the section grows
                         // in place (no-op while in flight / once exhausted, gated inside CoreBridge).
-                        .onAppear { if item.catalogIdentity == row.items.last?.catalogIdentity { core.loadBoardRowNextPage(row) } }
+                        .onAppear { if item.catalogIdentity == cards.last?.catalogIdentity { core.loadBoardRowNextPage(row) } }
                 }
                 if row.pageFailed {
                     Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }
@@ -1751,6 +2003,8 @@ struct CoreCatalogWallSection: View {
 struct TopPicksRow: View {
     let items: [MetaPreview]
     var focusModel: FocusedItemModel? = nil
+    var watchHistory = HomeWatchHistory()
+    @Environment(\.recommendationActions) private var recommendationActions
     @EnvironmentObject private var theme: ThemeManager
     // Watched check + dim on catalog covers (#111): one shared per-profile id set, O(1) per card.
     @ObservedObject private var watchedIndex = WatchedIndex.shared
@@ -1760,10 +2014,11 @@ struct TopPicksRow: View {
             RailHeader(eyebrow: String(localized: "Based on what you watch"), title: String(localized: "Top Picks for you"))
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(items) { item in
+                    ForEach(items, id: \.recommendationIdentity) { item in
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
-                                   isWatched: watchedIndex.ids.contains(item.id),
+                                   isWatched: watchedIndex.ids.contains(item.id), dimHomeArtwork: watchHistory.dims(item),
                                    menu: .catalog,
+                                   onNotInterested: recommendationActions.map { actions in { actions.hide(item) } },
                                    onFocus: focusModel.map { model in
                                        { model.focus(hero(for: item)) }
                                    })
@@ -1794,6 +2049,8 @@ struct ExternalWatchlistRow: View {
     let title: String
     let items: [MetaPreview]
     var focusModel: FocusedItemModel? = nil
+    var watchHistory = HomeWatchHistory()
+    @Environment(\.recommendationActions) private var recommendationActions
     @ObservedObject private var watchedIndex = WatchedIndex.shared
 
     var body: some View {
@@ -1801,10 +2058,11 @@ struct ExternalWatchlistRow: View {
             RailHeader(eyebrow: eyebrow, title: title)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(items) { item in
+                    ForEach(items, id: \.recommendationIdentity) { item in
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
-                                   isWatched: watchedIndex.ids.contains(item.id),
+                                   isWatched: watchedIndex.ids.contains(item.id), dimHomeArtwork: watchHistory.dims(item),
                                    menu: .catalog,
+                                   onNotInterested: recommendationActions.map { actions in { actions.hide(item) } },
                                    onFocus: focusModel.map { model in
                                        { model.focus(FocusedHero(id: item.id, type: item.type, title: item.name,
                                                                  backdrop: item.poster, metaLine: item.type.capitalized,
@@ -1827,6 +2085,8 @@ struct StreamingRow: View {
     let title: String
     let items: [MetaPreview]
     var focusModel: FocusedItemModel? = nil
+    var watchHistory = HomeWatchHistory()
+    @Environment(\.recommendationActions) private var recommendationActions
     var serverRowID: String?
     @EnvironmentObject private var theme: ThemeManager
     // Watched check + dim on catalog covers (#111): one shared per-profile id set, O(1) per card.
@@ -1837,18 +2097,20 @@ struct StreamingRow: View {
             RailHeader(eyebrow: String(localized: "Streaming now"), title: title)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
-                    ForEach(items) { item in
+                    ForEach(items, id: \.recommendationIdentity) { item in
                         let key = serverRowID.map { "\($0):\(item.id)" }
                         let titleOnly = key != nil && item.poster == nil
                         PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
-                                   isWatched: watchedIndex.ids.contains(item.id),
+                                   isWatched: watchedIndex.ids.contains(item.id), dimHomeArtwork: watchHistory.dims(item),
                                    menu: .catalog, privateArtwork: titleOnly, serverTitleOnly: titleOnly,
+                                   onNotInterested: recommendationActions.map { actions in { actions.hide(item) } },
                                    onFocus: focusModel.map { model in
                                        {
                                            if let key { model.focusServer(key, hero: titleOnly ? nil : hero(for: item)) }
                                            else { model.focus(hero(for: item)) }
                                        }
                                    })
+                            .disablePosterTrailers(key != nil)
                             .onValueChange(of: item.poster) { _ in
                                 if let key { focusModel?.refreshServer(key, hero: titleOnly ? nil : hero(for: item)) }
                             }
@@ -1977,6 +2239,7 @@ struct TVHomeRailEditorView: View {
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                     .padding(.horizontal, Theme.Space.screenEdge).padding(.bottom, Theme.Space.sm)
 
+                HomeCatalogueEditorLink().padding(.horizontal, Theme.Space.screenEdge)
                 if let viewer = homeTaste.viewer {
                     let enabled = homeTaste.enabled(viewer)
                     Button { homeTaste.setEnabled(!enabled, for: viewer) } label: {

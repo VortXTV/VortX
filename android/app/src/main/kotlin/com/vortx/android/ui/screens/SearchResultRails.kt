@@ -12,7 +12,6 @@ import com.vortx.android.person.CastMember
 import com.vortx.android.person.PersonSeed
 import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.ui.viewmodel.PersonViewModel
-import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.Text
@@ -51,6 +51,11 @@ import com.vortx.android.ui.search.searchEmptyMessage
 import com.vortx.android.ui.search.searchResultSections
 import com.vortx.android.ui.search.textResourceId
 import com.vortx.android.ui.search.titleResourceId
+import com.vortx.android.ui.search.RefinedTitleRail
+import com.vortx.android.ui.search.SearchRefinementBar
+import com.vortx.android.ui.search.rememberSearchTitleRefinement
+import com.vortx.android.ui.search.visibleTitles
+import com.vortx.android.ui.viewmodel.SearchViewModel
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.launch
 
@@ -58,6 +63,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun SearchResultRails(
     query: String,
+    controls: SearchViewModel.Controls,
     items: List<MetaItem>,
     isLoading: Boolean,
     onItem: (MetaItem) -> Unit,
@@ -65,6 +71,7 @@ internal fun SearchResultRails(
     listState: LazyListState = rememberLazyListState(),
     errorMessage: String? = null,
     pageActions: List<SearchPageAction> = emptyList(),
+    liveRow: (@Composable () -> Unit)? = null,
     onPage: (SearchPageAction) -> Unit = {},
 ) {
     val collections = if (isSearchQueryEligible(query)) rememberDiscoverHub() else null
@@ -92,24 +99,40 @@ internal fun SearchResultRails(
         }
     } }.orEmpty()
     val collectionsLoading = snapshot?.streamingLoading == true
-    val sections = searchResultSections(items)
+    val access = rememberSearchTitleRefinement(query, controls, items)
+    val refinement = access.state
+    val saved = access.saved
+    val sections = if (refinement.applied.active) searchResultSections(refinement.display(access.eligible, saved.visibleTitles()))
+        else searchResultSections(items)
+    val openTitle: (MetaItem) -> Unit = { item ->
+        if ((!refinement.applied.active || access.current()) && controls.acceptsTitle(item, saved)) {
+            refinement.activate(item, controls.unfilteredTitles(saved), onItem)
+        }
+    }
+    if (refinement.conflict) com.vortx.android.ui.search.SearchEditionConflict(tv = false, dismiss = refinement::dismissConflict)
+    val people = if (controls.acceptsPeople()) key(query, controls.viewerGeneration) {
+        rememberPeopleResults(query)
+    } else emptyList()
     // A tapped person opens their page in place of the results (back returns here); a filmography title
     // opens through [onItem] like any other result. Mirrors Apple search pushing a `PersonRoute`.
-    var personTarget by remember { mutableStateOf<PersonSeed?>(null) }
-    LaunchedEffect(query) { personTarget = null }
-    personTarget?.let { seed ->
+    var personTarget by remember(query, controls.viewerGeneration) { mutableStateOf<PersonSeed?>(null) }
+    personTarget?.takeIf { controls.acceptsPeople() }?.let { seed ->
         val personVm: PersonViewModel = viewModel(key = "search-person-${seed.id}", factory = PersonViewModel.Factory(seed.id))
         BackHandler { personTarget = null }
         PersonScreen(viewModel = personVm, seed = seed, onBack = { personTarget = null }, onOpenTitle = onItem, modifier = modifier)
         return
     }
-    val people = rememberPeopleResults(query)
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         state = listState,
         contentPadding = PaddingValues(vertical = VortXTheme.spacing.md),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
     ) {
+        if (isSearchQueryEligible(query)) item("search-refine") {
+            SearchRefinementBar(refinement, access.eligible, saved, query, people, available = access.current(), onPerson = { person ->
+                if (controls.acceptsPeople()) personTarget = PersonSeed(person.id, person.name, person.profileUrl)
+            }, tv = false)
+        }
         if (people.isNotEmpty()) {
             item("search-people") {
                 Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
@@ -118,12 +141,14 @@ internal fun SearchResultRails(
                         style = VortXTheme.type.sectionTitle,
                         modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
                     )
-                    CastRail(people) { personTarget = it }
+                    CastRail(people) { if (controls.acceptsPeople()) personTarget = it }
                 }
             }
         }
+        if (liveRow != null) item("search-live-stations") { liveRow() }
         items(sections.filter { it.kind != SearchResultSectionKind.OTHER }, key = { "search-rail:${it.kind}" }) { section ->
-            SearchPosterResultRail(section, isLoading, onItem)
+            if (refinement.applied.active) RefinedTitleRail(section, query, refinement.applied, tv = false, openTitle)
+            else SearchPosterResultRail(section, isLoading, openTitle)
         }
         if (isLoading && sections.isEmpty()) {
             item("search-pending-movies") { LoadingRail(stringResource(SearchResultSectionKind.MOVIES.titleResourceId)) }
@@ -137,7 +162,8 @@ internal fun SearchResultRails(
             item("search-pending-collections") { LoadingRail(stringResource(R.string.collections_title)) }
         }
         items(sections.filter { it.kind == SearchResultSectionKind.OTHER }, key = { "search-rail:${it.kind}" }) { section ->
-            SearchPosterResultRail(section, isLoading, onItem)
+            if (refinement.applied.active) RefinedTitleRail(section, query, refinement.applied, tv = false, openTitle)
+            else SearchPosterResultRail(section, isLoading, openTitle)
         }
         if (pageActions.isNotEmpty()) item("catalog-page-actions") {
             LazyRow(
@@ -154,7 +180,7 @@ internal fun SearchResultRails(
                 Text(errorMessage, style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                     modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
             }
-        } else if (!isLoading && !collectionsLoading && pageActions.isEmpty() && sections.isEmpty() && collectionTiles.isEmpty()) {
+        } else if (!refinement.applied.active && liveRow == null && !isLoading && !collectionsLoading && pageActions.isEmpty() && sections.isEmpty() && collectionTiles.isEmpty()) {
             item("search-empty") {
                 searchEmptyMessage(query, UiState.Success(items))?.let {
                     EmptyState(stringResource(it.textResourceId))
@@ -177,9 +203,8 @@ private fun SearchPosterResultRail(section: SearchResultSection, isLoading: Bool
     )
 }
 
-/// People matching [query] (Apple `CinemaPeopleResults`), debounced with the typing: a fresh query cancels
-/// the previous lookup before it lands, and the last results stay up until the new ones arrive. Empty below
-/// two characters, where the engine does not search either.
+/// The search request already settled and passed the viewer check. Editing the query or
+/// changing viewer disposes this lookup and immediately drops its prior results.
 @Composable
 internal fun rememberPeopleResults(query: String): List<CastMember> {
     val trimmed = query.trim()
@@ -188,10 +213,7 @@ internal fun rememberPeopleResults(query: String): List<CastMember> {
             value = emptyList()
             return@produceState
         }
-        delay(PEOPLE_SEARCH_DEBOUNCE_MS)
         value = TMDBPersonClient.searchPeople(trimmed)
     }
     return people
 }
-
-private const val PEOPLE_SEARCH_DEBOUNCE_MS = 350L

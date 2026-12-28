@@ -64,6 +64,7 @@ class ScrubCancellationTest {
         val bar = source("PlayerChrome").substringAfter("StyledScrubber(").substringBefore("PlayerTimeLabelButton(")
         assertTrue(bar.contains("onScrubCancel = { scrubbing = false }"))
         assertTrue(bar.contains("onScrubEnd = {"))
-        assertTrue(bar.contains("onSeek((it * duration).toLong())"))
+        assertTrue(bar.substringAfter("onScrubEnd = {").contains("onScrubCommit((it * duration).toLong())"))
+        assertFalse(bar.substringBefore("onScrubEnd = {").contains("onScrubCommit("))
     }
 }

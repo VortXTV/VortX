@@ -340,6 +340,37 @@ import Foundation
         return original
     }
 
+    static func homePreviewBindings() async throws {
+        resetPublishedContext()
+        let core = CoreBridge(), store = XperienceCollectionsStore(core: core)
+        let model = XperienceCollectionsViewModel(store: store)
+        let manifest: VortxJSON = .object(["id": .string("fixture.genre"), "catalogs": .array([
+            .object(["type": .string("movie"), "id": .string("new"),
+                     "extra": .array([.object(["name": .string("genre"), "options": .array([.string("None")])])])])
+        ])])
+        core.installedProjection = try XperienceInstalledCatalogs.project([
+            .init(id: "one", transportUrl: "https://movies.example.invalid/a/manifest.json", manifest: manifest)
+        ])
+        let document = try XperienceCollections.parse(Data(#"""
+            [{"id":"films","title":"Films","folders":[{"id":"Friday","title":"Friday","sources":[
+            {"addonId":"fixture.genre","type":"movie","catalogId":"new","genre":"None"}]}]}]
+            """#.utf8))
+        let first = try await loadPreview(model, document)
+        let row = model.bindingRows[0]
+        try require(row.genre == "None" && model.homeBindings(first)?[row.id] == core.installedProjection.candidates[0].mapping,
+                    "Home resolves the exact literal-genre binding from the admitted preview")
+        model.chooseInstance(row: row.id, choice: "unavailable", original: first)
+        try require(model.homeBindings(first)?.isEmpty == true && model.preview == document,
+                    "Home respects Leave unavailable without rewriting the complete collection")
+        let second = try await loadPreview(model, document)
+        try require(model.homeBindings(first) == nil && model.homeBindings(second)?.count == 1,
+                    "same-file preview replacement retires the original Home gesture")
+        core.context.registry = UUID()
+        try require(model.homeBindings(second) == nil && core.saveIDs.isEmpty && core.syntheticPublications == 0,
+                    "an installed replacement revokes the preview without any account save")
+        model.stop()
+    }
+
     static func originalPreviewGestures() async throws {
         resetPublishedContext()
         let core = CoreBridge(), store = XperienceCollectionsStore(core: core)
@@ -422,7 +453,8 @@ import Foundation
             ("own-ack", ownACK), ("changed-registers", changedRegisters), ("profile-aba", profileABA),
             ("context-retirement", contextRetirement), ("pending-identity", pendingIdentity),
             ("cancellation", cancellation), ("ui-stop", viewModelStop), ("raw-observation", rawObservation), ("installed-isolation", isolatedInstalledBindingChoice),
-            ("original-preview", originalPreviewGestures), ("original-saved-confirmation", originalSavedReviewAndConfirmation)
+            ("original-preview", originalPreviewGestures), ("original-saved-confirmation", originalSavedReviewAndConfirmation),
+            ("home-preview-bindings", homePreviewBindings)
         ]
         guard selected == "all" || cases.contains(where: { $0.0 == selected }) else { throw Failure.assertion("unknown case") }
         for (name, operation) in cases where selected == "all" || selected == name {

@@ -173,15 +173,27 @@ final class WatchPartyClientSession {
     }
 #endif
 
-    private static let betaBuild = 307
+    // A room belongs to the build that negotiated availability. Never masquerade as an older client.
+    private static let betaBuild: Int? = {
+        #if WATCH_PARTY_ASYNC_TESTS
+        let version = ProcessInfo.processInfo.environment["PARTY_TEST_APP_VERSION"]
+        let build = ProcessInfo.processInfo.environment["PARTY_TEST_APP_BUILD"]
+        #else
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        #endif
+        guard let build, supportsBeta(version: version, build: build, enabled: true) else { return nil }
+        return Int(build)
+    }()
 
     static func supportsBeta(version: String?, build: String?, enabled: Bool) -> Bool {
-        enabled && version == "0.5.8" && build == String(betaBuild)
+        enabled && version == "0.5.8" && (build == "307" || build == "310" || build == "311" || build == "313")
     }
 
     /// The same ephemeral, no-redirect transport as room requests, without account headers.
     /// A positive applies to one action. No result is shared between players or profiles.
     func isServiceReady(retryTransient: Bool = false) async -> Bool {
+        guard let betaBuild = Self.betaBuild else { return false }
         struct Availability: Decodable {
             let enabled: Bool
             let build: Int
@@ -192,7 +204,7 @@ final class WatchPartyClientSession {
         var request = URLRequest(url: base.appendingPathComponent("availability"),
                                  cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
         request.httpMethod = "GET"
-        request.setValue(String(Self.betaBuild), forHTTPHeaderField: "X-VortX-Party-Build")
+        request.setValue(String(betaBuild), forHTTPHeaderField: "X-VortX-Party-Build")
         request.httpShouldHandleCookies = false
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -204,7 +216,7 @@ final class WatchPartyClientSession {
             if let response, response.statusCode == 200 {
                 guard response.data.count <= limit,
                       let receipt = try? JSONDecoder().decode(Availability.self, from: response.data) else { return false }
-                return receipt.enabled && receipt.build == Self.betaBuild && receipt.protocolVersion == 1
+                return receipt.enabled && receipt.build == betaBuild && receipt.protocolVersion == 1
             }
             guard retryTransient, attempt == 0, response == nil || [502, 503, 504].contains(response?.statusCode ?? 0)
             else { return false }
@@ -923,11 +935,12 @@ final class WatchPartyClientSession {
     private func postResponse<Body: Encodable>(_ suffix: String, body: Body, auth: Auth,
             currentAuth: @MainActor () -> Auth?, timeout: TimeInterval = 60) async throws -> AuthenticatedHTTPResponse {
         guard !Task.isCancelled, currentAuth() == auth, !auth.bearer.isEmpty else { throw Failure.staleAuth }
+        guard let betaBuild = Self.betaBuild else { throw Failure.rejected }
         guard let endpoint = URL(string: base.absoluteString + suffix) else { throw Failure.invalidRoom }
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         request.httpMethod = "POST"
-        request.setValue(String(Self.betaBuild), forHTTPHeaderField: "X-VortX-Party-Build")
+        request.setValue(String(betaBuild), forHTTPHeaderField: "X-VortX-Party-Build")
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         request.setValue("Bearer \(auth.bearer)", forHTTPHeaderField: "authorization")
         request.httpBody = try JSONEncoder().encode(body)

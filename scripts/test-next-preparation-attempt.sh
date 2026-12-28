@@ -58,6 +58,11 @@ printf '%s\n' 'PASS baseline fails the ownership regression as expected'
 
 printf '%s\n' '--- current production implementation ---'
 sed '/^\/\/ MARK: - Watched release/,$d' app/SourcesShared/EpisodePreparationSelection.swift >"$test_dir/EpisodePreparationSelection.swift"
-compile "$test_dir/current" "$owner_source" "$current_source" "$test_dir/EpisodePreparationSelection.swift" "${shared_sources[@]}" "$test_source"
+{
+  echo 'extension EpisodeSourceOwner {'
+  sed -n '/^    func automaticProviders(seriesID:/,/^    }$/p' app/SourcesShared/EpisodePreparationSelection.swift
+  echo '}'
+} >>"$test_dir/EpisodePreparationSelection.swift"
+compile "$test_dir/current" "$owner_source" "$current_source" app/SourcesShared/EpisodeSourceJoin.swift "$test_dir/EpisodePreparationSelection.swift" "${shared_sources[@]}" "$test_source"
 run_test "$test_dir/current"
 printf 'Receipts: %s\n' "$test_dir"

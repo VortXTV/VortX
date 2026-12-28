@@ -83,11 +83,11 @@ class DirectTrailerTest {
         assertEquals(clean, detail(restricted, row(clean)).manualDirectTrailer(emptyList())?.url)
     }
 
-    @Test fun tvQrSharingRejectsTrailersBeforeReadingThePlaybackLink() {
+    @Test fun tvQrSharingRejectsPrivateSessionsAndTrailersBeforeReadingThePlaybackLink() {
         val source = File("src/main/kotlin/com/vortx/android/ui/tv/TvApp.kt").readText()
         val share = source.substringAfter("private fun tvStreamShareLink(playable: Playable): String? {", "")
             .substringBefore("val url = playable.url")
-        assertTrue("if (playable.isTrailer) return null" in share)
+        assertTrue("if (playable.privateSession != null || playable.isTrailer) return null" in share)
     }
 
     @Test fun bothScreensUseTheSameManualActionAndFencedHandoff() {

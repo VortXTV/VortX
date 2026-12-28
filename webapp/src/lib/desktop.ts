@@ -1,4 +1,6 @@
 import { DIMENSION, HEIGHT, isHeight } from "./releaseHeights";
+import type { SceneRange } from "./sceneMenu";
+import type { PlaybackSound } from "./nightSound";
 import type { Stream, Video } from "./types";
 
 // The VortX desktop shell bridge. The desktop app (Tauri) loads this same web client and adds the two
@@ -15,7 +17,7 @@ type Listen = <T>(event: string, handler: (event: { payload: T }) => void) => Pr
 
 interface TauriGlobal {
   core?: { invoke?: Invoke };
-  event?: { listen?: Listen };
+  event?: { listen?: Listen; emit?: (event: string, data: number[]) => Promise<void> };
 }
 
 function tauriGlobal(): TauriGlobal | undefined {
@@ -44,7 +46,11 @@ export function isDesktop(): boolean {
 
 const LOOPBACK_BASE = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
 const REQUIRED = ["mpv_play", "mpv_stop", "mpv_set_paused", "mpv_seek_relative", "mpv_status"] as const;
-type Server = { base: string; invoke: Invoke; versioned: boolean };
+type Server = {
+  base: string; invoke: Invoke; versioned: boolean; sound: boolean;
+  replay?: { range: boolean; frame: boolean; scenes: boolean };
+  tracks: boolean;
+};
 let server: Server | undefined;
 let discovery = 0;
 let preparing: AbortController | undefined;
@@ -111,7 +117,14 @@ export async function primeTorrentServer(startup?: AbortSignal): Promise<boolean
       if (reply === retry) continue;
       const base = negotiatedBase(reply);
       if (!base) return false;
-      server = { base, invoke, versioned: typeof reply !== "string" };
+      // Replay is optional on contract 1. A legacy or partially upgraded shell keeps its ordinary controls.
+      const methods = (reply as { methods?: unknown }).methods;
+      const replay = Array.isArray(methods) && methods.includes("mpv_replay_position") ?
+        { range: methods.includes("mpv_set_replay_range"), frame: methods.includes("mpv_step_frame"),
+          scenes: methods.includes("mpv_set_scene_ranges") } : undefined;
+      const tracks = Array.isArray(methods) && methods.includes("mpv_tracks") && methods.includes("mpv_choose_track");
+      const sound = typeof reply !== "string" && (reply as { sound?: unknown }).sound === 1;
+      server = { base, invoke, versioned: typeof reply !== "string", replay, tracks, sound };
       return true;
     }
     return false;
@@ -426,6 +439,7 @@ export async function checkMovieFiles(stream: Stream, movie: TorrentItem, signal
 export interface MpvStatus {
   state: "playing" | "idle" | "failed";
   reason?: string;
+  details?: unknown;
 }
 
 // Play and stop share one ordered lane. The generation increments when a request is MADE, so a newer
@@ -455,10 +469,67 @@ export function nativePlaybackOwned(): boolean {
   return nativePlaybackActive() || pendingGeneration !== null && pendingGeneration === requestedGeneration;
 }
 
+// This signal makes a native Player menu item available. Only the user's menu
+// press can raise the window. No media, route or viewer details cross the bridge.
+let windowSequence = 0;
+let releaseWindow: (() => void) | undefined;
+export function playerWindow(native: boolean, current: () => boolean) {
+  const invoke = tauriInvoke(), emit = tauriGlobal()?.event?.emit;
+  const session = native ? Number(activeSession) : 0;
+  if (!invoke || typeof emit !== "function" || (native && (!nativePlaybackActive() ||
+      !Number.isSafeInteger(session) || session <= 0))) return;
+  releaseWindow?.();
+  const generation = ++windowSequence;
+  const playback = native ? captureNativePlayback() : () => !nativePlaybackOwned();
+  let active = false, timer: number | undefined;
+  function signal(available: boolean) {
+    try {
+      void emit!("vortx://player-window", [++windowSequence, available ? generation : 0, available ? session : 0])
+        .catch(() => {}); // The shell also expires a missing or interrupted heartbeat.
+    } catch { /* Older bridges do not have the Player menu. */ }
+  }
+  function refresh(heartbeat = false) {
+    if (releaseWindow !== dispose) return;
+    if (tauriInvoke() !== invoke || tauriGlobal()?.event?.emit !== emit) return dispose();
+    const allowed = !document.hidden && playback() && current();
+    if (allowed === active) {
+      if (heartbeat && active) signal(true);
+      return;
+    }
+    active = allowed;
+    if (allowed) timer = window.setInterval(() => refresh(true), 2000);
+    else window.clearInterval(timer);
+    signal(allowed);
+  }
+  const check = () => refresh();
+  const events: [EventTarget, string, () => void][] = [
+    [window, "storage", check], [window, "vortx:addons-changed", check],
+    [window, "vortx:profile-changed", dispose], [window, "pagehide", dispose],
+    [document, "visibilitychange", check], [window, "hashchange", check],
+  ];
+  function dispose() {
+    if (releaseWindow !== dispose) return;
+    releaseWindow = undefined;
+    for (const [target, name, fn] of events) target.removeEventListener(name, fn);
+    window.clearInterval(timer);
+    if (active) signal(false);
+  }
+  releaseWindow = dispose;
+  for (const [target, name, fn] of events) target.addEventListener(name, fn);
+  refresh();
+  return { refresh: check, dispose };
+}
+
+/** A deferred Watch must not replace a newer native request, even one already stopped. */
+export function captureIdlePlayback(): () => boolean {
+  const generation = requestedGeneration, bridge = tauriInvoke(), owner = currentServer();
+  return () => generation === requestedGeneration && bridge === tauriInvoke() && owner === currentServer() && !nativePlaybackOwned();
+}
+
 /** Play a torrent stream in native mpv, optionally resuming at `startSeconds`. Resolves true once mpv owns
  *  playback, false when this request was superseded or the source cannot be played natively. */
 export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem, checked?: CheckedTorrentFile,
-  admitted: () => boolean = () => true): Promise<boolean> {
+  admitted: () => boolean = () => true, initialSound?: () => PlaybackSound | undefined): Promise<boolean> {
   const owner = currentServer();
   const file = torrentFile(stream);
   if (!owner || !file) return Promise.resolve(false);
@@ -480,7 +551,10 @@ export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem
     if (!checked) await prepareTorrent(owner.base, file);
     if (!current()) return;
     const start = Number.isFinite(startSeconds) && startSeconds > 0 ? startSeconds : null;
-    const session = await owner.invoke<unknown>("mpv_play", owner.versioned ? { url, start, contract: 1 } : { url, start });
+    const sound = owner.sound && initialSound ? nativeSoundRequest(initialSound()) : undefined;
+    if (!current()) return;
+    const session = await owner.invoke<unknown>("mpv_play", owner.versioned ?
+      { url, start, contract: 1, ...(sound && { sound }) } : { url, start });
     if (!current() || (owner.versioned && (typeof session !== "string" || !/^[1-9][0-9]{0,19}$/.test(session)))) {
       await stopNative(owner);
       return;
@@ -492,6 +566,29 @@ export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem
   }).finally(() => {
     if (pendingGeneration === generation) pendingGeneration = null;
   }).then(() => started);
+}
+
+export function nativeSoundAvailable() { return currentServer()?.sound === true; }
+
+function nativeSoundRequest(sound?: PlaybackSound) {
+  if (!sound) return;
+  const { ceiling, night, codecs } = sound;
+  if (typeof night === "boolean" && Number.isInteger(ceiling) && ceiling >= 5 && ceiling <= 100 && ceiling % 5 === 0 &&
+      Number.isInteger(codecs) && codecs >= 0 && codecs <= 0b1111) return { ceiling, night, codecs };
+}
+
+/** A live edit never carries a file. A legacy shell only receives the original play request. */
+export function captureNativeSound() {
+  const owner = activeServer, sessionId = activeSession, current = captureNativePlayback();
+  if (!owner?.sound || !sessionId || !current()) return;
+  return async (requested: PlaybackSound) => {
+    const sound = nativeSoundRequest(requested);
+    if (!sound || !current()) return false;
+    try {
+      const response = await owner.invoke("mpv_play", { contract: 1, sessionId, sound });
+      return response === sessionId && current();
+    } catch { return false; }
+  };
 }
 
 /** Stop native playback in the same ordered lane as play requests. */
@@ -527,13 +624,23 @@ export async function setNativePaused(paused: boolean): Promise<void> {
   }
 }
 
-/** Seek the native session by `seconds` (negative rewinds). */
-export async function seekNative(seconds: number): Promise<void> {
-  if (!nativePlaybackActive() || !Number.isFinite(seconds)) return;
+// Allow the shell's two-second command deadline to expire. A lost response must not
+// block the next gesture or become the current inventory after reconciliation.
+async function playerReply<T>(call: Promise<T>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await activeServer?.invoke("mpv_seek_relative", { seconds });
+    return await Promise.race([call, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 2500); })]);
+  } finally { clearTimeout(timer); }
+}
+
+/** Seek the native session by `seconds` (negative rewinds). */
+export async function seekNative(seconds: number): Promise<boolean> {
+  if (!nativePlaybackActive() || !Number.isFinite(seconds)) return false;
+  const current = captureNativePlayback();
+  try {
+    return !!activeServer && !!await playerReply(activeServer.invoke("mpv_seek_relative", { seconds }).then(() => true)) && current();
   } catch {
-    // Transport controls stay best-effort.
+    return false;
   }
 }
 
@@ -554,6 +661,122 @@ export function captureNativePlayback(): (phase?: "afterStop") => boolean {
       pendingGeneration === null && !!owner && owner === currentServer();
     return generation === activeGeneration && owner === activeServer && id === activeSession && nativePlaybackActive();
   };
+}
+
+const subtitleFormats = ["PGS", "VobSub", "DVB", "XSUB", "SRT", "ASS", "SSA", "WebVTT", "TX3G", "TTML", "Plain text"] as const;
+export type NativeTrack = {
+  format?: typeof subtitleFormats[number];
+  kind: "audio" | "sub"; id: number; language: string; selected: boolean;
+  default: boolean; original: boolean; forced: boolean; commentary: boolean; descriptive: boolean; sdh: boolean;
+};
+
+function checkedTracks(rows: unknown): NativeTrack[] | null {
+  if (!Array.isArray(rows) || rows.length > 128) return null;
+  const seen = new Set<string>(), active = new Set<string>();
+  const flags = ["selected", "default", "original", "forced", "commentary", "descriptive", "sdh"] as const;
+  // Selection echoes this exact inventory back to the shell. Keep only validated,
+  // immutable values so a later edit cannot attach a label or a locator.
+  const checked: NativeTrack[] = [];
+  for (const raw of rows) {
+    if (!raw || typeof raw !== "object") return null;
+    const row = Object.freeze({ ...raw });
+    const format = Object.prototype.hasOwnProperty.call(row, "format");
+    if (Object.keys(row).length !== flags.length + (format ? 4 : 3) ||
+        (format && (row.kind !== "sub" || !subtitleFormats.includes(row.format))) ||
+        (row.kind !== "audio" && row.kind !== "sub") || !Number.isInteger(row.id) || row.id < 1 || row.id > 2147483647 ||
+        typeof row.language !== "string" || (row.language && !/^[a-z]{2,3}(?:[-_][a-z]{4})?(?:[-_](?:[a-z]{2}|\d{3}))?$/i.test(row.language)) ||
+        flags.some(key => typeof row[key] !== "boolean")) return null;
+    const key = row.kind + ":" + row.id;
+    if (seen.has(key) || (row.selected && active.has(row.kind))) return null;
+    if (row.selected) active.add(row.kind);
+    seen.add(key);
+    checked.push(row);
+  }
+  Object.freeze(checked);
+  return checked;
+}
+
+/** Both commands belong to one negotiated file. Only the most recent complete inventory can make a choice. */
+export function captureNativeTracks() {
+  const owner = activeServer, sessionId = activeSession;
+  if (!owner?.tracks || !owner.versioned || !sessionId || !nativePlaybackActive()) return;
+  const current = captureNativePlayback();
+  let latest: NativeTrack[] | null = null;
+  let busy = false;
+  const request = async (change?: { expected: NativeTrack[]; kind: NativeTrack["kind"]; id: number }) => {
+    if (busy || !current() || (change && (latest !== change.expected ||
+        !(change.kind === "sub" && change.id === 0) && !latest.some(row => row.kind === change.kind && row.id === change.id)))) return null;
+    busy = true;
+    latest = null;
+    try {
+      const call = change ? owner.invoke<unknown>("mpv_choose_track", { sessionId, ...change }) :
+        owner.invoke<unknown>("mpv_tracks", { sessionId });
+      const reply = await playerReply(call);
+      const rows = current() && checkedTracks(reply);
+      if (!rows || (change && rows.some(row => row.kind === change.kind && row.selected !== (row.id === change.id))) ||
+          (change?.id && !rows.some(row => row.kind === change.kind && row.id === change.id))) return null;
+      return latest = rows;
+    } catch { return null; }
+    finally { busy = false; }
+  };
+  return {
+    read: () => request(),
+    select: (expected: NativeTrack[], kind: NativeTrack["kind"], id: number) => request({ expected, kind, id }),
+  };
+}
+
+/** Resolve each action against one negotiated file. Never accept a session ID from the controls
+ *  or adapt the coarse Continue Watching clock into a frame or repeat operation. */
+export function captureNativeReplay() {
+  const owner = activeServer, sessionId = activeSession;
+  if (!owner?.versioned || !sessionId || !owner.replay || !(owner.replay.range || owner.replay.frame || owner.replay.scenes || owner.tracks) ||
+      !nativePlaybackActive()) return;
+  const current = captureNativePlayback();
+  const position = async () => {
+    if (!current()) return null;
+    try {
+      const sample = await owner.invoke<NativeProgress & { paused: boolean; startMs?: number; endMs?: number }>(
+        "mpv_replay_position", { sessionId });
+      if (!current() || !Number.isSafeInteger(sample?.positionMs) || sample.positionMs < 0 ||
+          !Number.isSafeInteger(sample.durationMs) || sample.positionMs >= sample.durationMs ||
+          typeof sample.paused !== "boolean") return null;
+      const { positionMs, durationMs, paused, startMs, endMs } = sample;
+      if (startMs === undefined && endMs === undefined) return { positionMs, durationMs, paused };
+      if (startMs === undefined || endMs === undefined || !Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) ||
+          startMs < 0 || endMs - startMs < 2000 || endMs >= Math.floor(durationMs * 0.95)) return null;
+      return { positionMs, durationMs, paused, startMs, endMs };
+    } catch { return null; }
+  };
+  const range = owner.replay.range ? async (startMs: number | null, endMs: number | null) => {
+    if (!current() || ((startMs !== null || endMs !== null) &&
+        (startMs === null || endMs === null || !Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) ||
+          startMs < 0 || endMs - startMs < 2000))) return false;
+    try {
+      await owner.invoke("mpv_set_replay_range", { sessionId, startMs, endMs });
+      return current();
+    } catch { return false; }
+  } : undefined;
+  const step = owner.replay.frame ? async () => {
+    if (!current()) return false;
+    try {
+      await owner.invoke("mpv_step_frame", { sessionId });
+      return current();
+    } catch { return false; }
+  } : undefined;
+  let revision = 0;
+  const scenes = owner.replay.scenes ? async (ranges: SceneRange[], durationMs: number) => {
+    if (!current() || !Number.isSafeInteger(durationMs) || durationMs < 0 || durationMs > 604800000 ||
+        ranges.length > 100 || ranges.some((r, i) => !["warn", "mute", "skip"].includes(r.kind) ||
+          !Number.isSafeInteger(r.startMs) || !Number.isSafeInteger(r.endMs) || r.startMs < (i ? ranges[i - 1].endMs : 0) ||
+          r.endMs - r.startMs < 1000 || r.endMs > durationMs)) return false;
+    const request = ++revision;
+    try {
+      await owner.invoke("mpv_set_scene_ranges", { sessionId, revision: request, durationMs,
+        ranges: ranges.map(({ startMs, endMs, kind }) => ({ startMs, endMs, kind })) });
+      return current() && request === revision;
+    } catch { return false; }
+  } : undefined;
+  return { position, range, step, scenes };
 }
 
 /** Legacy shells can drive the time label but cannot prove which file reported the position. */
@@ -584,12 +807,18 @@ export async function onNativeProgress(handler: (progress: NativeProgress, sessi
 }
 
 /** Missing proof is a missed poll. Only the shell can report a playback failure. */
-export async function nativeStatus(): Promise<MpvStatus | null> {
+export async function nativeStatus(includeDetails = false, meters = false): Promise<MpvStatus | null> {
   const current = captureNativePlayback();
   if (!current() || !activeServer) return null;
-  const status = await activeServer.invoke<MpvStatus & { sessionId?: string }>("mpv_status");
+  const detailsFor = includeDetails ? activeSession : undefined;
+  const status = await activeServer.invoke<MpvStatus & { sessionId?: string }>("mpv_status",
+    detailsFor ? { detailsFor, ...(meters ? { meters: true } : {}) } : undefined);
   if (!current() || !(status?.state === "playing" || status?.state === "idle" || status?.state === "failed")) return null;
   if ((status.reason === "eof" || "sessionId" in status) &&
       (activeSession === undefined || status.sessionId !== activeSession)) return null;
+  // A legacy shell can report playback but cannot bind measurements to this file.
+  if (status.details !== undefined && (!detailsFor || status.sessionId !== detailsFor)) {
+    return { state: status.state, reason: status.reason };
+  }
   return status;
 }

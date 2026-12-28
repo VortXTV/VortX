@@ -44,6 +44,26 @@ struct InHeroTrailerView: View {
     var window: (start: Double, length: Double)? = nil
     var audioSidecar: URL?
     var volume: Double?
+    /// The idle gate changes independently of the source and never restarts the clip.
+    var allowSound = true
+    var timing = TrailerTiming("auto")
+    var isCurrent: @MainActor () -> Bool = { true }
+    @Environment(\.homeTrailerFocus) private var trailerFocus
+    @StateObject private var presentation = TrailerPresentation()
+    @State private var displayedLoad: PlayerLoadToken?
+
+    private var soundAllowed: Bool { presentation.soundAllowed(inline: allowSound) }
+
+    private var expandAction: TrailerExpandAction? {
+        guard showClip, !presentation.expanded, let displayedLoad else { return nil }
+        return TrailerExpandAction(owner: ObjectIdentifier(presentation), audible: soundEnabled) {
+            presentation.expand(focus: trailerFocus, audible: soundEnabled) {
+                guard showClip, !failed, serverReady, isCurrent(), let player = coordinator.player else { return false }
+                return player.activeLoadToken == displayedLoad && coordinator.playUrl == url
+                    && coordinator.playAudioSidecar == audioSidecar && !FullscreenPlaybackGate.shared.playerActive
+            }
+        }
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -62,22 +82,16 @@ struct InHeroTrailerView: View {
     /// cross-fades it in over the still backdrop. Gating the reveal on real playback means a clip that never
     /// loads (offline server, resolver miss) simply never appears, leaving the still art.
     @State private var showClip = false
-    /// True once libmpv produced its first frame / time-pos, so we only reveal a clip that actually plays.
-    @State private var didStart = false
+    @State private var trailerVideoProgress = TrailerVideoProgress<PlayerLoadToken>()
+    @State private var firstOutputAt: TimeInterval?
+    @State private var soundEnabled = false
+    @State private var soundRequested = false
     /// Set if libmpv reports a load failure: keeps the clip hidden so the still backdrop stays visible
     /// instead of a frozen black surface.
     @State private var failed = false
     /// Set after the async reachability probe confirms the embedded server is up. The clip is only mounted
     /// when the server is online (a YouTube `/yt` trailer needs the server to resolve it).
     @State private var serverReady = false
-    /// Gate so the start-delay beat is armed exactly once per mounted URL.
-    @State private var startedDelay = false
-    @State private var revealTask: Task<Void, Never>?
-
-    /// How long the still backdrop holds before the muted clip dissolves in. Kept short (owner: the clip must
-    /// start within ~1s); the reveal is still gated on the clip actually decoding a frame, so a slow/failed
-    /// clip never flashes. (Was 3s, which - stacked on the old server probe - felt sluggish.)
-    private static let startDelay: Duration = .milliseconds(400)
     /// Cross-fade duration for the clip reveal.
     private static let fadeDuration: Double = 0.6
 
@@ -96,17 +110,23 @@ struct InHeroTrailerView: View {
                 // it is a pure cross-fade with no reload.
                 MPVMetalPlayerView(coordinator: coordinator)
                     .play(url, audioSidecar: audioSidecar)
-                    // Windowed mode does its OWN re-seek loop in the property handler, so it must NOT
-                    // hand mpv `loop-file=inf` (that would replay the whole trailer). Full mode keeps
-                    // Always start muted. Only the revealed, opted-in preview may play audio.
-                    .muted(true, loop: window == nil, previewAudio: volume != nil)
+                    // Only a silent full-length backdrop loops. Audible trailers end on the still art.
+                    .muted(true, loop: window == nil && volume == nil, previewAudio: volume != nil)
                     .videoFill(true)   // fill the WHOLE hero band, never a small letterboxed box (owner ask)
                     .probeChannel("trailer")   // diag-21: the hero trailer must not impersonate [player] in the diag log
-                    .onPropertyChange { engine, name, data in handleProperty(engine, name, data) }
+                    .onPropertyChange { engine, name, data, owner in
+                        guard serverReady, engine === coordinator.player, engine.activeLoadToken == owner else { return }
+                        handleProperty(engine, name, data)
+                    }
+                    .trailerViewport(presentation)
                     .allowsHitTesting(false)   // ambient: never in the tap path
                     .opacity(showClip ? 1 : 0)
                     .animation(reduceMotion ? nil : .easeOut(duration: Self.fadeDuration), value: showClip)
-                    .overlay(scrim)
+                    .overlay(scrim.trailerChrome())
+                    .preference(key: TrailerExpandKey.self, value: expandAction)
+                    .preference(key: TrailerExpandedKey.self, value: presentation.expanded)
+                    .preference(key: TrailerBackdropMovingKey.self, value: showClip)
+                    .preference(key: TrailerBackdropPlayingKey.self, value: showClip && soundAllowed && soundEnabled)
             }
         }
         .frame(height: height)
@@ -115,28 +135,20 @@ struct InHeroTrailerView: View {
         // Rebuild the whole layer (new coordinator, restarted delay) when the trailer changes, so A's clip
         // never lingers over B's backdrop.
         .id(url)
-        .onValueChange(of: showClip) { visible in
-            guard visible, !failed, let volume, !FullscreenPlaybackGate.shared.playerActive else {
-                coordinator.player?.setMuted(true)
-                return
-            }
-            coordinator.player?.setVolume(volume)
-            coordinator.player?.setMuted(false)
+        .onValueChange(of: soundAllowed) { allowed in
+            if !allowed { mutePreview() }
         }
         .onDisappear {
-            coordinator.player?.setMuted(true)
-            revealTask?.cancel()
-            revealTask = nil
+            serverReady = false
+            hidePreview()
         }
         .task(id: url) {
-            revealTask?.cancel()
-            revealTask = nil
-            // Reset state for the (possibly new) URL.
+            guard !Task.isCancelled else { return }
             serverReady = false
             showClip = false
-            didStart = false
+            firstOutputAt = nil
+            mutePreview()
             failed = false
-            startedDelay = false
             // A REMOTE url (the public trailer.vortx.tv/yt resolver or a direct CDN stream) does NOT need the
             // embedded server, so mount it IMMEDIATELY. Only a loopback /yt URL (resolved by the in-process
             // server) waits on the reachability probe. iOS previously gated even remote clips on the localhost probe, adding 0-4s of
@@ -153,7 +165,7 @@ struct InHeroTrailerView: View {
         // Single-parameter onChange form: the iOS target deploys to 16.0, where the zero-parameter
         // iOS 17 overload does not exist (it broke the CI iOS build).
         .onValueChange(of: playbackGate.playerActive) { active in
-            if active { showClip = false; didStart = false; startedDelay = false }
+            if active { hidePreview() }
         }
         // Decorative ambient layer; the hero title / actions carry the accessible content.
         .accessibilityHidden(true)
@@ -182,43 +194,78 @@ struct InHeroTrailerView: View {
         .allowsHitTesting(false)
     }
 
-    /// libmpv property bus: reveal the clip once it actually starts, hide it on a load failure, and (in
-    /// windowed mode) re-seek so only a short snippet loops. Full mode lets mpv's own `loop-file=inf`
-    /// handle repetition, so EOF never reaches here.
+    /// Start and finish the reveal on video activity. A sleeping task must never
+    /// unmute a frozen frame or a preview that has already ended.
     private func handleProperty(_ engine: any PlayerEngine, _ name: String, _ data: Any?) {
         switch name {
         case MPVProperty.timePos:
-            guard let event = data as? PlayerTimePositionEvent else { return }
-            // First decoded time-pos means the clip really started; seek into the window (if any) and
-            // arm the reveal beat exactly once.
-            if !didStart {
-                didStart = true
-                if let window { engine.seek(to: window.start) }
-                armReveal()
+            guard !failed, !FullscreenPlaybackGate.shared.playerActive,
+                  let event = data as? PlayerTimePositionEvent,
+                  let mpv = engine as? MPVMetalViewController,
+                  let count = mpv.trailerDrawableCount(for: event.loadToken) else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            switch trailerVideoProgress.observe(owner: event.loadToken, seconds: event.seconds,
+                                               drawables: count, uptime: now, active: event.transportSettled) {
+            case .waiting:
+                return
+            case .moving:
+                if let displayedLoad, displayedLoad != event.loadToken { hidePreview(); return }
+                // Never unmute from an idle callback alone. The current load must still be rendering.
+                if TrailerPreviewAudio.mayReveal(visible: showClip, allowed: soundAllowed, volume: volume,
+                                                 covered: FullscreenPlaybackGate.shared.playerActive), let volume {
+                    if !soundRequested {
+                        soundRequested = true
+                        mpv.setVolume(volume)
+                        mpv.setMuted(false)
+                        soundEnabled = mpv.trailerSoundEnabled
+                    } else if trailerVideoProgress.shouldSampleSound(at: now) {
+                        mpv.repairTrailerSound(for: event.loadToken)
+                        let audible = mpv.trailerSoundEnabled
+                        if audible != soundEnabled { soundEnabled = audible }
+                    }
+                }
+                if let firstOutputAt {
+                    if !showClip, now - firstOutputAt >= timing.revealDelay(tv: false) {
+                        guard isCurrent() else { hidePreview(finished: true); return }
+                        let facts = mpv.mediaSummary()
+                        presentation.videoSize = CGSize(width: facts.width, height: facts.height)
+                        displayedLoad = event.loadToken
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: Self.fadeDuration)) { showClip = true }
+                    }
+                    if let window, event.seconds >= window.start + window.length {
+                        engine.seek(to: window.start)
+                    }
+                } else {
+                    firstOutputAt = now
+                    if let window { engine.seek(to: window.start) }
+                }
+            case .recover:
+                hidePreview()
+                engine.seek(to: event.seconds)
+            case .stop:
+                hidePreview(finished: true)
             }
-            // Windowed mode: keep the snippet looping by re-seeking to the start once playback runs past
-            // the window. A small guard band absorbs the time-pos event granularity so we never thrash.
-            if let window, event.seconds >= window.start + window.length {
-                engine.seek(to: window.start)
-            }
-        case MPVProperty.endFileError:
-            engine.setMuted(true)
-            // Resolution failed / dead link: hide the clip so the still backdrop shows. Never an error flash.
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { failed = true }
+        case MPVProperty.pause, MPVProperty.pausedForCache:
+            if data as? Bool == true { hidePreview() }
+        case MPVProperty.endFileError, MPVProperty.endFileEof:
+            hidePreview(finished: true)
         default:
             break
         }
     }
 
-    /// Hold the still backdrop for the start-delay beat after the clip starts, then cross-fade it in. Once
-    /// per mounted URL (guarded by `startedDelay`).
-    private func armReveal() {
-        guard !startedDelay else { return }
-        startedDelay = true
-        revealTask = Task { @MainActor in
-            try? await Task.sleep(for: Self.startDelay)
-            guard !Task.isCancelled, !failed, !playbackGate.playerActive else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: Self.fadeDuration)) { showClip = true }
-        }
+    private func mutePreview() {
+        coordinator.player?.setMuted(true)
+        soundRequested = false
+        soundEnabled = false
+    }
+
+    private func hidePreview(finished: Bool = false) {
+        presentation.close()
+        displayedLoad = nil
+        mutePreview()
+        firstOutputAt = nil
+        showClip = false
+        if finished { failed = true }
     }
 }

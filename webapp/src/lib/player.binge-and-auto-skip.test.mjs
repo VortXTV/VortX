@@ -631,6 +631,257 @@ async function skipViewerFixture(t) {
   return { id, profiles, slot, viewerLocal };
 }
 
+async function introPrompt(t, seconds, options = {}) {
+  const { slot } = await skipViewerFixture(t);
+  store.set(slot.key, JSON.stringify({ introPromptSeconds: seconds }));
+  const v = await playEpisode("Opening", { segments: [INTRO], ...options });
+  v.paused = false;
+  return { v, slot };
+}
+
+test("a lead offers only a manual action, then S seeks to the admitted end and the same cue stays done", async t => {
+  const { v } = await introPrompt(t, -7);
+  atCredits(v, 22.99);
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 23);
+  assert.equal($("pl-skipseg").hidden, false);
+  assert.equal($("pl-skipseg").textContent, "Skip Intro");
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  assert.equal(host.querySelector(".pl-corner").classList.contains("intro-prompt"), true);
+  playFor(6);
+  assert.equal(v.currentTime, 29);
+  press("s");
+  assert.equal(v.currentTime, INTRO.end);
+  atCredits(v, 24);
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 30);
+  playFor(6);
+  assert.equal(v.currentTime, 36);
+});
+
+test("delaying the action preserves the countdown, including its final second and TV Back", async t => {
+  const { v, slot } = await introPrompt(t, 10);
+  atCredits(v, 30);
+  assert.equal($("pl-skipseg").hidden, true);
+  assert.equal($("pl-skipseg-cancel").hidden, false);
+  assert.match($("pl-skipseg-cancel").textContent, /5s/);
+  press("s");
+  assert.equal(v.currentTime, 30);
+  playFor(4);
+  store.set(slot.key, JSON.stringify({ introPromptSeconds: 8 }));
+  storageChange(slot.key);
+  assert.match($("pl-skipseg-cancel").textContent, /1s/);
+  playFor(1);
+  assert.equal(v.currentTime, 90);
+  const next = await playEpisode("Cancel", { segments: [INTRO] });
+  atCredits(next, 30);
+  assert.equal(player.dismissPlayerSurface(), true);
+  playFor(12);
+  assert.equal(next.currentTime, 42);
+  assert.equal($("pl-skipseg").hidden, true);
+});
+
+test("an early action never starts the automatic clock early", async t => {
+  const { v } = await introPrompt(t, -10);
+  atCredits(v, 20);
+  assert.equal($("pl-skipseg").hidden, false);
+  playFor(9);
+  assert.equal(v.currentTime, 29);
+  playFor(1);
+  assert.equal($("pl-skipseg").textContent, "Skip Intro in 4s");
+  playFor(4);
+  assert.equal(v.currentTime, 90);
+});
+
+test("a positive delay leaves one visible second even on a short manual-only opening", async t => {
+  const { v } = await introPrompt(t, 10, { segments: [{ ...INTRO, end: 35, manualOnly: true }] });
+  atCredits(v, 33.49);
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 33.5);
+  assert.equal($("pl-skipseg").hidden, false);
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 35);
+});
+
+test("a lead respects zero, an adjacent recap, a preceding protected scene and a clipped end", async t => {
+  updateSettings({ autoSkipDelaySeconds: 0 });
+  const { v } = await introPrompt(t, -10, { segments: [{ ...INTRO, start: 3 }] });
+  atCredits(v, -1);
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 0);
+  assert.equal($("pl-skipseg").hidden, false);
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  player.setSkipSegments(player.currentPlayToken(), normaliseSkipTimeline([
+    { type: "recap", start: 1, end: 25 }, { type: "intro", start: 30, end: 90 },
+    { type: "post_credit", start: 26, end: 28.25 }, { type: "post_credit", start: 65.5, end: 80 },
+  ]));
+  atCredits(v, 23);
+  assert.equal($("pl-skipseg").textContent, "Skip Recap");
+  for (const position of [24.75, 25, 26, 28.24]) {
+    atCredits(v, position);
+    assert.equal($("pl-skipseg").hidden, true);
+  }
+  atCredits(v, 28.25);
+  assert.equal($("pl-skipseg").hidden, false);
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 65.5);
+});
+
+test("a lead cannot bypass the end guard on the previous segment or an ineligible opening", async t => {
+  const { v } = await introPrompt(t, -10, { segments: [{ kind: "recap", start: 2, end: 27 }, INTRO] });
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  atCredits(v, 26.75);
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 27);
+  assert.equal($("pl-skipseg").hidden, false);
+  player.setSkipSegments(player.currentPlayToken(), [{ ...INTRO, end: 31 }]);
+  atCredits(v, 28);
+  assert.equal($("pl-skipseg").hidden, true);
+});
+
+test("an early action rechecks chapter edits, seeking, stale viewers and removed sources", async t => {
+  const { v } = await introPrompt(t, -5, { segments: [] });
+  const cue = { text: "Opening", startTime: 30, endTime: 90 };
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [cue] }];
+  atCredits(v, 26);
+  const button = $("pl-skipseg");
+  assert.equal(button.hidden, false);
+  cue.endTime = 100;
+  button.click();
+  assert.equal(v.currentTime, 26);
+  atCredits(v, 27);
+  v.seeking = true;
+  button.click();
+  assert.equal(v.currentTime, 27);
+  v.seeking = false;
+  atCredits(v, 28);
+  state.viewer = "B";
+  button.click();
+  assert.equal(v.currentTime, 28);
+  state.viewer = "A";
+  const replacement = await playEpisode("Replacement");
+  button.click();
+  assert.deepEqual([v.currentTime, replacement.currentTime], [28, 600]);
+});
+
+test("the adjusted action waits through a paused seek and returns on settle or preview cancellation", async t => {
+  const { v } = await introPrompt(t, -5);
+  v.paused = true;
+  atCredits(v, 26);
+  const button = $("pl-skipseg");
+  assert.equal(button.hidden, false);
+  v.seeking = true;
+  v.dispatchEvent(new FakeEvent("seeking"));
+  assert.equal(button.hidden, true);
+  atCredits(v, 27);
+  v.seeking = false;
+  v.dispatchEvent(new FakeEvent("seeked"));
+  assert.equal(button.hidden, false);
+  movePointer("pointerdown", 45);
+  assert.equal(button.hidden, true);
+  press("s");
+  press("Escape");
+  assert.equal(button.hidden, false);
+  assert.equal(v.currentTime, 27);
+});
+
+test("the lead waits for pending story data and stays inside the final safe window", async t => {
+  const { v } = await introPrompt(t, -10, { skipTimingPending: true, segments: [] });
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [{ text: "Opening", startTime: 30, endTime: 90 }] }];
+  atCredits(v, 23);
+  assert.equal($("pl-skipseg").hidden, true);
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  player.setSkipSegments(player.currentPlayToken(), normaliseSkipTimeline({
+    post_credit: { start_ms: 25000, end_ms: 28000 },
+  }));
+  assert.equal($("pl-skipseg").hidden, true);
+  atCredits(v, 28);
+  assert.equal($("pl-skipseg").hidden, false);
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 90);
+});
+
+test("TV Up does not change the original volume shortcut after resetting the offset", async t => {
+  document.documentElement.classList.add("tv");
+  t.after(() => document.documentElement.classList.remove("tv"));
+  const { v, slot } = await introPrompt(t, 3);
+  atCredits(v, 33);
+  store.delete(slot.key);
+  storageChange(slot.key);
+  $("pl-stage").focus();
+  v.volume = 0.5;
+  press("ArrowUp");
+  assert.equal(v.volume, 0.6);
+  assert.equal(document.activeElement?.id, "pl-stage");
+});
+
+test("TV Up reaches the adjusted action, held OK cannot skip and Select returns focus", async t => {
+  document.documentElement.classList.add("tv");
+  t.after(() => document.documentElement.classList.remove("tv"));
+  const { v } = await introPrompt(t, -5);
+  atCredits(v, 26);
+  $("pl-stage").focus();
+  press("ArrowUp");
+  assert.equal(document.activeElement?.id, "pl-skipseg");
+  document.activeElement.dispatchEvent(keydown("Enter", { repeat: true }));
+  assert.equal(v.currentTime, 26);
+  press("Select");
+  assert.equal(v.currentTime, 90);
+  assert.equal(document.activeElement?.id, "pl-stage");
+});
+
+for (const seconds of [-10, 10]) for (const automatic of [false, true]) {
+  test(`TV focus returns when a ${automatic ? "countdown" : "button"} starts seeking immediately at offset ${seconds}`, async t => {
+    document.documentElement.classList.add("tv");
+    t.after(() => document.documentElement.classList.remove("tv"));
+    if (!automatic) updateSettings({ autoSkipDelaySeconds: 0 });
+    const { v } = await introPrompt(t, seconds);
+    atCredits(v, automatic ? INTRO.start : INTRO.start + seconds);
+    $("pl-stage").focus();
+    press("ArrowUp");
+    if (automatic && seconds < 0) press("ArrowRight");
+    const focused = automatic ? $("pl-skipseg-cancel") : $("pl-skipseg");
+    assert.equal(document.activeElement?.id, focused.id);
+    // Browser playhead assignments can mark the element seeking before the seeking event is queued.
+    let position = v.currentTime;
+    Object.defineProperty(v, "currentTime", {
+      get: () => position,
+      set(value) { position = value; v.seeking = true; },
+    });
+    if (automatic) {
+      for (let i = 0; i < 5; i++) {
+        position++;
+        v.dispatchEvent(new FakeEvent("timeupdate"));
+      }
+    } else press("Enter");
+    assert.equal(position, INTRO.end);
+    assert.equal(v.seeking, true);
+    assert.equal(focused.hidden, true);
+    assert.equal(document.activeElement?.id, "pl-stage");
+    v.dispatchEvent(new FakeEvent("seeking"));
+    v.seeking = false;
+    v.dispatchEvent(new FakeEvent("seeked"));
+    v.dispatchEvent(new FakeEvent("timeupdate"));
+    assert.equal(document.activeElement?.id, "pl-stage");
+  });
+}
+
+test("reset during playback restores the original manual prompt without changing auto-skip switches", async t => {
+  const { v, slot } = await introPrompt(t, -5);
+  atCredits(v, 26);
+  assert.equal($("pl-skipseg").hidden, false);
+  $("pl-skipseg").focus();
+  store.set(slot.key, JSON.stringify({ intro: false }));
+  storageChange(slot.key);
+  assert.equal($("pl-skipseg").hidden, true);
+  assert.equal(document.activeElement?.id, "pl-stage");
+  atCredits(v, 30);
+  assert.equal($("pl-skipseg").textContent, "Skip Intro");
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  assert.equal(host.querySelector(".pl-corner").classList.contains("intro-prompt"), false);
+});
+
 for (const kind of ["intro", "recap", "credits", "preview"]) {
   test("unrelated skip switches preserve four seconds of " + kind + " countdown", async t => {
     const { slot } = await skipViewerFixture(t);
@@ -1834,6 +2085,928 @@ test("retiring a prepared source unloads the paused element before any further p
     assert.equal(warm.src, undefined, event);
     assert.equal(warm.plays, 0);
     assert.equal(video(), v);
+    player.close();
+  }
+});
+
+function afterCreditsModel() {
+  const item = { id: "feature", name: "Feature", type: "movie" };
+  const picks = ["One", "Two"].map((name, i) => ({ item: { id: "choice" + i, type: "movie", name }, collection: !i }));
+  const opened = [];
+  let active = true, reads = 0;
+  const browse = { item, current: () => active, open: row => opened.push(row),
+    postPlay: () => { reads++; return picks; }, related: () => { throw Error("No new lookup"); } };
+  return { browse, item, picks, opened, revoke: () => { active = false; }, reads: () => reads };
+}
+
+test("after credits strip waits for real EOF and opens the selected Detail once without playing", async () => {
+  const model = afterCreditsModel();
+  await player.play("https://media.invalid/movie", "Feature", model);
+  const v = video();
+  const panel = () => host.querySelector(".post-play");
+  atCredits(v, 1450);
+  v.ended = true;
+  v.dispatchEvent(new FakeEvent("ended"));
+  assert.equal(panel(), null);
+  assert.equal(model.reads(), 0);
+  end(v);
+  assert.ok(panel());
+  assert.equal(panel().getAttribute("role"), "dialog");
+  assert.match(panel().textContent, /Next in collection/);
+  assert.match(panel().textContent, /More like this/);
+  assert.equal(panel().querySelector("img"), null, "a suggestion never starts loading artwork");
+  assert.equal(document.activeElement, panel().querySelector(".post-play-dismiss"));
+  assert.equal(player.playerGamepadTarget(), panel());
+  const scroll = new FakeEvent("wheel", { bubbles: true, deltaY: 150 });
+  panel().querySelector(".post-play-list").dispatchEvent(scroll);
+  assert.equal(scroll.defaultPrevented, false, "let the panel scroll");
+  assert.equal(v.currentTime, v.duration, "do not seek beneath the panel");
+  press("ArrowRight");
+  assert.match(document.activeElement.textContent, /One/);
+  player.handlePlayerGamepad({ action: "moveRight" });
+  assert.match(document.activeElement.textContent, /Two/);
+  const old = document.activeElement;
+  old.dispatchEvent(keydown("Enter", { repeat: true }));
+  assert.deepEqual(model.opened, []);
+  press("Enter");
+  old.click();
+  assert.deepEqual(model.opened, [model.picks[1].item]);
+  assert.equal(v.plays, 1);
+  assert.equal(panel(), null);
+});
+
+test("after credits dismiss, TV Back, replay and changed owners cannot act through a retired card", async () => {
+  for (const mode of ["button", "Back", "Escape", "play", "profile", "revoke", "changed"]) {
+    const model = afterCreditsModel();
+    await player.play("https://media.invalid/movie", "Feature", model);
+    const v = video();
+    end(v);
+    const old = host.querySelector(".post-play-choice");
+    assert.ok(old, mode);
+    if (mode === "Back") assert.equal(player.dismissPlayerSurface(), true);
+    if (mode === "button") host.querySelector(".post-play-dismiss").click();
+    if (mode === "Escape") press("Escape");
+    if (mode === "play") { v.ended = false; v.dispatchEvent(new FakeEvent("play")); }
+    if (mode === "profile") window.dispatchEvent(new Event("vortx:profile-changed"));
+    if (mode === "revoke") model.revoke();
+    if (mode === "changed") model.picks.shift();
+    old.click();
+    assert.equal(host.querySelector(".post-play"), null, mode);
+    assert.deepEqual(model.opened, [], mode);
+    assert.equal(player.isPlayerOpen(), true, mode);
+    end(v);
+    assert.equal(host.querySelector(".post-play"), null, "duplicate EOF is not another offer");
+  }
+});
+
+test("an episode handoff, a missing list or an open player menu takes precedence over suggestions", async () => {
+  for (const mode of ["next", "empty", "menu", "live", "no consent"]) {
+    const model = afterCreditsModel();
+    let advances = 0;
+    if (mode === "next") model.onNextEpisode = () => advances++;
+    if (mode === "empty") model.picks.length = 0;
+    if (mode === "live") model.live = true;
+    if (mode === "no consent") delete model.browse.postPlay;
+    await player.play("https://media.invalid/movie", "Feature", model);
+    if (mode === "menu") $("pl-settings-btn").click();
+    end();
+    assert.equal(host.querySelector(".post-play"), null, mode);
+    assert.equal(advances, mode === "next" ? 1 : 0);
+    assert.equal(model.reads(), mode === "empty" ? 1 : 0);
+  }
+});
+
+test("credits badges use only upcoming positive markers from this edition and never reveal descriptions", async () => {
+  const { normaliseSkipTimeline } = await import("./skip.ts");
+  const model = afterCreditsModel();
+  await player.play("https://media.invalid/movie", "Feature", model);
+  const v = video();
+  const badge = () => host.querySelector(".pl-credit-scene:not([hidden])")?.textContent;
+  assert.equal(badge(), undefined);
+  const feed = raw => player.setSkipSegments(player.currentPlayToken(), normaliseSkipTimeline(raw));
+  for (const marker of [{ start_ms: -1, end_ms: 200 }, { start_ms: 1510000, end_ms: null },
+    { start_ms: 1460000, end_ms: null, match: "out-of-range" }]) {
+    feed({ post_credit: marker });
+    assert.equal(badge(), undefined);
+  }
+  feed({ post_credit: { start_ms: 1460000, end_ms: null, title: "Spoiler" } });
+  assert.equal(badge(), "Post-credits scene");
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Mid-credits scene 1", startTime: 1390, endTime: 1410 },
+    { text: "Post credits scene in which something happens", startTime: 1480, endTime: 1490 },
+  ] }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  assert.equal(badge(), "Mid- and post-credits scenes");
+  atCredits(v, 1420);
+  assert.equal(badge(), "Post-credits scene");
+  atCredits(v, 1461);
+  assert.equal(badge(), undefined);
+  atCredits(v, 1330);
+  feed({});
+  assert.equal(badge(), "Mid-credits scene");
+  v.textTracks = [];
+  v.dispatchEvent(new FakeEvent("durationchange"));
+  assert.equal(badge(), undefined);
+});
+
+test("the shortlist sees only in-band track codes from a successfully playing direct file",async()=>{
+  const url="https://media.test/episode.mp4";
+  const received=[];
+  await player.play(url,"Title",{onSourceMedia:(...args)=>received.push(args)});
+  const v=video();
+  Object.assign(v,{currentSrc:url,videoWidth:1920,videoHeight:1080,audioTracks:[{enabled:true,language:"en",label:"hidden"}]});
+  const sidecar=document.createElement("track");
+  sidecar.track={kind:"subtitles",language:"ja",label:"untrusted"};
+  v.appendChild(sidecar);
+  v.textTracks=[sidecar.track,{kind:"subtitles",language:"fr",label:"private"},{kind:"metadata",language:"hi"}];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  assert.deepEqual(received,[]);
+  v.dispatchEvent(new FakeEvent("playing"));
+  assert.deepEqual(received,[[url,{seconds:1500,width:1920,height:1080,audio:["en"],captions:["fr"]}]]);
+  for (const options of [{live:true},{privatePlayback:true},{}]) {
+    await player.play(url,"Title",{...options,onSourceMedia:(...args)=>received.push(args)});
+    const latest=video();
+    if (!latest || latest===v) continue;
+    Object.assign(latest,{currentSrc:options.live || options.privatePlayback ? url : url+"?other",videoWidth:1280,videoHeight:720});
+    latest.dispatchEvent(new FakeEvent("playing"));
+  }
+  player.close();
+  assert.equal(received.length,1);
+});
+
+async function withShortcuts(t, map, mode = "web") {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-shortcuts").key + "." + mode;
+  document.documentElement.classList.toggle("tv", mode === "tv");
+  store.set(key, JSON.stringify(map));
+  t.after(() => { player.close(); store.delete(key); document.documentElement.classList.remove("tv"); });
+  return playEpisode("Shortcuts");
+}
+
+const liftKey = (key, code = key) => {
+  const event = new FakeEvent("keyup", { key, code, bubbles: true });
+  document.body.dispatchEvent(event);
+  return event;
+};
+
+test("custom playback shortcuts dispatch just one tap or hold, preserve physical releases and describe the new keys", async t => {
+  const v = await withShortcuts(t, { KeyK: { short: "mute", long: "playPause" } });
+  assert.equal($("pl-play").getAttribute("aria-keyshortcuts"), "Space");
+  assert.doesNotMatch($("pl-play").getAttribute("aria-label"), /Space\/K/);
+  assert.match($("pl-mute").getAttribute("aria-keyshortcuts"), /K/);
+  assert.match($("pl-play").getAttribute("title"), /hold K/i);
+  document.body.dispatchEvent(keydown("л", { code: "KeyK" }));
+  assert.equal(v.paused, false);
+  assert.equal(v.muted, false);
+  liftKey("k", "KeyQ");
+  assert.equal(v.muted, false);
+  assert.ok(liftKey("k", "KeyK").defaultPrevented);
+  assert.equal(v.muted, true);
+  assert.equal(v.paused, false);
+  press("k");
+  document.body.dispatchEvent(keydown("k", { repeat: true }));
+  fire(500);
+  assert.equal(v.paused, true);
+  assert.ok(liftKey("k", "KeyK").defaultPrevented);
+  assert.equal(v.muted, true);
+  assert.equal(v.paused, true);
+  assert.doesNotMatch($("pl-play").getAttribute("aria-label"), /Space\/K/);
+  assert.equal(waiting(500), 0);
+});
+
+test("custom playback shortcuts drop held actions on blur, editing, overlays, profile change and source replacement", async t => {
+  let v = await withShortcuts(t, { KeyK: { short: "mute", long: "playPause" } });
+  const clean = () => { assert.equal(v.paused, false); assert.equal(v.muted, false); };
+  for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { keyCode: 229 }, { isComposing: true }]) {
+    const event = keydown("k", init);
+    document.body.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, false);
+    liftKey("k", "KeyK");
+    clean();
+  }
+  press("k");
+  window.dispatchEvent(new Event("blur"));
+  liftKey("k", "KeyK");
+  clean();
+  press("k");
+  $("pl-settings-btn").click();
+  liftKey("k", "KeyK");
+  clean();
+  player.dismissPlayerSurface();
+  $("pl-stage").focus();
+  press("k");
+  const field = document.createElement("input");
+  document.body.appendChild(field);
+  field.focus();
+  liftKey("k", "KeyK");
+  clean();
+  field.remove();
+  $("pl-stage").focus();
+  press("k");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  liftKey("k", "KeyK");
+  clean();
+  v = await playEpisode("Replacement");
+  press("k");
+  v = await playEpisode("Fresh");
+  liftKey("k", "KeyK");
+  clean();
+  assert.equal(waiting(500), 0);
+});
+
+test("packaged TV uses a custom direction only on the bare picture and never seeks again after its hold", async t => {
+  const v = await withShortcuts(t, { ArrowLeft: { short: "playPause", long: "seekForward" } }, "tv");
+  $("pl-stage").focus();
+  press("ArrowLeft");
+  fire(500);
+  liftKey("ArrowLeft");
+  assert.equal(v.currentTime, 600 + (await import("./settings.ts")).getSettings().skipStep);
+  assert.equal(v.paused, false);
+  press("ArrowLeft");
+  liftKey("ArrowLeft");
+  assert.equal(v.paused, true);
+  $("pl-settings-btn").focus();
+  press("ArrowLeft");
+  liftKey("ArrowLeft");
+  assert.equal(v.paused, true);
+  assert.equal(waiting(500), 0);
+});
+
+test("controller playback shortcuts honor tap, hold, missed frames, Back and panel changes on the mounted player", async t => {
+  const v = await withShortcuts(t, { "pad-x": { short: "playPause", long: "seekForward" } });
+  const { createGamepadPoller } = await import("./gamepad.ts");
+  const buttons = Array.from({ length: 17 }, () => ({ value: 0, pressed: false }));
+  const pad = { index: 0, id: "Xbox", connected: true, mapping: "standard", buttons, axes: [0, 0] };
+  let clock = 0;
+  const events = [];
+  const poller = createGamepadPoller({
+    getGamepads: () => [pad], now: () => clock, context: () => "player", isEnabled: () => true,
+    shortcutTarget: player.playerGamepadTarget,
+    onAction: event => { events.push(event.action); player.handlePlayerGamepad(event); },
+  });
+  const read = (pressed, elapsed = 0) => { clock += elapsed; buttons[2].pressed = pressed; poller.poll(); };
+  read(false);
+  read(true);
+  assert.deepEqual(events, []);
+  read(false, 499);
+  assert.equal(v.paused, true);
+  read(true);
+  read(true, 500);
+  read(true, 800);
+  read(false);
+  read(true);
+  read(false, 700);
+  assert.deepEqual(events, ["playPause", "seekForward", "seekForward"]);
+  assert.equal(v.currentTime, 600 + 2 * (await import("./settings.ts")).getSettings().skipStep);
+  read(true);
+  buttons[1].pressed = true; read(true, 50);
+  buttons[1].pressed = false; read(false, 100);
+  assert.deepEqual(events, ["playPause", "seekForward", "seekForward", "back"]);
+  read(true);
+  $("pl-settings-btn").click();
+  read(false, 200);
+  player.dismissPlayerSurface();
+  read(true);
+  pad.connected = false; read(true, 300);
+  pad.connected = true; read(true, 800);
+  read(false);
+  assert.equal(events.length, 4);
+});
+
+test("invalid playback shortcuts cannot claim navigation or change a supported key's stock action", async t => {
+  const v = await withShortcuts(t, {
+    Escape: { short: "mute", long: "none" }, Enter: { short: "playPause", long: "none" },
+    KeyK: { short: "mute", long: "mute" }, KeyJ: { short: "close", long: "none" },
+  });
+  press("Enter");
+  assert.equal(v.paused, false);
+  press("k");
+  assert.equal(v.paused, true);
+  assert.equal(v.muted, false);
+  press("Escape");
+  assert.equal(player.isPlayerOpen(), false);
+});
+
+test("the I binding yields to hardware Info and a focused seek slider keeps its accessible arrows", async t => {
+  const v = await withShortcuts(t, {
+    KeyI: { short: "mute", long: "none" }, ArrowRight: { short: "playPause", long: "none" },
+  });
+  press("i"); liftKey("i", "KeyI");
+  assert.ok(v.muted);
+  assert.equal($("pl-menu-settings").hidden, true);
+  assert.equal($("pl-settings-btn").getAttribute("aria-keyshortcuts"), null);
+  $("pl-stage").dispatchEvent(keydown("Info", { keyCode: 457 }));
+  assert.ok(host.querySelector(".pl-info"));
+  player.dismissPlayerSurface();
+  $("pl-seek").focus();
+  press("ArrowRight"); liftKey("ArrowRight");
+  fire(200);
+  assert.equal(v.currentTime, 600 + (await import("./settings.ts")).getSettings().skipStep);
+  assert.equal(v.paused, false);
+});
+
+test("TV Back cancels a custom hold before hiding controls, and TV OK still opens playback info", async t => {
+  window.webOS = {};
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  (await import("./tvnav.ts")).initTvPlatform();
+  const v = await withShortcuts(t, { ArrowRight: { short: "seekForward", long: "playPause" } }, "tv");
+  const stage = $("pl-stage");
+  stage.focus();
+  for (const keyCode of [461, 10009]) {
+    press("ArrowRight");
+    stage.dispatchEvent(keydown("Unidentified", { keyCode }));
+    assert.equal(waiting(500), 0);
+    liftKey("ArrowRight");
+    assert.equal(v.paused, false);
+    assert.equal(v.currentTime, 600);
+    assert.ok(player.isPlayerOpen());
+  }
+  press("Enter");
+  assert.ok(host.querySelector(".pl-info"));
+});
+
+test("controller Back cancels a keyboard hold even when it only hides the control bar", async t => {
+  const { controllerNavigate } = await import("./tvnav.ts");
+  const v = await withShortcuts(t, { KeyK: { short: "mute", long: "playPause" } });
+  press("k");
+  assert.equal(waiting(500), 1);
+  assert.ok(controllerNavigate("back"));
+  assert.equal(waiting(500), 0);
+  liftKey("k", "KeyK");
+  assert.equal(v.paused, false);
+  assert.equal(v.muted, false);
+  assert.ok(player.isPlayerOpen());
+});
+
+async function upNextFixture({ autoplay = true, countdown = true, segments = [], ...options } = {}) {
+  const events = [];
+  let active = true;
+  const upNext = {
+    read: () => active ? { code: "S1E2", title: "A quiet morning", description: "A new dawn",
+      artwork: "https://still.invalid/next.jpg", compact: false, countdown, autoplay } : null,
+    automatic: () => active && autoplay,
+    choose: () => events.push("sources"),
+  };
+  await player.play("https://media.test/one.mp4", "Show", {
+    item: { id: "tt44", type: "series", name: "Show", resumeId: "tt44:1:1" },
+    onNextEpisode: () => events.push("play"), upNext, skipSegments: segments, ...options,
+  });
+  const v = video();
+  v.paused = false;
+  return { v, events, retire: () => { active = false; } };
+}
+
+test("Up next counts real playback, clears on seek and stale metadata, and never advances on a timer", async () => {
+  const { v, events, retire } = await upNextFixture();
+  atCredits(v, 1399);
+  assert.equal($("up-next").hidden, true);
+  atCredits(v, 1479.5);
+  assert.equal($("up-next").hidden, false);
+  assert.match($("up-next-status").textContent, /Autoplay/);
+  assert.equal($("up-next-time").textContent, "21s");
+  assert.equal($("up-next-title").textContent, "A quiet morning");
+  assert.equal($("up-next-description").textContent, "A new dawn");
+  assert.equal($("up-next-art").getAttribute("src"), "https://still.invalid/next.jpg");
+  v.pause();
+  now += HOUR;
+  assert.match($("up-next-status").textContent, /paused/i);
+  assert.equal($("up-next-time").textContent, "21s");
+  assert.deepEqual(events, []);
+  await v.play();
+  v.seeking = true;
+  v.dispatchEvent(new FakeEvent("seeking"));
+  assert.equal($("up-next").hidden, true);
+  assert.equal($("up-next-art").getAttribute("src"), null);
+  v.seeking = false;
+  atCredits(v, 1499);
+  const choice = $("up-next-source");
+  retire();
+  choice.click();
+  atCredits(v, 1499.8);
+  assert.equal($("up-next").hidden, true);
+  assert.equal($("up-next-title").textContent, "");
+  end(v);
+  assert.deepEqual(events, []);
+});
+
+for (const autoplay of [true, false]) {
+  test("Up next offers explicit source and credits actions with the countdown hidden and autoplay " + autoplay, async () => {
+    const { v, events } = await upNextFixture({ autoplay, countdown: false });
+    atCredits(v);
+    assert.equal($("up-next").hidden, false);
+    assert.match($("up-next-status").textContent, autoplay ? /Autoplay at end/ : /Autoplay off/);
+    assert.equal($("up-next-time").textContent, "");
+    assert.equal($("up-next-time").hidden, true);
+    assert.equal($("up-next-stay").textContent, "Watch credits");
+    const button = $("up-next-source");
+    button.focus();
+    button.dispatchEvent(new FakeEvent("pointerenter", { bubbles: true }));
+    assert.deepEqual(events, []);
+    button.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+    end(v);
+    assert.deepEqual(events, [], "EOF cannot win between the press and release");
+    button.click();
+    button.click();
+    end(v);
+    assert.deepEqual(events, ["sources"]);
+  });
+}
+
+test("Up next autoplay off leaves media preparation and the manual Play next action available at EOF", async () => {
+  let prepared = 0;
+  const { v, events } = await upNextFixture({ autoplay: false, onPrepareNextEpisode: () => prepared++ });
+  atCredits(v, 1470);
+  assert.equal(prepared, 1);
+  end(v);
+  assert.deepEqual(events, []);
+  assert.equal($("up-next").hidden, false);
+  $("up-next-play").click();
+  $("up-next-source").click();
+  assert.deepEqual(events, ["play"]);
+});
+
+test("Up next TV focus reaches Watch credits and Choose source, with Back cancelling both autoplay and credit skip", async () => {
+  document.documentElement.classList.add("tv");
+  try {
+    const { v, events } = await upNextFixture({ segments: [{ kind: "credits", start: 1300, end: 1498 }] });
+    atCredits(v, 1310);
+    $("pl-stage").focus();
+    press("ArrowUp");
+    assert.equal(document.activeElement, $("up-next-stay"));
+    press("ArrowRight");
+    assert.equal(document.activeElement, $("up-next-source"));
+    press("Escape");
+    assert.equal(document.activeElement, $("pl-stage"));
+    assert.equal($("up-next").hidden, true);
+    playFor(7);
+    assert.equal(v.currentTime, 1317);
+    end(v);
+    assert.deepEqual(events, []);
+    press("n");
+    assert.deepEqual(events, ["play"]);
+  } finally { document.documentElement.classList.remove("tv"); }
+});
+
+test("Up next recomputes chapter protection on a button press even if the track changed in place", async () => {
+  const { v, events } = await upNextFixture();
+  const cue = { text: "End sequence", startTime: 1485, endTime: 1497 };
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [cue] }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  atCredits(v, 1450);
+  assert.equal($("up-next").hidden, false);
+  cue.text = "Post-credits scene";
+  $("up-next-source").click();
+  assert.deepEqual(events, []);
+  assert.equal($("up-next").hidden, true);
+  atCredits(v, 1498);
+  assert.equal($("up-next").hidden, false);
+  $("up-next-source").click();
+  assert.deepEqual(events, ["sources"]);
+});
+
+test("Up next suppresses a last-frame release click on the picture, keeps credits, and still allows a deliberate Next", async () => {
+  const { v, events } = await upNextFixture();
+  atCredits(v);
+  $("up-next-stay").dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+  $("pl-stage").click();
+  assert.equal(v.paused, false);
+  end(v);
+  assert.deepEqual(events, []);
+  press("n");
+  assert.deepEqual(events, ["play"]);
+});
+
+test("Up next clears on tab withdrawal and refreshes during a pause without rearming autoplay", async () => {
+  const { v, events, retire } = await upNextFixture();
+  atCredits(v, 1450);
+  v.pause();
+  try {
+    document.hidden = true;
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    assert.equal($("up-next").hidden, true);
+    assert.equal($("up-next-art").getAttribute("src"), null);
+    document.hidden = false;
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    assert.equal($("up-next").hidden, false);
+    retire();
+    storageChange("vortx.web.profiles.v1");
+    assert.equal($("up-next").hidden, true);
+    end(v);
+    assert.deepEqual(events, []);
+  } finally { document.hidden = false; }
+});
+
+test("Up next identifies automatic EOF separately from the viewer's Play next request", async () => {
+  for (const automatic of [true, false]) {
+    const requests = [];
+    const { v } = await upNextFixture({ onNextEpisode: reason => requests.push(reason) });
+    atCredits(v, 1499);
+    if (!automatic) $("up-next-play").click();
+    end(v);
+    assert.deepEqual(requests, [automatic ? "eof" : undefined]);
+    player.close();
+  }
+});
+
+test("Up next gamepad can enter from the transport and select a source while other controls fade", async () => {
+  const { v, events } = await upNextFixture();
+  atCredits(v, 1475);
+  $("pl-play").focus();
+  player.handlePlayerGamepad({ action: "moveUp" });
+  assert.equal(document.activeElement, $("up-next-stay"));
+  player.handlePlayerGamepad({ action: "moveRight" });
+  assert.equal(document.activeElement, $("up-next-source"));
+  $("pl-stage").classList.add("pl-hidden");
+  player.handlePlayerGamepad({ action: "select" });
+  assert.deepEqual(events, ["sources"]);
+});
+
+test("a remounted retired end panel cannot open a title", async () => {
+  const { showPostPlay } = await import("./postPlayView.ts");
+  const model = afterCreditsModel();
+  const panel = showPostPlay(host, model.browse, () => true, () => {});
+  assert.ok(panel.dismiss());
+  host.appendChild(panel.root);
+  panel.root.querySelector(".post-play-choice").click();
+  assert.deepEqual(model.opened, []);
+});
+
+const skipChoice = action => host.querySelector('[data-title-skip="' + action + '"]');
+async function titlePlayback(t, { id = "tt1234567", number = 1, film = false, stale = false, ...options } = {}) {
+  const { viewerLocal } = await skipViewerFixture(t);
+  const viewer = viewerLocal("title-skips");
+  t.after(() => store.delete(viewer.key));
+  const episode = film ? undefined : { id: id + ":1:" + number, season: 1, episode: number };
+  const item = { id, name: "Secret title", type: film ? "movie" : "series", resumeId: episode?.id ?? id };
+  let current = !stale;
+  const browse = { item, episode, episodes: () => [episode], current: () => current, sources: () => [] };
+  await player.play("https://media.invalid/private-locator", item.name, {
+    item, browse, subtitleEpisode: episode, ...options,
+  });
+  const v = video();
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: [
+    { text: "Recap", startTime: 0, endTime: 30 }, { text: "Intro", startTime: 30, endTime: 90 },
+    { text: "Credits", startTime: 1320, endTime: 1500 }, { text: "Stinger", startTime: 1450, endTime: 1498 },
+  ] }];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  atCredits(v, 40);
+  return { v, viewer, episode, revoke: () => { current = false; } };
+}
+function openTitleSkips() {
+  $("pl-settings-btn").click();
+  assert.ok(skipChoice("open") && !skipChoice("open").closest("[hidden]"));
+  skipChoice("open").click();
+}
+function chooseSkip(kind, mode) {
+  skipChoice(kind).click();
+  skipChoice(kind + "-" + mode).click();
+}
+
+test("this series remembers only explicit choices across episodes, not a film, and keeps manual skip after Never", async t => {
+  const { viewer, v } = await titlePlayback(t);
+  assert.equal(store.has(viewer.key), false);
+  openTitleSkips();
+  chooseSkip("intro", "never");
+  assert.equal($("pl-skipseg").hidden, true);
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  playFor(6);
+  assert.equal(v.currentTime, 46);
+  assert.match(skipChoice("now").textContent, /Skip Intro/);
+  skipChoice("now").click();
+  assert.equal(v.currentTime, 90);
+  assert.doesNotMatch(viewer.key + store.get(viewer.key), /tt1234567|Secret title|media.invalid|private-locator|:1:1/);
+  const { v: second } = await titlePlayback(t, { number: 2 });
+  playFor(6);
+  assert.equal(second.currentTime, 46);
+  assert.equal($("pl-skipseg").hidden, true);
+  await titlePlayback(t, { film: true });
+  assert.equal($("pl-skipseg-cancel").hidden, false);
+  openTitleSkips();
+  chooseSkip("credits", "ask");
+  assert.equal(Object.keys(JSON.parse(store.get(viewer.key))).length, 2);
+  skipChoice("reset").click();
+  assert.equal(Object.keys(JSON.parse(store.get(viewer.key))).length, 1);
+  skipChoice("forget").click();
+  assert.equal(store.has(viewer.key), true);
+  skipChoice("confirm").click();
+  assert.equal(store.has(viewer.key), false);
+});
+
+test("Ask, hidden prompts and explicit Auto stay independent, cancellable and safe on packaged TV", async t => {
+  document.documentElement.classList.add("tv");
+  t.after(() => document.documentElement.classList.remove("tv"));
+  updateSettings({ autoSkipDelaySeconds: 0 });
+  const { v } = await titlePlayback(t);
+  openTitleSkips();
+  chooseSkip("intro", "ask");
+  assert.equal($("pl-skipseg").textContent, "Skip Intro");
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  skipChoice("intro-prompt").click();
+  assert.equal($("pl-skipseg").hidden, true);
+  chooseSkip("recap", "auto");
+  skipChoice("recap-prompt").click();
+  chooseSkip("credits", "auto");
+  assert.equal(player.dismissPlayerSurface(), true);
+  assert.equal(document.activeElement, skipChoice("open"));
+  player.dismissPlayerSurface();
+  atCredits(v, 10);
+  assert.equal($("pl-skipseg").hidden, true);
+  assert.match($("pl-skipseg-cancel").textContent, /recap in 5s/i);
+  $("pl-stage").focus();
+  press("ArrowUp");
+  assert.equal(document.activeElement, $("pl-skipseg-cancel"));
+  press("Select");
+  playFor(6);
+  assert.equal(v.currentTime, 16);
+  atCredits(v, 1400);
+  playFor(5);
+  assert.equal(v.currentTime, 1450);
+});
+
+test("agreement mode explains missing or conflicting evidence, and rechecks the original viewer and mounted cues", async t => {
+  const { skipReply } = await import("./skip.ts");
+  updateSettings({ onlineSkipSuggestions: true });
+  t.after(() => updateSettings({ onlineSkipSuggestions: false }));
+  const { v, revoke } = await titlePlayback(t);
+  openTitleSkips();
+  skipChoice("agreement").click();
+  assert.match(skipChoice("intro-note").textContent, /second|one source/i);
+  playFor(7);
+  assert.equal(v.currentTime, 47);
+  const feed = start_ms => player.setSkipSegments(player.currentPlayToken(),
+    skipReply({ key: "imdb:tt1234567:1:1", duration_ms: 1500000,
+      segments: { intro: { start_ms, end_ms: 90000, match: "exact" } } }, "imdb:tt1234567:1:1"));
+  feed(20000);
+  assert.match(skipChoice("intro-note").textContent, /disagree|conflict/i);
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  feed(30000);
+  assert.match(skipChoice("intro-note").textContent, /agree/i);
+  assert.equal($("pl-skipseg-cancel").hidden, false);
+  player.dismissPlayerSurface();
+  player.dismissPlayerSurface();
+  playFor(4);
+  v.textTracks[0].cues[1].startTime = 33;
+  playFor(1);
+  assert.equal(v.currentTime, 52);
+  feed(33000);
+  playFor(4);
+  revoke();
+  playFor(1);
+  assert.equal(v.currentTime, 57);
+  assert.equal(skipChoice("open")?.closest("[hidden]") != null || !skipChoice("open"), true);
+});
+
+test("stale clicks, storage failure and a switched source cannot save or skip for the wrong title", async t => {
+  const { v, viewer } = await titlePlayback(t);
+  openTitleSkips();
+  const set = localStorage.setItem;
+  localStorage.setItem = () => { throw Error("full"); };
+  try {
+    chooseSkip("intro", "ask");
+    assert.match(skipChoice("status").textContent, /could not|unable/i);
+    assert.equal(store.has(viewer.key), false);
+  } finally { localStorage.setItem = set; }
+  chooseSkip("intro", "never");
+  const saved = store.get(viewer.key);
+  const old = skipChoice("now"), reset = skipChoice("reset");
+  await titlePlayback(t, { id: "tt9876543" });
+  old.click();
+  reset.click();
+  assert.equal(store.get(viewer.key), saved);
+  assert.equal(v.currentTime, 40);
+  assert.equal(video().currentTime, 40);
+  openTitleSkips();
+  skipChoice("intro").click();
+  const delayed = skipChoice("intro-auto");
+  store.delete(viewer.key);
+  delayed.click();
+  assert.equal(store.has(viewer.key), false);
+});
+
+test("private, live, malformed and unverified titles never expose title controls", async t => {
+  for (const options of [{ privatePlayback: true }, { live: true }, { id: "https://bad.test/" },
+    { id: "tt1234567:1:1" }, { number: 0 }, { stale: true }]) {
+    await titlePlayback(t, options);
+    $("pl-settings-btn").click();
+    assert.ok(!skipChoice("open") || skipChoice("open").closest("[hidden]"));
+    player.close();
+  }
+});
+
+test("a hidden countdown pauses behind settings and while the tab is hidden, and S still skips a hidden prompt", async t => {
+  const { v } = await titlePlayback(t);
+  openTitleSkips();
+  chooseSkip("intro", "auto");
+  skipChoice("intro-prompt").click();
+  playFor(6);
+  assert.equal(v.currentTime, 46);
+  player.dismissPlayerSurface();
+  player.dismissPlayerSurface();
+  try {
+    document.hidden = true;
+    playFor(7);
+    assert.equal(v.currentTime, 53);
+  } finally { document.hidden = false; }
+  $("pl-stage").focus();
+  press("s");
+  assert.equal(v.currentTime, 90);
+});
+
+test("a second source never authorises a seek after the viewer withdraws online estimates", async t => {
+  updateSettings({ onlineSkipSuggestions: true });
+  t.after(() => updateSettings({ onlineSkipSuggestions: false }));
+  const { skipReply } = await import("./skip.ts");
+  const { v } = await titlePlayback(t);
+  openTitleSkips();
+  skipChoice("agreement").click();
+  player.dismissPlayerSurface();
+  player.dismissPlayerSurface();
+  const timing = skipReply({ imdb_id: "tt1234567", season: 1, episode: 1, duration_ms: 1500000, segments: {
+    intro: { start_ms: 30000, end_ms: 90000, match: "exact" },
+    post_credit: { start_ms: 1430000, end_ms: 1440000 },
+  } }, "imdb:tt1234567:1:1");
+  player.setSkipSegments(player.currentPlayToken(), timing);
+  playFor(4);
+  assert.match($("pl-skipseg").textContent, /1s/);
+  updateSettings({ onlineSkipSuggestions: false });
+  updateSettings({ onlineSkipSuggestions: true });
+  playFor(2);
+  assert.equal(v.currentTime, 46);
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  atCredits(v, 1390);
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 1430, "the protection survives withdrawal");
+});
+
+test("agreement enables only a supported matching chapter, with the viewer's delay and an explicit Auto override", async t => {
+  updateSettings({ onlineSkipSuggestions: true, autoSkipDelaySeconds: 10 });
+  t.after(() => updateSettings({ onlineSkipSuggestions: false }));
+  const { slot } = await skipViewerFixture(t);
+  store.set(slot.key, JSON.stringify({ intro: false }));
+  const { skipReply } = await import("./skip.ts");
+  const { v } = await titlePlayback(t);
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  openTitleSkips();
+  chooseSkip("intro", "auto");
+  skipChoice("agreement").click();
+  player.dismissPlayerSurface();
+  player.dismissPlayerSurface();
+  const token = player.currentPlayToken();
+  player.setSkipSegments(token, skipReply({ key: "imdb:tt1234567:1:1", duration_ms: 1500000, segments: {
+    intro: { start_ms: 31000, end_ms: 91000, match: "exact" },
+  } }, "imdb:tt1234567:1:1"));
+  playFor(9);
+  assert.equal(v.currentTime, 49);
+  playFor(1);
+  assert.equal(v.currentTime, 90);
+  v.textTracks = [];
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  atCredits(v, 40);
+  playFor(11);
+  assert.equal(v.currentTime, 51, "an exact estimate on its own cannot trigger a skip");
+});
+
+test("a malformed title preference fails to manual and can be forgotten without a repair write", async t => {
+  const { viewer, v } = await titlePlayback(t);
+  store.set(viewer.key, "");
+  storageChange(viewer.key);
+  playFor(6);
+  assert.equal(v.currentTime, 46);
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  openTitleSkips();
+  assert.match(skipChoice("status").textContent, /could not be read/i);
+  assert.equal(store.get(viewer.key), "");
+  skipChoice("forget").click();
+  skipChoice("confirm").click();
+  assert.equal(store.has(viewer.key), false);
+});
+
+test("ordinary samples reuse the same title choice, with a fresh ownership check before the automatic seek", async t => {
+  const { viewer, v } = await titlePlayback(t);
+  const get = localStorage.getItem;
+  let reads = 0;
+  localStorage.getItem = key => { if (key === viewer.key) reads++; return get(key); };
+  try {
+    playFor(4);
+    assert.equal(reads, 0);
+    playFor(1);
+    assert.equal(v.currentTime, 90);
+    assert.equal(reads, 1);
+  } finally { localStorage.getItem = get; }
+});
+
+test("the open preview follows late timing away from the playhead, and a retired floating action cannot seek", async t => {
+  const { skipReply } = await import("./skip.ts");
+  const { v, revoke } = await titlePlayback(t);
+  atCredits(v, 350);
+  openTitleSkips();
+  assert.match(skipChoice("intro-note").textContent, /0:30.*1:30/);
+  player.setSkipSegments(player.currentPlayToken(), skipReply({ segments: {
+    intro: { start_ms: 20000, end_ms: 85000 },
+  } }, "imdb:tt1234567:1:1"));
+  assert.match(skipChoice("intro-note").textContent, /disagree/i);
+  player.dismissPlayerSurface();
+  player.dismissPlayerSurface();
+  atCredits(v, 40);
+  assert.equal($("pl-skipseg").hidden, false);
+  revoke();
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, 40);
+});
+
+test("a matching shape for another episode cannot satisfy strict mode even with this player token", async t => {
+  updateSettings({ onlineSkipSuggestions: true });
+  t.after(() => updateSettings({ onlineSkipSuggestions: false }));
+  const { skipReply } = await import("./skip.ts");
+  const { v } = await titlePlayback(t);
+  openTitleSkips();
+  skipChoice("agreement").click();
+  player.dismissPlayerSurface();
+  player.dismissPlayerSurface();
+  player.setSkipSegments(player.currentPlayToken(), skipReply({ imdb_id: "tt1234567", season: 1, episode: 2, duration_ms: 1500000, segments: {
+    intro: { start_ms: 30000, end_ms: 90000, match: "exact" },
+  } }, "imdb:tt1234567:1:2"));
+  playFor(6);
+  assert.equal(v.currentTime, 46);
+});
+
+test("an explicit Watch credits survives rewinding into earlier credits that lead to a protected scene", async t => {
+  const { v } = await titlePlayback(t, { onNextEpisode() {} });
+  openTitleSkips();
+  chooseSkip("credits", "auto");
+  player.dismissPlayerSurface();
+  player.dismissPlayerSurface();
+  atCredits(v, 1499);
+  $("pl-stay").click();
+  atCredits(v, 1400);
+  playFor(6);
+  assert.equal(v.currentTime, 1406);
+});
+
+test("matching subtitle coordinates cannot overrule the selected playback episode for title agreement", async t => {
+  updateSettings({ onlineSkipSuggestions: true });
+  t.after(() => updateSettings({ onlineSkipSuggestions: false }));
+  const { skipReply } = await import("./skip.ts");
+  const { v } = await titlePlayback(t, { number: 1, subtitleEpisode: { season: 1, episode: 2 } });
+  openTitleSkips();
+  skipChoice("agreement").click();
+  player.dismissPlayerSurface();
+  player.dismissPlayerSurface();
+  const key = "imdb:tt1234567:1:2";
+  player.setSkipSegments(player.currentPlayToken(), skipReply({ key, duration_ms: 1500000, segments: {
+    intro: { start_ms: 30000, end_ms: 90000, match: "exact" },
+  } }, key));
+  playFor(6);
+  assert.equal(v.currentTime, 46);
+});
+
+test("only a confirmed active main English track supplies revocable EOF evidence, separate from the full inventory", async () => {
+  const url = "https://media.test/episode.mp4";
+  const main = { kind: "main", language: "en-GB", enabled: true };
+  for (const [tracks, confirmed] of [
+    [[main], true], [[main, { language: "fr", enabled: false, kind: "main" }], true],
+    [[{ ...main, enabled: false }], false], [[{ ...main, kind: "commentary" }], false],
+    [[{ ...main, label: "Director commentary" }], false], [[{ ...main, kind: "descriptions" }], false],
+    [[{ ...main, language: "nl" }], false], [[{ ...main, label: "NLD" }], false],
+    [[{ ...main, kind: "" }], false], [[main, main], false], [[], false],
+  ]) {
+    let evidence, inventory;
+    await player.play(url, "Title", {
+      onSourceMedia: (_, media) => { inventory = media; },
+      onMainEnglish: (_, value) => { evidence = value; },
+    });
+    const v = video();
+    Object.assign(v, { currentSrc: url, videoWidth: 1920, videoHeight: 1080, audioTracks: structuredClone(tracks) });
+    v.dispatchEvent(new FakeEvent("playing"));
+    assert.equal(inventory.audio.length, tracks.length);
+    assert.equal(!!evidence, confirmed);
+    if (confirmed) {
+      assert.equal(evidence.current(), true);
+      v.audioTracks[0].enabled = false;
+      assert.equal(evidence.current(), false);
+      v.audioTracks[0].enabled = true;
+      v.audioTracks[0].label = "Audio description";
+      assert.equal(evidence.current(), false);
+    }
+    player.close();
+    if (confirmed) assert.equal(evidence.current(), false);
+  }
+});
+
+test("an automatically matched unlabelled file must confirm its main English audio before playback is credited", async () => {
+  const url = "https://media.test/episode.mp4";
+  for (const [tracks, ok] of [[[], false], [[{ enabled: false, language: "en", kind: "main" }], false],
+    [[{ enabled: true, language: "en", kind: "commentary" }], false], [[{ enabled: true, language: "en", kind: "main" }], true]]) {
+    let choices = 0, measured = 0;
+    await player.play(url, "Title", {
+      continuity: { language: "en", requireMainEnglish: true, minimumHeight: 1080, minimumFloor: 1080,
+        current: () => true, automatic: () => true, measured: () => measured++, choose: () => choices++ },
+    });
+    const v = video();
+    Object.assign(v, { currentSrc: url, videoWidth: 1920, videoHeight: 1080, audioTracks: tracks });
+    v.dispatchEvent(new FakeEvent("playing"));
+    assert.deepEqual([measured, choices], ok ? [1, 0] : [0, 1]);
     player.close();
   }
 });

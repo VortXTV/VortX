@@ -171,5 +171,114 @@ require(selectedEditorial.contains("definitions.first(where: { $0.id == id })") 
         selectedEditorial.contains("return await fetch(definition: definition)") && !selectedEditorial.contains("fetchAll") &&
         appearance.contains("ForEach(defaults.currentCollections())"),
         "editorial folders resolve only a known selected definition without loading every rail")
+let layout = source("app/SourcesShared/HomeCatalogueEditor.swift")
+let projected = source("app/SourcesShared/HomeCatalogueRows.swift")
+for (platform, home) in [("TV", tv), ("iOS/Mac", touch)] {
+    require(home.contains("HomeCatalogueEditorLink()") && home.contains("HomeCatalogueRows("),
+            "\(platform) presents the live editor from Home and projects folders into the real board")
+    require(home.contains("visibleHomeRows") && home.contains("loadBoardRowNextPage(row"),
+            "\(platform) uses visible rows for Home suggestions and retains original row pagination")
+}
+require(layout.contains("Group catalogues") && layout.contains("Reset layout") &&
+        layout.contains("AddonsView()") && layout.contains("XperienceCollectionsBrowserView()") &&
+        layout.contains("Move to folder") && layout.contains("Rename folder") &&
+        layout.contains("Remove folder") && layout.contains("Move up") && layout.contains("Move down"),
+        "shared editor exposes grouping, native installation, import and remote-friendly controls")
+require(projected.contains("ForEach") && projected.contains(".focused(") &&
+        projected.contains("refreshHomeCatalogueDemand") && !projected.contains("URLSession"),
+        "Home folder expansion keeps stable focus and requests the visible board window without per-title requests")
+require(collections.contains("HomeCatalogueLayout.collection(") &&
+        collections.contains("imports.namespaces.flatMap(CurationImportProjection.collections)") &&
+        collections.contains("ticket.isCurrent") && collections.contains("lifetime.bindImports(ticket.importFingerprints)"),
+        "Home projects selected saved Xperience groups through the existing guarded folder destinations")
+require(projected.contains("homeProfilePublished") && layout.contains("@ObservedObject private var store = HomeCatalogueStore.shared") &&
+        layout.contains("onDismiss:") && collections.contains(".onReceive(homeLayout.editorClosed)") &&
+        collections.contains("original == homeLayout.owner"),
+        "late owner publication refreshes Home and a completed editor reloads stale imports only for its viewer")
+let profiles = source("app/SourcesShared/Profiles.swift")
+let removal = profiles.components(separatedBy: "try await CoreBridge.shared.deleteNativeProfile(profile.id, target: captured)").last?
+    .components(separatedBy: "catch {").first ?? ""
+require(removal.contains("HomeCatalogueStore.shared.purge(account: binding.credential.namespace, profileID: profile.id)") &&
+        projected.contains("if cached?.key == key"), "acknowledged removal purges only the deleted profile's local layout and cache")
+let dedicated = source("app/SourcesShared/HomeBingeCatView.swift")
+let transfer = source("app/SourcesShared/HomeCatalogueExportView.swift")
+let filtered = source("app/SourcesShared/HomeGenreView.swift")
+let tvCard = source("app/SourcesTV/SharedUI.swift")
+require(layout.contains("Hide repeated titles") && layout.contains("Reset this row") &&
+        layout.contains("Row preview") && layout.contains("RowStyle.Shape.allCases") &&
+        layout.contains("RowStyle.Ranking.allCases") && layout.contains("constrainOversizedItems: true"),
+        "catalogue row controls wrap, preview their choices and reset independently")
+require(projected.contains("HomeCatalogueCardCache()") && projected.contains("PosterImageLoader.cached(") &&
+        !projected.contains("PosterImageLoader.load(") && !projected.contains("AsyncImage") &&
+        projected.contains("cards.pageControls.contains(id)") && projected.contains("cards.rows[id]"),
+        "the shared Home uses the projected cards, explicit paging and memory-only folder art")
+require(touch.contains("homeCatalogueShape") && touch.contains("HomeCatalogueKeyboard.self") &&
+        tv.contains("homeCatalogueShape") && tvCard.contains("homeCatalogueShape") &&
+        filtered.contains("homeCatalogueShape") && filtered.contains("store.layout.hideRepeats"),
+        "phone, tablet, Mac keyboard, TV wall, TV rail and genre rows consume the shared choices")
+let results = source("app/SourcesShared/HomeGenreResults.swift")
+require(touch.contains("cataloguePresentation.keyboardRails(") &&
+        touch.contains(".onPreferenceChange(HomeGenreKeyboard.self)") &&
+        touch.contains(".environment(\\.homeGenreFocus, $macFocus)") &&
+        filtered.contains(".focused(focus, equals: target)") &&
+        filtered.contains(".preference(key: HomeGenreKeyboard.self") &&
+        filtered.contains("scrollTo("),
+        "Mac arrows follow the displayed filtered rails with a distinct focus namespace, scrolling and a shared focus binding")
+require(layout.contains("HomeGenreCatalogues.missing(") &&
+        layout.contains("let missing = inventory.missing") && !layout.contains("unavailable.subtracting("),
+        "missing-filter cleanup does not treat hidden or disabled installations as removed")
+require(layout.contains("HomeGenrePicker(") && layout.contains("setGenre(") &&
+        projected.contains("HomeGenreView(") && projected.contains("presentation.genres[") &&
+        filtered.contains("Clear genre") && filtered.contains("accessibilityLabel") &&
+        filtered.contains(".macBackAffordance()") && filtered.contains("DetailView(type:") &&
+        filtered.contains("iOSDetailView(id:") && filtered.contains("Load more"),
+        "Home renders the filtered selection on both platforms with accessible detail, paging and clear controls")
+require(filtered.contains("nativeAddonOrderGeneration") && filtered.contains("captureNativePlaybackReadCapability") &&
+        filtered.contains("store.window.expanded") && filtered.contains(".onDisappear") &&
+        results.contains("followRedirects: false") && results.contains("XperienceCatalogClient.decode(") &&
+        !filtered.contains("URLSession") && !filtered.contains("AsyncImage"),
+        "genre pages use bounded metadata only and retire with the original viewer and catalogue")
+require(view.contains("HomeCatalogueImportPreview(") && model.contains("func homeBindings(") &&
+        transfer.contains("Apply folders to Home") && transfer.contains("model.homeBindings(") &&
+        transfer.contains("if let genre = source.genre"),
+        "an admitted file or paste preview can explicitly apply verified folders separately from saving the raw import")
+require(view.contains("genreLabel(row.genre") && view.contains("genreLabel(source.genre") &&
+        view.contains("screen?.allowsTitle(value)") && model.contains("genre: entry.source.genre"),
+        "the complete saved browser and its binding preview distinguish safe genre labels for repeated catalogues")
+require(layout.contains("Browse BingeCat") && layout.contains("Search BingeCat") &&
+        dedicated.contains("followRedirects: false") && dedicated.contains("XperienceCatalogClient.decode(") &&
+        dedicated.contains("captureNativePlaybackReadCapability(owner.target)") &&
+        dedicated.contains("requestID == original") && dedicated.contains("task?.cancel()") &&
+        dedicated.contains("DetailView(type:") && dedicated.contains("iOSDetailView(id:") &&
+        !dedicated.contains("core.search") && !dedicated.contains("URLSession") && !dedicated.contains("AsyncImage"),
+        "selected-only BingeCat browsing and search recheck ownership, reject redirects and retain real detail navigation")
+require(layout.contains("Export folders") && transfer.contains(".fileExporter(") && transfer.contains("QRCodeImage.make(") &&
+        transfer.contains("document?.revoke()") && transfer.contains("capability.isCurrent()") &&
+        transfer.contains("current() == transfer"), "folder export rechecks its original viewer and data before local file or TV QR transfer")
+require(dedicated.contains("Showing the first") &&
+        transfer.contains("if let code, owner == store.owner") && !transfer.contains(".fullScreenCover("),
+        "BingeCat explains the result limit and presenting TV QR never retires its own source view")
+let boardBridge = source("app/SourcesShared/CoreBridge.swift")
+require(!projected.contains("throughEnd:") && projected.contains("Load more catalogues") &&
+        projected.contains("demand.autoAdvance") && projected.contains("demand.hasMoreChildren") &&
+        boardBridge.contains("!index.loading") && boardBridge.contains("boardRowPageInFlight.isEmpty") &&
+        boardBridge.contains("dispatchHomeCatalogueRange") && boardBridge.contains("homeCatalogueIndex = nil"),
+        "Home demand uses bounded visible windows, no full-range sentinel, and waits for active absolute and item ranges")
+for (name, home) in [("TV", tv), ("iOS/Mac", touch)] {
+    require(home.contains("core.homeCatalogueDemand") && home.contains("catalogueVisibility") &&
+            home.contains("homeLayout.window.expanded") && home.contains("cataloguePresentation.customised"),
+            "\(name) uses the bounded projection and resets the hero on exclusions and collapse")
+}
+require(touch.contains("let metaByID = Dictionary(visibleHomeRows.flatMap") &&
+        !touch.contains("let metaByID = Dictionary(core.boardRows.flatMap"),
+        "hidden rows cannot supply hero metadata for an otherwise visible history item")
+require(projected.contains(".onExitCommand(perform: exitAction(") &&
+        projected.contains("-> (() -> Void)?") && projected.contains("let id = window.expanded") &&
+        projected.contains("else { return nil }") && !projected.contains("onExitCommand(perform: expanded =="),
+        "tvOS delegates Back to its parent when no live folder is open and uses a typed optional action")
+require(touch.contains("!core.homeCatalogueAdmitted") && boardBridge.contains("HomeCatalogueStore.shared.planningOwner") &&
+        projected.contains("ProfileStore.shared.needsPicker ? nil : planningOwner") &&
+        boardBridge.contains("boardPageInFlight || homeCatalogueIndex != nil"),
+        "an admitted loading window survives reappearance while a pending picker withholds editor and board access")
 if failures > 0 { print("\n\(failures) Xperience UI source failure(s)"); exit(1) }
 print("\nALL PASS")

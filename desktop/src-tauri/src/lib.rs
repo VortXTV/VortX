@@ -526,6 +526,7 @@ mod child_supervisor {
 
 mod playback_contract;
 mod player;
+mod player_window;
 mod server;
 
 use serde::Serialize;
@@ -567,6 +568,14 @@ fn server_base_url(
 
 // ---- mpv player commands -----------------------------------------------------------------------
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaybackSound {
+    ceiling: u8,
+    night: bool,
+    codecs: u8,
+}
+
 /// Play an exact `http://127.0.0.1:<bound-port>/<40-hex-hash>/<u32-index>` torrent URL in the embedded
 /// mpv player, optionally resuming at `start` seconds. Remote HTTP(S), other loopback forms/routes,
 /// queries and Windows native playback fail closed here; the web client then uses its in-page player.
@@ -576,20 +585,43 @@ fn server_base_url(
 #[tauri::command]
 fn mpv_play(
     app: tauri::AppHandle,
-    url: String,
+    url: Option<String>,
     start: Option<f64>,
     contract: Option<u8>,
+    session_id: Option<String>,
+    sound: Option<PlaybackSound>,
 ) -> Result<Option<String>, String> {
-    if contract.is_some_and(|version| version != 1) {
+    if contract.is_some_and(|version| version != 1) || (sound.is_some() && contract != Some(1)) {
         return Err("unsupported playback contract".into());
     }
+    let policy = sound
+        .map(|s| player::sound::Policy::new(s.ceiling, s.night, s.codecs))
+        .transpose()?;
+    // A negotiated update names only an existing file. Reject ambiguous requests
+    // before resolving a window, touching the server or claiming the player.
+    if let Some(id) = session_id {
+        if url.is_some() || start.is_some() {
+            return Err("invalid player update".into());
+        }
+        player::replay::set_sound(&id, policy.ok_or("missing player limit")?)?;
+        return Ok(Some(id));
+    }
+    let url = url.ok_or("missing media address")?;
     let resource_dir = app
         .path()
         .resource_dir()
         .map_err(|e| format!("resource dir unavailable: {e}"))?;
     let authority = server::authority();
     let wid = main_window_handle(&app);
-    let generation = player::play(&resource_dir, &url, wid, authority.as_deref(), start)?;
+    player_window::stop(&app);
+    let generation = player::play(
+        &resource_dir,
+        &url,
+        wid,
+        authority.as_deref(),
+        start,
+        policy.unwrap_or_default(),
+    )?;
     Ok(contract.map(|_| generation.to_string()))
 }
 
@@ -605,16 +637,109 @@ fn mpv_seek_relative(seconds: f64) -> Result<(), String> {
     player::seek_relative(seconds)
 }
 
+// Require both keys. A missing argument must never be mistaken for an explicit clear.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ReplayPoint {
+    Milliseconds(f64),
+    Clear(()),
+}
+
+impl ReplayPoint {
+    fn milliseconds(self) -> Option<f64> {
+        match self {
+            Self::Milliseconds(ms) => Some(ms),
+            Self::Clear(()) => None,
+        }
+    }
+}
+
+#[tauri::command]
+async fn mpv_set_replay_range(
+    session_id: String,
+    start_ms: ReplayPoint,
+    end_ms: ReplayPoint,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        player::replay::set_range(&session_id, start_ms.milliseconds(), end_ms.milliseconds())
+    })
+    .await
+    .map_err(|_| "replay unavailable".to_owned())?
+}
+
+#[tauri::command]
+async fn mpv_step_frame(session_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || player::replay::step_frame(&session_id))
+        .await
+        .map_err(|_| "frame step unavailable".to_owned())?
+}
+
+#[tauri::command]
+async fn mpv_replay_position(session_id: String) -> Result<player::replay::Position, String> {
+    tauri::async_runtime::spawn_blocking(move || player::replay::position(&session_id))
+        .await
+        .map_err(|_| "replay position unavailable".to_owned())?
+}
+
+#[tauri::command]
+async fn mpv_set_scene_ranges(
+    session_id: String,
+    revision: u64,
+    duration_ms: u64,
+    ranges: Vec<player::replay::scene::Range>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        player::replay::scene::set(&session_id, revision, duration_ms, ranges)
+    })
+    .await
+    .map_err(|_| "scene controls unavailable".to_owned())?
+}
+
+#[tauri::command]
+async fn mpv_tracks(session_id: String) -> Result<Vec<player::replay::tracks::Row>, String> {
+    tauri::async_runtime::spawn_blocking(move || player::replay::tracks::list(&session_id))
+        .await
+        .map_err(|_| "tracks unavailable".to_owned())?
+}
+
+#[tauri::command]
+async fn mpv_choose_track(
+    session_id: String,
+    expected: Vec<player::replay::tracks::Row>,
+    kind: player::replay::tracks::Kind,
+    id: u32,
+) -> Result<Vec<player::replay::tracks::Row>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        player::replay::tracks::choose(&session_id, &expected, kind, id)
+    })
+    .await
+    .map_err(|_| "tracks unavailable".to_owned())?
+}
+
 /// Stop playback and close the parked supervisor pipe; its direct mpv target is killed and reaped.
 #[tauri::command]
-fn mpv_stop() {
+fn mpv_stop(app: tauri::AppHandle) {
+    player_window::stop(&app);
     player::stop();
 }
 
 /// The player's current state (`playing` / `idle` / `failed` + reason), for the overlay's state line.
 #[tauri::command]
-fn mpv_status() -> player::PlayerState {
-    player::status()
+async fn mpv_status(details_for: Option<String>, meters: Option<bool>) -> serde_json::Value {
+    // Ordinary status checks stay cheap, including on clients without an info panel.
+    if let Some(session) = details_for {
+        if matches!(player::status(), player::PlayerState::Playing) {
+            let sample = tauri::async_runtime::spawn_blocking(move || {
+                player::details_for(&session, meters == Some(true)).map(|details| {
+                    serde_json::json!({"state":"playing", "sessionId":session, "details":details})
+                })
+            });
+            if let Ok(Some(reply)) = sample.await {
+                return reply;
+            }
+        }
+    }
+    serde_json::json!(player::status())
 }
 
 /// Resolve the main window's native handle for mpv embedding (`--wid`): the X11 `Window` / Win32
@@ -663,7 +788,16 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                player_window::reload(webview.app_handle());
+            }
+        })
         .setup(|app| {
+            // A shell without window-level or menu support can still play normally.
+            let _ = player_window::install(app);
             // Start the in-process streaming server on loopback so torrent sources play. Its settings
             // and piece cache live in the OS cache dir.
             let data_dir = app
@@ -696,14 +830,21 @@ pub fn run() {
             mpv_set_paused,
             mpv_seek_relative,
             mpv_stop,
-            mpv_status
+            mpv_status,
+            mpv_set_replay_range,
+            mpv_step_frame,
+            mpv_replay_position,
+            mpv_set_scene_ranges,
+            mpv_tracks,
+            mpv_choose_track
         ])
         .build(tauri::generate_context!())
         .expect("error while running the VortX desktop app")
-        .run(|_app_handle, event| {
+        .run(|app_handle, event| {
             // Close the player's supervisor ownership pipe and stop the server on ordinary exit. Crash and
             // SIGKILL close the same OS handles automatically, so the helper kills and waits mpv.
             if let tauri::RunEvent::Exit = event {
+                player_window::stop(app_handle);
                 player::stop();
                 server::stop();
             }

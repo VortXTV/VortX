@@ -62,6 +62,7 @@ function guardedPublication(core,cases,receipts=[]) {
     const get=marker=>exact(core,marker,receipts);
     const top=['private struct NativeMetadataSlotProposal:',
         'private struct NativeMetadataEmissionIdentity:'].map(get);
+    if(core.includes('struct NativeStreamDecodeReuse:')) top.push(get('struct NativeStreamDecodeReuse:'));
     const nested=['private struct NativeMetadataPresentationProposal:',
         'private struct NativeMetadataPresentationFrame:',
         'private final class NativeMetadataFrameBox:',

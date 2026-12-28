@@ -4,6 +4,7 @@
 //   swiftc -parse-as-library -warnings-as-errors \
 //     app/SourcesShared/InfuseReturn.swift app/SourcesShared/InfuseDeepLink.swift app/Sources/ExternalPlayer.swift \
 //     app/SourcesShared/ReceiverURLPolicy.swift app/SourcesShared/SourcePlayerChoicePolicy.swift \
+//     app/SourcesShared/SourceIndexContract.swift app/SourcesShared/VidHubHandoff.swift \
 //     app/SourcesTV/ExternalPlayers.swift app/Tests/ExternalPlayerHandoffContractTests.swift \
 //     -o /tmp/external-player-handoff-contract-tests && \
 //   /tmp/external-player-handoff-contract-tests
@@ -22,6 +23,57 @@ struct PlaybackMeta: Hashable {
     let episode: Int?
 }
 
+// Only the caller can supply a direct source, a mounted viewer and a successful
+// anonymous preflight. No accounts, media servers, DNS or URL handlers are used.
+struct CoreStream: Sendable {
+    let url: String
+    var direct = true
+}
+enum WatchPartyCatalog {
+    static func directMedia(_ source: CoreStream, episode: Bool) -> URL? {
+        source.direct ? URL(string: source.url) : nil
+    }
+}
+@MainActor enum ProfileStore {
+    struct Profile { var isKids = false }
+    struct Picker { var pinChallenge: Profile? }
+    struct Store {
+        var active: Profile? = Profile()
+        var needsPicker = false
+        var picker = Picker()
+        func pickerPresentation() -> Picker { picker }
+    }
+    static var shared = Store()
+    static func activeIsKids() -> Bool { shared.active?.isKids == true }
+}
+@MainActor enum CoreBridge {
+    struct Target { static func capture(core: Store) -> Self { .init() } }
+    struct Store {
+        func nativeResumeSeconds(for meta: PlaybackMeta, target: Target) async -> Double { 52 }
+    }
+    static let shared = Store()
+}
+@MainActor enum PinnedHTTPClient {
+    struct Limits {
+        var timeout: TimeInterval = 20
+        var retryAfterSend = true
+    }
+    struct Request { let url: URL; let method: String }
+    struct Response {
+        var statusCode = 200
+        var headers = ["content-type": "video/mp4"]
+    }
+    static var reply = Response()
+    static var duringRequest: (() -> Void)?
+    static var requests: [Request] = []
+    static func execute(_ request: Request, limits: Limits) async throws -> Response {
+        requests.append(request)
+        await Task.yield()
+        duringRequest?()
+        return reply
+    }
+}
+
 // No custom streaming server is selected in these fixtures.
 enum StremioServer {
     static let isCustom = false
@@ -33,11 +85,12 @@ enum StremioServer {
 final class UIApplication {
     static let shared = UIApplication()
     var installed: Set<String> = []
+    var rejectsOpen = false
     var opened: [URL] = []
     func canOpenURL(_ url: URL) -> Bool { installed.contains(url.scheme ?? "") }
     func open(_ url: URL, options: [String: Any], completionHandler: (Bool) -> Void) {
         opened.append(url)
-        completionHandler(canOpenURL(url))
+        completionHandler(!rejectsOpen && canOpenURL(url))
     }
     func open(_ url: URL) async -> Bool { opened.append(url); return canOpenURL(url) }
 }
@@ -177,6 +230,18 @@ private enum ExternalPlayerHandoffContractTests {
             from: "// Auto-route to the user's chosen default external player",
             to: "curURL = url; curHeaders = headers; curIsTorrent = recordIsTorrent"
         )
+        check("a one-off engine selection overrides every iOS or Mac external default",
+              ordered(["initialEnginePreference == nil", "externalHandoffLoadToken",
+                       "ExternalPlayer.routeToDefaultIfSet("], in: defaultRoute))
+        check("tvOS automatic handoff waits for the initial position and matching load only once",
+              ordered(["pendingDefaultRoute = externalRouteGeneration", "resumeSeconds = 0; maybeResume()",
+                       "let resumeSeconds = await account.resumeOffset", "source == sourceSwitchGeneration",
+                       "self.resumeSeconds = resumeSeconds", "maybeRouteToDefaultExternalPlayer()",
+                       "maybeRouteToDefaultExternalPlayer()", "if pendingDefaultRoute != nil",
+                       "guard let pendingDefaultRoute, let resumeSeconds", "self.pendingDefaultRoute = nil",
+                       "pendingDefaultRoute == externalRouteGeneration", "sourceSwitchGeneration == 0",
+                       "episodeSwitchGeneration == 0", "if player.isVidHub", "guard load != nil",
+                       "self.pendingDefaultRoute = pendingDefaultRoute", "startSeconds: resumeSeconds,"], in: tvPlayerView))
         check("default route receives an async completion",
               defaultRoute.contains("ExternalPlayer.routeToDefaultIfSet")
                   && defaultRoute.contains("launched in"))
@@ -263,13 +328,27 @@ private enum ExternalPlayerHandoffContractTests {
               playerScreen.contains("InfuseDeepLink.captionNotice(")
                   && tvPlayerView.contains("Local, embedded and provider subtitles stay private."))
         let tvChooser = section(in: tvPlayerView, from: "let players = ExternalPlayers.menu()", to: "// Decoder toggle")
+        check("VidHub uses the selected direct row and never the ordinary cookie-bearing probe",
+              ordered(["externalRouteGeneration == route", "target.isVidHub ? true : await ExternalPlayer.probeAlive",
+                       "source: vidHubSource", "subtitle: released, isCurrent: current"], in: explicitChooser) &&
+              ordered(["initialSourceStream", "externalHandoff.matches(", "ExternalPlayer.routeToDefaultIfSet(",
+                       "source: directSource", "isCurrent: current"], in: defaultRoute) &&
+              tvChooser.contains("source: vidHubSource") && tvChooser.contains("VidHubHandoff.canOffer("))
+        check("both Apple source menus gate VidHub and send the exact chosen row",
+              [iosDetail, tvDetail].allSatisfy {
+                  ordered(["VidHubHandoff.canOffer(url, source: stream)", "source: stream, isCurrent: current"], in: $0)
+              })
+        check("the shared settings screens explain VidHub's one-way transfer",
+              ["app/SourcesiOS/iOSSettingsView.swift", "app/SourcesTV/SettingsView.swift"].allSatisfy {
+                  source(at: $0, root: root).contains("VidHubHandoff.explanation")
+              })
         let picker = source(at: "app/SourcesShared/InfuseCaptionPicker.swift", root: root)
         for (name, chooser, view) in [("iOS", explicitChooser, playerScreen), ("TV", tvChooser, tvPlayerView)] {
             let subtitleAction = name == "TV"
                 ? ["player.acceptsPublicSubtitles", "let caption = selectedInfuseCaption",
                    "Send video and selected public subtitles to \\(player.name)", "open(caption)"]
-                : ["== \"infuse\"", "if let caption = selectedInfuseCaption",
-                   "Send video and selected public subtitles to Infuse", "open(caption)"]
+                : ["target.acceptsPublicSubtitles", "if let caption = selectedInfuseCaption",
+                   "Send video and selected public subtitles to \\(target.name)", "open(caption)"]
             check("\(name) ordinary launches send no subtitles and only a separate send action can opt in",
                   chooser.contains("open(nil)") && chooser.components(separatedBy: "open(caption)").count == 2
                     && ordered(["selectedInfuseCaption?.id == caption?.id", "caption?.release(consent: true, current:",
@@ -420,6 +499,7 @@ private enum ExternalPlayerHandoffContractTests {
               manager.contains("if captionRequest === request { clearCaptionRequest(failed: true); return }"))
 
         infuseMetadataChecks()
+        await vidHubChecks(root: root)
         await nativePlayerChecks(root: root, tvPlayer: tvPlayerView, detail: tvDetail)
         await delayedSourceHandoffChecks()
 
@@ -430,6 +510,158 @@ private enum ExternalPlayerHandoffContractTests {
             exit(1)
         }
         print("\nAll external-player handoff contract checks passed")
+    }
+
+    @MainActor
+    private static func vidHubChecks(root: URL) async {
+        for path in ["app/Resources/Info-iOS.plist", "app/ResourcesTV/Info-tvOS.plist"] {
+            let plist = source(at: path, root: root)
+            let schemes = section(in: plist, from: "<key>LSApplicationQueriesSchemes</key>", to: "</array>")
+            check("VidHub has exactly one availability probe in \(path)",
+                  schemes.components(separatedBy: "<string>open-vidhub</string>").count == 2)
+        }
+        let app = UIApplication.shared
+        app.installed = ["open-vidhub"]
+        defer { app.installed = [] }
+        check("VidHub is an opt-in target on iPhone, iPad and Mac",
+              ExternalPlayer.all.filter { $0.name == "VidHub" && $0.id == "vidhub" }.count == 1)
+        check("VidHub is detected and offered once on Apple TV",
+              ExternalPlayers.detected().first?.id == "VidHub" &&
+              ExternalPlayers.menu().filter { $0.scheme == "open-vidhub" }.count == 1)
+        guard let player = ExternalPlayers.detected().first(where: { $0.id == "VidHub" }),
+              let target = ExternalPlayer.all.first(where: { $0.id == "vidhub" }) else { return }
+        check("both VidHub targets permit only the explicit public subtitle action",
+              player.acceptsPublicSubtitles && target.acceptsPublicSubtitles)
+        let defaults = UserDefaults.standard
+        let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        func setDefaults(_ values: [String: Any]) {
+            defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+            defaults.setVolatileDomain(values, forName: UserDefaults.argumentDomain)
+        }
+        defer { setDefaults(previous) }
+        setDefaults([ExternalPlayers.defaultKey: "", ExternalPlayer.defaultKey: ""])
+        check("VidHub is never selected by installation alone",
+              ExternalPlayers.defaultPlayer() == nil && ExternalPlayer.defaultPlayerID == "")
+        setDefaults([ExternalPlayers.defaultKey: player.id, ExternalPlayer.defaultKey: target.id])
+        check("the existing player preferences remember VidHub by stable id",
+              ExternalPlayers.defaultPlayer()?.scheme == "open-vidhub" && ExternalPlayer.defaultPlayerID == "vidhub")
+
+        let media = URL(string: "https://cdn.example.org/video/Example%20Film+2025.mp4")!
+        let meta = PlaybackMeta(libraryId: "tt42", videoId: "tt42", type: "movie",
+                                name: "Local title", poster: nil, season: nil, episode: nil)
+        func launch(_ url: URL, position: Double? = 12.75, subtitle: ExternalSubtitle? = nil,
+                    direct: Bool = true) async -> Bool {
+            await withCheckedContinuation { continuation in
+                ExternalPlayers.open(url, in: player, metadata: meta, startSeconds: position,
+                                     source: CoreStream(url: url.absoluteString, direct: direct), subtitle: subtitle,
+                                     completion: { continuation.resume(returning: $0) })
+            }
+        }
+        func lastLink() -> URLComponents? {
+            app.opened.last.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        }
+        let sent = await launch(media)
+        let link = lastLink()
+        let locator = URLQueryItem(name: "url", value: media.absoluteString)
+        check("VidHub receives only the exact media URL and bounded position without metadata or callbacks",
+              sent && link?.scheme == "open-vidhub" && link?.host == "x-callback-url" && link?.path == "/play" &&
+              link?.queryItems == [locator, URLQueryItem(name: "position", value: "12.75")] &&
+              link?.percentEncodedQuery?.contains("+") == false)
+        check("the public preflight is a single anonymous HEAD for this URL",
+              PinnedHTTPClient.requests.count == 1 && PinnedHTTPClient.requests.first?.url == media &&
+              PinnedHTTPClient.requests.first?.method == "HEAD")
+        for position in [Double.nan, .infinity, -.infinity, -1, 31_536_001] {
+            let launched = await launch(media, position: position)
+            check("invalid positions are omitted without changing the locator",
+                  launched && lastLink()?.queryItems == [locator])
+        }
+        for (position, expected) in [(Double?.none, 52.0), (0.0, 0.0), (31_536_000.0, 31_536_000.0)] {
+            let launched = await launch(media, position: position)
+            check("VidHub preserves a saved position, explicit restart and the upper bound",
+                  launched && lastLink()?.queryItems?.last?.name == "position" &&
+                  lastLink()?.queryItems?.last?.value.flatMap(Double.init) == expected)
+        }
+        let subtitleURL = URL(string: "https://subs.example.org/en.srt")!
+        func approved(_ now: TimeInterval) -> ExternalSubtitle? {
+            let proof = PublicCaptionProof(url: subtitleURL, status: 200, headers: ["content-type": "text/srt"],
+                data: Data("1\n00:00:01,000 --> 00:00:02,000\nHello\n".utf8), received: now)
+            guard let proof else { return nil }
+            return proof.release(verified: proof, consent: true, current: true, now: now)
+        }
+        let now = Date().timeIntervalSinceReferenceDate
+        guard let fresh = approved(now), let expired = approved(now - 60) else {
+            check("approved subtitle fixtures", false)
+            return
+        }
+        let caption = await launch(media, subtitle: fresh)
+        check("an explicitly released public caption adds exactly one sub field",
+              caption && lastLink()?.queryItems == [locator, URLQueryItem(name: "position", value: "12.75"),
+                                                     URLQueryItem(name: "sub", value: subtitleURL.absoluteString)])
+        app.rejectsOpen = true
+        let denied = await launch(media)
+        app.rejectsOpen = false
+        check("a rejected system launch leaves playback in VortX", !denied)
+        let count = app.opened.count
+        let probes = PinnedHTTPClient.requests.count
+        check("a source is required, and a different source cannot authorise the player URL",
+              !VidHubHandoff.canOffer(media, source: nil) &&
+              !VidHubHandoff.canOffer(media, source: CoreStream(url: "https://cdn.example.org/other.mp4")))
+        for address in ["http://cdn.example.org/movie.mp4", "file:///movie.mp4", "magnet:?xt=urn",
+                        "https://127.0.0.1/movie.mp4", "https://[::1]/movie.mp4", "https://127.1/movie.mp4",
+                        "https://192.168.0.9/movie.mp4", "https://nas.local/movie.mp4", "https://box.ts.net/movie.mp4",
+                        "https://cdn.example.org:8443/movie.mp4", "https://viewer:pass@cdn.example.org/movie.mp4",
+                        "https://cdn.example.org/movie.mp4?sig=x", "https://cdn.example.org/movie.mp4#viewer",
+                        "https://cdn.example.org/token/example/movie.mp4", "https://cdn.example.org/%2561pi_key/movie.mp4",
+                        "https://cdn.example.org/0123456789abcdef0123456789abcdef/movie.mp4",
+                        "https://cdn.example.org/a%2fb.mp4", "https://cdn.example.org/../movie.mp4",
+                        "https://cdn.example.org/config/movie.mp4", "https://cdn.example.org/movie.txt"] {
+            let launched = await launch(URL(string: address)!)
+            check("VidHub keeps unshareable media local before any network probe",
+                  !launched && app.opened.count == count && PinnedHTTPClient.requests.count == probes)
+        }
+        let indirect = await launch(media, direct: false)
+        let stale = await launch(media, subtitle: expired)
+        ProfileStore.shared.active?.isKids = true
+        let kids = await launch(media)
+        ProfileStore.shared.active?.isKids = false
+        ProfileStore.shared.needsPicker = true
+        let locked = await launch(media)
+        ProfileStore.shared.needsPicker = false
+        app.installed = []
+        let missing = await launch(media)
+        check("an unavailable VidHub cannot intercept Play or appear as a launchable choice",
+              ExternalPlayers.defaultPlayer() == nil && !ExternalPlayers.menu().contains(where: { $0.isVidHub }))
+        app.installed = ["open-vidhub"]
+        check("protected rows, stale captions, locked or kids profiles and missing apps stay local",
+              !indirect && !stale && !kids && !locked && !missing && app.opened.count == count &&
+              PinnedHTTPClient.requests.count == probes)
+        for raw in ["https://cdn.example.org/live/account/pass/1.mp4", "https://cdn.example.org/movie/person/pass/2.mkv",
+                    "https://cdn.example.org/download/shortOpaque/File.mp4", "https://files.private/Movie.mp4"] {
+            let personal = URL(string: raw)!
+            check("private domains and account path components never become shareable",
+                  !VidHubHandoff.canOffer(personal, source: CoreStream(url: raw)))
+        }
+        for reply in [PinnedHTTPClient.Response(statusCode: 302), .init(statusCode: 403),
+                      .init(headers: ["content-type": "video/mp4", "cache-control": "private"]),
+                      .init(headers: ["content-type": "video/mp4", "set-cookie": "cookie"]),
+                      .init(headers: ["content-type": "text/html"])] {
+            PinnedHTTPClient.reply = reply
+            let launched = await launch(media)
+            check("a redirect, denial, private response or non-video cannot launch VidHub",
+                  !launched && app.opened.count == count)
+        }
+        PinnedHTTPClient.reply = .init()
+        let state = PlaybackState(url: media, sessionID: "original", episodeGeneration: 0, loadToken: nil)
+        PinnedHTTPClient.duringRequest = { state.episodeGeneration = 1 }
+        ExternalPlayers.open(media, in: player, source: CoreStream(url: media.absoluteString),
+                             isCurrent: { state.episodeGeneration == 0 }) { _ in state.sessionID = "stale" }
+        for _ in 0..<1000 {
+            if state.episodeGeneration != 0 { break }
+            await Task.yield()
+        }
+        PinnedHTTPClient.duringRequest = nil
+        check("a replaced source cannot receive a delayed VidHub launch or completion",
+              state.episodeGeneration == 1 && state.sessionID == "original" && app.opened.count == count)
     }
 
     @MainActor

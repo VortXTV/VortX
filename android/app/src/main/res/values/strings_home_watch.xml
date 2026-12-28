@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_watch_heading">Watched on Home</string>
+    <string name="home_watch_help">Choose how finished movies appear in recommendations and catalogues. Shows and titles in progress stay visible.</string>
+    <string name="home_watch_show">Show</string>
+    <string name="home_watch_dim">Dim</string>
+    <string name="home_watch_hide">Hide</string>
+    <string name="home_watch_continue">Continue Watching</string>
+    <string name="home_watch_together">Together</string>
+    <string name="home_watch_split">Movies then series</string>
+    <string name="home_watch_movies">Movies</string>
+    <string name="home_watch_series">Series</string>
+    <string name="home_watch_other">Other</string>
+    <string name="home_watch_recent">Recently Watched</string>
+    <string name="home_watch_recent_help">Show finished titles from this profile’s local history. Titles in Continue Watching stay in their own row.</string>
+    <string name="home_watch_reset">Reset watching options</string>
+</resources>

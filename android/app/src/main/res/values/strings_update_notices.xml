@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="update_notices_entry">VortX %1$s · Update notices</string>
+    <string name="update_notices_installed">VortX %1$s · Build %2$d · %3$s</string>
+    <string name="update_notices_back">Back</string>
+    <string name="update_notices_include_beta">Include beta update notices</string>
+    <string name="update_notices_with_beta">Show stable releases and public betas on this device. Betas may be less reliable.</string>
+    <string name="update_notices_stable_only">Show stable releases only on this device. Your installed version stays the same.</string>
+    <string name="update_notices_available">Update available</string>
+    <string name="update_notices_review">Review</string>
+    <string name="update_notices_beta_available">Beta update available</string>
+</resources>

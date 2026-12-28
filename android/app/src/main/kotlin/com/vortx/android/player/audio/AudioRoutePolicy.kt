@@ -1,6 +1,7 @@
 package com.vortx.android.player.audio
 
 import com.vortx.android.player.AudioOutputMode
+import com.vortx.android.player.ReceiverCodec
 
 /**
  * The route-aware channel-layout + bitstream DECISION CORE for the libmpv lane. Pure and unit-testable
@@ -56,14 +57,21 @@ object AudioRoutePolicy {
     fun bitstreamAllowed(mode: AudioOutputMode, route: AudioRoute): Boolean =
         mode == AudioOutputMode.PASSTHROUGH && route.canBitstream && !route.isStereoOnly && !route.isBluetooth
 
+    private fun bitstreamCodecs(mode: AudioOutputMode, route: AudioRoute, decode: Set<ReceiverCodec>): String {
+        if (!bitstreamAllowed(mode, route)) return ""
+        return SPDIF_CODECS.split(',').filterNot { token -> decode.any { token in it.tokens } }.joinToString(",")
+    }
+
     /**
      * Pre-init mpv option pairs, applied before mpv initialises (like Apple sets them before
      * `mpv_initialize`). `audio-spdif` is only present when bitstreaming is allowed; omitting it leaves mpv
      * on its default decode-to-PCM, matching the route-blind [AudioOutputMode.mpvOptions] baseline.
      */
-    fun mpvOptions(mode: AudioOutputMode, route: AudioRoute): List<Pair<String, String>> {
+    fun mpvOptions(mode: AudioOutputMode, route: AudioRoute,
+        decode: Set<ReceiverCodec> = emptySet()): List<Pair<String, String>> {
         val options = mutableListOf("audio-channels" to channelPolicy(mode, route))
-        if (bitstreamAllowed(mode, route)) options += "audio-spdif" to SPDIF_CODECS
+        val allowed = bitstreamCodecs(mode, route, decode)
+        if (allowed.isNotEmpty()) options += "audio-spdif" to allowed
         return options
     }
 
@@ -73,8 +81,9 @@ object AudioRoutePolicy {
      * update, so leaving Passthrough must actively clear it. Mirrors the route-blind
      * [AudioOutputMode.mpvLiveProperties], now route-aware.
      */
-    fun mpvLiveProperties(mode: AudioOutputMode, route: AudioRoute): List<Pair<String, String>> = listOf(
+    fun mpvLiveProperties(mode: AudioOutputMode, route: AudioRoute,
+        decode: Set<ReceiverCodec> = emptySet()): List<Pair<String, String>> = listOf(
         "audio-channels" to channelPolicy(mode, route),
-        "audio-spdif" to if (bitstreamAllowed(mode, route)) SPDIF_CODECS else "",
+        "audio-spdif" to bitstreamCodecs(mode, route, decode),
     )
 }

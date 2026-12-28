@@ -1,0 +1,94 @@
+import Foundation
+
+@main
+enum AppleCWStartTests {
+    static func main() throws {
+        let tv = try String(contentsOfFile: "app/SourcesTV/HomeView.swift", encoding: .utf8)
+        let touch = try String(contentsOfFile: "app/SourcesiOS/iOSRootView.swift", encoding: .utf8)
+        guard tv.contains("AppleCWSourceResolver.resolve("), touch.contains("AppleCWSourceResolver.resolve(") else {
+            print("FAIL a Continue Watching press without a stored request opens Details before resolving a source")
+            exit(1)
+        }
+        guard tv.contains("onUnavailable: { resolveResume(item) }"),
+              touch.contains("headers: launch.ref == nil ? stream.requestHeaders : nil"),
+              touch.contains("iOSLibraryCWDetailTarget") else {
+            print("FAIL stale download, resolved source headers or Library offset")
+            exit(1)
+        }
+        typealias Row = AppleCWSeriesEpisode
+        let series = "tt1234567"
+        let one = Row(id: series + ":1:1", season: 1, episode: 1)
+        let two = Row(id: series + ":1:2", season: 1, episode: 2)
+        let three = Row(id: series + ":1:3", season: 1, episode: 3)
+        let nextSeason = Row(id: series + ":2:1", season: 2, episode: 1)
+        func card(_ video: String? = nil, offset: Double = 65.75, upNext: Bool = false, movie: Bool = false) -> AppleCWCard {
+            AppleCWCard(id: series, type: movie ? "movie" : "series", videoID: video, seconds: offset, upNext: upNext)
+        }
+        let now = Date(timeIntervalSince1970: 10_000)
+        precondition(AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?expires=12345")!, now: now))
+        precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?expires=1234")!, now: now))
+        precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?exp=broken")!, now: now))
+        precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "file:///unowned")!))
+        precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "magnet:?xt=synthetic")!))
+        precondition(!AppleCWCard.permitsMedia("Seaside.S01E02.Sample.mkv", season: 1, episode: 2))
+        precondition(!AppleCWCard.permitsMedia("/TRAILER.mp4", season: nil, episode: nil))
+        precondition(!AppleCWCard.permitsMedia("/Season%202/Episode%202.mp4", season: 1, episode: 2))
+        precondition(!AppleCWCard.permitsMedia("/Season%201/Episode%203.mp4", season: 1, episode: 2))
+        precondition(AppleCWCard.permitsMedia("/Season%201/Episode%202.mp4", season: 1, episode: 2))
+        precondition(AppleCWCard.permitsMedia("/Trailer.Park.Boys.S01E02.mp4", season: 1, episode: 2))
+        precondition(AppleCWCard.permitsMedia("/media/1080p.mkv", season: nil, episode: nil))
+        func acceptsMember(_ query: String) -> Bool {
+            let location = URL(string: "https://example.invalid/stream?" + query)!
+            return AppleCWCard.permitsMediaLocation(location, season: 1, episode: 2)
+        }
+        precondition(!acceptsMember("filename=Seaside.S01E03.mkv"))
+        precondition(!acceptsMember("File=S01E02.mkv&file=S01E03.mkv"))
+        precondition(!acceptsMember("path=Season+2%2FEpisode+2.mp4"))
+        precondition(!acceptsMember("name=Sample.mp4"))
+        precondition(!acceptsMember("name=Show.7Z"))
+        precondition(acceptsMember("file=Show.S01E02.mkv&opaque=S02E17.7z"))
+        let movie = card(movie: true)
+        precondition(AppleCWCard.isMovieVideo(series, season: nil, episode: nil))
+        precondition(!AppleCWCard.isMovieVideo(one.id, season: nil, episode: nil))
+        precondition(!AppleCWCard.isMovieVideo("opaque", season: 1, episode: 2))
+        precondition(!AppleCWCard.isMovieLabel("Some.title.S01E02.1080p.mkv"))
+        precondition(!AppleCWCard.isMovieLabel("series 1x02"))
+        precondition(AppleCWCard.isMovieLabel("Movie.2024.1920x1080.mkv"))
+        precondition(movie.target(in: []) == .init(id: series, seconds: 65.75, episode: nil))
+        precondition(card(one.id, movie: true).target(in: []) == nil)
+        precondition(card("tt9999999", movie: true).target(in: []) == nil)
+        precondition(card(offset: .nan, movie: true).target(in: []) == nil)
+        precondition(card(offset: -1, movie: true).target(in: []) == nil)
+        precondition(card(one.id, offset: 0).target(in: [one])?.seconds == 0)
+        precondition(card(two.id).target(in: [three, one, two]) == .init(id: two.id, seconds: 65.75, episode: two))
+        precondition(card(two.id).target(in: [one]) == nil && card().target(in: [one]) == nil)
+        precondition(card(two.id).target(in: [two, two]) == nil)
+        precondition(card(two.id).target(in: [two, Row(id: "alternate", season: 1, episode: 2)]) == nil)
+        precondition(card(one.id).target(in: [Row(id: one.id, season: 2, episode: 2)]) == nil)
+        let zero = card(one.id, offset: 0)
+        precondition(zero.target(in: [one, two], watched: [one.id])?.id == two.id)
+        precondition(zero.target(in: [one], watched: [one.id]) == nil)
+        let custom = AppleCWCard(id: "custom:123", type: "series", videoID: "custom:123:1:2", seconds: 100, upNext: false)
+        precondition(!custom.matches(type: "series", videoID: "custom:123:1:2", season: 2, episode: 1))
+        precondition(custom.target(in: [.init(id: "custom:123:1:2", season: 2, episode: 1)]) == nil)
+        let otherTitle = AppleCWCard(id: "custom:123", type: "series", videoID: "custom:456:1:2", seconds: 100, upNext: false)
+        precondition(otherTitle.target(in: [.init(id: "custom:456:1:2", season: 1, episode: 2)]) == nil)
+        let finished = card(one.id, offset: 0, upNext: true)
+        precondition(finished.target(in: [two, one]) == .init(id: two.id, seconds: nil, episode: two))
+        precondition(finished.target(in: [one, nextSeason])?.id == nextSeason.id)
+        precondition(finished.target(in: [one]) == nil && finished.target(in: []) == nil)
+        precondition(finished.target(in: [three, one]) == nil)
+        precondition(finished.target(in: [one, two], unavailable: [two.id]) == nil)
+        precondition(finished.target(in: [one, two, three], watched: [two.id])?.id == three.id)
+        precondition(finished.target(in: [one, two, three], watched: [two.id, three.id]) == nil)
+        let other = Row(id: "tt9000000:1:2", season: 1, episode: 2)
+        precondition(finished.target(in: [one, other]) == nil)
+        precondition(!finished.matches(type: "series", videoID: one.id, season: 1, episode: 1))
+        precondition(card(one.id).matches(type: "series", videoID: one.id, season: 1, episode: 1))
+        precondition(!card(one.id).matches(type: "series", videoID: one.id, season: 1, episode: 2))
+        precondition(!card(one.id).matches(type: "movie", videoID: one.id, season: nil, episode: nil))
+        precondition(!movie.matches(type: "movie", videoID: "tt9000000", season: nil, episode: nil))
+        precondition(!movie.matches(type: "movie", videoID: series, season: 1, episode: 1))
+        print("PASS exact resume, explicit zero, unrelated titles, episode moves, unavailable or ambiguous successors and season rollover")
+    }
+}

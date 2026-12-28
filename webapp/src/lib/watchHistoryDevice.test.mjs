@@ -30,6 +30,110 @@ const current = () => store.openWatchHistory(profiles.activeProfileId(), profile
 const storageKeys = () => [...local.values.keys()].filter(key => key.startsWith("vortx.history."));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+const { historyArchive } = await import("./watchHistoryDevice.ts");
+function trackerFixture() {
+  const snapshot = { entries: [], retired: new Map(), skipped: 0 };
+  const archive = historyArchive("first", undefined, () => ({ id: "first", owner: true }), () => snapshot, () => true);
+  const saved = { ...item, metaId: "tt0000101", videoId: "tt0000101", title: "Tea", watchedAt: "2023-01-01T00:00:00Z",
+    timesWatched: 7, durationMs: 3600000 };
+  const event = { id: 42, watched_at: "2024-02-29T12:00:00Z", type: "movie", movie: { title: saved.title, ids: { imdb: saved.metaId } } };
+  const preview = (rows = [event]) => archive.preview(new TextEncoder().encode(JSON.stringify(rows)), "trakt");
+  return { archive, snapshot, saved, event, preview };
+}
+
+test("tracker review counts incoming plays while a newer date retains known runtime and completed plays", async () => {
+  const { archive, saved, preview } = trackerFixture();
+  try {
+    await archive.preview(file(saved)).confirm();
+    const plan = preview();
+    assert.equal(plan.plays, 1);
+    assert.equal(plan.accepted, 1);
+    await plan.confirm();
+    assert.deepEqual(archive.read().entries, [{ ...saved, watchedAt: "2024-02-29T12:00:00Z" }]);
+    assert.equal(preview().accepted, 0);
+  } finally { await archive.clear(); }
+});
+
+test("tracker confirmation rejects a changed source runtime even when the same unit is eligible", async () => {
+  const { archive, saved, snapshot, preview } = trackerFixture();
+  try {
+    snapshot.entries = [{ ...saved, at: 1672531200 }];
+    const plan = preview();
+    snapshot.entries[0].durationMs += 1;
+    await assert.rejects(plan.confirm());
+    assert.equal(storageKeys().length, 0);
+    const reviewed = preview();
+    assert.equal(reviewed.plays, 1);
+    await reviewed.confirm();
+    assert.equal(archive.read().entries[0].timesWatched, saved.timesWatched);
+    assert.equal(archive.read().entries[0].durationMs, saved.durationMs + 1);
+  } finally { await archive.clear(); }
+});
+
+test("tracker imports respect raw unexportable resume clocks and reject aliased event collisions", async () => {
+  const { archive, saved, snapshot, event, preview } = trackerFixture();
+  try {
+    snapshot.canonical = id => id === "tt0000102" ? "tt0000101" : id;
+    for (const id of ["tt0000101", "tt0000102"]) {
+      snapshot.entries = [{ ...saved, metaId: id, videoId: id, at: 1750000000, watched: false,
+        offsetMs: 2500000, timesWatched: 0, title: "x".repeat(1025) }];
+      assert.equal(preview().accepted, 0);
+    }
+    snapshot.entries = [];
+    const plan = preview();
+    snapshot.entries = [{ ...saved, at: 1750000000, title: "x".repeat(1025) }];
+    await assert.rejects(plan.confirm());
+    snapshot.entries = [];
+    assert.throws(() => preview([event, { ...event, id: 43, movie: { ...event.movie, ids: { imdb: "tt0000102" } } }]));
+  } finally { await archive.clear(); }
+});
+
+test("offline tracker review confirms once without playback, rejects stale reviews and preserves progress", async () => {
+  const bytes = readFileSync(new URL("../../../tests/fixtures/portable-history/trakt-v1.json", import.meta.url));
+  const host = document.createElement("main");
+  document.body.appendChild(host);
+  host.innerHTML = historyPanel();
+  const dispose = wireHistoryPanel(host, "first");
+  const get = name => host.querySelector("[data-history-" + name + "]");
+  async function pick() {
+    get("trakt").click();
+    const input = get("trakt-input");
+    input.files = [new File([bytes], "plays.json")];
+    input.dispatchEvent(new FakeEvent("change"));
+    await tick();
+  }
+  const viewer = current();
+  const newer = { ...item, type: "movie", metaId: "tt0000101", videoId: "tt0000101", watched: false,
+    watchedAt: "2025-01-01T00:00:00Z", offsetMs: 8, timesWatched: 0 };
+  try {
+    await viewer.preview(file(newer)).confirm();
+    await pick();
+    assert.match(get("status").textContent, /2 eligible.*2 completed plays.*2 duplicate.*6 unavailable.*1 (unchanged|already)/i);
+    assert.equal(get("confirm").hidden, false);
+    get("cancel").click();
+    assert.deepEqual(viewer.read().entries, [newer]);
+    await pick();
+    get("confirm").click();
+    await tick();
+    assert.equal(viewer.read().entries.length, 3);
+    assert.deepEqual(viewer.read().entries[0], newer);
+    assert.equal(viewer.confirmed().entries.length, 0);
+    assert.equal(viewer.enabled(), false);
+    await pick();
+    assert.equal(get("confirm").hidden, true);
+    assert.match(get("status").textContent, /0 eligible/i);
+    await viewer.clear();
+    const review = viewer.preview(bytes, "trakt");
+    profiles.setActiveProfile("child");
+    await assert.rejects(review.confirm());
+    assert.equal(current(), null);
+  } finally {
+    dispose();
+    profiles.setActiveProfile("first");
+    await current().clear();
+  }
+});
+
 test("local file import previews, merges once, preserves newer dates and cannot cross a viewer switch", async () => {
   const outgoing = [];
   store.registerCwSyncPusher(hint => outgoing.push(hint));
@@ -350,4 +454,46 @@ test("file chooser requires explicit confirmation and never renders a title as m
   profiles.setActiveProfile("child");
   assert.equal(get("list").textContent, "");
   dispose();
+});
+
+test("film progress follows confirmed ends and excludes browses, imports and other profiles", async () => {
+  profiles.setActiveProfile("first");
+  const scope = current();
+  await scope.clear();
+  const film = { id: "tt0371746", type: "movie", name: "Iron Man" };
+  store.recordProgress(film, 100, 100);
+  await tick();
+  assert.deepEqual([...store.completedMovieIds()], []);
+  await scope.preview(file()).confirm();
+  await scope.record(true);
+  assert.deepEqual([...store.completedMovieIds()], [], "an imported file does not prove an actual end");
+  store.recordProgress(film, 96, 100);
+  await tick();
+  assert.deepEqual([...store.completedMovieIds()], [], "the resume cutoff is not the end");
+  store.recordProgress(film, 100, 100);
+  await tick();
+  assert.deepEqual([...store.completedMovieIds()], ["tt0371746"]);
+  profiles.setActiveProfile("child");
+  assert.equal(store.completedMovieIds(), null);
+  const different = profiles.addProfile("Other viewer", "B");
+  assert.equal(profiles.activeProfileId(), different.id);
+  assert.deepEqual([...store.completedMovieIds()], []);
+  profiles.setActiveProfile("first");
+  profiles.deleteProfile(different.id);
+  await current().clear();
+  assert.deepEqual([...store.completedMovieIds()], []);
+});
+
+test("confirmed guide completions ignore partial, retired and episodic rows", async () => {
+  const { confirmedMovieIds } = await import("./watchHistoryDevice.ts");
+  const entry = { type: "movie", metaId: "tmdb:1726", videoId: "tt0371746", at: 15, watched: true };
+  const history = { entries: [entry, { ...entry, type: "series", metaId: "tt7777777" },
+    { ...entry, watched: false, metaId: "tt0000001" }], retired: new Map() };
+  assert.deepEqual([...confirmedMovieIds(history)], ["tmdb:1726"]);
+  for (const key of [entry.metaId, entry.videoId]) {
+    history.retired = new Map([[key, 15]]);
+    assert.deepEqual([...confirmedMovieIds(history)], []);
+    history.retired.set(key, 12);
+    assert.deepEqual([...confirmedMovieIds(history)], ["tmdb:1726"]);
+  }
 });

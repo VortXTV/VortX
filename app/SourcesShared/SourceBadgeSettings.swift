@@ -36,35 +36,63 @@ private struct SourceBadgeProfile<Content: View>: View {
     @ObservedObject private var profiles = ProfileStore.shared
     // Sign-out can leave the fixed owner UUID on screen without republishing the roster.
     @ObservedObject private var account = VortXSyncManager.shared
-    @ViewBuilder let content: (Binding<SourceBadgeChoice>) -> Content
-    @State private var saved: (id: SourceBadgeViewer, choice: SourceBadgeChoice)?
+    @ViewBuilder let content: (Binding<SourceBadgeChoice>, SourceBadgePack?, SourceBadgeVisit?) -> Content
 
-    private func choice(_ profile: SourceBadgeViewer?) -> SourceBadgeChoice {
-        guard let profile else { return SourceBadgeChoice() }
-        if let saved, saved.id == profile { return saved.choice }
-        return SourceBadgeChoice.read(profile.key)
+    private struct Saved: Equatable {
+        let visit: SourceBadgeVisit?
+        let choice: SourceBadgeChoice
+        let local: SourceBadgePack?
+
+        init(_ visit: SourceBadgeVisit?) {
+            self.visit = visit
+            local = visit.flatMap { SourceBadgePack.read($0.viewer.key) }
+            choice = local?.choice ?? visit.map { SourceBadgeChoice.read($0.viewer.key) } ?? SourceBadgeChoice()
+        }
+    }
+    @State private var saved: Saved?
+
+    private func display(_ visit: SourceBadgeVisit?) -> Saved {
+        if let saved, saved.visit == visit { return saved }
+        return Saved(visit)
     }
 
     var body: some View {
-        let profile = profiles.sourceBadgeViewer
+        let visit = profiles.editableBadgeVisit
         let basis = projection.basis
-        content(Binding(get: { choice(profile) }, set: { value in
-            guard let profile, profile == ProfileStore.shared.sourceBadgeViewer else { return }
-            projection.choose(value, from: choice(profile), viewer: profile, basis: basis)
-            saved = (profile, SourceBadgeChoice.read(profile.key))
-        }))
-        .task(id: profile) { projection.reconcile() }
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).receive(on: RunLoop.main)) { _ in
-            guard let profile, profile == ProfileStore.shared.sourceBadgeViewer else { return }
-            let next = SourceBadgeChoice.read(profile.key)
-            if saved?.id != profile || saved?.choice != next { saved = (profile, next) }
-        }
+        let local = display(visit).local
+        let binding = Binding(get: {
+            guard let visit, visit == profiles.editableBadgeVisit else { return SourceBadgeChoice() }
+            return display(visit).choice
+        }, set: { value in
+            guard let visit, visit == ProfileStore.shared.editableBadgeVisit else { return }
+            let previous = display(visit)
+            guard (local != nil) == (previous.local != nil) else { return }
+            if var pack = previous.local {
+                pack.choice = value
+                _ = SourceBadgePack.replace(pack, expected: previous.local, visit: visit, current: profiles.editableBadgeVisit)
+            } else if SourceBadgePack.read(visit.viewer.key) == nil {
+                projection.choose(value, from: previous.choice, viewer: visit.viewer, basis: basis)
+            }
+            saved = Saved(visit)
+        })
+        content(binding, local, visit)
+            .task(id: visit) {
+                guard !Task.isCancelled, visit == profiles.editableBadgeVisit else { return }
+                projection.reconcile()
+                saved = Saved(visit)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).receive(on: RunLoop.main)) { _ in
+                guard let visit, visit == ProfileStore.shared.editableBadgeVisit else { return }
+                let next = Saved(visit)
+                if saved != next { saved = next }
+            }
     }
 }
 
-private extension ProfileStore {
-    var currentBadgeVisit: SourceBadgeVisit? {
-        sourceBadgeViewer.map { SourceBadgeVisit(viewer: $0, selection: ContinueWatchingPreferences.selectionEpoch) }
+extension ProfileStore {
+    var editableBadgeVisit: SourceBadgeVisit? {
+        guard active?.isKids == false, !needsPicker, pickerPresentation().pinChallenge == nil else { return nil }
+        return sourceBadgeViewer.map { SourceBadgeVisit(viewer: $0, selection: ContinueWatchingPreferences.selectionEpoch) }
     }
 }
 
@@ -85,15 +113,16 @@ struct SourceBadgeScope: ViewModifier {
         guard choice.shouldShow(rows: rows, kids: viewer.isKids,
                                 pin: profiles.pickerPresentation().pinChallenge != nil,
                                 picker: profiles.needsPicker, playback: playback || gate.playerActive) else { return nil }
-        return profiles.currentBadgeVisit
+        return profiles.editableBadgeVisit
     }
 
     func body(content: Content) -> some View {
-        SourceBadgeProfile { choice in
+        SourceBadgeProfile { choice, local, _ in
             let value = choice.wrappedValue
             let offered = eligible(value)
             let palette = value.style == "classic" ? nil : SourceBadgeColours(theme: theme, style: value.style, tints: value.tints)
             content.environment(\.sourceBadgePalette, palette)
+                .environment(\.sourceBadgeLayout, local?.layout)
                 .task(id: offered) {
                     guard let offered else { showing = nil; return }
                     await Task.yield()
@@ -119,26 +148,21 @@ struct SourceBadgeScope: ViewModifier {
     }
 }
 
-private extension SourceBadgeSample {
+extension SourceBadgeSample {
     init(_ row: SourceRowFacts) {
         self.init(quality: row.quality, pills: row.pills, facts: row.facts, cached: row.showsCached,
                   languages: row.languageCodes, missingSeeders: row.isSwarm && row.seeders == nil)
     }
 }
 
-private struct SourceBadgePreview: View {
+struct SourceBadgePreview: View {
     let sample: SourceBadgeSample
     let palette: SourceBadgeColours?
 
     var body: some View {
         FlowLayout(spacing: 8, constrainOversizedItems: true) {
             ForEach(Array(sample.badges.enumerated()), id: \.offset) { _, item in
-                if let palette {
-                    SourceBadgePlate(badge: item, palette: palette)
-                } else {
-                    SourceRowBadge(text: item.label, style: item.spec.category == "quality" ? .quality : .neutral,
-                                   spoken: item.spoken)
-                }
+                SourceBadgeItem(badge: item, palette: palette)
             }
             if let note = sample.note {
                 Text(verbatim: note).font(.footnote).fixedSize(horizontal: false, vertical: true)
@@ -155,42 +179,157 @@ private struct SourceBadgePreview: View {
 @MainActor struct PlayerSourceBadges {
     struct Style {
         let visit: SourceBadgeVisit
+        let compact: Bool
+        let showSourceExplanations: Bool
         let palette: SourceBadgeColours?
+        let layout: SourceBadgeLayout?
 
-        @MainActor init?() {
+        @MainActor init?(defaults: UserDefaults = .standard) {
             guard let visit = PlayerSourceBadges.currentVisit else { return nil }
             self.visit = visit
-            let choice = SourceBadgeChoice.read(visit.viewer.key)
+            compact = defaults.bool(forKey: "vortx.streams.compactLabels")
+            showSourceExplanations = defaults.bool(forKey: "vortx.streams.showSourceExplanations")
+            let pack = SourceBadgePack.read(visit.viewer.key, defaults: defaults)
+            layout = pack?.layout
+            let choice = pack?.choice ?? SourceBadgeChoice.read(visit.viewer.key, defaults: defaults)
             palette = choice.style == "classic" ? nil :
                 SourceBadgeColours(theme: ThemeManager.shared, style: choice.style, tints: choice.tints)
         }
     }
 
     private static var currentVisit: SourceBadgeVisit? {
-        let profiles = ProfileStore.shared
-        guard profiles.active?.isKids == false, !profiles.needsPicker,
-              profiles.pickerPresentation().pinChallenge == nil else { return nil }
-        return profiles.currentBadgeVisit
+        ProfileStore.shared.editableBadgeVisit
     }
 
     let name: String
-    let sample: SourceBadgeSample
+    let sample: SourceBadgeSample?
     private let style: Style
-    init?(style: Style?, name: String, facts: SourceRowFacts?) {
-        guard let style, let facts else { return nil }
+    private let lines: [String]
+    private let summary: String
+    private let release: String?
+    private let sourceNotes: (@MainActor () -> String)?
+
+    init?(style: Style?, name: String, facts: SourceRowFacts?, stream: CoreStream, summary: String,
+          sourceNotes: (@MainActor () -> String)? = nil) {
+        guard let style else { return nil }
         self.name = name
         self.style = style
-        sample = SourceBadgeSample(facts)
+        let available = facts ?? (style.layout == nil ? nil : StreamRanking.customBadgeFacts(stream))
+        sample = available.map { SourceBadgeSample($0).applying(style.layout) }
+        release = style.layout == nil ? nil : StreamRanking.releaseLabel(stream)
+        self.summary = summary
+        self.sourceNotes = style.showSourceExplanations ? sourceNotes : nil
+        if style.compact && stream.mediaServerSelectionID == nil {
+            lines = []
+        } else {
+            lines = AddonSourceDisplay.lines(name: stream.name, description: stream.description,
+                                             filename: stream.behaviorHints?.filename)
+                .filter { $0 != name }
+        }
     }
     var current: Bool { style.visit == Self.currentVisit }
     var palette: SourceBadgeColours? { current ? style.palette : nil }
-    var spoken: String? { current ? name + ", " + sample.spoken : nil }
+    var showsDetails: Bool { current && (sourceNotes != nil || !lines.isEmpty || style.layout != nil || (sample != nil && palette != nil)) }
+
+    var spoken: String? {
+        guard showsDetails else { return nil }
+        let text = [name] + [release].compactMap { $0 } + lines.map { StreamRanking.spokenSourceText($0.withoutDisplayIsolates) }
+        return (text + [sample?.spoken ?? summary, sourceNotes?() ?? ""]).filter { !$0.isEmpty }.joined(separator: ", ")
+    }
 
     var line: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: name).lineLimit(1)
-            SourceBadgePreview(sample: sample, palette: style.palette)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: name).font(PlayerSourceCard.titleFont)
+            if let release { SourceRowBadge(text: release.uppercased(), spoken: release) }
+            if let sample, palette != nil || style.layout != nil {
+                if !sample.spoken.isEmpty { SourceBadgePreview(sample: sample, palette: palette) }
+            } else if !summary.isEmpty {
+                Text(verbatim: summary).font(PlayerSourceCard.detailFont.weight(.medium))
+            }
+            if let notes = sourceNotes?(), !notes.isEmpty {
+                Text(verbatim: notes).font(PlayerSourceCard.detailFont)
+            }
+            if !lines.isEmpty {
+                Text(verbatim: lines.joined(separator: "\n"))
+                    .font(PlayerSourceCard.detailFont)
+                    .foregroundStyle(Color.white.opacity(0.86))
+                    .lineSpacing(2)
+            }
         }
+        .lineLimit(nil)
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Only stream choices get this face. The neutral base keeps moving video out of the text and badges.
+struct PlayerSourceCard: View {
+    let name: String
+    let summary: String
+    let badges: PlayerSourceBadges?
+    let selected: Bool
+    var focused: Bool = false
+    @Environment(\.colorSchemeContrast) private var contrast
+    #if os(tvOS)
+    private var highlighted: Bool { focused }
+    private let inset: CGFloat = Theme.Space.md
+    private let outer: CGFloat = 0
+    private let focusWidth: CGFloat = 4
+    static var titleFont: Font { Theme.Typography.body.weight(.semibold) }
+    static var detailFont: Font { Theme.Typography.label }
+    #else
+    @Environment(\.isFocused) private var systemFocus
+    private var highlighted: Bool { focused || systemFocus }
+    private let inset: CGFloat = Theme.Space.sm
+    private let outer: CGFloat = Theme.Space.sm
+    private let focusWidth: CGFloat = 2.5
+    static var titleFont: Font { .headline }
+    static var detailFont: Font { .subheadline }
+    #endif
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+        let tint = Theme.Palette.playerGlassAccent
+        let rim = Color.white.opacity(contrast == .increased ? 0.65 : 0.40)
+        HStack(alignment: .top, spacing: Theme.Space.xs) {
+            if let badges, badges.showsDetails {
+                badges.line
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: name).font(Self.titleFont)
+                    if !summary.isEmpty {
+                        Text(verbatim: summary).font(Self.detailFont.weight(.medium))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if selected {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(Self.titleFont)
+                    .accessibilityHidden(true)
+            }
+        }
+        .environment(\.isPlayerSourceCard, true)
+        .environment(\.sourceBadgeHighlighted, highlighted || selected)
+        .foregroundStyle(Color.white)
+        .lineLimit(nil)
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, inset).padding(.vertical, Theme.Space.sm)
+        .frame(minHeight: 44)
+        .background {
+            shape.fill(Color(.sRGB, white: 0.10, opacity: 1))
+                .overlay(shape.fill(tint.opacity(highlighted ? 0.23 : selected ? 0.17 : 0.08)))
+        }
+        .overlay {
+            shape.strokeBorder(highlighted ? Color.white : selected ? Theme.Palette.accentBright : rim,
+                               lineWidth: highlighted ? focusWidth : selected ? 2 : 1)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, outer).padding(.vertical, 4)
+        .contentShape(Rectangle())
     }
 }
 
@@ -256,8 +395,10 @@ struct SourceBadgeSettings: View {
     @ObservedObject private var profiles = ProfileStore.shared
     @ObservedObject private var theme = ThemeManager.shared
 
+    @State private var editing: SourceBadgePackEditor.Opening?
+
     var body: some View {
-        SourceBadgeProfile { choice in
+        SourceBadgeProfile { choice, local, visit in
             let selected = choice.wrappedValue
             VStack(alignment: .leading, spacing: 12) {
                 Text("Badge style").font(.headline)
@@ -283,14 +424,39 @@ struct SourceBadgeSettings: View {
                 let palette = selected.style == "classic" ? nil :
                     SourceBadgeColours(theme: theme, style: selected.style, tints: selected.tints)
                 Text("Example source").font(.caption)
-                SourceBadgePreview(sample: .example, palette: palette)
-                Text("Example with fewer details").font(.caption)
-                SourceBadgePreview(sample: .partial, palette: palette)
-                Text("How the details on each source look. Classic is today's look.")
+                let example = SourceBadgeSample.example.applying(local?.layout)
+                if example.spoken.isEmpty {
+                    Text("All details for this example are hidden.").font(.callout)
+                } else {
+                    SourceBadgePreview(sample: example, palette: palette)
+                }
+                if local == nil {
+                    Text("Example with fewer details").font(.caption)
+                    SourceBadgePreview(sample: .partial, palette: palette)
+                }
+                Button {
+                    guard let visit, visit == profiles.editableBadgeVisit else { return }
+                    editing = .init(visit: visit, saved: local, initial: local ?? SourceBadgePack(choice: selected))
+                } label: {
+                    Label("Edit source badges", systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(ChipButtonStyle(profileTinted: true))
+                Text(local == nil ? "Change the look, order and visibility of source details."
+                                  : "Custom badges are active for this profile on this device. Style and colour changes stay here.")
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .disabled(profiles.sourceBadgeViewer == nil)
+            .disabled(visit == nil)
+            .task(id: visit) {
+                if !Task.isCancelled, let editing, editing.visit != visit { self.editing = nil }
+            }
+            .sheet(item: $editing) { entry in
+                if profiles.editableBadgeVisit == entry.visit {
+                    SourceBadgePackEditor(opening: entry) { next in
+                        SourceBadgePack.replace(next, expected: entry.saved, visit: entry.visit, current: profiles.editableBadgeVisit)
+                    }
+                }
+            }
             if selected.style == "tinted" {
                 NavigationLink("Badge colours") { SourceBadgeEditor(choice: choice, theme: theme) }
                     #if os(tvOS)
@@ -301,7 +467,7 @@ struct SourceBadgeSettings: View {
     }
 }
 
-private struct SourceBadgeEditor: View {
+struct SourceBadgeEditor: View {
     @Binding var choice: SourceBadgeChoice
     @ObservedObject var theme: ThemeManager
     @ReducedMotion private var reduceMotion

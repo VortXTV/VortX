@@ -42,6 +42,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -49,12 +53,16 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.vortx.android.BuildConfig
+import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.profile.ProfileCopyGroup
 import com.vortx.android.profile.ContinueWatchingOwnerGate
 import com.vortx.android.profile.ProfileSelectionRequest
+import com.vortx.android.profile.ProfilePreferenceCopy
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.profile.captureProfileSelection
+import com.vortx.android.ui.screens.profiles.profileCopyOptions
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.screens.profiles.ProfileAccentSection
 import com.vortx.android.ui.screens.profiles.ProfileBackgroundSection
@@ -199,6 +207,7 @@ fun ProfilesScreen(
             store = store,
             original = editing,
             isNew = editorIsNew,
+            copyPreview = nativeEditor?.copyPreview,
             nativeCommit = nativeEditor?.let { editor -> { action -> nativeModel.commitEditor(editor, action) } },
             onDone = { editorProfile = null; refresh++; nativeModel.refresh() },
             onCancel = { editorProfile = null },
@@ -257,11 +266,7 @@ fun ProfilesScreen(
                         )
                     }
                     AddProfileRow(onClick = {
-                        val draft = UserProfile(
-                            name = "",
-                            avatar = "🎬",
-                            accentID = store.active?.accentID ?: "ember",
-                        )
+                        val draft = ProfilePreferenceCopy.newDraft()
                         openEditor(draft, true)
                     })
                 }
@@ -368,6 +373,7 @@ internal fun ProfilePickerEditorRoute(
         store = store,
         original = original,
         isNew = isNew,
+        copyPreview = nativeEditor?.copyPreview,
         nativeCommit = nativeEditor?.let { editor ->
             { action -> nativeModel.commitEditor(editor, action) }
         },
@@ -567,6 +573,7 @@ private fun ProfileEditor(
     store: ProfileStore,
     original: UserProfile,
     isNew: Boolean,
+    copyPreview: ProfilePreferenceCopy?,
     nativeCommit: (((() -> Unit)) -> Boolean)? = null,
     onDone: () -> Unit,
     onCancel: () -> Unit,
@@ -579,7 +586,7 @@ private fun ProfileEditor(
     // Per-profile appearance (Apple `ProfileAccentPicker` / `ProfileBackgroundPicker`). Written back into the
     // same `accentID` / `oled` roster fields Apple + web carry, so the color/background follows the profile
     // across devices; for the active profile the shells repaint live off `ProfileStore.activeProfile`.
-    var accentId by remember { mutableStateOf(original.accentID) }
+    var manualAccent by remember { mutableStateOf<String?>(null) }
     var oled by remember { mutableStateOf(original.oled) }
     var isKids by remember { mutableStateOf(original.isKids) }
     var usesOwnAccount by remember { mutableStateOf(original.usesOwnAccount) }
@@ -590,6 +597,12 @@ private fun ProfileEditor(
     var removePin by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
 
+    val copyRestricted = isKids || pinText.isNotEmpty() || usesOwnAccount
+    val options = if (isNew) profileCopyOptions(copyPreview, copyRestricted) else null
+    val inherit = isNew && !copyRestricted && manualAccent == null && copyPreview?.inheritedAccent != null
+    val accentId = manualAccent ?: options?.inheritedAccent ?: original.accentID
+    var groups by remember(original.id, copyRestricted) { mutableStateOf(emptySet<ProfileCopyGroup>()) }
+    val copyFailure = stringResource(R.string.profile_copy_failed)
     val canSave = name.trim().isNotEmpty() && (pinText.isEmpty() || pinText.length == 4)
     val canDelete = !isNew && !original.isOwner && store.profiles.size > 1
 
@@ -610,14 +623,22 @@ private fun ProfileEditor(
             pinText.isNotEmpty() -> draft.copy(pin = UserProfile.pinHash(pinText, draft.id))
             else -> draft
         }
-        if (nativeCommit?.invoke { if (isNew) store.add(draft) else store.update(draft) } != true) {
-            saveError = "Profile changes could not be confirmed. Reopen the account before trying again."
+        if (nativeCommit?.invoke {
+                when {
+                    !isNew -> store.update(draft)
+                    groups.isEmpty() && !inherit -> store.add(draft)
+                    else -> store.addWithPreferences(draft, checkNotNull(copyPreview), groups)
+                }
+            } != true) {
+            saveError = if (groups.isNotEmpty() || inherit) copyFailure
+                else "Profile changes could not be confirmed. Reopen the account before trying again."
             return
         }
         onDone()
     }
 
     val editorScroll = rememberScrollState()
+    BackHandler(onBack = onCancel)
     if (confirmDelete && canDelete) {
         BackHandler { confirmDelete = false }
         Box(modifier.fillMaxSize().background(VortXTheme.colors.canvas), contentAlignment = Alignment.Center) {
@@ -694,9 +715,22 @@ private fun ProfileEditor(
                 )
             }
 
-            ProfileAccentSection(selectedId = accentId, onSelect = { accentId = it })
-
-            ProfileBackgroundSection(oled = oled, onOled = { oled = it })
+            if (options != null) {
+                if (options.rows.isEmpty()) {
+                    Text(options.message, style = VortXTheme.type.label,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                } else SettingsSection(title = stringResource(R.string.profile_copy_title), footer = options.message) {
+                    options.rows.forEach { option ->
+                        ToggleRow(option.label, option.detail, option.group in groups) { selected ->
+                            groups = if (selected) groups + option.group else groups - option.group
+                        }
+                    }
+                }
+            }
+            if (ProfileCopyGroup.APPEARANCE !in groups) {
+                ProfileAccentSection(selectedId = accentId, onSelect = { manualAccent = it })
+                ProfileBackgroundSection(oled = oled, onOled = { oled = it })
+            }
 
             if (!original.isOwner) {
                 SettingsSection(
@@ -772,7 +806,8 @@ private fun ProfileEditor(
                     }
                 }
             }
-            saveError?.let { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) }
+            saveError?.let { Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
             EditorButton(label = "Save", enabled = canSave, prominent = true, onClick = { save() })
             if (canDelete) {
                 EditorButton(

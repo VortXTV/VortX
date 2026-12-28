@@ -31,6 +31,7 @@ internal fun rememberCompletedTitleDownloads(
     type: MediaType,
     metadataLoaded: Boolean,
 ): DownloadedTitleAvailability {
+    if (contentIds.isEmpty()) return DownloadedTitleAvailability()
     val context = LocalContext.current
     val token = PlaybackOwnerEpoch.capture()
     val index = com.vortx.android.downloads.downloadRowsForTitlePolicy()

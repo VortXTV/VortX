@@ -1,0 +1,194 @@
+import Foundation
+
+// Exercise lease and retry admission using only synchronous, local listener receipts.
+@MainActor
+final class VXTrailerNetworkOwner {
+    static let test = VXTrailerNetworkOwner()
+    static func shared() -> VXTrailerNetworkOwner { test }
+    var registrations = [(String, String, UInt64)]()
+    var starts = 0
+    var report: (@Sendable (String) -> Void)?
+    func observeTransfers(_ report: @escaping @Sendable (String) -> Void) { self.report = report }
+    func startLease(_ lease: UInt64, userAgent: String,
+                    completion: (UInt64, UInt16, Bool) -> Void, failure: (UInt64) -> Void) {
+        starts += 1
+        completion(lease, UInt16(8200 + starts), true)
+    }
+    func registerUpstreamURL(_ url: String, userAgent: String, leaseID: UInt64) {
+        registrations.append((url, userAgent, leaseID))
+    }
+    func stopLease(_ lease: UInt64) {}
+    func drainLease(_ lease: UInt64) {}
+}
+
+enum DiagnosticsLog {
+    static func log(_ category: String, _ message: String) {
+        precondition(category == "trailer" && message == "proxy fixture")
+    }
+}
+
+enum YouTubeDirectResolver {
+    static func requiredUserAgent(for url: URL) -> String { url.lastPathComponent }
+}
+
+@main
+enum TrailerPlaybackPolicyTests {
+    @MainActor
+    static func main() async {
+        var moving = false
+        TrailerBackdropMovingKey.reduce(value: &moving, nextValue: { true })
+        TrailerBackdropMovingKey.reduce(value: &moving, nextValue: { false })
+        precondition(moving && !TrailerBackdropPlayingKey.defaultValue)
+        // Idle changes authorize output on the current preview, without another load.
+        for mask in 0..<16 {
+            let play = TrailerPreviewAudio.mayReveal(visible: mask & 1 != 0, allowed: mask & 2 != 0,
+                                                     volume: mask & 4 != 0 ? 40 : nil, covered: mask & 8 != 0)
+            precondition(play == (mask == 7))
+        }
+        for level: Double in [0, -1, .nan, .infinity] {
+            precondition(!TrailerPreviewAudio.mayReveal(visible: true, allowed: true, volume: level, covered: false))
+        }
+        for option in [("mute", "yes"), ("volume", "0"), ("aid", "no"), ("audio", "NO"), ("ao", "null")] {
+            precondition(!TrailerPreviewAudio(options: [option]).permitted)
+        }
+        let custom = TrailerPreviewAudio(options: [("volume", "18.5"), ("audio-samplerate", "44100"), ("aid", "2")])
+        precondition(custom.permitted && custom.volumeLimit == 18.5)
+        precondition(custom.routeRate(48000) == nil && custom.customTrack)
+        var sound = TrailerPreviewAudio()
+        precondition(sound.routeRate(48000) == 48000 && sound.routeRate(44100) == 44100)
+        precondition(sound.routeRate(.nan) == nil && sound.routeRate(.infinity) == nil && sound.routeRate(0) == nil)
+        // Decoded audio is insufficient. The output must be both open and unmuted.
+        precondition(TrailerPreviewAudio.output(muted: false, volume: 50, driver: "avfoundation", rate: 48000) == .ready)
+        precondition(TrailerPreviewAudio.output(muted: true, volume: 50, driver: "avfoundation", rate: 48000) == .muted)
+        precondition(TrailerPreviewAudio.output(muted: false, volume: 0, driver: "avfoundation", rate: 48000) == .muted)
+        for driver in [nil, "", "null", "pcm"] {
+            precondition(TrailerPreviewAudio.output(muted: false, volume: 50, driver: driver, rate: 48000) == .noOutput)
+        }
+        precondition(TrailerPreviewAudio.output(muted: false, volume: 50, driver: "coreaudio", rate: nil) == .noOutput)
+        // A failed session or output reset must be recoverable. Lifting the idle gate or
+        // leaving the scene cancels outstanding repairs, even if a late callback arrives.
+        precondition(!sound.takeActivationRetry())
+        sound.requestSound(true)
+        sound.activationFailed()
+        precondition(sound.takeActivationRetry())
+        sound.activationFailed()
+        precondition(sound.takeActivationRetry())
+        sound.activationFailed()
+        precondition(!sound.takeActivationRetry())
+        sound.requestSound(false)
+        sound.activationFailed()
+        precondition(!sound.takeActivationRetry())
+        sound.requestSound(true)
+        precondition(!sound.takeActivationRetry())
+        sound.activationFailed()
+        precondition(sound.takeActivationRetry())
+        sound.requestSound(false)
+        precondition(!sound.takeActivationRetry())
+        // Repair an omitted adaptive audio leg once. A custom track, an explicitly
+        // muted request, or an already attached stream is never replaced.
+        precondition(!sound.takeSidecarRetry(hasTrack: false))
+        sound.requestSound(true)
+        precondition(!sound.takeSidecarRetry(hasTrack: true))
+        precondition(sound.takeSidecarRetry(hasTrack: false))
+        sound.requestSound(false)
+        sound.requestSound(true)
+        precondition(!sound.takeSidecarRetry(hasTrack: false))
+        var pinned = custom
+        pinned.requestSound(true)
+        precondition(!pinned.takeSidecarRetry(hasTrack: false))
+        print("Trailer visual signal, idle sound gate, route rate, output evidence and bounded session repair passed")
+
+        // Both the success and failure of asynchronous rebind belong to the stall that requested it.
+        let stalled = TrailerStallRetry(position: 36.5)
+        precondition(stalled.stillNeeded(at: 36.5, active: true, paused: false, seeking: false))
+        precondition(!stalled.stillNeeded(at: 36.5, active: true, paused: true, seeking: false))
+        precondition(!stalled.stillNeeded(at: 36.5, active: true, paused: false, seeking: true))
+        precondition(!stalled.stillNeeded(at: 36.5, active: false, paused: false, seeking: false))
+        precondition(!stalled.stillNeeded(at: 36.52, active: true, paused: false, seeking: false))
+        precondition(!stalled.stillNeeded(at: 8, active: true, paused: false, seeking: false))
+        precondition(!stalled.stillNeeded(at: .nan, active: true, paused: false, seeking: false))
+        let probe = TrailerVideoProgress<Int>()
+        // Advancing audio alone cannot reveal or unmute a preview.
+        func tick(_ time: Double, _ count: UInt64, owner: Int = 1, active: Bool = true,
+                  position: Double? = nil) -> TrailerVideoProgress<Int>.Action {
+            probe.observe(owner: owner, seconds: position ?? time, drawables: count,
+                          uptime: time, active: active)
+        }
+        precondition(tick(0, 11) == .waiting)
+        precondition(tick(1, 11) == .waiting)
+        precondition(tick(2, 26) == .moving)
+        for i in 3...7 { precondition(tick(Double(i), 26) == .waiting) }
+        precondition(tick(8, 26) == .recover)
+        // A user pause, menu, background or seek must clear stale observation time.
+        for i in 9...20 { precondition(tick(Double(i), 26, active: false) == .waiting) }
+        precondition(tick(21, 26) == .waiting)
+        precondition(tick(22, 30) == .moving)
+        precondition(tick(23, 30, position: 100) == .waiting)
+        precondition(tick(24, 30, position: 0) == .waiting)
+        precondition(tick(50, 30) == .waiting)
+        for i in 51...55 { precondition(tick(Double(i), 30) == .waiting) }
+        precondition(tick(56, 30) == .stop)
+        precondition(tick(57, 30) == .waiting)
+        // A newly mounted clip gets its own baseline and bounded recovery.
+        precondition(tick(58, 96, owner: 2) == .waiting)
+        for i in 59...79 { precondition(tick(Double(i), 96, owner: 2, position: 58) == .waiting) }
+        for i in 80...85 { precondition(tick(Double(i), 96, owner: 2) == .waiting) }
+        precondition(tick(86, 96, owner: 2) == .recover)
+        precondition(tick(87, 106, owner: 2) == .moving)
+        precondition(tick(88, 110, owner: 2, position: .nan) == .waiting)
+
+        // A full trailer has sound. If the picture stops, restore the last visible
+        // position instead of jumping past a scene that only played on the audio leg.
+        let picture = TrailerVideoProgress<Int>()
+        for time in 52...60 {
+            let action = picture.observe(owner: 1, seconds: Double(time), drawables: UInt64(min(time, 54)),
+                                         uptime: Double(time), active: true)
+            if time == 60 { precondition(action == .recover) }
+        }
+        precondition(picture.resumePosition(owner: 1, at: 60) == 54)
+        precondition(picture.resumePosition(owner: 2, at: 60) == 60)
+        precondition(picture.resumePosition(owner: 1, at: 20) == 20)
+        _ = picture.observe(owner: 1, seconds: 60, drawables: 54, uptime: 61, active: false)
+        precondition(picture.resumePosition(owner: 1, at: 60) == 60)
+        _ = picture.observe(owner: 1, seconds: 13, drawables: 55, uptime: 62, active: true)
+        _ = picture.observe(owner: 1, seconds: 14, drawables: 56, uptime: 63, active: true)
+        precondition(picture.resumePosition(owner: 1, at: 14) == 14)
+        _ = picture.observe(owner: 1, seconds: 53, drawables: 56, uptime: 64, active: true)
+        precondition(picture.resumePosition(owner: 1, at: 53) == 53)
+        for time in 54...57 {
+            _ = picture.observe(owner: 1, seconds: Double(time), drawables: 56,
+                                uptime: Double(time + 11), active: true)
+        }
+        precondition(picture.resumePosition(owner: 1, at: 57) == 53)
+
+        let proxy = VXTrailerProxy.shared
+        precondition(VXTrailerNetworkOwner.test.report != nil)
+        VXTrailerNetworkOwner.test.report?("proxy fixture")
+        let owner = proxy.registerOwner()!
+        let candidate = proxy.registerOwner()!
+        let video = URL(string: "https://fixture.googlevideo.com/video")!
+        let audio = URL(string: "https://fixture.googlevideo.com/audio")!
+        func warm(_ id: UInt64) -> VXTrailerPreparedURLs? {
+            proxy.prepareIfReady(video: video, audio: audio, owner: id)
+        }
+        precondition(warm(owner) == nil)
+        let first = await proxy.prepare(video: video, audio: audio, owner: owner)
+        precondition(first.video?.host == "127.0.0.1" && first.audio?.port == first.video?.port)
+        let retry = warm(owner)
+        precondition(retry?.video == first.video && retry?.audio == first.audio)
+        precondition(warm(candidate) == nil)
+        let other = await proxy.prepare(video: video, audio: nil, owner: candidate)
+        precondition(other.video == first.video && other.audio == nil)
+        precondition(VXTrailerNetworkOwner.test.starts == 1)
+        precondition(VXTrailerNetworkOwner.test.registrations.map { $0.1 } ==
+                     ["video", "audio", "video", "audio", "video"])
+        proxy.release(owner: owner)
+        precondition(warm(owner) == nil && warm(candidate) != nil)
+        proxy.invalidate()
+        precondition(warm(candidate) == nil)
+        let rebound = await proxy.prepare(video: video, audio: audio, owner: candidate)
+        precondition(rebound.video?.port != first.video?.port && warm(candidate)?.video == rebound.video)
+        proxy.release(owner: candidate)
+        print("Trailer video progress, bounded recovery and proxy admission passed")
+    }
+}

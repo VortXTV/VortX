@@ -382,20 +382,17 @@ private struct EpisodePlayerCover<Item: Identifiable, Player: View>: ViewModifie
     let willChooseSources: () -> Void
     let player: (Item) -> Player
     @ObservedObject private var gate = FullscreenPlaybackGate.shared
-    @State private var pending: FailedEpisodeSources?
+    @State private var pending: PlayerDestination?
     @State private var dismissed = false
-    @State private var destination: FailedEpisodeSources?
+    @State private var destination: PlayerDestination?
 
     func body(content: Content) -> some View {
         content
             .platformFullScreenPlayerCover(item: $item, onDismiss: playerDismissed) { launch in
-                player(launch).environment(\.chooseEpisodeSources, { request in
-                    guard item?.id == launch.id, pending == nil, destination == nil, request.canPresent else { return false }
-                    pending = request
-                    dismissed = false
-                    willChooseSources()
-                    return true
-                })
+                player(launch)
+                    .environment(\.chooseEpisodeSources, { stage(.sources($0), for: launch) })
+                    .environment(\.choosePlayerTitle, { stage(.title($0), for: launch) })
+                    .environment(\.offerPostPlay, { stage(.postPlay($0), for: launch) })
             }
             .onValueChange(of: item?.id) { id in
                 if id != nil {
@@ -412,11 +409,19 @@ private struct EpisodePlayerCover<Item: Identifiable, Player: View>: ViewModifie
             .onValueChange(of: gate.activePlayers) { _ in presentIfReady() }
             .navigationDestination(isPresented: destinationBinding) {
                 if let destination {
-                    FailedEpisodeSourcePage(request: destination)
+                    destination.page
                         .environment(\.engineObservationActive, true)
                         .environment(\.watchPartyPage, nil)
                 }
             }
+    }
+
+    private func stage(_ request: PlayerDestination, for launch: Item) -> Bool {
+        guard item?.id == launch.id, pending == nil, destination == nil, request.canPresent else { return false }
+        pending = request
+        dismissed = false
+        willChooseSources()
+        return true
     }
 
     private var destinationBinding: Binding<Bool> {

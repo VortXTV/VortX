@@ -448,6 +448,35 @@ test("a saved timing restores on the next play of the same title, under a key th
   player.close();
 });
 
+test("private playback keeps hand timing out of a previous subtitle preset, including a source retry", async t => {
+  t.after(() => player.close());
+  const url = "https://subs.test/private/fr.srt";
+  serve(url, FILE_CUES);
+  const hints = () => ({ item: { id: "tt9999998", type: "movie", name: "Film" },
+    subtitles: Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url }]) });
+  const current = () => state.controls.at(-1).video;
+  const loaded = () => waitFor(() => current().children[0]?.track.mode === "showing", "the fixture file shows");
+  const files = ["https://media.test/one.mp4", "https://media.test/two.mp4"];
+  await player.play(files[0], "Film", hints());
+  await loaded();
+  assert.equal(hooks.subtitleTimingAction({ type: "step", deltaSeconds: 0.5 }), true);
+  player.close();
+  const before = [...values];
+  await player.play(files[0], "Film", { ...hints(), privatePlayback: true, fallbacks: files });
+  await loaded();
+  assert.equal(hooks.subtitleTimingAction({ type: "step", deltaSeconds: 0.3 }), true);
+  const temporary = status();
+  current().dispatchEvent(new Event("error"));
+  await loaded();
+  assert.equal(status(), temporary);
+  assert.equal(hooks.subtitleTimingAction({ type: "backToAutomatic" }), true);
+  player.close();
+  assert.deepEqual([...values], before);
+  await player.play(files[0], "Film", hints());
+  await loaded();
+  assert.equal(status(), fill("ST_HAND", "+0.5"));
+});
+
 // A viewer's own subtitle file (design S6, task W6): it is added through the controls, shown at once, timed
 // like any app file, carried by the play session across a source fallback, and dropped when the title ends.
 
@@ -593,6 +622,9 @@ test("an own file shows at once, takes timing, survives a source fallback, and i
   assert.match(snapshot.active.key, /^file:[0-9a-f]{64}$/, "keyed by the hash of its bytes");
   assert.deepEqual(snapshot.active.cues.map((cue) => cue.text), ["Mine one", "Mine two"], "its lines are kept for the tools");
   assert.equal(snapshot.state.subtitle.kind, "file", "the machine knows it is an own file");
+  const { pickedSubtitle } = await import("./subtitleFile.ts");
+  assert.equal(pickedSubtitle(snapshot.active.own)?.format, "SRT", "the exact local read is retained with this track");
+  assert.equal(snapshot.active.own.cues, snapshot.active.cues);
   assert.equal(status(), TIMING_COPY.ST_ORIGINAL_PLAYER);
   const ownElement = first.video.trackLabelled("Movie.en.srt");
   const oldCues = await browserLoads(ownElement);
@@ -1532,5 +1564,94 @@ for (const mode of ["pending index", "language limit", "total limit"]) {
     assert.equal(video.children.length, rows.length, "the track budget includes the selected stream file");
     assert.deepEqual(video.children.filter(item => item.track.mode === "showing").map(item => item.label), ["Current source"]);
     if (mode !== "pending index") assert.ok(video.trackLabelled(rows.at(-1).label), "retain the previous visible choice");
+  });
+}
+
+test("regional installed captions allow a neutral fallback, preserve SDH metadata and avoid an incompatible script", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  const { keepSubtitleTracks } = await import("./addon.ts");
+  t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "", subtitlesMode: "always" }); });
+  updateSettings({ subtitleLang: "fr-CA", subtitleFallbackLang: "en", subtitlesMode: "always" });
+  const files = keepSubtitleTracks([
+    { lang: "fr-FR", url: "https://subs.test/paris.srt" },
+    { lang: "fra", url: "https://subs.test/neutral.srt", subtitleFileName: "Secret.Release.SDH.srt" },
+    { lang: "en", url: "https://subs.test/backup.srt" },
+  ]);
+  for (const { url } of files) serve(url, FILE_CUES);
+  await player.play("https://media.test/variant.mp4", "Variant", {
+    subtitleChoiceCurrent: () => true, subtitles: Promise.resolve(files),
+  });
+  const { video, ctx } = state.controls.at(-1);
+  await waitFor(() => video.children.length === 3, "installed captions attach");
+  assert.equal(video.textTracks.find(t => t.mode === "showing")?.language, "fra");
+  assert.match(video.textTracks[1].label, /SDH/);
+  assert.doesNotMatch(JSON.stringify(files), /Secret|Release/);
+  ctx.onSelectSubtitle(video.textTracks[0]);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(video.textTracks[0].mode, "showing");
+});
+
+test("a region can refine a browser default without overriding manual or forced selections", async t => {
+  const { updateSettings } = await import("./settings.ts");
+  t.after(() => { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "" }); });
+  updateSettings({ subtitleLang: "pt-BR", subtitleFallbackLang: "", subtitlesMode: "always" });
+  await player.play("https://media.test/regional.mp4", "Regional", { subtitleChoiceCurrent: () => true });
+  const { video, ctx } = state.controls.at(-1);
+  const neutral = Object.assign(new FakeTextTrack("subtitles", "por"), { mode: "showing" });
+  const exact = new FakeTextTrack("subtitles", "pob");
+  video.builtins.push(neutral, exact);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(video.textTracks.map(row => row.mode), ["disabled", "showing"]);
+  ctx.onSelectSubtitle(neutral);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  assert.deepEqual(video.textTracks.map(row => row.mode), ["showing", "disabled"]);
+});
+
+test("measured line timing stays on the selected track of this cut, without a saved or fallback correction", async t => {
+  t.after(() => player.close());
+  const url = "https://subs.test/measured/fr.srt";
+  const item = { id: "tt1234567", type: "movie", name: "Synthetic" };
+  const fallbacks = ["https://media.test/cut-a.mp4", "https://media.test/cut-b.mp4"];
+  serve(url, FILE_CUES);
+  const subtitles = Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url }]);
+  await player.play(fallbacks[0], "Synthetic", { item, subtitles, fallbacks });
+  const first = state.controls.at(-1);
+  await waitFor(() => first.video.children[0]?.track.mode === "showing", "first cut shows");
+  const initial = values.get(SUBTITLE_TIMING_STORE_KEY);
+  const original = await browserLoads(first.video.children[0]);
+  const times = timesOf(original);
+  assert.ok(first.ctx.onTimingAction({ type: "toolDelta", tool: "line", deltaSeconds: 4.2 }, true));
+  assert.ok(first.ctx.onTimingAction({ type: "chooseRatio", ratioId: "r25_24" }, true));
+  assert.ok(first.ctx.onTimingAction({ type: "step", deltaSeconds: -4.2 }, true));
+  hooks.flushSubtitleTiming();
+  assert.notDeepEqual(timesOf(original), times);
+  assert.equal(values.get(SUBTITLE_TIMING_STORE_KEY), initial);
+  first.ctx.onTryNextSource();
+  const next = state.controls.at(-1);
+  await waitFor(() => next.video.children[0]?.track.mode === "showing", "other cut shows");
+  assert.equal(status(), TIMING_COPY.ST_ORIGINAL_PLAYER);
+  assert.deepEqual(timesOf(await browserLoads(next.video.children[0])), times);
+});
+
+for (const event of ["durationchange", "loadstart", "emptied"]) {
+  test(`a corrected subtitle reverts on a mounted timeline reset via ${event}`, async t => {
+    t.after(() => player.close());
+    const url = "https://subs.test/retimed/fr.srt";
+    serve(url, FILE_CUES);
+    await player.play("https://media.test/retimed.mp4", "Synthetic", {
+      item: { id: "tt1234568", type: "movie", name: "Synthetic" },
+      subtitles: Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url }]),
+    });
+    const { ctx, video } = state.controls.at(-1);
+    await waitFor(() => video.children[0]?.track.mode === "showing", "subtitle shows");
+    const cues = await browserLoads(video.children[0]);
+    const times = timesOf(cues);
+    assert.ok(ctx.onTimingAction({ type: "toolDelta", tool: "line", deltaSeconds: 2 }, true));
+    hooks.flushSubtitleTiming();
+    assert.notDeepEqual(timesOf(cues), times);
+    if (event === "durationchange") video.duration = 200;
+    video.dispatchEvent(new Event(event));
+    assert.deepEqual(timesOf(cues), times);
+    assert.equal(status(), TIMING_COPY.ST_ORIGINAL_PLAYER);
   });
 }

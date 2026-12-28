@@ -25,6 +25,7 @@ import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImage
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
@@ -78,6 +79,7 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -93,6 +95,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.zxing.BarcodeFormat
+import com.vortx.android.R
 import com.google.zxing.MultiFormatWriter
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
@@ -198,7 +201,11 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: Strin
             if (state.canTakeBreak) {
                 if (!LocalTvRoom.current) TextButton(onClick = { takingBreak = true }) { Text("Take a break") }
             }
-        } else Text("The host controls play, pause and seeking. Keep VortX open at 1×.")
+        } else {
+            Text("The host controls play, pause and seeking. Keep VortX open at 1×.")
+            val timing by session.localTiming.collectAsStateWithLifecycle()
+            timing?.let { GuestTiming(session, it) }
+        }
         PartyChatPanel(session, room?.takeIf { it.session === session }?.nicknames)
     }
     if (room?.television == true && !connecting && !leaving && !takingBreak) {
@@ -251,6 +258,29 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: Strin
             LaunchedEffect(leaving, takingBreak, connecting) { safeFocus.requestFocus() }
         },
     )
+}
+
+@Composable
+private fun GuestTiming(session: WatchPartyClientSession, timing: WatchPartyLocalTiming) {
+    val label = when {
+        timing.offsetMs > 0 -> stringResource(R.string.party_timing_ahead, timing.offsetMs)
+        timing.offsetMs < 0 -> stringResource(R.string.party_timing_behind, -timing.offsetMs)
+        else -> stringResource(R.string.party_timing_room)
+    }
+    Text(label, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.titleMedium)
+    Text(stringResource(if (timing.pending) R.string.party_timing_pending else R.string.party_timing_notice))
+    FlowRow(Modifier.fillMaxWidth().focusGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        RoomAction(stringResource(R.string.party_timing_back), enabled = timing.offsetMs > -2_000L, style = RoomStyle.OUTLINED) {
+            session.adjustTiming(timing.id, WatchPartyLocalTiming.Edit.BEHIND)
+        }
+        RoomAction(stringResource(R.string.party_timing_forward), enabled = timing.offsetMs < 2_000L, style = RoomStyle.OUTLINED) {
+            session.adjustTiming(timing.id, WatchPartyLocalTiming.Edit.AHEAD)
+        }
+        RoomAction(stringResource(R.string.party_timing_match), style = RoomStyle.OUTLINED) {
+            session.adjustTiming(timing.id, WatchPartyLocalTiming.Edit.ROOM)
+        }
+    }
 }
 
 private val LocalTvRoom = staticCompositionLocalOf { false }
@@ -692,7 +722,10 @@ private fun PartyChatPanel(session: WatchPartyClientSession, names: WatchPartyNi
                     } else if (companion == null) {
                         Text("You can read chat on TV. To send a message, join on your phone or tablet.")
                     }
-                    if (!phone && companion != null) Text("Set or change your nickname on the paired phone.")
+                    if (!phone && companion != null) {
+                        Text("Set or change your nickname on the paired phone.")
+                        if (session.state.value.followingHost) Text(stringResource(R.string.party_request_phone))
+                    }
                     PartyChatLines(view.lines)
                 }
             }
@@ -825,9 +858,20 @@ internal fun PartyChatComposer(
         rejected = !session.sendChat(view.ticket, text, nickname)
         if (!rejected && text == draft) draft = ""
     }
-    if (!compact) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        ChatTextButton("Ready!", !busy) { send("Ready!") }
-        ChatTextButton("Pause please", !busy) { send("Pause please") }
+    if (!compact) {
+        val guest = session.state.value.followingHost
+        if (guest) Text(stringResource(R.string.party_request_notice))
+        val ready = stringResource(R.string.party_request_ready)
+        val pause = stringResource(R.string.party_request_pause)
+        val resume = stringResource(R.string.party_request_resume)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (message in if (guest) listOf(ready, pause, resume) else listOf(ready, pause)) {
+                ChatTextButton(message, !busy) {
+                    if (guest) rejected = !session.sendRequest(view.ticket, message, nickname)
+                    else send(message)
+                }
+            }
+        }
     }
     val canSend = !busy && !tooLong && draft.isNotBlank()
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

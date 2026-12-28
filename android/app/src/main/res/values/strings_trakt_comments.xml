@@ -1,0 +1,30 @@
+<resources>
+    <string name="trakt_comments_open">Trakt reviews</string>
+    <string name="trakt_comments_show">Trakt show reviews</string>
+    <string name="trakt_comments_episode">Trakt reviews · S%1$d E%2$d</string>
+    <string name="trakt_comments_scope">Public comments and reviews from Trakt. Text may contain unmarked spoilers.</string>
+    <string name="trakt_comments_popular">Most liked</string>
+    <string name="trakt_comments_newest">Newest</string>
+    <string name="trakt_comments_oldest">Oldest</string>
+    <string name="trakt_comments_page">Page %1$d</string>
+    <string name="trakt_comments_previous">Previous page</string>
+    <string name="trakt_comments_next">Next page</string>
+    <string name="trakt_comments_loading">Loading Trakt comments…</string>
+    <string name="trakt_comments_failed">Couldn’t load this page from Trakt.</string>
+    <string name="trakt_comments_throttled">Trakt is limiting requests. You can retry in up to %1$d seconds.</string>
+    <string name="trakt_comments_retry">Try again</string>
+    <string name="trakt_comments_empty">No comments on this page.</string>
+    <string name="trakt_comments_close">Close</string>
+    <string name="trakt_comments_author">Trakt member</string>
+    <string name="trakt_comments_review">Review</string>
+    <string name="trakt_comments_comment">Comment</string>
+    <string name="trakt_comments_reveal">Read comment</string>
+    <string name="trakt_comments_read_review">Read review</string>
+    <string name="trakt_comments_spoiler">Reveal spoilers</string>
+    <string name="trakt_comments_hide">Hide text</string>
+    <string name="trakt_comments_action_by">%1$s by %2$s</string>
+    <plurals name="trakt_comments_likes">
+        <item quantity="one">%1$d like</item>
+        <item quantity="other">%1$d likes</item>
+    </plurals>
+</resources>

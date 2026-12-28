@@ -188,7 +188,7 @@ struct AddonStoreView: View {
 
     private var searchField: some View {
         HStack(spacing: Theme.Space.sm) {
-            Image(systemName: "magnifyingglass").foregroundStyle(Theme.Palette.textTertiary)
+            Image(systemName: "magnifyingglass").foregroundStyle(Theme.Palette.textTertiary).accessibilityHidden(true)
             field
         }
         .padding(Theme.Space.md)
@@ -203,6 +203,7 @@ struct AddonStoreView: View {
         // the tvOS text-entry surface (the "can't leave search" trap, issue F). The .focusSection() around
         // the rows is the primary fix; this is belt-and-suspenders so Down always escapes the field.
         TextField("Search add-ons", text: $query)
+            .accessibilityLabel("Search add-ons")
             .disableAutocorrection(true)
             .frame(maxWidth: 560)
             .focused($searchFocused)
@@ -214,6 +215,7 @@ struct AddonStoreView: View {
             }
         #else
         TextField("Search add-ons", text: $query)
+            .accessibilityLabel("Search add-ons")
             .disableAutocorrection(true)
             .frame(maxWidth: 560)
         #endif
@@ -266,7 +268,7 @@ struct AddonStoreView: View {
         HStack(alignment: .top, spacing: Theme.Space.md) {
             addonLogo(addon)
             VStack(alignment: .leading, spacing: 8) {
-                addonIdentity(addon, nameLineLimit: 1)
+                addonIdentity(addon, nameLineLimit: 2)
                 regularTypeChips(addon)
                 healthBadge(h)
             }
@@ -304,19 +306,20 @@ struct AddonStoreView: View {
             Image(systemName: "puzzlepiece.extension.fill")
                 .font(.system(size: 28)).foregroundStyle(Theme.Palette.textTertiary)
         }
+        .accessibilityHidden(true)
         .frame(width: 52, height: 52)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func addonIdentity(_ addon: StoreAddon, nameLineLimit: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(addon.name)
+            Text(verbatim: addon.name.addonDisplayText)
                 .font(Theme.Typography.cardTitle)
                 .foregroundStyle(Theme.Palette.textPrimary)
                 .lineLimit(nameLineLimit)
                 .fixedSize(horizontal: false, vertical: true)
             if !addon.summary.isEmpty {
-                Text(addon.summary)
+                Text(verbatim: addon.summary.addonDisplayParagraph)
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .lineLimit(2)
@@ -327,8 +330,8 @@ struct AddonStoreView: View {
     @ViewBuilder
     private func regularTypeChips(_ addon: StoreAddon) -> some View {
         if !addon.types.isEmpty {
-            HStack(spacing: 6) {
-                ForEach(addon.types.prefix(4), id: \.self) { type in typeChip(type) }
+            FlowLayout(spacing: 6, constrainOversizedItems: true) {
+                ForEach(Array(addon.types.prefix(4).enumerated()), id: \.offset) { _, type in typeChip(type) }
             }
         }
     }
@@ -337,22 +340,22 @@ struct AddonStoreView: View {
     @ViewBuilder
     private func compactTypeChips(_ addon: StoreAddon) -> some View {
         if !addon.types.isEmpty {
-            FlowLayout(spacing: 6) {
-                ForEach(addon.types.prefix(4), id: \.self) { type in typeChip(type) }
+            FlowLayout(spacing: 6, constrainOversizedItems: true) {
+                ForEach(Array(addon.types.prefix(4).enumerated()), id: \.offset) { _, type in typeChip(type) }
             }
         }
     }
     #endif
 
     private func typeChip(_ type: String) -> some View {
-        Text(type.capitalized)
+        Text(verbatim: type.addonDisplayText.capitalized)
             .font(Theme.Typography.label)
             .lineLimit(1)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .vortxGlassChip(selected: false)
             .foregroundStyle(Theme.Palette.textSecondary)
-            .fixedSize()
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func healthBadge(_ h: AddonHealth) -> some View {
@@ -391,6 +394,7 @@ struct AddonStoreView: View {
             Button(isInstalling ? "Installing…" : "Install") { installStore(addon) }
                 .buttonStyle(PrimaryActionStyle())
                 .disabled(isInstalling)
+                .accessibilityLabel(isInstalling ? Text("Installing…") : Text("Install \(addon.name.addonDisplayText)"))
                 .fixedSize()
         }
         #endif

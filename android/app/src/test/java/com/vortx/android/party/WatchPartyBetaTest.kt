@@ -25,7 +25,12 @@ class WatchPartyBetaTest {
             assertEquals("watchPartyBeta2", key)
             fallback
         })
-        assertFalse(WatchPartyBeta.allowed("0.5.8", 307) { _, _ -> false })
+        for (code in listOf(307, 310, 311, 313)) {
+            assertTrue(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> true })
+            assertFalse(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> false })
+            if (code != BuildConfig.VERSION_CODE) assertFalse(accept(valid.replace(currentBuild, code.toString())))
+        }
+        for (code in listOf(309, 312, 314)) assertFalse(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> true })
     }
 
     @Test fun anonymousReadinessIsBoundToTheBetaRouteAndCannotSendCredentials() {
@@ -35,12 +40,13 @@ class WatchPartyBetaTest {
         assertNull(request.body)
         assertNull(request.header("Authorization"))
         assertNull(request.header("Cookie"))
-        assertEquals("307", request.header("X-VortX-Party-Build"))
+        assertEquals(currentBuild, request.header("X-VortX-Party-Build"))
         assertTrue(request.cacheControl.noStore)
         assertTrue(request.cacheControl.noCache)
     }
 
-    private val valid = """{"enabled":true,"build":307,"protocol":1}"""
+    private val currentBuild = BuildConfig.VERSION_CODE.toString()
+    private val valid = """{"enabled":true,"build":$currentBuild,"protocol":1}"""
 
     private fun accept(text: String = valid, status: Int = 200, type: String = "application/json",
         cache: String = "no-store", age: String = "0", redirect: Boolean = false): Boolean {
@@ -54,7 +60,7 @@ class WatchPartyBetaTest {
 
     @Test fun requireFreshStrictlyTypedProtocolAndBuildWithNoRedirectOrCache() {
         assertTrue(accept())
-        assertTrue(accept(""" { "build": 307, "protocol": 1, "enabled": true } """, type = "application/json; charset=utf-8"))
+        assertTrue(accept(""" { "build": $currentBuild, "protocol": 1, "enabled": true } """, type = "application/json; charset=utf-8"))
         assertFalse(accept(status = 201))
         assertFalse(accept(type = "text/plain"))
         assertFalse(accept(cache = "public, max-age=30"))
@@ -62,9 +68,9 @@ class WatchPartyBetaTest {
         assertFalse(accept(redirect = true))
         for (invalid in listOf("", "null", valid + "x", valid + valid, valid + " ".repeat(2048),
             valid.replace("true", "false"), valid.replace("true", "\"true\""),
-            valid.replace("307", "304"), valid.replace("307", "305"), valid.replace("307", "\"307\""),
-            valid.replace("307", "306"), valid.replace("307", "308"),
-            valid.replace("307", "307.0"), valid.replace("1}", "2}"),
+            valid.replace(currentBuild, "304"), valid.replace(currentBuild, "305"), valid.replace(currentBuild, "\"$currentBuild\""),
+            valid.replace(currentBuild, "306"), valid.replace(currentBuild, "308"),
+            valid.replace(currentBuild, "$currentBuild.0"), valid.replace("1}", "2}"),
             valid.replace("true", "true,\"enabled\":false"), valid.replace("build", "b uild"),
             valid.replace(",\"protocol\":1", ""))) {
             assertFalse(accept(invalid))

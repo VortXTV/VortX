@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import android.app.Activity
+import android.app.AppOpsManager
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -17,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -24,72 +26,22 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.vortx.android.MainActivity
+import com.vortx.android.R
+import com.vortx.android.ui.tv.TvActivity
 
-/// Picture-in-Picture for the player (issue #77). The player is a COMPOSABLE inside the shared
-/// activity (MainActivity's touch shell / TvActivity's 10-foot shell), not its own activity, so PiP
-/// here means "shrink the hosting activity while the player is the visible surface". That shape
-/// drives every rule in this file:
-///
-///   - PiP params (aspect ratio, auto-enter, the play/pause RemoteAction) are set ONLY while the
-///     player is composed, and auto-enter is EXPLICITLY revoked when it leaves composition or stops
-///     actively playing. A stale auto-enter would PiP the browse grid on a plain Home press, which
-///     is the one regression this integration must never ship.
-///   - Auto-enter on Home uses the S+ (API 31) [PictureInPictureParams.Builder.setAutoEnterEnabled]
-///     when available (a seamless transition, no flicker); on 26-30 the same intent is served by
-///     [MainActivity]'s `onUserLeaveHint` override calling [PlayerPipBridge.onUserLeaveHint], the
-///     documented pre-S pattern. The bridge is the one seam the Activity needs, so the Activity
-///     stays free of player types.
-///   - Both engines keep rendering in PiP for free: a PiP'd activity is PAUSED but never STOPPED
-///     while visible, and the player's lifecycle observer only drops decode at ON_STOP (see
-///     [PlayerScreen]'s observer; mpv `vid=no` / ExoPlayer pause both key off ON_STOP). Closing the
-///     PiP window stops the activity, which pauses playback through the same path, exactly the
-///     YouTube-style contract a player without background audio wants.
-///
-/// Fail-soft everywhere: no PiP system feature, an activity that does not declare
-/// `supportsPictureInPicture`, or an OEM that throws on params all leave [PlayerPipHandle.supported]
-/// false and the player behaves exactly as before this file existed.
+/** Explicit entry only. The browser does not require platform PiP. */
 internal class PlayerPipHandle(
-    /// True when this device + hosting activity can PiP at all; gates the chrome's PiP button.
     val supported: Boolean,
-    private val isInPipState: State<Boolean>,
+    private val inPip: State<Boolean>,
     private val enterAction: () -> Unit,
+    val canDock: () -> Boolean,
+    private val pending: State<PictureLease?>? = null,
 ) {
-    /// Live PiP mode. While true the host hides ALL touch chrome (controls, gestures, skip pill):
-    /// a PiP window receives no app touch input, so any chrome in it is dead pixels over video.
-    val isInPip: Boolean get() = isInPipState.value
-
-    /// Enter PiP now (the chrome's PiP button). No-op when unsupported.
+    val isInPip: Boolean get() = inPip.value || pending?.value != null
     fun enter() = enterAction()
-}
-
-/// The pre-S Home-press seam: [MainActivity.onUserLeaveHint] calls [onUserLeaveHint], and the live
-/// player (registered by [rememberPlayerPip] while composed) enters PiP if it is actively playing.
-/// Volatile single-slot registry: at most one player is ever composed, and both writes and the
-/// Activity's read happen on the main thread (volatile is belt-and-suspenders for lint/tooling).
-internal object PlayerPipBridge {
-    internal class Entry(
-        val isActivelyPlaying: () -> Boolean,
-        val enter: () -> Unit,
-    )
-
-    @Volatile
-    private var active: Entry? = null
-
-    internal fun register(entry: Entry) {
-        active = entry
-    }
-
-    internal fun unregister(entry: Entry) {
-        if (active === entry) active = null
-    }
-
-    /// Called from the hosting activity's `onUserLeaveHint`. On S+ this is a no-op: auto-enter
-    /// params already cover the Home press (and doing both would double-enter).
-    fun onUserLeaveHint() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
-        val entry = active ?: return
-        if (entry.isActivelyPlaying()) entry.enter()
-    }
 }
 
 /// Pure aspect-ratio math for the PiP window, kept off android.util.Rational so it unit-tests on
@@ -106,132 +58,215 @@ internal fun pipAspect(width: Int, height: Int): Pair<Int, Int> {
     }
 }
 
-/// Wire PiP for the composed player. Returns the handle [PlayerScreen] gates its chrome on.
-///
-/// [isActivelyPlaying] means "rolling, not paused/ended/errored": it arms auto-enter (S+), gates the
-/// pre-S Home-press bridge, and is deliberately NOT gated on the touch-lock (a locked player is
-/// still a playing player; Home over it should still PiP).
-/// [isPaused] drives the RemoteAction's play/pause icon flip.
+/** Installed before the shell composes. A callback can arrive after the player has left, or
+ * a new activity can be created in PiP without receiving a second mode transition. */
+internal class PlayerPipHost {
+    val request = mutableStateOf<PictureLease?>(null)
+
+    fun install(activity: ComponentActivity): Boolean {
+        if (activity.isInPictureInPictureMode) {
+            activity.finish()
+            return false
+        }
+        activity.addOnPictureInPictureModeChangedListener { info ->
+            if (info.isInPictureInPictureMode && request.value?.active() != true) activity.finish()
+        }
+        return true
+    }
+}
+
+// The phone and TV launchers are distinct activities in the same process. Store no activity,
+// callback or media here. An older host must not reclaim the picture after a replacement mounts.
+private var pictureOwner by mutableStateOf<Any?>(null)
+
 @Composable
 internal fun rememberPlayerPip(
     engine: PlayerEngine,
+    session: PlayerPlaybackSessionKey,
+    state: PlayerState,
+    authority: PlayerAuthority?,
+    sheet: PlayerSheetState,
+    route: () -> Long,
+    solo: () -> Boolean,
+    local: () -> Boolean,
+    current: () -> Boolean,
     onToggleUserPlayback: () -> Unit,
-    isActivelyPlaying: Boolean,
-    isPaused: Boolean,
-    durationKnown: Boolean,
+    onSeek: (Long) -> Unit,
+    onClose: () -> Unit,
 ): PlayerPipHandle {
     val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() }
-    val supported = remember(activity) {
-        activity != null &&
-            runCatching { activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) }
-                .getOrDefault(false) &&
-            activityDeclaresPip(activity)
+    val activity = remember(context) { context.findActivity() as? ComponentActivity }
+    val mount = remember(activity, session, engine, state.seekLoad) { Any() }
+    val liveCurrent by rememberUpdatedState(current)
+    val liveSolo by rememberUpdatedState(solo)
+    val liveLocal by rememberUpdatedState(local)
+    val liveAuthority by rememberUpdatedState(authority)
+    val toggle by rememberUpdatedState(onToggleUserPlayback)
+    val seek by rememberUpdatedState(onSeek)
+    val close by rememberUpdatedState(onClose)
+    val inPip = remember(activity) { mutableStateOf(activity?.isInPictureInPictureMode == true) }
+    val host = when (activity) {
+        is MainActivity -> activity.pictureHost
+        is TvActivity -> activity.pictureHost
+        else -> null
     }
-
-    // Live PiP mode, from the hosting ComponentActivity's listener (both shells host on
-    // ComponentActivity). Seeded from the current mode so a recomposition inside PiP starts true.
-    var inPip by remember { mutableStateOf(activity?.isInPictureInPictureMode == true) }
-    val inPipState = rememberUpdatedState(inPip)
-    val componentActivity = activity as? ComponentActivity
-    DisposableEffect(componentActivity) {
-        if (componentActivity == null) return@DisposableEffect onDispose {}
-        val listener = androidx.core.util.Consumer<androidx.core.app.PictureInPictureModeChangedInfo> { info ->
-            inPip = info.isInPictureInPictureMode
+    if (activity == null || host == null) return PlayerPipHandle(false, inPip, {}, { false })
+    var window by host.request
+    // A successful framework call may still be cancelled by the window manager.
+    LaunchedEffect(window, inPip.value) {
+        val pending = window ?: return@LaunchedEffect
+        if (inPip.value) return@LaunchedEffect
+        kotlinx.coroutines.delay(2_000)
+        if (window === pending && !activity.isInPictureInPictureMode) {
+            pending.retire()
+            window = null
+            clearPip(activity)
         }
-        componentActivity.addOnPictureInPictureModeChangedListener(listener)
-        onDispose { componentActivity.removeOnPictureInPictureModeChangedListener(listener) }
+    }
+    val video = session.playable
+    fun eligible(): Boolean {
+        if (activity.isFinishing || activity.isDestroyed || pictureOwner !== mount ||
+            !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return false
+        val sample = engine.state.value
+        return canFloatVideo(
+            adult = liveAuthority?.current?.invoke() == true,
+            privateSession = video.privateSession != null, live = video.isLive, trailer = video.isTrailer,
+            video = sample.seekLoad == state.seekLoad && sample.startupEvidence.canPrepareQualityMenu &&
+                sample.startupEvidence != PlaybackStartupEvidence.AUDIO_ONLY,
+            solo = liveSolo(), local = liveLocal(), current = liveCurrent(),
+        )
+    }
+    val stage by activity.lifecycle.currentStateFlow.collectAsState()
+    val supportedHost = remember(activity, stage) {
+        runCatching {
+            activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) &&
+                activityDeclaresPip(activity) && pipAllowed(activity)
+        }.getOrDefault(false)
     }
 
-    // The PiP window's play/pause RemoteAction fires this app-internal broadcast; the receiver
-    // drives the LIVE engine. Registered not-exported: only VortX's own PendingIntent may drive
-    // playback. Keyed on the engine so a mid-session ExoPlayer fallback rebinds to the new engine.
-    DisposableEffect(engine, supported) {
-        if (!supported) return@DisposableEffect onDispose {}
-        val appContext = context.applicationContext
+    DisposableEffect(mount) {
+        pictureOwner = mount
+        onDispose { if (pictureOwner === mount) pictureOwner = null }
+    }
+    DisposableEffect(activity) {
+        fun endWindow() {
+            window?.retire()
+            window = null
+            clearPip(activity)
+        }
+        val listener = androidx.core.util.Consumer<androidx.core.app.PictureInPictureModeChangedInfo> { info ->
+            inPip.value = info.isInPictureInPictureMode
+            if (!inPip.value) endWindow()
+            else if (window?.active() != true) activity.finish()
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && (inPip.value || activity.isInPictureInPictureMode)) {
+                // Older releases have no custom close action. Do not leave background audio running.
+                endWindow()
+                if (!activity.isChangingConfigurations) activity.finish()
+            }
+        }
+        activity.addOnPictureInPictureModeChangedListener(listener)
+        activity.lifecycle.addObserver(observer)
+        onDispose {
+            activity.lifecycle.removeObserver(observer)
+            activity.removeOnPictureInPictureModeChangedListener(listener)
+            if (window != null) endWindow()
+            // This is the shared shell. Never expose the next route in a revoked PiP window.
+            if (activity.isInPictureInPictureMode && !activity.isChangingConfigurations) activity.finish()
+        }
+    }
+
+    val lease = window
+    val admitted = eligible()
+    val allowed = lease != null && admitted && lease.active()
+    LaunchedEffect(lease, allowed, inPip.value, state.isPaused) {
+        if (lease == null) {
+            if (window == null && activity.isInPictureInPictureMode) activity.finish()
+            return@LaunchedEffect
+        }
+        if (window !== lease) return@LaunchedEffect
+        if (!allowed || !lease.active()) {
+            lease.retire()
+            window = null
+            clearPip(activity)
+            if (activity.isInPictureInPictureMode || inPip.value) activity.finish()
+        } else if (inPip.value) {
+            runCatching { activity.setPictureInPictureParams(buildPipParams(activity, engine, lease)) }.getOrNull()
+        }
+    }
+
+    // Register only for this system window. The action identity itself changes on every entry,
+    // so an old PendingIntent cannot be updated into a command for a different player.
+    DisposableEffect(lease, allowed, inPip.value) {
+        if (lease == null || !allowed || !inPip.value) return@DisposableEffect onDispose {}
+        val app = context.applicationContext
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(receiverContext: Context?, intent: Intent?) {
-                when (intent?.action) {
-                    PIP_ACTION_TOGGLE_PLAY -> onToggleUserPlayback()
-                    // Relative seeks by the viewer's Skip step (Apple `stremiox.seekStep`), the same seam the
-                    // transport +/- buttons drive, so the PiP window's controls match the full player.
-                    PIP_ACTION_SKIP_BACK -> engine.seekBy(-SeekStepSetting.stepMs(appContext))
-                    PIP_ACTION_SKIP_FORWARD -> engine.seekBy(SeekStepSetting.stepMs(appContext))
+                val action = intent?.action ?: return
+                if (window !== lease || !lease.accepts(action.substringAfterLast('.'), activity.isInPictureInPictureMode)) return
+                when (action.substringBeforeLast('.')) {
+                    PIP_ACTION_TOGGLE_PLAY -> toggle()
+                    PIP_ACTION_SKIP_BACK -> seek(-SeekStepSetting.stepMs(app))
+                    PIP_ACTION_SKIP_FORWARD -> seek(SeekStepSetting.stepMs(app))
+                    PIP_ACTION_CLOSE -> {
+                        lease.retire()
+                        close()
+                        activity.finish()
+                    }
                 }
             }
         }
         val filter = IntentFilter().apply {
-            addAction(PIP_ACTION_TOGGLE_PLAY)
-            addAction(PIP_ACTION_SKIP_BACK)
-            addAction(PIP_ACTION_SKIP_FORWARD)
+            for (action in listOf(PIP_ACTION_TOGGLE_PLAY, PIP_ACTION_SKIP_BACK, PIP_ACTION_SKIP_FORWARD, PIP_ACTION_CLOSE))
+                addAction("$action.${lease.id}")
         }
-        ContextCompat.registerReceiver(
-            appContext,
-            receiver,
-            filter,
-            ContextCompat.RECEIVER_NOT_EXPORTED,
-        )
-        onDispose { runCatching { appContext.unregisterReceiver(receiver) } }
+        ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        onDispose { runCatching { app.unregisterReceiver(receiver) } }
     }
 
-    // Keep the activity's PiP params current: aspect ratio (re-derived when the engine learns its
-    // video size, which lands with the duration), auto-enter armed only while actively playing, and
-    // the RemoteAction icon tracking the live paused state (it is what the PiP window shows).
-    LaunchedEffect(supported, isActivelyPlaying, isPaused, durationKnown, engine) {
-        if (!supported || activity == null) return@LaunchedEffect
-        runCatching {
-            activity.setPictureInPictureParams(
-                buildPipParams(context, engine, autoEnter = isActivelyPlaying, paused = isPaused),
-            )
-        }
-    }
-
-    // Registration + teardown. On dispose: revoke auto-enter and drop the actions, so leaving the
-    // player NEVER leaves the browse shell one Home press away from a bogus PiP (see file doc).
-    //
-    // Both explicit entries build their params from the LIVE state (the rememberUpdatedState pair),
-    // never a frozen snapshot: setPictureInPictureParams MERGES, so entering with a hardcoded
-    // autoEnter=false would silently disarm the standing auto-enter until the next transport flip
-    // re-ran the refresh effect above.
-    val currentActive = rememberUpdatedState(isActivelyPlaying)
-    val currentPaused = rememberUpdatedState(isPaused)
-    DisposableEffect(supported, engine) {
-        if (!supported || activity == null) return@DisposableEffect onDispose {}
-        val entry = PlayerPipBridge.Entry(
-            isActivelyPlaying = { currentActive.value },
-            enter = {
-                runCatching {
-                    activity.enterPictureInPictureMode(
-                        buildPipParams(context, engine, autoEnter = currentActive.value, paused = currentPaused.value),
-                    )
-                }
-            },
-        )
-        PlayerPipBridge.register(entry)
-        onDispose {
-            PlayerPipBridge.unregister(entry)
-            runCatching {
-                val clear = PictureInPictureParams.Builder().setActions(emptyList())
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) clear.setAutoEnterEnabled(false)
-                activity.setPictureInPictureParams(clear.build())
+    fun canEnter() = eligible() && window == null &&
+        activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !activity.isInPictureInPictureMode
+    return PlayerPipHandle(
+        supported = supportedHost && admitted && window == null,
+        inPip = inPip,
+        canDock = ::canEnter,
+        pending = host.request,
+        enterAction = enter@{
+            if (!supportedHost || !canEnter() ||
+                (sheet.value != ControlSheet.NONE && sheet.value != ControlSheet.MORE)) return@enter
+            val source = PictureSource(engine, route(), engine.state.value.seekLoad)
+            val request = PictureLease {
+                source.matches(engine, route(), engine.state.value.seekLoad) && eligible() && sheet.value == ControlSheet.NONE
             }
-        }
-    }
+            sheet.value = ControlSheet.NONE
+            window = request
+            val started = runCatching {
+                pipAllowed(activity) && request.active() &&
+                    activity.enterPictureInPictureMode(buildPipParams(activity, engine, request))
+            }.getOrDefault(false)
+            if (!started && window === request) {
+                request.retire()
+                window = null
+                clearPip(activity)
+                android.widget.Toast.makeText(context, R.string.mini_pip_unavailable, android.widget.Toast.LENGTH_SHORT).show()
+            }
+        },
+    )
+}
 
-    return remember(supported, engine) {
-        PlayerPipHandle(
-            supported = supported,
-            isInPipState = inPipState,
-            enterAction = {
-                if (supported && activity != null) {
-                    runCatching {
-                        activity.enterPictureInPictureMode(
-                            buildPipParams(context, engine, autoEnter = currentActive.value, paused = currentPaused.value),
-                        )
-                    }
-                }
-            },
-        )
+@Suppress("DEPRECATION")
+private fun pipAllowed(activity: Activity): Boolean {
+    val ops = activity.getSystemService(AppOpsManager::class.java) ?: return false
+    val mode = ops.checkOpNoThrow(AppOpsManager.OPSTR_PICTURE_IN_PICTURE, activity.applicationInfo.uid, activity.packageName)
+    return mode == AppOpsManager.MODE_ALLOWED || mode == AppOpsManager.MODE_DEFAULT
+}
+
+private fun clearPip(activity: Activity) {
+    runCatching {
+        val clear = PictureInPictureParams.Builder().setActions(emptyList())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) clear.setAutoEnterEnabled(false)
+        activity.setPictureInPictureParams(clear.build())
     }
 }
 
@@ -247,61 +282,31 @@ private fun activityDeclaresPip(activity: Activity): Boolean = runCatching {
     (info.flags and FLAG_SUPPORTS_PIP_MANIFEST) != 0
 }.getOrDefault(false)
 
-/// Build the live PiP params: clamped video aspect, the play/pause RemoteAction, auto-enter on S+.
-private fun buildPipParams(
-    context: Context,
-    engine: PlayerEngine,
-    autoEnter: Boolean,
-    paused: Boolean,
-): PictureInPictureParams {
+private fun buildPipParams(context: Context, engine: PlayerEngine, lease: PictureLease): PictureInPictureParams {
     val (w, h) = pipAspect(videoWidthOf(engine), videoHeightForPip(engine))
-    val builder = PictureInPictureParams.Builder()
-        .setAspectRatio(Rational(w, h))
-        // Skip back, play/pause, skip forward: three actions is within the framework's PiP action budget on
-        // every supported release, giving the PiP window the same core transport the full player has.
-        .setActions(
-            listOf(
-                skipRemoteAction(context, forward = false),
-                playPauseRemoteAction(context, paused),
-                skipRemoteAction(context, forward = true),
-            ),
+    val paused = engine.state.value.isPaused
+    fun action(name: String, icon: Int, description: Int): RemoteAction {
+        val label = context.getString(description)
+        val pending = PendingIntent.getBroadcast(
+            context, 0, Intent("$name.${lease.id}").setPackage(context.packageName), PendingIntent.FLAG_IMMUTABLE,
         )
+        return RemoteAction(Icon.createWithResource(context, icon), label, label, pending)
+    }
+    val builder = PictureInPictureParams.Builder().setAspectRatio(Rational(w, h))
+        .setActions(listOf(
+            action(PIP_ACTION_SKIP_BACK, android.R.drawable.ic_media_rew, R.string.mini_pip_skip_back),
+            action(PIP_ACTION_TOGGLE_PLAY, if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                if (paused) R.string.player_transport_play else R.string.player_transport_pause),
+            action(PIP_ACTION_SKIP_FORWARD, android.R.drawable.ic_media_ff, R.string.mini_pip_skip_forward),
+        ))
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        builder.setAutoEnterEnabled(autoEnter)
-        // Seamless resize suits video surfaces (the system crossfades otherwise).
+        builder.setAutoEnterEnabled(false)
         builder.setSeamlessResizeEnabled(true)
     }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        builder.setCloseAction(action(PIP_ACTION_CLOSE, android.R.drawable.ic_menu_close_clear_cancel, R.string.mini_close))
+    }
     return builder.build()
-}
-
-/// The single PiP action: play when paused, pause when playing. Platform media glyphs, immutable
-/// broadcast PendingIntent scoped to this package.
-private fun playPauseRemoteAction(context: Context, paused: Boolean): RemoteAction {
-    val label = if (paused) "Play" else "Pause"
-    val iconRes = if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
-    val pendingIntent = PendingIntent.getBroadcast(
-        context,
-        PIP_TOGGLE_REQUEST_CODE,
-        Intent(PIP_ACTION_TOGGLE_PLAY).setPackage(context.packageName),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-    return RemoteAction(Icon.createWithResource(context, iconRes), label, label, pendingIntent)
-}
-
-/// A skip-back / skip-forward PiP action. Platform rewind/fast-forward glyphs; each fires its own immutable
-/// broadcast that the receiver turns into a relative seek by the viewer's Skip step.
-private fun skipRemoteAction(context: Context, forward: Boolean): RemoteAction {
-    val label = if (forward) "Skip forward" else "Skip back"
-    val iconRes = if (forward) android.R.drawable.ic_media_ff else android.R.drawable.ic_media_rew
-    val action = if (forward) PIP_ACTION_SKIP_FORWARD else PIP_ACTION_SKIP_BACK
-    val requestCode = if (forward) PIP_SKIP_FORWARD_REQUEST_CODE else PIP_SKIP_BACK_REQUEST_CODE
-    val pendingIntent = PendingIntent.getBroadcast(
-        context,
-        requestCode,
-        Intent(action).setPackage(context.packageName),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-    return RemoteAction(Icon.createWithResource(context, iconRes), label, label, pendingIntent)
 }
 
 /// The source video WIDTH from the engine-agnostic playbackStats "Resolution" entry ("1920x1080"),
@@ -320,15 +325,10 @@ private fun videoHeightForPip(engine: PlayerEngine): Int {
     return resolution.substringAfter('x', "").trim().toIntOrNull() ?: 0
 }
 
-/// App-internal broadcast actions for the PiP window's RemoteActions.
 private const val PIP_ACTION_TOGGLE_PLAY = "com.vortx.android.player.PIP_TOGGLE_PLAY"
 private const val PIP_ACTION_SKIP_BACK = "com.vortx.android.player.PIP_SKIP_BACK"
 private const val PIP_ACTION_SKIP_FORWARD = "com.vortx.android.player.PIP_SKIP_FORWARD"
-
-/// Stable request codes so FLAG_UPDATE_CURRENT swaps each action's icon in place.
-private const val PIP_TOGGLE_REQUEST_CODE = 4801
-private const val PIP_SKIP_BACK_REQUEST_CODE = 4802
-private const val PIP_SKIP_FORWARD_REQUEST_CODE = 4803
+private const val PIP_ACTION_CLOSE = "com.vortx.android.player.PIP_CLOSE"
 
 /// The framework's legal PiP aspect band and the clamps/fallback used by [pipAspect].
 private const val PIP_MAX_RATIO = 2.39

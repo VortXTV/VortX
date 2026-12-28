@@ -1,0 +1,20 @@
+<resources>
+    <string name="player_replay_tools">Replay tools</string>
+    <string name="player_replay_start">Set start (A)</string>
+    <string name="player_replay_end">Set end (B)</string>
+    <string name="player_replay_clear">Clear A–B repeat</string>
+    <string name="player_replay_range">A %1$s · B %2$s</string>
+    <string name="player_replay_first">A %1$s · Choose an end</string>
+    <string name="player_replay_wait">Allow 2 seconds after A. End before automatic skips or the last 2 seconds.</string>
+    <string name="player_replay_start_first">Set a start point first</string>
+    <string name="player_replay_subtitles">Replay with subtitles</string>
+    <string name="player_replay_about">Go back 10 seconds. Temporary subtitles turn off when you catch up.</string>
+    <string name="player_replay_no_track">No matching subtitles loaded</string>
+    <string name="player_replay_mute">Subtitles when muted</string>
+    <string name="player_replay_viewing">For this video, when you mute the player</string>
+    <string name="player_replay_rewind">Subtitles on rewind</string>
+    <string name="player_replay_rewind_detail">Rewind 1 to 30 seconds to show subtitles until you catch up. For this profile on this device.</string>
+    <string name="player_replay_previous">Previous frame</string>
+    <string name="player_replay_next">Next frame</string>
+    <string name="player_replay_unavailable">Replay unavailable. Check playback and try again.</string>
+</resources>

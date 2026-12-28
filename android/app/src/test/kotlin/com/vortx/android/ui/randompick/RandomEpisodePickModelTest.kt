@@ -361,7 +361,7 @@ class RandomEpisodePickModelTest {
     }
 
     @Test
-    fun unknownDateSpecialEpisodeZeroStillUsesNormalConfirmedAction() = runTest {
+    fun unknownDateSpecialIsUnavailableButAnUndatedRegularEpisodeCanStillBeConfirmed() = runTest {
         val special = Episode("special-zero", "Special zero", 0, 0, released = null)
         var fresh = detail(special)
         var actions = 0
@@ -374,12 +374,25 @@ class RandomEpisodePickModelTest {
         )
         model.pick()
         runCurrent()
-        assertEquals(special, model.state.value.episode)
+        assertNull(model.state.value.episode)
+        assertEquals(RandomEpisodePickNotice.EMPTY, model.state.value.notice)
+        model.forAction { _, _, _ -> actions++ }
+        runCurrent()
         assertEquals(0, actions)
-        fresh = detail(special.copy(released = "unparseable"))
+        fresh = detail(first.copy(released = null))
+        model.pick()
+        runCurrent()
+        assertEquals(first.id, model.state.value.episode?.id)
+        fresh = detail(first.copy(released = "unparseable"))
+        model.forAction { _, _, _ -> error("Bad release cannot be treated as undated") }
+        runCurrent()
+        assertEquals(RandomEpisodePickNotice.PICK_UNAVAILABLE, model.state.value.notice)
+        fresh = detail(first.copy(released = null))
+        model.pick()
+        runCurrent()
         model.forAction { _, accepted, _ ->
-            assertEquals(0, accepted.season)
-            assertEquals(0, accepted.episode)
+            assertEquals(1, accepted.season)
+            assertEquals(1, accepted.episode)
             actions++
         }
         runCurrent()

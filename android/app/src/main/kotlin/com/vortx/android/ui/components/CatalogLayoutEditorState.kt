@@ -19,8 +19,17 @@ import com.vortx.android.data.CatalogRepository
 import com.vortx.android.home.CatalogLayout
 import com.vortx.android.home.CatalogLayoutEditor
 import com.vortx.android.home.CatalogLayoutStore
+import com.vortx.android.home.HomeLayout
 import com.vortx.android.model.InstalledAddon
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.displayLabel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 
 /**
@@ -32,6 +41,7 @@ class CatalogLayoutEditorState internal constructor(
     private val store: CatalogLayoutStore,
     private val repository: CatalogRepository,
     layout: State<CatalogLayout>,
+    private val allowed: () -> Boolean = { true },
 ) {
     enum class LoadProblem { FAILED, SIGN_IN }
 
@@ -50,7 +60,9 @@ class CatalogLayoutEditorState internal constructor(
 
     private val layout by layout
     /** Every Home catalog, read from the manifests once per load. */
-    private var catalogs: List<CatalogLayoutEditor.Entry>? by mutableStateOf(null)
+    internal var inventory: CatalogLayoutEditor.Inventory? by mutableStateOf(null)
+        private set
+    private val catalogs get() = inventory?.entries
     /** The list last arranged and what it was arranged from, so repeated reads in a frame or an edit never redo it. */
     private var arranged: Triple<List<CatalogLayoutEditor.Entry>, CatalogLayout, List<CatalogLayoutEditor.Entry>>? = null
 
@@ -64,17 +76,41 @@ class CatalogLayoutEditorState internal constructor(
 
     val hasSavedOrder: Boolean get() = layout.order.isNotEmpty()
 
+    private var generation = 0L
+
     suspend fun load() {
+        val request = ++generation
+        if (!allowed()) {
+            addons = null
+            inventory = null
+            lastChange = null
+            loadProblem = LoadProblem.SIGN_IN
+            return
+        }
         loadProblem = null
-        repository.homeCatalogAddons()
-            .onSuccess { loaded ->
-                // Large catalog add-ons ship big manifests, so read them once and off the main thread.
-                catalogs = withContext(Dispatchers.Default) { CatalogLayoutEditor.catalogs(loaded) }
-                addons = loaded
-            }
-            .onFailure { failure ->
-                loadProblem = if (failure is AddonAccountSetupRequiredException) LoadProblem.SIGN_IN else LoadProblem.FAILED
-            }
+        val response = repository.homeCatalogAddons()
+        currentCoroutineContext().ensureActive()
+        if (request != generation || !allowed()) return
+        val failure = response.exceptionOrNull()
+        if (failure != null) {
+            if (failure is CancellationException) throw failure
+            addons = null
+            inventory = null
+            lastChange = null
+            loadProblem = if (failure is AddonAccountSetupRequiredException) LoadProblem.SIGN_IN else LoadProblem.FAILED
+            return
+        }
+        val loaded = response.getOrThrow()
+        if (loaded == addons) return
+        val scanned = withContext(Dispatchers.Default) {
+            val job = currentCoroutineContext()
+            CatalogLayoutEditor.inventory(loaded) { job.ensureActive() }
+        }
+        currentCoroutineContext().ensureActive()
+        if (request != generation || !allowed()) return
+        inventory = scanned
+        addons = loaded
+        lastChange = null
     }
 
     /** Try again after a failed load. */
@@ -83,23 +119,28 @@ class CatalogLayoutEditorState internal constructor(
     }
 
     fun toggle(entry: CatalogLayoutEditor.Entry) {
+        if (!allowed()) return
         lastChange = CatalogLayoutEditor.toggle(store, entry)
     }
 
     fun move(index: Int, delta: Int) {
+        if (!allowed()) return
         CatalogLayoutEditor.move(store, entries.map { it.key }, index, delta)
         lastChange = null
     }
 
     fun groupByAddon() {
+        if (!allowed()) return
         lastChange = CatalogLayoutEditor.groupByAddon(store, entries.map { it.key }, addons.orEmpty().map { it.transportUrl })
     }
 
     fun resetOrder() {
+        if (!allowed()) return
         lastChange = CatalogLayoutEditor.resetOrder(store)
     }
 
     fun undo() {
+        if (!allowed()) return
         CatalogLayoutEditor.undo(store, lastChange)
         lastChange = null
     }
@@ -116,8 +157,16 @@ fun rememberCatalogLayoutEditorState(): CatalogLayoutEditorState? {
     val app = context as? VortXApplication ?: return null
     val store = remember(app) { CatalogLayoutStore.shared(app) }
     val layout = store.state.collectAsState()
-    val state = remember(store) { CatalogLayoutEditorState(store, app.catalogRepository, layout) }
+    val local = rememberHomeLayout()
+    val owner = local?.owner
+    val state = remember(store, owner) {
+        CatalogLayoutEditorState(store, app.catalogRepository, layout) { local?.isCurrent() == true }
+    }
+    if (owner == null && ProfileStore.sharedOrNull()?.active?.isKids == true) return null
     LaunchedEffect(state, state.loadRequest) { state.load() }
+    if (owner != null) LaunchedEffect(state) {
+        app.catalogRepository.ctxUpdates().flowOn(Dispatchers.IO).drop(1).collectLatest { state.load() }
+    }
     return state
 }
 
@@ -134,7 +183,7 @@ fun catalogLayoutTitle(entry: CatalogLayoutEditor.Entry): String {
         "tv" -> stringResource(R.string.catalog_layout_type_tv)
         else -> null
     }
-    return CatalogLayoutEditor.title(entry.name, entry.type, label)
+    return CatalogLayoutEditor.title(entry.name, entry.type, label).displayLabel(allowed = HomeLayout::validLabel)
 }
 
 /** What the Undo prompt says about [change]. */

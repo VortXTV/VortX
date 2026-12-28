@@ -35,7 +35,11 @@ final class VXTrailerProxy {
     /// listener and leave its continuation without a result.
     private var readinessTask: Task<UInt16, Never>?
 
-    private init() {}
+    private init() {
+        VXTrailerNetworkOwner.shared().observeTransfers { @Sendable summary in
+            DiagnosticsLog.log("trailer", summary)
+        }
+    }
 
     func registerOwner() -> UInt64? {
         guard nextOwnerID != UInt64.max else { return nil }
@@ -186,10 +190,21 @@ final class VXTrailerProxy {
             return VXTrailerPreparedURLs(video: video, audio: audio)
         }
         pendingPreparations.removeValue(forKey: preparationID)
+        return prepareIfReady(video: video, audio: audio, owner: owner)
+            ?? VXTrailerPreparedURLs(video: video, audio: audio)
+    }
+
+    func isReady(for owner: UInt64) -> Bool {
+        activePort != 0 && activeLeaseID != nil && activeOwners.contains(owner) && registeredOwners.contains(owner)
+    }
+
+    /// A retry of a mounted trailer must synchronously return the actual admission result.
+    /// A ready listener alone does not authorize a different or retired controller.
+    func prepareIfReady(video: URL?, audio: URL?, owner: UInt64) -> VXTrailerPreparedURLs? {
+        guard isReady(for: owner), let lease = activeLeaseID else { return nil }
         let port = activePort
-        guard port != 0 else {
-            return VXTrailerPreparedURLs(video: video, audio: audio)
-        }
+        let videoNeedsProxy = video?.host?.contains("googlevideo") ?? false
+        let audioNeedsProxy = audio?.host?.contains("googlevideo") ?? false
         if videoNeedsProxy, let video {
             register(video, lease: lease)
         }

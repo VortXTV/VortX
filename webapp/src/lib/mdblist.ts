@@ -4,6 +4,7 @@
 // null) so a missing / invalid key or a network hiccup never breaks the page.
 
 import { readCappedBytes, readProviderText } from "./responseBytes";
+import { healthGeneration, measureService } from "./serviceHealth";
 
 export interface Ratings {
   imdb?: number; // native 0-10
@@ -18,8 +19,10 @@ export async function fetchRatings(imdbID: string, type: string, key: string): P
   if (!key || !imdbID.startsWith("tt")) return null;
   const mediaType = type === "series" ? "show" : "movie";
   const url = `${HOST}/imdb/${mediaType}/${encodeURIComponent(imdbID)}?apikey=${encodeURIComponent(key)}`;
+  const health = measureService("mdblist");
   try {
     const resp = await fetch(url);
+    health?.finish(statusWithQuota(resp));
     if (!resp.ok) return null;
     const root = JSON.parse(await readProviderText(resp)) as { ratings?: { source?: string; value?: number | null }[] };
     const bySource: Record<string, number> = {};
@@ -32,6 +35,7 @@ export async function fetchRatings(imdbID: string, type: string, key: string): P
     if (typeof bySource.tmdb === "number") out.tmdb = Math.round(bySource.tmdb);
     return out.imdb != null || out.rottenTomatoes != null || out.tmdb != null ? out : null;
   } catch {
+    health?.finish("unanswered");
     return null;
   }
 }
@@ -188,7 +192,9 @@ const REQUEST_INIT: RequestInit = {
 };
 
 /** One GET, given up after MDBLIST_REQUEST_TIMEOUT_MS even if the transport ignores the abort. Null on any failure. */
-async function apiGet(url: string, fetchImpl: MdblistFetch): Promise<{ response: MdblistHttpResponse; body: string } | null> {
+async function apiGet(url: string, fetchImpl: MdblistFetch, current?: () => boolean, generation?: symbol):
+  Promise<{ response: MdblistHttpResponse; body: string; failure: MdblistFailure | null } | null> {
+  const health = measureService("mdblist", generation);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<null>((resolve) => {
@@ -204,7 +210,14 @@ async function apiGet(url: string, fetchImpl: MdblistFetch): Promise<{ response:
     }
   })();
   try {
-    return await Promise.race([read, timedOut]);
+    const answer = await Promise.race([read, timedOut]);
+    if (!answer) {
+      health?.finish(controller.signal.aborted ? "timeout" : "unanswered", current);
+      return null;
+    }
+    const failure = failureFor(answer.response, answer.body);
+    health?.finish(failure === "dailyLimit" ? "quota" : failure ? answer.response.status : statusWithQuota(answer.response), current);
+    return { ...answer, failure };
   } finally {
     clearTimeout(timer);
   }
@@ -234,6 +247,12 @@ function headerInt(raw: string | null): number | null {
   if (raw === null || !/^\s*\d+\s*$/.test(raw)) return null;
   const value = Number(raw.trim());
   return Number.isSafeInteger(value) ? value : null;
+}
+
+// The last allowed read still succeeds. A zero balance cannot explain an unrelated refusal.
+function statusWithQuota({ status, headers }: Pick<MdblistHttpResponse, "status" | "headers">): "quota" | number {
+  if ((status === 429 || (status >= 200 && status < 300)) && headerInt(headers.get("X-RateLimit-Remaining")) === 0) return "quota";
+  return status;
 }
 
 function quotaFrom(response: MdblistHttpResponse): MdblistQuota | null {
@@ -356,14 +375,15 @@ function parseItemsPage(body: string, response: MdblistHttpResponse): { entries:
 }
 
 /** The viewer's own lists and the quota left, from one request. */
-export async function fetchMyLists(rawKey: string | null | undefined, fetchImpl: MdblistFetch = defaultFetch): Promise<MdblistResult<{ lists: MdblistUserList[]; quota: MdblistQuota | null }>> {
+export async function fetchMyLists(rawKey: string | null | undefined, fetchImpl: MdblistFetch = defaultFetch,
+  isCurrent?: () => boolean, generation?: symbol): Promise<MdblistResult<{ lists: MdblistUserList[]; quota: MdblistQuota | null }>> {
   const key = usableKey(rawKey);
   if (!key.ok) return key;
   const url = myListsUrl(key.value);
   if (!url) return { ok: false, failure: "invalidKey" };
-  const answer = await apiGet(url, fetchImpl);
+  const answer = await apiGet(url, fetchImpl, isCurrent, generation);
   if (!answer) return { ok: false, failure: "network" };
-  const failure = failureFor(answer.response, answer.body);
+  const { failure } = answer;
   if (failure) return { ok: false, failure };
   const lists = parseMyLists(answer.body);
   if (!lists) return { ok: false, failure: "badResponse" };
@@ -377,6 +397,7 @@ export async function fetchMyLists(rawKey: string | null | undefined, fetchImpl:
 export async function fetchListItems(
   listId: number, rawKey: string | null | undefined, cap: number,
   fetchImpl: MdblistFetch = defaultFetch, isCurrent: () => boolean = () => true,
+  generation = healthGeneration("mdblist"),
 ): Promise<MdblistResult<{ entries: MdblistItemEntry[]; quota: MdblistQuota | null; requestCount: number; partialFailure: MdblistFailure | null }>> {
   const key = usableKey(rawKey);
   if (!key.ok) return key;
@@ -391,7 +412,7 @@ export async function fetchListItems(
   while (requests < MDBLIST_MAX_PAGES && isCurrent()) {
     const url = itemsUrl(listId, key.value, limit, cursor);
     if (!url) return { ok: false, failure: "badResponse" };
-    const answer = await apiGet(url, fetchImpl);
+    const answer = await apiGet(url, fetchImpl, isCurrent, generation);
     if (!answer) {
       if (!entries.length) return { ok: false, failure: "network" };
       partialFailure = "network";
@@ -399,7 +420,7 @@ export async function fetchListItems(
     }
     requests += 1;
     quota = quotaFrom(answer.response) ?? quota;
-    const failure = failureFor(answer.response, answer.body);
+    const { failure } = answer;
     if (failure) {
       if (failure === "invalidKey" || failure === "forbidden") return { ok: false, failure };
       if (!entries.length) return { ok: false, failure: quota?.remaining === 0 ? "dailyLimit" : failure };

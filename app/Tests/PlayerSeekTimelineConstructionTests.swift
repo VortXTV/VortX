@@ -30,7 +30,8 @@ struct PlaybackMeta {
     var season: Int? = 1
     var episode: Int? = 2
 }
-enum ProbePanel: String { case speed, subtitles, audio, video, quality, sources, episodes, chapters, sleep, playerSettings }
+enum ProbePanel: String { case speed, subtitles, audio, video, quality, sources, episodes, chapters, sleep, info, playerSettings, customizeControls }
+enum PlayerActionSettings { static let canEdit = true }
 final class ProbeEffects {
     var events: [String] = []
     var seeks: [Double] = []
@@ -93,6 +94,8 @@ struct WatchPartyApplyContext {}
 
 /// Signature stand-in for StreamRanking (StreamRanking.swift is app-bound).
 enum StreamRanking {
+    static func manualFilter(debridCachedHashes: Set<String>) -> (CoreStream) -> Bool { { _ in true } }
+    static func isNonVideo(_ stream: CoreStream) -> Bool { false }
     static func hasMultipleResolutions(_ groups: [CoreStreamSourceGroup]) -> Bool { !groups.isEmpty }
 }
 
@@ -109,6 +112,12 @@ struct PlayerScreen {
     var coordinator: ProbeCoordinator { ProbeCoordinator(player: effects) }
     @ProbeValue var hideTask: Task<Void, Never>? = nil
     @ProbeValue var isLive = false
+    var privatePlayback: Bool?
+    var invokingPanelRow: String?
+    enum Suspension { case skip }
+    func suspendPanel(_ reason: Suspension, row: String) { effects.events.append(row) }
+    var canOpenStationHUD: Bool { isLive && privatePlayback == nil }
+    func openStationHUD() { effects.events.append("channels") }
     var isPaused = false
     var controlsVisible = true
     var isLocked = false
@@ -139,12 +148,20 @@ struct PlayerScreen {
     var skipSegments = [SkipSegment(kind: .intro, start: 0, end: 60),
                         SkipSegment(kind: .credits, start: 2_600, end: 2_700)]
     var speed = 1.0
+    var playerActionLayout = PlayerActionLayout()
+    struct Cache {
+        struct Snapshot { var hashes = Set<String>() }
+        let confirmedCacheSnapshot = Snapshot()
+    }
+    var sourceCache: Cache?
     var audioTracks: [Int] = [1]
     var hasMultipleQualities = true
     var hasAlternateSources = true
     // The control bar now derives Quality and Sources from the current source groups.
     var currentSourceGroups = [CoreStreamSourceGroup(streams: [CoreStream(), CoreStream()])]
     func playableURL(for stream: CoreStream) -> URL? { URL(string: "https://example.invalid/stream") }
+    struct NextSourceJoin { func withdraw() {} }
+    var nextSourceJoin: NextSourceJoin?
     let watchedDwell = ProbeWatchedDwell()
     var isEpisodePlaybackContext = true
     var hasChapters = true
@@ -189,6 +206,11 @@ struct PlayerScreen {
     func issueSeek(to time: Double, reason: String) { effects.seek(to: time); effects.events.append(reason) }
     func reportSeek(_ time: Double) { effects.events.append("report:\(time)") }
     func scheduleHide() { effects.events.append("hide") }
+    var canBrowse = false
+    func openPlayerBrowser() -> Bool {
+        if canBrowse { effects.events.append("browser") }
+        return canBrowse
+    }
     func openPanel(_ panel: ProbePanel) { effects.events.append(panel.rawValue) }
     func grabFrame() { effects.events.append("grab") }
     final class TestPartyLobby {
@@ -262,6 +284,14 @@ enum PlayerBottomBarConstructionProbe {
 
     static func run() {
         precondition(Thread.isMainThread)
+        var channelScreen = PlayerScreen()
+        precondition(channelScreen.bottomBar.live.channels == nil)
+        channelScreen.isLive = true
+        channelScreen.bottomBar.live.channels?()
+        precondition(channelScreen.effects.events == ["channels"])
+        channelScreen.privatePlayback = true
+        precondition(channelScreen.bottomBar.live.channels == nil)
+        print("PASS live channel control invokes its supplied action and disappears when unavailable")
         var cases = 0
         for duration in [0.0, 2_700.0] {
             for scrubbing in [false, true] {
@@ -458,10 +488,11 @@ enum PlayerBottomBarConstructionProbe {
     static func verifyOptionsAndTouchLayouts() {
         var screen = PlayerScreen()
         screen.curMeta = PlaybackMeta(libraryId: "tt1234567", season: 1, episode: 2)
+        screen.playerActionLayout = PlayerActionLayout(platform: .touch)
         let options = screen.touchOptionsActions
-        precondition(options.map(\.id) == ["restart", "aspect", "sleep", "grab", "editor", "lock", "settings", "external"])
+        precondition(options.map(\.id) == ["restart", "aspect", "sleep", "grab", "editor", "lock", "info", "settings", "customize", "external"])
         options.forEach { $0.action() }
-        precondition(screen.effects.events == ["restart", "video", "sleep", "grab", "seed-editor", "lock", "playerSettings"])
+        precondition(screen.effects.events == ["restart", "video", "sleep", "grab", "seed-editor", "lock", "info", "playerSettings", "customizeControls"])
         precondition(screen.showSkipDBEdit && screen.showExternalChooser)
         screen.isLive = true
         precondition(!screen.touchOptionsActions.contains { ["restart", "editor"].contains($0.id) })
@@ -478,7 +509,7 @@ enum PlayerBottomBarConstructionProbe {
         }
         precondition(PlayerTransportToolbar.inlineCount(width: .greatestFiniteMagnitude, count: 9) == 9)
         for width: CGFloat in [236, 268, 288, 343, 358, 393, 408, 443, 444, 812, 880, 956] {
-            for count in 1...9 {
+            for count in 1...12 {
                 let shown = PlayerTransportToolbar.inlineCount(width: width, count: count)
                 let slots = shown + (shown < count ? 1 : 0)
                 precondition(shown >= min(2, count) && shown <= count)
@@ -486,7 +517,9 @@ enum PlayerBottomBarConstructionProbe {
                 let used = CGFloat(slots * 44) + CGFloat(slots - 1) * gap
                 precondition(slots == 1 ? gap == 0 : (6...16).contains(gap))
                 precondition(used <= width + 0.001)
-                if slots > 1 && width >= 812 { precondition(min(width, 880) - used > 250) }
+                if slots > 1 && width >= 812 {
+                    precondition(min(width, 880) - used > (slots <= 9 ? 250 : 100))
+                }
                 precondition(shown == count || CGFloat((slots + 1) * 44 + slots * 6) > width)
             }
         }
@@ -516,6 +549,10 @@ enum PlayerBottomBarConstructionProbe {
         buttons.forEach { $0.action() }
         precondition(screen.effects.events == ["speed", "subtitles", "audio", "video", "quality", "sources", "episodes", "chapters", "grab", "sleep"])
         screen.effects.events = []
+        var withBrowser = PlayerScreen()
+        withBrowser.canBrowse = true
+        withBrowser.bottomTransportToolbar.episodes?.action()
+        precondition(withBrowser.effects.events == ["browser"])
         let track = screen.bottomTimeline.track(CGSize(width: 720, height: 24))
         track.onHoverPreviewChanged(0.5)
         precondition(screen.hoverPreviewTime == 1_350 && screen.hoverPreviewRatio == 0.5)

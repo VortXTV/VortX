@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_backups">Backup stations</string>
+    <string name="live_backup_choose">Choose a primary station</string>
+    <string name="live_backup_explain">Link other stations to this one for this profile on this device. You choose when to switch.</string>
+    <string name="live_backup_edit">Backups for %1$s</string>
+    <string name="live_backup_hint">Link stations, then save. They will appear under More in the player and when playback fails.</string>
+    <string name="live_backup_location">Playlist %1$d · %2$s · Position %3$d</string>
+    <string name="live_backup_search">Find a station or group</string>
+    <string name="live_backup_link">Link</string>
+    <string name="live_backup_unlink">Unlink</string>
+    <string name="live_backup_linked">Linked</string>
+    <string name="live_backup_clear">Unlink all</string>
+    <string name="live_backup_primary">Return to primary</string>
+    <string name="live_backup_sources">View sources</string>
+    <string name="live_backup_live_only">Live only. The programme is unconfirmed and may differ. Choose a station to see its sources.</string>
+    <string name="live_backup_loading">Checking stations…</string>
+    <string name="live_backup_missing">No other stations are available. Check your visible channels and enabled playlists.</string>
+    <string name="live_backup_error">Station choices are unavailable. Reopen Backup stations to try again.</string>
+    <string name="live_backup_close">Close</string>
+</resources>

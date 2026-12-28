@@ -63,6 +63,7 @@ public final class VortXAetherPlayer {
     private var subtitleDelaySeconds = 0.0
     /// Invalidates next-turn inventory notifications when their session retires.
     private var observationGeneration = 0
+    private var pendingTrackGeneration: Int?
     private var isStopping = false
     /// A snapshot paired with onTime, never inferred from a falling seek level.
     public private(set) var positionIsSettled = false
@@ -73,7 +74,15 @@ public final class VortXAetherPlayer {
     private var clockPublicationRevision = 0
     private var deferredSupersessionRevision: Int?
 
-    public init() throws {
+    static var builtFeatures: [String] {
+        AetherEngine.OptionalComponent.allCases.filter { $0.isBuiltIn }.map { $0.traitName }
+    }
+
+    private let preferences: UserDefaults
+    private(set) var scrubEnabled = false
+
+    public init(preferences: UserDefaults = .standard) throws {
+        self.preferences = preferences
         engine = try AetherEngine()
         let playerView = AetherPlayerView(frame: .zero)
         // A stable container keeps subtitle overlays above every native/software video-layer swap.
@@ -218,6 +227,20 @@ public final class VortXAetherPlayer {
         subtitleCanvas.present(images: [], ids: [], secondaryText: nil, videoSize: .zero, mode: sizeMode)
         publishSubtitle(nil)
         var options = LoadOptions()
+        let features = VortXAetherFeatures(Self.builtFeatures)
+        let mode = preferences.string(forKey: VortXAetherFeatures.pictureKey)
+        // Aether enables the curve fold by default in builds that include it.
+        options.foldsDolbyVisionFEL = !live && features.hasCurves && mode == VortXAetherFeatures.curves
+        options.preferDualLayerDolbyVision = !live && features.hasDualLayer && mode == VortXAetherFeatures.dual
+        if !live, features.audioTitle != nil,
+           let raw = preferences.string(forKey: features.audioKey),
+           VortXAetherFeatures.layouts.contains(raw), let layout = SpatialSpeakerLayout(rawValue: raw) {
+            options.objectAudioRendering = .render(layout)
+            options.rendersDTSXObjectAudio = features.dtsX
+        }
+        // VortX has custom controls. No background reader or AVKit I-frame playlist.
+        options.generatesBackgroundScrubPreviews = false
+        scrubEnabled = !live && features.hasStills && preferences.bool(forKey: VortXAetherFeatures.scrubKey)
         options.httpHeaders = headers ?? [:]
         options.autoplay = autoplay
         options.isLive = live
@@ -225,9 +248,15 @@ public final class VortXAetherPlayer {
         _ = try await engine.load(url: url, startPosition: startPosition, options: options)
     }
 
+    func scrubImage(at seconds: Double) async -> CGImage? {
+        guard scrubEnabled, seconds.isFinite, seconds >= 0, engine.supportsCacheBackedStills else { return nil }
+        return await engine.vodScrubThumbnail(atSeconds: seconds, maxWidth: 480)
+    }
+
     public func play() { engine.play() }
     public func pause() { engine.pause() }
     public func stop() {
+        scrubEnabled = false
         observationGeneration &+= 1
         isStopping = true
         #if os(iOS) || os(tvOS)
@@ -294,20 +323,20 @@ public final class VortXAetherPlayer {
               engine.subtitleTracks.contains(where: { $0.id == id }) else { return }
         secondarySelectionID = id
         engine.selectSecondarySubtitleTrack(index: id)
-        onTracksChanged?()
+        scheduleTracksChanged()
     }
     public func removeExternalSubtitleTrack(id: Int) {
         engine.removeExternalSubtitleTrack(id: id)
         if secondarySelectionID == id { secondarySelectionID = nil }
         updateSubtitle(at: engine.sourceTime)
-        onTracksChanged?()
+        scheduleTracksChanged()
     }
     public func clearSecondarySubtitle() {
         secondarySelectionID = nil
         secondaryCues = []
         engine.clearSecondarySubtitle()
         updateSubtitle(at: engine.sourceTime)
-        onTracksChanged?()
+        scheduleTracksChanged()
     }
     public func selectLocalSubtitle(url: URL, title: String, lang: String, secondary: Bool,
         permitsPreparation: @MainActor () -> Bool, permitsCommit: @MainActor () -> Bool, committedTrack: @MainActor (Int) -> Void, finishedCommit: @MainActor () -> Void) async throws {
@@ -321,7 +350,7 @@ public final class VortXAetherPlayer {
         let track = try engine.commitExternalSubtitle(prepared, secondary: secondary)
         if secondary { secondarySelectionID = track.id }
         committedTrack(track.id)
-        onTracksChanged?()
+        scheduleTracksChanged()
     }
     public func clearSubtitle() {
         engine.clearSubtitle()
@@ -353,6 +382,51 @@ public final class VortXAetherPlayer {
     }
     public var mediaChapters: [[String: Any]] {
         engine.mediaChapters.map { ["title": $0.name, "start": $0.startSeconds] }
+    }
+    /// Read the engine's existing snapshot only on demand. Keep filenames, track
+    /// titles, user preferences and network identifiers out of the runtime boundary.
+    var playbackReadings: [String: Any] {
+        var result: [String: Any] = [:]
+        result["container"] = engine.sourceContainerFormat
+        result["videoCodec"] = engine.sourceVideoCodecName
+        if let decoded = engine.decodedVideoFormat {
+            result["pixels"] = decoded.frame.pixelFormat
+            result["pixelBuffer"] = decoded.pixelBufferFormat
+        }
+        if let id = engine.activeAudioTrackIndex, let audio = engine.audioTracks.first(where: { $0.id == id }) {
+            result["audioID"] = id
+            result["layout"] = audio.channelLayout
+            result["sampleRate"] = audio.sampleRate
+        }
+        if videoRoute == "software" { result["queuedFrames"] = engine.softwareHostFramesEnqueued }
+        if let live = engine.liveTelemetry {
+            result["observedFPS"] = live.observedFps
+            result["bitrateMbps"] = live.instantBitrateMbps
+            result["dropped"] = live.droppedFrameCount
+            result["inputBytes"] = live.networkTransferredBytes
+            result["sourceBytes"] = live.demuxerBytesFetched
+            result["transferMbps"] = live.networkThroughputMbps
+            result["frameDelay"] = live.accumulatedFrameDelaySeconds
+            result["sourceEpoch"] = live.softwareCacheSourceEpoch ?? UInt64(exactly: live.producerRestartCount)
+        }
+        // A later loaded range may be separated from the playhead by a gap.
+        // Only use the range covering this item’s actual presentation time.
+        if !engine.isSeeking, let native = engine.currentAVPlayer, let item = engine.currentAVPlayerItem,
+           native.currentItem === item {
+            let now = item.currentTime().seconds
+            let current = item.loadedTimeRanges.compactMap { value -> ClosedRange<Double>? in
+                let range = value.timeRangeValue
+                let start = range.start.seconds, end = range.end.seconds
+                guard start.isFinite, end.isFinite, start <= now, now <= end else { return nil }
+                return start...end
+            }.max { $0.upperBound < $1.upperBound }
+            if let current {
+                result["bufferStart"] = current.lowerBound
+                result["bufferEnd"] = current.upperBound
+                result["contiguousBuffer"] = current.upperBound - now
+            }
+        }
+        return result
     }
     public var videoFormat: String { String(describing: engine.videoFormat) }
     public var sourceVideoFormat: String { String(describing: engine.sourceVideoFormat) }
@@ -422,13 +496,14 @@ public final class VortXAetherPlayer {
             scheduleTimePublication()
         }.store(in: &subscriptions)
         Publishers.Merge4(engine.$audioTracks.map { _ in () }, engine.$subtitleTracks.map { _ in () },
-                          engine.$activeAudioTrackIndex.map { _ in () }, engine.$activeSubtitleTrackIndex.map { _ in () })
+                          engine.$activeAudioTrackIndex.removeDuplicates().map { _ in () },
+                          engine.$activeSubtitleTrackIndex.removeDuplicates().map { _ in () })
             .sink { [weak self] in self?.scheduleTracksChanged() }
             .store(in: &subscriptions)
         engine.$mediaChapters.removeDuplicates().sink { [weak self] _ in
             self?.scheduleTracksChanged()
         }.store(in: &subscriptions)
-        engine.$isSecondarySubtitleActive.sink { [weak self] _ in
+        engine.$isSecondarySubtitleActive.removeDuplicates().sink { [weak self] _ in
             self?.scheduleTracksChanged()
         }.store(in: &subscriptions)
         engine.$secondarySubtitleCues.sink { [weak self] cues in
@@ -526,12 +601,14 @@ public final class VortXAetherPlayer {
     }
 
     private func scheduleTracksChanged() {
-        // @Published emits in willSet. Read after storage changes, but only for
-        // the session that scheduled the read; stop's reset publishes no inventory.
-        guard !isStopping else { return }
+        // @Published emits in willSet. Read one complete snapshot after the current
+        // burst of changes. A retired task must never consume a later load's slot.
         let generation = observationGeneration
+        guard !isStopping, pendingTrackGeneration != generation else { return }
+        pendingTrackGeneration = generation
         Task { @MainActor [weak self] in
             guard let self, generation == observationGeneration, !isStopping else { return }
+            pendingTrackGeneration = nil
             onTracksChanged?()
         }
     }
@@ -574,11 +651,15 @@ public final class VortXAetherPlayer {
         let secondary = secondaryCues.filter { $0.startTime <= time && time < $0.endTime }
         func text(_ active: [SubtitleCue]) -> String? {
             let lines = active.compactMap { cue -> String? in
+                let raw: String
                 switch cue.body {
-                case .text(let text): return text
-                case .richText(let runs): return runs.map(\.text).joined()
+                case .text(let text): raw = text
+                case .richText(let runs): raw = runs.map(\.text).joined()
                 case .image: return nil
                 }
+                // Flatten only the text destined for the two plain labels. Keep styled images intact.
+                let line = PlainCaptionText.display(raw)
+                return line.isEmpty ? nil : line
             }
             return lines.isEmpty ? nil : lines.joined(separator: "\n")
         }

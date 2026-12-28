@@ -275,7 +275,6 @@ enum VortxNativePlaylist {
 
     private static func validName(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value == trimmed && !trimmed.isEmpty && value.utf8.count <= 160
-            && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        return value == trimmed && PlaybackTitleQueuePolicy.Candidate.valid(value, limit: 160)
     }
 }

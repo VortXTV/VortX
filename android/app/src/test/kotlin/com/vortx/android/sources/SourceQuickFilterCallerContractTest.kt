@@ -40,7 +40,7 @@ class SourceQuickFilterCallerContractTest {
         assertTrue(fold.contains("val hits = debrid.cacheCheck(hashes, owner)"))
         val mark = fold.indexOf("com.vortx.android.sources.markAccountConfirmedCache(")
         val firstFence = fold.indexOf("return@launch", fold.indexOf("val hits ="))
-        val publication = fold.indexOf("sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, decorated))")
+        val publication = fold.indexOf("sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, rows))")
         assertTrue(firstFence in 0 until mark && publication > mark)
         listOf(
             "episodeId != _selectedEpisodeId.value", "episodeId == _selectedEpisodeId.value",
@@ -70,7 +70,7 @@ class SourceQuickFilterCallerContractTest {
         val vm = read(main + "ui/viewmodel/DetailViewModel.kt")
         val fold = between(vm, "    private fun runCacheCheck(", "    /// Fold a \"cached\" marker")
         assertTrue(cachePublicationIsFenced(fold))
-        val publication = "sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, decorated))"
+        val publication = "sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, rows))"
         assertFalse(cachePublicationIsFenced(fold.replace(publication, "sourceModel.setRawGroups(decorated)")))
         finalCachePublicationFences.forEach { fence ->
             assertTrue("Negative control must change production source: $fence", fold.contains(fence))
@@ -79,6 +79,9 @@ class SourceQuickFilterCallerContractTest {
     }
 
     private val finalCachePublicationFences = listOf(
+        "hashes.current()",
+        "val latest = sourcePublicationBridge.currentGroups(request) ?: return@launch",
+        "val rows = if (latest === raw) decorated else keepSourceDecorations(latest, decorated)",
         "decorated !== raw", "episodeId == _selectedEpisodeId.value",
         "sourceRequestFence.accepts(request, sourceSticky.currentProfileId())",
         "cacheCheckGate.isCurrent(cacheGeneration)", "debridKeys.isCurrent(owner)",
@@ -88,7 +91,7 @@ class SourceQuickFilterCallerContractTest {
 
     private fun cachePublicationIsFenced(fold: String): Boolean {
         val mark = fold.indexOf("com.vortx.android.sources.markAccountConfirmedCache(")
-        val publication = fold.indexOf("sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, decorated))")
+        val publication = fold.indexOf("sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, rows))")
         if (mark < 0 || publication <= mark) return false
         val finalGuard = fold.substring(mark, publication)
         return finalCachePublicationFences.all(finalGuard::contains)
@@ -142,7 +145,13 @@ class SourceQuickFilterCallerContractTest {
             val src = read(main + caller)
             assertTrue(src.contains("val listed = if (serverOnly) copies else result"))
             assertTrue(src.contains("if (serverOnly) null else key(facetIndex)"))
-            assertTrue(src.contains("val facetGroups = if (listed == null) emptyList()"))
+            assertTrue(src.contains("val displayed = if (listed == null) emptyList() else library?.filter?.displayed(listed) ?: listed"))
+            val library = src.indexOf("val displayed = if (listed == null)")
+            val best = src.indexOf("rememberManualBest(quickFilterScope, groups,")
+            assertTrue("Sort must never replace the filter owner", library >= 0 && best > library)
+            assertTrue(src.contains("val facetGroups = remember(sort, displayed, groups, ranked)"))
+            assertTrue(src.contains("sort == \"addon\" -> SourceSortPolicy.addonGroups(displayed, groups)"))
+            assertTrue(src.contains("ranked !== groups -> SourceSortPolicy.bestGroups(displayed, ranked)"))
             assertTrue(src.contains("visible = listed != null"))
         }
         val filter = read(main + "ui/components/LibrarySourceFilter.kt")

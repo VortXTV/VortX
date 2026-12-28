@@ -15,7 +15,8 @@ registerHooks({
 });
 
 const { Storage, session, seedOwned, storageEvent } = await import("./auth-adoption.fixtures.mjs");
-globalThis.sessionStorage = new Storage();
+const tab = new Storage();
+globalThis.sessionStorage = tab;
 const values = new Map();
 globalThis.localStorage = {
   getItem: (key) => (values.has(key) ? values.get(key) : null),
@@ -139,6 +140,37 @@ function directory(t, respond) {
   render();
   return { host, render, calls, pushes, changes: () => changes };
 }
+
+test("names in the directory, review and installed controls are text while installation keeps its exact URL", async t => {
+  const manifest = { ...listing.manifest, name: "Caf&eacute; &amp;amp; Film",
+    description: "One&lt;br&gt;Two &#60;script&#62; \u202eOK", logo: undefined };
+  const { host, calls, render } = directory(t, url => Response.json(url === collection
+    ? [{ transportUrl, manifest }] : manifest));
+  click(host, "load");
+  await turn();
+  const section = host.querySelector("#community-addons");
+  assert.match(section.textContent, /Café & Film/);
+  assert.match(section.textContent, /One\nTwo <script> +OK/);
+  assert.equal(section.querySelector("script"), null);
+  const search = section.querySelector('input[type="search"]');
+  for (const term of ["Caf&eacute;", "Café & Film"]) {
+    search.value = term;
+    search.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    assert.equal(find(section, "review").getAttribute("aria-label"), "Review Café & Film");
+  }
+  click(section, "review");
+  assert.match(section.textContent, /Café & Film/);
+  click(section, "install");
+  await turn();
+  assert.deepEqual(calls.map(row => row.url), [collection, transportUrl]);
+  render([{ transportUrl, manifest }]);
+  const card = host.querySelector('[data-action="remove-addon"]').closest(".addon-card");
+  assert.match(card.textContent, /Café & Film/);
+  assert.equal(card.querySelector("button").getAttribute("aria-label"), "Remove Café & Film");
+  assert.equal(card.querySelector("script"), null);
+  assert.equal(card.textContent.includes("\u202e"), false);
+  assert.equal(manifest.name, "Caf&eacute; &amp;amp; Film");
+});
 
 test("community browsing discloses the recipient before any request, filters locally and requires review then Install", async t => {
   const other = { transportUrl: "https://audio.example.org/manifest.json", manifest: { id: "audio", name: "Audio" } };
@@ -290,13 +322,17 @@ test("real Add-ons route reuses the reviewed response without fetching its manif
   const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
   const routes = main.slice(main.indexOf("async function renderRoute("), main.indexOf("/** Wire the search box:"));
   const none = () => {};
-  const deps = { disposeLogin: none, disposeApprove: none, disposeFeatured: none, disposeSearch: none, disposeDiscover: none, disposeSettingsHistory: none, isPlayerOpen: () => false,
+  const deps = { disposeLogin: none, disposeApprove: none, disposeFeatured: none, disposeSearch: none, disposeDiscover: none, disposeLibrary: none, disposeSettingsHistory: none, isPlayerOpen: () => false,
     markActiveNav: none, pageTitle: none, document: {}, setDetailVisible: none, mainHost: () => host,
     parseRoute: () => ({ name: "addons" }), renderAddons, wireAddons, loadInstalledAddons };
   const state = main.slice(main.indexOf("let addons: Addon[]"), main.indexOf("const APP_SHELL ="));
+  const take = t.mock.fn(() => undefined);
   const entry = Function(...Object.keys(deps),
-    stripTypeScriptTypes(state + routes, { mode: "strip" }) + ";return {renderRoute, read: () => addons};")(...Object.values(deps));
+    stripTypeScriptTypes(state + routes, { mode: "strip" }) +
+    ";return {renderRoute, read: () => addons, bind: lookup => { focusLookup = lookup; }};")(...Object.values(deps));
+  entry.bind({ take });
   await entry.renderRoute(deps.parseRoute());
+  assert.deepEqual(take.mock.calls[0].arguments, [{ name: "addons" }]);
   click(host, "load"); await turn(); click(host, "review"); click(host, "install");
   await turn();
   assert.equal(communityRequests, 1, "reload and automatic health must use the admitted manifest");
@@ -577,7 +613,7 @@ test("disabled and installed rows stay unavailable and a rebound or restricted v
   render(); click(host, "load"); await turn();
   assert.equal(find(host, "review"), null);
   values.delete(installed);
-  seedOwned(session("fixture"));
+  seedOwned(session("fixture"), { local: values, tab: tab.values });
   storageEvent();
   assert.equal(sessionOwner().mode, "persisted");
   t.after(() => { setNativeProfiles("", null); delete globalThis.window; });

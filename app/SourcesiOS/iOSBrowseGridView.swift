@@ -125,12 +125,22 @@ struct CinemaPeopleResults: View {
     let query: String
     let onOpen: (PersonRoute) -> Void
     @State private var people: [TMDBClient.PersonResult] = []
+    @State private var personHint: TitleSearchPersonHint?
 
     var body: some View {
         Group {
             if !people.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
                     Text("People").sectionTitleStyle().padding(.horizontal, Theme.Space.md)
+                    if let hint = personHint, let match = hint.current(for: query) {
+                        Button {
+                            guard let person = hint.current(for: query), person.id == match.id else { return }
+                            onOpen(PersonRoute(id: person.id, name: person.name, profileURL: person.profileURL))
+                        } label: { Text("Did you mean \(match.name)?").frame(minHeight: 32) }
+                        .buttonStyle(ChipButtonStyle())
+                        .accessibilityHint("Opens their filmography")
+                        .padding(.horizontal, Theme.Space.md)
+                    }
                     ScrollView(.horizontal, showsIndicators: true) {
                         LazyHStack(alignment: .top, spacing: Theme.Space.md) {
                             ForEach(people) { person in
@@ -150,12 +160,16 @@ struct CinemaPeopleResults: View {
         // Debounced with the typing: a fresh query cancels the previous lookup before it lands.
         .task(id: query.trimmingCharacters(in: .whitespacesAndNewlines)) {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            personHint = nil
             guard trimmed.count >= 2 else { people = []; return }
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
+            var hint = TitleSearchPersonHint(query: trimmed)
             let found = await TMDBClient.searchPeople(query: trimmed)
             guard !Task.isCancelled else { return }
             people = found
+            hint.accept(found)
+            personHint = hint
         }
     }
 
@@ -304,6 +318,7 @@ enum iOSPillMetrics {
 /// miss never latches a blank tile. Mirrors `AsyncImage`'s success/placeholder shape so a caller keeps its
 /// own placeholder (a gradient base, or the service-tile name fallback).
 private struct iOSTileImage<Placeholder: View>: View {
+    @Environment(\.browseRendering) private var rendering
     let url: String?
     var maxPixel: CGFloat = 900
     var contentMode: ContentMode = .fill
@@ -312,6 +327,7 @@ private struct iOSTileImage<Placeholder: View>: View {
 
     private var synchronousCache: VXPosterImage? {
         guard let raw = url, let u = URL(string: raw) else { return nil }
+        let maxPixel = min(self.maxPixel, CGFloat(rendering.posterPixels))
         return PosterImageLoader.cached(u, maxPixel: maxPixel)
     }
 
@@ -323,7 +339,7 @@ private struct iOSTileImage<Placeholder: View>: View {
                 placeholder()
             }
         }
-        .task(id: url) { await load() }
+        .task(id: [url ?? "", String(rendering.posterPixels)]) { await load() }
     }
 
     private func imageView(_ img: VXPosterImage) -> Image {
@@ -336,7 +352,10 @@ private struct iOSTileImage<Placeholder: View>: View {
 
     private func load() async {
         image = nil   // clear so a recycled tile with a changed URL never shows stale art; warm cells repaint from synchronousCache
-        if let img = await PosterImageLoader.load(url, maxPixel: maxPixel) { image = img }
+        if let cached = synchronousCache { image = cached; return }
+        guard await rendering.readyForArtwork() else { return }
+        let maxPixel = min(self.maxPixel, CGFloat(rendering.posterPixels))
+        if let img = await PosterImageLoader.load(url, maxPixel: maxPixel), !Task.isCancelled { image = img }
     }
 }
 

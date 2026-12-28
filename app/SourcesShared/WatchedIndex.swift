@@ -56,6 +56,22 @@ final class WatchedIndex: ObservableObject {
     private var lastActiveProfile: UUID?
     private var lastNativeBinding: VortxNativeCoreFacade.RegistryBinding?
 
+    /// Only base title marks may count towards a film guide. Reject stale
+    /// values during the throttle interval after a profile or account switch.
+    func filmMarks(for viewer: UUID) -> Set<String> {
+        guard viewer == ProfileStore.shared.activeID, viewer == lastActiveProfile,
+              let binding = lastNativeBinding, binding.profileID == viewer.uuidString,
+              binding == CoreBridge.shared.nativeRegistryBinding else { return [] }
+        return lastBase
+    }
+
+    /// Read once when opening the player drawer. Normal index rebuilds pause during playback.
+    static func currentMarks() -> Set<String> {
+        let titles = CoreBridge.shared.nativePlaybackSnapshot()?["watchedTitles"]
+        let counts = (try? titles?.decode([String: UInt64].self)) ?? [:]
+        return Set(counts.filter { $0.value > 0 }.keys)
+    }
+
     /// Engine model fields whose change can move watched state: `ctx` carries the library bucket
     /// (every mark / unmark / sync lands there), `library` and `continue_watching_preview` re-emit
     /// on marks and progress saves and back the instant in-memory union.
@@ -103,16 +119,15 @@ final class WatchedIndex: ObservableObject {
         // leaks across profiles. Its detail view re-feeds the new profile's completion on next open.
         let currentProfile = ProfileStore.shared.activeID
         let binding = CoreBridge.shared.nativeRegistryBinding
-        if lastNativeBinding != binding { derivedSeriesWatched.removeAll(); lastNativeBinding = binding }
-        if currentProfile != lastActiveProfile {
-            lastActiveProfile = currentProfile
+        if lastNativeBinding != binding || currentProfile != lastActiveProfile {
+            objectWillChange.send()
             derivedSeriesWatched.removeAll()
+            lastNativeBinding = binding
+            lastActiveProfile = currentProfile
         }
         generation &+= 1
         let gen = generation
-        let titles = CoreBridge.shared.nativePlaybackSnapshot()?["watchedTitles"]
-        let counts = (try? titles?.decode([String: UInt64].self)) ?? [:]
-        publish(Set(counts.filter { $0.value > 0 }.keys), ifCurrent: gen)
+        publish(Self.currentMarks(), ifCurrent: gen)
     }
 
     /// The Trakt shadow cache changed (a fresh pull, or the import toggle flipped): rebuild so the unioned

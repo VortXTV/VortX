@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="reading_title">Chinese reading aid</string>
+    <string name="reading_summary">Pinyin, glossary and a second file</string>
+    <string name="reading_pinyin">Show Mandarin pinyin</string>
+    <string name="reading_on">On for this video</string>
+    <string name="reading_off">Off</string>
+    <string name="reading_review">Review words</string>
+    <string name="reading_recent">Recent Chinese words and characters</string>
+    <string name="reading_glossary">My glossary</string>
+    <string name="reading_count">%1$d of 100 saved on this device</string>
+    <string name="reading_limits">Choose Chinese text subtitles. Readings can vary with context. Brackets mark uncertain or missing readings. Picture subtitles have no readable text.</string>
+    <string name="reading_basic">This device uses a small built-in vocabulary. You can add local pronunciations.</string>
+    <string name="reading_dual">Turn off Second Subtitle to show the reading overlay. Your current tracks stay selected.</string>
+    <string name="reading_pick_file">Choose a second subtitle file</string>
+    <string name="reading_file_types">Local SRT, VTT, ASS, SSA or SAMI · 8 MB</string>
+    <string name="reading_existing">Use a file already opened for this video</string>
+    <string name="reading_earlier">Show second file 250 ms earlier</string>
+    <string name="reading_later">Show second file 250 ms later</string>
+    <string name="reading_reset">Reset second file timing</string>
+    <string name="reading_time">Offset %1$d ms</string>
+    <string name="reading_remove_file">Remove second file</string>
+    <string name="reading_dictionary">Import pronunciations for this video</string>
+    <string name="reading_format">Use UTF-8 text up to 64 KB. Put one Chinese word per line, then a tab and its pinyin with spaces between syllables, like 你好 → nǐ hǎo.</string>
+    <string name="reading_no_picker">This device has no file picker. You can still use pinyin and your glossary.</string>
+    <string name="reading_remove_dictionary">Remove imported pronunciations</string>
+    <string name="reading_no_words">Turn on pinyin and play Chinese text subtitles, then open this list again.</string>
+    <string name="reading_empty">Save words from Review words to revisit them here.</string>
+    <string name="reading_full">Your glossary is full. Remove a word before saving another.</string>
+    <string name="reading_unknown">Reading uncertain</string>
+    <string name="reading_remove">Remove from glossary</string>
+    <string name="reading_save">Save to glossary</string>
+    <string name="reading_back">Back</string>
+    <string name="reading_added">Second file active for this video. It follows its own timestamps.</string>
+    <string name="reading_dictionary_loaded">Pronunciations imported for this video.</string>
+    <string name="reading_loading">Reading local file…</string>
+    <string name="reading_bad_file">Cannot read these subtitles. Choose a valid local text file up to 8 MB.</string>
+    <string name="reading_bad_dictionary">Cannot import this list. Check the file size, tab separators and pinyin for each word.</string>
+    <string name="reading_save_failed">Cannot change this glossary. Reopen the reading aid and try again.</string>
+    <string name="reading_session_count">%1$d of 100 saved for this video only</string>
+</resources>

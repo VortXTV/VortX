@@ -666,15 +666,18 @@ final class ProfileStore: ObservableObject {
             try await CoreBridge.shared.deleteNativeProfile(profile.id, target: captured)
             // The deletion is acknowledged: the playback memory this device kept for the profile goes with it.
             DevicePlaybackMemory.purge(profileID: profile.id)
-            #if os(iOS) || os(macOS)
             if case .native(let binding?) = captured {
+                HomeCatalogueStore.shared.purge(account: binding.credential.namespace, profileID: profile.id)
                 DownloadSubtitleFile.removeProfile(profile.id, namespace: binding.credential.namespace,
                                                    in: DownloadSubtitleFile.applicationSupport)
             }
-            #endif
             SourceBadgeChoice.store(nil, profile: badgeKey)
+            UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + badgeKey)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + badgeKey)
             LocalThemeFile.remove(viewerKey: badgeKey)
+            SimpleViewVisit.remove(viewerKey: badgeKey)
+            PlayerShortcutVisit.remove(viewerKey: badgeKey)
+            SeriesMixBook.purge(viewer: badgeKey)
             nativeProfileError = nil; return true
         }
         catch { CoreBridge.shared.reportNativeProfileFailure("remove", error: error); nativeProfileError = "Couldn't remove this profile. Tap again to retry."; return false }
@@ -1224,7 +1227,7 @@ final class ProfileStore: ObservableObject {
             legacyUseOrder: profile.playback?.useAddonOrder, inheritedRanking: ownerAddonRanking)
     }
 
-    private func effectiveDisabledAddons(for profile: UserProfile) -> [String] {
+    func effectiveDisabledAddons(for profile: UserProfile) -> [String] {
         let inherited: [String]
         if !profile.isOwner, !profile.usesOwnAccount, let owner = profiles.first(where: \.isOwner) {
             inherited = addonPreferences(for: owner).disabledAddonURLsOverride ?? owner.disabledAddons ?? []
@@ -2011,9 +2014,20 @@ final class ProfileStore: ObservableObject {
         let deleted = deletedProfileIDs.union(restored).filter { UUID(uuidString: $0) != UserProfile.ownerID }
         let prefix = Self.sourceBadgeOwnerPrefix
         SourceBadgeChoice.removeDeleted(deleted, prefix: prefix)
+        ContentAdvisoryMemory.removeDeleted(deleted)
+        RecommendationFeedback.shared.removeDeleted(deleted)
+        SceneCareAccess.forget(deleted)
         for id in deleted {
+            if let profile = UUID(uuidString: id) {
+                UserDefaults.standard.removeObject(forKey: "vortx.streams.shortlist.v1." + profile.uuidString + "." + prefix)
+                CaptionLookStorage.removeFonts(profileID: profile)
+            }
+            UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + prefix + id)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)
             LocalThemeFile.remove(viewerKey: prefix + id)
+            SimpleViewVisit.remove(viewerKey: prefix + id)
+            PlayerShortcutVisit.remove(viewerKey: prefix + id)
+            SeriesMixBook.purge(viewer: prefix + id)
         }
     }
 

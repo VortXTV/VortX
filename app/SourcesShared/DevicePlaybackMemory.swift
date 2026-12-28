@@ -12,6 +12,24 @@ import Foundation
     }
 }
 
+/// Caption looks predate the profile-first key layout. Font files are private, replaceable
+/// cache entries. Command-line fixtures have no application container and use a supplied test root.
+enum CaptionLookStorage {
+    static let prefix = "stremiox.profile.subtitleLooks.v1."
+    static var root: URL? {
+        guard Bundle.main.bundleURL.pathExtension == "app", let id = Bundle.main.bundleIdentifier else { return nil }
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(id, isDirectory: true)
+            .appendingPathComponent("CaptionFonts", isDirectory: true)
+    }
+
+    static func removeFonts(profileID: UUID? = nil, root: URL? = root) {
+        guard let root else { return }
+        let directory = profileID.map { root.appendingPathComponent($0.uuidString, isDirectory: true) } ?? root
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
 /// Playback material that only this device remembers: the stream each title last played, the prepared
 /// next-episode pick, the subtitle timings a viewer set by hand, the subtitle on and off choice per series, the
 /// source list chips Remember filters keeps, the Live TV favourites, recent channels and reminders, the pending
@@ -43,12 +61,22 @@ enum DevicePlaybackMemory {
     static let profileKeyPrefixes = [
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
         SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
-        "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.",
-        "vortx.autoSkipIntro.", "vortx.autoSkipRecap.",
+        "vortx.streams.shortlist.v1.",
+        "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.", "vortx.local.trackOptions.v1.",
+        "vortx.local.movieWatchCounts.v1.", "vortx.local.cinemaIntro.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
+        "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
+        "vortx.local.episodeEnd.v1.",
+        "vortx.local.episodeLinks.v1.",
+        "vortx.local.videoShelf.v1.",
+        "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.",
+        "vortx.local.postPlay.v1.", "vortx.local.seekPreviews.v1.",
+        "vortx.local.rewindCaptions.v1.",
+        "vortx.local.downloadTrips.v1.", "vortx.local.detailPresentation.v1.",
     ] + LiveTVPreferences.profileKeyPrefixes
     /// Device-wide values of the same class: the pending external player handoffs, the usenet releases this
-    /// device remembers as missing everywhere or played, and the verified track facts of the files it played.
-    static let deviceKeys = [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey]
+    /// device remembers as missing everywhere or played, its verified track facts and local playback undo.
+    static let deviceKeys = [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey,
+                             "vortx.playbackCheck.undo.v1"]
     /// Who the memory belongs to: an account id, `signedOutOwner` or `unclaimedOwner`. Absent means a build
     /// that recorded no owner wrote it.
     static let ownerKey = "vortx.devicePlaybackMemory.owner"
@@ -65,9 +93,13 @@ enum DevicePlaybackMemory {
     /// never memory with no owner record, which it would take for memory from before the update and keep.
     static func purge(defaults: UserDefaults = .standard, recentPlayback: RecentPlayback = .shared) {
         defaults.set(unclaimedOwner, forKey: ownerKey)
-        if defaults === UserDefaults.standard { recentPlayback.retire() }
+        if defaults === UserDefaults.standard {
+            recentPlayback.retire()
+            LiveRecordingStorage.retire()
+            CaptionLookStorage.removeFonts()
+        }
         remove(from: defaults) { key in
-            deviceKeys.contains(key) || profileKeyPrefixes.contains { key.hasPrefix($0) }
+            key.hasPrefix(CaptionLookStorage.prefix) || deviceKeys.contains(key) || profileKeyPrefixes.contains { key.hasPrefix($0) }
         }
     }
 
@@ -81,9 +113,16 @@ enum DevicePlaybackMemory {
     /// Forget the deleted profile's entries and the anonymous summary, which cannot identify its profile.
     /// A pending handoff applies only to the profile that started it and expires within a day, so it stays.
     static func purge(profileID: UUID, defaults: UserDefaults = .standard) {
-        if defaults === UserDefaults.standard { RecentPlayback.shared.retire() }
+        if defaults === UserDefaults.standard {
+            RecentPlayback.shared.retire()
+            LiveRecordingStorage.retire(profileID: profileID)
+            CaptionLookStorage.removeFonts(profileID: profileID)
+        }
         let owned = profileKeyPrefixes.map { $0 + profileID.uuidString }
-        remove(from: defaults) { key in owned.contains { key.hasPrefix($0) } }
+        remove(from: defaults) { key in
+            (key.hasPrefix(CaptionLookStorage.prefix) && key.hasSuffix("." + profileID.uuidString)) ||
+                owned.contains { key.hasPrefix($0) }
+        }
     }
 
     /// An account about to be saved as this device's session. Only the account the memory already belongs
@@ -112,7 +151,10 @@ enum DevicePlaybackMemory {
     /// owner, so the caller does not reconcile on it. Returns whether the memory was forgotten.
     @discardableResult
     static func reconcile(savedAccountID: String?, defaults: UserDefaults = .standard) -> Bool {
-        if defaults === UserDefaults.standard { RecentPlayback.shared.removeExpired() }
+        if defaults === UserDefaults.standard {
+            RecentPlayback.shared.removeExpired()
+            LiveRecordingStorage.reconcile()
+        }
         let recorded = defaults.string(forKey: ownerKey)
         guard recorded != (savedAccountID ?? signedOutOwner) else { return false }
         guard recorded != nil else {

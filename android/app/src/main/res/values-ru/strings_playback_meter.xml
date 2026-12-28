@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playback_meter_start">Показать текущие показатели</string>
+    <string name="playback_meter_stop">Остановить измерения и показать сведения</string>
+    <string name="playback_meter_title">Показатели воспроизведения</string>
+    <string name="playback_meter_scope">До 30 секунд, новые данные справа. Скорость чтения может включать данные из кеша. При закрытии панели история очищается.</string>
+    <string name="playback_meter_wait">Ожидание данных о воспроизведении</string>
+    <string name="playback_meter_unavailable">Пока нет данных</string>
+    <string name="playback_meter_buffer">Буфер впереди</string>
+    <string name="playback_meter_input">Скорость чтения плеером</string>
+    <string name="playback_meter_bounds">От позиции до конца буфера</string>
+    <string name="playback_meter_cache">Диапазон перемотки в текущем участке кеша</string>
+    <string name="playback_meter_positions">%1$.2f с – %2$.2f с</string>
+    <string name="playback_meter_range">За %1$d с · Мин. %2$s · Макс. %3$s</string>
+    <string name="playback_meter_pacing">Плановые интервалы между кадрами</string>
+    <string name="playback_meter_percentiles">Медиана %1$.1f мс · 95-й процентиль %2$.1f мс · Интервалов %3$d</string>
+    <string name="playback_meter_mistimed">Кадры с нарушением синхронизации</string>
+    <string name="playback_meter_sync">Смещение звука и видео</string>
+    <string name="playback_meter_number">%1$.2f</string>
+    <string name="playback_meter_small">&lt;0,01</string>
+    <string name="playback_meter_seconds">%1$s с</string>
+    <string name="playback_meter_mbps">%1$s Мбит/с</string>
+    <string name="playback_meter_ms">%1$+.1f мс</string>
+    <string name="playback_meter_write">Запись файла %1$s МБ/с</string>
+    <string name="playback_meter_thermal">Тепловой режим устройства</string>
+    <string name="playback_meter_none">Ограничений производительности нет</string>
+    <string name="playback_meter_light">Лёгкий нагрев</string>
+    <string name="playback_meter_moderate">Умеренный нагрев</string>
+    <string name="playback_meter_severe">Сильный нагрев</string>
+    <string name="playback_meter_critical">Критический нагрев</string>
+    <string name="playback_meter_emergency">Аварийный режим</string>
+    <string name="playback_meter_shutdown">Отключение</string>
+</resources>

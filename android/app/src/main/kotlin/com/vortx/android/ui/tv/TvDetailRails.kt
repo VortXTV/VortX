@@ -31,6 +31,8 @@ import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ratings.MdbListRatings
 import com.vortx.android.ratings.RatingsFormat
+import com.vortx.android.ui.details.RelatedPages
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 
@@ -103,7 +105,7 @@ fun TvWhereToWatchRail(providers: List<WatchProvider>, modifier: Modifier = Modi
                         if (!provider.logoUrl.isNullOrBlank()) {
                             AsyncImage(
                                 model = provider.logoUrl,
-                                contentDescription = provider.name,
+                                contentDescription = null,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize().padding(8.dp),
                             )
@@ -115,7 +117,7 @@ fun TvWhereToWatchRail(providers: List<WatchProvider>, modifier: Modifier = Modi
                         }
                     }
                     Text(
-                        text = provider.name,
+                        text = provider.name.displayLabel(),
                         style = VortXTheme.type.label.copy(color = colors.textTertiary),
                         textAlign = TextAlign.Center,
                         maxLines = 1,
@@ -147,6 +149,7 @@ fun TvSimilarRail(
     onOpen: (MetaItem) -> Unit,
     modifier: Modifier = Modifier,
     heading: String? = null,
+    onNotInterested: ((MetaItem) -> Unit)? = null,
 ) {
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -159,24 +162,23 @@ fun TvSimilarRail(
             )
             Text(text = heading ?: "More Like This", style = VortXTheme.type.sectionTitle)
         }
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = TvDimens.edge),
-            horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
-        ) {
-            // No item key: TMDB ids are effectively unique here, but keying by a possibly-repeated id risks
-            // the duplicate-key crash the grid screens guard against, and this list is static per title.
-            items(titles) { item ->
-                TvPosterCard(item = item, onClick = { onOpen(item) }, onFocused = {})
+        RelatedPages(titles, tv = true, Modifier.padding(horizontal = TvDimens.edge)) { rows ->
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = TvDimens.edge),
+                horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
+            ) {
+                // No item key: TMDB ids are effectively unique here, but keying by a possibly-repeated id risks
+                // the duplicate-key crash the grid screens guard against, and this list is static per title.
+                items(rows) { item ->
+                    TvPosterCard(item = item, onClick = { onOpen(item) }, onFocused = {},
+                        onNotInterested = onNotInterested?.let { hide -> { hide(item) } })
+                }
             }
         }
     }
 }
 
-/// DET financials fact line (MOVIES ONLY): the movie's budget + box office as one compact tertiary line just
-/// beneath the ratings strip, gated on the "Show budget & box office" setting. The caller passes the already
-/// formatted [FinancialsClient.financialsText] string ("Budget $200M  ·  Box Office $1.4B  ·  Profit 7.0x").
-/// The couch analogue of the phone `DetailFactLine` and the mirror of Apple `DetailView.swift`'s
-/// `financialsRow`.
+/** Reported budget and box-office amounts, each labelled with its currency. */
 @Composable
 fun TvFinancialsLine(text: String, modifier: Modifier = Modifier) {
     Text(
@@ -197,16 +199,18 @@ fun TvCollectionRail(
     collection: CollectionClient.MovieCollection,
     onOpen: (MetaItem) -> Unit,
     modifier: Modifier = Modifier,
+    filmPosition: Int? = null,
 ) {
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
     ) {
-        Column(modifier = Modifier.padding(horizontal = TvDimens.edge)) {
+        if (filmPosition == null) Column(modifier = Modifier.padding(horizontal = TvDimens.edge)) {
             Text(text = "Collection".uppercase(), style = VortXTheme.type.eyebrow)
-            Text(text = CollectionClient.collectionRowTitle(collection.name), style = VortXTheme.type.sectionTitle)
+            Text(text = CollectionClient.collectionRowTitle(collection.name).displayLabel(), style = VortXTheme.type.sectionTitle)
         }
         LazyRow(
+            state = androidx.compose.foundation.lazy.rememberLazyListState(filmPosition ?: 0),
             contentPadding = PaddingValues(horizontal = TvDimens.edge),
             horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
         ) {

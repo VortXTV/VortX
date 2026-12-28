@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.vortx.android.engine.NativeXperienceCatalogGateway
 import com.vortx.android.engine.XperienceCatalogConsumerID
 import com.vortx.android.model.MetaItem
+import com.vortx.android.home.HomeLayoutAccess
 import com.vortx.android.sync.NativeXperienceProfileGateway
 import com.vortx.android.xperience.XperienceCollections
 import com.vortx.android.xperience.XperienceImportNamespace
@@ -57,11 +58,12 @@ internal class XperienceCollectionsViewModel(
     enum class Page { COLLECTIONS, FOLDERS, SOURCES, CATALOG }
     data class Preview(val document: XperienceCollections.Document, val label: String,
         val bindings: List<NativeXperienceCatalogGateway.BindingRow>, val replacing: XperienceImportStore.RecordHandle?)
+    data class LayoutResult(val added: Int, val skipped: Int, val full: Boolean = false)
     data class Browser(val document: XperienceCollections.Document, val label: String, val page: Page,
         val collectionId: String? = null, val folderId: String? = null, val sourceIndex: Int? = null,
         val items: List<MetaItem> = emptyList(), val loading: Boolean = false, val hasMore: Boolean = false,
         val status: NativeXperienceCatalogGateway.SourceStatus? = null, val failure: Failure? = null,
-        val limited: Boolean = false)
+        val limited: Boolean = false, val layoutResult: LayoutResult? = null)
     data class State(val phase: Phase = Phase.IDLE, val records: List<XperienceImportStore.RecordSummary> = emptyList(),
         val preview: Preview? = null, val confirmation: Confirmation? = null, val browser: Browser? = null,
         val failure: Failure? = null, val fileTicket: FileTicket? = null) {
@@ -479,6 +481,38 @@ internal class XperienceCollectionsViewModel(
                 mutableState.value = State(Phase.READY, mutableState.value.records, browser = Browser(saved.document, saved.label, Page.COLLECTIONS)) }
         }
     } finally { drain() } }
+    /** Copy only a saved, explicitly mapped folder layout. No register edit or catalogue fetch. */
+    fun applyHomeLayout(original: Browser, access: HomeLayoutAccess) { try {
+        if (original.page != Page.COLLECTIONS || original.loading || !access.isCurrent()) return
+        val (request, selected) = beginBrowser(original) ?: return
+        val target = selected.snapshot.target
+        if (target.accountId != access.owner.account || target.profileId != access.owner.profile) {
+            retire(request); return
+        }
+        val bound = synchronized(lock) {
+            if (!liveLocked(request)) return
+            mutableState.value = mutableState.value.copy(browser = original.copy(loading = true, layoutResult = null))
+            lease ?: return
+        }
+        task(request) {
+            val job = currentCoroutineContext()
+            val plan = catalog.homeLayout(bound) { job.ensureActive() }.getOrThrow()
+                .visible(access.hiddenRowsAndFolders)
+            val next = plan.merge(access.layout)
+            val save = next?.takeIf { it != access.layout }?.let(access::prepare)
+            job.ensureActive()
+            publish(request, bound) {
+                worker = null
+                if (!access.isSnapshotCurrent() || save?.invoke() == false) {
+                    mutableState.value = State(Phase.ERROR, mutableState.value.records, failure = Failure.STALE)
+                } else {
+                    val result = LayoutResult(plan.folders.size, plan.skipped, full = next == null)
+                    mutableState.value = mutableState.value.copy(browser = original.copy(layoutResult = result))
+                }
+            }
+        }
+    } finally { drain() } }
+
     fun openCollection(original: Browser, id: String) = navigate(original, Page.FOLDERS, id, null)
     fun openFolder(original: Browser, id: String) = navigate(original, Page.SOURCES, original.collectionId, id)
     private fun navigate(original: Browser, page: Page, collectionId: String?, folderId: String?) { try {

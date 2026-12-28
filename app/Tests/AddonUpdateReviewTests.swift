@@ -13,6 +13,12 @@ import Foundation
     }
 }
 
+@MainActor enum LiveStationPrivacy {
+    static var settingsLocked = false
+    static func isLive(_ addon: CoreDescriptor) -> Bool { addon.transportUrl.contains("iptv.") }
+    static func isLive(_ manifest: [String: Any], address: String) -> Bool { address.contains("iptv.") }
+}
+
 struct CoreDescriptor {
     struct Hints { var configurationRequired = false }
     struct Manifest { var behaviorHints: Hints? }
@@ -85,6 +91,10 @@ enum AddonPairingClient {
     var updateReview: CoreBridge.AddonUpdateReview?
     var addonSheet: String?
     var showPairing = false
+    #if os(tvOS)
+    var directEntryRequested = false
+    var manifestFocused = false
+    #endif
     var visibilityOperation = UUID()
     var visibilityUpdate: String?
     var visibilityMessages: [String: String] = [:]
@@ -145,6 +155,16 @@ struct StoreAddon {
 
 @main @MainActor enum AddonReviewTests {
     static func main() async {
+        let protected = AddonForm()
+        let station = "https://iptv.invalid/manifest.json"
+        AddonURLGuard.duringFetch = { LiveStationPrivacy.settingsLocked = true }
+        let result = await protected.core.installAddonConfirmed(urlString: station)
+        guard case .failed = result, protected.core.actions.isEmpty else {
+            print("FAIL locked Live installation dispatched after protection changed during fetch")
+            exit(1)
+        }
+        LiveStationPrivacy.settingsLocked = false
+        print("PASS Live installation rechecks protection after manifest fetch")
         for event in ["account", "session", "picker"] {
             let form = AddonForm()
             form.addonSheet = "edit"

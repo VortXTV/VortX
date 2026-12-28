@@ -7,23 +7,82 @@ import SwiftUI
 extension Theme.Palette { static let hairline = Color.gray }
 
 struct CoreDescriptor {
+    struct Manifest {
+        struct Catalog {
+            let type: String
+            let id: String
+            var permitsHome = true
+            var onDemandAllowance = CoreMeta.LiveAllowance()
+        }
+        let name: String
+        let catalogs: [Catalog]
+        var types: [String]?
+        var idPrefixes: [String]?
+        var resources: [CoreManifestResource]? = try? JSONDecoder().decode(
+            [CoreManifestResource].self, from: Data(#"["meta","stream"]"#.utf8))
+    }
+    var manifest: Manifest
+    var onDemandAllowance: CoreMeta.LiveAllowance?
     let transportUrl: String
-    var providesMeta: Bool { true }
+    var providesMeta: Bool { (manifest.resources ?? []).contains { $0.name == "meta" } }
+    var providesStreams: Bool { (manifest.resources ?? []).contains { $0.name == "stream" } }
+}
+
+enum CatalogPrefsStore {
+    static func hidden() -> Set<String> { [] }
+}
+
+extension UserProfile {
+    func pinMatches(_ input: String) -> Bool { false }
+}
+
+enum ContinueWatchingPreferences {
+    static let selectionEpoch: UInt64 = 0
+}
+
+extension ProfileStore {
+    struct PickerPresentation { var pinChallenge: UUID? }
+    func pickerPresentation() -> PickerPresentation { .init() }
+    static func activeDisabledAddons() -> Set<String> { [] }
+    static func activeIsKids() -> Bool { false }
 }
 
 enum VortxNativeCoreFacade {
-    struct RegistryBinding: Equatable { let profileID: String; let generation: UUID }
+    struct RegistryBinding: Equatable {
+        struct Scope: Equatable { let ownerProfileID: String; let account: String }
+        let profileID: String
+        let generation: UUID
+        let scope: Scope
+    }
 }
 
 
 extension CoreBridge {
     var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nil }
+    struct SearchChoice {
+        let explicitOnly: Bool
+        func allows(_ type: String) -> Bool { false }
+    }
+    var installedSearchRevision: UUID { UUID() }
+    func installedSearchChoice(for transport: String) -> SearchChoice? { nil }
     var liveBoardRows: [CoreBoardRow] { [] }
+    var liveOnDemandRows: [CoreBoardRow] { [] }
+    func rawAddonDescriptorsOrdered() -> [[String: Any]] { [] }
+    func loadBoardRowNextPage(_ row: CoreBoardRow, retry: Bool = false) {}
     var addons: [CoreDescriptor] { [] }
     func ensureLiveCatalogsLoaded() {}
+    func canLoadHomeWatchPage(_ row: CoreBoardRow) -> Bool { false }
+    func canChallengeLiveOwner(_ target: PlaybackMutationTarget) -> Bool { false }
+    func refreshLiveProtection() {}
+    var playerActive: Bool { false }
 }
 
 #if os(tvOS)
+struct TVTabStackAnchor: View {
+    let tab: Int
+    var body: some View { Color.clear }
+}
+
 let kPosterWidth: CGFloat = 200
 
 @propertyWrapper
@@ -36,11 +95,15 @@ final class StremioAccount: ObservableObject { var isSignedIn: Bool { false } }
 
 struct FocusedHero: Hashable {}
 
-extension CoreMeta { var focusedHero: FocusedHero { FocusedHero() } }
+extension CoreMeta {
+    var focusedHero: FocusedHero { FocusedHero() }
+    func stationHero(title: String) -> FocusedHero { FocusedHero() }
+}
 
 extension FocusedItemModel {
     func focus(_ hero: FocusedHero) {}
     func seedIfEmpty(_ hero: FocusedHero?) {}
+    func resetFocus() {}
     static func configureMetaSources(transportUrls: [String]) {}
 }
 
@@ -108,5 +171,15 @@ struct ContentUnavailableViewCompat: View {
     let systemImage: String
     let message: String
     var body: some View { Text(title) }
+}
+#endif
+
+#if os(macOS)
+enum MacBrowseFocus: Hashable {
+    case card(rail: String, item: String)
+}
+
+extension EnvironmentValues {
+    var homeReleaseFocus: FocusState<MacBrowseFocus?>.Binding? { nil }
 }
 #endif

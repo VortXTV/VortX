@@ -129,7 +129,7 @@ actor FixtureSIMKLHTTPClient {
     var requests: [URLRequest] = []
     var retireAfterTransport = false
     func setRetirement() { retireAfterTransport = true }
-    func perform(_ request: URLRequest, maxResponseBytes: Int) async throws -> (Data, Int) {
+    func perform(_ request: URLRequest, timing: ServiceHealthHistory.Request?, maxResponseBytes: Int) async throws -> (Data, Int) {
         requests.append(request)
         if retireAfterTransport { SIMKLAuth.storedSessionID = SIMKLSessionID(rawValue: "inert-replacement") }
         return (Data("{}".utf8), 200)
@@ -153,6 +153,7 @@ cw_inputs=(
     app/SourcesShared/ContinueWatchingPreferences.swift
     app/SourcesShared/ProfileDiscoveryPreferences.swift
     app/SourcesShared/TraktPlaybackShadow.swift
+    app/SourcesShared/ServiceHealthHistory.swift
     app/SourcesShared/SIMKLContinueWatching.swift
     app/SourcesShared/SIMKLContinueWatchingShadow.swift
     app/SourcesShared/HomeContinueWatchingSelection.swift

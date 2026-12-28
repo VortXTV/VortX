@@ -63,8 +63,6 @@ import java.util.Locale
 ///
 ///   - `autoPickBest`                   -> DetailViewModel.selectEpisode/loadSources (episode-tap
 ///     auto-pick, once-latched) + DetailScreen's episode onClick (opens the list as the escape hatch)
-///   - `defaultSourceSort`              -> DetailScreen's SourcesSection sort chips (Best/Size/Seeders),
-///     remembered through DetailViewModel.setSourceSort
 ///
 /// A change here takes effect on the NEXT source list, with no restart: the engine repository builds a
 /// FRESH snapshot off this store and installs it on every load, and the
@@ -154,12 +152,15 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
             SettingsSection(
                 title = "Source order",
-                footer = "Sources are grouped strongest-first in this order. Turn on \"Use add-on order\" to " +
-                    "keep whatever order your add-ons return instead.",
+                footer = "Sources opens in Add-on order. Choose Best on a title to see VortX’s ranking with these priorities.",
             ) {
+                com.vortx.android.ui.components.MovieFocusSwitch { checked, change ->
+                    ToggleRow(stringResource(R.string.source_movie_focus), stringResource(R.string.source_movie_focus_detail),
+                        checked, change)
+                }
                 ToggleRow(
                     label = "Use add-on order",
-                    detail = "Skip VortX ranking and show sources exactly as your add-ons list them.",
+                    detail = "Use the order your add-ons return for automatic playback.",
                     checked = ui.useAddonOrder,
                     onCheckedChange = { value -> mutate { useAddonOrder = value } },
                 )
@@ -189,6 +190,12 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     detail = "Show just the badges and size, without the full release title.",
                     checked = ui.compactStreamLabels,
                     onCheckedChange = { value -> mutate { compactStreamLabels = value } },
+                )
+                ToggleRow(
+                    label = stringResource(R.string.source_guide_setting),
+                    detail = null,
+                    checked = ui.showSourceExplanations,
+                    onCheckedChange = { value -> mutate { showSourceExplanations = value } },
                 )
                 ToggleRow(
                     label = stringResource(R.string.source_remember_filters_title),
@@ -358,6 +365,7 @@ internal data class SourcesPrefsUi(
     val maxFileSizeGB: Double,
     val titleMatchThreshold: Int,
     val compactStreamLabels: Boolean,
+    val showSourceExplanations: Boolean,
 )
 
 private fun readPrefs(store: SourcePreferencesStore) = SourcesPrefsUi(
@@ -381,6 +389,7 @@ private fun readPrefs(store: SourcePreferencesStore) = SourcesPrefsUi(
     maxFileSizeGB = store.maxFileSizeGB,
     titleMatchThreshold = store.titleMatchThreshold,
     compactStreamLabels = store.compactStreamLabels,
+    showSourceExplanations = store.showSourceExplanations,
 )
 
 // ---------------------------------------------------------------------------------------------------

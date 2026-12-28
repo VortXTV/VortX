@@ -1,0 +1,80 @@
+[data-advisories] { width: min(100%, 46rem); }
+[data-advisories]:empty, [data-advisory-error]:empty { display: none; }
+
+.content-advisories {
+  display: grid;
+  gap: var(--space-xs);
+  padding: var(--space-md);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--glass-rim);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.content-advisories h3 { font-size: 1rem; }
+.content-advisories [role="status"] p + p { margin-block-start: .3rem; }
+.advisory-actions,
+#advisory-editor > div { display: flex; flex-wrap: wrap; gap: var(--space-xs); }
+#advisory-editor:not([hidden]) { display: grid; gap: var(--space-sm); }
+.content-advisories .chip {
+  background: var(--surface-2);
+  color: var(--text);
+  white-space: normal;
+  max-width: 100%;
+  min-height: 44px;
+}
+.content-advisories .chip[aria-pressed="true"] { box-shadow: var(--glass-active); }
+.content-advisories button:focus-visible, .advisory-notice button:focus-visible {
+  outline: 3px solid var(--accent-bright);
+  outline-offset: 2px;
+}
+
+/* Reserve the actual middle grid row, above Skip / Next and below the top toolbar.
+   The picture and transport remain interactive outside the dismiss button. */
+.advisory-notice {
+  position: absolute;
+  top: 4.5rem;
+  left: max(1rem, 5vw);
+  z-index: 2;
+  display: flex;
+  align-items: flex-start;
+  gap: .75rem;
+  max-width: min(43rem, 90vw);
+  padding: .6rem .9rem;
+  background: var(--surface);
+  color: var(--text);
+  border-inline-start: .25rem solid var(--accent-bright);
+  border-radius: var(--radius-control);
+  box-shadow: var(--glass-rim), var(--glass-lift);
+  font-size: 1rem;
+  line-height: 1.4;
+  pointer-events: none;
+}
+.pl-stage .advisory-notice { grid-row: 2; top: 0; }
+.advisory-notice[inert] { visibility: hidden; }
+.advisory-notice [role="status"] {
+  min-width: 0;
+  max-height: 24vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  pointer-events: auto;
+}
+.advisory-notice button {
+  min-height: 44px;
+  padding-inline: .8rem;
+  border-radius: var(--radius-chip);
+  background: var(--surface-2);
+  color: var(--text);
+  box-shadow: var(--glass-rim);
+  text-shadow: none;
+  pointer-events: auto;
+  cursor: pointer;
+}
+@media (max-height: 32rem) {
+  .advisory-notice { padding: .25rem .5rem; font-size: .9rem; }
+  .advisory-notice [role="status"] { max-height: 3em; }
+}
+@media (forced-colors: active) {
+  .advisory-notice, .content-advisories, .advisory-notice button { border: 1px solid CanvasText; }
+}

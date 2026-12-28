@@ -1,3 +1,4 @@
+import { networkUse, watchNetworkUse } from "./networkUse";
 import { preloadDue } from "./nextEpisodeTiming";
 
 /** Episode and source identity are private to one play. Never persist a resolved media address. */
@@ -30,11 +31,14 @@ interface Staged {
 export class PreparedEpisodeVideo {
   private pending?: object;
   private staged?: Staged;
+  private offNetwork?: () => void;
   private asked = false;
   private retried = false;
 
   cancel(): void {
     this.pending = undefined;
+    this.offNetwork?.();
+    this.offNetwork = undefined;
     this.staged?.retire(false);
   }
 
@@ -51,12 +55,13 @@ export class PreparedEpisodeVideo {
         (this.asked && source.duration - source.currentTime > 100)) return;
     const request = {};
     try {
-      if (!hasHeadroom(source) || !allowed()) return;
+      if (!hasHeadroom(source) || !allowed() || networkUse().saving) return;
+      this.offNetwork = watchNetworkUse(use => { if (use.saving) this.cancel(); });
       this.retried = this.asked;
       this.asked = true;
       this.pending = request;
       const offer = await read();
-      if (!offer || this.pending !== request || !hasHeadroom(source) || !allowed() || !offer.current()) return;
+      if (!offer || this.pending !== request || !hasHeadroom(source) || networkUse().saving || !allowed() || !offer.current()) return;
       const address = new URL(offer.url);
       if (address.protocol !== "https:" || address.username || address.password ||
           /\.(?:m3u8?|mpd|torrent)(?:$|\/)/i.test(address.pathname)) return;
@@ -75,6 +80,8 @@ export class PreparedEpisodeVideo {
       const retire = (adopted: boolean) => {
         if (this.staged?.video !== video) return;
         this.staged = undefined;
+        this.offNetwork?.();
+        this.offNetwork = undefined;
         window.clearTimeout(timer);
         for (const event of events) video.removeEventListener(event, reject);
         source.removeEventListener("waiting", reject);
@@ -103,7 +110,10 @@ export class PreparedEpisodeVideo {
       // Declined or failed speculation cannot fail the current session or the next ordinary play.
       if (this.pending === request) this.cancel();
     } finally {
-      if (this.pending === request) this.pending = undefined;
+      if (this.pending === request) {
+        this.pending = undefined;
+        if (!this.staged) this.cancel();
+      }
     }
   }
 

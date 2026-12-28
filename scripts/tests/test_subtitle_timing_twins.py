@@ -13,7 +13,7 @@ coordinator the same way. Source checks only; no compiler, simulator or network.
 - A viewer's own file (design S6): iPhone, iPad and Mac add it from the last row of the subtitle list or by a
   drop (iPhone and iPad take only a file named like a subtitle file and keep a bounded private copy of it, Mac
   takes the file's own address) and mount it as kind `.file` with no community gate; Apple TV has no file
-  picker and shows the information row instead.
+  picker and receives a single local file after confirmation on the TV.
 - "Automatic subtitle timing" (design S1 and 5.9, task A10): both players hand the coordinator the stored
   setting (`TrackPreferences.autoSubtitleTiming`) and the remote `subtitleSync` gate; the iPhone, iPad and Mac
   settings and the Apple TV settings (VortX and VortX Lite share that file) offer it right after "Prefer add-on
@@ -56,7 +56,7 @@ HANDLER = "private func subtitleTimingPort("
 TV_REMOTE_ONLY = {"moveLineFocus", "searchLines", "focusComparison"}
 # Own-file notices (design S6): tvOS has no file picker, so only iPhone, iPad and Mac show them.
 IOS_ONLY = {"viewerFileNotice"}
-IOS_LIST = ('            var rs: [Row] = [Row(label: String(localized: "Subtitle Settings")',
+IOS_LIST = ('            var rs: [Row] = [Row(id: "subtitles.settings", label: String(localized: "Subtitle Settings")',
             "        case .subtitleLanguage(let code, _):")
 TV_LIST = ('            var rows = [OptionRow(label: String(localized: "Subtitle Settings")',
            "        case .subtitleLanguage:\n")
@@ -193,7 +193,7 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         self.assertGreater(header, status, "the status branch is drawn before the header branch")
         branch = panel[status:header]
         self.assertFalse_in("uppercased()", branch)
-        self.assertTrue_in(".lineLimit(2)", branch)
+        self.assertTrue_in(".lineLimit(panelKind == .skipPreferences ? nil : 2)", branch)
         factory = declaration(self.tv, "private func timingStatusRow(")
         self.assertTrue_in("isHeader: true", factory, "a status row is skipped by focus like a header")
         self.assertTrue_in("isStatus: true", factory)
@@ -209,7 +209,7 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         self.assertGreater(header, status)
         branch = renderer[status:header]
         self.assertFalse_in("uppercased()", branch)
-        self.assertTrue_in(".lineLimit(2)", branch)
+        self.assertTrue_in(".lineLimit(panel == .skipPreferences ? nil : 2)", branch)
 
     def test_notice_view_is_outside_any_alert(self):
         for name, text in (("PlayerScreen.swift", self.ios), ("TVPlayerView.swift", self.tv)):
@@ -391,14 +391,40 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         for fetch in ["URLSession", "Data(contentsOf", "URL.self"]:
             self.assertFalse_in(fetch, drop, f"a drop never fetches: {fetch}")
 
-    def test_apple_tv_explains_own_files(self):
+    def test_apple_tv_accepts_only_a_confirmed_local_file(self):
         rows = between(self.tv, TV_LIST)
-        info = "OptionRow(label: SubtitleTimingContract.I_OWN_FILES_TV.text, isHeader: true, isStatus: true)"
-        self.assertTrue_in(info, rows, "the Apple TV list shows the own-file information row")
-        self.assertGreater(rows.find(info), rows.find('String(localized: "No subtitles available")'),
-                           "the information row is the list's last")
-        for absent in ["fileImporter", "dropDestination", "R_ADD_FILE", "ViewerSubtitleFile"]:
-            self.assertFalse_in(absent, self.tv, f"Apple TV has no file picker: {absent}")
+        self.assertTrue_in("rows += subtitleTransferEntry", rows)
+        self.assertTrue_in('accessibilityID: "subtitles.import"', self.tv)
+        self.assertTrue_in("case .subtitleImport: cancelSubtitleTransfer()", self.tv)
+        self.assertTrue_in("TVSubtitleTransferCode(", self.tv)
+        panel = declaration(self.tv, "    private var subtitleTransferRows:")
+        self.assertTrue_in("case .idle, .unavailable, .unreadable, .closed:", panel,
+                           "a cancelled transfer on backgrounding must offer a fresh code")
+        self.assertTrue_in('accessibilityID: "subtitles.import.retry"', panel)
+        self.assertTrue_in("subtitleTransfer.phase", declaration(self.tv, "    private var remoteAccessibilityAnnouncement:"))
+        start = declaration(self.tv, "    private func startSubtitleTransfer(")
+        for guard in ["captureSubtitleContributionLoad", "captureNativePlaybackReadCapability",
+                      "applicationEpochIsCurrent", "subtitlePresentationEpoch", "subtitleAlignmentRevision",
+                      "panelKind == .subtitleImport", "showOptions", "scope == subtitleTransferScope"]:
+            self.assertTrue_in(guard, start)
+        scope = declaration(self.tv, "    private var subtitleTransferScope:")
+        for guard in ["activeIsKids", "pictureInPictureViewerUnlocked", "stillOwnsCurrentContext",
+                      "playbackSessionID", "sourceSwitchGeneration", "episodeSwitchGeneration",
+                      "subtitleTimingGeneration", "isAccepted(owner:", "pendingAdvance", "watchPartyScenePhase"]:
+            self.assertTrue_in(guard, scope)
+        mount = declaration(self.tv, "    private func mountTransferredSubtitle(")
+        for present in ["kind: .file", "eligible: false", "mountTimedLocalSubtitle(file.source",
+                        "file.source.permitsUse()", "userPickedSubtitle = true", "pendingSubtitleReapply = nil"]:
+            self.assertTrue_in(present, mount)
+        for absent in ["SubtitlePoolClient.", "postOffset", "addExternalSubtitle(", "URLSession", "DiagnosticsLog"]:
+            self.assertFalse_in(absent, mount)
+        self.assertTrue_in("transferredSubtitle", declaration(self.tv, "    private func captureSubOffset("))
+        revoke = declaration(self.tv, "    private func invalidateSubtitleAlignmentPresentation(")
+        self.assertTrue_in("transferredSubtitle?.presentation == original.id", revoke)
+        self.assertTrue_in("retireTransferredSubtitle()", revoke)
+        self.assertTrue_in("kind: .file", declaration(self.tv, "    private func selectPrimarySubtitleTrack("))
+        for absent in ["fileImporter", "dropDestination"]:
+            self.assertFalse_in(absent, self.tv, f"Apple TV has no native document picker: {absent}")
 
 
 class AutomaticSubtitleTimingSettingTest(unittest.TestCase):

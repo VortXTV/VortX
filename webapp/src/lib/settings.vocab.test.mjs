@@ -383,22 +383,22 @@ test("pressing the switch turns automatic subtitle timing off and on again", () 
   }
 });
 
-// MARK: - Source list settings: seven fields under the Apple and Android key names, none written to the account.
+// MARK: - Source list settings. None written to the account.
 //
 // keywordsAreRegex, preferKeywords, minResolution, hideUnknownResolution, preferredAudioOnly, defaultSourceSort
-// and compactLabels use the apps' names and start off. The account's playback parser rejects keys it does not
-// take from the web, so none of them is a playback intent field, a host setting or a sync list entry. Six stay
+// compactLabels and showSourceExplanations use the apps' names and start off. The account's playback parser rejects keys it does not
+// take from the web, so none of them is a playback intent field, a host setting or a sync list entry. Seven stay
 // on this device and read-down never sets them. keywordsAreRegex is read down on purpose: it says how the synced
 // Hide and Require words read, so while signed in this browser follows the account's switch (an account profile
 // without it reads as off, as in the apps). They all ride in the local backup with the rest of the settings blob.
 
 const SOURCE_LIST_DEFAULTS = {
   keywordsAreRegex: false, preferKeywords: "", minResolution: 0, hideUnknownResolution: false,
-  preferredAudioOnly: false, defaultSourceSort: "best", compactLabels: false,
+  preferredAudioOnly: false, defaultSourceSort: "addon", compactLabels: false, showSourceExplanations: false,
 };
 const SOURCE_LIST_SET = {
   keywordsAreRegex: true, preferKeywords: "remux, imax", minResolution: 1080, hideUnknownResolution: true,
-  preferredAudioOnly: true, defaultSourceSort: "seeders", compactLabels: true,
+  preferredAudioOnly: true, defaultSourceSort: "seeders", compactLabels: true, showSourceExplanations: true,
 };
 const SOURCE_LIST_FIELDS = Object.keys(SOURCE_LIST_DEFAULTS);
 
@@ -414,11 +414,11 @@ test("the canonical form keeps real values and reads anything else as the defaul
   for (const minResolution of [0, 720, 1080, 2160]) {
     assert.equal(canonicalizeSettings({ ...base, minResolution }).minResolution, minResolution);
   }
-  for (const sort of ["best", "size", "seeders"]) {
+  for (const sort of ["addon", "best", "size", "seeders"]) {
     assert.equal(canonicalizeSettings({ ...base, defaultSourceSort: sort }).defaultSourceSort, sort);
   }
   const junk = { keywordsAreRegex: "true", preferKeywords: 7, minResolution: 1440, hideUnknownResolution: 1,
-    preferredAudioOnly: null, defaultSourceSort: "Size", compactLabels: "yes" };
+    preferredAudioOnly: null, defaultSourceSort: "Size", compactLabels: "yes", showSourceExplanations: "true" };
   assert.deepEqual(Object.fromEntries(SOURCE_LIST_FIELDS.map((f) => [f, canonicalizeSettings({ ...base, ...junk })[f]])),
     SOURCE_LIST_DEFAULTS);
   for (const minResolution of [480, -1, 4000, "1080", NaN]) {
@@ -437,7 +437,7 @@ test("saved source list settings survive a reload, and junk reads as the default
     store.set(SETTINGS_KEY, JSON.stringify({ minResolution: 999, defaultSourceSort: "random", compactLabels: "on" }));
     const healed = (await import("./settings.ts?source-list=junk")).getSettings();
     assert.equal(healed.minResolution, 0);
-    assert.equal(healed.defaultSourceSort, "best");
+    assert.equal(healed.defaultSourceSort, "addon");
     assert.equal(healed.compactLabels, false);
   } finally {
     store.delete(SETTINGS_KEY);
@@ -560,7 +560,7 @@ test("Streams shows the source list settings with plain labels, each off at firs
   assert.match(prefer, /never hidden/);
   for (const [label, action] of [["Match words as patterns", "toggle-keyword-patterns"],
     ["Hide sources without a stated quality", "toggle-unknown-quality"], ["Only my audio language", "toggle-my-audio"],
-    ["Compact source rows", "toggle-compact-rows"]]) {
+    ["Compact source rows", "toggle-compact-rows"], ["Show source explanations", "toggle-source-explanations"]]) {
     const row = streamsRow(html, label);
     assert.match(row, new RegExp(`role="switch" aria-checked="false" data-action="${action}"`), label);
   }
@@ -570,8 +570,8 @@ test("Streams shows the source list settings with plain labels, each off at firs
     assert.ok(minimum.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-minq" data-minq="${value}">${name}</button>`), name);
   }
   const sort = streamsRow(html, "Sort sources by");
-  for (const [value, name] of [["best", "Best"], ["size", "Size"], ["seeders", "Seeders"]]) {
-    const selected = value === "best" ? " selected" : "";
+  for (const [value, name] of [["addon", "Add-on"], ["best", "Best"], ["size", "Size"], ["seeders", "Seeders"]]) {
+    const selected = value === "addon" ? " selected" : "";
     assert.ok(sort.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-source-sort" data-sort="${value}">${name}</button>`), name);
   }
   assert.match(html, /stay on this browser/, "the group says which settings do not travel with the account");
@@ -593,12 +593,14 @@ test("pressing each source list control saves it on this browser", async () => {
   const press = (action, data = {}) => assert.equal(handleSettingsClick(new Element({ action, ...data })), true, action);
   try {
     for (const [action, field] of [["toggle-keyword-patterns", "keywordsAreRegex"], ["toggle-unknown-quality", "hideUnknownResolution"],
-      ["toggle-my-audio", "preferredAudioOnly"], ["toggle-compact-rows", "compactLabels"]]) {
+      ["toggle-my-audio", "preferredAudioOnly"], ["toggle-compact-rows", "compactLabels"],
+      ["toggle-source-explanations", "showSourceExplanations"]]) {
       press(action);
       assert.equal(getSettings()[field], true, field);
       assert.match(streamsRow(host.innerHTML, {
         keywordsAreRegex: "Match words as patterns", hideUnknownResolution: "Hide sources without a stated quality",
-        preferredAudioOnly: "Only my audio language", compactLabels: "Compact source rows" }[field]), /aria-checked="true"/);
+        preferredAudioOnly: "Only my audio language", compactLabels: "Compact source rows",
+        showSourceExplanations: "Show source explanations" }[field]), /aria-checked="true"/);
       press(action);
       assert.equal(getSettings()[field], false, field);
     }
@@ -609,9 +611,9 @@ test("pressing each source list control saves it on this browser", async () => {
     press("set-source-sort", { sort: "seeders" });
     assert.equal(getSettings().defaultSourceSort, "seeders");
     press("set-source-sort", { sort: "newest" });
-    assert.equal(getSettings().defaultSourceSort, "best");
+    assert.equal(getSettings().defaultSourceSort, "addon");
     const stored = JSON.parse(store.get(SETTINGS_KEY));
-    assert.equal(stored.defaultSourceSort, "best");
+    assert.equal(stored.defaultSourceSort, "addon");
 
     // The Prefer words field saves on change, trimmed, like Hide and Require words.
     const listeners = {};

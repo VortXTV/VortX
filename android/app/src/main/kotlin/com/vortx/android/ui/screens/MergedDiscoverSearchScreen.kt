@@ -6,12 +6,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.SignedOutState
 import com.vortx.android.ui.viewmodel.DiscoverViewModel
@@ -35,6 +37,7 @@ fun MergedDiscoverSearchScreen(
     hideLive: Boolean = false,
     reselectSignal: Int = 0,
     quickActions: (@Composable () -> Unit)? = null,
+    onLiveItem: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)? = null,
 ) {
     val searchState = searchViewModel.screenState.collectAsStateWithLifecycle().value
     val controls = searchViewModel.controls(searchState)
@@ -55,20 +58,25 @@ fun MergedDiscoverSearchScreen(
     val openItem: (MetaItem) -> Unit = {
         if (controls.open()) onItem(it)
     }
+    val liveRow = com.vortx.android.ui.components.rememberLiveSearchRow(searchViewModel, searchState, false, onLiveItem)
 
     @Composable
     fun BrowseOrResults(contentModifier: Modifier) {
-        if (hasQuery) {
-            SearchResultRails(
-                query = query,
-                items = (searchState.content as? UiState.Success)?.data.orEmpty(),
-                isLoading = searchState.isLoading,
-                pageActions = searchState.pageActions,
-                onPage = searchViewModel::loadSearchPage,
-                onItem = openItem,
-                modifier = contentModifier,
-                errorMessage = (searchState.content as? UiState.Error)?.message,
-            )
+        if (hasQuery || liveRow != null) {
+            CompositionLocalProvider(LocalCardTrailerAdmission provides { _, _ -> controls.acceptsResult() }) {
+                SearchResultRails(
+                    controls = controls,
+                    query = query,
+                    items = (searchState.content as? UiState.Success)?.data.orEmpty(),
+                    isLoading = searchState.isLoading,
+                    pageActions = searchState.pageActions,
+                    onPage = searchViewModel::loadSearchPage,
+                    liveRow = liveRow,
+                    onItem = openItem,
+                    modifier = contentModifier,
+                    errorMessage = (searchState.content as? UiState.Error)?.message,
+                )
+            }
         } else {
             // The plain Discover browse fills the space beneath the field.
             DiscoverScreen(

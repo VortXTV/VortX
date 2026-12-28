@@ -1,7 +1,6 @@
 package com.vortx.android.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -23,6 +22,7 @@ fun VortXTheme(
     oled: Boolean = false,
     materialYou: Boolean = false,
     useProfileTheme: Boolean = true,
+    useViewerLayout: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     isSystemInDarkTheme()
@@ -32,7 +32,6 @@ fun VortXTheme(
     val opaque = VortXGlass.opaque(rememberReduceTransparency(), effects.glass)
     val palette = local?.palette?.colors ?: vortxColors(accent, oled)
     val colors = palette.copy(control = VortXGlass.control(opaque, palette.surface1, palette.accent))
-    val typeScale = vortxTypeScale(colors)
 
     val materialColorScheme = darkColorScheme(
         primary = colors.accent,
@@ -66,15 +65,10 @@ fun VortXTheme(
         LocalGlassOpaque provides opaque,
         androidx.compose.material3.LocalTonalElevationEnabled provides false,
         LocalVortXColors provides colors,
-        LocalVortXTypeScale provides typeScale,
         com.vortx.android.ui.prefs.LocalVisualEffects provides effects,
         LocalReducedMotion provides (context.isAnimatorScaleZero() || !effects.motion),
     ) {
-        MaterialTheme(
-            colorScheme = materialColorScheme,
-            typography = materialTypography(colors),
-            content = content,
-        )
+        ViewerPresentation(enabled = useViewerLayout, scheme = materialColorScheme, content = content)
     }
 }
 

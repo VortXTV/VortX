@@ -93,10 +93,13 @@ internal class MpvMetadataLoadIdentity {
 
     fun retire() { generation = null; expected = null; expectClock(null); ended() }
 
+    // An event can be timed before any native read returns. Metadata still requires the live entry ID.
+    fun ownsLoadedEvent(generation: Long): Boolean = !uncertain && this.generation == generation &&
+        expected != null && started == expected && loaded == expected
+
     fun capture(generation: Long, playingEntryID: Long?): Read? {
         val id = expected ?: return null
-        if (uncertain || this.generation != generation || started != id || loaded != id ||
-            playingEntryID != id) return null
+        if (!ownsLoadedEvent(generation) || playingEntryID != id) return null
         return Read(generation, id)
     }
 

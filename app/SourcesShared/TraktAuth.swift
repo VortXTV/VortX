@@ -590,6 +590,32 @@ actor TraktAuth {
     /// True only when a complete token set and its session identity are stored.
     var isSignedIn: Bool { sessionID != nil }
 
+    /// Passive, actor-isolated status for Settings. Failure and a pending publication are
+    /// distinct from a confirmed missing credential. Trakt can refresh an aged access token, so its date alone cannot prove expiry.
+    var serviceHealthStatus: (present: Bool, expiresAt: Date?)? {
+        let capture = ownerCapture()
+        guard pendingCredentialBoundaries == 0 else { return nil }
+        let result = readCredentialTuple(ownerNamespace: capture.namespace)
+        guard CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+        switch result {
+        case .failure: return nil
+        case .none:
+            guard CredentialPublicationOutbox.permitsPassiveRead(
+                account: TraktTokenSlots.publication(capture.namespace), read: credentials.certifiedRead),
+                CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+            return (false, nil)
+        case .authority(let active):
+            guard active.values.count == 4, !active.values[0].isEmpty,
+                  !active.values[1].isEmpty, Int(active.values[2]) != nil,
+                  let session = active.values.last, !session.isEmpty,
+                  CredentialPublicationOutbox.permitsPassiveRead(
+                    account: TraktTokenSlots.publication(capture.namespace),
+                    sessionID: session, read: credentials.certifiedRead),
+                  CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
+            return (true, nil)
+        }
+    }
+
     /// Drop all stored Trakt credentials after any already-authorized provider write finishes.
     @discardableResult
     func signOut() async -> Bool {
@@ -651,11 +677,13 @@ actor TraktAuth {
     /// initiated it. Broker failures are not auth verdicts and must not prevent local disconnect. An owner or
     /// account replacement that wins during the network await remains untouched by both fences.
     @discardableResult
-    func revokeAndSignOut() async -> Bool {
+    func revokeAndSignOut(expected: TraktSessionID? = nil) async -> Bool {
         let capture = ownerCapture()
-        guard CredentialScopeRegistry.shared.isCurrent(capture) else { return false }
+        guard CredentialScopeRegistry.shared.isCurrent(capture),
+              expected == nil || currentSessionID(ownerNamespace: capture.namespace) == expected else { return false }
         guard let expectedSession = currentSessionID(ownerNamespace: capture.namespace),
               let token = currentToken(ownerNamespace: capture.namespace) else {
+            guard expected == nil else { return false }
             loginAttempts.invalidate()
             return await performCredentialBoundary {
                 guard CredentialScopeRegistry.shared.isCurrent(capture) else { return false }
@@ -1119,16 +1147,28 @@ actor TraktAuth {
         return token.accessToken
     }
 
+    /// Check the credential already present, without starting a refresh or returning the token to the UI.
+    func hasCurrentAccess(for session: TraktSessionID) async -> Bool {
+        (try? await validToken(for: session, allowRefresh: false)) != nil
+    }
+
     /// A live token proven to belong to `expectedSession` both before and after any refresh await.
     /// Read-only callers use this to ensure an old account task never adopts a newer account's token.
-    func validToken(for expectedSession: TraktSessionID) async throws -> String {
+    func validToken(for expectedSession: TraktSessionID, allowRefresh: Bool = true) async throws -> String {
         let capture = ownerCapture()
         guard CredentialScopeRegistry.shared.isCurrent(capture) else { throw TraktAuthError.sessionChanged }
         guard recoverMutationState(ownerCapture: capture),
               CredentialScopeRegistry.shared.isCurrent(capture) else { throw TraktAuthError.sessionChanged }
         guard pendingCredentialBoundaries == 0,
               currentSessionID(ownerNamespace: capture.namespace) == expectedSession else { throw TraktAuthError.sessionChanged }
-        let token = try await validToken(ownerCapture: capture)
+        let token: String
+        if allowRefresh {
+            token = try await validToken(ownerCapture: capture)
+        } else {
+            guard let existing = currentToken(ownerNamespace: capture.namespace),
+                  !existing.isExpired(leeway: 0) else { throw TraktAuthError.notSignedIn }
+            token = existing.accessToken
+        }
         guard pendingCredentialBoundaries == 0,
               CredentialScopeRegistry.shared.isCurrent(capture),
               currentSessionID(ownerNamespace: capture.namespace) == expectedSession else { throw TraktAuthError.sessionChanged }
@@ -1142,6 +1182,7 @@ actor TraktAuth {
     /// final validation to network-use race without relying on cancellation.
     func performSessionBoundWrite<Result: Sendable>(
         expectedSession: TraktSessionID,
+        allowRefresh: Bool = true,
         _ operation: @escaping @Sendable (String) async throws -> Result
     ) async throws -> Result {
         let capture = ownerCapture()
@@ -1150,7 +1191,14 @@ actor TraktAuth {
               CredentialScopeRegistry.shared.isCurrent(capture) else { throw TraktAuthError.sessionChanged }
         guard pendingCredentialBoundaries == 0,
               currentSessionID(ownerNamespace: capture.namespace) == expectedSession else { throw TraktAuthError.sessionChanged }
-        let token = try await validToken(ownerCapture: capture)
+        let token: String
+        if allowRefresh {
+            token = try await validToken(ownerCapture: capture)
+        } else {
+            guard let existing = currentToken(ownerNamespace: capture.namespace),
+                  !existing.isExpired(leeway: 0) else { throw TraktAuthError.notSignedIn }
+            token = existing.accessToken
+        }
         guard pendingCredentialBoundaries == 0,
               CredentialScopeRegistry.shared.isCurrent(capture),
               currentSessionID(ownerNamespace: capture.namespace) == expectedSession else { throw TraktAuthError.sessionChanged }

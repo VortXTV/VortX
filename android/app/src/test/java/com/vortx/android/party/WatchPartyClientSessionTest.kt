@@ -182,6 +182,54 @@ class WatchPartyClientSessionTest {
         assertNull(h.session.chat.value)
     }
 
+    @Test fun guestTimingIsBoundToTheExactPlayerAndRequestsAreOnlyChat() = runCase { h ->
+        h.localTitle = WatchPartyWire.LOBBY
+        val socket = h.connect(false, "a".repeat(24))
+        assertFalse(h.session.sendRequest(h.chat().ticket, "Pause please"))
+        h.enable(socket)
+        val ticket = h.chat().ticket
+        assertTrue(h.session.sendRequest(ticket, "Resume please"))
+        assertFalse(h.session.sendRequest(ticket, "Ready!"))
+        assertEquals("chat.send", socket.sent.last().getString("kind"))
+        val title = requireNotNull(WatchPartyWire.titleToken("tt1234567"))
+        val owner = h.auth.owner().copy(titleToken = title)
+        val raw = WatchPartyWire.Control("pause", title, 12_000L)
+        val positions = mutableListOf<Long?>()
+        val player = WatchPartyPlayer({ owner }, { null }, { control, permit, policy ->
+            assertTrue(policy.consume(permit, owner, testScheduler.currentTime + 100))
+            assertEquals(raw, control)
+            val local = h.session.localTiming.value
+            positions += control.adjustment(12_000, 100_000, local)?.seekToMs
+            h.session.timingApplied(permit.owner, local)
+            true
+        }, { _, _ -> false }, {})
+        fun deliver(seq: Long, control: WatchPartyWire.Control = raw) {
+            val box = WatchPartyWire.seal(control, SessionValues.key, SessionValues.generation, 1, seq)
+            socket.frame(SessionValues.event("sealed", seq, box)); h.pump()
+        }
+        h.session.attach(player)
+        assertNull(h.session.localTiming.value)
+        deliver(2)
+        val original = checkNotNull(h.session.localTiming.value)
+        h.session.adjustTiming(original.id, WatchPartyLocalTiming.Edit.AHEAD)
+        assertEquals(listOf<Long?>(null), positions)
+        deliver(3); deliver(4)
+        assertEquals(listOf(null, 12_250L, null), positions)
+        assertFalse(socket.sent.any { it.getString("kind") in listOf("publish", "reserve") })
+        h.session.detach(player)
+        assertNull(h.session.localTiming.value)
+        h.session.attach(player)
+        deliver(5)
+        h.session.adjustTiming(original.id, WatchPartyLocalTiming.Edit.BEHIND)
+        assertEquals(0L, h.session.localTiming.value?.offsetMs)
+        deliver(6, WatchPartyWire.browse)
+        assertNull(h.session.localTiming.value)
+        deliver(7)
+        h.session.ownerChanged()
+        assertNull(h.session.localTiming.value)
+        assertFalse(h.session.sendRequest(ticket, "Ready!"))
+    }
+
     @Test fun unboundEpisodeAndMovieCardsAdvanceSequenceButCannotRenderOrControlThePlayer() = runCase { h ->
         h.localTitle = WatchPartyWire.LOBBY
         val socket = h.connect(false, "a".repeat(24))
@@ -909,7 +957,7 @@ class WatchPartyClientSessionTest {
         val screen = source("player/PlayerScreen")
         // The idle prompt has its own pause blocker. Remote progress must not advance an unattended title.
         val remote = screen.substringAfter("val applyPartyControl by").substringBefore("val captureCurrentPartyLeaderControl by")
-        assertTrue(remote.contains("control.adjustment(current.positionMs, current.durationMs)"))
+        assertTrue(remote.contains("control.adjustment(current.positionMs, current.durationMs, timing)"))
         assertTrue(remote.contains("if (!stillWatchingPrompt) adjustment.seekToMs?.let(::seekLocalTo)"))
         // A valid control for a longer edition is consumed with no player action or room teardown.
         val noAction = remote.indexOf("?: return@withCurrentSubtitleOwner true")

@@ -17,6 +17,8 @@ struct PlayerTimePositionEvent {
 struct MPVTrack {
     let id: Int; let type: String; let title: String; let lang: String; let selected: Bool; let forced: Bool
     var unavailableReason: String? = nil
+    var isAddedSubtitle = false
+    var subtitleCodec: String? = nil
 }
 struct MPVChapter { let title: String; let start: Double }
 enum AudioOutputMode { case automatic }
@@ -61,6 +63,9 @@ struct VortXAetherTrack {
 enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, failed(String) }
 @MainActor final class VortXAetherPlayer {
     static var latest: VortXAetherPlayer!
+    static var builtFeatures: [String] { ["DolbyVisionStillReshaping"] }
+    var scrubEnabled = false
+    func scrubImage(at seconds: Double) async -> CGImage? { nil }
     init() throws { Self.latest = self }
     let view = NSView()
     var onState: ((VortXAetherState) -> Void)?
@@ -147,6 +152,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var mediaChapters: [[String: Any]] = []
     var videoFormat = "sdr", sourceVideoFormat = "sdr", audioDelivery = "pcm", videoRoute = "fake"
     var sourceDolbyVisionProfile: Int?
+    var playbackReadings: [String: Any] = [:]
     var videoDecoder: String?, audioDecoder: String?
     var isDolbyVisionPresented = false
 }

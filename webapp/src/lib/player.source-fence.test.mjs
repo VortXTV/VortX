@@ -25,7 +25,7 @@ const mocks = {
   "hls.js": hlsMock,
   "./dom": "export const el = () => globalThis.__playerSourceFence.host;",
   "./store": "export const cwPosition = () => 0; export const recordProgress = (...args) => globalThis.__playerSourceFence.recorded?.push(args); export const captureProgressAdmission = () => () => true;",
-  "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'always', subtitleLang: globalThis.__playerSourceFence.preferredSubtitleLanguage ?? '', ...globalThis.__playerSourceFence.languageOverrides });",
+  "./settings": "export const onBrowserPermissionsChange = () => () => {}; export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'always', subtitleLang: globalThis.__playerSourceFence.preferredSubtitleLanguage ?? '', ...globalThis.__playerSourceFence.languageOverrides });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
@@ -39,11 +39,14 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(cuePreview|watchTogether|captionTranslation|captionTranslationMenu|captionVoice|miniPlayer|titleSkip|titleSkipMenu|videoReplay|replayMenu|sceneCare|sceneMenu|postPlayView|upNextView|playbackShortcuts|posterOwner|offlinePlayer|offlineViewer|offlineStorage|offlineInventory)\.ts$/.test(context.parentURL ?? "")) {
+    return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  }
   // Pure helper modules the player imports unmocked (e.g. ./subtitleCues, ./subtitleFile, ./subtitleTiming, and the timing
   // contract they import) resolve to their .ts source, as do the real controls the timing surface tests mount, the
   // real settings those controls read (which take the automatic timing default from the contract), and the TV
   // remote layer with its own imports, including the router and the link parser it reads.
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|preparedEpisodeVideo|usenetReleaseMemory|playerControls|playerTiming|scrubFrames|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|watchHistoryDevice|skip|addon|seriesSubtitles|streamSubtitles)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|liveLocks|trackPreferences|subtitleLanguageFilter|preparedEpisodeVideo|usenetReleaseMemory|playerControls|playbackProblem|webPlaybackInfo|playbackMeters|playerBrowseView|playerBrowse|episodeNavigation|episodeShuffle|sourceSearch|streamRanking|archiveSource|desktop|filmOrder|series|vortxLink|playerTiming|scrubFrames|hostedPreview|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|viewerLocal|savedMoments|playbackSpeed|legacyCaptions|captionRenderer|profiles|store|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|hiddenRecommendations|homeChoices|skip|addon|detailCredits|castMatches|seriesSubtitles|streamSubtitles|seasonSubtitles|seasonSubtitleStore|seasonFilesView|captionReading|readingDictionary)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {
@@ -377,6 +380,7 @@ async function withTimingSurfaces(run, { beforeControls, subtitleMenu } = {}) {
   try {
     await player.play("https://media.test/timing-surfaces.mp4", "Timing surfaces");
     const video = state.controls.at(-1).video;
+    video.style = {};
     video.textTracks.push({ kind: "subtitles", language: "fr", label: "FR", mode: "showing" });
     const machine = reduceTiming(initialTiming(WEB_CONTEXT), { type: "mount", subtitleKey: "addon:fixture", kind: "addon", eligible: true, record: null }).state;
     const snapshot = { state: machine, status: statusText(machine), active: { key: "addon:fixture", cues: FIXTURE_CUES } };
@@ -456,6 +460,10 @@ test("Escape inside the line picker or the ear bar closes only that surface and 
     assert.equal(reached.global, 0, "Escape in the ear bar never reaches the global handler");
     assert.deepEqual(actions, [], "closing a tool changes no timing");
 
+    assert.equal(menu.hidden, false, "Back restores Subtitles");
+    assert.equal(dom.document.activeElement, row("R_TAP"));
+    press("Escape");
+    assert.equal(reached.global, 0);
     press("Escape", dom.document.body);
     assert.equal(reached.global, 1, "with nothing open, Escape still reaches the global handler");
     press("j", dom.document.body);
@@ -480,6 +488,29 @@ test("the TV remote's BACK closes the ear bar, the line picker, the menu and the
     };
     assert.equal(player.isPlayerOpen(), true);
 
+    const stage = surface.querySelector("#pl-stage");
+    for (const code of [461, 10009]) {
+      stage.dispatchEvent(keydown("Select"));
+      assert.ok(surface.querySelector(".pl-info")?.contains(dom.document.activeElement));
+      assert.equal(back(code).defaultPrevented, true);
+      assert.equal(surface.querySelector(".pl-info"), null);
+      assert.equal(dom.document.activeElement.id, "pl-stage", "OK on the picture returns to the picture");
+      assert.equal(player.isPlayerOpen(), true);
+    }
+
+    const settings = surface.querySelector("#pl-menu-settings");
+    const info = settings.querySelector('[data-action="player-info"]');
+    surface.querySelector("#pl-settings-btn").click();
+    info.click();
+    assert.equal(back(10009).defaultPrevented, true);
+    assert.equal(settings.hidden, false);
+    assert.equal(dom.document.activeElement, info);
+    dom.document.activeElement.dispatchEvent(keydown("Unidentified", { keyCode: 10009, repeat: true }));
+    assert.equal(settings.hidden, false);
+    assert.equal((await import("./tvnav.ts")).controllerNavigate("back"), true);
+    assert.equal(settings.hidden, true);
+    assert.equal(dom.document.activeElement.id, "pl-settings-btn");
+
     surface.querySelector("#pl-subs-btn").click();
     row("R_TAP").click();
     assert.equal(bar.hidden, false, "the ear bar is open");
@@ -487,7 +518,8 @@ test("the TV remote's BACK closes the ear bar, the line picker, the menu and the
     assert.equal(bar.hidden, true, "BACK closes the ear bar");
     assert.equal(player.isPlayerOpen(), true, "and leaves the player open");
 
-    surface.querySelector("#pl-subs-btn").click();
+    assert.equal(menu.hidden, false, "BACK restores Subtitles from the ear bar");
+    assert.equal(dom.document.activeElement, row("R_TAP"));
     row("R_LINE").click();
     assert.equal(menu.querySelector(".pl-menu-h").textContent, TIMING_COPY.T_LINE_TITLE);
     back(10009);
@@ -684,7 +716,7 @@ for (const [width, height, floor, narrower] of [[1920, 800, 1080, 1280], [3840, 
   }
 }
 
-for (const via of ["button", "key", "retry", "unknown language"]) {
+for (const via of ["button", "key", "retry", "unknown language", "drawer"]) {
   test("an HLS track change is checked immediately before " + via, async () => {
     state.gate.resolve();
     const first = "https://media.invalid/episode.m3u8", alternate = "https://media.invalid/another";
@@ -696,6 +728,7 @@ for (const via of ["button", "key", "retry", "unknown language"]) {
     try {
       await player.play(first, "Fixture", {
         fallbacks: [first, alternate], sourceFacts: facts, onNextEpisode: decide,
+        browse: { play: decide },
         continuity: {
           language: "en", minimumHeight: null, minimumFloor: null, measured: () => {}, current: () => true,
           automatic: () => !changed, audioChanged: () => { changed = true; },
@@ -710,6 +743,7 @@ for (const via of ["button", "key", "retry", "unknown language"]) {
       hls.audioTrack = 1;
       if (via === "key") pressKey("KeyN", { key: "n" });
       else if (via === "retry") hls.video.dispatchEvent(new Event("error"));
+      else if (via === "drawer") state.controls.at(-1).ctx.browse.play({ id: "fixture:1:5" });
       else state.controls.at(-1).ctx.onNextEpisode();
       assert.equal(starts, 0);
       assert.equal(choices, 1);
@@ -722,7 +756,7 @@ for (const via of ["button", "key", "retry", "unknown language"]) {
   });
 }
 
-for (const reason of ["final seconds", "unknown duration", "different length", "pending frame"]) {
+for (const reason of ["final seconds", "unknown duration", "different length", "pending frame", "drawer before frame"]) {
   test("a guarded retry holds for choice if it cannot resume: " + reason, async () => {
     const first = "https://media.invalid/first", alternate = "https://media.invalid/mirror";
     const facts = new Map([first, alternate].map(url => [url, { resolution: 1080, p2p: false }]));
@@ -733,6 +767,7 @@ for (const reason of ["final seconds", "unknown duration", "different length", "
       await player.play(first, "Fixture", {
         item: { id: "fixture", name: "Fixture", type: "movie" },
         fallbacks: [first, alternate], sourceFacts: facts, onNextEpisode: () => { advances++; },
+        browse: { play: () => { advances++; } },
         continuity: {
           minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true, measured: () => {},
           choose: () => { choices++; player.close(); },
@@ -745,6 +780,7 @@ for (const reason of ["final seconds", "unknown duration", "different length", "
       const retry = state.controls.at(-1);
       if (reason === "final seconds") assert.equal(retry.video, before, "avoid opening a mirror in the last five seconds");
       else if (reason === "pending frame") retry.ctx.onNextEpisode();
+      else if (reason === "drawer before frame") retry.ctx.browse.play({ id: "fixture:1:5" });
       else {
         retry.video.duration = reason === "unknown duration" ? NaN : 41;
         retry.video.dispatchEvent(new Event("loadedmetadata"));
@@ -1248,4 +1284,149 @@ test("a protected source cannot post progress after losing its usable key while 
   f.video().dispatchEvent(new Event("ended"));
   assert.deepEqual(state.recorded, []);
   assert.equal(f.audit.sessions[0].closedCount, 1);
+});
+
+test("only the selected direct file passes its scrub target into the player", async () => {
+  try {
+    const preview = { path: "/movie/tt1111111", current: () => true };
+    const options = {
+      item: { id: "tt1111111", type: "movie", name: "Film" },
+      momentSource: () => ({ identity: "sample", current: () => true, preview }),
+      receiverEligible: () => true,
+      continuity: { current: () => true, automatic: () => true, measured() {}, audioChanged() {}, choose() {},
+        minimumHeight: null, minimumFloor: null },
+    };
+    await player.play("https://media.test/preview.mp4", "Selected", options);
+    assert.equal(state.controls.at(-1).ctx.momentSource?.preview, preview);
+    await player.play("https://media.test/preview.mp4", "Station", { ...options, live: true });
+    assert.equal(state.controls.at(-1).ctx.momentSource?.preview, undefined);
+  } finally { player.close(); }
+});
+
+test("regional picks use trusted labels, numeric regions and script, while C can switch a different variant", async () => {
+  state.languageOverrides = { audioLang: "pt-BR", subtitleLang: "zh-Hant" };
+  try {
+    await player.play("https://media.invalid/regions.mp4", "Regions");
+    const { video, ctx } = state.controls.at(-1);
+    video.audioTracks = [
+      { enabled: true, language: "pt-PT", label: "Brazilian Portuguese" },
+      { enabled: false, language: "por", label: "Portuguese" },
+      { enabled: false, language: "por", label: "Portuguese (Brazil)" },
+      { enabled: false, language: "pob", label: "Commentary" },
+    ];
+    const caption = (language, label) => ({ kind: "subtitles", language, label, mode: "disabled" });
+    const simple = caption("zh-Hans", "ZH"), traditional = caption("chi-Hant-TW", "ZH");
+    video.textTracks.push(simple, traditional);
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.deepEqual(video.audioTracks.map(t => t.enabled), [false, false, true, false]);
+    assert.match(ctx.audioMenu().tracks[2].label, /pt-br/i);
+    assert.deepEqual(video.textTracks.map(t => t.mode), ["disabled", "showing"]);
+    ctx.onSelectSubtitle(simple);
+    assert.equal(pressC(), true);
+    assert.equal(traditional.mode, "showing");
+    assert.equal(pressC(), true);
+    assert.equal(traditional.mode, "disabled");
+    const stale = ctx.audioMenu().tracks[0];
+    video.audioTracks = [{ language: "en", label: "Main", enabled: true }];
+    stale.choose();
+    assert.equal(video.audioTracks[0].enabled, true);
+    state.languageOverrides = { audioLang: "es-419", subtitleLang: "pt-BR" };
+    await player.play("https://media.invalid/new.mp4", "Replacement");
+    const next = state.controls.at(-1).video;
+    next.audioTracks = [{ language: "es", enabled: true }, { language: "spa_419", enabled: false }];
+    next.textTracks.push(caption("pt-PT", ""), caption("por", ""), caption("pob", ""));
+    next.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(next.audioTracks[1].enabled, true);
+    assert.equal(next.textTracks[2].mode, "showing");
+  } finally { player.close(); delete state.languageOverrides; }
+});
+
+test("Original follows only an explicit main original or the current title's language and leaves unknown defaults alone", async () => {
+  state.languageOverrides = { audioLang: "" };
+  try {
+    for (const [titleTracks, marked, expected] of [
+      [{ original: "fr-CA" }, "", 2], [undefined, "Original", 1], [undefined, "", 0],
+    ]) {
+      await player.play("https://media.invalid/original.mp4", "Original", { titleTracks });
+      const { video, ctx } = state.controls.at(-1);
+      video.audioTracks = [
+        { enabled: true, language: "", label: "" },
+        { enabled: false, language: "ja", label: marked },
+        { enabled: false, language: "fr-CA", label: "French" },
+        { enabled: false, language: "fra-CA", label: "Original commentary" },
+      ];
+      video.dispatchEvent(new Event("loadedmetadata"));
+      assert.equal(video.audioTracks.findIndex(t => t.enabled), expected);
+      assert.equal(ctx.audioMenu().tracks.length, 4);
+      ctx.audioMenu().tracks[3].choose();
+      video.dispatchEvent(new Event("loadedmetadata"));
+      assert.equal(video.audioTracks[3].enabled, true);
+    }
+  } finally { player.close(); delete state.languageOverrides; }
+});
+
+test("a TV without selectable audio or a browser refusing a switch explains its fallback", async () => {
+  state.languageOverrides = { audioLang: "pt-BR" };
+  const root = document.documentElement;
+  try {
+    document.documentElement = { classList: { contains: key => key === "tv" } };
+    await player.play("https://media.invalid/tv.mp4", "TV");
+    const { video, ctx } = state.controls.at(-1);
+    assert.match(ctx.audioMenu().reason, /TV.*source/i);
+    video.audioTracks = [{ language: "en", enabled: true },
+      { language: "pt-BR", get enabled() { return false; }, set enabled(_v) {} }];
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.match(ctx.audioMenu().reason, /cannot switch|could not switch/i);
+    assert.equal(video.audioTracks[0].enabled, true);
+    video.audioTracks = [{ language: "pt-BR", enabled: true }];
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.match(ctx.audioMenu().reason, /preferred/i);
+  } finally { player.close(); delete state.languageOverrides; document.documentElement = root; }
+});
+
+test("thumbnail ranges cannot overlap pending, provider or mounted protected scenes, even after cue edits", async () => {
+  await player.play("https://media.test/film.mp4", "Fixture", {
+    item: { id: "tt1234567", type: "movie" }, skipTimingPending: true,
+  });
+  const { video, ctx } = state.controls.at(-1);
+  try {
+    assert.equal(ctx.canPreviewRange(3, 4), false);
+    player.setSkipSegments(player.currentPlayToken(), { candidates: [], stories: [{ start: 93, end: 98 }] });
+    assert.equal(ctx.canPreviewRange(3, 4), true);
+    assert.equal(ctx.canPreviewRange(91, 94), false);
+    const cue = { text: "Mid-credits scene", startTime: 80, endTime: 82 };
+    video.textTracks.push({ kind: "chapters", mode: "hidden", cues: [cue] });
+    assert.equal(ctx.canPreviewRange(79, 81), false);
+    cue.startTime = 75;
+    assert.equal(ctx.canPreviewRange(74, 77), false);
+    cue.endTime = 72;
+    assert.equal(ctx.canPreviewRange(76, 79), false);
+    assert.equal(ctx.scene.maySkip(76, 79), false);
+    cue.endTime = 82;
+    assert.equal(ctx.canPreviewRange(3, 4), true);
+    assert.equal(ctx.scene.maySkip(3, 4), true);
+    player.setSkipSegments(player.currentPlayToken(), { candidates: [], stories: [], incompleteStory: true });
+    assert.equal(ctx.canPreviewRange(3, 4), false);
+  } finally { player.close(); }
+  assert.equal(ctx.canPreviewRange(3, 4), false);
+});
+
+test("picture controls follow the admitted direct video, retire on a switch and exclude live channels", async () => {
+  const url = "https://media.test/clear.mp4";
+  const item = { id: "tt1234568", type: "movie" };
+  let admitted = true;
+  try {
+    await player.play(url, "Fixture", { item, momentSource: () => ({ identity: "check", current: () => admitted }) });
+    const { ctx, video } = state.controls.at(-1);
+    assert.ok(ctx.canAdjustPicture?.());
+    admitted = false;
+    assert.equal(ctx.canAdjustPicture(), false);
+    admitted = true;
+    video.src = "https://media.test/other.mp4";
+    assert.equal(ctx.canAdjustPicture(), false);
+    video.src = url;
+    await player.play(url, "Broadcast", { item, live: true });
+    assert.equal(ctx.canAdjustPicture(), false);
+    assert.equal(state.controls.at(-1).ctx.canAdjustPicture, undefined);
+  } finally { player.close(); }
 });

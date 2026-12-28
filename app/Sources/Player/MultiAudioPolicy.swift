@@ -363,20 +363,19 @@ enum MultiAudioPolicy {
             return !rejected.contains { title.contains($0) }
         }
 
-        var seen = Set<String>()
-        let canonicalPreferences = preferredLanguages.compactMap { raw -> String? in
-            let language = canonicalLanguage(raw)
-            guard !language.isEmpty, seen.insert(language).inserted else { return nil }
-            return language
-        }
-        let tiers = preferredLanguages.isEmpty ? ["en"] : canonicalPreferences
-        for language in tiers {
-            let candidates = eligible.filter {
-                canonicalLanguage($0.language) == language
+        for tier in preferredLanguages.isEmpty ? ["en"] : preferredLanguages {
+            if tier == "original" {
+                return eligible.filter { TrackLanguage.isOriginal($0.title) }.min(by: initialTrackRanksBefore)
             }
-            if let selected = candidates.min(by: initialTrackRanksBefore) {
-                return selected
+            guard let preferred = TrackLanguage(tier) else { continue }
+            let candidates = eligible.compactMap { track -> (track: AudioTrack, rank: Int)? in
+                guard let rank = TrackLanguage.resolve(track.language, title: track.title)?.rank(for: preferred)
+                else { return nil }
+                return (track, rank)
             }
+            if let selected = candidates.min(by: { lhs, rhs in
+                lhs.rank == rhs.rank ? initialTrackRanksBefore(lhs.track, rhs.track) : lhs.rank < rhs.rank
+            }) { return selected.track }
         }
         return nil
     }

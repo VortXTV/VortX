@@ -18,7 +18,7 @@ class BingeHandoffWiringContractTest {
     @Test fun `a natural end arms the summary before the host offers the next episode`() {
         val ended = screen.substringAfter("var queueCompletionAttempted by remember(playbackSessionKey)")
             .substringBefore("// Periodic progress writeback while playing")
-        assertTrue(ended.contains("BingeHandoffTrace.recorder.armAtEof()\n        currentOnEnded()"))
+        assertTrue(ended.contains("BingeHandoffTrace.recorder.armAtEof()\n            currentOnEnded()"))
     }
 
     @Test fun `an accepted episode replacement binds the summary to the next file`() {

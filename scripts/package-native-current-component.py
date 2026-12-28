@@ -25,7 +25,7 @@ import zipfile
 CHUNK, MIB = 1024 * 1024, 1024 * 1024
 GIT = Path("/usr/bin/git")  # Do not execute a producer-controlled/PATH-selected command.
 PROFILE = "original-http-sparse-native-reference-reader-v2-dependencies-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-candidate"
-PROFILE_MANIFEST_SHA256 = "bae7a7c1c4affcc0a8ab6a4f38987a6b1236b2c190eb8e747d82991bb61e9800"
+PROFILE_MANIFEST_SHA256 = "7e21f6d780b71845e2332a4d21dfbc2ac60cfeddc37aeb9828fe751eda0fe5c8"
 NATIVE_UPGRADES_PROFILE = "native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8"
 SHADERC_WRAPPER_VERSION = "2026.1.0"
 SHADERC_REMOTE_URL = "https://github.com/mpvkit/libshaderc-build/releases/download/2026.1.0/Libshaderc_combined.xcframework.zip"
@@ -117,7 +117,8 @@ scripts/verify-mpvkit-dvfel-apple-tls.sh scripts/verify-mpvkit-dvfel-artifacts.s
 scripts/native-media-hosted/android/buildscripts/include/download-libunibreak.sh
 scripts/native-media-hosted/android/buildscripts/scripts/ffmpeg.sh
 """.split())
-RECIPE_PATHS = RECIPE_PATHS | {"scripts/native-media-hosted/dovi-source-policy.json"}
+RECIPE_PATHS = RECIPE_PATHS | {"scripts/native-media-hosted/dovi-source-policy.json",
+                               "scripts/native-media-hosted/cargo-c-host-operator.py"}
 INPUT_MANIFEST = "scripts/native-media-hosted/inputs.sha256"
 WORKFLOW = ".github/workflows/native-media-candidates.yml"
 OUTPUTS = {"apple": {"apple-candidate.tar.gz", "apple-original-library-zips.tar", "apple-artifact-gate.txt",
@@ -4018,8 +4019,8 @@ def subtitle_builds_receipt(body, zip_bodies, subtitle_archive_sources):
     return value
 
 
-DOVI_POLICY_SHA = 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7de90'
-DOVI_BOOTSTRAP_OPERATOR_SHA = 'fc88799a93fb674a535fc51895b27d9b67c14fda57a05261ce6dcd35218f1906'
+DOVI_POLICY_SHA = '65be733179a2e8eacb6cb489df1d4bfdfe4f91a427a76c33c51ccfe38844dc81'
+DOVI_BOOTSTRAP_OPERATOR_SHA = '22c606910d40df673a6966c9f70a042b4129fc11cc2a09b6b5c879560ae2fd3c'
 # These functions are embedded independently in the producer and consumer.
 # Neither maintained reader imports or executes the native producer helper.
 DOVI_PROFILE = 'native-upgrades-openssl411-crypto-subtitles-bluray150-freetype2150-libdovi340-mpv042-ffmpeg91-v8'
@@ -4270,12 +4271,20 @@ def dv_inputs(rows, budget, work):
             host_build.get('globallyInstalled') is False and host_build.get('operatorSHA256')==DOVI_BOOTSTRAP_OPERATOR_SHA==dv_hash(bodies['hostToolOperator']) and
             host_build.get('vendorIndexSHA256')==dv_hash(bodies['vendorIndex']), 'built host tool provenance')
     bootstrap,bootstrap_admission=(dv_json(bodies[key]) for key in ('bootstrapInputs','bootstrapAdmission'))
+    dv_need(bootstrap.get('policySHA256')==DOVI_POLICY_SHA and
+            pins.get('hostToolBuildSHA256')==dv_hash(bodies['hostToolBuild']),'host bootstrap policy and reviewed build')
+    for key in ('operatorSHA256','sourceCrateSHA256','packageLockSHA256','compilerSHA256','vendorIndexSHA256',
+                'vendorCaptureSHA256','sourceDirectory','command','executionCommand','environment',
+                'executionTimeoutSeconds','sandboxProfileSHA256'):
+        dv_need(key in bootstrap and key in host_build and dv_equal(bootstrap[key],host_build[key]),
+                'host bootstrap/build conservation')
     dv_need(host_build.get('bootstrapInputsSHA256')==dv_hash(bodies['bootstrapInputs']) and
             host_build.get('bootstrapAdmissionSHA256')==dv_hash(bodies['bootstrapAdmission']) and
             bootstrap_admission.get('scope')=='cargo-c-host-bootstrap-only' and bootstrap_admission.get('sourceInputsAccepted') is True and
             bootstrap_admission.get('inputsSHA256')==dv_hash(bodies['bootstrapInputs']),'actual compiler bootstrap receipt binding')
-    for key in ('toolchainRoot','toolchainNodes','vendorNodes','appleTools','hostNativeTools','sdks','sandboxExec'):
-        dv_need(dv_equal(bootstrap[key],pins[key]),'host bootstrap/final provider conservation')
+    for key in ('schema','profile','sourceCommit','cargoCCommit','toolchainRoot','toolchainNodes','cargoCRoot',
+                'vendorRoot','vendorNodes','appleTools','hostNativeTools','sdks','sandboxExec'):
+        dv_need(key in bootstrap and key in pins and dv_equal(bootstrap[key],pins[key]),'host bootstrap/final provider conservation')
     source=work/'dist/dovi-inputs/host-source/cargo-c-0.10.26+cargo-0.100.0';target=work/'dist/dovi-inputs/host-target'
     expected_command=[str(roots['toolchainRoot']/'bin/cargo'),'build','--frozen','--offline','--release','--features=vendored-openssl','--bin=cargo-cinstall','-j1',
       '--manifest-path='+str(source/'Cargo.toml'),'--target-dir='+str(target),'-vv']
@@ -4574,7 +4583,7 @@ def dv_fat(body, expected):
     return result
 
 
-DOVI_INSTALLED_HELPERS = {'Sources/BuildScripts/dovi-source-build.py': '42c0cea1b6ff2dfd64a26d3b5078654910dbca4d10ec786c8f14a85179ce1984', 'Sources/BuildScripts/dovi-source-map.json': '7662a50dee5cf02f35f5da56bed11808fa0e6a7f04c46ddbff05bab8557a30d3', 'Sources/BuildScripts/dovi-source-policy.json': 'f46c891c881f05c904acaf8b36e3127935905c23e9f66706fede0548c5a7de90'}
+DOVI_INSTALLED_HELPERS = {'Sources/BuildScripts/dovi-source-build.py': '8ff510d8b0af581098af561b3a5fc924af508c885e88ddce12f759d298839ba0', 'Sources/BuildScripts/dovi-source-map.json': '7662a50dee5cf02f35f5da56bed11808fa0e6a7f04c46ddbff05bab8557a30d3', 'Sources/BuildScripts/dovi-source-policy.json': '65be733179a2e8eacb6cb489df1d4bfdfe4f91a427a76c33c51ccfe38844dc81'}
 PLACEBO_INSTALLED_HELPERS = {'Sources/BuildScripts/placebo-source-build.py': 'ed2b5b2c2fd45b6c03b6cf0ea5fc707b080f05bdb6f40dd270594ae2acdca617'}
 
 def dovi_builds_receipt(body, zip_bodies, vendor_tar, native_archive, native_group, package_text):

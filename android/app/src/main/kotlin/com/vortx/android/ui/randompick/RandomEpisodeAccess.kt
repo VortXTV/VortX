@@ -18,7 +18,7 @@ internal data class RandomEpisodeAccess(
             sourceProfileId: String,
             routeAdmitted: Boolean,
         ): RandomEpisodeAccess? {
-            if (profile == null || needsPicker || !routeAdmitted || effectiveMetaId.isBlank()) return null
+            if (profile == null || profile.isKids || needsPicker || !routeAdmitted || effectiveMetaId.isBlank()) return null
             if (owner.profileId != profile.id || sourceProfileId != profile.id) return null
             return RandomEpisodeAccess(owner, profile, effectiveMetaId)
         }

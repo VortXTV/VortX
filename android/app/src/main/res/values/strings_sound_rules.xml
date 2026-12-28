@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sound_settings_title">Night sound and volume</string>
+    <string name="sound_settings_search">night sound, volume limit, schedule, passthrough, receiver, decode</string>
+    <string name="sound_night_schedule">Schedule Night sound</string>
+    <string name="sound_night_detail">Local time on this device. Night works with mono or stereo PCM on built-in speakers or HDMI.</string>
+    <string name="sound_start">Start · %1$s</string>
+    <string name="sound_end">End · %1$s</string>
+    <string name="sound_equal_times">Choose different times to activate the schedule.</string>
+    <string name="sound_lower">Decrease %1$s</string>
+    <string name="sound_raise">Increase %1$s</string>
+    <string name="sound_ceiling">Player volume limit · %1$d%%</string>
+    <string name="sound_ceiling_detail">For this viewer on this device. A lower limit turns off volume boost. Device volume and receiver loudness stay independent.</string>
+    <string name="sound_decode_detail">Choose which formats VortX Player should decode instead of sending them to a receiver. Applies when passthrough is requested.</string>
+    <string name="sound_decode">Decode %1$s</string>
+    <string name="sound_night_hours">Night · %1$s – %2$s</string>
+    <string name="sound_manual">Manual sound for this title. Resume schedule</string>
+    <string name="sound_auto">A manual preset overrides the schedule for this title.</string>
+    <string name="sound_player_encoded">The player sends encoded audio. Receiver decoding and loudness are unverified.</string>
+    <string name="sound_player_pcm">The player outputs decoded PCM. Receiver processing is unknown.</string>
+    <string name="sound_player_unknown">Waiting for a verified output format.</string>
+    <string name="sound_player_reset">Presets reset on pause or output changes unless a schedule is enabled.</string>
+    <string name="sound_filters_missing">Dialogue and Night are unavailable on VortX Player.</string>
+    <string name="sound_needs_pcm">Presets need mono or stereo PCM on built-in speakers or HDMI.</string>
+</resources>

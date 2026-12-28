@@ -53,6 +53,12 @@ import SwiftUI
     }
 }
 
+@MainActor enum LiveStationPrivacy {
+    static var settingsLocked = false
+    static func isLive(_ addon: CoreDescriptor) -> Bool { addon.transportUrl.contains("iptv.") }
+    static func isLive(_ manifest: [String: Any], address: String) -> Bool { address.contains("iptv.") }
+}
+
 struct CoreDescriptor {
     let transportUrl: String
     let name = "Same title"
@@ -733,6 +739,36 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             store.playlists = [item]
             return await IPTVPlaylistAdmission.remove(item, target: core.captureNativeAddonEditTarget()!, core: core, store: store)
         }
+        LiveStationPrivacy.settingsLocked = true
+        core.addonsForManagement = [disabled, installed[0]]
+        facade.acknowledge(main, account: "local_only", addons: "own", rows: core.addonsForManagement)
+        let blockedOrder = capture()
+        guard let lockedIndex = blockedOrder.rows.firstIndex(where: { $0.addon.transportUrl == playlist.transportUrl }),
+              !blockedOrder.canMove, blockedOrder.editTarget(at: lockedIndex, core: core, profiles: profiles,
+              revision: revision, signedIn: true) == nil else {
+            print("FAIL a locked source can be moved or edited from the generic add-on list")
+            exit(1)
+        }
+        let withheld = await removePlaylist()
+        guard !withheld, store.playlists == [playlist], IPTVConverterClient.revoked.isEmpty,
+              IPTVPlaylistAdmission.captureRegistration(core: core, store: store) == nil else {
+            print("FAIL a protected playlist admitted removal or registration without approval")
+            exit(1)
+        }
+        LiveStationPrivacy.settingsLocked = false
+        print("PASS playlist protection fences registration and removal at submission")
+        facade.onRemoval = {
+            LiveStationPrivacy.settingsLocked = true
+            return didRemove()
+        }
+        let changedDuringRemoval = await removePlaylist()
+        guard !changedDuringRemoval, store.playlists == [playlist], IPTVConverterClient.revoked.isEmpty,
+              store.removalPhase(playlist, owner: facade.session.scope.authenticatedData) == .uninstalled else {
+            print("FAIL changing protection during removal still revoked the playlist")
+            exit(1)
+        }
+        LiveStationPrivacy.settingsLocked = false
+        print("PASS a protection change after native removal preserves the exact pending receipt for Main")
         let wrong = IPTVPlaylist(id: "feed_2", name: "Channels", kind: .m3u, transportUrl: playlist.transportUrl, createdAt: Date())
         facade.onRemoval = didRemove
         let malformed = await removePlaylist(wrong)

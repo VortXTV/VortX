@@ -1,5 +1,9 @@
 package com.vortx.android.ui.tv
 
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import com.vortx.android.ui.components.LiveBackupButton
+import com.vortx.android.iptv.LiveBackupMenu
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -45,6 +49,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.ui.details.DetailReadingControl
+import com.vortx.android.ui.details.DetailSection
+import com.vortx.android.ui.details.detailMoney
+import com.vortx.android.ui.details.rememberDetailPage
+import com.vortx.android.ui.components.EpisodeNavigation
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.Episode
 import com.vortx.android.model.DownloadRecord
@@ -54,10 +63,14 @@ import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.ui.components.PrivatePlaybackAction
+import com.vortx.android.ui.components.leadingScrim
+import com.vortx.android.ui.components.rememberPrivateDetailPlayback
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerLaunchChoice
 import com.vortx.android.player.PlayerLaunchPolicy
+import com.vortx.android.preshow.rememberMovieWatch
 import com.vortx.android.catalog.CollectionClient
 import com.vortx.android.catalog.DiscoverRegion
 import com.vortx.android.catalog.FinancialsClient
@@ -65,16 +78,22 @@ import com.vortx.android.catalog.SimilarClient
 import com.vortx.android.catalog.WatchProvider
 import com.vortx.android.catalog.WatchProvidersClient
 import com.vortx.android.library.WatchlistStore
-import com.vortx.android.person.CastMember
 import com.vortx.android.person.PersonSeed
 import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.ratings.MdbListRatings
 import com.vortx.android.ratings.RatingPresentation
 import com.vortx.android.ratings.RatingsFormat
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.components.admits
+import com.vortx.android.ui.components.beginEpisodeBrowse
+import com.vortx.android.ui.components.rememberEpisodePrefixAction
+import com.vortx.android.ui.components.rememberEpisodeVisit
+import com.vortx.android.ui.components.FilmOrderRail
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
+import com.vortx.android.ui.randompick.rememberPrivateEpisodePick
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.AutoWatchWhenReady
 import com.vortx.android.ui.screens.launchDetailShare
@@ -82,6 +101,7 @@ import com.vortx.android.ui.screens.resolvedDetailPlayback
 import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_TV_LIMIT
 import com.vortx.android.ui.components.SeriesSubtitleDetailControl
 import com.vortx.android.ui.components.TitleLanguageChipRow
+import com.vortx.android.ui.components.TraktCommentActions
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
 import com.vortx.android.ui.components.rememberTorrentLabels
@@ -98,6 +118,7 @@ import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.vortxMenuChoice
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.viewerCanvas
 import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.DetailNavigationFence
@@ -194,6 +215,9 @@ fun TvDetailScreen(
     /** A VortX link opened this page: Watch takes focus once it is ready, unless the viewer has moved. */
     focusWatchWhenReady: Boolean = false,
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
+    preshowRoute: () -> MetaItem? = { null },
+    liveBackups: LiveBackupMenu? = null,
+    onOpenCastMatch: ((MetaItem, () -> Boolean) -> Unit)? = null,
 ) {
     DisposableEffect(viewModel, autoWatch, partyRoom) {
         viewModel.browsingMovie = !autoWatch
@@ -204,6 +228,7 @@ fun TvDetailScreen(
         }
     }
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
+    val liveUnavailable = liveBackups != null && viewModel.metaUnavailable.collectAsStateWithLifecycle().value
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
     val watchlisted by viewModel.watchlisted.collectAsStateWithLifecycle()
@@ -217,7 +242,7 @@ fun TvDetailScreen(
     var downloadLaunch by remember(viewModel) { mutableStateOf<Job?>(null) }
     DisposableEffect(viewModel) { onDispose { downloadLaunch?.cancel() } }
     val downloadDetail = (metaState as? UiState.Success)?.data
-    val downloadTitleIds = setOfNotNull(viewModel.routeId, downloadDetail?.id)
+    val downloadTitleIds = if (viewModel.titleActionsAllowed) setOfNotNull(viewModel.routeId, downloadDetail?.id) else emptySet()
     val downloadAvailability = rememberCompletedTitleDownloads(downloadTitleIds, viewModel.routeType, downloadDetail != null)
     val downloads = downloadAvailability.records
     val unlistedDownloads = remember(downloadAvailability, downloadDetail, onPlayDownloaded != null) {
@@ -252,7 +277,7 @@ fun TvDetailScreen(
     }
     val beginManualPlayback: (() -> Unit) -> Unit = { action ->
         if (onAutoWatchCancelled()) {
-            partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
+            if (viewModel.titleActionsAllowed) partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
             beginPlayback(action)
         }
     }
@@ -262,7 +287,7 @@ fun TvDetailScreen(
     val beginPlaybackWithEngine: (PlayerEngineRouter.Override, () -> Unit) -> Unit = { engine, action ->
         downloadLaunch?.cancel()
         if (onAutoWatchCancelled()) {
-            partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
+            if (viewModel.titleActionsAllowed) partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
             pendingLaunchEnginePreference = engine
             action()
         }
@@ -306,8 +331,7 @@ fun TvDetailScreen(
         }
     }
 
-    val colors = VortXTheme.colors
-    Box(modifier = modifier.fillMaxSize().background(colors.canvas)) {
+    Box(modifier = modifier.fillMaxSize().viewerCanvas(tv = true)) {
         if (onPlayDownloaded != null && downloads.isNotEmpty() && downloadDetail == null &&
             !viewModel.choosingDownloadSource && downloadAvailability.allowsMetadataFallback) {
             val localFocus = remember { FocusRequester() }
@@ -326,18 +350,25 @@ fun TvDetailScreen(
             )
             LaunchedEffect(localFocus) { runCatching { localFocus.requestFocus() } }
         } else when (val meta = metaState) {
-            is UiState.Loading -> TvDetailLoading(title)
+            is UiState.Loading -> if (liveUnavailable) {
+                TvError(androidx.compose.ui.res.stringResource(com.vortx.android.R.string.live_channel_unavailable),
+                    onRetry = viewModel::retryMeta)
+            } else TvDetailLoading(title)
             // Retry must retain this detail route. Sending the remote Back here used to discard the title
             // instead of retrying its failed metadata request.
             is UiState.Error -> TvError(meta.message, onRetry = viewModel::retryMeta)
             is UiState.Success -> TvDetailContent(
+                liveBackups = liveBackups,
                 partyRoom = partyRoom,
                 viewModel = viewModel,
                 detail = meta.data,
+                preshowRoute = preshowRoute,
+                onPrivatePlay = { onPlay(it, meta.data, launchEnginePreference) },
                 torBoxStatuses = torBoxStatuses,
                 streamsState = streamsState,
                 playback = playback,
                 playbackPending = autoWatch || playback is Playback.Ready,
+                openingDownload = downloadLaunch?.isActive == true,
                 watchlisted = watchlisted,
                 launchPlayerChoices = launchPlayerChoices,
                 launchEnginePreference = launchEnginePreference,
@@ -346,6 +377,7 @@ fun TvDetailScreen(
                 beginUnqueuedPlayback = beginUnqueuedPlayback,
                 beginPlaybackWithEngine = beginPlaybackWithEngine,
                 onOpenTitle = onOpenTitle,
+                onOpenCastMatch = onOpenCastMatch,
                 onManualAction = onAutoWatchCancelled,
                 onQueueInteraction = beginDetailInteraction,
                 downloads = if (onPlayDownloaded != null) downloads else emptyList(),
@@ -358,18 +390,27 @@ fun TvDetailScreen(
                 focusWatchWhenReady = focusWatchWhenReady,
             )
         }
+        if (liveBackups != null && (metaState is UiState.Error || liveUnavailable)) {
+            LiveBackupButton(liveBackups, tv = true, canSwitch = { viewModel.isRouteAdmissionCurrent() },
+                exit = { viewModel.abandonPlaybackRoute() },
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = TvDimens.edge))
+        }
     }
 }
 
 @Composable
 private fun TvDetailContent(
+    liveBackups: LiveBackupMenu?,
     partyRoom: com.vortx.android.party.WatchPartyRoom?,
     viewModel: DetailViewModel,
     detail: MetaDetail,
+    preshowRoute: () -> MetaItem?,
+    onPrivatePlay: (Playable) -> Unit,
     torBoxStatuses: Map<String, TorBoxUsenetWaitBoard.Status>,
     streamsState: UiState<List<com.vortx.android.model.StreamGroup>>,
     playback: Playback,
     playbackPending: Boolean,
+    openingDownload: Boolean,
     watchlisted: Boolean,
     launchPlayerChoices: List<PlayerLaunchChoice>,
     launchEnginePreference: PlayerEngineRouter.Override,
@@ -378,6 +419,7 @@ private fun TvDetailContent(
     beginUnqueuedPlayback: (() -> Unit) -> Unit,
     beginPlaybackWithEngine: (PlayerEngineRouter.Override, () -> Unit) -> Unit,
     onOpenTitle: (MetaItem) -> Unit,
+    onOpenCastMatch: ((MetaItem, () -> Boolean) -> Unit)?,
     onManualAction: () -> Boolean,
     onQueueInteraction: () -> Boolean,
     downloads: List<DownloadRecord>,
@@ -398,9 +440,14 @@ private fun TvDetailContent(
         if (action == TorBoxWaitAction.STOP_WAITING) viewModel.stopTorBoxWait(key) else viewModel.dismissTorBoxWait(key)
     }
     val playFocus = remember { FocusRequester() }
+    val advisoryViewer = com.vortx.android.advisories.rememberAdvisoryViewer()
+    val page = rememberDetailPage(viewModel, detail, advisoryViewer, tv = true)
+    val options = page.options
+    val watch = rememberMovieWatch(viewModel, detail.takeIf { viewModel.titleActionsAllowed }, preshowRoute, advisoryViewer, partyRoom,
+        launchEnginePreference, beginPlayback, playFocus, tv = true)
     val secondaryFocus = remember { FocusRequester() }
     val sourcesFocus = remember { FocusRequester() }
-    val seriesAction = if (detail.type == MediaType.SERIES && !detail.hasEpisodeChoices && detail.videos.isNotEmpty()) {
+    val seriesAction = if (viewModel.titleActionsAllowed && detail.type == MediaType.SERIES && !detail.hasEpisodeChoices && detail.videos.isNotEmpty()) {
         TvSeriesWatchAction(viewModel, detail, onManualAction)
     } else null
     val initialFocus = remember(detail.id) { TvDetailInitialFocus(preferWatch = focusWatchWhenReady) }
@@ -417,11 +464,20 @@ private fun TvDetailContent(
     // episode below retargets the hero Watch/Resume + the source list, exactly as the phone screen does.
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
     val selectedEpisodeId by viewModel.selectedEpisodeId.collectAsStateWithLifecycle()
+    val privatePlay = rememberPrivateDetailPlayback(
+        viewModel, detail, selectedEpisodeId, downloads, partyRoom, onQueueInteraction, onPrivatePlay,
+    )
+    var sourceSort by remember(viewModel, selectedEpisodeId) { mutableStateOf("addon") }
     val pickerState = rememberSourcePicker(viewModel, detail, selectedEpisodeId, streamsState)
     val randomEpisodePick by viewModel.randomEpisodePickState.collectAsStateWithLifecycle()
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
-    var focusRestoreEpisodeId by remember(detail.id) { mutableStateOf<String?>(null) }
-    var focusRestoreRevision by remember(detail.id) { mutableStateOf(0) }
+    val episodeViewer = ProfileStore.sharedOrNull()?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
+    val privateEpisode = rememberPrivateEpisodePick(
+        viewModel, episodeViewer, detail, selectedEpisodeId, onQueueInteraction, privatePlay,
+    )
+    val episodeFilters = com.vortx.android.ui.episodes.rememberEpisodeChoiceSnapshot(viewModel, detail, partyRoom)
+    var focusRestoreEpisodeId by remember(viewModel, episodeViewer, detail.id) { mutableStateOf<String?>(null) }
+    var focusRestoreRevision by remember(viewModel, episodeViewer, detail.id) { mutableStateOf(0) }
     LaunchedEffect(episodeBrowseAnchor) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
         if (viewModel.episodeBrowseAnchor.value?.revision != anchor.revision) return@LaunchedEffect
@@ -445,8 +501,8 @@ private fun TvDetailContent(
     // Relation cards can fire several TMDB->IMDb requests before the first edge response returns.  Cancel
     // the superseded request and fence its result so a late prequel/sequel response cannot open the wrong
     // nested title.  Unsupported live/custom types are returned unchanged by the shared resolver.
-    val relatedLookupFence = remember(detail.id, detail.type) { DetailNavigationFence() }
-    var relatedLookupJob by remember(detail.id, detail.type) { mutableStateOf<Job?>(null) }
+    val relatedLookupFence = remember(viewModel, detail.id, detail.type) { DetailNavigationFence() }
+    var relatedLookupJob by remember(viewModel, detail.id, detail.type) { mutableStateOf<Job?>(null) }
     // Cancellation is cooperative, while the edge client may be inside a blocking socket call. The
     // invalidation fence closes that race when this title leaves the composition or changes identity.
     DisposableEffect(relatedLookupFence) {
@@ -467,10 +523,9 @@ private fun TvDetailContent(
     // effective pin, and the transient offline-download notice. The couch source list re-ranks / re-badges off
     // these exactly as the phone SourcesSection does; there is no second copy of any of it.
     val pinUi by viewModel.pinUi.collectAsStateWithLifecycle()
-    val sourceSort by viewModel.sourceSort.collectAsStateWithLifecycle()
     val sourceAudioLanguageHint by viewModel.sourceAudioLanguageHint.collectAsStateWithLifecycle()
     val cacheDisplayRevision by com.vortx.android.debrid.DebridKeys.credentialRevision.collectAsStateWithLifecycle()
-    val playedTracks = rememberPlayedTracks(viewModel, streamsState)
+    val playedTracks = if (viewModel.titleActionsAllowed) rememberPlayedTracks(viewModel, streamsState) else null
     val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision, playedTracks)
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
     com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
@@ -489,12 +544,18 @@ private fun TvDetailContent(
     // View-local Person overlay + TMDB cast enrichment, mirroring the phone [DetailScreen] (held in the view,
     // not the shared ViewModel -- the credits fetch is view-local on iOS/tvOS too). Credits come from VortX's
     // keyless, signed catalog edge, keyed off the meta's imdb id and reset per title.
-    var personTarget by remember(detail.id) { mutableStateOf<PersonSeed?>(null) }
-    var castMembers by remember(detail.id, detail.type) { mutableStateOf<List<CastMember>>(emptyList()) }
-    LaunchedEffect(detail.id, detail.type) {
-        castMembers = emptyList()
-        if (detail.id.startsWith("tt")) {
-            castMembers = TMDBPersonClient.credits(detail.id, detail.type)
+    var personTarget by remember(viewModel, detail.id, episodeViewer) { mutableStateOf<PersonSeed?>(null) }
+    val catalogId = detail.id.takeIf { viewModel.titleActionsAllowed }
+    val castMount = remember(viewModel) { com.vortx.android.player.PlaybackOwnerEpoch.capture() }
+    var credits by remember(viewModel, detail.id, detail.type) { mutableStateOf<com.vortx.android.person.CastCredits?>(null) }
+    var fallbackOverview by remember(viewModel, detail.id, detail.type) { mutableStateOf<String?>(null) }
+    val synopsis = options.synopsis(detail.description?.takeIf(String::isNotBlank) ?: fallbackOverview)
+    val castMembers = credits?.members.orEmpty()
+    val castMatches = if (viewModel.titleActionsAllowed && options.showCredits())
+        com.vortx.android.ui.components.rememberCastMatches(viewModel, detail, credits, castMount) else null
+    LaunchedEffect(viewModel, catalogId, detail.type) {
+        if (catalogId != null && catalogId.startsWith("tt")) {
+            credits = TMDBPersonClient.credits(catalogId, detail.type) { fallbackOverview = it }
         }
     }
 
@@ -503,19 +564,25 @@ private fun TvDetailContent(
     // as the cast credits are): the VortX cross-provider ratings token strip ([VortXRatingsClient]), the
     // Where-to-Watch providers ([WatchProvidersClient]), and the More-Like-This rail ([SimilarClient]).
     // Fail-soft -- a non-`tt` id / live type / down edge leaves each null/empty and its rail is simply omitted.
-    var vortxRatings by remember(detail.id, detail.type) { mutableStateOf<MdbListRatings?>(null) }
+    var vortxRatings by remember(viewModel, catalogId, detail.type) { mutableStateOf<MdbListRatings?>(null) }
     val heroRatings = RatingPresentation.merged(vortxRatings, fallbackIMDb = detail.imdbRating)
-    var similarItems by remember(detail.id) { mutableStateOf<List<MetaItem>>(emptyList()) }
-    var watchProviders by remember(detail.id) { mutableStateOf<List<WatchProvider>>(emptyList()) }
-    LaunchedEffect(detail.id, detail.type) {
+    var similarItems by remember(viewModel, detail.id, detail.type) { mutableStateOf<List<MetaItem>>(emptyList()) }
+    val recommendations = if (viewModel.titleActionsAllowed)
+        com.vortx.android.ui.components.rememberDetailRecommendations(viewModel) else null
+    val visibleSimilar = remember(recommendations, similarItems) {
+        recommendations?.snapshot?.related(similarItems).orEmpty()
+    }
+    com.vortx.android.ui.components.RecommendationUndo(recommendations)
+    var watchProviders by remember(viewModel, catalogId) { mutableStateOf<List<WatchProvider>>(emptyList()) }
+    LaunchedEffect(viewModel, catalogId, detail.type) {
         vortxRatings = null
         similarItems = emptyList()
         watchProviders = emptyList()
-        if (detail.id.startsWith("tt")) {
-            vortxRatings = VortXRatingsClient.ratings(detail.id, detail.type.id)
-            similarItems = SimilarClient.similar(detail.id, detail.type)
+        if (catalogId != null && catalogId.startsWith("tt")) {
+            vortxRatings = VortXRatingsClient.ratings(catalogId, detail.type.id)
+            similarItems = SimilarClient.similar(catalogId, detail.type)
             watchProviders =
-                WatchProvidersClient.availability(detail.id, detail.type, DiscoverRegion.effective(context))
+                WatchProvidersClient.availability(catalogId, detail.type, DiscoverRegion.effective(context))
                     ?.providers.orEmpty()
         }
     }
@@ -527,27 +594,53 @@ private fun TvDetailContent(
     // `DetailView.swift`'s `loadFinancials` + `loadCollection`.
     val discoverPrefs = remember(context) { HomeDiscoverPreferences(context) }
     val showFinancials = discoverPrefs.showFinancials
-    var financials by remember(detail.id) { mutableStateOf<FinancialsClient.Financials?>(null) }
-    var movieCollection by remember(detail.id) { mutableStateOf<CollectionClient.MovieCollection?>(null) }
-    LaunchedEffect(detail.id, detail.type, showFinancials) {
+    var financials by remember(viewModel, catalogId) { mutableStateOf<FinancialsClient.Financials?>(null) }
+    var movieCollection by remember(viewModel, detail.id) { mutableStateOf<CollectionClient.MovieCollection?>(null) }
+    com.vortx.android.player.BindPostPlayCatalog(viewModel, detail, recommendations, movieCollection, visibleSimilar)
+    LaunchedEffect(viewModel, catalogId, detail.type, showFinancials) {
         financials = null
         movieCollection = null
-        if (detail.id.startsWith("tt") && detail.type == MediaType.MOVIE) {
-            if (showFinancials) financials = FinancialsClient.financials(detail.id, isSeries = false)
-            movieCollection = CollectionClient.collection(detail.id, isSeries = false)
+        if (catalogId != null && catalogId.startsWith("tt") && detail.type == MediaType.MOVIE) {
+            if (showFinancials) financials = FinancialsClient.financials(catalogId, isSeries = false)
+            movieCollection = CollectionClient.collection(catalogId, isSeries = false)
         }
     }
     // Title language chips ("Also available in"), Apple TV's row: worked out before the person overlay can take
     // the page so opening a cast member does not throw the row away.
-    val titleLanguageChips = rememberTitleLanguageChips(
+    val titleLanguageChips = if (viewModel.titleActionsAllowed) rememberTitleLanguageChips(
         playedTracks = playedTracks,
         titleId = detail.id,
         isSeries = detail.type == MediaType.SERIES,
         groups = (streamsState as? UiState.Success)?.data,
         limit = TITLE_LANGUAGE_CHIPS_TV_LIMIT,
-    )
+    ) else emptyList()
 
     val scrollState = rememberScrollState()
+    val money = detailMoney(detail, financials, showFinancials)
+    val spoilerSafe = discoverPrefs.spoilerSafe
+    val profileId = ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value?.id
+    var revealed by key(episodeViewer) {
+        remember(viewModel, profileId, detail.id, spoilerSafe) { mutableStateOf(emptySet<String>()) }
+    }
+    val firstSeason = remember(detail.videos) { detail.videos.minOfOrNull { it.season } ?: 0 }
+    val visit = rememberEpisodeVisit(viewModel, detail.id, selectedSeason ?: firstSeason)
+    fun visitCurrent() = visit.admits(viewModel, detail.id, viewModel.selectedSeason.value ?: firstSeason) &&
+        (viewModel.meta.value as? UiState.Success)?.data === detail && viewModel.isRouteAdmissionCurrent()
+    val episodeChoices = episodeFilters?.choices
+    val appearanceNavigation = remember(visit, detail.videos, detail.watchedVideoIds, spoilerSafe, revealed) {
+        EpisodeNavigation(detail.videos, selectedSeason ?: firstSeason, spoilerSafe, detail.watchedVideoIds, revealed)
+    }
+    fun jumpToEpisode(target: Episode) {
+        if (visitCurrent() && viewModel.beginEpisodeBrowse(onQueueInteraction)) {
+            episodeChoices?.revealFor(target)
+            if (target.season != selectedSeason) viewModel.selectSeason(target.season)
+            focusRestoreEpisodeId = target.id
+            focusRestoreRevision++
+        }
+    }
+    fun showPerson(person: PersonSeed) {
+        if (page.current() && options.showCredits() && onQueueInteraction()) personTarget = person
+    }
 
     // A tapped cast tile takes over the whole detail body with the Person page, mirroring the phone overlay.
     val openPerson = personTarget
@@ -570,8 +663,8 @@ private fun TvDetailContent(
             // The cinematic hero band fills the first screen; episodes + cast scroll up from beneath it.
             Box(modifier = Modifier.fillMaxWidth().height(bandHeight)) {
         TvBackdrop(
-            url = detail.background,
-            fallbackUrls = listOf(detail.poster),
+            url = options.artwork(detail) ?: detail.background,
+            fallbackUrls = listOf(detail.background, detail.poster),
             seed = detail.id,
             modifier = Modifier.fillMaxSize(),
         )
@@ -580,7 +673,7 @@ private fun TvDetailContent(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Brush.horizontalGradient(0f to colors.canvas, 0.85f to colors.canvas.copy(alpha = 0.35f))),
+                .background(leadingScrim(colors.canvas, 0.85f, colors.canvas.copy(alpha = 0.35f))),
         )
         Box(
             modifier = Modifier
@@ -596,12 +689,14 @@ private fun TvDetailContent(
             Column(modifier = Modifier.weight(0.52f)) {
                 Text(text = detail.type.label.uppercase(), style = VortXTheme.type.eyebrow)
                 Text(
-                    text = detail.name,
+                    text = detail.name.displayLabel(),
                     style = VortXTheme.type.hero,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = VortXTheme.spacing.xs),
+                    modifier = Modifier.padding(top = VortXTheme.spacing.xs).semantics { heading() },
                 )
+                if (viewModel.titleActionsAllowed) com.vortx.android.ui.components.MoviePlayDetail(detail, viewModel,
+                    Modifier.padding(top = VortXTheme.spacing.sm))
                 val metaLine = listOfNotNull(
                     detail.releaseInfo,
                     heroRatings?.imdb?.let { "★ ${RatingsFormat.imdb(it)}" },
@@ -610,14 +705,14 @@ private fun TvDetailContent(
                 ).joinToString("   ·   ")
                 if (metaLine.isNotBlank()) {
                     Text(
-                        text = metaLine,
+                        text = metaLine.displayLabel(),
                         style = VortXTheme.type.label.copy(color = colors.textSecondary),
                         modifier = Modifier.padding(top = VortXTheme.spacing.sm),
                     )
                 }
-                detail.description?.takeIf { it.isNotBlank() }?.let {
+                synopsis?.let {
                     Text(
-                        text = it,
+                        text = it.displayLabel(multiline = true),
                         style = VortXTheme.type.body.copy(color = colors.textSecondary),
                         maxLines = 4,
                         overflow = TextOverflow.Ellipsis,
@@ -640,7 +735,7 @@ private fun TvDetailContent(
                             else -> "Watch"
                         },
                         enabled = hasSources && !resolving,
-                        onClick = { beginPlayback { viewModel.playBest() } },
+                        onClick = watch,
                         focusRequester = playFocus,
                     )
                     heroDownload(
@@ -709,7 +804,11 @@ private fun TvDetailContent(
                     )
                 }
 
-                com.vortx.android.party.WatchPartyDetailActions(
+                if (!viewModel.titleActionsAllowed) Text(
+                    androidx.compose.ui.res.stringResource(com.vortx.android.R.string.live_vod_playback_note),
+                    style = VortXTheme.type.label,
+                )
+                if (viewModel.titleActionsAllowed) com.vortx.android.party.WatchPartyDetailActions(
                     partyRoom, viewModel, detail, selectedEpisodeId, beginUnqueuedPlayback,
                     choose = { if (onManualAction()) runCatching { sourcesFocus.requestFocus() } },
                     showEntry = false,
@@ -717,6 +816,9 @@ private fun TvDetailContent(
                 viewModel.bestSource()?.let(torrentLabel)?.let { route ->
                     Text(route, style = VortXTheme.type.label)
                 }
+                val trackerSelection = selectedEpisodeId
+                val trackerCurrent = { !playbackPending && !openingDownload &&
+                    viewModel.canReadTraktComments(detail, trackerSelection) }
                 // Keep the primary Watch CTA in its own fixed row. Secondary actions can outgrow the
                 // standard 52% TV pane, so they live in a focus-aware LazyRow that D-pad scrolls instead
                 // of clipping the trailing Save/Watchlist actions off-screen.
@@ -726,24 +828,51 @@ private fun TvDetailContent(
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 ) {
-                    if (partyRoom != null) item(key = "watch-party") { TvWatchPartyAction(partyRoom) }
-                    item {
-                        TraktManualCheckInAction(
-                            detail = detail,
-                            primaryEpisode = viewModel.primaryEpisode()?.first,
-                            resolving = playback is Playback.Resolving,
-                            tv = true,
+                    if (detail.type == MediaType.MOVIE || detail.type == MediaType.SERIES) item(key = "private-play") {
+                        PrivatePlaybackAction(tv = true, enabled = !resolving && !playbackPending, onClick = privatePlay)
+                    }
+                    item(key = "content-advisories") {
+                        com.vortx.android.advisories.AdvisoryControl(
+                            viewModel, detail, selectedEpisodeId, tv = true, manual = onQueueInteraction, viewer = advisoryViewer,
                         )
                     }
-                    item {
-                        TraktRatingAction(detail = detail, resolving = playback is Playback.Resolving, tv = true)
+                    if (viewModel.titleActionsAllowed && partyRoom != null) item(key = "watch-party") { TvWatchPartyAction(partyRoom) }
+                    if (viewModel.titleActionsAllowed) item {
+                        TraktManualCheckInAction(
+                            detail = detail,
+                            primaryEpisode = if (trackerSelection == null) viewModel.primaryEpisode()?.first
+                                else detail.videos.singleOrNull { it.id == trackerSelection },
+                            resolving = playback is Playback.Resolving, tv = true, routeCurrent = trackerCurrent,
+                        )
                     }
-                    item {
-                        TvFilterChip(
-                            label = if (detail.libraryItem?.savedToLibrary == true) "Saved" else "Save",
-                            selected = detail.libraryItem?.savedToLibrary == true,
-                            onClick = viewModel::toggleLibrary,
-                            modifier = saveModifier,
+                    if (viewModel.titleActionsAllowed) item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                            TraktRatingAction(detail = detail, resolving = playback is Playback.Resolving, tv = true,
+                                selected = trackerSelection, routeCurrent = trackerCurrent)
+                        }
+                    }
+                    if (!playbackPending && !openingDownload && !resolving) item(key = "trip-review") {
+                        com.vortx.android.ui.library.TripDetailButton(
+                            viewModel, detail, movieCollection, episodeFilters, partyRoom, tv = true,
+                            manual = onQueueInteraction, openRelated = openRelated,
+                            showSources = {
+                                initialFocus.viewerActed()
+                                scope.launch {
+                                    scrollState.scrollTo(0)
+                                    initialFocus.record(runCatching { sourcesFocus.requestFocus() }.getOrDefault(false))
+                                }
+                            },
+                        )
+                    }
+                    if (!playbackPending && !openingDownload && !resolving) item(key = "trakt-comments") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                            TraktCommentActions(viewModel, detail, selectedEpisodeId, tv = true)
+                        }
+                    }
+                    if (viewModel.titleActionsAllowed) item {
+                        com.vortx.android.ui.components.TrackerLibraryAction(
+                            detail, detail.libraryItem?.savedToLibrary == true, tv = true,
+                            onToggle = viewModel::toggleLibrary, current = trackerCurrent, modifier = saveModifier,
                         )
                     }
                     if (seriesAction != null) item {
@@ -757,7 +886,7 @@ private fun TvDetailContent(
                             onSelect = onSelectLaunchEngine,
                         )
                     }
-                    if (onShowQueue != null) {
+                    if (viewModel.titleActionsAllowed && onShowQueue != null) {
                         if (!detail.hasEpisodeChoices && (detail.type == MediaType.MOVIE || detail.type == MediaType.SERIES)) {
                             item {
                                 TvFilterChip(
@@ -792,7 +921,7 @@ private fun TvDetailContent(
                             )
                         }
                     }
-                    if (WatchlistStore.isSafeId(detail.id)) {
+                    if (viewModel.titleActionsAllowed && WatchlistStore.isSafeId(detail.id)) {
                         item {
                             TvFilterChip(
                                 label = if (watchlisted) "In Watchlist" else "Watchlist",
@@ -803,7 +932,7 @@ private fun TvDetailContent(
                     }
                     // DET-10: share the title's IMDb page (or its name when there is no imdb id) via the
                     // platform share sheet; fail-soft when no activity can handle the intent.
-                    item {
+                    if (viewModel.titleActionsAllowed) item {
                         TvFilterChip(
                             label = "Share",
                             selected = false,
@@ -845,6 +974,11 @@ private fun TvDetailContent(
                         modifier = Modifier.focusRequester(sourcesFocus),
                     )
                 }
+                if (liveBackups != null && !playbackPending && playback !is Playback.Resolving) {
+                    LiveBackupButton(liveBackups, tv = true, canSwitch = { viewModel.isRouteAdmissionCurrent() &&
+                        viewModel.playback.value !is Playback.Resolving && viewModel.playback.value !is Playback.Ready },
+                        exit = { viewModel.abandonPlaybackRoute() })
+                }
                 ServerLookupNotices(viewModel, tv = true, onManualAction = onManualAction)
                 TvSourceList(
                     streamsState = pickerState,
@@ -852,6 +986,8 @@ private fun TvDetailContent(
                     torrentLabel = torrentLabel,
                     libraryModel = viewModel,
                     onLibraryCheck = onManualAction,
+                    playedTracks = playedTracks,
+                    onShortlistPlay = { pick -> beginPlayback { viewModel.playShortlisted(pick) } },
                     releases = releaseMemory,
                     quickFilterScope = viewModel to selectedEpisodeId,
                     animeAccess = viewModel.animeReleaseAccess(streamsState, selectedEpisodeId),
@@ -862,7 +998,7 @@ private fun TvDetailContent(
                     failure = (playback as? Playback.Failed)?.message,
                     downloadNotice = downloadNotice,
                     sort = sourceSort,
-                    onSortChange = viewModel::setSourceSort,
+                    onSortChange = { sourceSort = it },
                     audioLanguageHint = sourceAudioLanguageHint,
                     onAudioLanguageHintChange = { language -> if (onManualAction()) viewModel.setSourceAudioLanguageHint(language) },
                     pin = pinUi,
@@ -871,7 +1007,7 @@ private fun TvDetailContent(
                     onPlayWithEngine = { source, engine ->
                         beginPlaybackWithEngine(engine) { viewModel.play(source) }
                     },
-                    onDownload = viewModel::download,
+                    onDownload = viewModel::download.takeIf { viewModel.titleActionsAllowed },
                     onPin = viewModel::pinSource,
                     onUnpin = viewModel::unpinSource,
                     torBoxWaits = torBoxWaits,
@@ -890,186 +1026,244 @@ private fun TvDetailContent(
                 )
             }
 
-            // DET financials (MOVIES ONLY, gated on "Show budget & box office"): budget + box office + profit
-            // as one compact fact line under the ratings, additive to the hero meta line. Mirrors the phone
-            // `DetailFactLine`.
-            financials?.let { FinancialsClient.financialsText(it) }?.let { text ->
+            money?.let { text ->
                 TvFinancialsLine(
                     text = text,
                     modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.xs),
                 )
             }
 
-            // Title language chips ("Also available in"), with the other title facts beneath the hero band. Display
-            // only: the row adds no D-pad stop, and TalkBack reads it as one line.
-            TitleLanguageChipRow(
-                chips = titleLanguageChips,
-                tv = true,
-                modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
-            )
-
-            // A series gains a focusable season picker + episode rail beneath the hero. Choosing an episode
-            // selects it (loading its sources up top) and scrolls back to the hero where Watch/Resume now
-            // targets it; the per-episode + per-season watched toggles route through the ViewModel's
-            // profile-aware history writes.
-            if (detail.type == MediaType.SERIES) {
-                RandomEpisodePickControls(
-                    state = randomEpisodePick,
-                    onPick = { if (onQueueInteraction()) viewModel.pickRandomEpisode() },
-                    onOpen = {
-                        if (onQueueInteraction()) {
-                            viewModel.openRandomEpisode { episode ->
-                                focusRestoreEpisodeId = episode.id
-                                focusRestoreRevision++
-                                scope.launch { scrollState.animateScrollTo(0) }
+            for (section in options.sections) key(section) {
+                when (section) {
+                    DetailSection.STORY -> {
+                        Column(Modifier.padding(horizontal = TvDimens.edge)) {
+                            DetailReadingControl(page, detail, true, synopsis, heroRatings, money, castMembers,
+                                appearanceNavigation, visibleEpisodes = {
+                                    if (episodeFilters?.shuffleReady == true && episodeFilters.current())
+                                        episodeChoices?.visible(detail.videos) ?: detail.videos else emptyList()
+                                }, manual = onQueueInteraction, onPerson = ::showPerson, onJump = ::jumpToEpisode)
+                        }
+                        // Title language chips ("Also available in"), with the other title facts beneath the hero band. Display
+                        // only: the row adds no D-pad stop, and TalkBack reads it as one line.
+                        TitleLanguageChipRow(
+                            chips = titleLanguageChips,
+                            tv = true,
+                            modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
+                        )
+                    }
+                    DetailSection.EPISODES -> {
+                        // A series gains a focusable season picker + episode rail beneath the hero. Choosing an episode
+                        // selects it (loading its sources up top) and scrolls back to the hero where Watch/Resume now
+                        // targets it; the per-episode + per-season watched toggles route through the ViewModel's
+                        // profile-aware history writes.
+                        if (detail.type == MediaType.SERIES && !detail.hasEpisodeChoices &&
+                            !viewModel.choosingDownloadSource && detail.videos.isNotEmpty() && episodeFilters != null) {
+                            val rendered = randomEpisodePick
+                            RandomEpisodePickControls(
+                                state = rendered, season = selectedSeason ?: detail.videos.minOf { it.season },
+                                visible = { !discoverPrefs.spoilerSafe || it.id in detail.watchedVideoIds },
+                                current = { episodeFilters.current() && viewModel.randomEpisodePickState.value === rendered && viewModel.isRouteAdmissionCurrent() &&
+                                    (viewModel.meta.value as? UiState.Success)?.data === detail &&
+                                    ProfileStore.sharedOrNull()?.preparedPlaybackAccess === episodeViewer },
+                                onConfigure = { if (onQueueInteraction()) viewModel.configureRandomEpisode(it) },
+                                onPick = { if (onQueueInteraction()) viewModel.pickRandomEpisode(detail, episodeFilters) },
+                                onOpen = {
+                                    if (onQueueInteraction()) {
+                                        viewModel.openRandomEpisode { episode ->
+                                            focusRestoreEpisodeId = episode.id
+                                            focusRestoreRevision++
+                                            scope.launch { scrollState.animateScrollTo(0) }
+                                        }
+                                    }
+                                },
+                                onPlay = { beginUnqueuedPlayback { viewModel.playRandomEpisode() } },
+                                onPrivatePlay = privateEpisode.takeUnless { playbackPending || openingDownload },
+                                pickEnabled = episodeFilters.shuffleReady,
+                                playEnabled = playback !is Playback.Resolving,
+                                tv = true,
+                                modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
+                            )
+                        }
+                        if (unlistedDownloads.isNotEmpty()) {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = TvDimens.edge),
+                                horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                            ) {
+                                items(unlistedDownloads, key = { it.id }) { record ->
+                                    TvPlayButton(
+                                        label = "Play Downloaded · ${record.displayTitle}",
+                                        enabled = true,
+                                        onClick = { playDownloaded(record) },
+                                    )
+                                }
                             }
                         }
-                    },
-                    onPlay = { beginUnqueuedPlayback { viewModel.playRandomEpisode() } },
-                    playEnabled = playback !is Playback.Resolving,
-                    tv = true,
-                    modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
-                )
-            }
-            if (unlistedDownloads.isNotEmpty()) {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = TvDimens.edge),
-                    horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
-                ) {
-                    items(unlistedDownloads, key = { it.id }) { record ->
-                        TvPlayButton(
-                            label = "Play Downloaded · ${record.displayTitle}",
-                            enabled = true,
-                            onClick = { playDownloaded(record) },
-                        )
-                    }
-                }
-            }
-            val supplemental = detail.supplementalEpisodes
-            if (supplemental.isNotEmpty()) {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = TvDimens.edge),
-                    horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
-                ) {
-                    items(supplemental, key = { it.id }) { episode ->
-                        TvFilterChip(
-                            label = "S${episode.season} · E${episode.episode} · Find sources",
-                            selected = selectedEpisodeId == episode.id,
-                            onClick = {
-                                if (onQueueInteraction() && viewModel.selectSupplementalEpisode(detail, episode))
-                                    runCatching { sourcesFocus.requestFocus() }
-                            },
-                        )
-                    }
-                }
-            }
-            if (detail.type == MediaType.SERIES && detail.videos.isNotEmpty()) {
-                val spoilerSafe = discoverPrefs.spoilerSafe
-                val profileId = ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value?.id
-                var revealed by remember(viewModel, profileId, detail.id, spoilerSafe) {
-                    mutableStateOf(emptySet<String>())
-                }
-                SeriesSubtitleDetailControl(
-                    viewModel, detail, tv = true, manual = onQueueInteraction,
-                    modifier = Modifier.padding(horizontal = TvDimens.edge),
-                )
-                TvSeasonEpisodeSection(
-                    detail = detail,
-                    spoilerSafe = spoilerSafe,
-                    revealedEpisodeIds = revealed,
-                    onRevealEpisode = { episodeId ->
-                        val previous = viewModel.episodeBrowseAnchor.value?.revision
-                        if (onQueueInteraction()) {
-                            // Cancelling queued playback can ask to refocus the old episode.
-                            // Consume just that request and keep the viewer on this card.
-                            viewModel.episodeBrowseAnchor.value?.takeIf {
-                                !it.showSources && it.revision != previous
-                            }?.let { viewModel.consumeEpisodeBrowseAnchor(it.revision) }
-                            focusRestoreEpisodeId = episodeId
-                            revealed = revealed + episodeId
+                        val supplemental = detail.supplementalEpisodes
+                        if (supplemental.isNotEmpty()) {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = TvDimens.edge),
+                                horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                            ) {
+                                items(supplemental, key = { it.id }) { episode ->
+                                    TvFilterChip(
+                                        label = "S${episode.season} · E${episode.episode} · Find sources",
+                                        selected = selectedEpisodeId == episode.id,
+                                        onClick = {
+                                            if (onQueueInteraction() && viewModel.selectSupplementalEpisode(detail, episode))
+                                                runCatching { sourcesFocus.requestFocus() }
+                                        },
+                                    )
+                                }
+                            }
                         }
-                    },
-                    selectedSeason = selectedSeason,
-                    selectedEpisodeId = selectedEpisodeId,
-                    focusRestoreEpisodeId = focusRestoreEpisodeId,
-                    focusRestoreRevision = focusRestoreRevision,
-                    onSelectSeason = { season -> if (onQueueInteraction()) viewModel.selectSeason(season) },
-                    onSelectEpisode = { episodeId ->
-                        if (onQueueInteraction()) {
-                            focusRestoreEpisodeId = episodeId
-                            focusRestoreRevision++
-                            viewModel.selectEpisode(episodeId)
-                            scope.launch { scrollState.animateScrollTo(0) }
+                        if (detail.type == MediaType.SERIES && detail.videos.isNotEmpty()) {
+                            if (viewModel.titleActionsAllowed) SeriesSubtitleDetailControl(
+                                viewModel, detail, tv = true, manual = onQueueInteraction,
+                                modifier = Modifier.padding(horizontal = TvDimens.edge),
+                            )
+                            val markThrough = if (viewModel.titleActionsAllowed && !playbackPending && !openingDownload) {
+                                rememberEpisodePrefixAction(viewModel, detail, visit, episodeViewer, tv = true, ::visitCurrent)
+                            } else null
+                            val numbering = com.vortx.android.ui.episodes.rememberEpisodeOrderAccess(
+                                viewModel, detail, advisoryViewer, partyRoom,
+                                viewModel.titleActionsAllowed && !playbackPending && !openingDownload,
+                            )
+                            TvSeasonEpisodeSection(
+                                catalogId = catalogId,
+                                numbering = numbering,
+                                episodeChoices = episodeChoices,
+                                onEditEpisodes = onQueueInteraction,
+                                detail = detail,
+                                visit = visit,
+                                visitCurrent = ::visitCurrent,
+                                onJumpEpisode = ::jumpToEpisode,
+                                readingPage = page,
+                                castMembers = castMembers,
+                                onPerson = ::showPerson,
+                                spoilerSafe = spoilerSafe,
+                                revealedEpisodeIds = revealed,
+                                onRevealEpisode = { episodeId ->
+                                    if (!visitCurrent()) return@TvSeasonEpisodeSection
+                                    val previous = viewModel.episodeBrowseAnchor.value?.revision
+                                    if (onQueueInteraction()) {
+                                        // Cancelling queued playback can ask to refocus the old episode.
+                                        // Consume just that request and keep the viewer on this card.
+                                        viewModel.episodeBrowseAnchor.value?.takeIf {
+                                            !it.showSources && it.revision != previous
+                                        }?.let { viewModel.consumeEpisodeBrowseAnchor(it.revision) }
+                                        focusRestoreEpisodeId = episodeId
+                                        revealed = revealed + episodeId
+                                    }
+                                },
+                                selectedSeason = selectedSeason,
+                                selectedEpisodeId = selectedEpisodeId,
+                                focusRestoreEpisodeId = focusRestoreEpisodeId,
+                                focusRestoreRevision = focusRestoreRevision,
+                                onSelectSeason = { season -> if (onQueueInteraction()) viewModel.selectSeason(season) },
+                                onSelectEpisode = { episodeId ->
+                                    if (visitCurrent() && onQueueInteraction()) {
+                                        focusRestoreEpisodeId = episodeId
+                                        focusRestoreRevision++
+                                        viewModel.selectEpisode(episodeId)
+                                        scope.launch { scrollState.animateScrollTo(0) }
+                                    }
+                                },
+                                onToggleWatched = viewModel::setVideoWatched.takeIf { viewModel.titleActionsAllowed },
+                                onMarkThrough = markThrough,
+                                onMarkSeasonWatched = viewModel::setSeasonWatched.takeIf { viewModel.titleActionsAllowed },
+                                downloads = downloads,
+                                playDownloaded = playDownloaded,
+                            )
                         }
-                    },
-                    onToggleWatched = viewModel::setVideoWatched,
-                    onMarkSeasonWatched = viewModel::setSeasonWatched,
-                    downloads = downloads,
-                    playDownloaded = playDownloaded,
-                )
-            }
-
-            TvCastCreditsSection(
-                detail = detail,
-                castMembers = castMembers,
-                onPersonTap = { if (onQueueInteraction()) personTarget = it },
-            )
-
-            // Where to Watch: legal region providers (TMDB, keyless edge). Gated off live content (no
-            // providers) and an empty result, so it never leaves a blank band.
-            if (watchProviders.isNotEmpty() && !tvIsLiveType(detail.type)) {
-                TvWhereToWatchRail(
-                    providers = watchProviders,
-                    modifier = Modifier.padding(top = TvDimens.rowGap),
-                )
-            }
-
-            com.vortx.android.model.MediaRelation.visible(
-                if (tvIsLiveType(detail.type)) emptyList() else detail.relations,
-                setOf(detail.id, viewModel.routeId),
-            )
-                .groupBy { it.kind }.forEach { (kind, relations) ->
-                    TvSimilarRail(
-                        type = detail.type,
-                        titles = relations.map { it.item },
-                        onOpen = openRelated,
-                        heading = kind.label,
-                        modifier = Modifier.padding(top = TvDimens.rowGap),
-                    )
-                }
-            // DET franchise/collection rail (MOVIES ONLY): the TMDB collection this movie belongs to, in
-            // release order, rendered JUST ABOVE More Like This (Apple parity). Hidden for a single-part
-            // collection. Each tile resolves its tmdb: id to a tt id before opening, the same fail-soft resolve
-            // the More Like This rail uses.
-            movieCollection?.takeIf { it.parts.size > 1 }?.let { collection ->
-                val (previous, next) = collection.releaseNeighbors()
-                listOf("Previous (Release Order)" to previous, "Next (Release Order)" to next)
-                    .forEach { (heading, neighbor) ->
-                        if (neighbor != null) TvSimilarRail(
-                            type = MediaType.MOVIE,
-                            titles = listOf(neighbor),
-                            onOpen = openRelated,
-                            heading = heading,
-                            modifier = Modifier.padding(top = TvDimens.rowGap),
-                        )
                     }
-                TvCollectionRail(
-                    collection = collection,
-                    onOpen = openRelated,
-                    modifier = Modifier.padding(top = TvDimens.rowGap),
-                )
-            }
+                    DetailSection.CAST -> {
+                        if (options.showCredits()) TvCastCreditsSection(
+                            detail = detail,
+                            castMembers = castMembers,
+                            onPersonTap = ::showPerson,
+                        )
 
-            // More Like This: TMDB recommendations as focusable poster tiles that open the title (resolving
-            // the tile's tmdb: id to a tt id first, the same fail-soft resolve the phone SimilarRail uses).
-            // Gated off live content and an empty result.
-            if (similarItems.isNotEmpty() && !tvIsLiveType(detail.type)) {
-                TvSimilarRail(
-                    type = detail.type,
-                    titles = similarItems,
-                    onOpen = openRelated,
-                    modifier = Modifier.padding(top = TvDimens.rowGap, bottom = TvDimens.edge),
-                )
+                        if (castMatches != null && onOpenCastMatch != null) {
+                            com.vortx.android.ui.components.CastMatchShelf(
+                                castMatches.page, tv = true, onHide = castMatches.edits::hide,
+                                onOpen = { item ->
+                                    if (onQueueInteraction() && castMatches.admits(item)) {
+                                        relatedLookupJob?.cancel()
+                                        relatedLookupFence.invalidate()
+                                        onOpenCastMatch(item, castMatches.page.current)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    DetailSection.PROVIDERS -> {
+                        // Where to Watch: legal region providers (TMDB, keyless edge). Gated off live content (no
+                        // providers) and an empty result, so it never leaves a blank band.
+                        if (watchProviders.isNotEmpty() && !tvIsLiveType(detail.type)) {
+                            TvWhereToWatchRail(
+                                providers = watchProviders,
+                                modifier = Modifier.padding(top = TvDimens.rowGap),
+                            )
+                        }
+                    }
+                    DetailSection.RELATED -> {
+                        com.vortx.android.model.MediaRelation.visible(
+                            if (tvIsLiveType(detail.type)) emptyList() else detail.relations,
+                            setOf(detail.id, viewModel.routeId),
+                        )
+                            .groupBy { it.kind }.forEach { (kind, relations) ->
+                                TvSimilarRail(
+                                    type = detail.type,
+                                    titles = relations.map { it.item },
+                                    onOpen = openRelated,
+                                    heading = kind.label,
+                                    modifier = Modifier.padding(top = TvDimens.rowGap),
+                                )
+                            }
+                        // DET franchise/collection rail (MOVIES ONLY): the TMDB collection this movie belongs to, in
+                        // release order, rendered JUST ABOVE More Like This (Apple parity). Hidden for a single-part
+                        // collection. Each tile resolves its tmdb: id to a tt id before opening, the same fail-soft resolve
+                        // the More Like This rail uses.
+                        val guide = detail.filmGuide?.forRoute(viewModel.routeId)?.takeIf {
+                            detail.type == MediaType.MOVIE && viewModel.isRouteAdmissionCurrent() &&
+                                ProfileStore.sharedOrNull()?.activeProfile?.collectAsStateWithLifecycle()?.value?.isKids == false
+                        }
+                        if (guide != null) {
+                            FilmOrderRail(guide, viewModel, tv = true, onOpen = openRelated, modifier = Modifier.padding(top = TvDimens.rowGap))
+                        }
+                        movieCollection?.takeIf { it.parts.size > 1 }?.let { collection ->
+                            val (previous, next) = collection.releaseNeighbors()
+                            listOf("Previous (Release Order)" to previous, "Next (Release Order)" to next)
+                                .forEach { (heading, neighbor) ->
+                                    if (neighbor != null) TvSimilarRail(
+                                        type = MediaType.MOVIE,
+                                        titles = listOf(neighbor),
+                                        onOpen = openRelated,
+                                        heading = heading,
+                                        modifier = Modifier.padding(top = TvDimens.rowGap),
+                                    )
+                                }
+                            if (guide == null) TvCollectionRail(
+                                collection = collection,
+                                onOpen = openRelated,
+                                modifier = Modifier.padding(top = TvDimens.rowGap),
+                            )
+                        }
+
+                        // More Like This: TMDB recommendations as focusable poster tiles that open the title (resolving
+                        // the tile's tmdb: id to a tt id first, the same fail-soft resolve the phone SimilarRail uses).
+                        // Gated off live content and an empty result.
+                        if (visibleSimilar.isNotEmpty() && !tvIsLiveType(detail.type)) {
+                            TvSimilarRail(
+                                type = detail.type,
+                                titles = visibleSimilar,
+                                onOpen = { if (recommendations?.current() == true) openRelated(it) },
+                                onNotInterested = recommendations?.let { it::hide },
+                                modifier = Modifier.padding(top = TvDimens.rowGap, bottom = TvDimens.edge),
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1082,14 +1276,21 @@ private fun TvDetailContent(
                 initialFocus.record(runCatching { sourcesFocus.requestFocus() }.getOrDefault(false))
             }
         }
-    } else LaunchedEffect(detail.id, watchEnabled) {
+    } else LaunchedEffect(detail.id, watchEnabled, selectedEpisodeId) {
+        if (viewModel.takeContinueSourceChoice(detail, selectedEpisodeId)) {
+            initialFocus.viewerActed()
+            val focused = runCatching { sourcesFocus.requestFocus() }.getOrDefault(false)
+            initialFocus.record(focused)
+            if (focused) return@LaunchedEffect
+        }
         delay(140)
         if (focusRestoreEpisodeId != null) return@LaunchedEffect
         val target = initialFocus.next(watchEnabled) ?: return@LaunchedEffect
         val requestSucceeded = runCatching {
             when (target) {
                 TvDetailFocusTarget.WATCH -> playFocus.requestFocus()
-                TvDetailFocusTarget.SECONDARY_ACTION -> secondaryFocus.requestFocus()
+                TvDetailFocusTarget.SECONDARY_ACTION ->
+                    if (!viewModel.titleActionsAllowed && !hasTrailer) sourcesFocus.requestFocus() else secondaryFocus.requestFocus()
             }
         }.getOrDefault(false)
         initialFocus.record(requestSucceeded)
@@ -1154,7 +1355,7 @@ private fun TvDetailLoading(title: String) {
         verticalArrangement = Arrangement.Center,
     ) {
         Text(
-            text = title,
+            text = title.displayLabel(),
             style = VortXTheme.type.hero,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,

@@ -177,6 +177,7 @@ enum ProviderOAuthCloudClearFixture {
         // @@ACTUAL_TRAKT_CLOUD_CLEAR@@
     }
     actor SIMKLAuth: ClearDriver {
+        static let sessionDidSettle = Notification.Name("fixture.simkl.sessionDidSettle")
         var nativeCredentialGeneration = UUID()
         var session = UUID()
         let credentials = Credentials(), loginAttempts = LoginAttempts()

@@ -101,6 +101,8 @@ enum AppleNativeDownloadLeaseTests {
             source += try function(tv, "private func resolvedResumeVideoID(") + "\n"
             source += try function(tv, "private func reanchorPageToEngineEpisode(") + "\n}\n"
             source += try function(manager, "enum HLSBackgroundRecoveryPolicy") + "\n"
+            source += try section(manager, "enum HLSAssetCleanupPolicy {", "// END HLS background policy state")
+            source += "\nenum DiagnosticsLog { static func log(_ module: String, _ text: String) {} }\n"
         }
         source += try section(manager, "enum DownloadStartDisposition:", "/// The file-writing core")
         source += "\n@MainActor final class DebridCoordinator { static let shared = DebridCoordinator()\n"
@@ -132,7 +134,7 @@ enum AppleNativeDownloadLeaseTests {
             source += try function(manager, marker) + "\n"
         }
         if baseline.isEmpty {
-            for marker in ["private func storageShortfall(", "private func releaseNativeSource(", "private func nativeSourceDidClose(", "private func failNativeSource(",
+            for marker in ["func cancelPending(", "private func storageShortfall(", "private func releaseNativeSource(", "private func nativeSourceDidClose(", "private func failNativeSource(",
                            "nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,\n                                willPerformHTTPRedirection",
                            "nonisolated static func nativeDownloadFailureDetail(", "private func startMacExternalTask(",
                            "private func parkMacDownload(", "private func finishMacExternalTask(",
@@ -143,6 +145,7 @@ enum AppleNativeDownloadLeaseTests {
                            "func retryAction(for record:", "func perform(_ action: DownloadRetryAction",
                            "private func recoveryCandidate(", "private func reconnectRecordID(",
                            "private func reconcileByteTasks(", "private func reconcileStuckDownloading(",
+                           "func cleanupHLSAsset(", "static func removeHLSAsset(",
                            "private func discardUnrecordedFile(",
                            "private func retryDownloadsAwaitingUnlock("] {
                 source += try function(manager, marker) + "\n"
@@ -349,6 +352,11 @@ enum PlaybackMutationTarget: Hashable {
     }
     @MainActor func stillOwnsCurrentContext(core: CoreBridge) -> Bool { self != .native(nil) && self == .capture(core: core) }
 }
+@MainActor final class RecommendationFeedback {
+    struct Viewer: Equatable { let target: PlaybackMutationTarget; let stamp: String }
+    static let shared = RecommendationFeedback()
+    var viewer: Viewer? { Viewer(target: .capture(core: .shared), stamp: "fixture-viewer") }
+}
 final class Owner: @unchecked Sendable {
     private let lock = NSLock(); private var live = true
     var current: Bool { lock.withLock { live } }
@@ -438,6 +446,9 @@ let NSURLSessionDownloadTaskResumeData = "synthetic-resume-data"
     #endif
     func record(id: UUID) -> DownloadRecord? { records.first { $0.id == id } }
     func progressRecord(id: UUID) -> DownloadRecord? { record(id: id) }
+    var recentlyRemoved: [DownloadRecord] = []
+    var copyReserve: Int64 = 0
+    func reservedCopyBytes(on directory: URL) -> Int64 { copyReserve }
     func refreshSeasonBoundaries(libraryID: String, type: String, owner: PlaybackMutationTarget, afterEnqueuing: DownloadRecord) {}
     /// How often the whole index was written, as the production store writes it on each change.
     var indexWrites = 0
@@ -535,6 +546,7 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
     #if BASELINE
     func storageShortfall(for record: DownloadRecord) -> Bool { insufficientStorage }
     #else
+    nonisolated let hlsAssetLifecycle = HLSAssetLifecycleLedger()
     func freeSpace(at directory: URL) -> Int64? { insufficientStorage ? 0 : volumeFree }
     func sameVolume(_ lhs: URL, _ rhs: URL) -> Bool { lhs.path == rhs.path }
     #endif
@@ -1006,6 +1018,9 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         await flush()
         check("actual success finalizer saves canonical bytes and closes lease", first.isClosed && manager.store.record(id: row.id)?.state == .completed && FileManager.default.fileExists(atPath: manager.store.fileURL(for: row).path))
         check("completion releases foreground assertion", manager.bgTask == .invalid)
+        manager.cancelPending(row)
+        check("a pending-row action cannot erase a newly completed file",
+              manager.store.record(id: row.id)?.state == .completed)
         manager.cancel(id: row.id)
 
         let refusedIndexLease = makeLease()
@@ -1039,6 +1054,31 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
 
         let mib: Int64 = 1_048_576
         manager.volumeFree = 300 * mib
+        manager.cancel(id: refused.id)
+        let archivedFile = try bytes("recoverable.mkv")
+        var hiddenCopy = refused
+        hiddenCopy.state = .completed
+        let recoveredURL = manager.store.fileURL(for: hiddenCopy)
+        try FileManager.default.moveItem(at: archivedFile, to: recoveredURL)
+        manager.store.recentlyRemoved = [hiddenCopy]
+        manager.discardUnrecordedFile(recoveredURL)
+        check("late cleanup keeps the exact recently removed file", FileManager.default.fileExists(atPath: recoveredURL.path))
+        let package = fixtureRoot.appendingPathComponent("owned.movpkg", isDirectory: true)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: false)
+        hiddenCopy.hlsRelativePath = DownloadPackageSize.relativePath(for: package)
+        manager.store.recentlyRemoved = [hiddenCopy]
+        manager.cleanupHLSAsset(at: package, taskIdentifier: 300)
+        check("late HLS cleanup protects a removed package across relaunch",
+              hiddenCopy.hlsRelativePath != nil && FileManager.default.fileExists(atPath: package.path))
+        manager.store.recentlyRemoved = []
+        manager.cleanupHLSAsset(at: package, taskIdentifier: 301)
+        check("unindexed HLS draft remains eligible for cleanup", !FileManager.default.fileExists(atPath: package.path))
+        try? FileManager.default.removeItem(at: recoveredURL)
+        manager.store.copyReserve = 99 * mib
+        let duringExport = await admit(makeLease())
+        check("a foreground copy reserves its remaining bytes before new admissions", duringExport.state == .failed)
+        manager.cancel(id: duringExport.id)
+        manager.store.copyReserve = 0
         let smallLease = makeLease(), extraLease = makeLease()
         let small = await admit(smallLease)
         let extra = await admit(extraLease)
@@ -1125,6 +1165,14 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         let resolvedBefore = DebridCoordinator.shared.lastOperationID
         await MovieCaller().downloadStream(CoreStream(), url: mediaURL, owner: ownerCapture)
         check("actual delayed movie caller rejects owner before resolver entry", DebridCoordinator.shared.lastOperationID == resolvedBefore)
+
+        let staleView = reset()
+        var plainMovie = CoreStream()
+        plainMovie.isUsenet = false
+        await MovieCaller().downloadStream(plainMovie, url: URL(string: "https://invalid.example/title.mp4")!,
+                                           owner: ownerCapture)
+        check("a stale movie review cannot start a direct transfer for a new viewer on the same account",
+              staleView.store.records.isEmpty)
 
         let mac = reset()
         let locationA = UUID(), locationB = UUID()
@@ -1435,6 +1483,8 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         var boundary = reset()
         let guest = await queue(boundary, "guest")
         check("a signed-out device queues a download with no owner", guest.ownerAccountID == nil)
+        check("trip review captures the original viewer at admission",
+              guest.originProfileID == ProfileStore.shared.activeID && guest.originViewerStamp == "fixture-viewer")
         VortXSyncManager.shared.sign(in: accountA)
         // The launch or the adoption that put the account here named it as the owner of the device.
         boundary = reset(); boundary.maxConcurrentDownloads = 1; boundary.applyAccountBoundary(.account(accountID(accountA)))
@@ -1531,6 +1581,9 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("an account taking six transfers the signed-out device queued writes the index once",
               many.store.indexWrites - writesBeforeClaim == 1
                 && guestQueue.allSatisfy { many.store.record(id: $0.id)?.ownerAccountID == accountID(accountA) })
+        check("adopting an in-flight transfer grants no new viewer a trip or cleanup authorization",
+              guestQueue.allSatisfy { many.store.record(id: $0.id)?.originProfileID == nil &&
+                  many.store.record(id: $0.id)?.originViewerStamp == nil })
         for record in guestQueue {
             many.store.update(id: record.id) { $0.state = .completed; $0.headers = ["Authorization": "ordinary-direct-header"] }
         }

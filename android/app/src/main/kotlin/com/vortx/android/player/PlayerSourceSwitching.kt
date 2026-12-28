@@ -11,7 +11,12 @@ import com.vortx.android.model.MediaRef
 import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.mediaserver.serverAccessEnded
 import com.vortx.android.model.Playable
+import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.sources.SourceSortPolicy
+import com.vortx.android.sources.SourceObservations
+import com.vortx.android.ui.displayLabel
+import com.vortx.android.ui.forSpeech
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -52,18 +57,38 @@ internal class PlayerSourceSwitchCoordinator {
     // An intervening choice retires the offer, even if it has already finished or failed.
     private var offeredEnd: LiveAuthority? = null
 
+    private fun availableEnd(outerSessionId: Long) = liveAuthority.get()?.takeIf {
+        it.outerSessionId == outerSessionId && it.request == null && offeredEnd !== it
+    }
+
+    // Post-play never sends an episode request to the shell. Observe this exact source and seek
+    // without consuming the shell's one-shot handoff, so a replay can reach a fresh end.
+    fun capturePostPlayEnd(outerSessionId: Long, end: PlayerState): ((PlayerState) -> Boolean)? = synchronized(lock) {
+        val source = availableEnd(outerSessionId) ?: return@synchronized null
+        { live: PlayerState ->
+            live.hasEnded && !live.hasError && !live.seekPending &&
+                live.seekLoad == end.seekLoad && live.seekRevision == end.seekRevision &&
+                synchronized(lock) { availableEnd(outerSessionId) === source }
+        }
+    }
+
     fun offerEpisodeHandoff(outerSessionId: Long): Boolean = synchronized(lock) {
-        val live = liveAuthority.get() ?: return@synchronized false
-        if (live.outerSessionId != outerSessionId || live.request != null || offeredEnd === live) return@synchronized false
-        offeredEnd = live
+        offeredEnd = availableEnd(outerSessionId) ?: return@synchronized false
         true
+    }
+
+    /** Replaying the same live file may lead to a fresh completion. Never disturb a different request. */
+    fun withdrawEpisodeHandoff(outerSessionId: Long) = synchronized(lock) {
+        val live = liveAuthority.get()
+        if (live?.outerSessionId == outerSessionId && live === offeredEnd) offeredEnd = null
     }
 
     fun beginEpisodeRequest(
         state: PlayerSourceSwitchState, episode: Episode, fromEnd: Boolean = false,
     ): PlayerSourceSwitchAuthority? = synchronized(lock) {
         val live = liveAuthority.get() ?: return@synchronized null
-        if (live.outerSessionId != state.outerSessionId || fromEnd && offeredEnd !== live) return@synchronized null
+        if (state.playable.privateSession != null || live.outerSessionId != state.outerSessionId ||
+            fromEnd && offeredEnd !== live) return@synchronized null
         // Keep the first resolver and its original gesture, warm claim and admission checks.
         val pending = state.pendingEpisodeSwitch
         if (pending != null && pending.authority == live.request && pending.episode.id == episode.id) return@synchronized null
@@ -270,17 +295,58 @@ internal data class PlayerPlaybackSessionKey(
     val revision: Long,
 )
 
+// Display text only. Never derive labels from a stream locator, grant or headers.
+private val privateSourceLine = Regex(
+    """(?i)[@?=\\]|(?:^|\s)/(?=\S)|[a-z0-9.)_-]/[\w%/]|(?:magnet|data|file|https?|ftp):|\b(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session)(?=\b|[_0-9])|token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credential|sessionid|[a-z0-9_-]{28,}|(?:[a-f0-9]{2}[:-]){4}|[\x00-\x08\x0B-\x1F\x7F\x{202a}-\x{202e}\x{2066}-\x{2069}]""",
+)
+
+private val privateSourceHeading = Regex(
+    """(?i)(?:^|[^\p{L}])(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session|(?:auth|access|refresh|api)?[-_ ]?token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credentials?|session[-_ ]?id)\s*[:=]?\s*$""",
+)
+
+private fun String.privateHeading(): Boolean = privateSourceHeading.containsMatchIn(this) ||
+    ((endsWith(':') || endsWith('=')) && privateSourceLine.containsMatchIn(this))
+
+private fun String.displayLine(): Boolean =
+    isNotBlank() && length <= 1024 && !privateSourceLine.containsMatchIn(this)
+
 internal data class PlayerSourceChoice(
     val source: StreamSource,
-    val label: String,
     val selected: Boolean,
     private val reading: SourcePrefsSnapshot,
 ) {
+    val addon by lazy {
+        source.addon.trim().displayLabel(allowed = { it.displayLine() && it.none(Char::isISOControl) }).ifBlank { null }
+    }
+    private val lines by lazy {
+        val fields = listOf(source.title, source.description).filterNotNull().filter(String::isNotBlank)
+        val result = linkedSetOf<String>()
+        var skipValue = false
+        for (field in fields.ifEmpty { listOfNotNull(source.filename) }) {
+            if (field.length > 16_384) continue
+            for (part in field.lineSequence()) {
+                val line = part.trim()
+                if (line.isEmpty()) continue
+                val visible = if (fields.isEmpty() || field == source.filename) line else line.displayLabel()
+                val decoded = visible.forSpeech()
+                // A hidden heading still suppresses the following value, even across fields.
+                val heading = line.privateHeading() || decoded.privateHeading()
+                if (!skipValue && !heading && line.displayLine() && decoded.displayLine()) result.add(visible)
+                skipValue = heading
+                if (result.size == 16) break
+            }
+            if (result.size == 16) break
+        }
+        result.toList()
+    }
+    val label get() = lines.firstOrNull() ?: addon ?: "Source"
+    val description by lazy { lines.drop(1).joinToString("\n") }
+
     // Only the visible style needs a reading. The row survives sheet dismissal on this player.
     val facts: SourceRowFacts by lazy { StreamRanking.badgeFacts(source, reading, showSwarm = false) }
     val detail: String by lazy {
         val (tags, size) = StreamRanking.sourceDetail(source)
-        listOfNotNull(source.addon.takeIf(String::isNotBlank), tags, size).distinct().joinToString(" · ")
+        listOfNotNull(addon?.takeUnless { it == label }, tags, size).distinct().joinToString(" · ")
     }
 }
 
@@ -358,18 +424,87 @@ internal fun playerSourceHandle(source: StreamSource): String =
 internal fun playerSourceIsCurrent(source: StreamSource, currentSource: StreamSource?): Boolean =
     currentSource != null && playerSourceHandle(source) == playerSourceHandle(currentSource)
 
+/** A ranked automatic input and a separately projected manual list from the same publication.
+ *  Keep the latter lazy: an unopened sheet needs no scan or source-label parsing. */
+class PlayerSourceMenu internal constructor(
+    internal val ranked: List<StreamSource>,
+    private val groups: List<StreamGroup>,
+    internal val prefs: SourcePrefsSnapshot,
+    private val limit: Int,
+    internal val observations: SourceObservations? = null,
+) {
+    internal companion object {
+        val Empty = PlayerSourceMenu(emptyList(), emptyList(), SourcePrefsSnapshot.DEFAULT, 0)
+    }
+
+    internal fun isNotEmpty(): Boolean = ranked.isNotEmpty()
+
+    /** A Live route can offer other providers. Verify the active installation, opaque row and
+     * exact direct input before attributing a channel preference or a programme to this player. */
+    internal fun matchesLiveSource(
+        source: StreamSource?, playable: Playable, station: com.vortx.android.iptv.LiveGuideChannel,
+    ): Boolean {
+        if (source == null || !playable.isLive || playable.privateSession != null || source.sourceInstallation == null ||
+            source.nativePlaybackToken.isNullOrBlank() || source.url != playable.url || source.requestHeaders != playable.headers ||
+            source.isMediaServer || source.isTorrent || source.communityJsTransport || source.isUsenet ||
+            station.addonBase.isBlank()) return false
+        return groups.singleOrNull { group ->
+            group.streams.any { row ->
+                row.sourceInstallation === source.sourceInstallation && row.nativePlaybackToken == source.nativePlaybackToken &&
+                    row.url == source.url && row.requestHeaders == source.requestHeaders
+            }
+        }?.base == station.addonBase
+    }
+
+    /** Keep installation counts distinct even when two configurations share a label. */
+    internal fun shownGroups(rows: List<StreamSource>): List<StreamGroup> {
+        val shown = java.util.IdentityHashMap<StreamSource, Boolean>(rows.size)
+        rows.forEach { shown[it] = true }
+        return groups.mapNotNull { group ->
+            group.streams.filter { shown.remove(it) == true }.takeIf { it.isNotEmpty() }
+                ?.let { group.copy(streams = it) }
+        }
+    }
+
+    private val available by lazy {
+        val visible = StreamRanking.applyUserFilters(groups, prefs)
+        SourceSortPolicy.addonGroups(visible, groups).mapNotNull { group ->
+            group.streams.filter { it.isFeatureCandidate }.distinctBy(::playerSourceHandle)
+                .takeIf { it.isNotEmpty() }
+        }
+    }
+
+    /** Only a displayed row claims its handle. Later providers keep matches that an earlier
+     *  provider could not fit, and unused slots go back to the earliest remaining results. */
+    internal fun manual(audioHint: String?): List<StreamSource> {
+        if (limit <= 0 || available.isEmpty()) return emptyList()
+        val seen = HashSet<String>()
+        val windows = available.map { provider ->
+            val choices = playerSourcesRankedByAudioHint(provider, audioHint)
+            StreamRanking.knownDeadLast(choices).iterator() to mutableListOf<StreamSource>()
+        }
+        fun distribute(share: Int) {
+            for ((remaining, shown) in windows) {
+                while (shown.size < share && seen.size < limit && remaining.hasNext()) {
+                    val row = remaining.next()
+                    if (seen.add(playerSourceHandle(row))) shown.add(row)
+                }
+            }
+        }
+        distribute(maxOf(1, limit / windows.size))
+        if (seen.size < limit) distribute(limit)
+        return windows.flatMap { it.second }
+    }
+}
+
 internal fun playerSourceChoices(
     sources: List<StreamSource>,
     currentSource: StreamSource?,
     audioLanguageHint: String? = null,
     reading: SourcePrefsSnapshot = StreamRanking.reading(),
 ): List<PlayerSourceChoice> = playerSourcesRankedByAudioHint(sources, audioLanguageHint).map { source ->
-    val title = source.title.lineSequence().firstOrNull()?.trim().orEmpty()
-        .ifBlank { source.addon }
-        .take(SOURCE_LABEL_LIMIT)
     PlayerSourceChoice(
         source = source,
-        label = title,
         reading = reading,
         selected = playerSourceIsCurrent(source, currentSource),
     )
@@ -448,7 +583,7 @@ internal fun requestPlayerSourceSwitch(
 ): PlayerSourceSwitchState {
     // Do not revoke the episode's authority while its context can still be live, even if cancellation
     // would be requested next. A non-cooperative resolver may not roll that context back immediately.
-    if (state.pendingEpisodeSwitch != null) return state
+    if (state.playable.privateSession != null || state.pendingEpisodeSwitch != null) return state
     return coordinator.beginRequest(state.outerSessionId)?.let { authority ->
         beginPlayerSourceSwitch(state, source, authority)
     } ?: state
@@ -459,7 +594,7 @@ internal fun beginPlayerSourceSwitch(
     source: StreamSource,
     authority: PlayerSourceSwitchAuthority,
     automatic: Boolean,
-): PlayerSourceSwitchState = state.copy(
+): PlayerSourceSwitchState = if (state.playable.privateSession != null) state else state.copy(
     pendingSwitch = PendingPlayerSourceSwitch(authority, source, automatic),
     pendingEpisodeSwitch = null,
     errorMessage = null,
@@ -473,7 +608,7 @@ internal fun beginPlayerEpisodeSwitch(
     retry: Boolean = false,
     providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
     advance: Boolean = false,
-): PlayerSourceSwitchState = state.copy(
+): PlayerSourceSwitchState = if (state.playable.privateSession != null) state else state.copy(
     pendingSwitch = null,
     pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture, advance),
     errorMessage = null,
@@ -502,7 +637,8 @@ internal fun completePlayerEpisodeSwitch(
 ): PlayerEpisodeSwitchCompletion {
     if (
         pending.authority.outerSessionId != state.outerSessionId ||
-        state.pendingEpisodeSwitch != pending
+        state.pendingEpisodeSwitch != pending || state.playable.privateSession != null ||
+        result.getOrNull()?.playable?.privateSession != null
     ) {
         result.getOrNull()?.discard()
         return PlayerEpisodeSwitchCompletion(state, requestAccepted = false)
@@ -636,7 +772,8 @@ internal fun completePlayerSourceSwitch(
 ): PlayerSourceSwitchCompletion {
     if (
         pending.authority.outerSessionId != state.outerSessionId ||
-        state.pendingSwitch != pending
+        state.pendingSwitch != pending || state.playable.privateSession != null ||
+        result.getOrNull()?.playable?.privateSession != null
     ) {
         result.getOrNull()?.discard()
         return PlayerSourceSwitchCompletion(state, requestAccepted = false)
@@ -731,6 +868,7 @@ internal suspend fun resolveAndApplyPlayerSourceSwitch(
     val resolutionContext = currentCoroutineContext()
     val result = try {
         val state = currentState()
+        if (state.playable.privateSession != null) return
         val binge = pending.automatic
         if (binge && !state.admitsAutomaticSource(pending.source)) {
             Result.failure(IllegalStateException("Choose another source to continue."))
@@ -790,7 +928,9 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
 ) {
     val resolutionContext = currentCoroutineContext()
     val result = try {
-        if (currentState().playable.serverAccessEnded()) {
+        val state = currentState()
+        if (state.playable.privateSession != null) return
+        if (state.playable.serverAccessEnded()) {
             Result.failure(IllegalStateException("Choose another source to continue."))
         } else resolver(pending.episode)
     } catch (cancelled: CancellationException) {
@@ -833,5 +973,3 @@ internal fun Playable.atSourceSwitchPosition(positionMs: Long, outgoing: Playabl
         (from?.editionHandle != null && from.editionHandle == to?.editionHandle)
     return copy(startPositionMs = if (sameTimeline) positionMs.coerceAtLeast(0L) else 0L)
 }
-
-private const val SOURCE_LABEL_LIMIT = 72

@@ -1,7 +1,15 @@
 package com.vortx.android.engine
 
+import com.vortx.android.home.HomeWatchOptions
 import com.vortx.android.data.SearchPageAction
 import com.vortx.android.data.SearchPageSnapshot
+import com.vortx.android.debrid.DebridOwnerScope
+import com.vortx.android.debrid.DebridOwnerToken
+import com.vortx.android.nzb.NzbIndexerConfig
+import com.vortx.android.nzb.NzbIndexerStore
+import com.vortx.android.nzb.NzbSearchReport
+import com.vortx.android.singularity.SourceIndexAuthorization
+import com.vortx.android.singularity.SourceIndexLifecycle
 import com.vortx.android.data.searchPagesForDisplay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -129,6 +137,7 @@ class VortxNativeSessionTest {
         val release = CountDownLatch(1)
         val fixture = JSONObject(File("../../test/fixtures/native-resource-contract.json").readText())
         var observeRequest: ((JSONObject) -> Unit)? = null
+        var suppliesResource: ((JSONObject) -> Boolean)? = null
         var emptyStreams = false
         var failedStreams = false
         var failedCatalog = ""
@@ -159,7 +168,8 @@ class VortxNativeSessionTest {
                 else -> fixture.getJSONObject("catalog")
             }
             val addons = input.getJSONArray("addons")
-            val noGroups = (emptyStreams && request.getString("resource") == "stream") ||
+            val noGroups = suppliesResource?.invoke(input) == false ||
+                (emptyStreams && request.getString("resource") == "stream") ||
                 (emptyCatalogGroups && request.getString("resource") == "catalog")
             return JSONObject().put("kind", "resource_result").put("requestId", input.getString("requestId")).put("generation", input.getLong("generation"))
                 .put("request", request).put("cancelled", false).put("groups", JSONArray((0 until if (noGroups) 0 else addons.length()).map {
@@ -544,10 +554,14 @@ class VortxNativeSessionTest {
     private fun catalogFixture(
         transport: Transport, hidden: Set<String> = emptySet(), secondProvider: String? = null, catalogs: JSONArray? = null,
         runtime: Runtime = Runtime(),
+        manifestUrl: String = "https://fixture.invalid/manifest.json",
+        fixtureScope: VortxAccountScope = scope,
+        configure: (JSONObject) -> Unit = {},
     ): VortxNativeSession {
-        val store = Store(); open(runtime, store).close()
+        val store = Store()
+        VortxNativeSession.open(fixtureScope, "Owner", runtime, store, transport, true).close()
         val state = JSONObject(store.value!!)
-        val addon = JSONObject().put("transportUrl", "https://fixture.invalid/manifest.json").put("flags", JSONObject()).put("manifest", JSONObject()
+        val addon = JSONObject().put("transportUrl", manifestUrl).put("flags", JSONObject()).put("manifest", JSONObject()
             .put("id", "fixture").put("name", "Fixture").put("catalogs", JSONArray().put(JSONObject().put("type", "series").put("id", "popular")
                 .put("extra", JSONArray().put(JSONObject().put("name", "search")).put(JSONObject().put("name", "skip"))))).put("resources", JSONArray(listOf("catalog", "meta", "stream", "subtitles"))))
         addon.getJSONObject("manifest").getJSONArray("catalogs").put(JSONObject().put("type", "series").put("id", "broken")
@@ -574,8 +588,9 @@ class VortxNativeSessionTest {
         }
         if (hidden.isNotEmpty()) state.getJSONObject("roster").getJSONObject("profiles")
             .getJSONObject("owner").getJSONObject("parental").put("kids", true)
+        configure(state)
         store.value = state.toString()
-        return VortxNativeSession.open(scope, "Owner", bindings, store, transport)
+        return VortxNativeSession.open(fixtureScope, "Owner", bindings, store, transport)
     }
 
     private fun catalogTitles(vararg ids: String) = JSONArray(ids.map { id ->
@@ -705,6 +720,30 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun episodeRemindersUseCurrentSavesWithoutHistoryOrRestrictedProfiles() = runBlocking {
+        val transport = Transport()
+        val runtime = Runtime()
+        catalogFixture(transport, runtime = runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            repo.addToLibrary(MetaItem("tt1", MediaType.SERIES, "Synthetic")).getOrThrow()
+            repo.addToLibrary(MetaItem("tt2", MediaType.MOVIE, "Example")).getOrThrow()
+            val before = runtime.playbackReads
+            assertEquals(listOf("tt1"), repo.episodeReminderSeries(session, "owner")?.map { it.id })
+            assertTrue(runCatching { repo.episodeReminderSeries(Any(), "owner") }.isFailure)
+            assertTrue(runCatching { repo.episodeReminderSeries(session, "guest") }.isFailure)
+            assertEquals(before, runtime.playbackReads)
+        }
+        for (kids in listOf(true, false)) {
+            catalogFixture(transport, runtime = runtime) { state ->
+                val policy = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner").getJSONObject("parental")
+                if (kids) policy.put("kids", true) else policy.put("maturityCeiling", 12)
+            }.use { session ->
+                assertNull(NativeCatalogRepository { session }.episodeReminderSeries(session, "owner"))
+            }
+        }
+        assertTrue(transport.catalogVisits.isEmpty())
+    }
+
     @Test fun libraryFilesRejectProfilesWithAMaturityCeilingEvenWithKidsModeOff() = runBlocking {
         val runtime = Runtime()
         val store = Store()
@@ -746,6 +785,91 @@ class VortxNativeSessionTest {
             assertFalse(admitted.current())
             assertTrue(write.isFailure)
             assertEquals(0, output.size())
+        }
+    }
+
+    @Test fun releaseMenuRechecksViewerAndSourceBeforeSaving() = runBlocking {
+        val runtime = Runtime()
+        val store = Store()
+        val transport = Transport().apply { observeRequest = { fail("A release preview cannot fetch resources") } }
+        open(runtime, store, transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val expected = repo.continueWatchingOwner()
+            val initial = runtime.playbackReads
+            val admission = requireNotNull(repo.homeWatchUpdates(expected, HomeWatchOptions()) { mount, profile ->
+                mount === session && profile == "owner"
+            }.first())
+            assertEquals(initial, runtime.playbackReads)
+            val title = MetaItem("tt1000001", MediaType.MOVIE, "Synthetic")
+            val previous = store.value
+            val before = runtime.dispatched
+            assertTrue(repo.saveLibraryCard(title, expected) { runtime.dispatched == before }.isFailure)
+            assertTrue(runtime.dispatched > before)
+            assertEquals(previous, store.value)
+            assertTrue(repo.saveLibraryCard(title, expected) { admission.current() }.isSuccess)
+            session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")))
+            val guest = store.value
+            assertFalse(admission.current())
+            assertTrue(repo.saveLibraryCard(title, expected) { true }.isFailure)
+            assertTrue(repo.markLibraryCard(title, true, expected) { true }.isFailure)
+            assertEquals(guest, store.value)
+            assertEquals(0, session.read().state.getJSONObject("libraries").getJSONObject("guest").getJSONArray("items").length())
+        }
+    }
+
+    @Test fun homeWatchUpdatesReadOnlyTheAdmittedMountAndRejectLateProfileResults() = runBlocking {
+        val runtime = Runtime()
+        val transport = Transport().apply { observeRequest = { fail("Home history must not load resources") } }
+        val movie = JSONObject().put("type", "movie").put("metaId", "one").put("name", "A film")
+            .put("updatedAt", 15).put("watched", true).put("durationMs", 100).put("offsetMs", 0)
+        runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+            .put("history", JSONArray().put(movie)).put("continueWatching", JSONArray())
+        open(runtime, transport = transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val original = repo.continueWatchingOwner()
+            val writes = runtime.dispatched
+            val options = HomeWatchOptions(recent = true)
+            val initialReads = runtime.playbackReads
+            assertNull(repo.homeWatchUpdates(original, options) { _, _ -> false }.first())
+            assertEquals(initialReads, runtime.playbackReads)
+            val caller = Thread.currentThread()
+            var admittedOn: Thread? = null
+            val split = repo.homeWatchUpdates(original, HomeWatchOptions(split = true)) { mount, profile ->
+                admittedOn = Thread.currentThread()
+                mount === session && profile == "owner"
+            }.first()
+            assertNotSame(caller, admittedOn)
+            assertTrue(requireNotNull(split).history.recent.isEmpty())
+            assertEquals(initialReads, runtime.playbackReads)
+            val updates = repo.homeWatchUpdates(original, options) { mount, profile -> mount === session && profile == "owner" }
+            val accepted = requireNotNull(updates.first())
+            assertEquals(listOf("one"), accepted.history.recent.map { it.id })
+            val stateReads = runtime.stateReads
+            val before = runtime.playbackReads
+            repeat(100) { assertTrue(accepted.current() && split.current()) }
+            assertEquals(stateReads, runtime.stateReads)
+            assertEquals(before, runtime.playbackReads)
+            assertEquals(writes, runtime.dispatched)
+            val revoked = repo.homeWatchUpdates(original, options) { _, _ -> runtime.playbackReads == before }
+            assertNull(revoked.first())
+            assertEquals(writes, runtime.dispatched)
+            session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")))
+            assertFalse(accepted.current())
+            session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "owner")))
+            assertFalse(accepted.current())
+            assertFalse(split.current())
+            assertNull(updates.first())
+        }
+        for (kids in listOf(true, false)) {
+            catalogFixture(transport, runtime = runtime) { state ->
+                val policy = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner").getJSONObject("parental")
+                if (kids) policy.put("kids", true) else policy.put("maturityCeiling", 12)
+            }.use { session ->
+                val repo = NativeCatalogRepository { session }
+                val before = runtime.playbackReads
+                assertNull(repo.homeWatchUpdates(repo.continueWatchingOwner(), HomeWatchOptions(recent = true)) { _, _ -> true }.first())
+                assertEquals(before, runtime.playbackReads)
+            }
         }
     }
 
@@ -1165,6 +1289,99 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun onDemandCannotReadOrReplaceHistoryOfAnUnrelatedSavedTitleWithTheSameId() = runBlocking {
+        val selected = "https://selected.invalid/private/manifest.json"
+        val transport = Transport()
+        val id = "local-film"
+        transport.fixture.put("meta", JSONObject().put("meta", JSONObject().put("type", "movie").put("id", id)
+            .put("name", "Playlist title")))
+        transport.fixture.put("stream", JSONObject().put("streams", JSONArray().put(
+            JSONObject().put("url", "https://media.invalid/film.mp4"))))
+        catalogFixture(transport, secondProvider = selected).use { session ->
+            val repo = NativeCatalogRepository { session }
+            repo.addToLibrary(MetaItem(id, MediaType.MOVIE, "Other title")).getOrThrow()
+            val original = repo.streams(MediaType.MOVIE, id, null).getOrThrow().first().streams.first()
+            val context = requireNotNull(repo.resolve(original).getOrThrow().playbackContext)
+            val owner = repo.continueWatchingOwner()
+            val token = repo.beginPlaybackSession(context, owner).getOrThrow()
+            repo.reportProgress(token, 4321, 24000).getOrThrow()
+            val station = com.vortx.android.iptv.LiveGuideChannel(id, "movie", "Playlist title", null, selected)
+            val scoped = com.vortx.android.iptv.LiveStationSelection(owner, station, onDemand = true) { true }
+            val detail = repo.liveMeta(MediaType.MOVIE, id, scoped).getOrThrow()
+            assertNull(detail.libraryItem)
+            assertTrue(detail.watchedVideoIds.isEmpty())
+            val source = repo.liveStationStreams(MediaType.MOVIE, id, scoped).toList().last().groups.single().streams.single()
+            val video = repo.resolve(source).getOrThrow()
+            assertNull(video.playbackContext)
+            assertEquals(0L, video.startPositionMs)
+            val other = repo.beginPlaybackSession(video.playbackContext, owner).getOrThrow()
+            repo.reportProgress(other, 9999, 24000).getOrThrow()
+            assertEquals(4321, session.read().state.getInt("fixtureProgress"))
+            assertEquals("Other title", repo.library().getOrThrow().items.single().name)
+            assertTrue(repo.meta(MediaType.MOVIE, id).getOrThrow().libraryItem?.savedToLibrary == true)
+        }
+    }
+
+    @Test fun onDemandHonoursProviderWideCatalogueDenialsBeforeDisplay() = runBlocking {
+        val transport = Transport()
+        transport.fixture.put("catalog", JSONObject().put("metas", catalogTitles("series"))
+            .put("rights", JSONObject().put("playbackAllowed", false)))
+        catalogFixture(transport).use { session ->
+            val rows = NativeCatalogRepository { session }.home().getOrThrow()
+            val card = rows.single { it.title == "popular" }.items.single()
+            assertTrue(card.groupPreview?.sensitive == true)
+        }
+    }
+
+    @Test fun onDemandEpisodesUseOnlyTheSelectedInstallationAndFreshTypedMetadata() = runBlocking {
+        val selected = "https://selected.invalid/private/manifest.json"
+        val transport = Transport()
+        val requests = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+        transport.observeRequest = { input ->
+            val addons = input.getJSONArray("addons")
+            for (i in 0 until addons.length()) requests += input.getJSONObject("request").getString("id") to
+                addons.getJSONObject(i).getString("transportUrl")
+        }
+        transport.fixture.put("stream", JSONObject().put("streams", JSONArray()
+            .put(JSONObject().put("url", "https://media.invalid/watch.mp4"))
+            .put(JSONObject().put("url", "https://media.invalid/live.m3u8").put("isLive", true))))
+        catalogFixture(transport, secondProvider = selected).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val channel = com.vortx.android.iptv.LiveGuideChannel("tt-fixture", "series", "Fixture Series", null, selected)
+            val choice = com.vortx.android.iptv.LiveStationSelection(repo.continueWatchingOwner(), channel, onDemand = true) { true }
+            val detail = repo.liveMeta(MediaType.SERIES, channel.id, choice).getOrThrow()
+            val episode = detail.videos.single()
+            fun sources() = repo.liveStationStreams(MediaType.SERIES, channel.id, choice, episode)
+            val result = sources().toList().last()
+            assertEquals(listOf(selected), result.groups.map { it.base }.distinct())
+            assertTrue(result.groups.flatMap { it.streams }.any { it.url == "https://media.invalid/watch.mp4" })
+            assertTrue(result.groups.flatMap { it.streams }.none { it.liveEvidence || it.url?.contains("live.m3u8") == true })
+            assertTrue(requests.all { it.second == selected })
+            assertEquals(setOf(channel.id, episode.id), requests.map { it.first }.toSet())
+            val metadata = transport.fixture.getJSONObject("meta").getJSONObject("meta")
+            val envelope = transport.fixture.getJSONObject("stream")
+            val stream = envelope.getJSONArray("streams").getJSONObject(0)
+            val episodeRow = metadata.getJSONArray("videos").getJSONObject(0)
+            for (denied in listOf(envelope, stream, episodeRow, episodeRow.getJSONArray("streams").getJSONObject(0),
+                metadata, transport.fixture.getJSONObject("meta"))) {
+                denied.put("rights", JSONObject().put("playbackAllowed", false))
+                val result = runCatching { sources().toList().flatMap { it.groups }.flatMap { it.streams } }
+                assertTrue("Provider denial leaked", result.getOrNull().orEmpty().none {
+                    it.url == "https://media.invalid/watch.mp4" || it.url == "https://media.example/embedded.m3u8"
+                })
+                denied.remove("rights")
+            }
+            metadata.getJSONArray("videos").getJSONObject(0).put("episode", 5)
+            assertTrue(runCatching { sources().toList() }.isFailure)
+            metadata.put("isLive", true)
+            assertTrue(repo.liveMeta(MediaType.SERIES, channel.id, choice).isFailure)
+            metadata.remove("isLive")
+            metadata.put("type", "event")
+            assertTrue(repo.liveMeta(MediaType.SERIES, channel.id, choice).isFailure)
+            assertTrue(requests.all { it.second == selected })
+        }
+    }
+
     @Test fun overlappingStationsConstrainTheRealMetadataAndSourceRequests() = runBlocking {
         val selected = "https://second.invalid/configured/manifest.json"
         val transport = Transport()
@@ -1203,6 +1420,188 @@ class VortxNativeSessionTest {
             repo.meta(MediaType.TV, "same").getOrThrow()
             assertEquals(setOf("meta" to "https://fixture.invalid/manifest.json", "meta" to selected),
                 synchronized(requests) { requests.toSet() })
+        }
+    }
+
+    @Test fun aCachedDetailCannotAdmitALiveOrPrivateTrailer() = runBlocking {
+        val transport = Transport()
+        val item = MetaItem("tt1234567", MediaType.SERIES, "Selected title")
+        val raw = transport.fixture.getJSONObject("meta").getJSONObject("meta").put("id", item.id)
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val owner = repo.continueWatchingOwner()
+            val token = checkNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+            for (flag in listOf("isLive", "hasScheduledVideos", "private")) {
+                raw.put(flag, true)
+                repo.meta(item.type, item.id).getOrThrow()
+                assertNotNull(repo.peekMeta(item.type, item.id))
+                assertNull(flag, repo.cardTrailerMetadata(item, owner, token))
+                raw.remove(flag)
+            }
+        }
+    }
+
+    @Test fun selectingARelatedTrailerPreservesTheVisibleDetailAndItsOwnerTicket() = runBlocking {
+        val transport = Transport()
+        val item = MetaItem("tt1234567", MediaType.SERIES, "Selected title")
+        transport.fixture.getJSONObject("meta").getJSONObject("meta").put("id", item.id)
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val owner = repo.continueWatchingOwner()
+            val token = checkNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+            val screen = session.read().owner
+            var ticket: java.util.UUID? = null
+            val visible = NativeProviderLeg(VortxResourceRequest(VortxResourceRequest.Resource.META, "series", "tt7654321"),
+                VortxResourceAddon("fixture", "https://fixture.invalid/manifest.json", "{}"))
+            session.loadProviders("meta", screen, listOf(visible)) { _, proof -> ticket = proof }
+            assertTrue(session.retainsMetaTicket(screen, checkNotNull(ticket)))
+            val requests = mutableListOf<Pair<String, String>>()
+            transport.observeRequest = { call ->
+                val request = call.getJSONObject("request")
+                requests += request.getString("resource") to request.getString("id")
+            }
+            assertNull(repo.cardTrailerMetadata(item, owner.copy(revision = owner.revision + 1), token))
+            assertTrue(requests.isEmpty())
+            assertEquals(item.id, repo.cardTrailerMetadata(item, owner, token)?.id)
+            assertEquals(listOf("meta" to item.id), requests)
+            transport.fixture.getJSONObject("meta").getJSONObject("meta").put("isLive", true)
+            assertNull(repo.cardTrailerMetadata(item, owner, token))
+            assertTrue(session.retainsMetaTicket(screen, checkNotNull(ticket)))
+        }
+    }
+
+    @Test fun seriesOpeningElidesOnlyTheDuplicatePublicDescription() = runBlocking {
+        suspend fun checkOpening(case: String, expectedMeta: Int) {
+            val transport = Transport()
+            val title = "tt1234567"
+            val episode = "$title:1:2"
+            val raw = transport.fixture.getJSONObject("meta").getJSONObject("meta").put("id", title)
+            val row = raw.getJSONArray("videos").getJSONObject(0).put("id", episode)
+            if (case != "embedded") row.remove("streams")
+            if (case == "live") raw.put("isLive", true)
+            if (case == "draft") row.put("isDraft", true)
+            val calls = java.util.Collections.synchronizedList(mutableListOf<String>())
+            transport.observeRequest = {
+                val request = it.getJSONObject("request")
+                calls += request.getString("resource") + "/" + request.getString("id")
+            }
+            val url = if (case == "configured") "https://fixture.invalid/manifest.json"
+                else "https://v3-cinemeta.strem.io/manifest.json"
+            val clock = kotlin.time.TestTimeSource()
+            val opening = NativeCatalogRepository.SeriesOpening(clock)
+            catalogFixture(transport, manifestUrl = url).use { session ->
+                val repo = NativeCatalogRepository { session }
+                val detail = repo.liveMeta(MediaType.SERIES, title, null, opening).getOrThrow()
+                assertEquals(listOf("meta/$title"), calls.toList())
+                if (case == "expired") clock += kotlin.time.Duration.parse("1s")
+                if (case == "replaced") repo.meta(MediaType.SERIES, title).getOrThrow()
+                if (case == "foreground") {
+                    repo.streamUpdates(MediaType.SERIES, title, episode, forceRefresh = true).toList()
+                    calls.clear()
+                }
+                if (case == "owner") {
+                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")))
+                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "owner")))
+                }
+                if (case == "epoch") com.vortx.android.player.PlaybackOwnerEpoch.invalidate()
+                val shown = if (case == "copy") detail.copy() else detail
+                val target = if (case == "mismatch") "$title:1:3" else episode
+                val profile = if (case == "profile") "guest" else "owner"
+                val updates = repo.initialSeriesStreams(shown, target, profile, opening,
+                    forceRefresh = case == "refresh").toList()
+                assertEquals(case, expectedMeta, calls.count { it == "meta/$title" })
+                assertEquals(case, 1, calls.count { it == "stream/$target" })
+                assertTrue(case, updates.last().terminal)
+                assertTrue(case, updates.last().groups.isNotEmpty())
+                assertTrue(case, updates.none { it.selectionReady && it.groups.isEmpty() })
+                if (case == "regular") {
+                    repo.initialSeriesStreams(detail, episode, "owner", opening).toList()
+                    assertEquals(2, calls.count { it == "meta/$title" })
+                    assertEquals(2, calls.count { it == "stream/$episode" })
+                    repo.streamUpdates(MediaType.SERIES, title, episode, forceRefresh = true).toList()
+                    assertEquals(3, calls.count { it == "meta/$title" })
+                    assertEquals(3, calls.count { it == "stream/$episode" })
+                }
+            }
+        }
+        checkOpening("regular", 1)
+        for (case in listOf("copy", "expired", "embedded", "live", "draft", "configured", "refresh",
+                "profile", "epoch", "mismatch", "owner")) checkOpening(case, 2)
+        checkOpening("foreground", 1)
+        checkOpening("replaced", 3)
+    }
+
+    @Test fun seriesOpeningKeepsStreamOnlyPeerAndRequiresFreshMetadataForOtherParticipants() = runBlocking {
+        val account = "00000000-0000-0000-0000-000000000001"
+        val viewer = VortxAccountScope("account.$account", "owner")
+        val cinema = "https://v3-cinemeta.strem.io/manifest.json"
+        val peer = "https://streams.invalid/manifest.json"
+        val title = "tt1234567"
+        val episode = "$title:1:2"
+        for (case in listOf("mixed", "competing", "profile edit", "addon edit", "pool", "indexer")) {
+            val transport = Transport()
+            val raw = transport.fixture.getJSONObject("meta").getJSONObject("meta").put("id", title)
+            raw.getJSONArray("videos").getJSONObject(0).put("id", episode).remove("streams")
+            val calls = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String>>()
+            transport.observeRequest = { input ->
+                val request = input.getJSONObject("request")
+                calls += input.getJSONArray("addons").getJSONObject(0).getString("transportUrl") to
+                    request.getString("resource") + "/" + request.getString("id")
+            }
+            // Unsupported resource legs yield no groups. The competing metadata peer
+            // also returns nothing, so Cinemeta wins the detail race deterministically.
+            transport.suppliesResource = { input ->
+                val resource = input.getJSONObject("request").getString("resource")
+                val url = input.getJSONArray("addons").getJSONObject(0).getString("transportUrl")
+                url == cinema && resource == "meta" || url == peer && resource == "stream"
+            }
+            catalogFixture(transport, secondProvider = peer, manifestUrl = cinema, fixtureScope = viewer,
+                configure = { state ->
+                    val records = state.getJSONObject("nativeSync").getJSONObject("addons")
+                        .getJSONObject("owner").getJSONObject("records")
+                    fun manifest(url: String) = records.getJSONObject(url).getJSONObject("value").getJSONObject("manifest")
+                    manifest(cinema).put("id", "com.linvo.cinemeta").put("resources", JSONArray(listOf("catalog", "meta")))
+                    val resources = JSONArray().put(JSONObject().put("name", "stream").put("types", JSONArray(listOf("series"))))
+                    if (case == "competing") resources.put("meta")
+                    manifest(peer).put("id", "fixture.streams").put("catalogs", JSONArray()).put("resources", resources)
+                    if (case == "profile edit") state.put("websiteProfileEditPending",
+                        NativeWebsiteProfileEdits.retain(viewer, JSONObject().put("events", JSONArray()),
+                            JSONObject().put("eventId", "awaiting-review").put("roster",
+                                JSONArray().put(JSONObject().put("id", "owner").put("name", "Pending")))))
+                    if (case == "addon edit") state.put("websiteAddonEditPending",
+                        NativeWebsiteAddonEdits.retain(viewer, NativeWebsiteAddonEdits.emptyPending(),
+                            WebsiteAddonFixtures.event().put("scope", viewer.accountID)))
+                }).use { session ->
+                val queries = java.util.concurrent.CopyOnWriteArrayList<String>()
+                var lease: SourceIndexAuthorization? = null
+                val pool = if (case != "pool") null else NativeSourceIndexSource(this@runBlocking,
+                    captureAuthorization = { original, owner ->
+                        SourceIndexLifecycle.issue({ original === session && original.acceptsSourceOwner(owner) },
+                            { null }).also { lease = it }
+                    }, fetch = { id, _ -> queries.add(id); emptyList() }, contribute = { _, _, _ -> })
+                val installed = NzbIndexerStore.Scope(DebridOwnerToken(DebridOwnerScope.Account(account), 1), "owner")
+                val document = NzbIndexerStore.Document(1L, listOf(NzbIndexerConfig("one", "One", "https://one.invalid/api")))
+                val indexer = if (case != "indexer") null else NzbSourceAggregator(
+                    captureScope = { installed }, readScope = { NzbIndexerStore.Read.Ready(document) },
+                    keyFor = { _, _, _ -> "fixture" }, scopeCurrent = { it == installed },
+                    searchReleases = { _, _, query, _ ->
+                        queries.add("${query.seriesImdbId}:${query.season}:${query.episode}")
+                        NzbSearchReport(Result.success(emptyList()))
+                    })
+                try {
+                    val repo = NativeCatalogRepository(nzbSourceAggregator = indexer, sourceIndexSource = pool) { session }
+                    val opening = NativeCatalogRepository.SeriesOpening(kotlin.time.TestTimeSource())
+                    val detail = repo.liveMeta(MediaType.SERIES, title, null, opening).getOrThrow()
+                    assertEquals(case, 1, calls.count { it == (cinema to "meta/$title") })
+                    assertTrue(case, calls.none { it.second.startsWith("stream/") } && queries.isEmpty())
+                    val updates = repo.initialSeriesStreams(detail, episode, "owner", opening).toList()
+                    assertEquals(case, if (case == "mixed") 1 else 2, calls.count { it == (cinema to "meta/$title") })
+                    assertEquals(case, 1, calls.count { it == (peer to "stream/$episode") })
+                    assertTrue(case, updates.last().terminal && updates.last().groups.any { it.base == peer && it.streams.isNotEmpty() })
+                    assertTrue(case, updates.none { it.selectionReady && it.groups.isEmpty() })
+                    assertEquals(case, if (pool != null || indexer != null) listOf(episode) else emptyList<String>(), queries.toList())
+                } finally { lease?.close() }
+            }
         }
     }
 
@@ -1473,6 +1872,98 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun finishWithinReadsOneAdmittedSnapshotAndRetiresIt() = runBlocking {
+        val runtime = Runtime()
+        open(runtime).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val token = checkNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+            fun row(offset: Long) = JSONObject().put("metaId", "tt12").put("videoId", "tt12")
+                .put("name", "Film").put("type", "movie").put("durationMs", 3_600_000)
+                .put("updatedAt", 100).put("watched", false).put("offsetMs", offset)
+            val film = MetaItem("tt12", MediaType.MOVIE, "Film")
+            repo.addToLibrary(film).getOrThrow()
+            runtime.playbackSnapshot = JSONObject().put("kind", "profile_playback").put("profileId", "owner")
+                .put("history", JSONArray()).put("continueWatching", JSONArray().put(row(1_200_000L)))
+            val reads = runtime.playbackReads
+            val first = repo.library(null).getOrThrow()
+            val facts = checkNotNull(first.finishTimes)
+            assertEquals(2_400_000L, facts.current()[film.type to film.id]?.remainingMs)
+            assertEquals(reads + 1, runtime.playbackReads)
+            val file = com.vortx.android.model.DownloadRecord(id = "film", contentId = "tt12", videoId = "tt12",
+                type = "movie", name = "Film", remoteURL = "", localFilename = "film.mp4",
+                state = com.vortx.android.model.DownloadState.COMPLETED)
+            val files = listOf(file) + (1..128).map { file.copy(id = "extra$it", contentId = "extra$it", videoId = "extra$it") }
+            val offline = checkNotNull(repo.downloadFinishTimes(files, "owner", token))
+            assertEquals(1, offline.current().size)
+            assertEquals(2_400_000L, offline.current()[file]?.remainingMs)
+            assertEquals(reads + 2, runtime.playbackReads)
+            assertNull(repo.downloadFinishTimes(listOf(file), "guest", token))
+            runtime.playbackSnapshot!!.put("continueWatching", JSONArray().put(row(2_500_000L)))
+            val refreshed = checkNotNull(repo.library(null).getOrThrow().finishTimes)
+            assertEquals(1_100_000L, refreshed.current()[film.type to film.id]?.remainingMs)
+            session.close()
+            assertTrue(refreshed.current().isEmpty())
+            assertTrue(offline.current().isEmpty())
+        }
+    }
+
+    @Test fun finishWithinRejectsRestrictedOfflineHistory() = runBlocking {
+        for (kids in listOf(true, false)) {
+            val runtime = Runtime()
+            val store = Store()
+            open(runtime, store).close()
+            val state = JSONObject(checkNotNull(store.value))
+            val policy = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner").getJSONObject("parental")
+            if (kids) policy.put("kids", true) else policy.put("maturityCeiling", 12)
+            store.value = state.toString()
+            open(runtime, store).use { session ->
+                val token = checkNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+                val reads = runtime.playbackReads
+                val file = com.vortx.android.model.DownloadRecord(id = "film", contentId = "tt12", videoId = "tt12",
+                    type = "movie", name = "Film", remoteURL = "", localFilename = "film.mp4",
+                    state = com.vortx.android.model.DownloadState.COMPLETED)
+                assertNull(NativeCatalogRepository { session }.downloadFinishTimes(listOf(file), "owner", token))
+                assertEquals(reads, runtime.playbackReads)
+            }
+        }
+    }
+
+    @Test fun statsRejectRestrictedAndRetiredHistoryBeforePublication() = runBlocking {
+        for (kids in listOf(true, false)) {
+            val runtime = Runtime()
+            val store = Store()
+            open(runtime, store).close()
+            val state = JSONObject(checkNotNull(store.value))
+            val policy = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner").getJSONObject("parental")
+            if (kids) policy.put("kids", true) else policy.put("maturityCeiling", 12)
+            store.value = state.toString()
+            open(runtime, store).use { session ->
+                val model = WatchStatsModel(NativeCatalogRepository { session })
+                val before = runtime.playbackReads
+                model.load()
+                assertEquals(before, runtime.playbackReads)
+                assertNull(model.state.value.stats)
+                assertNotNull(model.state.value.error)
+            }
+        }
+        open().use { original ->
+            open().use { replacement ->
+                var mounted = original
+                val repo = NativeCatalogRepository { mounted }
+                val model = WatchStatsModel(repo)
+                model.load()
+                assertNotNull(model.state.value.stats)
+                mounted = replacement
+                model.selectYear(null)
+                assertNull(model.state.value.stats)
+                val snapshot = repo.watchStatsSnapshot()
+                replacement.dispatch(listOf(JSONObject().put("type", "report_progress")
+                    .put("videoId", "other").put("positionMs", 4000)))
+                assertTrue(runCatching { repo.withWatchStatsSnapshot(snapshot) { true } }.isFailure)
+            }
+        }
+    }
+
     @Test fun `native stats keeps each unit date until the viewer selects a year`() = runBlocking {
         val runtime = Runtime()
         open(runtime).use { session ->
@@ -1493,13 +1984,19 @@ class VortxNativeSessionTest {
             assertNull(model.state.value.error)
             assertEquals(listOf(2025, 2024), model.state.value.availableYears)
             val all = model.state.value.stats!!
-            assertEquals(115.0, all.topTitles.single().seconds, 0.0)
+            assertEquals(0.0, all.topTitles.single().seconds, 0.0)
+            assertEquals(2, all.recordCount)
+            assertEquals(1, all.markCount)
+            assertEquals(2, model.state.value.calendar!!.activeDays(null))
             assertEquals(1, all.episodesCount)
             model.selectYear(2024)
-            assertEquals(100.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
+            assertEquals(1, model.state.value.stats!!.markCount)
+            assertEquals(0.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
             model.selectYear(2025)
             assertEquals(0, model.state.value.stats!!.episodesCount)
-            assertEquals(15.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
+            assertEquals(0, model.state.value.stats!!.markCount)
+            assertEquals(1, model.state.value.stats!!.recordCount)
+            assertEquals(0.0, model.state.value.stats!!.totalWatchSeconds, 0.0)
             model.selectYear(null)
             assertEquals(all, model.state.value.stats)
             assertEquals(reads, runtime.playbackReads)

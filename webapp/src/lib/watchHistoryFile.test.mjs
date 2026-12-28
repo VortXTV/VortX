@@ -40,6 +40,24 @@ test("the shared portable history fixtures agree across Apple, Android and web",
   }
 });
 
+test("Trakt history v1 uses exact units and distinct plays and rejects corrupt or unsafe files as a whole", async () => {
+  const { readTraktHistory } = await import("./watchHistoryFile.ts");
+  const fixture = name => readFileSync(new URL("../../../tests/fixtures/portable-history/" + name, import.meta.url));
+  const raw = fixture("trakt-v1.json");
+  assert.throws(() => readHistoryFile(raw));
+  assert.deepEqual(readTraktHistory(raw), JSON.parse(fixture("trakt-v1-expected.json")));
+  assert.throws(() => readTraktHistory(fixture("shared-valid.json")));
+  for (const [index, input] of JSON.parse(fixture("trakt-v1-invalid.json")).entries()) {
+    assert.throws(() => readTraktHistory(encoder.encode(input)), "Accepted unsafe row " + index);
+  }
+  const one = JSON.parse(raw)[0];
+  const bytes = encoder.encode(JSON.stringify(Array(50_001).fill(one)));
+  assert.ok(bytes.byteLength < historyByteLimit);
+  assert.throws(() => readTraktHistory(bytes));
+  assert.throws(() => readTraktHistory(new Uint8Array(historyByteLimit + 1)));
+  assert.throws(() => readTraktHistory(new Uint8Array([0xff, ...raw])));
+});
+
 test("JSON requires distinct fields and unsigned integer literals even if decoding would normalise them", () => {
   const valid = file([row]);
   for (const replacement of ['"version":1.0', '"version":1,"\\u0076ersion":1']) {

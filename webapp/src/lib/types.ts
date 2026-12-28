@@ -48,8 +48,10 @@ export interface Video {
   overview?: string;
   description?: string;
   thumbnail?: string;
+  rating?: number;
   season?: number;
   episode?: number;
+  seriesFinale?: boolean;
 }
 
 // StreamSource is flattened on the wire: url / ytId / infoHash / externalUrl sit at the top level.
@@ -70,6 +72,8 @@ export interface Stream {
 }
 
 export interface StreamBehaviorHints {
+  videoHash?: string;
+  videoSize?: number;
   bingeGroup?: string;
   filename?: string;
   notWebReady?: boolean;

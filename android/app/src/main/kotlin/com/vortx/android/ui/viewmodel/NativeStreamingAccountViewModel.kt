@@ -5,6 +5,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.vortx.android.engine.NativeAccountCoordinator
 import com.vortx.android.engine.NativeProfileAccess
+import com.vortx.android.profile.ProfilePreferenceCopy
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +27,8 @@ import kotlinx.coroutines.withContext
 internal class NativeStreamingAccountViewModel(private val accounts: NativeAccountCoordinator) : ViewModel() {
     class Prepared internal constructor(internal val target: NativeAccountCoordinator.StreamingTarget) { val profile get() = target.profile }
     class Editor internal constructor(internal val target: NativeProfileAccess.EditTarget,
-                                     internal val account: com.vortx.android.sync.SessionOwnerSnapshot.Account)
+                                     internal val account: com.vortx.android.sync.SessionOwnerSnapshot.Account,
+                                     internal val copyPreview: ProfilePreferenceCopy? = null)
     private val profiles = NativeProfileAccess(
         publicationAdmission = { runtime, action ->
             val account = accounts.accountFor(runtime)
@@ -134,8 +137,16 @@ internal class NativeStreamingAccountViewModel(private val accounts: NativeAccou
     }
     fun captureEditor(profile: UserProfile, adding: Boolean): Editor? = runCatching {
         val captured = profiles.captureEdit(profile, adding)
-        Editor(captured, checkNotNull(accounts.accountFor(captured.runtime)))
-    }.getOrElse { mutable.value = mutable.value.copy(message = "The profile changed. Reopen its editor."); null }
+        val account = checkNotNull(accounts.accountFor(captured.runtime))
+        val preview = if (adding) ProfileStore.sharedOrNull()?.previewPreferenceCopy(
+            profile, captured.runtime, account, captured.owner.profileID,
+        ) else null
+        Editor(captured, account, preview)
+    }.getOrElse { failure ->
+        if (failure is CancellationException) throw failure
+        mutable.value = mutable.value.copy(message = "The profile changed. Reopen its editor.")
+        null
+    }
     fun captureSelection(profile: UserProfile): Editor? = runCatching {
         val captured = profiles.captureSelection(profile)
         Editor(captured, checkNotNull(accounts.accountFor(captured.runtime)))

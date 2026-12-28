@@ -125,12 +125,12 @@ enum TraktServiceError: Error {
 }
 enum WatchTrial: Sendable {
     case normal, preflight, staleBeforeSend, offline, rateLimit, terminal, noReply, malformed, staleAfterSend, serverError
-    case missingID, invalidID, wrongMovie, wrongShape, wrongShow, wrongEpisode, failedHold, failedAck
+    case missingID, invalidID, missingTitle, wrongMovie, wrongShape, wrongShow, wrongEpisode, failedHold, failedAck
     @TaskLocal static var mode: WatchTrial = .normal
     @TaskLocal static var claimGate: WatchedPageFixture?
 }
 struct TrackerViewer: Sendable {
-    let profileID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
+    var profileID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
     @MainActor func isCurrent() -> Bool {
         !Task.isCancelled && (WatchTrial.mode != .staleBeforeSend || WatchedEngineEnvironment.shared.saves().count < 2)
     }
@@ -172,6 +172,10 @@ struct TraktService: Sendable {
         var movie: TraktMovie?
         var episode: TraktEpisode?
         var show: TraktShow?
+        switch item {
+        case .movie(let requested): movie = requested
+        case .episodeInShow(let requested, let detail): show = requested; episode = detail
+        }
         switch WatchTrial.mode {
         case .offline: throw AuthenticatedHTTPTransportError.requestNotSent
         case .rateLimit: throw TraktServiceError.rateLimited
@@ -183,6 +187,7 @@ struct TraktService: Sendable {
             WatchedEngineEnvironment.shared.changeSession(WatchedEngineCases.otherSession)
             throw WatchedTestFailure.transport
         case .missingID: id = nil
+        case .missingTitle: movie = nil; show = nil
         case .invalidID: id = 0
         case .wrongMovie: movie = TraktMovie(ids: TraktIDs(tmdb: 999))
         case .wrongShape: episode = TraktEpisode(season: 1, number: 2)
@@ -453,23 +458,49 @@ enum WatchedEngineCases {
         try preserved(saved, knownCount: usable.count)
         let reloaded = try seed(WatchedPageFixture([]), data: saved)
         await reloaded.fixtureDrain(session)
-        try watchedExpect(WatchedEngineEnvironment.shared.calls() == [
-            "watched-episode-0-2", "watched-movie", "watchlist-add-show", "watchlist-add-show",
-            "watchlist-remove-movie", "rating-set", "rating-set", "rating-remove"
-        ], "valid actions execute their exact shape; no quarantined row becomes a movie or silent successful deletion")
-        guard let drained = WatchedEngineEnvironment.shared.saves().last else {
-            throw WatchedTestFailure.check("valid action controls did not drain")
+        try watchedExpect(WatchedEngineEnvironment.shared.calls().isEmpty && reloaded.fixtureState().4.count == usable.count,
+                          "unowned edits and legacy watches without an event id must stay held without replay")
+        guard let drained = WatchedEngineEnvironment.shared.data() else {
+            throw WatchedTestFailure.check("review lost the protected queue")
         }
-        try preserved(drained, knownCount: 0)
+        try preserved(drained, knownCount: usable.count)
         let quarantined = try seed(WatchedPageFixture([]), data: drained)
-        try watchedExpect(quarantined.fixtureState().4.isEmpty, "quarantine survives a second reload")
+        try watchedExpect(quarantined.fixtureState().4.count == usable.count, "quarantine survives a second reload")
         await quarantined.fixtureDrain(session)
         try watchedExpect(WatchedEngineEnvironment.shared.calls().isEmpty &&
                           WatchedEngineEnvironment.shared.data() == drained,
-                          "unusable known rows never execute or disappear on a later drain")
-        try await queuedWatchAcknowledgement(usable[1])
+                          "unusable rows never execute or disappear on a later review")
+        let trusted = row(#""kind":"watched","isSeries":false,"tmdb":124,"watchProfileID":"11111111-1111-1111-1111-111111111111","watchEventID":"22222222-2222-2222-2222-222222222222""#)
+        try await queuedWatchAcknowledgement(trusted)
+        try await reviewScope(trusted)
         try await liveWatchedStops(usable[1])
         try await saturatedWatchedStops()
+    }
+
+    static func reviewScope(_ movie: Data) async throws {
+        let env = WatchedEngineEnvironment.shared
+        let engine = try seed(WatchedPageFixture([]), data: replacingPending([movie, movie]))
+        let foreign = await engine.review(viewer: TrackerViewer(profileID: UUID()), session: session)
+        let other = await engine.review(viewer: TrackerViewer(), session: otherSession)
+        try watchedExpect(foreign?.pending == 0 && foreign?.uncertain == 0 && other == nil, "review respects profile and token")
+        guard let review = await engine.review(viewer: TrackerViewer(), session: session) else {
+            throw WatchedTestFailure.check("missing local review")
+        }
+        try watchedExpect(review.pending == 1 && review.uncertain == 0 && env.calls().isEmpty,
+                          "inspection deduplicates exact events without sending")
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<5 {
+                group.addTask { await WatchTrial.$mode.withValue(.offline) { _ = await engine.retry(review) } }
+            }
+        }
+        try watchedExpect(env.calls() == ["watched-movie"] && engine.fixtureState().4.count == 1,
+                          "even a proven non-send consumes that confirmation once")
+        guard let refreshed = await engine.review(viewer: TrackerViewer(), session: session) else {
+            throw WatchedTestFailure.check("missing refreshed review")
+        }
+        env.changeSession(otherSession)
+        await engine.retry(refreshed)
+        try watchedExpect(env.calls().count == 1 && engine.fixtureState().4.count == 1, "token replacement blocks a stale tap")
     }
 
     static func queuedWatchAcknowledgement(_ movie: Data) async throws {
@@ -542,7 +573,7 @@ enum WatchedEngineCases {
             try watchedExpect(env.calls().count == 1 && reopened.fixtureState().4.isEmpty,
                               "the known unsent intent survives restart and may complete once")
         }
-        for mode in [WatchTrial.noReply, .malformed, .serverError, .staleAfterSend, .missingID, .invalidID,
+        for mode in [WatchTrial.noReply, .malformed, .serverError, .staleAfterSend, .missingID, .invalidID, .missingTitle,
                      .wrongMovie, .wrongShape, .wrongShow, .wrongEpisode, .failedAck] {
             let engine = try seed(WatchedPageFixture([]), data: empty)
             await play(engine, event, mode, mode == .wrongShow || mode == .wrongEpisode ? episode : movie)
@@ -577,8 +608,8 @@ enum WatchedEngineCases {
 
         let duplicate = try seed(WatchedPageFixture([]), data: replacingPending([legacy, legacy]))
         await duplicate.fixtureDrain(session)
-        try watchedExpect(env.calls().count == 1 && duplicate.fixtureState().4.isEmpty,
-                          "an acknowledged duplicate legacy watch cannot survive the merge")
+        try watchedExpect(env.calls().isEmpty && duplicate.fixtureState().4.count == 1,
+                          "a duplicate legacy watch remains held without a trusted event id")
         let held = try JSONEncoder().encode(JSONDecoder().decode(TraktSyncEngine.PendingPush.self, from: legacy).heldWatch)
         for order in [[legacy, held], [held, legacy]] {
             let conflict = try seed(WatchedPageFixture([]), data: replacingPending(order))
@@ -610,10 +641,8 @@ enum WatchedEngineCases {
             }
         }
         let retained = full.fixtureState().4
-        try watchedExpect(env.calls() == ["watched-movie"] && retained.count == 200 &&
-                          Array(retained.dropLast()) == Array(holds.dropFirst()) &&
-                          retained.last?.watchEventID == next && retained.last?.kind == .unconfirmedWatch,
-                          "a new play can displace the oldest inactive hold at the existing row limit")
+        try watchedExpect(env.calls().isEmpty && retained == holds,
+                          "at capacity refuse a new send without discarding an older hold")
         let reopened = try seed(WatchedPageFixture([]), data: env.data())
         await reopened.fixtureDrain(session)
         try watchedExpect(env.calls().isEmpty && reopened.fixtureState().4 == retained,
@@ -622,8 +651,8 @@ enum WatchedEngineCases {
         let active = watch(202)
         let list = Push(kind: .watchlistAdd, isSeries: false, imdb: nil, tmdb: 203,
                         season: nil, episode: nil, sessionID: session)
-        let rating = Push(kind: .ratingSet, isSeries: false, imdb: nil, tmdb: 204,
-                          season: nil, episode: nil, sessionID: session, rating: 7)
+        let addition = Push(kind: .watchlistAdd, isSeries: false, imdb: nil, tmdb: 204,
+                            season: nil, episode: nil, sessionID: session, watchProfileID: viewer.profileID)
         let mixed = try snapshot([active, list] + Array(holds.prefix(198)))
         for phase in [0, 1] {
             let engine = try seed(WatchedPageFixture([]), data: mixed)
@@ -635,16 +664,16 @@ enum WatchedEngineCases {
                 }
             }
             try await gate.waitForPause()
-            engine.enqueue(rating)
+            engine.enqueue(addition)
             let during = engine.fixtureState().4
             await gate.resume()
             await drain.value
             try watchedExpect(during.count == 200 && during.first == (phase == 0 ? active : active.heldWatch) &&
-                              during.contains(list) && during.contains(rating) && !during.contains(holds[0]),
-                              "a concurrent rating protects both preflight and dispatched watches")
+                              during.contains(list) && !during.contains(addition) && during.contains(holds[0]),
+                              "the limit protects all holds and in-flight writes while a new addition arrives")
             let after = try seed(WatchedPageFixture([]), data: env.data())
             await after.fixtureDrain(session)
-            try watchedExpect(env.calls() == ["rating-set"] && after.fixtureState().4.count == 198 &&
+            try watchedExpect(env.calls().isEmpty && after.fixtureState().4.count == 200 &&
                               after.fixtureState().4.contains(active.heldWatch),
                               "the drain cannot revive a retired hold, lose the active claim or replay a lost reply")
         }
@@ -763,11 +792,12 @@ enum WatchedEngineCases {
         let reloaded = try seed(WatchedPageFixture([]), data: saved)
         try watchedExpect(reloaded.fixtureState().4.count == 1, "quarantined rows stay non-executable on reload")
         await reloaded.fixtureDrain(session)
-        guard let drained = WatchedEngineEnvironment.shared.saves().last else {
-            throw WatchedTestFailure.check("actual known-row queue drain did not save")
+        guard let drained = WatchedEngineEnvironment.shared.data() else {
+            throw WatchedTestFailure.check("review lost protected data")
         }
-        try verifyOpaque(drained, knownCount: 0)
-        try watchedExpect(reloaded.fixtureState().4.isEmpty, "known queue row drains without executing opaque actions")
+        try verifyOpaque(drained, knownCount: 1)
+        try watchedExpect(reloaded.fixtureState().4.count == 1 && WatchedEngineEnvironment.shared.calls().isEmpty,
+                          "a legacy rating stays held alongside opaque actions")
 
         // A proven other-session envelope is reset; opaque extensions never migrate to the successor.
         WatchedEngineEnvironment.shared.configure(session: otherSession, loaded: input,

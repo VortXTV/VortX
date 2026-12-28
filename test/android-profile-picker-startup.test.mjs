@@ -27,13 +27,12 @@ test('the first displayed image and both preloads share winning URL and bounded 
     assert.equal((source.match(/\.scale\(coil3\.size\.Scale\.FIT\)/g) ?? []).length, 2);
     assert.equal((source.match(/\.precision\(coil3\.size\.Precision\.INEXACT\)/g) ?? []).length, 2);
     assert.match(fallback, /decodeScale: coil3\.size\.Scale = coil3\.size\.Scale\.FILL/);
-    // Crossfade is now an independent optional request setting. The bounded decode branch
-    // still uses the caller's scale and INEXACT precision; the no-options path keeps a URL model.
-    assert.match(fallback, /val model = if \(maxDecodePx != null \|\| crossfade != null\) \{/);
-    assert.match(fallback, /ImageRequest\.Builder\(context\)\.data\(url\)\.apply \{/);
-    assert.match(fallback, /maxDecodePx\?\.let \{\s*size\(it\)\.scale\(decodeScale\)\.precision\(coil3\.size\.Precision\.INEXACT\)/);
-    assert.match(fallback, /crossfade\?\.let \{ requested -> crossfade\(requested\) \}/);
-    assert.match(fallback, /\}\.build\(\)\s*\} else \{\s*url\s*\}\s*AsyncImage\(\s*model = model,/);
+    // A fixed picker decode bypasses adaptive browsing sizes and keeps the preload's scale.
+    assert.match(fallback, /val effects = if \(maxDecodePx == null\) LocalVisualEffects\.current else null\s*val limit = effects\?\.artworkLimitPx/);
+    assert.match(fallback, /val fade = if \(effects\?\.lightweight == true\) false else crossfade/);
+    assert.match(fallback, /val model = remember\(context, url, measured, limit, moving, maxDecodePx, decodeScale, fade\) \{\s*if \(limit == null && maxDecodePx == null && fade == null\) url\s*else ImageRequest\.Builder\(context\)\.data\(url\)\.apply \{/);
+    assert.match(fallback, /else if \(maxDecodePx != null\) \{\s*size\(maxDecodePx\)\.scale\(decodeScale\)\.precision\(coil3\.size\.Precision\.INEXACT\)/);
+    assert.match(fallback, /fade\?\.let \{ requested -> crossfade\(requested\) \}\s*\}\.build\(\)\s*\}\s*AsyncImage\(\s*model = model,/);
     assert.match(fallback, /^    contentScale: ContentScale = ContentScale\.Crop,/m);
     assert.match(fallback, /contentScale = contentScale,/);
     assert.match(source, /private const val PICKER_ARTWORK_DECODE_PX = 1920/);

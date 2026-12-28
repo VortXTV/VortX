@@ -45,6 +45,12 @@ internal class NzbIndexerStore(
 
     fun isCurrent(scope: Scope): Boolean = nzbStoreScopeIsCurrent(scope, currentOwner(), currentProfileId())
 
+    /** Called inside a source request that also pins the foreground account and playback epoch. */
+    fun deliveryWitness(scope: Scope): () -> Boolean {
+        val unchanged = NzbIndexerEdits.witness()
+        return { unchanged() && currentProfileId()?.trim() == scope.profileId }
+    }
+
     fun read(): Read = captureScope()?.let(::read) ?: Read.Stale
 
     fun read(scope: Scope): Read {
@@ -107,7 +113,7 @@ internal class NzbIndexerStore(
         return mutateCurrentOwner(scope.owner) {
             isCurrent(scope) &&
                 (!requireExpectedRevision || nzbReadMatchesRevision(read(scope), expectedRevision)) &&
-                secure.set(storageKey(scope), encoded)
+                NzbIndexerEdits.write { secure.set(storageKey(scope), encoded) }
         }
     }
 
@@ -130,7 +136,7 @@ internal class NzbIndexerStore(
         return mutateCurrentOwner(scope.owner) {
             isCurrent(scope) &&
                 (!requireExpectedRevision || nzbReadMatchesRevision(read(scope), expectedRevision)) &&
-                secure.set(storageKey(scope), encoded)
+                NzbIndexerEdits.write { secure.set(storageKey(scope), encoded) }
         }
     }
 
@@ -209,6 +215,23 @@ internal class NzbIndexerStore(
         const val MAX_INDEXERS = 8
         const val MAX_KEY_BYTES = 4_096
         const val MAX_DOCUMENT_BYTES = 128 * 1024
+    }
+}
+
+/** The search and settings screens use separate stores. Invalidate a pending result before a
+ * secure write starts, even when the write fails. The caller never waits on disk to check it. */
+internal object NzbIndexerEdits {
+    @Volatile private var generation: Any? = Any()
+
+    fun witness(): () -> Boolean {
+        val captured = generation
+        return { captured != null && generation === captured }
+    }
+
+    @Synchronized
+    fun write(mutation: () -> Boolean): Boolean {
+        generation = null
+        return try { mutation() } finally { generation = Any() }
     }
 }
 

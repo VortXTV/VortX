@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,9 +25,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.LocalContinueShelf
+import com.vortx.android.ui.components.activate
+import com.vortx.android.ui.components.continueActionLabel
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -42,14 +48,19 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.ui.components.BrowseMotion
+import com.vortx.android.ui.components.CardTrailerMenu
+import com.vortx.android.ui.components.canOfferCardTrailer
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
-import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.home.CollectionsHubSnapshot
 import com.vortx.android.home.TOP_PICKS_CATALOG_ID
 import com.vortx.android.home.SIMKL_WATCHLIST_CATALOG_ID
@@ -57,12 +68,26 @@ import com.vortx.android.home.TRAKT_WATCHLIST_CATALOG_ID
 import com.vortx.android.home.UPCOMING_EPISODES_CATALOG_ID
 import com.vortx.android.home.UPCOMING_MOVIES_CATALOG_ID
 import com.vortx.android.home.HomeRail
+import com.vortx.android.home.HOME_RECENT_ID
+import com.vortx.android.home.isHomeContinue
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.home.PhoneHeroPolicy
 import com.vortx.android.ui.home.PhoneHeroRequest
 import com.vortx.android.ui.HomeRowItem
+import com.vortx.android.ui.components.rememberPresentedHomeRows
+import com.vortx.android.ui.homeFolderReturnIndex
+import com.vortx.android.ui.components.HomeFolderButton
+import com.vortx.android.ui.components.HomeLayoutButton
+import com.vortx.android.ui.components.HomeGenreBoard
+import com.vortx.android.ui.components.HomeGenreGrid
+import com.vortx.android.ui.components.HomeGenreSurface
+import com.vortx.android.home.HomeRailSurface
+import com.vortx.android.ui.components.rememberHomeLayout
+import com.vortx.android.ui.components.LocalHomeReleaseDay
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.collectionsHubSlot
 import com.vortx.android.ui.homeRowKey
+import com.vortx.android.ui.homePagingIndex
 import com.vortx.android.ui.homeRowsWithHub
 import com.vortx.android.ui.normalizeHomeCatalogs
 import com.vortx.android.ui.components.TraktHomeBadges
@@ -78,7 +103,10 @@ import com.vortx.android.ui.components.preferredArtworkCandidates
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.rememberReducedMotion
+import com.vortx.android.ui.tv.ExpandPreview
+import com.vortx.android.ui.tv.HeroTrailerChrome
 import com.vortx.android.ui.tv.HeroTrailerLayer
+import com.vortx.android.ui.tv.trailerOverlay
 import com.vortx.android.ui.viewmodel.HomeViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -95,8 +123,12 @@ fun HomeScreen(
     onDiscover: (() -> Unit)? = null,
     onBrowseCatalog: ((Catalog) -> Unit)? = null,
     onCatalogItem: ((MetaItem) -> Unit)? = null,
+    opensQuickView: Boolean = false,
     onQuickView: ((MetaItem) -> Unit)? = null,
     onImportedCollections: (() -> Unit)? = null,
+    onAddons: (() -> Unit)? = null,
+    liveRow: (@Composable () -> Unit)? = null,
+    onCalendarStation: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)? = null,
 ) {
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { viewModel.refreshContinueWatchingOnFocus() }
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -104,8 +136,6 @@ fun HomeScreen(
     val collectionBrowse by viewModel.collectionBrowse.collectAsStateWithLifecycle()
     val hubOrder by viewModel.collectionsHubOrder.collectAsStateWithLifecycle()
     val hubHidden by viewModel.collectionsHubHidden.collectAsStateWithLifecycle()
-    val appContext = LocalContext.current.applicationContext
-    val lastStreamStore = remember(appContext) { LastStreamStore(appContext) }
 
     if (collectionBrowse.target != null) {
         CollectionsBrowseScreen(
@@ -122,42 +152,56 @@ fun HomeScreen(
 
     when (val s = state) {
         is UiState.Loading -> LoadingColumn(modifier)
-        is UiState.Error -> ErrorState(s.message, onRetry = viewModel::load, modifier = modifier)
-        is UiState.Success ->
+        is UiState.Error -> Column(modifier.fillMaxSize()) {
+            HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
+            liveRow?.invoke()
+            ErrorState(s.message, onRetry = viewModel::load, modifier = Modifier.weight(1f))
+        }
+        is UiState.Success -> HomeGenreSurface(viewModel, s.data, HomeRailSurface.PHONE) { genres ->
             // Belt-and-braces: the ViewModel never publishes an empty Success today, but if that
             // contract ever regresses, render the composed empty state -- a bare black Home screen
             // (a symptom seen on device) must be unrepresentable here.
-            if (s.data.isEmpty()) {
-                EmptyState(
-                    "No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
-                    modifier,
-                )
+            if (genres.catalogs.isEmpty()) {
+                Column(modifier.fillMaxSize()) {
+                    HomeLayoutButton(false, onAddons, onImportedCollections, Modifier.padding(VortXTheme.spacing.edge), onItem = onItem)
+                    com.vortx.android.ui.components.UpcomingEntry(viewModel, onItem, onCalendarStation)
+                    if (liveRow != null) liveRow() else EmptyState("No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
+                        Modifier.weight(1f))
+                }
             } else {
                 TraktHomeBadges(viewModel, s.data) {
-                    HomeContent(
-                        s.data,
-                        collections,
-                        hubOrder,
-                        hubHidden,
-                        onItem,
-                        onDirectResume,
-                        onDiscover,
-                        onBrowseCatalog,
-                        onCatalogItem,
-                        onQuickView,
-                        onImportedCollections,
-                        lastStreamStore,
-                        viewModel,
-                        modifier,
-                    )
+                    com.vortx.android.ui.components.MovieFocusHome(viewModel, s.data, modifier,
+                        usesQuickView = opensQuickView) { homeModifier ->
+                        HomeContent(
+                            s.data,
+                            genres,
+                            collections,
+                            hubOrder,
+                            hubHidden,
+                            onItem,
+                            onDirectResume,
+                            onDiscover,
+                            onBrowseCatalog,
+                            onCatalogItem,
+                            onQuickView,
+                            onImportedCollections,
+                            onAddons,
+                            viewModel,
+                            homeModifier,
+                            liveRow,
+                            onCalendarStation,
+                        )
+                    }
                 }
             }
+        }
     }
 }
 
 @Composable
 private fun HomeContent(
-    catalogs: List<Catalog>,
+    sourceRows: List<Catalog>,
+    genres: HomeGenreBoard,
     collections: CollectionsHubSnapshot,
     hubOrder: List<HomeRail>,
     hubHidden: Boolean,
@@ -168,27 +212,28 @@ private fun HomeContent(
     onCatalogItem: ((MetaItem) -> Unit)?,
     onQuickView: ((MetaItem) -> Unit)?,
     onImportedCollections: (() -> Unit)?,
-    lastStreamStore: LastStreamStore,
+    onAddons: (() -> Unit)?,
     viewModel: HomeViewModel,
     modifier: Modifier,
+    liveRow: (@Composable () -> Unit)?,
+    onCalendarStation: ((com.vortx.android.iptv.LiveViewModel, MetaItem, String) -> Unit)?,
 ) {
+    val shelf = LocalContinueShelf.current
+    val catalogs = genres.catalogs
     val visibleCatalogs = remember(catalogs) { normalizeHomeCatalogs(catalogs) }
     // The hub is not a catalog, so the hero candidate pool is unaffected by it.
     val heroCatalogs = remember(visibleCatalogs) { com.vortx.android.home.continueWatchingHeroCatalogs(visibleCatalogs) }
     val heroCatalog = heroCatalogs.firstOrNull()
     val heroCandidates = remember(heroCatalogs) { PhoneHeroPolicy.candidates(heroCatalogs) }
     val initialHero = heroCandidates.firstOrNull()
-    val savedStream = initialHero?.let { lastStreamStore.load() }
     val downloadRecords by com.vortx.android.downloads.DownloadStore.records.collectAsStateWithLifecycle()
     val renderedHeroDownload = initialHero?.let { com.vortx.android.downloads.continueWatchingDownloadTarget(it) }
         ?.let { target -> downloadRecords.singleOrNull(target::matches)?.id }
-    // WHY audit R01: direct resume belongs only to the first Continue Watching hero, never ordinary cards.
-    // An up-next hero names a finished episode: it opens Detail on the next one, never replays the old link.
-    val heroCanDirectResume = heroCatalog?.id == "continue" && !heroCatalog.readOnly && initialHero != null &&
-        initialHero.preferredEpisode?.upNext != true && (renderedHeroDownload != null || savedStream?.let {
-        it.mediaId == initialHero.id && it.mediaType == initialHero.type && it.positionMs > 0L &&
-            !it.url.startsWith("file:", ignoreCase = true)
-    } == true)
+    // The leading local card can resolve a fresh source even when progress came from another device.
+    val heroCanDirectResume = heroCatalog != null && isHomeContinue(heroCatalog.id) && !heroCatalog.readOnly &&
+        initialHero != null && heroCatalog.items.firstOrNull() === initialHero &&
+        initialHero.continueWatchingUnavailableMessage == null &&
+        (initialHero.resumeSeconds != null || initialHero.preferredEpisode?.upNext == true || renderedHeroDownload != null)
     val hubShown = collections.isVisible && !hubHidden
     val forYouUi by viewModel.forYouUi.collectAsStateWithLifecycle()
     val catalogLayoutNote by viewModel.catalogLayoutNote.collectAsStateWithLifecycle()
@@ -202,17 +247,36 @@ private fun HomeContent(
     LaunchedEffect(forYouUi) { if (interestsPicker == null && viewModel.claimFirstRunOffer()) openInterests(true) }
     val forYouContext = androidx.compose.ui.platform.LocalContext.current
     val forYouText = remember(forYouContext) { com.vortx.android.foryou.ForYouText(forYouContext) }
-    val rows = remember(visibleCatalogs, hubShown, hubOrder, forYouUi.showInvite) {
+    val access = rememberHomeLayout()
+    val layout = access?.layout
+    var expanded by androidx.compose.runtime.saveable.rememberSaveable(access?.owner?.key) { mutableStateOf<String?>(null) }
+    var returning by remember(access?.owner) { mutableStateOf<String?>(null) }
+    val baseRows = remember(visibleCatalogs, hubShown, hubOrder, forYouUi.showInvite) {
         com.vortx.android.ui.homeRowsWithForYou(
             homeRowsWithHub(visibleCatalogs, if (hubShown) collectionsHubSlot(visibleCatalogs, hubOrder) else null),
             hubOrder, forYouUi.showInvite,
         )
     }
+    val rows = rememberPresentedHomeRows(baseRows, access, expanded, genres)
+    var genreGrid by remember(access) { mutableStateOf<String?>(null) }
+    genreGrid?.let { id ->
+        val selected = rows.filterIsInstance<HomeRowItem.CatalogRow>().firstOrNull { it.key == id }
+        if (selected != null && (genres.filtered(selected.catalog) || selected.style != null))
+            HomeGenreGrid(genres, selected.catalog, { genreGrid = null }, rowLandscape = selected.style?.landscape,
+                onPage = viewModel::loadNextPage, onItem = onCatalogItem ?: onItem)
+        else LaunchedEffect(id) { genreGrid = null }
+    }
+    fun toggleFolder(id: String) {
+        if (expanded == id) { returning = id; expanded = null } else expanded = id
+    }
+    androidx.activity.compose.BackHandler(enabled = expanded != null && interestsPicker == null) {
+        expanded?.let(::toggleFolder)
+    }
     interestsPicker?.let { open ->
         com.vortx.android.ui.foryou.ForYouPickerDialog(open.first, open.second, com.vortx.android.ui.foryou.phoneForYouChip,
             VortXTheme.spacing.edge) { open.first.close(); if (interestsPicker === open) interestsPicker = null }
     }
-    val lastCatalogId = visibleCatalogs.lastOrNull()?.id
+    val pagingIndex = remember(rows) { homePagingIndex(rows) }
     // The featured hero is the first item of the first rail (Continue Watching, else the leading add-on
     // catalog) -- the SAME data the rails below already render. It now loads that title's real
     // backdrop/poster art (see [HeroHeader]), so the earlier large-screen gate (which hid the hero on
@@ -221,6 +285,17 @@ private fun HomeContent(
     // art plus the height cap in [HeroHeader], the panel reads as intentional at any width. The blank
     // hero the device round hit was this billboard never binding any image at all.
     val homeListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(returning, rows) {
+        val id = returning ?: return@LaunchedEffect
+        homeFolderReturnIndex(rows, id)?.let { index ->
+            val before = 1 + listOf(catalogLayoutNote, onDiscover != null, initialHero != null, liveRow != null).count { it }
+            homeListState.scrollToItem(before + index)
+        }
+        returning = null
+    }
+    LaunchedEffect(rows, expanded) {
+        if (expanded != null && rows.none { it is HomeRowItem.FolderRow && it.folder.id == expanded }) expanded = null
+    }
     LaunchedEffect(catalogLayoutNote) {
         if (!catalogLayoutNote) return@LaunchedEffect
         // The note usually turns up after Home is drawn, as more catalogs load. A keyed list keeps the row that
@@ -231,6 +306,7 @@ private fun HomeContent(
             homeListState.animateScrollToItem(0)
         }
     }
+    BrowseMotion(homeListState) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         state = homeListState,
@@ -248,12 +324,20 @@ private fun HomeContent(
         // A single explicit doorway keeps Home and Discover connected without duplicating Discover's
         // filters or creating a second navigation owner. It is optional for callers such as previews.
         item(key = "vortx.home.surprise") {
-            com.vortx.android.ui.randompick.HomeSurpriseControl(
-                onPick = {
-                    viewModel.pickHomeSurprise()?.let { onItem(it); true } ?: false
-                },
+            androidx.compose.foundation.layout.FlowRow(
                 modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
-            )
+                horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+            ) {
+                val recommendations = com.vortx.android.ui.components.LocalHomeRecommendations.current
+                com.vortx.android.ui.randompick.HomeSurpriseControl(
+                    onPick = { viewModel.pickHomeSurprise(recommendations?.snapshot)?.let { onItem(it); true } ?: false },
+                )
+                com.vortx.android.ui.components.HomePickTogether(
+                    viewModel, sourceRows, rows, genres, onItem, tv = false,
+                )
+                com.vortx.android.ui.components.UpcomingEntry(viewModel, onItem, onCalendarStation)
+                HomeLayoutButton(false, onAddons, onImportedCollections, onItem = onItem)
+            }
         }
         onDiscover?.let { discover ->
             item {
@@ -276,33 +360,44 @@ private fun HomeContent(
                 }
                 PhoneHeroHeader(
                     candidates = heroCandidates,
-                    trailerVisible = visible,
+                    trailerVisible = visible && interestsPicker == null && genreGrid == null,
                     onItem = { item ->
                         if (item.continueWatchingPermit == null || viewModel.isContinueWatchingTapCurrent(item)) onItem(item)
                     },
                     // Direct resume remains an affordance only for the leading Continue Watching title.
                     onDirectResume = if (heroCanDirectResume) { item ->
-                        viewModel.localContinueWatchingResume(item, renderedHeroDownload)?.let(onDirectResume)
+                        viewModel.localContinueWatchingResume(item, renderedHeroDownload)?.let {
+                            shelf.activate(it, false, onDirectResume, onItem)
+                        }
                     } else null,
                     directResumeIdentity = initialHero.let(PhoneHeroPolicy::identity).takeIf { heroCanDirectResume },
                 )
             }
         }
-        itemsIndexed(rows, key = { _, row -> homeRowKey(row) }) { _, row ->
+        if (liveRow != null) item(key = "vortx.home.live") { liveRow() }
+        itemsIndexed(rows, key = { _, row -> homeRowKey(row) }) { index, row ->
+            if (index == pagingIndex) LaunchedEffect(visibleCatalogs.size, homeRowKey(row)) { viewModel.loadMoreRows() }
             when (row) {
                 HomeRowItem.HubRow ->
                     CollectionsHub(collections, viewModel::openCollection, viewModel::retryCollectionsHub,
                         onImportedCollections = onImportedCollections)
                 HomeRowItem.ForYouHeader -> com.vortx.android.ui.foryou.ForYouHeaderPhone { openInterests(false) }
                 HomeRowItem.ForYouInvite -> com.vortx.android.ui.foryou.ForYouInvitePhone { openInterests(false) }
+                is HomeRowItem.FolderRow -> {
+                    HomeFolderButton(row, false, expanded == row.folder.id, layout?.pinned?.contains(row.folder.id) == true,
+                        Modifier.padding(horizontal = VortXTheme.spacing.edge)) { toggleFolder(row.folder.id) }
+                }
                 is HomeRowItem.CatalogRow -> {
                     val catalog = row.catalog
-                    if (catalog.id == lastCatalogId) {
-                        LaunchedEffect(rows.size, catalog.id) { viewModel.loadMoreRows() }
+                    if (row.releases != null) {
+                        CompositionLocalProvider(LocalHomeReleaseDay provides row.releases) {
+                            PosterRail(catalog, onItem = onCatalogItem ?: onItem, onQuickView = onQuickView)
+                        }
+                        return@itemsIndexed
                     }
+                    genres.Load(catalog)
                     // The leading Continue Watching rail carries the editorial kicker, like tvOS.
-                    val eyebrow = when (catalog.id) {
-                        "continue" -> "Pick up where you left off"
+                    val eyebrow = if (isHomeContinue(catalog.id)) "Pick up where you left off" else when (catalog.id) {
                         TOP_PICKS_CATALOG_ID -> "Based on what you watch"
                         UPCOMING_EPISODES_CATALOG_ID, UPCOMING_MOVIES_CATALOG_ID -> "Coming soon"
                         TRAKT_WATCHLIST_CATALOG_ID -> "From Trakt"
@@ -311,32 +406,40 @@ private fun HomeContent(
                     }
                     PosterRail(
                         catalog = catalog,
+                        rowLandscape = row.style?.landscape,
                         // Only ordinary catalog taps are redirected to the optional Quick View. Continue
                         // Watching keeps its established direct-detail/resume behavior and long-press menu.
                         onItem = { item ->
                             when {
-                                catalog.id == "continue" && !viewModel.isContinueWatchingTapCurrent(item) -> Unit
-                                catalog.id == "continue" && catalog.readOnly -> onItem(item)
-                                catalog.id == "continue" -> viewModel.localContinueWatchingResume(item)?.let(onDirectResume)
+                                !genres.accepts(catalog, item) -> Unit
+                                isHomeContinue(catalog.id) && !viewModel.isContinueWatchingTapCurrent(item) -> Unit
+                                isHomeContinue(catalog.id) && catalog.readOnly -> onItem(item)
+                                isHomeContinue(catalog.id) -> viewModel.localContinueWatchingResume(item)?.let {
+                                    shelf.activate(it, false, onDirectResume, onItem)
+                                }
+                                catalog.id == HOME_RECENT_ID -> onItem(item)
                                 onCatalogItem != null -> onCatalogItem(item)
                                 else -> onItem(item)
                             }
                         },
+                        onContinueDetails = { item -> if (viewModel.isContinueWatchingTapCurrent(item)) onItem(item) },
                         onRemoveFromContinueWatching = viewModel::removeFromContinueWatching,
                         eyebrow = eyebrow,
                         onEndReached = if (catalog.hasNextPage) {
-                            { viewModel.loadNextPage(catalog) }
+                            { genres.page(catalog, viewModel::loadNextPage) }
                         } else {
                             null
                         },
                         // Engine/CW rows retain repository paging; client rails open their published Home
                         // projection. Every shelf therefore has a complete grid without a duplicate fetch.
-                        onSeeAll = onBrowseCatalog?.let { browse -> { browse(catalog) } },
-                        onQuickView = onQuickView,
+                        onSeeAll = if (genres.filtered(catalog) || row.style != null) ({ genreGrid = row.key })
+                            else onBrowseCatalog?.let { browse -> { browse(catalog) } },
+                        onQuickView = onQuickView?.let { open -> { item -> if (genres.accepts(catalog, item)) open(item) } },
                     )
                 }
             }
         }
+    }
     }
 }
 
@@ -363,6 +466,9 @@ private fun PhoneHeroHeader(
     directResumeIdentity: String?,
 ) {
     val reducedMotion = rememberReducedMotion()
+    val primary = LocalContinueShelf.current?.options?.touch
+    val primaryLabel = if (primary == null || primary == com.vortx.android.home.ContinueAction.PLAY)
+        stringResource(R.string.continue_watching_resume) else continueActionLabel(primary)
     val candidateIds = remember(candidates) { candidates.map(PhoneHeroPolicy::identity) }
     var selectedIdentity by remember { mutableStateOf(candidateIds.firstOrNull()) }
     var selectedIndex by remember { mutableLongStateOf(0L) }
@@ -379,15 +485,22 @@ private fun PhoneHeroHeader(
     }
     val index = selectedIndex.toInt().coerceIn(0, candidates.lastIndex)
     val selected = candidates[index]
-    LaunchedEffect(selectedIdentity, candidateIds, interactionHeld, reducedMotion) {
-        if (!PhoneHeroPolicy.shouldRotate(candidates.size, reducedMotion, interactionHeld)) return@LaunchedEffect
+    val chrome = remember(selected.type, selected.id) { HeroTrailerChrome() }
+    var trailerMenu by remember(selected) { mutableStateOf(false) }
+    val covered = trailerMenu || !trailerVisible || !LocalWindowInfo.current.isWindowFocused
+    val animate = com.vortx.android.ui.prefs.currentVisualEffects().ambientMotion
+    LaunchedEffect(selectedIdentity, candidateIds, interactionHeld, reducedMotion, chrome.playing, covered, animate) {
+        if (covered || !animate || chrome.playing || !PhoneHeroPolicy.shouldRotate(candidates.size, reducedMotion, interactionHeld)) return@LaunchedEffect
         delay(PhoneHeroPolicy.ROTATION_INTERVAL_MS)
+        if (chrome.playing) return@LaunchedEffect
         val next = PhoneHeroPolicy.nextIndex(index, candidates.size, forward = true)
         selectedIndex = next.toLong()
         selectedIdentity = PhoneHeroPolicy.identity(candidates[next])
         generation += 1
     }
     val item = rememberPhoneEnrichedHeroItem(selected, generation)
+    val canPlayTrailer = canOfferCardTrailer(selected)
+    val resumeAction = onDirectResume?.takeIf { PhoneHeroPolicy.identity(item) == directResumeIdentity }
     val logoUrl = item.logo?.takeUnless { it.isBlank() }
     // A nonblank URL is not proof the logo rendered. Persist failure only for this URL: composition drops
     // the broken AsyncImage, showing the accessible type/title fallback without retrying it each frame.
@@ -443,19 +556,39 @@ private fun PhoneHeroHeader(
                     Modifier
                 },
             )
-            // Tap the billboard to open the featured title, the same action a poster tap performs.
-            .clickable { onItem(item) }
+            .combinedClickable(
+                onClick = { (resumeAction ?: onItem)(item) },
+                onClickLabel = if (resumeAction != null) primaryLabel else null,
+                onLongClickLabel = when {
+                    resumeAction != null && !canPlayTrailer -> stringResource(R.string.continue_watching_details)
+                    canPlayTrailer && resumeAction == null -> stringResource(R.string.card_play_trailer)
+                    else -> null
+                },
+                onLongClick = when {
+                    canPlayTrailer -> ({ trailerMenu = true })
+                    resumeAction != null -> ({ onItem(item) })
+                    else -> null
+                },
+            )
             // Placeholder fill for when there is no artwork yet; hidden behind the image when there is.
             .background(Brush.verticalGradient(listOf(colors.surface2, colors.canvas))),
     ) {
+        if (canPlayTrailer) {
+            CardTrailerMenu(selected, trailerMenu, onDismiss = { trailerMenu = false }, onlyTrailer = resumeAction == null) {
+                if (resumeAction != null) DropdownMenuItem(
+                    text = { Text(stringResource(R.string.continue_watching_details)) },
+                    onClick = { trailerMenu = false; onItem(item) },
+                )
+            }
+        }
         if (backdrops.isNotEmpty() || !item.poster.isNullOrBlank()) {
             ArtworkOverFallback(
                 preferred = backdrops,
-                contentDescription = item.name,
+                contentDescription = item.name.displayLabel(),
                 fallback = {
                     FallbackArtwork(
                         urls = listOf(item.poster),
-                        contentDescription = item.name,
+                        contentDescription = item.name.displayLabel(),
                         modifier = Modifier.fillMaxSize(),
                     )
                 },
@@ -473,56 +606,58 @@ private fun PhoneHeroHeader(
                     ),
             )
         }
-        if (trailerVisible) {
-            HeroTrailerLayer(item, reducedMotion, phone = true, modifier = Modifier.fillMaxSize())
+        if (trailerVisible && !covered) {
+            HeroTrailerLayer(item, reducedMotion, chrome, phone = true, modifier = Modifier.fillMaxSize())
         }
         Column(modifier = Modifier.align(Alignment.BottomStart).padding(VortXTheme.spacing.edge)) {
-            if (PhoneHeroPolicy.shouldShowLogo(logoUrl, failedLogoUrl)) {
-                AsyncImage(
-                    model = logoUrl,
-                    contentDescription = item.name,
-                    contentScale = ContentScale.Fit,
-                    alignment = Alignment.BottomStart,
-                    modifier = Modifier.heightIn(max = 96.dp).fillMaxWidth(0.64f),
-                    onError = { failedLogoUrl = logoUrl },
-                )
-            } else {
-                Text(text = item.type.label.uppercase(), style = VortXTheme.type.eyebrow)
-                Text(
-                    text = item.name,
-                    style = VortXTheme.type.hero,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = VortXTheme.spacing.xs),
-                )
+            Column(Modifier.trailerOverlay(chrome)) {
+                if (PhoneHeroPolicy.shouldShowLogo(logoUrl, failedLogoUrl)) {
+                    AsyncImage(
+                        model = logoUrl,
+                        contentDescription = item.name.displayLabel(),
+                        contentScale = ContentScale.Fit,
+                        alignment = Alignment.BottomStart,
+                        modifier = Modifier.heightIn(max = 96.dp).fillMaxWidth(0.64f),
+                        onError = { failedLogoUrl = logoUrl },
+                    )
+                } else {
+                    Text(text = item.type.label.uppercase(), style = VortXTheme.type.eyebrow)
+                    Text(
+                        text = item.name.displayLabel(),
+                        style = VortXTheme.type.hero,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = VortXTheme.spacing.xs),
+                    )
+                }
+                val meta = listOfNotNull(
+                    item.year,
+                    item.imdbRating?.let { "★ $it" },
+                    item.genres.firstOrNull(),
+                ).joinToString("   ·   ")
+                if (meta.isNotBlank()) {
+                    Text(
+                        text = meta.displayLabel(),
+                        style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+                item.description?.takeIf { it.isNotBlank() }?.let { synopsis ->
+                    Text(
+                        text = synopsis.displayLabel(multiline = true),
+                        style = VortXTheme.type.body.copy(color = colors.textSecondary),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = VortXTheme.spacing.sm),
+                    )
+                }
             }
-            val meta = listOfNotNull(
-                item.year,
-                item.imdbRating?.let { "★ $it" },
-                item.genres.firstOrNull(),
-            ).joinToString("   ·   ")
-            if (meta.isNotBlank()) {
-                Text(
-                    text = meta,
-                    style = VortXTheme.type.label.copy(color = colors.textSecondary),
-                    modifier = Modifier.padding(top = 4.dp),
-                )
-            }
-            item.description?.takeIf { it.isNotBlank() }?.let { synopsis ->
-                Text(
-                    text = synopsis,
-                    style = VortXTheme.type.body.copy(color = colors.textSecondary),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = VortXTheme.spacing.sm),
-                )
-            }
-            onDirectResume?.takeIf { PhoneHeroPolicy.identity(item) == directResumeIdentity }?.let { resume ->
+            resumeAction?.let { resume ->
                 GlassButton(
                     onClick = { resume(item) },
                     modifier = Modifier.padding(top = VortXTheme.spacing.sm),
                 ) {
-                    Text("Resume")
+                    Text(primaryLabel)
                 }
             }
             if (candidates.size > 1) {
@@ -546,12 +681,13 @@ private fun PhoneHeroHeader(
                                 .background(if (active) colors.accent else colors.textPrimary.copy(alpha = 0.28f), CircleShape),
                         )
                     }
-                    if (interactionHeld) {
+                    if (interactionHeld && animate && !reducedMotion) {
                         TextButton(onClick = { interactionHeld = false }) { Text("Resume") }
                     }
                 }
             }
         }
+        ExpandPreview(chrome, modifier = Modifier.align(Alignment.TopEnd).padding(VortXTheme.spacing.sm))
     }
 }
 
@@ -569,8 +705,8 @@ private fun rememberPhoneEnrichedHeroItem(item: MetaItem, generation: Long): Met
     val itemIdentity = PhoneHeroPolicy.identity(item)
     val request = PhoneHeroRequest(itemIdentity, generation)
     val visibleRequest by rememberUpdatedState(request)
-    var enriched by remember(itemIdentity, generation) { mutableStateOf(seedPhoneHeroBackdrop(item)) }
-    LaunchedEffect(request) {
+    var enriched by remember(item, generation) { mutableStateOf(seedPhoneHeroBackdrop(item)) }
+    LaunchedEffect(request, item) {
         val seeded = seedPhoneHeroBackdrop(item)
         enriched = seeded
         if (!seeded.description.isNullOrBlank() && !seeded.background.isNullOrBlank()) return@LaunchedEffect
@@ -586,7 +722,7 @@ private fun rememberPhoneEnrichedHeroItem(item: MetaItem, generation: Long): Met
         } ?: return@LaunchedEffect
         // A repository implementation may complete after cancellation. The visible request is read at
         // publication time, so that late result cannot overwrite a newer title's header.
-        if (PhoneHeroPolicy.acceptsEnrichment(
+        if (detail.id == seeded.id && detail.type == seeded.type && PhoneHeroPolicy.acceptsEnrichment(
                 request.identity,
                 visibleRequest.identity,
                 request.generation,

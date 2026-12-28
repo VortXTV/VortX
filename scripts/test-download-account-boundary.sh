@@ -141,7 +141,8 @@ check(ordered(apply, [
   'for id in plan.retire { cancel(id: id) }',
   'forgetAddress(ids: plan.retire + plan.forgetAddress)',
   'if case .account(let account) = owner {',
-  'store.update(ids: plan.claim) { $0.ownerAccountID = account; $0.queuedSignedOut = nil }',
+  'store.update(ids: plan.claim) {', '$0.ownerAccountID = account', '$0.queuedSignedOut = nil',
+  '$0.originProfileID = nil', '$0.originViewerStamp = nil',
   'store.update(ids: plan.keepUnknown) { $0.ownerUnknown = true }',
   'if DownloadAccountBoundary.isCredentialOwner(owner, credentialAccountID: credentialOwnerAccountID) {',
   'resumeHeld(plan.resumeHeld)',
@@ -409,11 +410,14 @@ const pickerRequest = slice(picker, 'struct DownloadPickerRequest: Identifiable 
 check(pickerRequest.includes('    let owner: NativeDownloadOwner\n') && pickerRequest.includes('self.owner = owner'),
   'a picker request carries the owner its sources were listed for');
 check(count(picker.replace(/\s+/g, ' '), 'DownloadPickCoordinator.startDownload( chosen: chosen, providers: request.providers, '
-  + 'meta: request.meta, episode: request.episode, owner: request.owner, episodeReleaseDate: request.episodeReleaseDate)') === 1,
+  + 'meta: request.meta, episode: request.episode, owner: request.owner, episodeReleaseDate: request.episodeReleaseDate, minimum: settings.minimum(for: request.meta))') === 1,
   'the picker starts a download for the owner its request was built for');
 const pickStart = slice(picker, '    static func startDownload(chosen: CoreStream,', '\n    }\n');
-check(ordered(pickStart, ['owner: NativeDownloadOwner', 'owner.allows(chosen)', 'guard current() else { return false }',
-  'await DebridCoordinator.shared.resolvedPlaybackRef(', 'guard current()', 'await DownloadManager.shared.download(',
+check(ordered(pickStart, ['owner: NativeDownloadOwner', 'owner.isCurrent && owner.allows(chosen)',
+  'guard current(), DownloadSourcePolicy.permits(chosen, episode: episode, minimum: minimum) else { return false }',
+  'await DebridCoordinator.shared.resolvedPlaybackRef(', 'guard current()',
+  'DownloadSourcePolicy.permits(chosen, episode: episode, minimum: minimum, resolved: url)',
+  'await DownloadManager.shared.download(',
   'stream: chosen', 'nativeOwner: owner', 'guard record.state != .failed, let saved = DownloadStore.shared.record(id: record.id)',
   'saved.state != .failed && saved.matchesPlayback(meta)']) && !pickStart.includes('NativeDownloadOwner()'),
   'the picker checks the original owner before and after resolution and confirms a saved transfer of the chosen video');
@@ -448,13 +452,17 @@ check(slice(ios, '    private func presentMovieDownloadPicker() {', '\n    }\n')
   'the movie picker carries the owner the movie sources were requested for');
 check(ordered(slice(ios, '    private func presentSeriesDownloadPicker(_ video: CoreVideo) async {', '\n    }\n'),
   ['let owner = NativeDownloadOwner()', 'core.loadMeta(type: "series", id: m.id, streamType: "series", streamId: video.id)',
-   'guard downloads.permitsLibrary, owner.isCurrent, !groups.isEmpty else { return }',
+   'guard downloads.permitsLibrary, owner.isCurrent, owner.ownsDevice, !groups.isEmpty else { return }',
    'downloadPicker = DownloadPickerRequest(', 'owner: owner, episodeReleaseDate: ReleaseAgenda.automaticEpisodeDate(video.released))']),
   'the series picker captures the owner before it requests the episode sources');
 const tv = read('app/SourcesTV/DetailView.swift');
 check(count(tv, '@State private var sourcesOwner = NativeDownloadOwner()') === 1 && !tv.includes('let owner = NativeDownloadOwner()'),
   'the Apple TV source list keeps the owner its sources were requested for and never captures one at the tap');
-check(ordered(tv, ['downloadChip(ready: watchReady) {', 'let owner = sourcesOwner', 'guard owner.ownsDevice else { return }', 'requestDownload { Task { await downloadBest(best, owner: owner) } }']),
+check(ordered(tv, ['downloadChip(ready: watchReady) {', 'let owner = sourcesOwner', 'guard owner.ownsDevice, owner.isCurrent else { return }',
+  'requestDownload {', 'guard owner.ownsDevice, owner.isCurrent, self.meta == meta',
+  'downloadSettings.candidates(groups, meta: meta, continuity: remembered,',
+  'pin: sourcePin, cached: debridCache.cachedHashes).first == candidate', 'else { return }',
+  'Task { await downloadBest(candidate, owner: owner) }']),
   'Apple TV Download best refuses once the owner its list was requested for left');
 check(tv.includes('        .onAppear {\n            sourceHandoff.appear()\n            sourcesOwner = NativeDownloadOwner()\n            sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,')
   && tv.includes('        .onChange(of: SourceRefreshKey(publication: auxiliaryTarget, server: mediaServerTarget), initial: false) { _, _ in\n            sourcesOwner = NativeDownloadOwner()\n')
@@ -462,7 +470,9 @@ check(tv.includes('        .onAppear {\n            sourceHandoff.appear()\n    
   'the Apple TV source list captures the owner as it requests its sources');
 const tvDownload = slice(tv, 'private func downloadBest(_ best: CoreStream, owner: NativeDownloadOwner) async {', '\n    }\n');
 check(ordered(tvDownload, ['owner.allows(best)', 'guard let pm = meta', 'await DebridCoordinator.shared.resolvedPlaybackRef(',
-  'for: best, episode: hint', 'owner.allows(best)', 'guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration)',
+  'for: best, episode: hint', 'guard targetIsCurrent(', 'owner.isCurrent, owner.allows(best)',
+  'targetIsCurrent(videoID: targetVideoID, generation: targetGeneration)',
+  'DownloadSourcePolicy.permits(best, episode: hint, minimum: downloadSettings.minimum(for: pm), resolved: url)',
   'await DownloadManager.shared.download(stream: best, meta: pm, resolvedURL: url,',
   'nativeUsenetLease: ref?.nativeUsenetLease, nativeOwner: owner,']) && !tvDownload.includes('NativeDownloadOwner()'),
   'Apple TV keeps the chosen stream, episode and captured owner through resolution and download');

@@ -8,13 +8,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
+import com.vortx.android.R
+import com.vortx.android.mediaserver.ServerCreditChoice
 import com.vortx.android.model.MediaType
 import com.vortx.android.person.PersonLifeLine
+import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.CinemaLandscapeArt
+import com.vortx.android.ui.displayLabel
+import com.vortx.android.ui.forSpeech
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -109,12 +117,16 @@ fun PersonScreen(
     }
     BackHandler(onBack = back)
 
+    val servers = rememberServerCreditChoices()
+    var selected by remember(seed.id, servers) { mutableStateOf<ServerCreditChoice?>(null) }
+    val server = selected
     val openTitle: (MetaItem) -> Unit = { item ->
         val generation = lookupFence.begin()
         lookupJob?.cancel()
         lookupJob = scope.launch {
-            val resolved = resolveRelatedDetailTitle(item)
-            if (lookupFence.accepts(generation)) {
+            // A title admitted by a typed server ID must keep its original namespace.
+            val resolved = if (server != null) item else resolveRelatedDetailTitle(item)
+            if (lookupFence.accepts(generation) && selected === server && server?.accepts(item) != false) {
                 lookupFence.invalidate()
                 onOpenTitle(resolved)
             }
@@ -124,7 +136,7 @@ fun PersonScreen(
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     val landscape = posterStyle.landscape
     var filter by remember(seed.id) { mutableStateOf(FilmographyFilter.ALL) }
-    val visible = state.credits.filter(filter::admits)
+    val visible = (server?.filter(state.credits) ?: state.credits).filter(filter::admits)
     val offersFilter = state.credits.any { it.type == MediaType.MOVIE } && state.credits.any { it.type == MediaType.SERIES }
 
     BoxWithConstraints(modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
@@ -148,12 +160,27 @@ fun PersonScreen(
                 FilmographyHeader(
                     count = visible.size.takeIf { state.credits.isNotEmpty() },
                     filter = filter.takeIf { offersFilter },
-                    onFilter = { filter = it },
+                    onFilter = {
+                        lookupFence.invalidate()
+                        lookupJob?.cancel()
+                        filter = it
+                    },
                 )
             }
+            if (servers.isNotEmpty() && state.credits.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ServerCreditFilter(servers, server) {
+                        lookupFence.invalidate()
+                        lookupJob?.cancel()
+                        selected = it
+                    }
+                }
+            }
             if (visible.isNotEmpty()) {
-                items(visible, key = { it.id }) { item ->
+                items(visible, key = { it.type.id + ":" + it.id }) { item ->
                     PosterCard(
+                        menuItem = item,
+                        menu = PosterCardMenu.TRAILER_ONLY,
                         title = item.name,
                         subtitle = item.year,
                         onClick = { openTitle(item) },
@@ -166,7 +193,9 @@ fun PersonScreen(
                 }
             } else {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    FilmographyPlaceholder(loaded = state.loadedCredits)
+                    if (server == null) FilmographyPlaceholder(loaded = state.loadedCredits)
+                    else Text(stringResource(R.string.server_browse_credit_empty),
+                        style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
                 }
             }
         }
@@ -199,9 +228,9 @@ private fun FilmographyHeader(count: Int?, filter: FilmographyFilter?, onFilter:
         }
         Spacer(Modifier.weight(1f))
         filter?.let { current ->
-            Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                 FilmographyFilter.entries.forEach { option ->
-                    Chip(label = option.label, selected = option == current, onClick = { onFilter(option) })
+                    ServerBrowseChip(label = option.label, selected = option == current, onClick = { onFilter(option) })
                 }
             }
         }
@@ -222,7 +251,7 @@ private fun PersonHeader(state: PersonUiState, seed: PersonSeed, wide: Boolean, 
                 Text(text = it.uppercase(), style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.accent))
             }
             Text(
-                text = displayName,
+                text = displayName.displayLabel(),
                 style = if (wide) VortXTheme.type.hero else VortXTheme.type.screenTitle,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
@@ -292,13 +321,13 @@ private fun Portrait(url: String?, name: String, width: Dp) {
     ) {
         if (url.isNullOrBlank()) {
             Text(
-                text = initials(name),
+                text = initials(name.displayLabel().forSpeech()),
                 style = VortXTheme.type.sectionTitle.copy(color = VortXTheme.colors.textTertiary),
             )
         } else {
             AsyncImage(
                 model = url,
-                contentDescription = name,
+                contentDescription = name.displayLabel(),
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -315,7 +344,7 @@ private fun BiographySection(bio: String) {
     var expanded by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         Text(
-            text = bio,
+            text = bio.displayLabel(multiline = true),
             style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             maxLines = if (expanded) Int.MAX_VALUE else 5,
             overflow = TextOverflow.Ellipsis,

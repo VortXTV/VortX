@@ -9,19 +9,22 @@ struct SavedPlaylistLibraryView: View {
     @State private var newName = ""
 
     var body: some View {
+        let ownerGeneration = store.currentOwnerGeneration
         List {
             Section("Save current queue") {
                 TextField("Playlist name", text: $newName)
                     .accessibilityLabel("New playlist name")
                 Button {
                     let name = newName
-                    if let intent = store.prepareSaveCurrentQueue(named: name) {
+                    if let ownerGeneration,
+                       let intent = store.prepareSaveCurrentQueue(named: name, ownerGeneration: ownerGeneration) {
                         Task { await store.perform(intent) }
                     }
                 } label: {
                     Label("Save queue as playlist", systemImage: "plus.square.on.square")
                 }
-                .disabled(!queue.canUseQueue || queue.count > PlaybackTitleQueuePolicy.capacity)
+                .disabled(ownerGeneration == nil || !queue.canUseQueue || queue.count == 0
+                    || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Text("Saves the titles in this queue to this profile. You can choose when to play them.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
@@ -34,7 +37,7 @@ struct SavedPlaylistLibraryView: View {
                 }
                 ForEach(store.visibleRecords) { record in
                     NavigationLink {
-                        if record.isEditable, let ownerGeneration = store.currentOwnerGeneration {
+                        if record.isEditable, let ownerGeneration {
                             SavedPlaylistDetailView(record: record, ownerGeneration: ownerGeneration)
                         } else {
                             SavedPlaylistUnsupportedView()
@@ -57,7 +60,7 @@ struct SavedPlaylistLibraryView: View {
                 Section("Unresolved edits") {
                     ForEach(store.visibleDrafts) { draft in
                         NavigationLink {
-                            if let ownerGeneration = store.currentOwnerGeneration {
+                            if let ownerGeneration {
                                 SavedPlaylistDraftView(draftID: draft.id, ownerGeneration: ownerGeneration)
                             } else {
                                 Text("This edit is unavailable for the current profile.")
@@ -87,18 +90,24 @@ struct SavedPlaylistLibraryView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            if let message = store.message {
-                Text(message)
-                    .font(.callout)
-                    .padding(12)
-                    .frame(maxWidth: .infinity)
-                    .vortxGlassListRow(in: RoundedRectangle(cornerRadius: 12))
-                    .padding()
-                    .accessibilityAddTraits(.updatesFrequently)
-            }
+            if let message = store.message { SavedPlaylistNotice(message: message) }
         }
         .onAppear { store.open() }
+        .onValueChange(of: store.currentOwnerGeneration) { _ in newName = "" }
         .modifier(SavedPlaylistBoundaryObserver())
+    }
+}
+
+private struct SavedPlaylistNotice: View {
+    let message: String
+    var body: some View {
+        Text(verbatim: message)
+            .font(.callout)
+            .padding(12)
+            .frame(maxWidth: .infinity)
+            .vortxGlassListRow(in: RoundedRectangle(cornerRadius: 12))
+            .padding()
+            .accessibilityAddTraits(.updatesFrequently)
     }
 }
 
@@ -113,7 +122,15 @@ struct SavedPlaylistDetailView: View {
     @State private var opening: SavedPlaylistDetailOpening
     @StateObject private var store = SavedPlaylistStore.shared
     @ObservedObject private var queue = PlaybackTitleQueue.shared
+    @ObservedObject private var feedback = RecommendationFeedback.shared
+    @ObservedObject private var episodes = WholeEpisodeStore.shared
+    @ObservedObject private var privacy = LiveStationPrivacy.shared
+    @ObservedObject private var preferences = CatalogPreferences.shared
+    @Environment(\.dismiss) private var dismiss
     @State private var editedName = ""
+    @State private var editedOrder: PlaybackTitleQueuePolicy
+    @State private var saving = false
+    @State private var actionMessage: String?
     @State private var confirmDelete = false
     @State private var receiptObservationToken: UUID?
     @State private var pendingDeleteIntent: SavedPlaylistWriteIntent?
@@ -121,7 +138,7 @@ struct SavedPlaylistDetailView: View {
 
     private var observedRecord: SavedPlaylistRecord { opening.record }
     private var ownerGeneration: UUID { opening.ownerGeneration }
-    private var document: VortxNativePlaylist.Document? { observedRecord.document }
+    private var document: VortxNativePlaylist.Document? { observedRecordIsCurrent ? observedRecord.document : nil }
     private var observedRecordIsCurrent: Bool {
         store.record(field: observedRecord.field, ownerGeneration: ownerGeneration) == observedRecord
     }
@@ -129,6 +146,9 @@ struct SavedPlaylistDetailView: View {
     init(record: SavedPlaylistRecord, ownerGeneration: UUID) {
         _opening = State(initialValue: SavedPlaylistDetailOpening(record: record, ownerGeneration: ownerGeneration))
         _editedName = State(initialValue: record.document?.name ?? "")
+        var order = PlaybackTitleQueuePolicy()
+        order.restorePending(record.document?.entries ?? [])
+        _editedOrder = State(initialValue: order)
     }
 
     private var deleteConfirmationBinding: Binding<Bool> {
@@ -146,48 +166,90 @@ struct SavedPlaylistDetailView: View {
         guard visibilityGeneration == detailVisibilityGeneration, let intent else { return }
         pendingDeleteIntent = nil
         confirmDelete = false
-        Task { await store.perform(intent) }
+        save(intent)
+    }
+
+    private func save(_ intent: SavedPlaylistWriteIntent?) {
+        guard !saving else { return }
+        guard let intent else { actionMessage = store.message; return }
+        let visit = detailVisibilityGeneration
+        actionMessage = nil
+        saving = true
+        Task {
+            await store.perform(intent) {
+                if visit == detailVisibilityGeneration && store.currentOwnerGeneration == ownerGeneration { dismiss() }
+            }
+            if visit == detailVisibilityGeneration { actionMessage = store.message }
+            saving = false
+        }
+    }
+
+    private func resetEdits(_ document: VortxNativePlaylist.Document) {
+        editedName = document.name
+        editedOrder = PlaybackTitleQueuePolicy()
+        editedOrder.restorePending(document.entries)
+    }
+
+    @ViewBuilder private func orderedItems(_ entries: [PlaybackTitleQueuePolicy.Entry], editing: Bool) -> some View {
+        let unavailable = queue.unavailableEntryIDs(in: entries)
+        Section("Playlist order") {
+            if entries.isEmpty {
+                Text("This playlist is empty.").foregroundStyle(.secondary)
+            }
+            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                let playNext: () -> Void = {
+                    store.addToQueue(record: observedRecord, ownerGeneration: ownerGeneration, playNext: entry.id)
+                    actionMessage = store.message
+                }
+                PlaybackQueueEntryRow(entry: entry, index: index, count: entries.count,
+                    available: !unavailable.contains(entry.id),
+                    playNext: editing || !queue.canEditQueue ? nil : playNext,
+                    move: { _ = editedOrder.move(entry.id, by: $0) },
+                    remove: { _ = editedOrder.remove(entry.id) })
+            }
+        }
     }
 
     var body: some View {
         Form {
             if let document {
+                let entries = editedOrder.upcoming
+                let editing = entries != document.entries || editedName != document.name
                 Section("Playlist") {
                     TextField("Name", text: $editedName)
                         .accessibilityLabel("Playlist name")
-                    Text("\(document.entries.count) of \(PlaybackTitleQueuePolicy.capacity) titles")
+                    Text("\(entries.count) of \(PlaybackTitleQueuePolicy.capacity) titles")
                         .foregroundStyle(.secondary)
-                    Button {
-                        let value = editedName
-                        if let intent = store.prepareRename(record: observedRecord, to: value,
-                                                           ownerGeneration: ownerGeneration) {
-                            Task { await store.perform(intent) }
-                        }
-                    } label: { Label("Save name", systemImage: "pencil") }
-                    .disabled(!observedRecordIsCurrent || editedName == document.name
-                        || editedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                Section("Cloud status") {
-                    if observedRecordIsCurrent {
-                        Text(store.receiptLabel(store.receiptState(field: observedRecord.field, ownerGeneration: ownerGeneration)))
-                            .font(.callout).foregroundStyle(.secondary)
-                    } else {
-                        Text("This playlist changed. Refresh the library and reopen it before editing.")
-                            .font(.callout).foregroundStyle(.secondary)
+                    if editing {
+                        Button {
+                            save(store.prepareEdit(record: observedRecord, to: editedName,
+                                entryIDs: entries.map(\.id), ownerGeneration: ownerGeneration))
+                        } label: { Label("Save changes", systemImage: "checkmark") }
+                        .disabled(editedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("Discard changes") { resetEdits(document) }
+                        Text("Save or discard changes before adding items to the queue.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
+                    if saving {
+                        ProgressView("Saving playlist…")
+                    }
+                }
+                orderedItems(entries, editing: editing)
+                Section("Cloud status") {
+                    Text(store.receiptLabel(store.receiptState(field: observedRecord.field, ownerGeneration: ownerGeneration)))
+                        .font(.callout).foregroundStyle(.secondary)
                 }
                 Section("Queue") {
                     Button {
                         store.addToQueue(record: observedRecord, ownerGeneration: ownerGeneration)
+                        actionMessage = store.message
                     } label: { Label("Add all to queue", systemImage: "text.badge.plus") }
-                    .disabled(!observedRecordIsCurrent || !queue.canEditQueue)
+                    .disabled(editing || !queue.canEditQueue || entries.isEmpty)
                     Button {
-                        if let intent = store.prepareReplaceFromCurrentQueue(
-                            record: observedRecord, ownerGeneration: ownerGeneration) {
-                            Task { await store.perform(intent) }
-                        }
+                        save(store.prepareReplaceFromCurrentQueue(
+                            record: observedRecord, ownerGeneration: ownerGeneration))
                     } label: { Label("Replace with current queue", systemImage: "arrow.triangle.2.circlepath") }
-                    .disabled(!observedRecordIsCurrent || !queue.canUseQueue)
+                    .disabled(editing || !queue.canUseQueue || queue.count == 0)
                     Text("Queue changes are atomic and do not start playback.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -198,13 +260,24 @@ struct SavedPlaylistDetailView: View {
                         pendingDeleteIntent = intent
                         confirmDelete = true
                     }
-                    .disabled(!observedRecordIsCurrent)
+                    .disabled(editing)
                 }
+            } else if store.currentOwnerGeneration == ownerGeneration {
+                Text("This playlist changed. Refresh the library and reopen it before editing.")
+                    .foregroundStyle(.secondary)
             } else {
                 Text("This saved playlist is no longer available in the current profile.")
                     .foregroundStyle(.secondary)
             }
         }
+        .disabled(saving)
+        .safeAreaInset(edge: .bottom) {
+            if let actionMessage, store.currentOwnerGeneration == ownerGeneration {
+                SavedPlaylistNotice(message: actionMessage)
+            }
+        }
+        .onValueChange(of: editedOrder.revision) { _ in actionMessage = nil }
+        .onValueChange(of: editedName) { _ in actionMessage = nil }
         .navigationTitle(document?.name ?? "Saved playlist")
         .confirmationDialog("Delete this playlist?", isPresented: deleteConfirmationBinding, titleVisibility: .visible) {
             let intentAtPresentation = pendingDeleteIntent

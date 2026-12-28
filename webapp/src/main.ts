@@ -1,17 +1,27 @@
 import "./styles/app.css";
+import "./styles/catalogDashboard.css";
+import "./styles/offline.css";
+import "./styles/playerBrowse.css";
+import "./styles/contentAdvisories.css";
+import "./styles/traktReader.css";
+import "./styles/cinemaIntro.css";
 import "./styles/tv.css"; // 10-foot presentation; scoped under html.tv, inert unless the TV layer turns on
 import "./styles/controller.css"; // game controller focus ring; scoped under html.controller-focus
 
+import "./styles/viewLayout.css";
+import { initViewLayout } from "./lib/viewLayout";
 import type { Addon } from "./lib/types";
 import { loadInstalledAddons } from "./lib/store";
 import { actionOf, el } from "./lib/dom";
 import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRailCount, setAccountWatchlist, nativeWatchlistItems } from "./lib/store";
-import { adoptWatchPath, navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
+import { adoptWatchPath, hashFor, navigate, onRouteChange, parseRoute, replaceRoute, type Route } from "./lib/router";
 import { editingKey } from "./lib/playerSeek";
+import { installMiniPlayerNavigation, keepMiniPlayer } from "./lib/miniPlayer";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
-import { isDesktop, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
+import { isDesktop, nativePlaybackOwned, primeTorrentServer, torrentsAvailable } from "./lib/desktop";
 import { icon } from "./lib/icons";
 import { initCardMenu } from "./lib/cardmenu";
+import { bindFocusLookup } from "./lib/focusLookup";
 import { disposeFeatured, initSavedPosters, loadBoard, renderBoardShell } from "./views/board";
 import {
   discoverTypes,
@@ -23,15 +33,22 @@ import {
 } from "./views/discover";
 import { bindSearchForm, disposeSearch, loadMoreSearch, loadSearch, renderSearchShell } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
-import { renderLibrary } from "./views/library";
+import { disposeLibrary, renderLibrary } from "./views/library";
+import { renderOffline } from "./views/offline";
+import type { SearchVisit } from "./lib/searchIntent";
+import type { ResumeVisit } from "./views/homeWatch";
+import type { QueueVisit } from "./lib/playbackQueue";
+import type { MixVisit } from "./views/seriesMixes";
 import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
 import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
 import { disposeSettingsHistory, handleSettingsClick, renderSettings } from "./views/settings";
+import { startServiceHealth } from "./views/serviceHealth";
 import { handleLoginClick, renderLogin, disposeLogin } from "./views/login";
 import { renderApprove, handleApproveClick, disposeApprove } from "./views/approve";
 import { initLocalTheme } from "./lib/localTheme";
 import { ensureValidSession, startAccountSync, subscribe } from "./lib/account";
 import { onSessionAuthority, sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
+import { startEpisodeAlerts } from "./lib/episodeAlerts";
 import { initTvPlatform } from "./lib/tvnav";
 import { initControllerInput } from "./lib/controllerInput";
 import { activeScope } from "./lib/profiles";
@@ -44,9 +61,34 @@ import { setReleaseAccount, setReleaseScope } from "./lib/usenetReleaseMemory";
 // engine, no streaming server, so it is direct/debrid/HLS-first by design (see README).
 
 let addons: Addon[] = [];
+let focusLookup: ReturnType<typeof bindFocusLookup>;
 let addonReloadGeneration = 0;
 // The first current manifest load owns the initial route, even if it came from a sync reload.
 let startRouting: (() => void) | undefined;
+let disposeOffline: (() => void) | undefined;
+
+let queueReturn: QueueVisit["returning"] | undefined;
+let pendingMix: MixVisit | undefined;
+let mixReturn: MixVisit["returning"] | undefined;
+function playbackBusy() { return isPlayerOpen() || nativePlaybackOwned() || !!document.pictureInPictureElement; }
+function showLibrary() {
+  renderLibrary(mainHost(), addons, {
+    busy: playbackBusy, returning: mixReturn,
+    open(visit) { pendingMix = visit; navigate(visit.route); },
+  }, {
+    busy: playbackBusy, returning: queueReturn,
+    open(visit) {
+      if (playbackBusy() || document.hidden || !visit.current()) return false;
+      // Keep the selection in this activation. A replayed URL never owns a queue row.
+      try { history.pushState(null, "", hashFor(visit.route)); }
+      catch { return false; }
+      void renderRoute(visit.route, undefined, undefined, visit);
+      return true;
+    },
+  });
+  queueReturn = undefined;
+  mixReturn = undefined;
+}
 
 const APP_SHELL = `
   <a class="skip-link" href="#main">Skip to content</a>
@@ -54,6 +96,7 @@ const APP_SHELL = `
     <a class="brand" href="#/" aria-label="VortX home">Vort<svg class="brand-mark" viewBox="-8 -8 116 116" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs><linearGradient id="bm-b" x1="0" y1="0" x2="0.25" y2="1"><stop offset="0" stop-color="#fbbf24"/><stop offset="0.5" stop-color="#f59e0b"/><stop offset="1" stop-color="#d97706"/></linearGradient><linearGradient id="bm-d" x1="0" y1="0" x2="0.25" y2="1"><stop offset="0" stop-color="#b45309"/><stop offset="1" stop-color="#7c2d12"/></linearGradient></defs><path d="M9.2,4 C43.3,29.2 56.7,70.8 90.8,96" stroke="url(#bm-d)" stroke-width="18" stroke-linecap="round" fill="none"/><path d="M90.8,4 C56.7,29.2 43.3,70.8 9.2,96" stroke="url(#bm-b)" stroke-width="18" stroke-linecap="round" fill="none"/><circle cx="50" cy="50" r="7.2" fill="#fdf6e3"/></svg></a>
   </header>
   <main class="content" id="main"></main>
+  <div id="episode-reminder" role="status" aria-live="polite"></div>
   <div class="overlay detail-overlay" id="detail-host"></div>
   <div class="overlay player-overlay hidden" id="player" aria-hidden="true"></div>
   <nav class="tabbar" aria-label="Primary">
@@ -81,7 +124,7 @@ function markActiveNav(route: Route): void {
         ? "search"
         : route.name === "addons"
           ? "addons"
-          : route.name === "library"
+          : route.name === "library" || route.name === "offline"
             ? "library"
             : route.name === "live"
               ? "live"
@@ -116,6 +159,8 @@ function pageTitle(route: Route): string {
       return route.query ? `${route.query} · Search · VortX` : "Search · VortX";
     case "library":
       return "Library · VortX";
+    case "offline":
+      return "Offline · VortX";
     case "addons":
       return "Add-ons · VortX";
     default:
@@ -123,19 +168,43 @@ function pageTitle(route: Route): string {
   }
 }
 
+installMiniPlayerNavigation({
+  parseRoute, hashFor,
+  browse: route => void renderRoute(route),
+  restore(route) {
+    disposeFeatured();
+    disposeSearch();
+    disposeDiscover();
+    disposeLibrary();
+    markActiveNav(route);
+  },
+  release: () => setDetailVisible(false),
+});
+
 /** Render a route. Async surfaces paint a shell synchronously, then stream content in. */
-async function renderRoute(route: Route): Promise<void> {
+async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVisit, queue?: QueueVisit): Promise<void> {
+  if (queue && playbackBusy()) return replaceRoute({ name: "library" });
+  if (route.name !== "library") queueReturn = queue?.returning;
+  const incoming = pendingMix;
+  pendingMix = undefined;
+  const mix = incoming && route.name === "detail" && route.type === "series" && route.id === incoming.route.id &&
+    route.season === incoming.route.season && route.episode === incoming.route.episode &&
+    route.startSeconds === undefined && !route.play ? incoming : undefined;
+  // Playback can start between an explicit preview choice and the hashchange event.
+  if (mix && playbackBusy()) return replaceRoute({ name: "library" });
+  if (route.name !== "library") mixReturn = mix?.returning;
+  const focused = focusLookup.take(route);
   disposeLogin(); disposeApprove(); disposeSettingsHistory();
-  // A route change (e.g. browser back/forward) while the player overlay is open means the user navigated
-  // away from playback, so tear the player down: otherwise it stays on top of the new route, the video
-  // keeps playing audio, and its global key handler keeps capturing keystrokes.
-  if (isPlayerOpen()) closePlayer();
+  // An explicit mini player retains its own hidden Detail and the original media.
+  // Every other navigation revokes playback before drawing the next surface.
+  const browsing = isPlayerOpen() && keepMiniPlayer(route);
+  if (!browsing && isPlayerOpen()) closePlayer();
 
   markActiveNav(route);
   document.title = pageTitle(route);
 
   // Leaving Detail for any non-detail route tears the overlay down.
-  if (route.name !== "detail") setDetailVisible(false);
+  if (!browsing && route.name !== "detail") setDetailVisible(false);
 
   // Stop the Home featured-hero rotation before painting any route; the Home case re-arms it. Without
   // this the rotation interval keeps firing against a detached DOM after the user navigates away.
@@ -143,11 +212,22 @@ async function renderRoute(route: Route): Promise<void> {
   // Detail can cover still-mounted lists. Free their readers before starting the next route.
   disposeSearch();
   disposeDiscover();
+  disposeLibrary();
+  disposeOffline?.();
+  disposeOffline = undefined;
 
   switch (route.name) {
     case "home": {
       const order = renderBoardShell(mainHost(), addons);
-      await loadBoard(addons, order);
+      await loadBoard(addons, order, visit => {
+        if (playbackBusy() || document.hidden || !visit.current()) return false;
+        const { type, id } = visit.entry;
+        const target = { name: "detail", type, id } as const;
+        // Deliver the press synchronously. Back, reload and shared links carry only the plain title.
+        try { history.pushState(null, "", hashFor(target)); }
+        catch { navigate(target); return; }
+        void renderRoute(target, visit);
+      });
       return;
     }
     case "discover": {
@@ -158,7 +238,7 @@ async function renderRoute(route: Route): Promise<void> {
       return;
     }
     case "search": {
-      renderSearchShell(mainHost(), route.query);
+      renderSearchShell(mainHost(), route.query, route.bingecat);
       wireSearchForm();
       if (route.query) await loadSearch(addons, route.query);
       return;
@@ -169,8 +249,12 @@ async function renderRoute(route: Route): Promise<void> {
       wireAddons(host);
       return;
     }
+    case "offline": {
+      disposeOffline = renderOffline(mainHost());
+      return;
+    }
     case "library": {
-      renderLibrary(mainHost());
+      showLibrary();
       return;
     }
     case "live": {
@@ -181,7 +265,7 @@ async function renderRoute(route: Route): Promise<void> {
       return;
     }
     case "settings": {
-      renderSettings(mainHost());
+      renderSettings(mainHost(), addons);
       return;
     }
     case "login": {
@@ -196,7 +280,7 @@ async function renderRoute(route: Route): Promise<void> {
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
-      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id));
+      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused, mix, resume, search, queue);
       return;
     }
   }
@@ -205,20 +289,34 @@ async function renderRoute(route: Route): Promise<void> {
 /** Reload the installed add-ons (after an install/remove) and re-render the current route. */
 async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon): Promise<void> {
   const generation = ++addonReloadGeneration;
+  disposeSearch(true);
   const loaded = await loadInstalledAddons(checked);
   if (generation !== addonReloadGeneration) return;
   addons = loaded;
   if (startRouting) return startRouting();
-  if (preservePlayback && isPlayerOpen()) return;
+  if (preservePlayback && (isPlayerOpen() || disposeOffline)) return;
   const route = parseRoute();
   // An account pull can finish while Login owns a pending adoption/recovery surface.
   if (preservePlayback && (route.name === "login" || route.name === "approve")) return;
+  // A refresh can replace the viewer or the eligible add-ons. Never replay an earlier query to them.
+  if (route.name === "search" && route.query) {
+    const blank = { ...route, query: "" };
+    replaceRoute(blank);
+    return renderRoute(blank);
+  }
   await renderRoute(route);
 }
 
 /** Wire the search box: let the form recheck the current installations before a delayed lookup. */
 function wireSearchForm(): void {
-  bindSearchForm(() => addons, query => navigate({ name: "search", query }));
+  bindSearchForm(() => addons, query => navigate({ name: "search", query }), visit => {
+    if (document.hidden || playbackBusy() || !visit.current()) return false;
+    // Pass only this press to Detail. Neither history nor shared links carry the installation.
+    const target = { name: "detail", type: visit.type, id: visit.id } as const;
+    try { history.pushState(null, "", hashFor(target)); } catch { return false; }
+    void renderRoute(target, undefined, visit);
+    return true;
+  });
 }
 
 /** Global click delegation: Detail overlay clicks, player close, Escape-like back affordances. */
@@ -240,7 +338,7 @@ function wireGlobalClicks(): void {
         if (hit.node.dataset.kind === "watchlist") {
           const item = nativeWatchlistItems().find((row) => row.id === id && row.type === hit.node.dataset.type);
           if (!item || !setAccountWatchlist(item, false)) return;
-        } else if (hit.node.dataset.kind === "cw") clearProgress(id);
+        } else if (hit.node.dataset.kind === "cw") clearProgress(id, hit.node.dataset.type);
         else if (!removeFromLibrary(id)) return;
         hit.node.closest(".card-wrap")?.remove();
       }
@@ -313,14 +411,21 @@ function wireGlobalClicks(): void {
 
   // Escape closes the player, then the detail overlay.
   document.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape" || ev.defaultPrevented) return;
+    if (ev.key !== "Escape" || ev.defaultPrevented || ev.repeat) return;
     if (isPlayerOpen()) {
-      if (editingKey(ev)) return;
+      if (editingKey(ev) || el("player")?.classList.contains("pl-mini")) return;
       closePlayer();
       return;
     }
     if (el("detail-host")?.classList.contains("active")) {
-      navigate({ name: "home" });
+      const back = el("detail-host")?.querySelector<HTMLButtonElement>("[data-cast-return]") ??
+        el("detail-host")?.querySelector<HTMLButtonElement>("[data-on-demand-episode]");
+      if (back) {
+        (el("detail-host")?.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]') ?? back).click();
+        return;
+      }
+      navigate({ name: el("detail-host")?.querySelector("[data-on-demand-return]") ? "live" :
+        el("detail-host")?.querySelector("[data-mix-return], [data-queue-return]") ? "library" : "home" });
     }
   });
 }
@@ -367,16 +472,40 @@ async function start(): Promise<void> {
   initLocalTheme(); // Apply presets and this viewer's local colours before first paint.
   dismissSplash();
   app.innerHTML = APP_SHELL;
+  initViewLayout();
   wireGlobalClicks();
   initSavedPosters();
+  focusLookup = bindFocusLookup(() => addons);
   initCardMenu(); // right-click / long-press context menu on poster cards
+  startServiceHealth();
   initTvPlatform(); // D-pad + OK + BACK remote input on webOS/Tizen; no-op in the browser
+  startEpisodeAlerts(el("episode-reminder")!);
   initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on
 
+  window.addEventListener("pageshow", event => {
+    if (event.persisted && disposeOffline) void renderRoute(parseRoute());
+  });
+  // A bookmark can open this device's shelf without starting any online work.
+  // Only leaving it resumes normal account, desktop and add-on discovery.
+  if (location.hash && parseRoute().name === "offline") {
+    const leave = () => {
+      if (parseRoute().name === "offline") return;
+      window.removeEventListener("hashchange", leave);
+      disposeOffline?.();
+      disposeOffline = undefined;
+      void startConnected();
+    };
+    window.addEventListener("hashchange", leave);
+    return renderRoute({ name: "offline" });
+  }
+  return startConnected();
+}
+
+async function startConnected(): Promise<void> {
   // Install receiving listeners before the first async load so a fast account GET cannot be missed.
   observeLiveStorage(() => void reloadAddonsAndRender(true));
   window.addEventListener("vortx:addons-changed", () => void reloadAddonsAndRender(true));
-  window.addEventListener("vortx:watchlist-changed", () => { if (parseRoute().name === "library") renderLibrary(mainHost()); });
+  window.addEventListener("vortx:watchlist-changed", () => { if (parseRoute().name === "library") showLibrary(); });
   window.addEventListener("vortx:profile-changed", (event) => {
     const fromSync = event instanceof CustomEvent && event.detail?.fromSync === true;
     if (fromSync && isPlayerOpen()) return;

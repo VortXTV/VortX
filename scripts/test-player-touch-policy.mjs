@@ -30,6 +30,8 @@ private final class FakeVolumeEngine {
     var activeLoadToken: Int? = 8
     var mpv: Int? = 1
     var macVolumeBoost: Int?
+    var soundCeiling = 120
+    var exclusiveSoundOutput = false
     var volume = 100.0
     var simulateBadRead = false
     var badRead: String?

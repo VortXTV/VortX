@@ -52,47 +52,9 @@ internal class CommunityTrickplayRequestControl(private val allowed: () -> Boole
 }
 
 /**
- * Community trickplay: scrub-preview thumbnails SHARED across users, like Netflix / Plex storyboards.
- * Android port of `app/SourcesShared/CommunityTrickplay.swift`, matched to the SAME Cloudflare Worker
- * (`trickplay.vortx.tv`) an Apple- or web-signed client hits, so a content key computed here indexes the
- * same pool.
- *
- * Two halves, both 100% fail-soft (any miss / error / offline silently leaves the player on its existing
- * per-device local capture, so there is never a regression):
- *
- *   1. FETCH-FIRST ([fetch]): on opening a title, compute the content key and GET
- *      `trickplay.vortx.tv/tp/{key}`. On a hit, download the sprite-sheet + WEBVTT index and serve scrub
- *      previews by cropping the sprite sub-rect for the scrubbed time.
- *
- *   2. UPLOAD-AFTER-GENERATE ([buildAndUpload]): after the device finishes generating its own local
- *      trickplay set, pack the captured JPEG frames into one sprite-sheet, build a matching WEBVTT index,
- *      and POST it (first-writer-wins). Runs off the main thread.
- *
- * CONTENT KEY (computed identically by the Worker):
- *   sha1("{imdb}:{season|0}:{episode|0}:{durationBucket}"),  durationBucket = floor(duration/10)*10.
- * Quality is deliberately NOT in the key; the duration bucket keeps different cuts from colliding.
- *
- * WIRING: this file is the CLIENT (content key + coverage + fetch + upload + the tmdb->imdb resolver via
- * [TmdbImdbResolver]). It is DRIVEN by [TrickplaySession], which owns the per-title lifecycle (keying,
- * the L1 fetch, frame buffering, the upload gates) and is itself driven by the player. The two seams this
- * doc previously flagged as unwired are now wired:
- *   - the SCRUBBER-PREVIEW read: `PlayerScreen` hands [TrickplaySession.previewAt] to `PlayerChrome`,
- *     which crops [Sheet.crop] onto the seek-bar thumbnail while the viewer drags.
- *   - the CAPTURE feed: `PlayerScreen`'s wall-clock capture driver pulls a frame off the live engine via
- *     `PlayerEngine.captureFrameJpeg` and hands it to [TrickplaySession.recordFrame], which buffers
- *     [CapturedFrame]s and calls [buildAndUpload].
- * [isEnabled] reads Apple's real setting key ([SETTING_KEY]) AND the RemoteConfig fleet kill-switch
- * (`features.communityTrickplay`), matching Apple. Android phone and TV Playback settings both write the
- * same shared preference through [setEnabled].
- *
- * ANDROID CONTRIBUTION ASYMMETRY (does not exist on Apple, do not "fix" it in this file): capture needs a
- * frame readback, and only the libmpv engine can attempt one. The ExoPlayer engine renders to a
- * SurfaceView because Dolby Vision passthrough requires it, and a SurfaceView cannot be read back, so
- * DV/Atmos titles FETCH and SERVE community previews but never CONTRIBUTE. See
- * `ExoPlayerEngine.captureFrameJpeg` and `MpvPlayer.captureFrameJpeg`.
- *
- * Privacy: uploads ONLY the generated sprite + vtt + the content key/metadata (imdb / season / episode /
- * duration-bucket). NEVER an account token, user id, or any PII; none is referenced here.
+ * Community client. [TrickplaySession] uses [buildAndUpload] only with a separate profile grant.
+ * The existing title, episode and duration-bucket key does not distinguish every release. A matching
+ * index therefore cannot establish the identity of a seek preview for the mounted file.
  */
 object CommunityTrickplay {
 

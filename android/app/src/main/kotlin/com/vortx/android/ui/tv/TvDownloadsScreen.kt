@@ -22,6 +22,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.DownloadRemovalButton
+import com.vortx.android.ui.components.DownloadStorageButton
 import com.vortx.android.ui.components.activeDownloadLine
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -32,6 +34,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import com.vortx.android.R
+import com.vortx.android.ui.library.OfflineButton
+import com.vortx.android.ui.library.OfflineDeleteAction
+import com.vortx.android.ui.library.OfflineHome
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.focusRequester
@@ -41,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.vortx.android.data.CatalogRepository
 import com.vortx.android.downloads.DownloadGroup
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadStore
@@ -50,8 +58,17 @@ import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.party.WatchPartyRoom
+import com.vortx.android.search.PlayLinkTarget
 import com.vortx.android.search.tvDirectLink
 import com.vortx.android.search.tvPlayLinkPreview
+import com.vortx.android.ui.library.OfflineControls
+import com.vortx.android.ui.library.OfflineTimeLabel
+import com.vortx.android.ui.library.OfflineTimePlan
+import com.vortx.android.ui.library.rememberOfflinePlanner
+import com.vortx.android.ui.components.PrivatePlaybackAction
+import com.vortx.android.ui.components.rememberPrivateDownloadPlayback
+import com.vortx.android.ui.components.rememberPrivateLinkPlayback
 import com.vortx.android.ui.screens.rememberDownloadRetryAction
 import com.vortx.android.ui.screens.DownloadReplacementAction
 import com.vortx.android.ui.theme.VortXIcons
@@ -66,13 +83,10 @@ import kotlinx.coroutines.launch
 /// this screen plays, pauses, resumes, or deletes moves the same on-disk file and the same local row the phone
 /// would. It renders the same [DownloadStore.groupedDownloads] folders (a series is one folder of episodes; a
 /// movie is a standalone row) with the same per-state action set (Play a finished item, Pause an in-flight one,
-/// Resume a paused or failed one, Delete anything).
+/// Resume a paused or failed one, Remove a stopped item).
 ///
-/// Device-local, not per-profile by design: a download is a physical file on ONE device plus a row in a local
-/// index that is NEVER account-synced and NEVER written into a `libraryItem` document (see
-/// [com.vortx.android.model.DownloadRecord]). There is no profile field to filter on, so this shows the whole
-/// device list exactly as the phone screen does -- honoring the per-profile invariant by the store's own design
-/// (nothing here can leak one profile's activity into another's account).
+/// The index stays on this device. A saved player file or server original also requires
+/// its viewer grant, even after a restart.
 ///
 /// [onPlay] hands a resolved local [Playable] up to the shell's player slot, the same slot a streamed source
 /// resolves into, so offline playback reuses the shared [com.vortx.android.player.PlayerScreen].
@@ -81,12 +95,21 @@ fun TvDownloadsScreen(
     onPlay: (Playable) -> Unit,
     modifier: Modifier = Modifier,
     onChooseSource: ((MetaItem) -> Unit)? = null,
+    repo: CatalogRepository? = null,
+    partyRoom: WatchPartyRoom? = null,
 ) {
+    var playGeneration by remember { mutableStateOf(0L) }
+    val visit = playGeneration
+    val openPublic: (Playable) -> Unit = { if (visit == playGeneration) onPlay(it) }
+    val privatePlay = rememberPrivateDownloadPlayback(partyRoom, onPlay) { playGeneration++ }
     val library = com.vortx.android.downloads.visibleDownloads()
     val records = library.orEmpty()
-    // groupedDownloads() derives from the record list; re-derive only when it changes, not on every recomposition.
-    val groups = remember(records) { DownloadStore.groupedDownloads(records) }
-    val totalSize = remember(records) { DownloadStore.formattedTotalSize(records) }
+    var offline by remember(library != null, com.vortx.android.player.PlaybackOwnerEpoch.capture()) {
+        mutableStateOf(records.none { it.state != DownloadState.COMPLETED })
+    }
+    val planner = rememberOfflinePlanner(records, offline)
+    val groups = planner.plan.groups
+    val totalSize = remember(records, offline) { if (offline) "" else DownloadStore.formattedTotalSize(records) }
     val colors = VortXTheme.colors
     var showLinkSheet by remember { mutableStateOf(false) }
 
@@ -99,18 +122,29 @@ fun TvDownloadsScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
             ) {
-                Text("Downloads", style = VortXTheme.type.screenTitle)
+                Text(if (offline) stringResource(R.string.offline_title) else "Downloads", style = VortXTheme.type.screenTitle)
+                if (!offline && library != null) OfflineButton(stringResource(R.string.offline_title), true) { offline = true }
                 Spacer(Modifier.weight(1f))
+                if (library != null) DownloadStorageButton(tv = true)
                 // Ad-hoc "Play a link": the couch entry to play a direct/debrid stream URL pasted from a phone.
-                TvFilterChip(label = "Play a link", selected = false, onClick = { showLinkSheet = true })
-                if (records.isNotEmpty()) {
+                TvFilterChip(label = "Play a link", selected = false, onClick = {
+                    playGeneration++
+                    showLinkSheet = true
+                })
+                if (!offline && records.isNotEmpty()) {
                     Text(totalSize, style = VortXTheme.type.label.copy(color = colors.textTertiary))
                 }
             }
 
             if (library == null) {
                 TvEmpty(com.vortx.android.downloads.DOWNLOADS_PROFILE_NOTICE)
-            } else if (groups.isEmpty()) {
+            } else if (offline) {
+                OfflineHome(planner, true, { !showLinkSheet && offline }, openPublic, privatePlay, partyRoom = partyRoom,
+                    manage = { offline = false }, modifier = Modifier.padding(horizontal = TvDimens.edge))
+            } else if (records.isEmpty()) {
+                Column(Modifier.padding(horizontal = TvDimens.edge)) {
+                    com.vortx.android.ui.library.TripPlannerButton(planner, tv = true)
+                }
                 TvEmpty("Titles you download for offline viewing appear here.")
             } else {
                 LazyColumn(
@@ -122,6 +156,7 @@ fun TvDownloadsScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 ) {
+                    item(key = "download-time") { OfflineControls(planner, tv = true) }
                     item {
                         // The eviction caption, always visible: Android reclaims app storage under pressure, so a
                         // saved download is not guaranteed to persist. The phone and Apple TV screens carry the
@@ -135,9 +170,9 @@ fun TvDownloadsScreen(
                     }
                     items(groups, key = { it.id }) { group ->
                         if (group.isShow) {
-                            TvDownloadShowFolder(group, onPlay, onChooseSource)
+                            TvDownloadShowFolder(group, openPublic, onChooseSource, planner.plan, privatePlay)
                         } else {
-                            group.records.firstOrNull()?.let { TvDownloadRow(it, null, onPlay, onChooseSource) }
+                            group.records.firstOrNull()?.let { TvDownloadRow(it, null, openPublic, onChooseSource, planner.plan, privatePlay) }
                         }
                     }
                 }
@@ -146,6 +181,8 @@ fun TvDownloadsScreen(
 
         if (showLinkSheet) {
             TvPlayLinkSheet(
+                repo = repo,
+                partyRoom = partyRoom,
                 onPlay = { playable ->
                     showLinkSheet = false
                     onPlay(playable)
@@ -164,7 +201,12 @@ fun TvDownloadsScreen(
 /// shell's player slot. Back dismisses.
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-internal fun TvPlayLinkSheet(onPlay: (Playable) -> Unit, onDismiss: () -> Unit) {
+internal fun TvPlayLinkSheet(
+    onPlay: (Playable) -> Unit,
+    onDismiss: () -> Unit,
+    repo: CatalogRepository?,
+    partyRoom: WatchPartyRoom?,
+) {
     val colors = VortXTheme.colors
     var url by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -220,6 +262,11 @@ internal fun TvPlayLinkSheet(onPlay: (Playable) -> Unit, onDismiss: () -> Unit) 
                         }
                     },
                 )
+                if (isHttp && repo != null) {
+                    val title = trimmed.substringAfterLast('/').substringBefore('?').ifBlank { "Link" }
+                    val privatePlay = rememberPrivateLinkPlayback(PlayLinkTarget.Direct(trimmed, title), repo, partyRoom, onPlay)
+                    PrivatePlaybackAction(tv = true, enabled = true, onClick = privatePlay)
+                }
                 TvFilterChip(label = "Cancel", selected = false, onClick = onDismiss)
             }
         }
@@ -230,7 +277,8 @@ internal fun TvPlayLinkSheet(onPlay: (Playable) -> Unit, onDismiss: () -> Unit) 
 /// its episodes listed beneath, already sorted by season then episode). Always expanded like the Apple TV
 /// view: a collapsed section on a remote would hide every per-episode action behind an extra focus stop.
 @Composable
-private fun TvDownloadShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, onChooseSource: ((MetaItem) -> Unit)?) {
+private fun TvDownloadShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, onChooseSource: ((MetaItem) -> Unit)?,
+                                 plan: OfflineTimePlan, privatePlay: (DownloadRecord) -> Unit) {
     val colors = VortXTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         Row(
@@ -264,7 +312,9 @@ private fun TvDownloadShowFolder(group: DownloadGroup, onPlay: (Playable) -> Uni
             modifier = Modifier.padding(start = VortXTheme.spacing.md),
         ) {
             group.records.forEach { record ->
-                TvDownloadRow(record, tvEpisodeTitle(record), onPlay, onChooseSource)
+                androidx.compose.runtime.key(record.id) {
+                    TvDownloadRow(record, tvEpisodeTitle(record), onPlay, onChooseSource, plan, privatePlay)
+                }
             }
         }
     }
@@ -288,7 +338,7 @@ private fun tvEpisodeTitle(record: DownloadRecord): String {
 /// `SurfaceCard`); focus lands only on the action pills, so the D-pad steps action -> action -> next row.
 @Composable
 private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playable) -> Unit,
-                          onChooseSource: ((MetaItem) -> Unit)?) {
+                          onChooseSource: ((MetaItem) -> Unit)?, plan: OfflineTimePlan, privatePlay: (DownloadRecord) -> Unit) {
     val retry = rememberDownloadRetryAction(record, onChooseSource)
     val context = LocalContext.current
     val colors = VortXTheme.colors
@@ -326,6 +376,7 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    OfflineTimeLabel(record, plan)
                 }
             }
             retry?.action?.note?.let { Text(it, style = VortXTheme.type.label, color = colors.textSecondary) }
@@ -369,13 +420,13 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                     }
                     DownloadState.QUEUED -> Unit
                 }
+                if (record.state == DownloadState.COMPLETED && record.serverOriginal == null) {
+                    PrivatePlaybackAction(tv = true, enabled = true) { privatePlay(record) }
+                }
                 DownloadReplacementAction(record, tv = true)
-                // cancel() IS the delete action: it stops any transfer, removes the row, and frees the queue slot.
-                TvFilterChip(
-                    label = "Delete",
-                    selected = false,
-                    onClick = { DownloadManager.cancel(record.id) },
-                )
+                if (record.remoteURL == com.vortx.android.downloads.OfflineSource.MARKER) {
+                    OfflineDeleteAction(record, record.displayTitle, tv = true)
+                } else DownloadRemovalButton(record, tv = true)
             }
         }
     }

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="health_title">Service health</string>
+    <string name="health_hint">Recent add-on checks, trackers and debrid responses on this device.</string>
+    <string name="health_back">Back</string>
+    <string name="health_about">Last 15 minutes on this profile. This screen uses activity already seen on this device and makes no requests. A service can reply even when playback is unavailable.</string>
+    <string name="health_offline">No verified internet connection. These results show earlier activity.</string>
+    <string name="health_addons">Installed add-ons</string>
+    <string name="health_trackers">Trackers and lists</string>
+    <string name="health_debrid">Debrid services</string>
+    <string name="health_unknown">Unknown · no result yet</string>
+    <string name="health_stale">History expired</string>
+    <string name="health_unsupported">Unsupported in this build</string>
+    <string name="health_reachable">Responded</string>
+    <string name="health_redirect">Redirected</string>
+    <string name="health_auth">Authentication required</string>
+    <string name="health_blocked">Access blocked</string>
+    <string name="health_signed_out">Signed out</string>
+    <string name="health_expired">Access token expired</string>
+    <string name="health_limited">Rate limited</string>
+    <string name="health_quota">Daily quota used up</string>
+    <string name="health_timeout">Timed out</string>
+    <string name="health_server">Server error</string>
+    <string name="health_unavailable">Service unavailable</string>
+    <string name="health_no_response">Could not connect</string>
+    <string name="health_failed">Request rejected</string>
+    <string name="health_no_addons">No installed add-ons to check</string>
+    <string name="health_checks_failed">No checks passed</string>
+    <string name="health_partial">Some checks failed</string>
+    <string name="health_slow">Slow response</string>
+    <string name="health_batch">%1$d of %2$d checks passed · %3$d slow</string>
+    <string name="health_recent">Just now</string>
+    <string name="health_minutes">%1$d min ago</string>
+    <string name="health_latency">%1$d ms</string>
+    <string name="health_slowest">Slowest reply %1$d ms</string>
+    <string name="health_clear">Clear service history</string>
+    <string name="health_cleared">Service history cleared on this device.</string>
+    <string name="health_private">Only the latest result for each service is kept in memory. Clearing it leaves accounts, settings and logs unchanged.</string>
+</resources>

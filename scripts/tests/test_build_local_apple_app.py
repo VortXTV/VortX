@@ -305,6 +305,9 @@ class LocalApps(unittest.TestCase):
         packages = config["packages"]
         for bad in (
             {**packages, "Other": {"path": "other"}},
+            {**packages, "AetherEngine": {**packages["AetherEngine"], "traits": ["DualLayerDolbyVision"]}},
+            {**packages, "AetherEngine": {**packages["AetherEngine"], "traits": ["TrueHDObjectAudio"]}},
+            {**packages, "AetherEngine": {**packages["AetherEngine"], "traits": []}},
             {name: package for name, package in packages.items() if name != "LibDovi"},
             {**packages, "FFmpegBuild": {**packages["FFmpegBuild"], "exactVersion": "9.0.0"}},
             {**packages, "SMBClient": {**packages["SMBClient"], "url": "https://example.org/SMBClient"}},
@@ -315,8 +318,12 @@ class LocalApps(unittest.TestCase):
         self.assertEqual(set(result["packages"]), {"MPVKit", "AetherEngine", "GoogleCast"})
         self.assertEqual(set(result["targets"]), set(tool.TARGETS) | set(tool.EXTRAS))
         self.assertEqual(set(result["schemes"]), set(tool.TARGETS))
-        for dependency in result["packages"].values():
-            self.assertEqual(set(dependency), {"path"})
+        for name, dependency in result["packages"].items():
+            if name == "AetherEngine":
+                self.assertEqual(set(dependency), {"path", "traits"})
+                self.assertEqual(dependency["traits"], ["DolbyVisionFelCurves", "DolbyVisionStillReshaping", "DTSXObjectAudio"])
+            else:
+                self.assertEqual(set(dependency), {"path"})
         ids = set()
         for name, target in result["targets"].items():
             settings = target["settings"]["base"]

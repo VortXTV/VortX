@@ -15,15 +15,23 @@ internal class DownloadActivity private constructor(
     @Volatile private var opened = false
     @Volatile private var waitingSince = -1L
     @Volatile private var lastWrite = -1L
+    @Volatile private var written = 0L
 
     fun connecting() { opened = true }
     fun waiting(now: Long) { waitingSince = now }
-    fun received(now: Long) { lastWrite = now }
+    // Only this attempt's worker writes this counter. Never include a restored prefix or a peer cache.
+    fun received(now: Long, count: Int = 0) {
+        if (count > 0) written += count
+        lastWrite = now
+    }
+
+    fun writtenBytes(row: DownloadRecord): Long? = written.takeIf { it > 0 && current(row) }
+
     fun retire() { active.remove(id to generation, this) }
 
     fun current(row: DownloadRecord) = row.id == id && row.state == DownloadState.DOWNLOADING &&
         row.transferGeneration == generation && viewer.isActive && active[id to generation] === this &&
-            if (peer != null) peer.matches(row) else row.remoteURL != PeerDownload.MARKER
+            if (peer != null) peer.matches(row) else row.remoteURL != PeerDownload.MARKER && ServerDownloads.visible(row)
 
     fun status(now: Long): String {
         val last = lastWrite

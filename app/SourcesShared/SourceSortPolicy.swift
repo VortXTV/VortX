@@ -1,18 +1,17 @@
 import Foundation
 
-/// The order a viewer picks for the source list. Best keeps the ranked order; Size and Seeders put the
-/// largest first, with unknown values last. Display only: Watch and Quality still read the ranked list.
-/// The raw values are the `stremiox.streaming.defaultSourceSort` keys every platform stores (Android uses
-/// the same three), and the shared vectors in test/fixtures/source-search-v1.json pin the order.
+/// The display order for one visit to a title. Add-on uses the pre-score provider rows,
+/// Best the ranked rows. Neither mode feeds Watch, Quality or automatic playback.
 enum SourceSortPolicy {
     enum Mode: String, CaseIterable, Sendable {
-        case best, size, seeders
+        case addon, best, size, seeders
 
         /// A stored key this build does not know reads as Best.
         init(key: String) { self = Mode(rawValue: key) ?? .best }
 
         var label: String {
             switch self {
+            case .addon: return "Add-on"
             case .best: return "Best"
             case .size: return "Size"
             case .seeders: return "Seeders"
@@ -26,7 +25,7 @@ enum SourceSortPolicy {
                              size: (Item) -> Double, seeders: (Item) -> Int) -> [Item] {
         let keys: [Double]
         switch mode {
-        case .best: return items
+        case .addon, .best: return items
         case .size: keys = items.map(size)
         case .seeders: keys = items.map { Double(seeders($0)) }
         }

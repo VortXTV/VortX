@@ -3,6 +3,36 @@ import CryptoKit
 import Darwin
 import os
 
+/// An on-demand choice can only narrow the current registry to one installation.
+/// Never accept a transport from navigation or substitute another installation.
+enum VortxOnDemandProvider {
+    static func select(_ choice: VortxJSON, request: VortxResourceRequest, stream: VortxResourceRequest?,
+                       live: VortxJSON?, registry: [VortxResourceAddon]) -> VortxResourceAddon? {
+        guard live == nil, case .string(let token) = choice, token.utf8.count == 64,
+              request.resource == .meta, request.type == "movie" || request.type == "series",
+              !request.id.isEmpty, request.extra.isEmpty else { return nil }
+        if let stream {
+            guard stream.resource == .stream, stream.type == request.type,
+                  !stream.id.isEmpty, stream.extra.isEmpty else { return nil }
+        }
+        let matches = registry.filter {
+            SHA256.hash(data: Data($0.transportUrl.utf8)).map { String(format: "%02x", $0) }.joined() == token
+        }
+        guard matches.count == 1, let selected = matches.first else { return nil }
+        return selected
+    }
+
+    static func unclaimed(_ id: String, saved: VortxJSON?, playback: VortxJSON?) -> Bool {
+        guard saved == nil, let playback, let current = playback["continueWatching"]?.array,
+              case .object(let resume) = playback["resumeById"], case .object(let watched) = playback["watchedVideoIdsByTitle"],
+              resume[id] == nil, watched[id] == nil else { return false }
+        return current.allSatisfy { row in
+            guard let title = row["metaId"]?.stringValue else { return false }
+            return title != id && row["videoId"] != .string(id)
+        }
+    }
+}
+
 /// Detail membership is independent of the Library screen's type/sort/watched filters. Build this value
 /// once from the complete acknowledged projection, then overlay metadata without scanning history again.
 struct VortxLibraryMembership: Sendable {
@@ -427,6 +457,108 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return dispatch(data: data, field: field)
         }
     }
+    /// Device-only exclusions. The registry is the only source of installations and
+    /// eligibility. A saved choice can narrow that set but can never add a provider.
+    struct SearchChoice: Equatable, Sendable {
+        fileprivate let slot: String
+        fileprivate let registry: UUID
+        fileprivate let revision: UUID
+        fileprivate let excluded: Set<String>
+        let explicitOnly: Bool
+
+        func allows(_ type: String) -> Bool { !excluded.contains(type.lowercased()) }
+    }
+    private var searchRevision = UUID()
+    private var editingSearch = false
+    private struct SearchAudience {
+        let hidden: Set<String>
+        let current: @Sendable () -> Bool
+    }
+    private var searchAudience: SearchAudience?
+
+    // Build once per acknowledged registry and local revision. Suggestions and settings
+    // may ask for every row in a single frame.
+    private var searchChoices: [Data: SearchChoice]?
+
+    func installedSearchChoice(for transport: String) -> SearchChoice? {
+        lock.withLock {
+            guard !closed, !editingSearch, resourceRegistryValid, pendingOwnerTransitions == 0,
+                  let profile = string(values["native_state"]?["activeProfileId"]) else { return nil }
+            if searchChoices == nil {
+                let installations = Dictionary(grouping: registry) { addonMemberKey($0.transportUrl) }
+                var next: [Data: SearchChoice] = [:]
+                for (identity, matches) in installations {
+                    guard let key = identity, !key.contains("\0"), matches.count == 1, let addon = matches.first,
+                          let host = URLComponents(string: addon.transportUrl)?.host?.lowercased()
+                            .trimmingCharacters(in: CharacterSet(charactersIn: ".")), !host.isEmpty else { continue }
+                    let bytes = Data((session.scope.account + "\0" + profile + "\0" + key).utf8)
+                    let slot = "vortx.local.addonSearch.v1." + SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                    let kinds: Set<String> = ["movie", "series"]
+                    let excluded: Set<String>
+                    if let saved = UserDefaults.standard.object(forKey: slot) {
+                        let names = saved as? [String]
+                        excluded = names.map { $0.allSatisfy(kinds.contains) ? Set($0) : kinds } ?? kinds
+                    } else { excluded = [] }
+                    // A noncanonical BingeCat installation still cannot join a broad query.
+                    next[Data(addon.transportUrl.utf8)] = SearchChoice(slot: slot, registry: registryGeneration,
+                        revision: searchRevision, excluded: excluded,
+                        explicitOnly: host == "bingecat.com" || host.hasSuffix(".bingecat.com"))
+                }
+                searchChoices = next
+            }
+            return searchChoices?[Data(transport.utf8)]
+        }
+    }
+
+    func setInstalledSearch(_ enabled: Bool, type: String, for transport: String, replacing choice: SearchChoice) -> Bool {
+        var excluded = choice.excluded
+        if enabled { excluded.remove(type) } else { excluded.insert(type) }
+        let names = excluded.sorted()
+        let admitted = lock.withLock {
+            guard ["movie", "series"].contains(type), pendingProfileTransitions == 0, !checkpointReopenRequired,
+                  installedSearchChoice(for: transport) == choice, let ticket = begin("search") else { return false }
+            editingSearch = true
+            searchChoices = nil
+            searchRevision = UUID()
+            selections["search"] = nil
+            searchAudience = nil
+            publish(["search": .object(["selected": .null, "catalogs": .array([])])], field: "search", ticket: ticket)
+            return true
+        }
+        guard admitted else { return false }
+        // Defaults notifications may re-enter the host. Retire outstanding requests
+        // first and do not hold the facade lock across the write or its observers.
+        UserDefaults.standard.set(names, forKey: choice.slot)
+        return lock.withLock {
+            editingSearch = false
+            guard let saved = installedSearchChoice(for: transport), saved.registry == choice.registry,
+                  saved.slot == choice.slot else { return false }
+            return UserDefaults.standard.stringArray(forKey: choice.slot) == names
+        }
+    }
+
+    /// Recheck before each worker leaves its queue. A new query, viewer, binding or
+    /// preference retires every pending leg, even when the transport ignores cancellation.
+    private func catalogAdmission(_ field: String) -> VortxNativeSession.CatalogAccess {
+        guard field == "search" else { return .init() }
+        var exclusions: [String: Set<String>] = [:]
+        for addon in registry {
+            if let choice = installedSearchChoice(for: addon.transportUrl), !choice.excluded.isEmpty {
+                exclusions[addon.id] = choice.excluded
+            }
+        }
+        let selection = resourceSelections[field], revision = searchRevision, generation = registryGeneration
+        let owner = searchAudience?.current
+        return .init(exclusions: exclusions, permitted: { [weak self] in
+            guard let self, owner?() != false else { return false }
+            return self.lock.withLock {
+                !self.closed && !self.editingSearch && self.resourceRegistryValid && self.pendingOwnerTransitions == 0
+                    && self.registryGeneration == generation && self.searchRevision == revision
+                    && selection != nil && self.resourceSelections[field] == selection
+            }
+        })
+    }
+
     struct SearchPageOption: Equatable, Identifiable, Sendable {
         let index: Int
         let generation: String
@@ -455,6 +587,17 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 return SearchPageOption(index: index, generation: generation, title: title,
                                         retry: page["content"]?["type"] == .string("Err"))
             }
+        }
+    }
+
+    /// Query the existing board plan without dispatching or changing its cursor.
+    func canLoadHomeWatchPage(index: Int, generation: String) -> Bool {
+        lock.withLock {
+            guard !closed, resourceRegistryValid, pendingProfileTransitions == 0,
+                  let rows = values["board"]?["catalogs"]?.array, rows.indices.contains(index),
+                  let pages = rows[index].array, pages.last?["pageGeneration"] == .string(generation)
+            else { return false }
+            return nextCatalogPage(pages) != nil
         }
     }
 
@@ -717,6 +860,20 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
     }
 
+    /// Only the positions of declared resources leave this read. A change of
+    /// account, profile or installed registry retires the caller's receipt.
+    func lookupInstalledSources(request: VortxResourceRequest, stream: VortxResourceRequest,
+                                expected: AcceptedNavigationReceipt) -> VortxProviderLegPolicy.SourceLookup? {
+        let installed = lock.withLock { () -> [VortxResourceAddon]? in
+            guard acceptedNavigationIsCurrent(expected), pendingOwnerTransitions == 0,
+                  (1...128).contains(registry.count) else { return nil }
+            return registry
+        }
+        guard let installed else { return nil }
+        let plan = VortxProviderLegPolicy.SourceLookup(request: request, stream: stream, addons: installed)
+        return acceptedNavigationIsCurrent(expected) ? plan : nil
+    }
+
     /// One admitted metadata selection, not a terminal/ready or persistence receipt.
     /// Its ticket is the existing resource-producing-task identity. An owner/registry
     /// ABA, different facade, explicit Unload/Load, rebind or close retires it.
@@ -731,8 +888,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// cannot authorize a native mutation, watched edit, token/auth or checkpoint.
     /// Check and insertion are in the SAME F transaction; the composed lock drains
     /// changed callbacks only after this method's outermost unlock. Call without B.
-    func dispatchMetadata(_ action: VortxJSON,
-                          expected: AcceptedNavigationReceipt) -> MetadataSelectionReceipt? {
+    func dispatchMetadata(_ action: VortxJSON, expected: AcceptedNavigationReceipt,
+                          focusedLookup: VortxProviderLegPolicy.SourceLookup? = nil) -> MetadataSelectionReceipt? {
         lock.lock(); defer { lock.unlock() }
         guard acceptedNavigationIsCurrent(expected) else { return nil }
         guard pendingOwnerTransitions == 0 else {
@@ -744,7 +901,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         guard name == "Unload"
             || (name == "Load" && string(action["args"]?["model"]) == "MetaDetails") else { return nil }
         guard let data = try? JSONEncoder().encode(action),
-              dispatch(data: data, field: "meta_details"),
+              dispatchLocked(data: data, field: "meta_details", focusedLookup: focusedLookup),
               acceptedNavigationIsCurrent(expected), let ticket = generations["meta_details"] else { return nil }
         return .init(navigation: expected, facade: ObjectIdentifier(self), ticket: ticket,
                      selection: values["meta_details"]?["selected"])
@@ -752,12 +909,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
 
     func dispatchMetadata(_ action: VortxJSON, expected: AcceptedNavigationReceipt,
         admissionFence: VortxNativeMetadataAdmissionFence,
-        original: VortxNativeMetadataAdmissionFence.Stamp) -> MetadataSelectionReceipt? {
+        original: VortxNativeMetadataAdmissionFence.Stamp,
+        focusedLookup: VortxProviderLegPolicy.SourceLookup? = nil) -> MetadataSelectionReceipt? {
         lock.lock(); defer { lock.unlock() }
         // F -> witness, never F -> Bridge/request locks. Recursive inner unlocks
         // cannot drain; the witness releases before this outer F drains callouts.
         return admissionFence.withCurrent(original) {
-            dispatchMetadata(action, expected: expected)
+            dispatchMetadata(action, expected: expected, focusedLookup: focusedLookup)
         } ?? nil
     }
 
@@ -790,6 +948,17 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
     }
 
+    func onDemandMovieUnclaimed(_ id: String, expected receipt: MetadataSelectionReceipt) -> Bool {
+        lock.withLock {
+            guard !checkpointReopenRequired, !ownerHistoryActive, pendingOwnerTransitions == 0,
+                  metadataSelectionIsCurrent(receipt), receipt.selection?["onDemandProvider"]?.stringValue != nil,
+                  receipt.selection?["metaPath"]?["type"] == .string("movie"),
+                  receipt.selection?["metaPath"]?["id"] == .string(id),
+                  receipt.selection?["streamPath"]?["id"] == .string(id) else { return false }
+            return VortxOnDemandProvider.unclaimed(id, saved: metadataLibraryMembership.item(for: id), playback: playback)
+        }
+    }
+
     /// Copy the immutable checked-Sendable value, not a UI model or Foundation Any
     /// graph. Consumer decoding is outside F; this API never admits a callback upgrade.
     /// A missing field is not an explicit null/unloaded receipt.
@@ -797,6 +966,37 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         lock.withLock {
             guard metadataSelectionIsCurrent(receipt) else { return nil }
             return values["meta_details"]
+        }
+    }
+
+    /// Carry the original metadata producer through transport and atomic slot replacement.
+    /// Concurrent successful retries merge into the latest frame without replacing siblings.
+    func retryStream(slot: Int, expected: MetadataSelectionReceipt,
+                     admissionFence: VortxNativeMetadataAdmissionFence, original: VortxNativeMetadataAdmissionFence.Stamp,
+                     permitted: @escaping @Sendable () -> Bool,
+                     current: @escaping @MainActor @Sendable () -> Bool) async -> Bool {
+        let plan = lock.withLock { () -> VortxResourceProjection.StreamRetry? in
+            guard metadataSelectionIsCurrent(expected), pendingOwnerTransitions == 0,
+                  let frame = values["meta_details"] else { return nil }
+            return .init(frame: frame, slot: slot, registry: registry)
+        }
+        guard let plan, !Task.isCancelled, await current() else { return false }
+        let allowed: @Sendable () -> Bool = { [weak self] in
+            guard permitted(), admissionFence.withCurrent(original, { true }) == true, let self else { return false }
+            return self.lock.withLock {
+                self.pendingOwnerTransitions == 0 && self.metadataSelectionIsCurrent(expected)
+            }
+        }
+        guard let row = try? await session.retryStream(plan, profileID: expected.navigation.owner.profileID,
+                                                       permitted: allowed),
+              !Task.isCancelled, await current(), permitted() else { return false }
+        return lock.withLock {
+            guard !Task.isCancelled, pendingOwnerTransitions == 0, metadataSelectionIsCurrent(expected),
+                  let frame = values["meta_details"], let next = plan.merging(row, into: frame) else { return false }
+            return admissionFence.withCurrent(original) {
+                self.publish(["meta_details": next], field: "meta_details", ticket: expected.ticket)
+                return true
+            } ?? false
         }
     }
 
@@ -913,6 +1113,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         externalMetadataReceipts.removeAll()
         addonInventories = [:]
         resourceRegistryValid = false
+        searchChoices = nil
+        searchAudience = nil
         for (field, task) in tasks where field != "native_state" { task.cancel() }
         generations = generations.filter { $0.key == "native_state" }
         resourceSelections.removeAll(); resourceValueTasks.removeAll()
@@ -1765,15 +1967,35 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
         }, onCancel: { operationAuthority.cancel() })
     }
+    /// Recheck a confirmed batch after earlier queued history work and retain cancellation
+    /// through the same checkpoint as the existing per-episode mutation.
+    struct WatchedReview: Sendable {
+        private let operation: ImportCommitAuthority
+        var source: any VortxMutationAuthority { operation }
+        let matches: @Sendable () -> Bool
+
+        init(source: any VortxMutationAuthority, matches: @escaping @Sendable () -> Bool) {
+            operation = ImportCommitAuthority(source: source)
+            self.matches = matches
+        }
+
+        func cancel() { operation.cancel() }
+    }
+
     /// Apply a complete, already-resolved episode inventory in one kernel transaction.  Series
     /// actions deliberately contain only opaque IDs supplied by the current metadata response:
     /// a title-level mark would incorrectly claim future or unavailable episodes are watched.
     func setWatchedVideos(metaID: String, videoIDs: [String], name: String, type: String, poster: String?, watched: Bool,
                           profileID: String, expectedAccountGeneration: UUID,
-                          completion: (@Sendable (Result<VortxJSON, Error>) -> Void)? = nil) -> Bool {
+                          reviewed: WatchedReview? = nil, completion: (@Sendable (Result<VortxJSON, Error>) -> Void)? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard accountEpoch == expectedAccountGeneration else { return fail("stale_watched_account") }
-        let uniqueIDs = Array(Set(videoIDs.filter { !$0.isEmpty })).sorted()
+        let members = Set(videoIDs.filter { !$0.isEmpty })
+        // Preserve the reviewed episode order. Lexical order puts episode 10 before 2.
+        guard reviewed == nil || (watched && members.count == videoIDs.count) else {
+            return fail("invalid_watched_inventory")
+        }
+        let uniqueIDs = reviewed == nil ? members.sorted() : videoIDs
         guard !closed, pendingProfileTransitions == 0,
               values["native_state"]?["activeProfileId"] == .string(profileID), !uniqueIDs.isEmpty,
               let inventory = acceptedMetadataInventory(metaID: metaID, type: type),
@@ -1792,7 +2014,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
             return enqueueMutation(type: watched ? "mark_watched" : "reset_watched", raw: "", actions: actions,
                                    admission: { [weak self] in
-                guard let self else { return false }
+                guard let self, reviewed?.matches() != false else { return false }
+                try reviewed?.source.withActive {}
                 return self.lock.withLock {
                     guard !self.closed, self.accountEpoch == expectedAccountGeneration, self.pendingProfileTransitions == 0,
                           self.resourceRegistryValid, self.registryGeneration == generation,
@@ -1800,21 +2023,25 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                           let current = self.acceptedMetadataInventory(metaID: metaID, type: type) else { return false }
                     return Set(uniqueIDs).isSubset(of: Set(current))
                 }
-            }, completion: completion)
+            }, sourceAuthority: reviewed?.source, completion: completion)
         } catch { return fail("invalid_watched_inventory") }
     }
     /// Shares the exact metadata/registry fences with bulk watched intents, but reports durable
     /// rejection to a manual episode caller instead of treating FIFO admission as success.
     func setWatchedVideosAcknowledged(metaID: String, videoIDs: [String], name: String, type: String, poster: String?, watched: Bool,
-                                      profileID: String, expectedAccountGeneration: UUID) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let admitted = setWatchedVideos(metaID: metaID, videoIDs: videoIDs, name: name, type: type, poster: poster,
-                watched: watched, profileID: profileID, expectedAccountGeneration: expectedAccountGeneration,
-                completion: { continuation.resume(with: $0.map { _ in () }) })
-            if !admitted {
-                continuation.resume(throwing: requiresCheckpointReopen ? VortxNativeError.checkpointUncertain : VortxNativeError.superseded)
+                                      profileID: String, expectedAccountGeneration: UUID, reviewed: WatchedReview? = nil) async throws {
+        try await withTaskCancellationHandler(operation: {
+            try Task.checkCancellation()
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let admitted = setWatchedVideos(metaID: metaID, videoIDs: videoIDs, name: name, type: type, poster: poster,
+                    watched: watched, profileID: profileID, expectedAccountGeneration: expectedAccountGeneration,
+                    reviewed: reviewed,
+                    completion: { continuation.resume(with: $0.map { _ in () }) })
+                if !admitted {
+                    continuation.resume(throwing: requiresCheckpointReopen ? VortxNativeError.checkpointUncertain : VortxNativeError.superseded)
+                }
             }
-        }
+        }, onCancel: { reviewed?.cancel() })
     }
     /// Card actions may not have a resident detail page. Resolve their exact metadata through the
     /// native resource host without publishing into the navigation slot, then recheck the captured
@@ -1942,8 +2169,21 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         for task in pending { await task.value }
     }
 
+    func dispatchSearch(data: Data, registry expected: RegistryBinding, hidden: Set<String>,
+                        owner: @escaping @Sendable () -> Bool) -> Bool {
+        guard owner() else { return false }
+        return lock.withLock {
+            guard registryBinding == expected else { return false }
+            return dispatchLocked(data: data, field: "search", audience: .init(hidden: hidden, current: owner))
+        }
+    }
     func dispatch(data: Data, field: String?) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        return dispatchLocked(data: data, field: field, focusedLookup: nil)
+    }
+
+    private func dispatchLocked(data: Data, field: String?, focusedLookup: VortxProviderLegPolicy.SourceLookup? = nil,
+                                audience: SearchAudience? = nil) -> Bool {
         guard !closed else { return false }
         guard let action = try? JSONDecoder().decode(VortxJSON.self, from: data),
               let name = string(action["action"]) else { return fail("invalid_action") }
@@ -1951,6 +2191,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         if name == "Unload", ["board", "search", "discover", "meta_details", "subtitles", "player"].contains(field) {
             guard let ticket = begin(field) else { return false }
             _ = lock.withLock { selections.removeValue(forKey: field) }
+            if field == "search" { self.searchAudience = nil }
             publish([field: .object(["selected": .null, "catalogs": .array([]), "metaItems": .array([]), "streams": .array([]), "metaStreams": .array([])])], field: field, ticket: ticket)
             return true
         }
@@ -2046,10 +2287,12 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return enqueueMutation(type: "report_progress", raw: String(decoding: bytes, as: UTF8.self))
         }
         if name == "Load", model == "CatalogsWithExtra", ["board", "search"].contains(field) {
-            guard let ticket = begin(field) else { return false }
             let selection = action["args"]?["args"] ?? .object([:])
-            lock.withLock { selections[field] = selection }
             let extra = (try? selection["extra"]?.decode([[String]].self)) ?? []
+            guard extra.contains(where: { $0.first == "search" }) == (field == "search"),
+                  field != "search" || !editingSearch, let ticket = begin(field) else { return false }
+            if field == "search" { searchAudience = audience }
+            selections[field] = selection
             let loading = catalogRequests(extra: extra, type: string(selection["type"])).compactMap { try? loadingEntry($0.0, $0.1) }
             publish([field: .object(["selected": selection, "catalogs": .array(loading.map { .array([$0]) })])], field: field, ticket: ticket)
             return true
@@ -2064,9 +2307,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             guard start >= 0, end >= start else { return fail("invalid_range") }
             let previous = values[field]
             guard let profile = string(values["native_state"]?["activeProfileId"]) else { return fail("missing_profile") }
+            let access = catalogAdmission(field)
             return enqueue(field, replacingSelection: false) { [self] publish in
                 [field: try await session.loadCatalogs(screen, catalogs: catalogs, selection: selection,
-                    range: start...end, previous: previous, expectedProfileID: profile, onUpdate: publish)]
+                    range: start...end, previous: previous, expectedProfileID: profile, access: access, onUpdate: publish)]
             }
         }
         if name == "CatalogsWithExtra", string(action["args"]?["action"]) == "LoadNextPage", ["board", "search"].contains(field) {
@@ -2082,8 +2326,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             var pendingRows = rows
             pendingRows[index] = .array(pages + [loading])
             let pending: VortxJSON = .object(["selected": values[field]?["selected"] ?? .null, "catalogs": .array(pendingRows)])
+            let access = catalogAdmission(field)
             return enqueue(field, initial: pending, replacingSelection: false) { [self] in
-                [field: try await session.loadCatalog(screen, request: next.1, addons: [next.0], append: true)]
+                [field: try await session.loadCatalog(screen, request: next.1, addons: [next.0], append: true, access: access)]
             }
         }
         if name == "Load", model == "MetaDetails", field == "meta_details" {
@@ -2092,8 +2337,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             let stream = streamValue == nil || streamValue == .null ? nil : try? path(streamValue)
             if streamValue != nil && streamValue != .null && stream == nil { return fail("invalid_stream_path") }
             let liveProvider = action["args"]?["args"]?["liveProvider"]
+            let onDemandProvider = action["args"]?["args"]?["onDemandProvider"]
             let addons: [VortxResourceAddon]
-            if let liveProvider {
+            if let onDemandProvider {
+                guard let source = VortxOnDemandProvider.select(onDemandProvider, request: request,
+                    stream: stream, live: liveProvider, registry: registrySnapshot) else { return fail("invalid_on_demand_source") }
+                addons = [source]
+            } else if let liveProvider {
                 // A Live selection only narrows this acknowledged registry. It cannot supply a URL
                 // or silently turn a removed, malformed or ambiguous station into an open search.
                 guard case .string(let token) = liveProvider, token.utf8.count == 64,
@@ -2120,18 +2370,20 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         && self.registryGeneration == capturedRegistry
                         && self.values["native_state"]?["activeProfileId"] == .string(profile)
                     let sameProvider = previous?["selected"]?["liveProvider"] == liveProvider
+                        && previous?["selected"]?["onDemandProvider"] == onDemandProvider
                     let projected = VortxMetaLoadingProjection.retainingReadyMetadata(previous: previous,
                         incoming: incoming, ownerIsCurrent: current && sameProvider)
-                    guard let liveProvider, case .object(var frame) = projected,
+                    guard liveProvider != nil || onDemandProvider != nil, case .object(var frame) = projected,
                           case .object(var selected) = frame["selected"] else { return projected }
-                    selected["liveProvider"] = liveProvider
+                    if let liveProvider { selected["liveProvider"] = liveProvider }
+                    if let onDemandProvider { selected["onDemandProvider"] = onDemandProvider }
                     frame["selected"] = .object(selected)
                     return .object(frame)
                 }
             }
             return enqueue(field, initial: project(loading)) { [self] publish in
                 _ = try await session.loadMeta(request: request, stream: stream, addons: addons,
-                    expectedProfileID: profile, onUpdate: { value in publish(project(value)) })
+                    focusedLookup: focusedLookup, expectedProfileID: profile, onUpdate: { value in publish(project(value)) })
                 return [:] // The final provider already published the settled frame.
             }
         }
@@ -2143,7 +2395,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
             let requests = catalogRequests(extra: [], type: nil)
             let chosen: (VortxResourceAddon, VortxResourceRequest)?
-            if let supplied, let request = try? path(supplied["path"]), let addon = registrySnapshot.first(where: { .string($0.transportUrl) == supplied["base"] }), validCatalogRequest(request, addon: addon) { chosen = (addon, request) }
+            if let supplied, let request = try? path(supplied["path"]), !request.extra.contains(where: { $0.first == "search" }),
+               let addon = registrySnapshot.first(where: { .string($0.transportUrl) == supplied["base"] }), validCatalogRequest(request, addon: addon) { chosen = (addon, request) }
             else if supplied == nil { chosen = requests.first } else { return fail("invalid_catalog_request") }
             guard let chosen else {
                 guard let ticket = begin(field) else { return false }
@@ -2363,8 +2616,48 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private func catalogDefinition(_ request: VortxResourceRequest, addon: VortxResourceAddon) -> VortxJSON? {
         addon.manifest?["catalogs"]?.array?.first { $0["id"] == .string(request.id) && $0["type"] == .string(request.type) }
     }
+    /// Match the settings manifest decoder before admitting a search extra. An omitted
+    /// resource list is a supported legacy shape. An explicit list can only narrow it.
+    private func offersSearch(_ catalog: VortxJSON, addon: VortxResourceAddon) -> Bool {
+        guard let type = string(catalog["type"]), !type.isEmpty, string(catalog["id"])?.isEmpty == false else { return false }
+        func includesType(_ types: VortxJSON?) -> Bool {
+            guard let types else { return true }
+            return types.array?.allSatisfy { $0.stringValue != nil } == true && types.array?.contains(.string(type)) == true
+        }
+        if let types = addon.manifest?["types"], types != .null, !includesType(types) { return false }
+        if let resources = addon.manifest?["resources"], resources != .null {
+            guard resources.array?.contains(where: {
+                $0 == .string("catalog") || ($0["name"] == .string("catalog") && includesType($0["types"]))
+            }) == true else { return false }
+        }
+        for name in ["extraRequired", "extraSupported"] {
+            if let raw = catalog[name], raw.array?.allSatisfy({ $0.stringValue?.isEmpty == false }) != true { return false }
+        }
+        guard let extras = (catalog["extra"] ?? .array([])).array else { return false }
+        var names = Set<String>()
+        for definition in extras {
+            guard let name = string(definition["name"]), !name.isEmpty, names.insert(name).inserted else { return false }
+            if let value = definition["isRequired"], value != .null {
+                guard case .bool = value else { return false }
+            }
+            if let options = definition["options"], options != .null,
+               options.array?.allSatisfy({ $0.stringValue != nil }) != true { return false }
+        }
+        return true
+    }
+
+    private func federatedSearchChoice(_ addon: VortxResourceAddon) -> SearchChoice? {
+        guard searchAudience?.hidden.contains(ProfileAddonPreferencesPolicy.identity(addon.transportUrl)) != true,
+              let choice = installedSearchChoice(for: addon.transportUrl), !choice.explicitOnly else { return nil }
+        return choice
+    }
+
     private func validCatalogRequest(_ request: VortxResourceRequest, addon: VortxResourceAddon) -> Bool {
         guard request.resource == .catalog, let definition = catalogDefinition(request, addon: addon) else { return false }
+        if request.extra.contains(where: { $0.first == "search" }) {
+            guard let choice = federatedSearchChoice(addon),
+                  choice.allows(request.type), offersSearch(definition, addon: addon) else { return false }
+        }
         return validCatalogExtras(request.extra, definition: definition)
     }
     private func validCatalogExtras(_ values: [[String]], definition: VortxJSON) -> Bool {
@@ -2488,10 +2781,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         .object(["request": .object(["base": .string(addon.transportUrl), "path": try VortxResourceProjection.path(request)]), "content": .object(["type": .string("Loading")])])
     }
     private func catalogRequests(extra: [[String]], type: String?) -> [(VortxResourceAddon, VortxResourceRequest)] {
-        registrySnapshot.flatMap { addon in
-            (addon.manifest?["catalogs"]?.array ?? []).compactMap { catalog in
+        let searching = extra.contains { $0.first == "search" }
+        return registrySnapshot.flatMap { addon -> [(VortxResourceAddon, VortxResourceRequest)] in
+            let choice = searching ? federatedSearchChoice(addon) : nil
+            guard !searching || choice != nil else { return [] }
+            return (addon.manifest?["catalogs"]?.array ?? []).compactMap { catalog in
                 guard let id = string(catalog["id"]), let kind = string(catalog["type"]), type == nil || type == kind else { return nil }
-                guard validCatalogExtras(extra, definition: catalog) else { return nil }
+                guard choice?.allows(kind) != false, !searching || offersSearch(catalog, addon: addon),
+                      validCatalogExtras(extra, definition: catalog) else { return nil }
                 return (addon, VortxResourceRequest(resource: .catalog, type: kind, id: id, extra: extra))
             }
         }

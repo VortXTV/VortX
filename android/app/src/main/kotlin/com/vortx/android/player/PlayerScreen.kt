@@ -8,7 +8,11 @@ import com.vortx.android.mediaserver.ServerSegmentReader
 
 import android.app.Activity
 import com.vortx.android.engine.ArchiveReplayPolicy
+import com.vortx.android.engine.EpisodeAudioReceipt
+import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.iptv.LivePlayerChannels
+import com.vortx.android.ui.components.rememberLiveBackupAction
+import com.vortx.android.ui.components.rememberLiveRecording
 import com.vortx.android.iptv.isGuideChannel
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
@@ -67,6 +71,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -84,6 +89,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -139,6 +145,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
+import com.vortx.android.model.forTitle
 import com.vortx.android.moat.MoatConsent
 import com.vortx.android.player.audio.AudioRoute
 import com.vortx.android.player.audio.AudioRouteMonitor
@@ -148,6 +155,8 @@ import com.vortx.android.player.subtitles.SubtitleAlignmentWork
 import com.vortx.android.player.subtitles.SubtitleCandidateFallback
 import com.vortx.android.player.subtitles.SubtitlePoolClient
 import com.vortx.android.player.subtitles.SubtitleKind
+import com.vortx.android.player.subtitles.SubtitleFileImport
+import com.vortx.android.player.subtitles.isSeasonCaptionKey
 import com.vortx.android.player.subtitles.SubtitleEarTool
 import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleTimingContract
@@ -166,14 +175,18 @@ import com.vortx.android.singularity.SourceIndexLifecycle
 import com.vortx.android.skip.AutoSkipCountdownDecision
 import com.vortx.android.skip.AutoSkipCountdownPolicy
 import com.vortx.android.skip.AutoSkipCountdownState
-import com.vortx.android.skip.AutoSkipSegmentKey
+import com.vortx.android.skip.IntroPromptTiming
 import com.vortx.android.skip.MpvChapter
-import com.vortx.android.skip.SegmentResolver
+import com.vortx.android.skip.TitleSkipChoices
+import com.vortx.android.skip.TitleSkipPlan
+import com.vortx.android.skip.plan
 import com.vortx.android.skip.SegmentCandidate
 import com.vortx.android.skip.SkipSegment
 import com.vortx.android.skip.SkipSegments
+import com.vortx.android.skip.SkipTimeline
 import com.vortx.android.skip.SkipTimestampService
 import com.vortx.android.skip.mountedSkipIdentity
+import com.vortx.android.skip.presentedAt
 import com.vortx.android.trickplay.TrickplaySession
 import com.vortx.android.ui.theme.vortxGlassProminent
 import com.vortx.android.ui.theme.vortxPlayerGlass
@@ -232,6 +245,7 @@ fun PlayerScreen(
     /// Live position/duration (ms) callback for progress writeback. The host wires it to the engine so
     /// Continue Watching updates; a no-op by default keeps the screen usable in isolation.
     onProgress: (PlayerProgressSnapshot) -> Unit = {},
+    onMoviePresentation: ((Any, PlayerState?) -> Unit)? = null,
     /** Fired once only after this screen's final decoder and every bound playback lease are released. */
     onResourcesReleased: () -> Unit = {},
     /// Called when the source fails unrecoverably: the host returns to the ranked source list. Defaults
@@ -257,11 +271,12 @@ fun PlayerScreen(
     onSourceFailed: ((positionMs: Long) -> Unit)? = null,
     /// Ranked alternates and best-per-resolution choices for the in-player Sources / Quality sheets.
     /// Leave unset for trailers, downloads and ad-hoc links.
-    sourceOptions: List<StreamSource> = emptyList(),
+    sourceOptions: PlayerSourceMenu = PlayerSourceMenu.Empty,
     qualityOptions: Lazy<List<Pair<String, StreamSource>>>? = null,
     /// Current-season episodes for the in-player EPISODES picker (series only). Empty keeps the control
     /// hidden. Picking one switches in place via [onSwitchEpisode].
     episodeOptions: List<Episode> = emptyList(),
+    browseHost: PlayerBrowseHost? = null,
     currentSource: StreamSource? = null,
     watchPartyRoom: WatchPartyRoom? = null,
     partySource: (Playable) -> StreamSource? = { null },
@@ -270,13 +285,15 @@ fun PlayerScreen(
     onSwitchSource: (suspend (source: StreamSource, playAdmission: (() -> Boolean)?, automatic: Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Resolve the chosen episode's best source without tearing down the healthy engine, exactly like
     /// [onSwitchSource]. Null keeps the episode picker inert (no resolver wired).
-    onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?, automatic: Boolean, advance: Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
+    onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?, automatic: Boolean,
+        advance: Boolean, confirmedEnglish: ((Playable) -> Boolean)?, requestCurrent: () -> Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Fired when an episode switch is ACCEPTED, so the host can advance its own history identity (a new
     /// engine playback session for the new episode) even when the replacement Playable is value-equal.
     onEpisodeSwitched: (Playable, acceptedRevision: Long, automatic: Boolean) -> Unit = { _, _, _ -> },
     /// A confirmed change into or out of a server file has its own playback context and progress clock.
     onServerSourceSwitched: (Playable, acceptedRevision: Long) -> Unit = { _, _ -> },
     episodeHandoffRequest: PlayerEpisodeHandoffRequest? = null,
+    episodeEnd: EpisodeEndSession? = null,
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
     onSourcePresented: (Playable, String) -> Unit = { _, _ -> },
@@ -413,12 +430,13 @@ fun PlayerScreen(
     val partyPlayback = !currentPlayable.isTrailer && !currentPlayable.isLive &&
         currentPlayable.downloadedPlaybackAdmission == null && partyTitleToken != null
     fun partyFollower() = partyPlayback && watchPartyRoom?.session?.state?.value?.followingHost == true
+    fun pauseWhenBackgrounded() = playable.privateSession != null || !KeepPlayingBackgroundSetting.isEnabled(context)
     // Source/episode replacements are still the same viewing session. Keep the viewer's explicit
     // play/pause decision across their accepted revision; otherwise a paused viewer selecting a new
     // source gets a fresh default-"play" controller and the replacement starts unexpectedly.
     val playbackIntent = remember(outerPlaybackSessionId) {
         val background = !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-        val pauseInBackground = !KeepPlayingBackgroundSetting.isEnabled(context)
+        val pauseInBackground = pauseWhenBackgrounded()
         PlaybackIntentController(
             PlaybackIntentState(
                 userWantsPlay = !partyFollower(),
@@ -476,7 +494,7 @@ fun PlayerScreen(
         }
     }
     val subtitleContentKey = remember(playbackSessionKey) {
-        subtitleOffsetContentKey(currentPlayable.mediaRef)
+        if (currentPlayable.privateSession == null) subtitleOffsetContentKey(currentPlayable.mediaRef) else null
     }
 
     // LOCAL SESSION BINDING (audit AND-DL-01): a local file play (an offline download) arrives with an
@@ -496,13 +514,13 @@ fun PlayerScreen(
     // current playback speed reflected in the speed control. The aspect mode is seeded from the persisted
     // choice (Apple `stremiox.videoSize`) rather than always Fit, so the viewer's last pick is restored on
     // every title instead of snapping back. Read per session so a change made mid-session sticks next time.
+    val liveEdits = rememberLiveHudEdits(playbackSessionKey, liveChannels?.hud)
     var scaleMode by remember(playbackSessionKey) {
         mutableStateOf(com.vortx.android.player.extras.AspectRatioSetting.current(context))
     }
     var speed by remember(playbackSessionKey) { mutableStateOf(1.0f) }
-    val controlSheet = remember(playbackSessionKey) { mutableStateOf(ControlSheet.NONE) }
-    // Whether the "contribute a skip time" editor overlay is open. Reset per playback session.
-    var showSkipEditor by remember(playbackSessionKey) { mutableStateOf(false) }
+    val controlSheet = remember(playbackSessionKey) { PlayerSheetState() }
+    val showSkipEditor = controlSheet.value == ControlSheet.SKIP_EDITOR
     // Subtitle timing (design S1): one machine per playback, driven by the player's timing events through the
     // host. The viewer's own timing is saved per subtitle file and profile; the per-title value of earlier
     // versions is only read, once, when its title's first subtitle is mounted.
@@ -530,7 +548,7 @@ fun PlayerScreen(
     DisposableEffect(subtitleTimingHost) { onDispose { subtitleTimingHost.close() } }
     // Capture BEFORE the original manager/UI/account/profile proof; never adopt a successor epoch.
     val originalOwnerCandidate = remember {
-        playable.downloadedPlaybackAdmission?.ownerToken ?: PlaybackOwnerEpoch.capture()
+        playable.privateSession?.owner ?: playable.downloadedPlaybackAdmission?.ownerToken ?: PlaybackOwnerEpoch.capture()
     }
     val subtitleApplication = context.applicationContext as? VortXApplication
     val subtitleSyncManager = subtitleApplication?.syncManager
@@ -555,8 +573,11 @@ fun PlayerScreen(
     }
     val currentSubtitleSessionKey by rememberUpdatedState(playbackSessionKey)
     val trackViewer = remember {
-        com.vortx.android.sources.TrackViewer.current(subtitleApplication)?.takeIf { it.epoch === originalPlaybackOwner }
+        if (playable.privateSession != null) null else
+            com.vortx.android.sources.TrackViewer.current(subtitleApplication)?.takeIf { it.epoch === originalPlaybackOwner }
     }
+    val playerAuthority = if (subtitleApplication != null && trackViewer != null)
+        rememberPlayerAuthority(subtitleApplication, trackViewer) else null
     fun withCurrentSubtitleOwnerState(action: () -> Boolean): Boolean {
         val original = originalPlaybackOwner ?: return false
         if (!original.isActive) return false
@@ -600,8 +621,20 @@ fun PlayerScreen(
     // DEFAULT VOLUME + MUTE (Apple `stremiox.playerVolume` / `stremiox.playerMuted`), host-tracked so the
     // in-player slider stays reactive. Applied to the live engine at load (below); the slider / mute button
     // and the swipe gesture write through here and persist, so the level rides the same key Apple uses.
-    var playerVolume by remember(playbackSessionKey) { mutableStateOf(PlayerVolumeSettings.volume(context)) }
+    val privateSound = playable.privateSession != null || currentPlayable.privateSession != null
+    val soundRules = remember(originalPlaybackOwner) { currentSoundRules(context) }
+    val nightSession = remember(outerPlaybackSessionId, currentPlayable.mediaRef ?: playbackSessionKey.revision) {
+        NightSoundSession()
+    }
+    var playerVolume by remember(playbackSessionKey) {
+        mutableStateOf(soundRules.limit(PlayerVolumeSettings.volume(context)))
+    }
     var playerMuted by remember(playbackSessionKey) { mutableStateOf(PlayerVolumeSettings.muted(context)) }
+    fun applyInitialSound(target: PlayerEngine) {
+        // Before the first possible play, including a carried episode or a fallback engine.
+        target.setVolume(playerVolume)
+        target.setMuted(playerMuted)
+    }
 
     // STILL WATCHING (Apple `vortx.stillWatchingPrompt` / `vortx.stillWatchingAfterEpisodes`). The prompt is
     // up (playback paused, awaiting Continue / Stop); the idle deadline is pushed forward on every
@@ -747,7 +780,8 @@ fun PlayerScreen(
     // The Downloads list can unmount as soon as playback opens. Own this work in the actual player.
     LaunchedEffect(playbackSessionKey, downloadedFileMounted) {
         val admission = currentPlayable.downloadedPlaybackAdmission ?: return@LaunchedEffect
-        if (!downloadedFileMounted || playerExitRequested || admission.seasonBoundaryLaunchFile == null ||
+        if (currentPlayable.privateSession != null || !downloadedFileMounted || playerExitRequested ||
+            admission.seasonBoundaryLaunchFile == null ||
             originalPlaybackOwner !== admission.ownerToken || !admission.ownerToken.isActive
         ) return@LaunchedEffect
         val request = downloadBoundaryFence.begin()
@@ -765,9 +799,14 @@ fun PlayerScreen(
         if (partyFollower()) playbackIntent.userPause()
         val original = originalPlaybackOwner
         val smbPlayback = currentPlayable.playbackLease as? com.vortx.android.network.NetworkShareSmbRelay.Playback
+        val downloadId = currentPlayable.downloadedPlaybackAdmission?.recordId
+        if (downloadId != null && !resourceReleaseGate.retainDownload(downloadId)) {
+            retirePlayer()
+            return@LaunchedEffect
+        }
         val needsDownloadAdmission = currentPlayable.downloadedPlaybackAdmission != null && !downloadedFileMounted
         fun downloadAdmissionCurrent() =
-            isActive && smbPlayback?.isCurrent() != false &&
+            isActive && currentPlayable.privateSession?.alive != false && smbPlayback?.isCurrent() != false &&
                 (!needsDownloadAdmission || isDownloadedPlaybackAdmissionCurrent(currentPlayable)) &&
                 com.vortx.android.player.warm.NextVideoPlayback.permitsOpen(currentPlayable)
         if (!downloadAdmissionCurrent()) {
@@ -808,13 +847,14 @@ fun PlayerScreen(
                 // The carried engine still holds the previous episode's speed, audio delay and decoder; this mount
                 // shows 1.0x, 0 s and Hardware and applies only what differs, so it starts from those.
                 BingePrefetchCarry.resetPlaybackState(carried)
+                applyInitialSound(carried)
                 prepareAndLoadEngine(
                     carried,
                     playableForEngine,
                     lifecycleStarted = {
                         lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                     },
-                    pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+                    pausePlaybackInBackground = ::pauseWhenBackgrounded,
                     playbackIntent = playbackIntent,
                     mayStart = ::downloadAdmissionCurrent,
                 ) {
@@ -843,13 +883,14 @@ fun PlayerScreen(
                         return@withContext null
                     }
                     engineHolder.set(it)
+                    applyInitialSound(it)
                     val loaded = prepareAndLoadEngine(
                         it,
                         playableForEngine,
                         lifecycleStarted = {
                             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                         },
-                        pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+                        pausePlaybackInBackground = ::pauseWhenBackgrounded,
                         playbackIntent = playbackIntent,
                         mayStart = ::downloadAdmissionCurrent,
                     ) {
@@ -878,13 +919,14 @@ fun PlayerScreen(
                     return@LaunchedEffect
                 }
                 engineHolder.set(it)
+                applyInitialSound(it)
                 val loaded = prepareAndLoadEngine(
                     it,
                     playableForEngine,
                     lifecycleStarted = {
                         lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                     },
-                    pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+                    pausePlaybackInBackground = ::pauseWhenBackgrounded,
                     playbackIntent = playbackIntent,
                     mayStart = ::downloadAdmissionCurrent,
                 )
@@ -907,13 +949,14 @@ fun PlayerScreen(
                     return@LaunchedEffect
                 }
                 engineHolder.set(it)
+                applyInitialSound(it)
                 val loaded = prepareAndLoadEngine(
                     it,
                     playableForEngine,
                     lifecycleStarted = {
                         lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                     },
-                    pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+                    pausePlaybackInBackground = ::pauseWhenBackgrounded,
                     playbackIntent = playbackIntent,
                     mayStart = ::downloadAdmissionCurrent,
                 )
@@ -937,7 +980,7 @@ fun PlayerScreen(
             lifecycleStarted = {
                 lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             },
-            pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+            pausePlaybackInBackground = ::pauseWhenBackgrounded,
             playbackIntent = playbackIntent,
             refreshAudioRoute = {
                 if (engine.audioOutputModeAvailable) engine.setAudioOutputMode(audioOutputMode)
@@ -1001,7 +1044,9 @@ fun PlayerScreen(
     // wraps this screen). Deliberately AFTER the orientation/immersive effect so the connecting frame is
     // already landscape + edge-to-edge.
     val engine = builtEngine
+    val advisories = com.vortx.android.advisories.rememberPlayerAdvisories()
     val gamepad = rememberPlayerGamepadInput(hostActivity, controllerEnabled)
+    val playbackKeys = remember(hostActivity) { PlaybackKeyInput() }
     DisposableEffect(playbackSessionKey, engine) {
         onDispose { cancelAddonSubtitlePreparation() }
     }
@@ -1017,36 +1062,12 @@ fun PlayerScreen(
         if (engine == null) PlayerState(startupEvidence = PlaybackStartupEvidence.AWAITING)
         else engine.state.collectAsStateWithLifecycle().value
     }
+    val problem = rememberPlaybackProblem(engineHolder, originalPlaybackOwner, engine, isTvPlayer, controlSheet,
+        enabled = !playerExitRequested && !controlsLocked,
+        privatePlayback = playable.privateSession != null || currentPlayable.privateSession != null)
     if (engine == null) {
-        val connectingFocus = remember { FocusRequester() }
-        LaunchedEffect(gamepad) {
-            if (controllerEnabled) runCatching { connectingFocus.requestFocus() }
-        }
-        val showStartup = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,
-            PlaybackStartupEvidence.AWAITING, allowed = !playerExitRequested && hostActivity?.isInPictureInPictureMode != true)
-        val startupArtwork = playerStartupPlaceholder(currentPlayable)
-        Box(
-            modifier = modifier
-                .fillMaxSize()
-                .then(if (controllerEnabled) Modifier.focusRequester(connectingFocus)
-                    .onPreviewKeyEvent { gamepad.key(it.nativeKeyEvent) }.focusable() else Modifier)
-                .background(Color.Black),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (showStartup) PlayerStartupCover(startupArtwork)
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                CircularProgressIndicator(color = emberAccent, modifier = Modifier.size(44.dp))
-                Text(
-                    text = "Connecting...",
-                    color = Color.White.copy(alpha = 0.85f),
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 13.sp,
-                )
-            }
-        }
+        ConnectingPlayer(modifier, gamepad, controllerEnabled, startupWindow, subtitleProfileRevision,
+            playerExitRequested, hostActivity, currentPlayable, emberAccent, problem)
         return
     }
 
@@ -1071,7 +1092,7 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_STOP -> {
                     playbackIntent.setBlocked(
                         PlaybackBlocker.BACKGROUND,
-                        !KeepPlayingBackgroundSetting.isEnabled(context),
+                        pauseWhenBackgrounded(),
                     )
                     engine.onEnterBackground()
                 }
@@ -1221,12 +1242,13 @@ fun PlayerScreen(
         subtitleTimingSeeks.tryEmit(positionMs)
     }
 
+    val rewindInput = remember(playbackSessionKey, engine) { RewindInput() }
     fun userSeekLocalBy(deltaMs: Long) {
         invalidateDownloadedEnd()
         val state = engine.state.value
         invalidateAutoSkipPending(state.positionMs)
         skipSeekRevision++
-        engine.seekBy(deltaMs)
+        if (deltaMs < 0) rewindInput.manual { engine.seekBy(deltaMs) } else engine.seekBy(deltaMs)
         val after = engine.state.value
         if (after.seekRevision == state.seekRevision) return
         val predicted = (after.seekTargetMs ?: after.seekLandingMs
@@ -1270,7 +1292,8 @@ fun PlayerScreen(
         pictureZoom.reset()
         showControls()
         scaleMode = mode
-        com.vortx.android.player.extras.AspectRatioSetting.setCurrent(context, mode)
+        if (currentPlayable.isLive) liveEdits?.fit(mode)
+        else com.vortx.android.player.extras.AspectRatioSetting.setCurrent(context, mode)
     }
 
     // A source/session or engine replacement invalidates queued work but deliberately keeps the stable
@@ -1282,37 +1305,35 @@ fun PlayerScreen(
         if (sourceSwitchState.isSwitching) invalidateAutoSkipPending(engine.state.value.positionMs)
     }
 
-    // DEFAULT VOLUME + MUTE applied to the live engine at load (Apple `applyPersistedVolume`): the mount
-    // begins at the engine default (100%), so restore the viewer's chosen level. Keyed on the engine so a
-    // source switch / fail-soft demotion (which re-mount the engine) re-applies it. Idempotent per engine.
-    LaunchedEffect(engine) {
-        engine.setVolume(playerVolume)
-        engine.setMuted(playerMuted)
-    }
+    val sceneGuard = remember(engine, playbackSessionKey, playerState.seekLoad) { SceneGuard(playerState.seekRevision) }
+    val liveSceneGuard by rememberUpdatedState(sceneGuard)
+    DisposableEffect(sceneGuard) { onDispose { sceneGuard.close() } }
+
     // Set the live volume from the slider / swipe (0..100), persist it, and un-mute on any raise above 0
     // (moving the control is an intent to hear audio). Mirrors Apple `setPlayerVolume`.
     fun setPlayerVolume(v: Double) {
-        val clamped = v.coerceIn(0.0, 100.0)
+        liveSceneGuard.manualSound()
+        val clamped = soundRules.limit(v)
         playerVolume = clamped
         engine.setVolume(clamped)
-        PlayerVolumeSettings.setVolume(context, clamped)
+        if (!privateSound) PlayerVolumeSettings.setVolume(context, clamped)
         if (clamped > 0.0 && playerMuted) {
             playerMuted = false
             engine.setMuted(false)
-            PlayerVolumeSettings.setMuted(context, false)
+            if (!privateSound) PlayerVolumeSettings.setMuted(context, false)
         }
     }
-    // Toggle mute on the live engine + persist; unmuting to a 0 level bumps to full so audio is actually
-    // heard (Apple `togglePlayerMute`).
+    // Unmuting a silent level restores only as far as the viewer's player limit.
     fun togglePlayerMute() {
-        val next = !playerMuted
+        val next = !playerMuted && !liveSceneGuard.muting
+        liveSceneGuard.manualSound()
         playerMuted = next
         engine.setMuted(next)
-        PlayerVolumeSettings.setMuted(context, next)
+        if (!privateSound) PlayerVolumeSettings.setMuted(context, next)
         if (!next && playerVolume <= 0.0) {
-            playerVolume = 100.0
-            engine.setVolume(100.0)
-            PlayerVolumeSettings.setVolume(context, 100.0)
+            playerVolume = soundRules.ceiling.toDouble()
+            engine.setVolume(playerVolume)
+            if (!privateSound) PlayerVolumeSettings.setVolume(context, playerVolume)
         }
     }
 
@@ -1376,6 +1397,11 @@ fun PlayerScreen(
     LaunchedEffect(outerPlaybackSessionId, episodeHandoffRequest?.sequence) {
         val request = episodeHandoffRequest ?: return@LaunchedEffect
         if (playerExitRequested) return@LaunchedEffect
+        if (episodeEnd != null && !episodeEnd.accepts(request.episode)) {
+            currentOnEpisodeHandoffQueued(request.sequence)
+            if (episodeEnd.terminal?.invoke() == true) retirePlayer()
+            return@LaunchedEffect
+        }
         sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, request.episode, fromEnd = true)?.let { authority ->
             cancelAddonSubtitlePreparation()
             sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
@@ -1385,10 +1411,16 @@ fun PlayerScreen(
         // Drain a superseded offer as well, without touching the resolver that won.
         currentOnEpisodeHandoffQueued(request.sequence)
     }
+    val episodeAudio = remember(playbackSessionKey, engine) {
+        if (!isLocalSession && currentPlayable.privateSession == null && currentPlayable.watchPartyVideoId != null &&
+            currentPlayable.playbackContext?.isSeriesEpisode == true && WatchedRelease.observeEpisodeAudio(sourceSwitchState.currentSource))
+            EpisodeAudioReceipt(currentPlayable) else null
+    }
     val pendingEpisodeSwitch = sourceSwitchState.pendingEpisodeSwitch
     LaunchedEffect(pendingEpisodeSwitch?.authority) {
         val pending = pendingEpisodeSwitch ?: return@LaunchedEffect
         val resolver = currentOnSwitchEpisode
+        val outgoingRevision = sourceSwitchState.revision
         val playAdmission: (() -> Boolean)? = if (pending.automatic || pending.retry) null else {
             { sourceSwitchCoordinator.isCurrent(pending.authority) && pending.providerGesture?.invoke() == true }
         }
@@ -1396,8 +1428,17 @@ fun PlayerScreen(
             coordinator = sourceSwitchCoordinator,
             pending = pending,
             resolver = { episode ->
-                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance)
-                    ?: Result.failure(IllegalStateException())
+                val confirmedEnglish: ((Playable) -> Boolean)? = if (pending.automatic && pending.advance && !pending.retry &&
+                    !isLocalSession && currentPlayable.privateSession == null) { mounted ->
+                    !playerExitRequested && sourceSwitchCoordinator.isCurrent(pending.authority) &&
+                        sourceSwitchState.pendingEpisodeSwitch === pending && engineHolder.get() === engine &&
+                        sourceSwitchState.playable === currentPlayable && episodeAudio?.accepts(mounted, engine.state.value) == true
+                } else null
+                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance, confirmedEnglish) {
+                    !playerExitRequested && !sourceSwitchState.playable.serverAccessEnded() &&
+                        sourceSwitchCoordinator.isCurrent(pending.authority) &&
+                        sourceSwitchState.pendingEpisodeSwitch === pending && sourceSwitchState.revision == outgoingRevision
+                } ?: Result.failure(IllegalStateException())
             },
             currentState = { sourceSwitchState },
             publishState = { accepted, acknowledgePublished ->
@@ -1466,7 +1507,52 @@ fun PlayerScreen(
         }
     }
 
-    val stallError = rememberPlaybackStall(engine, playbackSessionKey, playerState, afrHolder)
+    // Every transport and history path uses the mounted source/episode owner, not receiver connectivity.
+    val castManager = rememberCastManager()
+    val castState by castManager.state.collectAsStateWithLifecycle()
+    val castOwner = remember(playbackSessionKey) { java.util.UUID.randomUUID().toString() }
+    val currentCastOwner by rememberUpdatedState(castOwner)
+    val castOwned = castState.isConnected && castState.owner == castOwner
+
+    var partyPanelOwner by remember(watchPartyRoom, engine, playbackSessionKey, sourceSwitchState.revision, subtitleSyncManager) {
+        mutableStateOf<WatchPartyOwnerStamp?>(null)
+    }
+    val partyPanelOpen = partyPanelOwner != null
+    val partySession = watchPartyRoom?.session
+    val partyUi = partySession?.state?.collectAsStateWithLifecycle()?.value
+    var castChooserOpen by remember(playbackSessionKey) { mutableStateOf(false) }
+    val observedSeek = skipSeekRevision
+    val observedSpeed = speed
+    val watchRepeated = !isLocalSession && !currentPlayable.isLive && !currentPlayable.isTrailer &&
+        !currentPlayable.isTorrent && !currentPlayable.viaStreamingServer &&
+        (currentPlayable.url.startsWith("https://", true) || currentPlayable.url.startsWith("http://", true)) &&
+        sourceSwitchState.currentSource != null && !sourceSwitchState.isSwitching && !playerExitRequested &&
+        !castOwned && !castChooserOpen && !stillWatchingPrompt && canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) &&
+        controlSheet.value == ControlSheet.NONE &&
+        !showSkipEditor && playerState.canSampleRepeatedBuffering()
+    val window = remember(engine, playbackSessionKey, watchRepeated, skipSeekRevision, playerState.seekLoad,
+        playerState.seekRevision, speed) { if (watchRepeated) RepeatedBufferingWindow() else null }
+    val stallError = rememberPlaybackStall(engine, playbackSessionKey, playerState, afrHolder, window, speed,
+        intent = { playbackIntent.snapshot() },
+        onRepeated = { sample ->
+            // Reuse the existing owner-fenced, position-aware retry ladder. A forced pick keeps playing.
+            if (engineHolder.get() !== engine || sourceSwitchState.sessionKey != playbackSessionKey ||
+                sourceSwitchState.isSwitching || playerExitRequested || !currentPlayable.providerIsCurrent() ||
+                !engine.state.value.confirmsStarvation(sample) || observedSeek != skipSeekRevision || observedSpeed != speed ||
+                showSkipEditor || castChooserOpen || stillWatchingPrompt || controlSheet.value != ControlSheet.NONE ||
+                !canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) ||
+                castManager.state.value.let { it.isConnected && it.owner == castOwner }) {
+                null
+            } else if (!currentPlayable.userForcedSource && currentOnSourceFailed != null) {
+                DiagnosticsLog.log("playback", "repeated buffering with very little progress")
+                true
+            } else {
+                android.widget.Toast.makeText(context, "This source keeps buffering. Try another in Sources.",
+                    android.widget.Toast.LENGTH_LONG).show()
+                false
+            }
+        },
+    )
     // RUNTIME-MISMATCH = BAD SOURCE (the trust fix). "The file ended" must not mean "the episode was
     // watched": a removed/not-in-debrid episode often resolves to a ~10s junk/sample file that plays
     // cleanly to EOF, which used to mark the episode watched and auto-advance past it. The ground
@@ -1522,7 +1608,7 @@ fun PlayerScreen(
     }
     // Which failure class ended this source, for the diagnostic log (no title, URL or source name).
     LaunchedEffect(playbackSessionKey, effectiveError) {
-        if (!effectiveError) return@LaunchedEffect
+        if (!effectiveError || currentPlayable.privateSession != null) return@LaunchedEffect
         val reason = when {
             playerState.hasError -> "engine_error"
             stallError -> "stall"
@@ -1560,15 +1646,9 @@ fun PlayerScreen(
         }
     }
 
-    // Every transport and history path uses the mounted source/episode owner, not receiver connectivity.
-    val castManager = rememberCastManager()
-    val castState by castManager.state.collectAsStateWithLifecycle()
-    val castOwner = remember(playbackSessionKey) { java.util.UUID.randomUUID().toString() }
-    val currentCastOwner by rememberUpdatedState(castOwner)
-    val castOwned = castState.isConnected && castState.owner == castOwner
     val progressTimeline = remember(castOwner) {
         PlayerProgressTimeline(castOwner, originalPlaybackOwner,
-            admitted = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
+            admitted = { currentPlayable.privateSession == null && currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
                 !currentPlayable.serverAccessEnded() && ServerSwitchHistory.admits(playbackSessionKey,
                     sourceSwitchState.sessionKey, engineHolder.get() === engine, engine.state.value.startupEvidence) },
             valid = { pos, dur -> !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
@@ -1579,7 +1659,6 @@ fun PlayerScreen(
                     engine.state.value else null
             })
     }
-    var castChooserOpen by remember(playbackSessionKey) { mutableStateOf(false) }
     val streamCastable = CastEligibility.isCastable(currentPlayable)
     var castReturnPending by remember(castOwner) { mutableStateOf(false) }
     // The receiver can confirm and disconnect while the lifecycle collector is stopped or
@@ -1609,6 +1688,7 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(castManager, castOwner, currentPlayable, streamCastable, engine, playbackIntent) {
+        if (currentPlayable.privateSession != null) return@LaunchedEffect
         castManager.setNowPlaying(owner = castOwner,
             playable = if (streamCastable) currentPlayable else null,
             positionProvider = { engine.state.value.positionMs.coerceAtLeast(0L) },
@@ -1700,10 +1780,12 @@ fun PlayerScreen(
                 if (current.hasEnded || current.hasError || control.mediaId != partyTitleToken) false else {
                     // A later point in a longer cut is a valid room message. Consume it
                     // without ending this episode, changing play intent or losing the room.
-                    val adjustment = control.adjustment(current.positionMs, current.durationMs)
+                    val timing = partySession?.localTiming?.value
+                    val adjustment = control.adjustment(current.positionMs, current.durationMs, timing)
                         ?: return@withCurrentSubtitleOwner true
                     // Still Watching blocks play separately. Leave progress alone until the next attended heartbeat.
                     if (!stillWatchingPrompt) adjustment.seekToMs?.let(::seekLocalTo)
+                    if (!stillWatchingPrompt) partySession?.timingApplied(permit.owner, timing)
                     when (control.action) {
                         "play" -> playbackIntent.userPlay()
                         "pause" -> playbackIntent.userPause()
@@ -1737,10 +1819,6 @@ fun PlayerScreen(
             else WatchPartyChat.Access(if (television) WatchPartyChat.Device.TV else WatchPartyChat.Device.PHONE, lifetime)
         },
     )
-    var partyPanelOwner by remember(watchPartyRoom, engine, playbackSessionKey, sourceSwitchState.revision, subtitleSyncManager) {
-        mutableStateOf<WatchPartyOwnerStamp?>(null)
-    }
-    val partyPanelOpen = partyPanelOwner != null
     // Dispatch only after the session consumed an authenticated command on the original host socket.
     // This reuses the player's local intent and seek paths, including publication to the other viewers.
     val applyPhoneCommand by rememberUpdatedState<(WatchPartyOwnerStamp, String) -> Boolean>(
@@ -1769,7 +1847,6 @@ fun PlayerScreen(
                 }
         },
     )
-    val partySession = watchPartyRoom?.session
     val partyPlayer = remember(partyGeneration, partySession, playbackIntent) {
         WatchPartyPlayer(
             owner = { currentPartyOwner() },
@@ -1793,17 +1870,6 @@ fun PlayerScreen(
         sleepMinutes = null
     }
 
-    DisposableEffect(lifecycleOwner, partySession) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                partyPanelOwner = null
-                partySession?.cancelConnecting()
-                partySession?.pauseChat()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
     val partyButtonFocus = remember { FocusRequester() }
     var restorePartyFocus by remember(partySession) { mutableStateOf(false) }
     LaunchedEffect(partyPanelOpen, restorePartyFocus) {
@@ -1817,22 +1883,57 @@ fun PlayerScreen(
         enabled = partyPlayback,
         switching = sourceSwitchState.isSwitching || playerExitRequested || effectiveError || castOwned)
 
-    // PICTURE-IN-PICTURE (issue #77). The handle keeps the hosting activity's PiP params live
-    // (aspect ratio from the real video size, auto-enter armed only while actually rolling, the
-    // play/pause RemoteAction tracking the paused state) and reports [PlayerPipHandle.isInPip] so
-    // every touch surface below can vacate the tiny window. Home-press entry is auto-enter on S+
-    // and MainActivity's onUserLeaveHint -> PlayerPipBridge on 26-30; the chrome's PiP button is
-    // the explicit entry. Fail-soft: an unsupported device/host yields supported=false and the
-    // player renders exactly as before.
-    val pip = rememberPlayerPip(
-        engine = engine,
-        onToggleUserPlayback = {
-            userTogglePlayback()
-        },
-        isActivelyPlaying = !playerState.isPaused && !playerState.hasEnded && !effectiveError,
-        isPaused = playerState.isPaused,
-        durationKnown = playerState.durationMs > 0L,
-    )
+    fun evidenceActive() = !playerExitRequested && !castOwned && !effectiveError && !sourceSwitchState.isSwitching &&
+        sourceSwitchState.sessionKey == playbackSessionKey && originalPlaybackOwner?.isActive == true &&
+        builtEngine === engine && engineHolder.get() === engine &&
+        !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
+
+    var gestureHud by remember(playbackSessionKey) { mutableStateOf<PlayerGestureHud?>(null) }
+    // Keep the presentation effects in a separate method from the large player composition.
+    @Composable
+    fun rememberPicturePresentation(): PlayerPipHandle {
+        DisposableEffect(lifecycleOwner, partySession, controlSheet) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_PAUSE) {
+                    if (controlSheet.value == ControlSheet.BROWSE) controlSheet.value = ControlSheet.NONE
+                    partyPanelOwner = null
+                    partySession?.cancelConnecting()
+                    partySession?.pauseChat()
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+        // Both compact presentations retain this exact source, engine, owner and local intent.
+        val pip = rememberPlayerPip(
+            engine, playbackSessionKey, playerState, playerAuthority, controlSheet, route = { routeChangedAtMs },
+            solo = { canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) },
+            local = { !castManager.state.value.isConnected && !castChooserOpen },
+            current = {
+                evidenceActive() && !stillWatchingPrompt && !controlsLocked && !awaitingQuality &&
+                    sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                    sourceSwitchState.playable === currentPlayable && playbackIntent.isBound(engine) &&
+                    currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                    withCurrentSubtitleOwnerState { true }
+            },
+            onToggleUserPlayback = ::userTogglePlayback, onSeek = ::userSeekLocalBy, onClose = ::exitPlayer,
+        )
+        // Crossing the PiP boundary: entering drops the chrome + any live gesture HUD (dead pixels in
+        // the small window); expanding back restores the controls so the viewer lands oriented.
+        LaunchedEffect(pip.isInPip) {
+            if (pip.isInPip) {
+                partySession?.pauseChat()
+                if (controlSheet.value == ControlSheet.INFO) controlSheet.value = ControlSheet.NONE
+                invalidateAutoSkipPending(engine.state.value.positionMs)
+                controlsVisible = false
+                gestureHud = null
+            } else {
+                showControls()
+            }
+        }
+        return pip
+    }
+    val pip = rememberPicturePresentation()
     val showStartupCover = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,
         playerState.startupEvidence, allowed = !effectiveError && !playerExitRequested && !playerState.hasEnded && !pip.isInPip)
     // The fallback scan only reads the immutable handoff snapshot. Keep it off the first
@@ -1860,20 +1961,6 @@ fun PlayerScreen(
     LaunchedEffect(partyPanelOwner, partyEntryOwner) {
         if (partyPanelOwner != partyEntryOwner) partyPanelOwner = null
     }
-    // Crossing the PiP boundary: entering drops the chrome + any live gesture HUD (dead pixels in
-    // the small window); expanding back restores the controls so the viewer lands oriented.
-    var gestureHud by remember(playbackSessionKey) { mutableStateOf<PlayerGestureHud?>(null) }
-    LaunchedEffect(pip.isInPip) {
-        if (pip.isInPip) {
-            partySession?.pauseChat()
-            invalidateAutoSkipPending(engine.state.value.positionMs)
-            controlsVisible = false
-            gestureHud = null
-        } else {
-            showControls()
-        }
-    }
-
     // No marker request on mount, focus or source change. A new file, engine, duration or viewer
     // retires both the one-playback permission and its server-only prompt boundaries.
     val serverReader = currentPlayable.serverSegmentReader(playerState.durationMs)?.takeIf {
@@ -1892,62 +1979,6 @@ fun PlayerScreen(
         builtEngine === engine && engineHolder.get() === engine && !sourceSwitchState.isSwitching &&
         !engine.state.value.hasEnded && !engine.state.value.hasError && !castOwned &&
         withCurrentSubtitleOwnerState { true }
-
-    fun ownsSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment): Boolean {
-        val current = owner.engine.state.value
-        val positionSec = current.positionMs.coerceAtLeast(0L) / 1000.0
-        return builtEngine === owner.engine &&
-            engine === owner.engine &&
-            engineHolder.get() === owner.engine &&
-            playbackSessionKey == owner.sessionKey && sourceSwitchState.sessionKey == owner.sessionKey &&
-            originalPlaybackOwner?.isActive == true && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
-            skipSeekRevision == owner.seekRevision &&
-            (!segment.serverPrompt || (!markerChoice.markers.isNullOrEmpty() && serverReaderCurrent())) &&
-            autoSkipIdentity == owner.mediaId &&
-            !autoSkipCountdown.isSuppressed(segment) &&
-            positionSec >= segment.start &&
-            positionSec < segment.end &&
-            !sourceSwitchState.isSwitching &&
-            !playerExitRequested &&
-            !controlsLocked &&
-            !pip.isInPip &&
-            !castOwned &&
-            !effectiveError &&
-            !current.hasEnded && !current.hasError
-    }
-
-    fun isCurrentAutoSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment): Boolean =
-        ownsSkipAction(owner, segment) &&
-            AutoSkipCountdownPolicy.isCurrent(
-                state = autoSkipCountdown,
-                mediaId = owner.mediaId,
-                segment = segment,
-                epoch = owner.epoch,
-            )
-
-    fun cancelAutomaticSkip(segment: SkipSegment, owner: AutoSkipActionOwner) {
-        if (!isCurrentAutoSkipAction(owner, segment)) return
-        val next = autoSkipCountdown.detachedCopy()
-        AutoSkipCountdownPolicy.bindMedia(next, autoSkipIdentity)
-        AutoSkipCountdownPolicy.cancel(next, segment)
-        autoSkipCountdown = next
-        autoSkipDecision = AutoSkipCountdownDecision.Idle
-    }
-
-    // System MediaSession over the live engine: headset/Bluetooth transport, the Android TV
-    // now-playing row, assistant play/pause. Scoped to this composition (no background playback
-    // exists to outlive it); rebuilt with the engine on a mid-session ExoPlayer fallback.
-    PlayerMediaSessionEffect(
-        engine = engine,
-        playable = currentPlayable,
-        speed = speed,
-        setUserPlaying = ::userSetPlaying,
-        onUserSeek = {
-            invalidateDownloadedEnd()
-            skipSeekRevision++
-            invalidateAutoSkipPending(engine.state.value.positionMs)
-        },
-    )
 
     // BAD-SOURCE DISPATCH: hand the verdict to the host's auto-retry ladder exactly once per source.
     // Every bad-source class funnels through here -- a dead link (hasError), a silent stall
@@ -1970,7 +2001,12 @@ fun PlayerScreen(
                 playerExitRequested
         ) return@LaunchedEffect
         if (currentPlayable.serverPlaybackIssue()?.stopRetry == true || currentPlayable.serverAccessEnded()) return@LaunchedEffect
+        if (!castOwned && !partyFollower() && engineHolder.get() === engine && sourceSwitchState.playable === currentPlayable &&
+            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && originalPlaybackOwner?.isActive == true) {
+            sourceOptions.observations?.failed(currentPlayable, runtimeMismatch, stallError)
+        }
         val dispatch = currentOnSourceFailed ?: return@LaunchedEffect
+        if (currentPlayable.privateSession != null || pip.isInPip) return@LaunchedEffect
         sourceFailureDispatched = true
         if (!awaitingQuality && latestState.isRejectedPlayerEnd(currentPlayable)) {
             dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs))
@@ -2019,12 +2055,14 @@ fun PlayerScreen(
     // The results list in the chrome's subtitle sheet under the embedded tracks; picking one mounts
     // it on the live engine. Each engine selects the exact requested file; the UI never guesses
     // identity from inventory count/order, which can change when unrelated sidecars finish.
-    val trackPreferences = remember(playbackSessionKey) {
-        TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context)).current
+    val trackSetup = remember(playbackSessionKey) {
+        val store = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
+        store.current to store.matchAudioSub
     }
-    val matchAudioSub = remember(playbackSessionKey) {
-        TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context)).matchAudioSub
+    val titleTracks = remember(playbackSessionKey, playerState.audioTracks) {
+        trackSetup.first.forTitle(currentPlayable, trackSetup.second, playerState.audioTracks)
     }
+    val (trackPreferences, matchAudioSub) = titleTracks
     val preferAddonSubtitles = remember(playbackSessionKey) { TrackPreferencesStore(context).prefersAddonSubtitles }
     // Per-series subtitle memory (Apple SeriesSubtitleMemory): the next episode follows the viewer's last explicit
     // On/Off for this show. Series only; a movie keeps the global policy.
@@ -2053,8 +2091,6 @@ fun PlayerScreen(
     var ownSubtitleFiles by remember(outerPlaybackSessionId, subtitleContentKey ?: playbackSessionKey) {
         mutableStateOf<List<ViewerSubtitleFile.Result.Loaded>>(emptyList())
     }
-    // The row that adds one is offered only when a document picker can answer (Android TV often has none).
-    var ownSubtitlePickerAvailable by remember(context) { mutableStateOf(canPickSubtitleDocument(context)) }
     var addonLookupSettled by remember(playbackSessionKey, engine) { mutableStateOf(false) }
     var trackSelectionPhases by remember(playbackSessionKey, engine) { mutableStateOf(TrackSelectionPhases()) }
     // Shared by phone and TV: pool IO is owned by the exact source/account/profile lifetime.
@@ -2062,7 +2098,7 @@ fun PlayerScreen(
     val subtitlePoolScope = rememberCoroutineScope()
     val latestSubtitleEngine by rememberUpdatedState(engine)
     val poolSignedIn = subtitleSyncManager?.isSignedIn == true
-    val poolConsent = MoatConsent.contributeAndConsume(context)
+    val poolConsent = currentPlayable.privateSession == null && MoatConsent.contributeAndConsume(context)
     // Observation may advance; every request below captures an immutable epoch before its first await.
     var currentPoolEpoch by remember(playbackSessionKey, engine) { mutableStateOf(SourceIndexLifecycle.currentEpoch()) }
     val poolThin = playerState.subtitleTracks.size + addonSubtitles.size < 2
@@ -2121,23 +2157,35 @@ fun PlayerScreen(
         }
     }
     fun selectPrimarySubtitle(id: Int?, admit: () -> Boolean = { true }) {
+        val track = id?.takeIf { it >= 0 }?.let { picked ->
+            if (picked == engine.secondarySubtitleId || isSeasonCaptionKey(engine.mountedSubtitleKey(picked))) return
+            playerState.subtitleTracks.singleOrNull { it.id == picked }?.takeIf {
+                engine.state.value.subtitleTracks.singleOrNull { row -> row.id == picked } == it
+            } ?: return
+        }
         cancelAutomaticPoolSelection()
         cancelAddonSubtitlePreparation()
         showControls()
         trackSelectionPhases = trackSelectionPhases.holdSubtitle().copy(
             subtitleChoice = TrackChoice(id ?: TrackSelector.SUBTITLE_OFF, R.string.track_reason_manual))
-        val track = id?.takeIf { it >= 0 }?.let { picked -> playerState.subtitleTracks.firstOrNull { it.id == picked } }
-        rememberSeriesSubtitle(track?.lang, if (id == null || id < 0) null else com.vortx.android.sources.SeriesSubtitleChoice.Kind.EMBEDDED,
+        rememberSeriesSubtitle(track?.regionalLanguage()?.tag, if (id == null || id < 0) null else com.vortx.android.sources.SeriesSubtitleChoice.Kind.EMBEDDED,
             forced = track?.let { it.forced || it.title.lowercase().contains("forced") } ?: false)
         if (track == null) {
+            if (!engine.hasTemporarySubtitle && !engine.hasUnlistedPrimarySubtitle) {
+                val current = engine.state.value
+                current.subtitleTracks.singleOrNull { it.selected && it.id != engine.secondarySubtitleId }
+                    ?.let { rewindInput.rememberTrack(current.seekLoad, it) }
+            }
             engine.selectSubtitleTrack(id)
             mountShownSubtitleTiming(null)
             return
         }
-        mountShownSubtitleTiming(track, admit) { engine.selectSubtitleTrack(id) }
+        mountShownSubtitleTiming(track, { admit() && engine.state.value.subtitleTracks.singleOrNull { it.id == id } == track &&
+            id != engine.secondarySubtitleId }) { engine.selectSubtitleTrack(id) }
     }
     fun selectPlaybackAudio(id: Int) {
-        val track = engine.state.value.audioTracks.firstOrNull { it.id == id } ?: return
+        val track = engine.state.value.audioTracks.singleOrNull { it.id == id } ?: return
+        if (playerState.audioTracks.singleOrNull { it.id == id } != track) return
         showControls()
         if (sourceSwitchState.pendingSwitch?.automatic == true) {
             sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)
@@ -2147,9 +2195,11 @@ fun PlayerScreen(
         trackSelectionPhases = trackSelectionPhases.holdAudio().copy(
             audioChoice = TrackChoice(id, R.string.track_reason_manual))
         val intent = PlaybackAudioIntent.fromTrack(track)
+        episodeAudio?.clear()
         admission.holdAudio(intent)
         engine.selectAudioTrack(id)
-        currentOnAudioIntentChanged(intent)
+        liveEdits?.audio(track)
+        if (currentPlayable.privateSession == null) currentOnAudioIntentChanged(intent)
     }
 
     // Keep the callbacks on the current mount. A subtitle timing operation must recheck the
@@ -2217,7 +2267,7 @@ fun PlayerScreen(
             true
         }
     fun admitCurrentPoolEngine(expectedEpoch: Long, action: () -> Boolean): Boolean =
-        SourceIndexLifecycle.currentEpoch() == expectedEpoch &&
+        currentPlayable.privateSession == null && SourceIndexLifecycle.currentEpoch() == expectedEpoch &&
             subtitleSyncManager?.isSignedIn == true && MoatConsent.contributeAndConsume(context) &&
             admitCurrentSubtitleEngine(action)
     suspend fun awaitSubtitleMount(mount: Job?) {
@@ -2349,13 +2399,13 @@ fun PlayerScreen(
     }
     // An own file picked from its row (design S6): mounted like any external subtitle. Its language is unknown, so
     // the series language memory is left alone.
-    fun selectOwnSubtitleFile(file: ViewerSubtitleFile.Result.Loaded): Job? {
+    fun selectOwnSubtitleFile(file: ViewerSubtitleFile.Result.Loaded, permitsUse: () -> Boolean = { true }): Job? {
         cancelAutomaticPoolSelection()
         cancelAddonSubtitlePreparation()
         showControls()
         trackSelectionPhases = trackSelectionPhases.holdSubtitle()
         val original = engine.beginSubtitleSelection() ?: return null
-        return mountAddonSubtitle(file.asExternalSubtitle(), original, viewerFile = file)
+        return mountAddonSubtitle(file.asExternalSubtitle(), original, permitsUse, viewerFile = file)
     }
     val subtitleImports = rememberSubtitleFileImport(playbackSessionKey, engine, isTvPlayer, emberAccent)
     // A document the picker returned or the viewer dropped on the player (design S6): read once off the main thread
@@ -2403,20 +2453,8 @@ fun PlayerScreen(
     // The one import a picked and a dropped file share. PlayerScreen's generated method is at the JVM size limit, so
     // the picker and the drop layer both call this single lambda instead of each capturing the import's state.
     val importOwnSubtitleFile: (OwnSubtitleDocument) -> Unit = { document -> addOwnSubtitleFile(document) }
-    val ownSubtitleFilePicker = rememberLauncherForActivityResult(OpenableSubtitleDocument) { uri ->
-        // Picker cancelled: nothing changes.
-        if (uri != null) importOwnSubtitleFile(PickedSubtitleFile(uri))
-        else subtitleImports.takePicker()
-    }
-    fun openOwnSubtitlePicker() {
-        if (!admitCaptionAction { subtitleImports.openPicker(engine.captureSubtitleSelection()) }) return
-        try {
-            ownSubtitleFilePicker.launch(arrayOf("*/*"))
-        } catch (failure: RuntimeException) {
-            if (failure !is ActivityNotFoundException && failure !is SecurityException) throw failure
-            subtitleImports.takePicker()
-            ownSubtitlePickerAvailable = false
-        }
+    val openOwnSubtitle = rememberOwnSubtitlePicker(subtitleImports, importOwnSubtitleFile) {
+        admitCaptionAction { subtitleImports.openPicker(engine.captureSubtitleSelection()) }
     }
     // The community shift is for an external subtitle only. The timing machine holds it for this load until a
     // state allows it (design 5.3, rule 3), so the lookup runs again only when an external subtitle appears.
@@ -2424,6 +2462,7 @@ fun PlayerScreen(
         poolSignedIn, poolConsent, currentPoolEpoch, subtitleTimingUi.communityExternalActive) {
         // An inventory refresh can run this even with a thin pool while a local file is on screen.
         if (subtitleTimingUi.localDownload || subtitleTimingHost.ui.value.localDownload) return@LaunchedEffect
+        if (isSeasonCaptionKey(subtitleTimingHost.ui.value.activeKey)) return@LaunchedEffect
         val query = subtitlePoolQuery ?: return@LaunchedEffect
         val readEpoch = currentPoolEpoch
         val selection = engine.captureSubtitleSelection() ?: return@LaunchedEffect
@@ -2557,6 +2596,7 @@ fun PlayerScreen(
                 val bytes = srt ?: return PlayerSubtitleMountResult.FAILED
                 val file = subtitleTimingFiles[key] ?: return PlayerSubtitleMountResult.FAILED
                 if (!admits()) return PlayerSubtitleMountResult.SUPERSEDED
+                if (isSeasonCaptionKey(key) && !file.permitsUse()) return PlayerSubtitleMountResult.SUPERSEDED
                 if (file.sub.streamAttachment != null) {
                     val selection = file.permitsUse as? StreamSubtitleChoices.Selection
                         ?: return PlayerSubtitleMountResult.SUPERSEDED
@@ -2572,6 +2612,7 @@ fun PlayerScreen(
 
             override fun reselect(key: String, base: SubtitleMountBase): Boolean {
                 val file = subtitleTimingFiles[key]
+                if (isSeasonCaptionKey(key) && file?.permitsUse?.invoke() != true) return false
                 if (!admits() || (file?.sub?.streamAttachment != null && !file.permitsUse())) return false
                 val request = engine.beginSubtitleSelection() ?: return false
                 return engine.reselectMountedSubtitle(key, base, request)
@@ -2621,6 +2662,7 @@ fun PlayerScreen(
             // under the same sign-in and consent gate.
             override fun candidateSources(failedKey: String): SubtitleCandidateFallback.Sources? {
                 val owner = originalPlaybackOwner ?: return null
+                if (isSeasonCaptionKey(failedKey)) return null
                 if (!admits() || subtitleTimingFiles[failedKey]?.restoredForced == true ||
                     subtitleTimingFiles[failedKey]?.sub?.streamAttachment != null) return null
                 val readEpoch = pooledPublicationEpoch?.takeIf { epoch -> admitCurrentPoolEngine(epoch) { true } }
@@ -2645,268 +2687,266 @@ fun PlayerScreen(
                 if (!admits()) ReferenceOutcome.EngineUnavailable else SubtitleAlignmentWork.align(srt, reference.timings,
                     reference.facts.language, reference.facts.forced, budgetMs = SubtitleCandidateFallback.BUDGET_MS)
 
-            override fun diagnostic(line: String) = DiagnosticsLog.probe("subs") { line }
+            override fun diagnostic(line: String) {
+                if (currentPlayable.privateSession == null) DiagnosticsLog.probe("subs") { line }
+            }
         }
     }
     SideEffect { subtitleTimingPorts.current = subtitleTimingPort }
-    // Pauses and resumes, with the playhead itself, and seeks drive the hand timing tools (design S3).
-    LaunchedEffect(engine, subtitleTimingHost) {
-        engine.state.map { it.isPaused }.distinctUntilChanged().collect { paused ->
-            subtitleTimingHost.playback(paused, engine.currentPositionMs)
-        }
-    }
-    LaunchedEffect(subtitleTimingHost) {
-        subtitleTimingSeeks.collect { positionMs -> subtitleTimingHost.seeked(positionMs) }
-    }
-    // The player's timing events drive the machine (design S1). A picked community row stops showing
-    // "Loading..." once its file is on screen; from then on the status line owns "Checking timing...".
-    LaunchedEffect(engine, subtitleTimingHost) {
-        engine.subtitleTimingEvents.collect { event ->
-            if (!admitCurrentSubtitleEngine { true }) return@collect
-            if (event is PlayerSubtitleTimingEvent.Mounted && poolLoadingSelection === event.request) {
-                poolLoadingId = null
-                poolLoadingSelection = null
+    // Keep track and progress effects in separate JVM methods. Their state and keys belong to this player.
+    @Composable
+    @androidx.compose.runtime.NonRestartableComposable
+    fun BindTrackEffects() {
+        // Pauses and resumes, with the playhead itself, and seeks drive the hand timing tools (design S3).
+        LaunchedEffect(engine, subtitleTimingHost) {
+            engine.state.map { it.isPaused }.distinctUntilChanged().collect { paused ->
+                subtitleTimingHost.playback(paused, engine.currentPositionMs)
             }
+        }
+        LaunchedEffect(subtitleTimingHost) {
+            subtitleTimingSeeks.collect { positionMs -> subtitleTimingHost.seeked(positionMs) }
+        }
+        // The player's timing events drive the machine (design S1). A picked community row stops showing
+        // "Loading..." once its file is on screen; from then on the status line owns "Checking timing...".
+        LaunchedEffect(engine, subtitleTimingHost) {
+            engine.subtitleTimingEvents.collect { event ->
+                if (!admitCurrentSubtitleEngine { true }) return@collect
+                if (event is PlayerSubtitleTimingEvent.Mounted && poolLoadingSelection === event.request) {
+                    poolLoadingId = null
+                    poolLoadingSelection = null
+                }
+                subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+                subtitleTimingHost.onPlayerEvent(event)
+            }
+        }
+        // Opening the Timing page reads what the player can do now, and gives a track the player already shows a
+        // timing state when nothing has mounted one yet (a file's own default track, for example).
+        LaunchedEffect(engine, subtitleTimingHost, controlSheet.value == ControlSheet.SUBTITLE_SETTINGS) {
+            if (controlSheet.value != ControlSheet.SUBTITLE_SETTINGS || !admitCurrentSubtitleEngine { true }) return@LaunchedEffect
             subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
-            subtitleTimingHost.onPlayerEvent(event)
-        }
-    }
-    // Opening the Timing page reads what the player can do now, and gives a track the player already shows a
-    // timing state when nothing has mounted one yet (a file's own default track, for example).
-    LaunchedEffect(engine, subtitleTimingHost, controlSheet.value == ControlSheet.SUBTITLE_SETTINGS) {
-        if (controlSheet.value != ControlSheet.SUBTITLE_SETTINGS || !admitCurrentSubtitleEngine { true }) return@LaunchedEffect
-        subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
-        if (subtitleTimingHost.ui.value.activeKey == null) {
-            latestState.subtitleTracks.firstOrNull { it.selected }?.let(::mountShownSubtitleTiming)
-        }
-    }
-    LaunchedEffect(playbackSessionKey, engine) {
-        fun admitLookup(action: () -> Boolean): Boolean = withCurrentSubtitleOwnerState {
-            latestSubtitleEngine === engine && action()
-        }
-        try {
-            if (currentPlayable.isTrailer) return@LaunchedEffect
-            val ref = currentPlayable.mediaRef ?: return@LaunchedEffect
-            val (type, videoId) = SubtitleAddonService.queryFor(ref) ?: return@LaunchedEffect
-            val repo = (context.applicationContext as? VortXApplication)?.catalogRepository ?: return@LaunchedEffect
-            if (!admitLookup { true }) return@LaunchedEffect
-            val installed = repo.installedAddons().getOrNull().orEmpty()
-            if (!admitLookup { true }) return@LaunchedEffect
-            val sources = SubtitleAddonService.installedSources(installed)
-            val store = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
-            if (sourceSwitchState.currentSource?.streamSubtitles?.isNotEmpty() == true &&
-                com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false) {
-                val attached = StreamSubtitleChoices.inventory(sourceSwitchState, installed,
-                    context.getString(com.vortx.android.R.string.track_tag_forced))
-                val found = TrackSelector.keepingPreferredSubtitleLanguages(attached, store.subtitlesOnlyPreferred,
-                    store.current.subtitleLanguages, AddonSubtitle::lang)
-                admitLookup { streamSubtitles = found; true }
+            if (subtitleTimingHost.ui.value.activeKey == null && !engine.hasTemporarySubtitle) {
+                latestState.subtitleTracks.firstOrNull { it.selected }?.let(::mountShownSubtitleTiming)
             }
-            if (sources.isEmpty()) return@LaunchedEffect
-            val lookupContext = currentCoroutineContext()
-            SubtitleAddonService.discoverForPlayback(
-                sources, type, videoId, currentPlayable.subtitleMetadata,
-                publish = { rows ->
-                    lookupContext.ensureActive()
-                    val found = TrackSelector.keepingPreferredSubtitleLanguages(
-                        items = rows,
-                        enabled = store.subtitlesOnlyPreferred,
-                        preferredLanguages = store.current.subtitleLanguages,
-                        language = AddonSubtitle::lang,
-                    )
-                    admitLookup {
-                        addonSubtitles = found
-                        addonLookupSettled = true
-                        true
+        }
+        LaunchedEffect(playbackSessionKey, engine) {
+            fun admitLookup(action: () -> Boolean): Boolean = withCurrentSubtitleOwnerState {
+                latestSubtitleEngine === engine && action()
+            }
+            try {
+                if (currentPlayable.privateSession != null || currentPlayable.isTrailer) return@LaunchedEffect
+                val ref = currentPlayable.mediaRef ?: return@LaunchedEffect
+                val (type, videoId) = SubtitleAddonService.queryFor(ref) ?: return@LaunchedEffect
+                val repo = (context.applicationContext as? VortXApplication)?.catalogRepository ?: return@LaunchedEffect
+                if (!admitLookup { true }) return@LaunchedEffect
+                val installed = repo.installedAddons().getOrNull().orEmpty()
+                if (!admitLookup { true }) return@LaunchedEffect
+                val sources = SubtitleAddonService.installedSources(installed)
+                val store = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
+                if (sourceSwitchState.currentSource?.streamSubtitles?.isNotEmpty() == true &&
+                    com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false) {
+                    val attached = StreamSubtitleChoices.inventory(sourceSwitchState, installed,
+                        context.getString(com.vortx.android.R.string.track_tag_forced))
+                    val found = TrackSelector.keepingPreferredSubtitleLanguages(attached, store.subtitlesOnlyPreferred,
+                        trackPreferences.subtitleLanguages, AddonSubtitle::lang)
+                    admitLookup { streamSubtitles = found; true }
+                }
+                if (sources.isEmpty()) return@LaunchedEffect
+                val lookupContext = currentCoroutineContext()
+                SubtitleAddonService.discoverForPlayback(
+                    sources, type, videoId, currentPlayable.subtitleMetadata,
+                    publish = { rows ->
+                        lookupContext.ensureActive()
+                        val found = TrackSelector.keepingPreferredSubtitleLanguages(
+                            items = rows,
+                            enabled = store.subtitlesOnlyPreferred,
+                            preferredLanguages = trackPreferences.subtitleLanguages,
+                            language = AddonSubtitle::lang,
+                        )
+                        admitLookup {
+                            addonSubtitles = found
+                            addonLookupSettled = true
+                            true
+                        }
+                    },
+                    awaitRetry = {
+                        snapshotFlow { controlSheet.value }.first { it == ControlSheet.SUBTITLE }
+                        lookupContext.ensureActive()
+                        admitLookup { true }
+                    },
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A terminal lookup failure may use the pool, but canceled old work may not publish.
+            } finally {
+                currentCoroutineContext().ensureActive()
+                admitLookup { addonLookupSettled = true; true }
+            }
+        }
+        // Preference-driven auto track selection (the Android port of Apple TrackSelector). Audio and subtitle
+        // inventories can arrive independently. Recheck changed formats, preserving manual and external choices.
+        LaunchedEffect(playbackSessionKey, engine, playerState.audioTracks, playerState.subtitleTracks, trackSelectionPhases) {
+            val audioTracks = latestState.audioTracks
+            val subtitleTracks = latestState.subtitleTracks
+            if (engine.state.value.audioTracks != audioTracks || engine.state.value.subtitleTracks != subtitleTracks) return@LaunchedEffect
+            trackSelectionPhases = trackSelectionPhases.observing(audioTracks, subtitleTracks)
+            val match = TrackSelector.suppressFullCaptions(audioTracks, trackPreferences)
+            var retireAutomaticCaption = false
+            if (match != null && subtitleSeriesKey?.let(seriesSubtitleMemory::choice) == null) {
+                val next = trackSelectionPhases.followAudio(match)
+                if (next != trackSelectionPhases) {
+                    if (trackSelectionPhases.automaticAddon || trackSelectionPhases.poolAttempted) {
+                        retireAutomaticCaption = true
+                        automaticPoolRequest?.cancel()
+                        cancelAddonSubtitlePreparation()
                     }
-                },
-                awaitRetry = {
-                    snapshotFlow { controlSheet.value }.first { it == ControlSheet.SUBTITLE }
-                    lookupContext.ensureActive()
-                    admitLookup { true }
-                },
+                    trackSelectionPhases = next
+                }
+            }
+            val defaults = trackSelectionPhases.automaticDefaults(
+                hasSelectableAudio = audioTracks.isNotEmpty(),
+                hasSelectableSubtitle = subtitleTracks.isNotEmpty(),
             )
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // A terminal lookup failure may use the pool, but canceled old work may not publish.
-        } finally {
-            currentCoroutineContext().ensureActive()
-            admitLookup { addonLookupSettled = true; true }
-        }
-    }
-    // Preference-driven auto track selection (the Android port of Apple TrackSelector). Audio and subtitle
-    // inventories can arrive independently, so each type gets one default decision once *its own*
-    // selectable inventory appears. A viewer's manual or external subtitle pick holds that type until this
-    // loaded engine is replaced; a late inventory must not clobber manual Off or a selected add-on track.
-    // Read once per load alongside the preferences: when ON, the auto audio pick follows the subtitle chain
-    // (Apple `matchAudioSub`). Separate from [trackPreferences] because it is not part of the value struct.
-    LaunchedEffect(playbackSessionKey, engine, playerState.audioTracks, playerState.subtitleTracks, trackSelectionPhases) {
-        val audioTracks = latestState.audioTracks
-        val subtitleTracks = latestState.subtitleTracks
-        val match = TrackSelector.suppressFullCaptions(audioTracks, trackPreferences)
-        var retireAutomaticCaption = false
-        if (match != null && subtitleSeriesKey?.let(seriesSubtitleMemory::choice) == null) {
-            val next = trackSelectionPhases.followAudio(match)
-            if (next != trackSelectionPhases) {
-                if (trackSelectionPhases.automaticAddon || trackSelectionPhases.poolAttempted) {
-                    retireAutomaticCaption = true
-                    automaticPoolRequest?.cancel()
-                    cancelAddonSubtitlePreparation()
-                }
-                trackSelectionPhases = next
+            if (defaults.isEmpty && !retireAutomaticCaption) return@LaunchedEffect
+            // Inherited audio waits for its own matching inventory, independent of the subtitle default.
+            if (defaults.selectAudio && admission.intent == null && admission.preferredTracks(audioTracks).isEmpty()) {
+                val pick = TrackSelector.select(audioTracks, subtitleTracks, trackPreferences, matchAudioSub,
+                    com.vortx.android.player.audio.AudioRoute.current(context))
+                pick.audioId?.let { engine.selectAudioTrack(it) }
+                val id = pick.audioId ?: audioTracks.singleOrNull { it.selected }?.id
+                trackSelectionPhases = trackSelectionPhases.copy(audioChoice = id?.let { TrackChoice(it, pick.audioReason) })
             }
+            // An app-drawn caption may be active without any embedded rows. Clear it on a language
+            // change while leaving the subtitle phase open for a late forced track.
+            if (retireAutomaticCaption && !defaults.selectSubtitle) {
+                engine.captureSubtitleSelection()?.let { original ->
+                    if (engine.applySubtitleDecision(null, false, original)) {
+                        subtitleTimingHost.subtitleOff()
+                        trackSelectionPhases = trackSelectionPhases.copy(subtitleChoice = TrackChoice(
+                            TrackSelector.SUBTITLE_OFF, if (match == true) R.string.track_reason_same_audio
+                            else R.string.track_reason_unmatched))
+                    }
+                }
+            }
+            if (defaults.selectSubtitle) {
+                // Decided once, as this load's subtitle inventory arrives and before the forward cache fills. The
+                // series memory wins over the global policy; libmpv holds the chosen track selected and switches
+                // only its visibility, so a later On never reselects a demuxer stream (no rebuffer).
+                val decision = subtitleLoadDecision(audioTracks, subtitleTracks)
+                engine.captureSubtitleSelection()?.let { original ->
+                    if (engine.applySubtitleDecision(decision.track.takeIf { it >= 0 }, decision.visible, original)) {
+                        val id = if (decision.visible) decision.track else TrackSelector.SUBTITLE_OFF
+                        trackSelectionPhases = trackSelectionPhases.copy(subtitleChoice = TrackChoice(id, decision.reason))
+                    }
+                }
+                if (retireAutomaticCaption || !subtitleTimingHost.ui.value.externalActive) {
+                    mountShownSubtitleTiming(decision.track.takeIf { it >= 0 && decision.visible }
+                        ?.let { id -> subtitleTracks.firstOrNull { it.id == id } })
+                }
+                if (currentPlayable.privateSession == null) DiagnosticsLog.log("subs", "load decision source=${decision.source.label} track=${decision.track} " +
+                    "visible=${decision.visible} external=${decision.external}")
+            }
+            trackSelectionPhases = trackSelectionPhases.apply(defaults)
         }
-        val defaults = trackSelectionPhases.automaticDefaults(
-            hasSelectableAudio = audioTracks.isNotEmpty(),
-            hasSelectableSubtitle = subtitleTracks.isNotEmpty(),
+
+        MountedAudioEffect(admission, engine, playerState, trackPreferences, matchAudioSub, effectiveError) { trackSelectionPhases.audio }
+        AutomaticSourceEffects(
+            switchHost, sourceSwitchCoordinator, engine, playerState, playbackIntent,
+            sourceOptions.ranked, automaticSwitches, currentOnSwitchSource != null,
+            admission, qualityMismatch, playerExitRequested || isLocalSession,
+            cancelPreparation = ::cancelAddonSubtitlePreparation,
+            onAccepted = { video, width, height ->
+                admission.pendingPicture = false
+                if (video.privateSession == null) onBingeDimensions(video, width, height)
+            },
+            onRejected = { qualityMismatch = true },
         )
-        if (defaults.isEmpty && !retireAutomaticCaption) return@LaunchedEffect
-        // Inherited audio waits for its own matching inventory, independent of the subtitle default.
-        if (defaults.selectAudio && admission.intent == null && admission.preferredTracks(audioTracks).isEmpty()) {
-            val pick = TrackSelector.select(audioTracks, subtitleTracks, trackPreferences, matchAudioSub,
-                com.vortx.android.player.audio.AudioRoute.current(context))
-            pick.audioId?.let { engine.selectAudioTrack(it) }
-            val id = pick.audioId ?: audioTracks.singleOrNull { it.selected }?.id
-            trackSelectionPhases = trackSelectionPhases.copy(audioChoice = id?.let { TrackChoice(it, pick.audioReason) })
-        }
-        // An app-drawn caption may be active without any embedded rows. Clear it on a language
-        // change while leaving the subtitle phase open for a late forced track.
-        if (retireAutomaticCaption && !defaults.selectSubtitle) {
-            engine.captureSubtitleSelection()?.let { original ->
-                if (engine.applySubtitleDecision(null, false, original)) {
-                    subtitleTimingHost.subtitleOff()
-                    trackSelectionPhases = trackSelectionPhases.copy(subtitleChoice = TrackChoice(
-                        TrackSelector.SUBTITLE_OFF, if (match == true) R.string.track_reason_same_audio
-                        else R.string.track_reason_unmatched))
-                }
-            }
-        }
-        if (defaults.selectSubtitle) {
-            // Decided once, as this load's subtitle inventory arrives and before the forward cache fills. The
-            // series memory wins over the global policy; libmpv holds the chosen track selected and switches
-            // only its visibility, so a later On never reselects a demuxer stream (no rebuffer).
-            val decision = subtitleLoadDecision(audioTracks, subtitleTracks)
-            engine.captureSubtitleSelection()?.let { original ->
-                if (engine.applySubtitleDecision(decision.track.takeIf { it >= 0 }, decision.visible, original)) {
-                    val id = if (decision.visible) decision.track else TrackSelector.SUBTITLE_OFF
-                    trackSelectionPhases = trackSelectionPhases.copy(subtitleChoice = TrackChoice(id, decision.reason))
-                }
-            }
-            if (retireAutomaticCaption || !subtitleTimingHost.ui.value.externalActive) {
-                mountShownSubtitleTiming(decision.track.takeIf { it >= 0 && decision.visible }
-                    ?.let { id -> subtitleTracks.firstOrNull { it.id == id } })
-            }
-            DiagnosticsLog.log("subs", "load decision source=${decision.source.label} track=${decision.track} " +
-                "visible=${decision.visible} external=${decision.external}")
-        }
-        trackSelectionPhases = trackSelectionPhases.apply(defaults)
-    }
 
-    MountedAudioEffect(admission, engine, playerState, trackPreferences, matchAudioSub, effectiveError) { trackSelectionPhases.audio }
-    AutomaticSourceEffects(
-        switchHost, sourceSwitchCoordinator, engine, playerState, playbackIntent,
-        sourceOptions, automaticSwitches, currentOnSwitchSource != null,
-        admission, qualityMismatch, playerExitRequested || isLocalSession,
-        cancelPreparation = ::cancelAddonSubtitlePreparation,
-        onAccepted = { video, width, height ->
-            admission.pendingPicture = false
-            onBingeDimensions(video, width, height)
-        },
-        onRejected = { qualityMismatch = true },
-    )
-
-    LaunchedEffect(playbackSessionKey, engine, trackSelectionPhases, addonSubtitles, playerState.audioTracks, playerState.subtitleTracks) {
-        if (addonSubtitles.isEmpty() || !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty())) {
-            return@LaunchedEffect
-        }
-        val inventory = addonSubtitles
-        val useRanking = RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true) &&
-            !currentPlayable.isLive && !currentPlayable.isTrailer && !isLocalSession &&
-            currentPlayable.downloadedPlaybackAdmission == null && inventory.all { it.originalInstalledBase != null } &&
-            trackViewer != null && trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication))
-        val external = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
-        // This exception belongs to the installed inventory only. Pool lookup and selection retain the original policy.
-        fun installedDialogue() = SeriesSubtitleContinuity.installedDialogueLanguages(
-            subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).external,
-            latestState.audioTracks, latestState.subtitleTracks, trackPreferences, matchAudioSub)
-        fun forcedRequest() = subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).forcedInstallation
-        val installation = if (useRanking) forcedRequest() else null
-        val languages = when {
-            installation != null -> emptyList()
-            external != null -> external
-            useRanking -> installedDialogue()
-            else -> null
-        }
-        if (languages == null) {
-            trackSelectionPhases = trackSelectionPhases.recordAddonAttempt()
-            return@LaunchedEffect
-        }
-        val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
-        val sub = if (useRanking) {
-            val settings = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
-            fun stillPreferred() = settings.current == trackPreferences && settings.matchAudioSub == matchAudioSub &&
-                settings.prefersAddonSubtitles == preferAddonSubtitles
-            if (!stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) }) return@LaunchedEffect
-            val before = latestState
-            val (fallback, chosen) = withContext(Dispatchers.Default) {
-                if (installation != null) {
-                    val match = AutomaticCaptionChoice.rememberedForced(inventory, installation, subtitleSeriesKey,
-                        trackPreferences.rejectTerms) ?: return@withContext null
-                    return@withContext match to match
-                }
-                val first = AutomaticCaptionChoice.firstLanguageMatch(inventory, languages) ?: return@withContext null
-                first to AutomaticCaptionChoice.choose(inventory, first, languages, trackPreferences.preferSdh,
-                    trackPreferences.rejectTerms)
-            } ?: return@LaunchedEffect
-            if (!trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) ||
-                !stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) } ||
-                inventory !== addonSubtitles || before.audioTracks != latestState.audioTracks ||
-                before.subtitleTracks != latestState.subtitleTracks ||
-                !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty()) ||
-                automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks) != external ||
-                forcedRequest() != installation ||
-                (external == null && installation == null && installedDialogue() != languages)) {
+        LaunchedEffect(playbackSessionKey, engine, trackSelectionPhases, addonSubtitles, playerState.audioTracks, playerState.subtitleTracks) {
+            if (addonSubtitles.isEmpty() || !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty())) {
                 return@LaunchedEffect
             }
-            if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true)) {
-                chosen ?: return@LaunchedEffect
-            } else {
-                if (external == null) return@LaunchedEffect
-                AutomaticCaptionChoice.choose(listOf(fallback), fallback, languages, trackPreferences.preferSdh,
-                    trackPreferences.rejectTerms) ?: return@LaunchedEffect
+            val inventory = addonSubtitles
+            val useRanking = RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true) &&
+                !currentPlayable.isLive && !currentPlayable.isTrailer && !isLocalSession &&
+                currentPlayable.downloadedPlaybackAdmission == null && inventory.all { it.originalInstalledBase != null } &&
+                trackViewer != null && trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication))
+            val external = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
+            // This exception belongs to the installed inventory only. Pool lookup and selection retain the original policy.
+            fun installedDialogue() = SeriesSubtitleContinuity.installedDialogueLanguages(
+                subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).external,
+                latestState.audioTracks, latestState.subtitleTracks, trackPreferences, matchAudioSub)
+            fun forcedRequest() = subtitleLoadDecision(latestState.audioTracks, latestState.subtitleTracks).forcedInstallation
+            val installation = if (useRanking) forcedRequest() else null
+            val languages = when {
+                installation != null -> emptyList()
+                external != null -> external
+                useRanking -> installedDialogue()
+                else -> null
             }
-        } else languages.asSequence().mapNotNull { language ->
-            inventory.firstOrNull { TrackSelector.matches(it.lang, language) }
-        }.firstOrNull() ?: return@LaunchedEffect
-        // Reserve before mounting: the engine publishes a new inventory for the sidecar, which recomposes
-        // this effect. The reservation prevents a second automatic overlay for the same loaded engine.
-        trackSelectionPhases = trackSelectionPhases.recordAddonSelection()
-        mountAddonSubtitle(sub, original, restoredForced = installation != null)
-    }
+            if (languages == null) {
+                trackSelectionPhases = trackSelectionPhases.recordAddonAttempt()
+                return@LaunchedEffect
+            }
+            val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
+            val sub = if (useRanking) {
+                val settings = TrackPreferencesStore(context, PerformanceMode.isConstrainedDevice(context))
+                fun stillPreferred() = settings.current.forTitle(currentPlayable, settings.matchAudioSub, latestState.audioTracks) == titleTracks &&
+                    settings.prefersAddonSubtitles == preferAddonSubtitles
+                if (!stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) }) return@LaunchedEffect
+                val before = latestState
+                val chosen = withContext(Dispatchers.Default) {
+                    if (installation != null) {
+                        return@withContext AutomaticCaptionChoice.rememberedForced(inventory, installation, subtitleSeriesKey,
+                            trackPreferences.rejectTerms)
+                    }
+                    AutomaticCaptionChoice.installedDialogue(inventory, languages, trackPreferences)
+                } ?: return@LaunchedEffect
+                if (!trackViewer.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) ||
+                    !stillPreferred() || !admitCaptionAction { engine.isSubtitleSelectionCurrent(original) } ||
+                    inventory !== addonSubtitles || before.audioTracks != latestState.audioTracks ||
+                    before.subtitleTracks != latestState.subtitleTracks ||
+                    !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty()) ||
+                    automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks) != external ||
+                    forcedRequest() != installation ||
+                    (external == null && installation == null && installedDialogue() != languages)) {
+                    return@LaunchedEffect
+                }
+                if (RemoteConfig.isFeatureOn(AutomaticCaptionChoice.FEATURE, true)) {
+                    chosen
+                } else {
+                    if (external == null) return@LaunchedEffect
+                    AutomaticCaptionChoice.localDialogue(inventory, languages, trackPreferences) ?: return@LaunchedEffect
+                }
+            } else AutomaticCaptionChoice.localDialogue(inventory, languages, trackPreferences) ?: return@LaunchedEffect
+            // Reserve before mounting: the engine publishes a new inventory for the sidecar, which recomposes
+            // this effect. The reservation prevents a second automatic overlay for the same loaded engine.
+            trackSelectionPhases = trackSelectionPhases.recordAddonSelection()
+            mountAddonSubtitle(sub, original, restoredForced = installation != null)
+        }
 
-    // Tier 2 follows settled native/add-on decisions. Reserve once, but do not key the
-    // running request to poolAttempted: its own reservation must not cancel its download.
-    LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, pooledSubtitles, pooledPublicationEpoch,
-        addonLookupSettled, trackSelectionPhases.audio, trackSelectionPhases.subtitle, trackSelectionPhases.audioMatch,
-        poolSignedIn, poolConsent, currentPoolEpoch) {
-        if (!poolSignedIn || !poolConsent || currentPlayable.isTrailer || currentPlayable.isLive) return@LaunchedEffect
-        val languages = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
-            ?: return@LaunchedEffect
-        if (!trackSelectionPhases.mayAttemptPool(latestState.subtitleTracks.isNotEmpty(), addonLookupSettled,
-                languages.any { language -> addonSubtitles.any { TrackSelector.matches(it.lang, language) } })) return@LaunchedEffect
-        val query = subtitlePoolQuery ?: return@LaunchedEffect
-        val readEpoch = pooledPublicationEpoch?.takeIf { it == currentPoolEpoch } ?: return@LaunchedEffect
-        val sub = languages.asSequence().mapNotNull { language ->
-            pooledSubtitles.firstOrNull { it.contentKey == query.contentKey && TrackSelector.matches(it.lang, language) }
-        }.firstOrNull() ?: return@LaunchedEffect
-        selectAutomaticPooledSubtitle(sub, readEpoch)
-    }
+        // Tier 2 follows settled native/add-on decisions. Reserve once, but do not key the
+        // running request to poolAttempted: its own reservation must not cancel its download.
+        LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, pooledSubtitles, pooledPublicationEpoch,
+            addonLookupSettled, trackSelectionPhases.audio, trackSelectionPhases.subtitle, trackSelectionPhases.audioMatch,
+            poolSignedIn, poolConsent, currentPoolEpoch) {
+            if (!poolSignedIn || !poolConsent || currentPlayable.isTrailer || currentPlayable.isLive) return@LaunchedEffect
+            val languages = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
+                ?: return@LaunchedEffect
+            if (!trackSelectionPhases.mayAttemptPool(latestState.subtitleTracks.isNotEmpty(), addonLookupSettled,
+                    AutomaticCaptionChoice.localDialogue(addonSubtitles, languages, trackPreferences) != null)) return@LaunchedEffect
+            val query = subtitlePoolQuery ?: return@LaunchedEffect
+            val readEpoch = pooledPublicationEpoch?.takeIf { it == currentPoolEpoch } ?: return@LaunchedEffect
+            val sub = AutomaticCaptionChoice.pooledDialogue(pooledSubtitles, languages, query.contentKey) ?: return@LaunchedEffect
+            selectAutomaticPooledSubtitle(sub, readEpoch)
+        }
 
-    // Apply the persisted subtitle appearance to whichever engine is live (mpv sub-* properties / ExoPlayer
-    // SubtitleView style). The mpv engine also applies it pre-init; this covers the ExoPlayer path and any
-    // future live Settings change once the player-settings screen lands (Round 6).
-    LaunchedEffect(engine) { engine.applySubtitleStyle() }
+        // Apply the persisted subtitle appearance to whichever engine is live (mpv sub-* properties / ExoPlayer
+        // SubtitleView style). The mpv engine also applies it pre-init; this covers the ExoPlayer path and any
+        // future live Settings change once the player-settings screen lands (Round 6).
+        LaunchedEffect(engine) { engine.applySubtitleStyle() }
+    }
+    BindTrackEffects()
 
     // Keep the existing title lookup and editor independent. Server evidence never enters the
     // shared cache, submit form or provider requests, including when the title has no IMDb mapping.
@@ -2957,22 +2997,81 @@ fun PlayerScreen(
             markerChoice = if (mounted()) result else ServerSegmentReader.Choice()
         }
     }
-    val skipTimeline = remember(playbackSessionKey, titleMarkers, markerChoice.markers, playerState.durationMs, chapters) {
-        val markers = if (currentPlayable.isLive || currentPlayable.isTrailer) emptyList() else {
-            chapters.map { MpvChapter(it.title, it.startMs / 1000.0) }
-        }
-        SegmentResolver.timeline(titleMarkers + markerChoice.markers.orEmpty(), playerState.durationMs / 1000.0, markers)
-    }
-    val skipSegments = skipTimeline.segments
     // A single terminal sample can also revise the duration. That retires old skip targets, but
     // must not promote an early end while this source’s latest timing is still unknown.
     val waitingForMarkers = ((mayReadTitle || playerState.hasEnded) && skipTitle != null && !skipLookupComplete) ||
         markerChoice.checking
+    val titleSkips = rememberTitleSkipSettings(skipStore, skipTitle, currentPlayable, trackViewer, captionSettings.viewer)
+    val skipPlan = rememberSkipTimeline(playbackSessionKey, titleMarkers, markerChoice.markers,
+        playerState.durationMs, chapters, currentPlayable.isLive || currentPlayable.isTrailer,
+        titleSkips?.choices ?: TitleSkipChoices(), waitingForMarkers)
+    val skipTimeline = skipPlan.timeline
+    val skipSegments = skipTimeline.segments
     SideEffect {
         progressTimeline.protectStory(markerDuration,
             if (waitingForMarkers) Double.POSITIVE_INFINITY else skipTimeline.protectedUntil)
     }
     val latestSkipSegments by rememberUpdatedState(skipSegments)
+
+    val replay = rememberPlayerReplay(
+        engine, playbackSessionKey, playerState, controlSheet, trackPreferences,
+        rewindInput = rewindInput,
+        rewindSettings = captionSettings.takeIf {
+            playable.privateSession == null && currentPlayable.privateSession == null && captionSettings.personal
+        },
+        eligible = !currentPlayable.isLive && !currentPlayable.isTrailer && !castState.isConnected &&
+            (currentPlayable.downloadedPlaybackAdmission == null || downloadedFileMounted) &&
+            !castChooserOpen && !pip.isInPip && !controlsLocked && !stillWatchingPrompt && !showSkipEditor &&
+            !awaitingQuality && canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) && evidenceActive(),
+        muted = playerMuted || playerVolume <= 0.0,
+        automaticTails = remember(skipSegments, waitingForMarkers, autoSkipDelaySeconds, autoSkipKinds,
+            autoSkipCountdown.cancelledSegments, autoSkipCountdown.completedSegments) {
+            replayAutomaticTails(skipSegments, waitingForMarkers, autoSkipDelaySeconds, autoSkipKinds, autoSkipCountdown)
+        },
+        canIssue = {
+            evidenceActive() && !pip.isInPip && !controlsLocked && !castChooserOpen && !stillWatchingPrompt &&
+                !showSkipEditor && currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                !castManager.state.value.isConnected &&
+                sourceSwitchState.playable === currentPlayable && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+                admitCaptionAction { true }
+        },
+        captionsReady = { poolLoadingId == null && addonSubtitlePreparationJob?.isActive != true &&
+            (trackSelectionPhases.subtitle != DefaultTrackPhase.WAITING_FOR_INVENTORY || engine.hasUnlistedPrimarySubtitle) },
+        gestureSeek = { gestureHud is PlayerGestureHud.Seek },
+        wantsPlayback = { playbackIntent.snapshot().shouldPlay },
+        seek = ::seekLocalTo,
+    )
+
+    val introPrompts by rememberIntroPrompts(skipStore, captionSettings.viewer, skipTimeline, waitingForMarkers)
+    val sceneCare = rememberSceneCare(
+        sceneGuard, engine, playerState, currentPlayable, skipTitle, trackViewer, controlSheet, authority = playerAuthority,
+        eligible = playable.privateSession == null && !castState.isConnected && !castChooserOpen &&
+            !pip.isInPip && !stillWatchingPrompt && !showSkipEditor && !awaitingQuality &&
+            (currentPlayable.downloadedPlaybackAdmission == null || downloadedFileMounted) &&
+            canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) && evidenceActive(),
+        transport = !controlsLocked && replay?.looping != true && replay?.scrubbing?.value != true &&
+            gestureHud !is PlayerGestureHud.Seek && playbackIntent.snapshot().shouldPlay,
+        audible = !playerMuted && playerVolume > 0.0,
+        canIssue = {
+            evidenceActive() && !pip.isInPip && !castChooserOpen && !castManager.state.value.isConnected &&
+                !stillWatchingPrompt && !showSkipEditor && !awaitingQuality &&
+                currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                sourceSwitchState.playable === currentPlayable && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+                withCurrentSubtitleOwnerState { true }
+        },
+        admitState = ::withCurrentSubtitleOwnerState,
+        maySkip = { range ->
+            val position = engine.state.value.positionMs
+            !controlsLocked && autoSkipDecision == AutoSkipCountdownDecision.Idle &&
+                introPrompts.presentedAt(latestSkipSegments, position, autoSkipDecision) == null &&
+                allowSceneSkip(range, markerDuration, titleMarkers + markerChoice.markers.orEmpty() +
+                    SkipSegments.chapterCandidates(chapters.map { MpvChapter(it.title, it.startMs / 1000.0) },
+                        markerDuration / 1000.0), waitingForMarkers)
+        },
+        seek = ::seekLocalTo,
+    )
 
     // A settings change invalidates only the in-flight countdown.
     val autoSkipPreferences = context.applicationContext
@@ -3006,11 +3105,56 @@ fun PlayerScreen(
         }
     }
 
-    fun manualSkip(pressed: SkipSegment, owner: AutoSkipActionOwner): Boolean {
+    fun skipOwner() = AutoSkipActionOwner(autoSkipIdentity, playbackSessionKey, engine,
+        autoSkipCountdown.epoch, skipSeekRevision, playerState)
+
+    fun ownsSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment, fromMenu: Boolean = false): Boolean {
+        val current = owner.engine.state.value
+        return builtEngine === owner.engine &&
+            engine === owner.engine &&
+            engineHolder.get() === owner.engine &&
+            playbackSessionKey == owner.sessionKey && sourceSwitchState.sessionKey == owner.sessionKey &&
+            originalPlaybackOwner?.isActive == true && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+            skipSeekRevision == owner.seekRevision &&
+            (!segment.serverPrompt || (!markerChoice.markers.isNullOrEmpty() && serverReaderCurrent())) &&
+            autoSkipIdentity == owner.mediaId &&
+            (if (fromMenu) autoSkipCountdown.canSkipFromMenu(segment) else !autoSkipCountdown.isSuppressed(segment)) &&
+            partySession?.state?.value?.followingHost != true &&
+            (introPrompts.at(latestSkipSegments, current.positionMs) == segment ||
+                introPrompts.presentedAt(latestSkipSegments, current.positionMs, autoSkipDecision)?.segment == segment) &&
+            (!introPrompts.adjusts(segment) || (owner.stillMounted(current) && skipStore.canEditPriorities)) &&
+            !sourceSwitchState.isSwitching &&
+            !playerExitRequested &&
+            !controlsLocked &&
+            !pip.isInPip &&
+            !castOwned &&
+            !effectiveError &&
+            !current.hasEnded && !current.hasError
+    }
+
+    fun isCurrentAutoSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment): Boolean =
+        ownsSkipAction(owner, segment) &&
+            (AutoSkipCountdownPolicy.isCurrent(autoSkipCountdown, owner.mediaId, segment, owner.epoch) ||
+                // TV Back can dismiss a leading manual pill before its countdown has begun.
+                (introPrompts.leads(segment, owner.engine.state.value.positionMs) &&
+                    autoSkipCountdown.mediaId == owner.mediaId && autoSkipCountdown.epoch == owner.epoch))
+
+    fun cancelAutomaticSkip(segment: SkipSegment, owner: AutoSkipActionOwner) {
+        if (!isCurrentAutoSkipAction(owner, segment)) return
+        val next = autoSkipCountdown.detachedCopy()
+        AutoSkipCountdownPolicy.bindMedia(next, autoSkipIdentity)
+        AutoSkipCountdownPolicy.cancel(next, segment)
+        autoSkipCountdown = next
+        autoSkipDecision = AutoSkipCountdownDecision.Idle
+    }
+
+    fun manualSkip(pressed: SkipSegment, owner: AutoSkipActionOwner, fromMenu: Boolean = false): Boolean {
         // The active file may have supplied better timing since the viewer pressed the button.
-        val segment = SkipSegments.manualTarget(latestSkipSegments, owner.engine.state.value.positionMs, pressed.kind)
+        val positionMs = owner.engine.state.value.positionMs
+        val segment = SkipSegments.manualTarget(latestSkipSegments, positionMs, pressed.kind, introPrompts)
             ?: return false
-        if (!ownsSkipAction(owner, segment)) return false
+        if (pressed.promptVisible != segment.promptVisible ||
+            !introPrompts.acceptsCorrection(pressed, segment, positionMs) || !ownsSkipAction(owner, segment, fromMenu)) return false
         val upperBound = latestState.durationMs.takeIf { it > 0L }
         val target = (segment.end * 1000.0).roundToLong()
             .coerceAtLeast(0L)
@@ -3033,375 +3177,191 @@ fun PlayerScreen(
         return true
     }
 
-    val visibleSkip = if (!controlsLocked && !pip.isInPip && !castOwned && !effectiveError &&
-        !playerState.hasEnded && !sourceSwitchState.isSwitching && !playerExitRequested) {
-        activeSkipSegment(skipSegments, playerState.positionMs)?.takeUnless { autoSkipCountdown.isSuppressed(it) }
-    } else null
-    val visibleSkipDelay = visibleSkip?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds)
-    var skipPillFocusedCancel by remember(playbackSessionKey, visibleSkip?.kind, skipSeekRevision, visibleSkipDelay) {
-        mutableStateOf(false)
+    fun titleSkipMenu(): TitleSkipMenu? {
+        val settings = titleSkips ?: return null
+        val page = controlSheet.page
+        if (!page.sheet.editingTitleSkips && page.sheet != ControlSheet.PLAYER_SETTINGS) return null
+        fun current() = controlSheet.page === page && settings.current() && evidenceActive() &&
+            !controlsLocked && !pip.isInPip && !castChooserOpen && !stillWatchingPrompt && !awaitingQuality &&
+            currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+            playerState.acceptsTitleSkipEdit(engine.state.value,
+                canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null))
+        if (!current()) return null
+        val active = introPrompts.at(skipSegments, playerState.positionMs)?.takeUnless {
+            it.kind == SkipSegment.Kind.PREVIEW || !autoSkipCountdown.canSkipFromMenu(it)
+        }
+        val owner = skipOwner()
+        return TitleSkipMenu(settings.series, settings.choices, skipPlan, autoSkipDelaySeconds, autoSkipKinds,
+            active?.kind, settings.failed, save = { next ->
+                if (page.sheet.editingTitleSkips && withCurrentSubtitleOwnerState { current() && settings.save(next) }) {
+                    invalidateAutoSkipPending(engine.state.value.positionMs)
+                }
+            }, skip = {
+                if (active != null && page.sheet == ControlSheet.TITLE_SKIPS && current() &&
+                    owner.stillMounted(engine.state.value)) manualSkip(active, owner, fromMenu = true)
+            })
     }
 
-    val followingPartyHost = partySession?.state?.collectAsStateWithLifecycle()?.value?.followingHost == true
-    var skipWasFollowing by remember(autoSkipIdentity) { mutableStateOf(false) }
-    // Advance only from real engine telemetry. A paused, buffering, terminal, replacing, cast, PiP,
-    // locked, errored, or exiting player cannot spend countdown time. The decision is retained as Compose
-    // state so its actual five-second (or user-selected) remaining value drives the visible prompt.
-    LaunchedEffect(
-        autoSkipIdentity,
-        autoSkipDelaySeconds,
-        autoSkipKinds,
-        followingPartyHost,
-        waitingForMarkers,
-        skipSegments,
-        playerState.positionMs,
-        playerState.isPaused,
-        playerState.isBuffering,
-        playerState.hasEnded,
-        effectiveError,
-        sourceSwitchState.isSwitching,
-        castOwned,
-        pip.isInPip,
-        controlsLocked,
-        playerExitRequested,
-        engine,
-    ) {
-        val positionMs = latestState.positionMs.coerceAtLeast(0L)
-        val suppressAutomaticSkip = partySession?.state?.value?.followingHost == true
-        if (skipWasFollowing != suppressAutomaticSkip) {
-            invalidateAutoSkipPending(positionMs)
-            skipWasFollowing = suppressAutomaticSkip
+    val visiblePrompt = if (!controlSheet.value.editingTitleSkips && partyUi?.followingHost != true &&
+        !controlsLocked && !pip.isInPip && !castOwned && !effectiveError &&
+        !playerState.hasEnded && !sourceSwitchState.isSwitching && !playerExitRequested) {
+        introPrompts.presentedAt(skipSegments, playerState.positionMs, autoSkipDecision)?.takeUnless {
+            autoSkipCountdown.isSuppressed(it.segment) || playerState.seekPending && introPrompts.leads(it.segment, playerState.positionMs)
         }
-        val activeSegment = activeSkipSegment(skipSegments, positionMs)
-        val awaitingSceneBoundary = waitingForMarkers &&
-            (activeSegment?.kind == SkipSegment.Kind.CREDITS || activeSegment?.kind == SkipSegment.Kind.PREVIEW)
-        val engineMounted = builtEngine === engine && engineHolder.get() === engine
-        val playbackActive = engineMounted && !suppressAutomaticSkip &&
-            playbackIntent.snapshot().shouldPlay &&
-            !latestState.isPaused &&
-            !latestState.isBuffering &&
-            !latestState.hasEnded &&
-            !effectiveError &&
-            !sourceSwitchState.isSwitching &&
-            !castOwned &&
-            !pip.isInPip &&
-            !controlsLocked &&
-            !playerExitRequested
-        val expectedMedia = autoSkipIdentity
-        val expectedSession = playbackSessionKey
-        val expectedEngine = engine
-        // Never mutate the object currently held by Compose. The policy mutates its state in place, so
-        // each telemetry sample gets a detached working copy and publishes that replacement atomically.
-        val nextCountdown = autoSkipCountdown.detachedCopy()
-        val decision = AutoSkipCountdownPolicy.advance(
-            state = nextCountdown,
-            mediaId = expectedMedia,
-            segment = activeSegment,
-            positionMs = positionMs,
-            durationMs = latestState.durationMs.takeIf { it > 0L },
-            playbackActive = playbackActive,
-            delaySeconds = if (suppressAutomaticSkip || awaitingSceneBoundary) 0.0 else activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds) ?: 0.0,
-        )
-        autoSkipCountdown = nextCountdown
-        autoSkipDecision = decision
+    } else null
+    val visibleSkip = visiblePrompt?.segment
+    val visibleSkipDelay = visibleSkip?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds)
+    var skipPillFocusedCancel by remember(playbackSessionKey, visibleSkip?.kind, skipSeekRevision, visibleSkipDelay) {
+        mutableStateOf(visiblePrompt?.manual == false)
+    }
 
-        if (decision is AutoSkipCountdownDecision.Skip && activeSegment != null && !activeSegment.serverPrompt) {
-            // Re-check all ownership immediately before the seek. A source switch, user seek, engine
-            // replacement, or cast/PiP transition may have invalidated this decision since the sample.
-            val currentEngineState = expectedEngine.state.value
-            val currentPositionSec = currentEngineState.positionMs.coerceAtLeast(0L) / 1000.0
-            val stillCurrent = autoSkipCountdown.mediaId == expectedMedia &&
-                !activeSegment.manualOnly && activeSkipSegment(latestSkipSegments, currentEngineState.positionMs) == activeSegment &&
-                partySession?.state?.value?.followingHost != true &&
-                AutoSkipCountdownPolicy.isCurrent(
-                    state = autoSkipCountdown,
-                    mediaId = expectedMedia,
-                    segment = activeSegment,
-                    epoch = decision.epoch,
-                ) &&
-                playbackSessionKey == expectedSession && sourceSwitchState.sessionKey == expectedSession &&
-                originalPlaybackOwner?.isActive == true && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
-                builtEngine === expectedEngine &&
-                engineHolder.get() === expectedEngine &&
+    @Composable
+    @androidx.compose.runtime.NonRestartableComposable
+    fun BindSkipCountdown() {
+        val followingPartyHost = partyUi?.followingHost == true
+        var skipWasFollowing by remember(autoSkipIdentity) { mutableStateOf(false) }
+        // Advance only from real engine telemetry. A paused, buffering, terminal, replacing, cast, PiP,
+        // locked, errored, or exiting player cannot spend countdown time. The decision is retained as Compose
+        // state so its actual five-second (or user-selected) remaining value drives the visible prompt.
+        LaunchedEffect(
+            autoSkipIdentity,
+            autoSkipDelaySeconds,
+            autoSkipKinds,
+            followingPartyHost,
+            partyUi?.phase,
+            controlSheet.value.editingTitleSkips,
+            replay?.looping,
+            waitingForMarkers,
+            skipSegments,
+            playerState.positionMs,
+            playerState.isPaused,
+            playerState.isBuffering,
+            playerState.hasEnded,
+            effectiveError,
+            sourceSwitchState.isSwitching,
+            castOwned,
+            pip.isInPip,
+            controlsLocked,
+            playerExitRequested,
+            engine,
+        ) {
+            val positionMs = latestState.positionMs.coerceAtLeast(0L)
+            val activeSegment = activeSkipSegment(skipSegments, positionMs)
+            val tailSegment = activeSegment?.isReplayTail == true
+            val suppressAutomaticSkip = partySession?.state?.value?.followingHost == true ||
+                !canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) ||
+                controlSheet.value.editingTitleSkips ||
+                (activeSegment?.kind == SkipSegment.Kind.CREDITS && episodeEnd?.holdsCredits == true) ||
+                (replay?.looping == true && !tailSegment)
+            if (skipWasFollowing != suppressAutomaticSkip) {
+                invalidateAutoSkipPending(positionMs)
+                skipWasFollowing = suppressAutomaticSkip
+            }
+            val awaitingSceneBoundary = waitingForMarkers && tailSegment
+            val engineMounted = builtEngine === engine && engineHolder.get() === engine
+            val playbackActive = engineMounted && !suppressAutomaticSkip &&
                 playbackIntent.snapshot().shouldPlay &&
-                !currentEngineState.isPaused &&
-                !currentEngineState.isBuffering &&
-                !currentEngineState.hasEnded &&
-                currentPositionSec >= activeSegment.start &&
-                currentPositionSec < activeSegment.end &&
+                !latestState.isPaused &&
+                !latestState.isBuffering &&
+                !latestState.hasEnded &&
                 !effectiveError &&
                 !sourceSwitchState.isSwitching &&
                 !castOwned &&
                 !pip.isInPip &&
                 !controlsLocked &&
-                !playerExitRequested &&
-                engineMounted &&
-                playbackActive
-            if (stillCurrent) {
-                skipSeekRevision++
-                expectedEngine.seekTo(decision.targetPositionMs)
-                progressTimeline.issuedSkip(currentEngineState, expectedEngine.state.value, activeSegment)
-                val committedCountdown = autoSkipCountdown.detachedCopy()
-                if (
-                    AutoSkipCountdownPolicy.completeIfCurrent(
-                        state = committedCountdown,
+                !playerExitRequested
+            val expectedMedia = autoSkipIdentity
+            val expectedSession = playbackSessionKey
+            val expectedEngine = engine
+            // Never mutate the object currently held by Compose. The policy mutates its state in place, so
+            // each telemetry sample gets a detached working copy and publishes that replacement atomically.
+            val nextCountdown = autoSkipCountdown.detachedCopy()
+            val decision = AutoSkipCountdownPolicy.advance(
+                state = nextCountdown,
+                mediaId = expectedMedia,
+                segment = activeSegment,
+                positionMs = positionMs,
+                durationMs = latestState.durationMs.takeIf { it > 0L },
+                playbackActive = playbackActive,
+                delaySeconds = if (suppressAutomaticSkip || awaitingSceneBoundary) 0.0 else activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds, autoSkipKinds) ?: 0.0,
+            )
+            autoSkipCountdown = nextCountdown
+            autoSkipDecision = decision
+
+            if (decision is AutoSkipCountdownDecision.Skip && activeSegment != null && !activeSegment.serverPrompt) {
+                // Re-check all ownership immediately before the seek. A source switch, user seek, engine
+                // replacement, or cast/PiP transition may have invalidated this decision since the sample.
+                val currentEngineState = expectedEngine.state.value
+                val currentPositionSec = currentEngineState.positionMs.coerceAtLeast(0L) / 1000.0
+                val stillCurrent = autoSkipCountdown.mediaId == expectedMedia &&
+                    !activeSegment.manualOnly && activeSkipSegment(latestSkipSegments, currentEngineState.positionMs) == activeSegment &&
+                    partySession?.state?.value?.followingHost != true &&
+                    canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+                    !controlSheet.value.editingTitleSkips && titleSkips?.current?.invoke() != false &&
+                    playerState.acceptsTitleSkipEdit(currentEngineState, currentPlayable.providerIsCurrent() &&
+                        !currentPlayable.serverAccessEnded()) &&
+                    AutoSkipCountdownPolicy.isCurrent(
+                        state = autoSkipCountdown,
+                        mediaId = expectedMedia,
                         segment = activeSegment,
                         epoch = decision.epoch,
-                    )
-                ) {
-                    autoSkipCountdown = committedCountdown
-                    autoSkipDecision = AutoSkipCountdownDecision.Idle
-                    skipPillFocusedCancel = false
-                }
-            }
-        }
-    }
-
-    // Community trickplay (shared scrub previews). Three seams, all fail-soft, all keyed per title:
-    //   1. KEY + FETCH  -- below, once the engine reports a real duration.
-    //   2. CAPTURE      -- the wall-clock driver further down.
-    //   3. SERVE        -- suspendable worker preview handed to the chrome's scrubber.
-    // The session owns its own scope (it must outlive this composition to flush on exit), so it is only
-    // remembered here, never scoped to the composition.
-    val trickplay = remember(playbackSessionKey) { TrickplaySession(context, originalPlaybackOwner, trackViewer) }
-    val trickplayPreviewRevision by trickplay.previewRevision.collectAsStateWithLifecycle()
-
-    // KEY + FETCH. Gated on a real reported duration because the content key is
-    // sha1(imdb:season:episode:durationBucket) -- keying on 0 would compute the WRONG key and index a
-    // different pool row. This is the same `durationMs > 0` gate the skip-segment fetch above uses, so it
-    // is the established contract for "the engine now knows the title's real length".
-    //
-    // [TrickplaySession.configure] is idempotent and does the tmdb->imdb resolve itself: a hub/TMDB-catalog
-    // play arrives with mediaRef.imdb == null and only a numeric tmdb id, and a tt-only content key would
-    // silently drop it (the known past root cause of an account that contributed nothing from any device).
-    LaunchedEffect(playbackSessionKey, playerState.durationMs > 0L) {
-        val durationMs = latestState.durationMs
-        // A junk-length file must never key (or feed) the SHARED community pool: its duration bucket
-        // is the wrong file's, not the episode's. Same never-poison rule as the progress writes.
-        if (durationMs <= 0L || isJunkDuration(durationMs, currentPlayable)) return@LaunchedEffect
-        trickplay.configure(currentPlayable.mediaRef, durationMs / 1000.0)
-    }
-
-    // CAPTURE. A wall-clock driver, deliberately NOT a position-delta driver: Apple runs both (a timePos
-    // handler plus a timer) because a 4K/HDR debrid stream can coalesce or never emit position ticks, and
-    // the timer is the one that always fires. Android's [PlayerState] republishes position ~1s on both
-    // engines, but the timer is still the robust choice and needs no second code path.
-    //
-    // Gates mirror Apple's `maybeCaptureLocalTrickplay`: never grab while paused or buffering (a stalled
-    // frame is a duplicate at best, an unrendered black frame at worst), and never before a real duration
-    // (the session is not keyed yet, so the frame would be buffered against no title and thrown away).
-    // A null return is the normal, expected outcome on the ExoPlayer engine, which cannot read back a
-    // SurfaceView without breaking Dolby Vision -- see [PlayerEngine.captureFrameJpeg]. It is also a
-    // terminal signal for this scheduler: a native renderer that declined or threw once must never be
-    // re-entered every ten seconds. The mpv lane owns its direct-surface guard; this is the caller-side
-    // circuit breaker that guarantees the guard is not repeatedly stressed after an adverse response.
-    val trickplayCapture = remember(engine, playbackSessionKey) { TrickplayCaptureCircuitBreaker() }
-    LaunchedEffect(engine, playbackSessionKey) {
-        while (true) {
-            delay((TrickplaySession.CAPTURE_INTERVAL_S * 1000).toLong())
-            val s = latestState
-            // The runtimeMismatch gate keeps a condemned file's frames out of the shared pool (the
-            // configure above already refused to key the session on a junk duration).
-            // The settle check keeps an unrendered mid-switch frame out of the shared timeline.
-            if (s.isPaused || s.isBuffering || s.durationMs <= 0L || runtimeMismatch ||
-                afrHolder.get()?.isSettling() == true || originalPlaybackOwner?.isActive != true
-            ) continue
-            val jpeg = trickplayCapture.attempt {
-                engine.captureFrameJpeg(TRICKPLAY_TILE_MAX_WIDTH)
-            } ?: continue
-            // Read the source height HERE, while the engine is demonstrably alive and rendering, and bank
-            // it with the frame. Doing it at teardown instead would mean a JNI property read against an
-            // engine that may already be released, which is a native crash, not a catchable one.
-            trickplay.recordFrame(jpeg, s.positionMs / 1000.0, videoHeightOf(engine))
-        }
-    }
-
-    // TEARDOWN FLUSH. The session pushes progressively during playback (Apple learned that a teardown may
-    // never fire: the title ends, the device sleeps, auto-advance takes over, or the process is killed), so
-    // this is the backstop that sends the final, fullest set. It survives this composition because the
-    // session owns a SupervisorJob scope rather than a remembered one, and it deliberately touches only
-    // session state, never the engine that is being released alongside it.
-    DisposableEffect(playbackSessionKey) {
-        onDispose { trickplay.finishAndFlush() }
-    }
-
-    // When playback reaches its natural end, hand the ended signal to the host: the phone shell's Up
-    // Next auto-advance for a series episode with a successor, or a plain return to the detail page
-    // otherwise ([onEnded] defaults to [onBack]). GATED on ended-and-not-errored: a failed source must
-    // surface the error overlay, never fire the next-episode auto-advance (the audit's wrong-auto-
-    // advance defect). The mpv engine now keeps hasEnded/hasError mutually exclusive at the source;
-    // this is the belt-and-suspenders at the dispatch seam, and it also covers the watchdog's verdict.
-    //
-    // Both engines must pass the file-length and playhead checks before any end callback can advance
-    // the episode. A truncated file goes through the existing runtime-mismatch recovery path.
-    var queueCompletionAttempted by remember(playbackSessionKey) { mutableStateOf(false) }
-    var downloadedCompletionAttempted by remember(playbackSessionKey, engine) { mutableStateOf(false) }
-    LaunchedEffect(
-        playbackSessionKey, playerState.hasEnded, sourceSwitchState.isSwitching, playerExitRequested,
-        downloadedEndRevision, engine.takeIf { isLocalSession }, awaitingQuality, playerState.seekRevision, playerState.seekPending,
-        isLocalSession && (playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch),
-        isLocalSession && sleepAtEpisodeEnd,
-        isLocalSession && isDownloadedNaturalCompletion(currentPlayable, playerState),
-    ) {
-        if (isLocalSession && !playerState.hasEnded) downloadedCompletionAttempted = false
-        val s = latestState
-        if (
-            !playerState.hasEnded || awaitingQuality || s.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch ||
-                sourceTerminalFence.suppress(
-                    revision = sourceSwitchState.revision,
-                    replacementPending = sourceSwitchState.isSwitching,
-                    terminal = playerState.hasEnded,
-                ) ||
-                playerExitRequested
-        ) return@LaunchedEffect
-        if (currentPlayable.serverAccessEnded() || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
-        if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||
-            skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers)) {
-            if (isJunkDuration(s.durationMs, currentPlayable) ||
-                !progressTimeline.completedCreditsSkip(s, skipTimeline, waitingForMarkers)) {
-                // Let an explicitly chosen file play out, then return to details without auto-advancing.
-                engine.disarmNextEpisodePrefetch("junk")
-                if (currentPlayable.userForcedSource) retirePlayer() else runtimeMismatch = true
-                return@LaunchedEffect
-            }
-        }
-        // Queue and episode callbacks can retire the owner before disposal can confirm the last tick.
-        progressTimeline.finish(s.positionMs, s.durationMs)
-        // Sleep timer set to "End of episode": this one finished, so STOP here (leave the player) rather
-        // than auto-advancing to the next episode. Mirrors the Apple sleepAtEpisodeEnd branch.
-        if (sleepAtEpisodeEnd) {
-            sleepAtEpisodeEnd = false
-            engine.disarmNextEpisodePrefetch("sleep")
-            retirePlayer()
-            return@LaunchedEffect
-        }
-        if (isLocalSession) {
-            if (downloadedCompletionAttempted) return@LaunchedEffect
-            downloadedCompletionAttempted = true
-            val onLocalEnd = currentOnDownloadedNaturalEnd
-            if (currentPlayable.downloadedPlaybackAdmission == null || onLocalEnd == null ||
-                !isDownloadedNaturalCompletion(currentPlayable, s)) {
-                retirePlayer()
-                return@LaunchedEffect
-            }
-            val admission = DownloadedNaturalEndAdmission {
-                !playerExitRequested && !sourceSwitchState.isSwitching && !sleepAtEpisodeEnd &&
-                    sourceSwitchState.sessionKey == playbackSessionKey && engineHolder.get() === engine &&
-                    originalPlaybackOwner?.isActive == true && !stallError && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
-                    isDownloadedNaturalCompletion(currentPlayable, engine.state.value)
-            }
-            activeDownloadedEnd = admission
-            try {
-                if (admission.isCurrent() && onLocalEnd(currentPlayable, admission)) return@LaunchedEffect
-                currentCoroutineContext().ensureActive()
-                if (admission.isCurrent()) retirePlayer()
-            } finally {
-                admission.retire()
-                if (activeDownloadedEnd === admission) activeDownloadedEnd = null
-            }
-            return@LaunchedEffect
-        }
-        // The queue never inherits the manual-forced-source exemption. Ordinary series Up Next keeps
-        // its existing behavior, while a queued title requires this original non-junk natural end.
-        if (!queueCompletionAttempted && !currentPlayable.isTrailer && !currentPlayable.userForcedSource &&
-            !isJunkEof(s.positionMs, s.durationMs, currentPlayable)
-        ) {
-            queueCompletionAttempted = true
-            if (currentOnQueueNaturalEnd?.invoke() == true) {
-                engine.disarmNextEpisodePrefetch("queue")
-                return@LaunchedEffect
-            }
-        }
-        if (sourceSwitchState.sessionKey != playbackSessionKey ||
-            !sourceSwitchCoordinator.offerEpisodeHandoff(outerPlaybackSessionId)) return@LaunchedEffect
-        BingeHandoffTrace.recorder.armAtEof()
-        currentOnEnded()
-    }
-
-    // Periodic progress writeback while playing, so Continue Watching updates live. The engine's state
-    // position advances ~1s on both engines (mpv's time-pos observer, ExoPlayer's position ticker), so a
-    // throttled read here is accurate; the host debounces the engine dispatch.
-    //
-    // NEVER-POISON GATE: a junk-length file must not attribute progress to the real episode -- a tick
-    // of (pos~=10s, dur~=10s) reads as a NEAR-END ratio and the repo's end-of-session write would mark
-    // the episode WATCHED off it. Gated on the [runtimeMismatch] verdict AND the synchronous
-    // [isJunkDuration] read of the same snapshot, so even the first tick after the duration lands can
-    // never race the verdict state and slip a poisoned ratio through. A genuine mid-play error is NOT
-    // gated (a real 30-minute watch that then dies still deserves its resume point).
-    LaunchedEffect(engine) {
-        while (true) {
-            delay(PROGRESS_REPORT_MS)
-            val s = engine.state.value
-            if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
-                !s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
-                if (currentPlayable.serverAccessEnded()) continue
-                if (s.seekPending) continue
-                progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
-                // PLR-8: drive the host's next-episode preload with the live position/duration. The host
-                // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
-                // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
-                // which for a download play can belong to an earlier streamed title (AND-DL-01).
-                val castOwned = castManager.state.value.let { it.isConnected && it.owner == castOwner }
-                if (!isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
-                    !currentPlayable.serverAccessEnded()) {
-                    val playingVideo = currentPlayable.takeIf {
-                        !s.isBuffering && !s.hasError && !sleepAtEpisodeEnd && !partyFollower() &&
-                            !stillWatchingPrompt && !it.isTrailer && !it.isLive && !isJunkDuration(s.durationMs, it)
+                    ) &&
+                    playbackSessionKey == expectedSession && sourceSwitchState.sessionKey == expectedSession &&
+                    originalPlaybackOwner?.isActive == true && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                    builtEngine === expectedEngine &&
+                    engineHolder.get() === expectedEngine &&
+                    playbackIntent.snapshot().shouldPlay &&
+                    !currentEngineState.isPaused &&
+                    !currentEngineState.isBuffering &&
+                    !currentEngineState.hasEnded &&
+                    currentPositionSec >= activeSegment.start &&
+                    currentPositionSec < activeSegment.end &&
+                    !effectiveError &&
+                    !sourceSwitchState.isSwitching &&
+                    !castOwned &&
+                    !pip.isInPip &&
+                    !controlsLocked &&
+                    !playerExitRequested &&
+                    engineMounted &&
+                    playbackActive
+                if (stillCurrent) {
+                    skipSeekRevision++
+                    expectedEngine.seekTo(decision.targetPositionMs)
+                    progressTimeline.issuedSkip(currentEngineState, expectedEngine.state.value, activeSegment)
+                    val committedCountdown = autoSkipCountdown.detachedCopy()
+                    if (
+                        AutoSkipCountdownPolicy.completeIfCurrent(
+                            state = committedCountdown,
+                            segment = activeSegment,
+                            epoch = decision.epoch,
+                        )
+                    ) {
+                        autoSkipCountdown = committedCountdown
+                        autoSkipDecision = AutoSkipCountdownDecision.Idle
+                        skipPillFocusedCancel = false
                     }
-                    val prepared = currentOnWarmNext(s.positionMs, s.durationMs, playingVideo)
-                    // NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt): in the last 150 s, let the engine open the
-                    // prepared next episode ahead of the advance, once per file. The advance input mirrors the
-                    // end-of-episode branch; the host's value already accounts for the queue and the resolver.
-                    BingePrefetchArmTick.nextToArm(
-                        enabled = BingePrefetchConfig.isEnabled(RemoteConfig::isFeatureOn),
-                        engineSupports = engine.supportsNextEpisodePrefetch,
-                        live = currentPlayable.isLive,
-                        positionMs = s.positionMs,
-                        durationMs = s.durationMs,
-                        autoplayAdvances = BingePrefetchArmTick.autoplayAdvances(
-                            sleepAtEpisodeEnd = sleepAtEpisodeEnd, localSession = isLocalSession,
-                            trailer = currentPlayable.isTrailer, castOwned = castOwned,
-                            runtimeMismatch = runtimeMismatch, knownAudioMismatch = knownAudioMismatch,
-                            qualityMismatch = qualityMismatch, hasError = s.hasError,
-                        ),
-                        advanceInFlight = sourceSwitchState.isSwitching || playerExitRequested,
-                        prepared = prepared,
-                    )?.let(engine::armNextEpisodePrefetch)
                 }
             }
         }
     }
+    BindSkipCountdown()
 
-    // Save-on-exit also runs on engine replacement. Preserve resume without confirming a watch.
-    DisposableEffect(engine) {
-        onDispose { progressTimeline.exit(engine.state.value, currentPlayable) }
-    }
-
-    PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, trackViewer,
-        awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)
-
-    // TV re-reveal path: when the chrome hides, its focusable buttons leave composition and D-pad input
-    // would dead-end. Parking focus on the root box lets the next key press land in [onKeyEvent] below,
-    // which consumes it and re-shows the controls (Back/Escape excepted, so Back still exits the player).
-    val rootFocus = remember { FocusRequester() }
-    fun keyboardOverlayOpen() = controlSheet.value != ControlSheet.NONE || showSkipEditor || partyPanelOpen ||
-        castChooserOpen || castOwned || stillWatchingPrompt || subtitleTimingUi.ear != null
-    val overlayOpen = keyboardOverlayOpen()
-    // Once the TV player is mounted, Back clears its visible chrome before leaving playback.
-    // Child sheets handle their own Back. The earlier exit handler still covers startup.
-    BackHandler(enabled = isTvPlayer && !playerExitRequested) {
-        if (controlsVisible && !controlsLocked && !pip.isInPip && !effectiveError && !keyboardOverlayOpen()) {
-            controlsVisible = false
-        } else {
-            exitPlayer()
-        }
-    }
-    LaunchedEffect(controlsVisible, overlayOpen) {
-        // Phone/tablet has no TV chrome focus parking, so the video receives keys immediately on entry
-        // and again after a sheet closes. While an overlay is open, leave its focus where it belongs.
-        if (!sidebarFocused && !overlayOpen && (!isTvPlayer || !controlsVisible)) runCatching { rootFocus.requestFocus() }
-    }
-    val consumedKeyboardKeys = remember { mutableSetOf<Pair<Int, Int>>() }
+    val trickplayCapture = rememberPlaybackPicture(
+        playbackSessionKey, engine, playerState, trackViewer, sourceSwitchCoordinator,
+        privateSession = currentPlayable.privateSession != null,
+        eligible = evidenceActive() && !runtimeMismatch && !castChooserOpen && !pip.isInPip &&
+            !stillWatchingPrompt && !showSkipEditor && !awaitingQuality &&
+            (currentPlayable.downloadedPlaybackAdmission == null || downloadedFileMounted) &&
+            canObserveLocalBuffering(partyUi?.phase, partyPanelOpen),
+        timeline = skipTimeline, scenes = sceneCare.previewRanges, waiting = waitingForMarkers,
+        create = { TrickplaySession(context, originalPlaybackOwner, trackViewer) },
+        canIssue = {
+            evidenceActive() && afrHolder.get()?.isSettling() != true && !castManager.state.value.isConnected &&
+                currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                sourceSwitchState.playable === currentPlayable && withCurrentSubtitleOwnerState { true }
+        },
+    )
 
     fun requestEpisodeSwitch(episode: Episode, advance: Boolean = false) {
         val resolver = currentOnSwitchEpisode
@@ -3417,6 +3377,330 @@ fun PlayerScreen(
             }
         }
     }
+
+    fun playManualNext(episode: Episode) = requestEpisodeSwitch(episode, advance = true)
+
+    // When playback reaches its natural end, hand the ended signal to the host: the phone shell's Up
+    // Next auto-advance for a series episode with a successor, or a plain return to the detail page
+    // otherwise ([onEnded] defaults to [onBack]). GATED on ended-and-not-errored: a failed source must
+    // surface the error overlay, never fire the next-episode auto-advance (the audit's wrong-auto-
+    // advance defect). The mpv engine now keeps hasEnded/hasError mutually exclusive at the source;
+    // this is the belt-and-suspenders at the dispatch seam, and it also covers the watchdog's verdict.
+    //
+    // Both engines must pass the file-length and playhead checks before any end callback can advance
+    // the episode. A truncated file goes through the existing runtime-mismatch recovery path.
+    var queueCompletionAttempted by remember(playbackSessionKey) { mutableStateOf(false) }
+    var downloadedCompletionAttempted by remember(playbackSessionKey, engine) { mutableStateOf(false) }
+    @Composable
+    @androidx.compose.runtime.NonRestartableComposable
+    fun BindProgressEffects() {
+        BindEpisodeEnd(episodeEnd, playerState, engine, skipTimeline, waitingForMarkers, isTvPlayer,
+            remaining = visiblePrompt?.remainingSeconds,
+            keep = { visibleSkip?.let { cancelAutomaticSkip(it, skipOwner()) } },
+            skip = visibleSkip?.takeIf { it.kind == SkipSegment.Kind.CREDITS && it.promptVisible }?.let { marker ->
+                val owner = skipOwner()
+                val issue: () -> Unit = { manualSkip(marker, owner) }
+                issue
+            }, canInteract = {
+                (!isLocalSession || playerState.hasEnded && currentPlayable.downloadedPlaybackAdmission != null) &&
+                    !awaitingQuality && !effectiveError && !playerExitRequested &&
+                    !sourceSwitchState.isSwitching && sourceSwitchState.sessionKey == playbackSessionKey &&
+                    originalPlaybackOwner?.isActive == true && engineHolder.get() === engine &&
+                    !sleepAtEpisodeEnd && !controlsLocked && !pip.isInPip && !stillWatchingPrompt &&
+                    !castManager.state.value.isConnected && !castChooserOpen && !showSkipEditor &&
+                    controlSheet.value == ControlSheet.NONE && subtitleTimingUi.ear == null && replay?.looping != true &&
+                    canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+                    currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded()
+            }, play = ::playManualNext, sources = currentOnEpisodeSources, pause = ::userTogglePlayback)
+        val offerPostPlay = rememberPostPlay(playbackSessionKey, currentPlayable, browseHost, isTvPlayer, eligible = {
+            val final = engine.state.value
+            final.hasEnded && !final.hasError && final.durationMs > 0 && !final.seekPending &&
+                !isJunkEof(final.positionMs, final.durationMs, currentPlayable) &&
+                sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && !sourceSwitchState.isSwitching &&
+                sourceSwitchState.sessionKey == playbackSessionKey && engineHolder.get() === engine &&
+                originalPlaybackOwner?.isActive == true && !playerExitRequested && !effectiveError &&
+                currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded() &&
+                !controlsLocked && !pip.isInPip && !stillWatchingPrompt && !showSkipEditor &&
+                controlSheet.value == ControlSheet.NONE && subtitleTimingUi.ear == null &&
+                !castManager.state.value.isConnected && !castChooserOpen &&
+                canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+                lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }, exit = ::retirePlayer, engine = engine, coordinator = sourceSwitchCoordinator)
+        LaunchedEffect(
+            playbackSessionKey, playerState.hasEnded, sourceSwitchState.isSwitching, playerExitRequested,
+            downloadedEndRevision, engine.takeIf { isLocalSession }, awaitingQuality, playerState.seekRevision, playerState.seekPending,
+            isLocalSession && (playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch),
+            isLocalSession && sleepAtEpisodeEnd,
+            isLocalSession && isDownloadedNaturalCompletion(currentPlayable, playerState),
+        ) {
+            if (!playerState.hasEnded && episodeEnd?.terminal != null) {
+                sourceSwitchCoordinator.withdrawEpisodeHandoff(outerPlaybackSessionId)
+                episodeEnd.replay()
+            }
+            if (isLocalSession && !playerState.hasEnded) downloadedCompletionAttempted = false
+            val s = latestState
+            if (
+                !playerState.hasEnded || awaitingQuality || s.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch ||
+                    sourceTerminalFence.suppress(
+                        revision = sourceSwitchState.revision,
+                        replacementPending = sourceSwitchState.isSwitching,
+                        terminal = playerState.hasEnded,
+                    ) ||
+                    playerExitRequested
+            ) return@LaunchedEffect
+            if (currentPlayable.serverAccessEnded() || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
+            if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||
+                skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers)) {
+                if (isJunkDuration(s.durationMs, currentPlayable) ||
+                    !progressTimeline.completedCreditsSkip(s, skipTimeline, waitingForMarkers)) {
+                    // Let an explicitly chosen file play out, then return to details without auto-advancing.
+                    engine.disarmNextEpisodePrefetch("junk")
+                    if (currentPlayable.userForcedSource) retirePlayer() else runtimeMismatch = true
+                    return@LaunchedEffect
+                }
+            }
+            if (currentPlayable.privateSession != null) {
+                retirePlayer()
+                return@LaunchedEffect
+            }
+            // Queue and episode callbacks can retire the owner before disposal can confirm the last tick.
+            progressTimeline.finish(s.positionMs, s.durationMs)
+            // An explicit system window is permission for this source alone.
+            if (pip.isInPip) {
+                engine.disarmNextEpisodePrefetch("picture")
+                retirePlayer()
+                return@LaunchedEffect
+            }
+            // Sleep timer set to "End of episode": this one finished, so STOP here (leave the player) rather
+            // than auto-advancing to the next episode. Mirrors the Apple sleepAtEpisodeEnd branch.
+            if (sleepAtEpisodeEnd) {
+                sleepAtEpisodeEnd = false
+                engine.disarmNextEpisodePrefetch("sleep")
+                retirePlayer()
+                return@LaunchedEffect
+            }
+            if (isLocalSession) {
+                if (downloadedCompletionAttempted) return@LaunchedEffect
+                downloadedCompletionAttempted = true
+                val onLocalEnd = currentOnDownloadedNaturalEnd
+                if (currentPlayable.downloadedPlaybackAdmission == null || onLocalEnd == null ||
+                    !isDownloadedNaturalCompletion(currentPlayable, s)) {
+                    retirePlayer()
+                    return@LaunchedEffect
+                }
+                val admission = DownloadedNaturalEndAdmission {
+                    !playerExitRequested && !sourceSwitchState.isSwitching && !sleepAtEpisodeEnd &&
+                        sourceSwitchState.sessionKey == playbackSessionKey && engineHolder.get() === engine &&
+                        originalPlaybackOwner?.isActive == true && !stallError && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
+                        isDownloadedNaturalCompletion(currentPlayable, engine.state.value)
+                }
+                activeDownloadedEnd = admission
+                try {
+                    if (admission.isCurrent() && onLocalEnd(currentPlayable, admission)) return@LaunchedEffect
+                    currentCoroutineContext().ensureActive()
+                    if (admission.isCurrent()) retirePlayer()
+                } finally {
+                    admission.retire()
+                    if (activeDownloadedEnd === admission) activeDownloadedEnd = null
+                }
+                return@LaunchedEffect
+            }
+            // The queue never inherits the manual-forced-source exemption. Ordinary series Up Next keeps
+            // its existing behavior, while a queued title requires this original non-junk natural end.
+            if (!queueCompletionAttempted && !currentPlayable.isTrailer && !currentPlayable.userForcedSource &&
+                !isJunkEof(s.positionMs, s.durationMs, currentPlayable)
+            ) {
+                queueCompletionAttempted = true
+                if (currentOnQueueNaturalEnd?.invoke() == true) {
+                    engine.disarmNextEpisodePrefetch("queue")
+                    return@LaunchedEffect
+                }
+            }
+            if (sourceSwitchState.sessionKey != playbackSessionKey || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
+            if (offerPostPlay(s)) {
+                engine.disarmNextEpisodePrefetch("postPlay")
+                return@LaunchedEffect
+            }
+            if (episodeEnd?.watchingCredits == true) {
+                engine.disarmNextEpisodePrefetch("credits")
+                retirePlayer()
+                return@LaunchedEffect
+            }
+            if (!sourceSwitchCoordinator.offerEpisodeHandoff(outerPlaybackSessionId)) return@LaunchedEffect
+            episodeEnd?.capture(s, engine, sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId)) {
+                !playerExitRequested && !sleepAtEpisodeEnd && engineHolder.get() === engine &&
+                    sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
+                    originalPlaybackOwner?.isActive == true && currentPlayable.providerIsCurrent() &&
+                    !currentPlayable.serverAccessEnded() && progressTimeline.admitsEnd(engine.state.value)
+            }
+            BingeHandoffTrace.recorder.armAtEof()
+            currentOnEnded()
+        }
+
+        // Periodic progress writeback while playing, so Continue Watching updates live. The engine's state
+        // position advances ~1s on both engines (mpv's time-pos observer, ExoPlayer's position ticker), so a
+        // throttled read here is accurate; the host debounces the engine dispatch.
+        //
+        // NEVER-POISON GATE: a junk-length file must not attribute progress to the real episode -- a tick
+        // of (pos~=10s, dur~=10s) reads as a NEAR-END ratio and the repo's end-of-session write would mark
+        // the episode WATCHED off it. Gated on the [runtimeMismatch] verdict AND the synchronous
+        // [isJunkDuration] read of the same snapshot, so even the first tick after the duration lands can
+        // never race the verdict state and slip a poisoned ratio through. A genuine mid-play error is NOT
+        // gated (a real 30-minute watch that then dies still deserves its resume point).
+        LaunchedEffect(engine) {
+            val network = (context.applicationContext as? VortXApplication)?.networkUse?.state
+            if (network != null) launch {
+                network.map { it.saving }.distinctUntilChanged().collect { saving ->
+                    if (saving && !sourceSwitchState.isSwitching && !playerExitRequested && engineHolder.get() === engine) {
+                        engine.disarmNextEpisodePrefetch("save data")
+                    }
+                }
+            }
+            while (true) {
+                delay(PROGRESS_REPORT_MS)
+                val s = engine.state.value
+                if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
+                    !s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
+                    if (currentPlayable.serverAccessEnded()) continue
+                    if (s.seekPending) continue
+                    progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
+                    // PLR-8: drive the host's next-episode preload with the live position/duration. The host
+                    // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
+                    // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
+                    // which for a download play can belong to an earlier streamed title (AND-DL-01).
+                    val castOwned = castManager.state.value.let { it.isConnected && it.owner == castOwner }
+                    if (network?.value?.saving != true && !isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
+                        episodeEnd?.watchingCredits != true && !currentPlayable.serverAccessEnded()) {
+                        val playingVideo = currentPlayable.takeIf {
+                            !s.isBuffering && !s.hasError && !sleepAtEpisodeEnd && !partyFollower() &&
+                                !stillWatchingPrompt && !it.isTrailer && !it.isLive && !isJunkDuration(s.durationMs, it)
+                        }
+                        val prepared = currentOnWarmNext(s.positionMs, s.durationMs, playingVideo)
+                        // NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt): in the last 150 s, let the engine open the
+                        // prepared next episode ahead of the advance, once per file. The advance input mirrors the
+                        // end-of-episode branch; the host's value already accounts for the queue and the resolver.
+                        BingePrefetchArmTick.nextToArm(
+                            enabled = BingePrefetchConfig.isEnabled(RemoteConfig::isFeatureOn),
+                            engineSupports = engine.supportsNextEpisodePrefetch,
+                            live = currentPlayable.isLive,
+                            positionMs = s.positionMs,
+                            durationMs = s.durationMs,
+                            autoplayAdvances = BingePrefetchArmTick.autoplayAdvances(
+                                sleepAtEpisodeEnd = sleepAtEpisodeEnd, localSession = isLocalSession,
+                                trailer = currentPlayable.isTrailer, castOwned = castOwned,
+                                runtimeMismatch = runtimeMismatch, knownAudioMismatch = knownAudioMismatch,
+                                qualityMismatch = qualityMismatch, hasError = s.hasError,
+                            ),
+                            advanceInFlight = sourceSwitchState.isSwitching || playerExitRequested,
+                            prepared = prepared,
+                        )?.let(engine::armNextEpisodePrefetch)
+                    }
+                }
+            }
+        }
+
+        // Save-on-exit also runs on engine replacement. Preserve resume without confirming a watch.
+        DisposableEffect(engine) {
+            onDispose { progressTimeline.exit(engine.state.value, currentPlayable) }
+        }
+
+        if (onMoviePresentation != null && currentPlayable.privateSession == null && playable.privateSession == null) {
+            val source = remember(playbackSessionKey, engine) { Any() }
+            SideEffect {
+                val mounted = !castOwned && !playerExitRequested && !sourceSwitchState.isSwitching &&
+                    !awaitingQuality && !stallError && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
+                    originalPlaybackOwner?.isActive == true && currentPlayable.playbackContext == playable.playbackContext &&
+                    playbackSessionKey.ownsPlaybackReceipt(sourceSwitchState.sessionKey, engineHolder.get() === engine)
+                onMoviePresentation(source, playerState.takeIf { mounted })
+            }
+        }
+        PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, trackViewer,
+            awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)
+    }
+    BindProgressEffects()
+
+    // TV re-reveal path: when the chrome hides, its focusable buttons leave composition and D-pad input
+    // would dead-end. Parking focus on the root box lets the next key press land in [onKeyEvent] below,
+    // which consumes it and re-shows the controls (Back/Escape excepted, so Back still exits the player).
+    val rootFocus = remember { FocusRequester() }
+    fun keyboardOverlayOpen() = controlSheet.value != ControlSheet.NONE || showSkipEditor || partyPanelOpen ||
+        castChooserOpen || castOwned || stillWatchingPrompt || subtitleTimingUi.ear != null
+    val overlayOpen = keyboardOverlayOpen()
+
+    // Keep media-session setup outside the large player composition's generated method.
+    @Composable
+    fun bindSystemMediaSession(): (() -> Boolean)? {
+        val profiles = com.vortx.android.profile.ProfileStore.sharedOrNull()
+        val route = episodeEnd?.vm
+        fun currentNext(): SystemNextOffer<Episode>? {
+            val host = episodeEnd ?: return null
+            val state = engine.state.value
+            val lifecycle = lifecycleOwner.lifecycle.currentState
+            val intent = playbackIntent.snapshot()
+            if (!lifecycle.isAtLeast(Lifecycle.State.CREATED) ||
+                !lifecycle.isAtLeast(Lifecycle.State.STARTED) && pauseWhenBackgrounded() ||
+                intent.blockers.isNotEmpty() || intent.sourceTerminal || !playbackIntent.isBound(engine) ||
+                isLocalSession || currentPlayable.privateSession != null || currentPlayable.isTrailer || currentPlayable.isLive ||
+                currentPlayable.downloadedPlaybackAdmission != null || currentPlayable.mediaRef?.isSeries != true ||
+                sourceSwitchState.currentSource?.externalUrl != null || sourceSwitchState.currentSource == null ||
+                !state.hasPlaybackReceipt() || state.startupEvidence == PlaybackStartupEvidence.AUDIO_ONLY ||
+                state.durationMs <= 0 || isJunkDuration(state.durationMs, currentPlayable) ||
+                // Media3's existing transport proof requires the active seekable item and rejects ad periods.
+                engine is ExoPlayerEngine && !engine.canReplay(state.seekLoad) ||
+                !evidenceActive() || !sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) ||
+                sourceSwitchState.playable !== currentPlayable || currentOnSwitchEpisode == null ||
+                awaitingQuality || showStartupCover || controlsLocked || keyboardOverlayOpen() || sidebarFocused ||
+                sleepAtEpisodeEnd || replay?.looping == true || pip.isInPip || hostActivity?.isInPictureInPictureMode == true ||
+                castManager.state.value.isConnected ||
+                !canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) ||
+                host.watchingCredits || host.holdsCredits ||
+                !currentPlayable.providerIsCurrent() || currentPlayable.serverAccessEnded()
+            ) return null
+            val roster = profiles?.pickerRoster?.value ?: return null
+            if (!profiles.isUnrestrictedAdult(roster) ||
+                trackViewer?.retainedBy(com.vortx.android.sources.TrackViewer.current(subtitleApplication)) != true ||
+                !withCurrentSubtitleOwnerState { true }) return null
+            return host.next()?.let { SystemNextOffer(it, state.seekLoad, state.seekRevision) }
+        }
+        return PlayerMediaSessionEffect(
+            engine = engine,
+            source = playbackSessionKey,
+            playable = currentPlayable,
+            speed = speed,
+            rewindInput = rewindInput,
+            setUserPlaying = ::userSetPlaying,
+            onUserSeek = {
+                invalidateDownloadedEnd()
+                skipSeekRevision++
+                invalidateAutoSkipPending(engine.state.value.positionMs)
+            },
+            readNext = ::currentNext,
+            playNext = ::playManualNext,
+            observeNext = listOfNotNull(
+                lifecycleOwner.lifecycle.currentStateFlow, castManager.state, partySession?.state,
+                route?.meta, route?.selectedEpisodeId, profiles?.pickerRoster, profiles?.activeProfile,
+                subtitleSyncManager?.sessionOwnerPresentation,
+            ),
+        )
+    }
+    val windowMediaNext = bindSystemMediaSession()
+
+    // Once the TV player is mounted, Back clears its visible chrome before leaving playback.
+    // Child sheets handle their own Back. The earlier exit handler still covers startup.
+    BackHandler(enabled = isTvPlayer && !playerExitRequested) {
+        playbackKeys.cancel()
+        if (controlsVisible && !controlsLocked && !pip.isInPip && !effectiveError && !keyboardOverlayOpen()) {
+            controlsVisible = false
+        } else {
+            exitPlayer()
+        }
+    }
+    LaunchedEffect(controlsVisible, overlayOpen) {
+        // Phone/tablet has no TV chrome focus parking, so the video receives keys immediately on entry
+        // and again after a sheet closes. While an overlay is open, leave its focus where it belongs.
+        if (!sidebarFocused && !overlayOpen && (!isTvPlayer || !controlsVisible)) runCatching { rootFocus.requestFocus() }
+    }
+    val consumedKeyboardKeys = remember { mutableSetOf<Pair<Int, Int>>() }
 
     fun userEdgeSeek(forward: Boolean): Long? {
         val state = engine.state.value
@@ -3443,7 +3727,7 @@ fun PlayerScreen(
                 if (duration <= 0L || currentPlayable.isLive) return false
                 showControls()
                 val percentage = (keyCode - AndroidKeyEvent.KEYCODE_0) / 10.0
-                userSeekLocalTo((duration * percentage).roundToLong())
+                rewindInput.manual { userSeekLocalTo((duration * percentage).roundToLong()) }
             }
             PlayerKeyboardShortcut.VOLUME_UP, PlayerKeyboardShortcut.VOLUME_DOWN -> {
                 showControls()
@@ -3480,11 +3764,10 @@ fun PlayerScreen(
                 pip.enter()
             }
             PlayerKeyboardShortcut.SKIP_SEGMENT -> {
-                val segment = activeSkipSegment(skipSegments, engine.state.value.positionMs)
+                val segment = introPrompts.at(skipSegments, engine.state.value.positionMs)
                     ?.takeUnless { autoSkipCountdown.isSuppressed(it) }
                     ?: return false
-                val owner = AutoSkipActionOwner(autoSkipIdentity, playbackSessionKey, engine, autoSkipCountdown.epoch, skipSeekRevision)
-                if (!manualSkip(segment, owner)) return false
+                if (!manualSkip(segment, skipOwner())) return false
             }
             PlayerKeyboardShortcut.PREVIOUS_EPISODE, PlayerKeyboardShortcut.NEXT_EPISODE -> {
                 if (isLocalSession || currentOnSwitchEpisode == null) return false
@@ -3498,16 +3781,13 @@ fun PlayerScreen(
         return true
     }
 
-    fun evidenceActive() = !playerExitRequested && !castOwned && !effectiveError && !sourceSwitchState.isSwitching &&
-        sourceSwitchState.sessionKey == playbackSessionKey && originalPlaybackOwner?.isActive == true &&
-        builtEngine === engine && engineHolder.get() === engine &&
-        !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
-
-    if (!isLocalSession && !currentPlayable.isTrailer && !currentPlayable.isLive && currentPlayable.mountIdentity != null &&
+    if (currentPlayable.privateSession == null && !isLocalSession && !currentPlayable.isTrailer && !currentPlayable.isLive &&
+        currentPlayable.mountIdentity != null &&
         !awaitingQuality && !partyFollower() && playerState.hasPlaybackReceipt() && evidenceActive() &&
         !isJunkDuration(playerState.durationMs, currentPlayable) &&
         admission.canRemember(engine, playerState.audioTracks, trackSelectionPhases.audio)) {
-        LaunchedEffect(playbackSessionKey, engine, castOwner) {
+        LaunchedEffect(playbackSessionKey, engine, castOwner,
+            episodeAudio?.let { playerState.audioTracks }, episodeAudio?.let { playerState.metadata }) {
             withCurrentSubtitleOwnerState {
                 val state = engine.state.value
                 if (!evidenceActive() || admission.pending.value || sourceSwitchState.playable !== currentPlayable ||
@@ -3516,17 +3796,9 @@ fun PlayerScreen(
                     !state.hasPlaybackReceipt() || isJunkDuration(state.durationMs, currentPlayable) ||
                     !admission.canRemember(engine, state.audioTracks, trackSelectionPhases.audio)
                 ) return@withCurrentSubtitleOwnerState false
+                episodeAudio?.observe(state)
                 currentOnSourcePresented(currentPlayable, castOwner)
                 true
-            }
-        }
-    }
-
-    if (liveChannels != null && playerState.hasPlaybackReceipt() && evidenceActive()) {
-        LaunchedEffect(liveChannels.visit, playbackSessionKey, engine) {
-            if (sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
-                currentPlayable.providerIsCurrent() && sourceSwitchState.playable === currentPlayable) {
-                liveChannels.confirmPlayback(currentPlayable, engine.state.value)
             }
         }
     }
@@ -3572,7 +3844,7 @@ fun PlayerScreen(
             }
         }
     })
-    val playingRow = sourceSwitchState.currentSource
+    val playingRow = sourceSwitchState.currentSource?.takeIf { currentPlayable.privateSession == null }
     if (playingRow?.isUsenet == true && playingRow.fileIdx != null && currentPlayable.mountIdentity != null &&
         !awaitingQuality && engine is ExoPlayerEngine && evidenceActive() &&
         playerState.startupEvidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME) {
@@ -3621,7 +3893,7 @@ fun PlayerScreen(
         jellyfinSession(expected)?.takeIf { (engine as? ExoPlayerEngine)?.serverReadKey(expected) != null }
     })
     val jellyfinProgress = remember(serverLease, engine, playbackSessionKey, sourceSwitchState.revision) {
-        serverLease?.let { lease ->
+        serverLease?.takeIf { currentPlayable.privateSession == null }?.let { lease ->
             JellyfinProgressChoice(lease, playback = { jellyfinPlayback(lease) }, captureSource = {
                 val witness = sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId)
                 val duration = jellyfinPlayback(lease)?.durationMs
@@ -3717,7 +3989,7 @@ fun PlayerScreen(
         }
     }
     if (jellyfinVideo != null) {
-        val party = partySession?.state?.collectAsStateWithLifecycle()?.value?.phase
+        val party = partyUi?.phase
         val blocked = pip.isInPip || !evidenceActive() || party == WatchPartyClientSession.UiState.Phase.CONNECTING ||
             party == WatchPartyClientSession.UiState.Phase.CONNECTED
         DisposableEffect(jellyfinVideo, lifecycleOwner, routeChangedAtMs, blocked) {
@@ -3785,15 +4057,21 @@ fun PlayerScreen(
         }
     }
     if (jellyfinText != null) {
-        val phase = partySession?.state?.collectAsStateWithLifecycle()?.value?.phase
+        val phase = partyUi?.phase
         RetireJellyfinText(jellyfinText, lifecycleOwner, pip.isInPip || !evidenceActive() ||
             phase == WatchPartyClientSession.UiState.Phase.CONNECTING || phase == WatchPartyClientSession.UiState.Phase.CONNECTED)
     }
 
     fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS && evidenceActive()
     val soundRoute = routeChangedAtMs
+    val scheduledSound = nightSession.takeIf { engine is ExoPlayerEngine && soundRules.scheduled }
+    if (scheduledSound != null) {
+        NightSoundEffect(engine, scheduledSound, soundRules, playerState, soundRoute) {
+            evidenceActive() && routeChangedAtMs == soundRoute && currentPlayable.privateSession?.alive != false
+        }
+    }
     val savedSoundPreset = rememberSavedSoundPreset(
-        captionSettings.viewer, engine, playbackSessionKey, soundRoute, playerState, soundPanelActive(),
+        captionSettings.viewer.takeUnless { privateSound }, engine, playbackSessionKey, soundRoute, playerState, soundPanelActive(),
     ) { action ->
         engine.refreshAudioPresets()
         withCurrentSubtitleOwnerState {
@@ -3812,7 +4090,7 @@ fun PlayerScreen(
             else -> null
         }
     } else null
-    fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && evidenceActive() &&
+    fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && !pip.isInPip && !controlsLocked && evidenceActive() &&
         (serverFile == null || (serverRead != null && serverMountMatches(serverFile, sourceSwitchState.playable.playbackLease,
             sourceSwitchState.playable.url) && serverInfoKey(serverFile) == serverRead))
 
@@ -3846,13 +4124,14 @@ fun PlayerScreen(
             if (sheet == ControlSheet.INFO && source != null &&
                 serverRead !is com.vortx.android.mediaserver.JellyfinVideoRoute) playbackSourceFacts(source) else null
         }
-        key(engine, playbackSessionKey, sheet, changedAt, selected, audioOutputMode, audioDelaySeconds, serverRead,
-            playerState.startupEvidence, playerState.metadata, playerState.audioTracks, playerState.subtitleTracks) {
+        key(engine, playbackSessionKey, sheet, changedAt, selected, audioOutputMode, audioDelaySeconds, serverRead, claims,
+            playerState.seekLoad, playerState.startupEvidence, playerState.metadata, playerState.audioTracks, playerState.subtitleTracks) {
             var observed by remember { mutableStateOf(SoundPanelFacts()) }
             var rows by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
             LaunchedEffect(lifecycleOwner, diagnosticsView) {
                 lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     fun current() = controlSheet.value == sheet && evidenceActive() && routeChangedAtMs == changedAt &&
+                        (sheet != ControlSheet.INFO || playbackInfoActive() && playerState.matchesPlaybackInfo(engine.state.value)) &&
                         engine.state.value.audioTracks.singleOrNull { it.selected }?.id == selected
                     try {
                         while (isActive && current()) {
@@ -3863,7 +4142,8 @@ fun PlayerScreen(
                             )
                             if (sheet == ControlSheet.INFO && current()) {
                                 val panel = diagnosticsView.display
-                                val details = samplePlaybackInfo(
+                                val stats = readVisiblePlaybackInfo(::current) { engine.readPlaybackInfo() }
+                                val details = if (stats == null) emptyList() else samplePlaybackInfo(
                                     active = { playbackInfoActive() && diagnosticsView.display === panel },
                                     state = playerState, current = { engine.state.value },
                                     claims = claims, sound = observed,
@@ -3872,7 +4152,7 @@ fun PlayerScreen(
                                             displayModeLabel(it.physicalWidth, it.physicalHeight, it.refreshRate)
                                         }
                                     },
-                                    stats = engine::playbackStats,
+                                    stats = { stats },
                                     displayRatio = {
                                         if (android.os.Build.VERSION.SDK_INT >= 34 && panel != null && panel.isValid) {
                                             runCatching { if (panel.isHdrSdrRatioAvailable) panel.hdrSdrRatio else null }.getOrNull()
@@ -3880,6 +4160,7 @@ fun PlayerScreen(
                                     },
                                 )
                                 rows = when {
+                                    details.isEmpty() -> emptyList()
                                     serverFile == null -> selectedFilePlaybackInfo(details, currentPlayable) {
                                         current() && playbackInfoActive() && sourceSwitchState.playable === currentPlayable
                                     }
@@ -3887,7 +4168,6 @@ fun PlayerScreen(
                                     serverRead is com.vortx.android.mediaserver.JellyfinVideoRoute ->
                                         listOf(context.getString(R.string.jf_video_provider) to
                                             context.getString(R.string.jf_video_info)) + details
-                                    details.isEmpty() -> emptyList()
                                     else -> {
                                         val compatibility = engine.serverFileInfo(serverFile, playerState, observed, panel)
                                         if (compatibility.isNotEmpty() && current() && playbackInfoActive() &&
@@ -3915,24 +4195,21 @@ fun PlayerScreen(
         return GamepadContext(currentPlayable.isLive, state.positionMs, state.durationMs, chapters,
             previous = hasEpisode(false), next = hasEpisode(true),
             sources = currentOnSwitchSource != null && sourceOptions.isNotEmpty(),
-            backMs = backStepMs, forwardMs = seekStepMs)
+            backMs = backStepMs, forwardMs = seekStepMs, audio = state.audioTracks.isNotEmpty(),
+            skip = visibleSkip != null && !autoSkipCountdown.isSuppressed(visibleSkip))
     }
-    gamepad.bindPlayback(engine, allowed = {
-        !sidebarFocused && !keyboardOverlayOpen() && !controlsLocked && !effectiveError && !pip.isInPip && !playerExitRequested &&
-            !sourceSwitchState.isSwitching && !engine.state.value.hasEnded && !engine.state.value.hasError &&
-            originalPlaybackOwner?.isActive == true && engineHolder.get() === engine
-    }) { event ->
+    fun performControllerAction(action: ControllerAction, multiplier: Int = 1) {
         fun shortcut() {
-            val shortcut = event.action.keyboardEquivalent() ?: return
+            val shortcut = action.keyboardEquivalent() ?: return
             performKeyboardShortcut(shortcut, AndroidKeyEvent.KEYCODE_UNKNOWN)
         }
-        when (event.action) {
+        when (action) {
             ControllerAction.SOURCES -> if (gamepadContext().sources) {
                 showControls()
                 controlSheet.value = ControlSheet.SOURCES
             }
             ControllerAction.PREVIOUS, ControllerAction.NEXT -> {
-                when (val target = gamepadContext().shoulder(event.action == ControllerAction.NEXT)) {
+                when (val target = gamepadContext().shoulder(action == ControllerAction.NEXT)) {
                     is ControllerShoulderTarget.Chapter -> {
                         showControls()
                         userSeekLocalTo((target.seconds * 1000).roundToLong())
@@ -3944,10 +4221,48 @@ fun PlayerScreen(
             ControllerAction.SEEK_BACK, ControllerAction.SEEK_FORWARD ->
                 if (!currentPlayable.isLive && engine.state.value.durationMs > 0L) {
                     showControls()
-                    val step = if (event.action == ControllerAction.SEEK_FORWARD) seekStepMs else -backStepMs
-                    userSeekLocalBy(step * event.multiplier)
+                    val step = if (action == ControllerAction.SEEK_FORWARD) seekStepMs else -backStepMs
+                    userSeekLocalBy(step * multiplier)
                 }
             else -> shortcut()
+        }
+    }
+    gamepad.bindPlayback(engine, allowed = {
+        (!isTvPlayer || (!showStartupCover && !awaitingQuality && evidenceActive())) &&
+            !sidebarFocused && !keyboardOverlayOpen() && !controlsLocked && !effectiveError && !pip.isInPip && !playerExitRequested &&
+            !sourceSwitchState.isSwitching && !engine.state.value.hasEnded && !engine.state.value.hasError &&
+            originalPlaybackOwner?.isActive == true && engineHolder.get() === engine
+    }) { event -> performControllerAction(event.action, event.multiplier) }
+
+    val controlStore = rememberPlayerControlStore(captionSettings.viewer)
+    BindPlaybackKeys(
+        playbackKeys, hostActivity, engine, playbackSessionKey, sourceSwitchState.revision, controlStore, controllerEnabled,
+        enabled = currentPlayable.privateSession == null,
+        allowed = {
+            !sidebarFocused && !keyboardOverlayOpen() && !controlsLocked && !pip.isInPip && !showStartupCover &&
+                !awaitingQuality && evidenceActive() && sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                sourceSwitchState.playable === currentPlayable && !castManager.state.value.isConnected &&
+                currentPlayable.providerIsCurrent() && !currentPlayable.serverAccessEnded()
+        },
+    ) { action ->
+        when (action) {
+            PlaybackAction.PLAY, PlaybackAction.PAUSE -> {
+                showControls()
+                userSetPlaying(action == PlaybackAction.PLAY)
+            }
+            PlaybackAction.REWIND, PlaybackAction.FAST_FORWARD -> {
+                showControls()
+                userEdgeSeek(action == PlaybackAction.FAST_FORWARD)
+            }
+            else -> {
+                action.controller?.let { performControllerAction(it) }
+                action.keyboard?.let { shortcut ->
+                    if (action !in listOf(PlaybackAction.BACK, PlaybackAction.FORWARD) ||
+                        (!currentPlayable.isLive && engine.state.value.durationMs > 0L)) {
+                        performKeyboardShortcut(shortcut, AndroidKeyEvent.KEYCODE_UNKNOWN)
+                    }
+                }
+            }
         }
     }
 
@@ -3955,709 +4270,32 @@ fun PlayerScreen(
     LaunchedEffect(pictureZoom, castOwned, pip.isInPip, scaleMode) {
         pictureZoom.reset()
     }
-    PlayerSurfaceBox(
-        modifier = modifier,
-        chat = sidebar, toggleFocus = sidebarToggleFocus,
-        returnFocus = partyButtonFocus.takeIf { isTvPlayer && partyEntryOwner != null } ?: rootFocus,
-        onChatFocus = { sidebarFocused = it },
-        videoModifier = Modifier
-            .fillMaxSize()
-            .pointerInput(touchGuard) { guardPictureContacts(touchGuard) { gestureHud = null } }
-            .focusRequester(rootFocus)
-            .onPreviewKeyEvent { event ->
-                val native = event.nativeKeyEvent
-                if (gamepad.key(native)) return@onPreviewKeyEvent true
-                val key = native.deviceId to native.keyCode
-                // Pair a handled down with its up, even if that down opened a sheet or changed focus.
-                if (event.type == KeyEventType.KeyUp) return@onPreviewKeyEvent consumedKeyboardKeys.remove(key)
-                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                // The release may have gone to a separate dialog window. A fresh press owns itself.
-                if (native.repeatCount == 0) consumedKeyboardKeys.remove(key)
-                val consumedDown = key in consumedKeyboardKeys
-                val shortcut = playerKeyboardShortcut(
-                    keyCode = native.keyCode,
-                    fromKeyboard = native.isFromSource(InputDevice.SOURCE_KEYBOARD),
-                    unmodified = native.hasNoModifiers(),
-                    alphabeticKeyboard = native.device?.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC,
-                    isTvPlayer = isTvPlayer,
-                ) ?: return@onPreviewKeyEvent consumedDown
-                if (native.repeatCount > 0 && (!consumedDown || !shortcut.repeats)) return@onPreviewKeyEvent consumedDown
-                if (keyboardOverlayOpen() || controlsLocked || effectiveError || pip.isInPip ||
-                    playerExitRequested || sourceSwitchState.isSwitching || engine.state.value.hasEnded ||
-                    originalPlaybackOwner?.isActive != true || engineHolder.get() !== engine
-                ) return@onPreviewKeyEvent consumedDown
-                val handled = performKeyboardShortcut(shortcut, native.keyCode)
-                if (handled) consumedKeyboardKeys.add(key)
-                handled || consumedDown
-            }
-            .onKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
-                // Let Android translate raw confirm/back presses even when the chrome is hidden or locked.
-                if (event.nativeKeyEvent.isFromSource(InputDevice.SOURCE_GAMEPAD) &&
-                    event.nativeKeyEvent.keyCode in listOf(AndroidKeyEvent.KEYCODE_BUTTON_A, AndroidKeyEvent.KEYCODE_BUTTON_B)
-                ) return@onKeyEvent false
-                // MEDIA transport keys (TV remote play/pause/ffwd/rew, BT keyboards) drive the
-                // engine directly, before every other branch: a deliberate hardware transport press
-                // is never the accidental touch the lock guards, and a blind press while the chrome
-                // is hidden should ACT, not merely reveal. Consuming here also keeps the window
-                // authoritative over the MediaSession for these keys (the session only receives
-                // media keys the foreground window did not handle), so D-pad focus handling below
-                // and in the chrome is untouched by the session by construction.
-                when (event.key) {
-                    Key.MediaPlayPause -> {
-                        showControls()
-                        // While the line picker waits, this key is its Pause control (design S3).
-                        if (subtitleTimingHost.requestLinePause()) userSetPlaying(false) else userTogglePlayback()
-                        return@onKeyEvent true
-                    }
-                    Key.MediaPlay -> {
-                        showControls()
-                        userSetPlaying(true)
-                        return@onKeyEvent true
-                    }
-                    Key.MediaPause -> {
-                        showControls()
-                        userSetPlaying(false)
-                        return@onKeyEvent true
-                    }
-                    Key.MediaFastForward -> {
-                        showControls()
-                        userEdgeSeek(true)
-                        return@onKeyEvent true
-                    }
-                    Key.MediaRewind -> {
-                        showControls()
-                        userEdgeSeek(false)
-                        return@onKeyEvent true
-                    }
-                    else -> Unit
-                }
-                if (controlsLocked) {
-                    // Locked: swallow everything except Back/Escape (leaving the player must always
-                    // work). OK/Enter UNLOCKS, so a D-pad-only device (TV, or a phone with a remote)
-                    // can always get out of the lock without a touchscreen; any other key just
-                    // surfaces the unlock affordance so the press is not a dead end.
-                    if (event.key == Key.Back || event.key == Key.Escape) return@onKeyEvent false
-                    if (event.key == Key.Enter || event.key == Key.NumPadEnter || event.key == Key.DirectionCenter) {
-                        controlsLocked = false
-                        unlockHintVisible = false
-                        showControls()
-                        return@onKeyEvent true
-                    }
-                    revealUnlockHint()
-                    return@onKeyEvent true
-                }
-                val native = event.nativeKeyEvent
-                if (native.isFromSource(InputDevice.SOURCE_KEYBOARD) &&
-                    native.device?.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
-                ) {
-                    // Keep unhandled typing and modifier chords available to the focused UI. Real TV
-                    // direction/select and the existing Back/Escape path still use the remote rules below.
-                    val navigation = when (event.key) {
-                        Key.DirectionLeft, Key.DirectionRight, Key.DirectionUp, Key.DirectionDown,
-                        Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> isTvPlayer
-                        Key.Back, Key.Escape -> true
-                        else -> false
-                    }
-                    if (!native.hasNoModifiers() || !navigation) return@onKeyEvent false
-                }
-                if (!controlsVisible) {
-                    // TV hidden-chrome SKIP PILL reachability: while a resolved skip segment sits under the
-                    // playhead and its pill has not been waved off, Select seeks past it and Back dismisses the
-                    // pill (rather than leaving the player), so the couch reaches the skip without raising the
-                    // whole transport bar. The phone host passes isTvPlayer=false, so this is inert there and
-                    // Back keeps its "leave the player" meaning.
-                    val activeSkip = visibleSkip.takeIf { isTvPlayer }
-                    if (activeSkip != null && !autoSkipCountdown.isSuppressed(activeSkip)) {
-                        val countdownPromptVisible = !activeSkip.serverPrompt &&
-                            (autoSkipDecision as? AutoSkipCountdownDecision.Prompt)
-                                ?.segment == AutoSkipSegmentKey(activeSkip)
-                        val activeSkipOwner = AutoSkipActionOwner(
-                            mediaId = autoSkipIdentity,
-                            sessionKey = playbackSessionKey,
-                            engine = engine,
-                            epoch = autoSkipCountdown.epoch,
-                            seekRevision = skipSeekRevision,
-                        )
-                        when (event.key) {
-                            Key.Back, Key.Escape -> {
-                                cancelAutomaticSkip(activeSkip, activeSkipOwner)
-                                return@onKeyEvent true
-                            }
-                            Key.Enter, Key.NumPadEnter, Key.DirectionCenter -> {
-                                if (countdownPromptVisible && skipPillFocusedCancel) {
-                                    cancelAutomaticSkip(activeSkip, activeSkipOwner)
-                                } else {
-                                    manualSkip(activeSkip, activeSkipOwner)
-                                }
-                                return@onKeyEvent true
-                            }
-                            Key.DirectionLeft, Key.DirectionRight -> if (countdownPromptVisible) {
-                                // With a live countdown, Left/Right chooses the primary action or the
-                                // reachable X; without a countdown (Off), those keys retain seek meaning.
-                                skipPillFocusedCancel = event.key == Key.DirectionRight
-                                return@onKeyEvent true
-                            }
-                            else -> Unit
-                        }
-                    }
-                    // Back must keep meaning "leave the player", never be swallowed into a reveal.
-                    if (event.key == Key.Back || event.key == Key.Escape) return@onKeyEvent false
-                    // HIDDEN-CHROME D-PAD NUDGE: Left/Right does a small seek and shows a floating time pill
-                    // WITHOUT raising the whole transport bar, so a quick correction stays unobtrusive.
-                    // Mirrors Apple's `hiddenSeek`.
-                    if (event.key == Key.DirectionLeft || event.key == Key.DirectionRight) {
-                        val forward = event.key == Key.DirectionRight
-                        seekNudgeTargetMs = userEdgeSeek(forward) ?: return@onKeyEvent false
-                        seekNudgeTick++
-                        return@onKeyEvent true
-                    }
-                    showControls()
-                    true
-                } else {
-                    // Escape clears the visible TV chrome under the same guard as the mounted TV Back
-                    // handler above. On a phone, under a failure, in picture in picture or with an overlay
-                    // open it keeps its leave meaning.
-                    if (event.key == Key.Escape && isTvPlayer && !pip.isInPip && !effectiveError && !keyboardOverlayOpen()) {
-                        controlsVisible = false
-                        return@onKeyEvent true
-                    }
-                    // A key travelling through while the chrome is up (D-pad focus moves between the
-                    // buttons bubble up here unconsumed) counts as interaction: re-arm the hide timer.
-                    controlsInteractionTick++
-                    false
-                }
-            }
-            .focusable(),
-    ) {
-        engine.VideoSurface(modifier = Modifier.fillMaxSize(), emberArgb = emberAccent.toArgb(), scaleMode = scaleMode)
-        if (showStartupCover) PlayerStartupCover(startupArtwork)
-
-        // Tap layer: single tap toggles the chrome; double-tap seeks (right half = +10s, left half =
-        // -10s, the standard mobile-player gesture) and re-shows the chrome so the seek is visible.
-        // Layered OVER the video surface and UNDER the chrome, so the chrome's own controls keep their
-        // taps (they hit-test first) and only bare-video taps land here. Keyed on the engine so a
-        // mid-session ExoPlayer fallback rebinds the gesture to the live engine. A PiP window
-        // receives no app touch input, so both detectors stand down while [pip.isInPip].
-        //
-        // The SECOND pointerInput is the drag-gesture surface (PlayerGestures.kt): left-half
-        // vertical = window brightness, right-half vertical = media volume, horizontal = seek with a
-        // live target HUD, committed on release. The two detectors run in parallel on this one Box;
-        // the drag consuming its position changes is what makes the tap detector give up on drags,
-        // so a brightness swipe never also toggles the chrome. Drags are withheld while locked (the
-        // lock's whole point), in PiP, and under the error overlay (seeking a dead source from a
-        // half-visible gesture would fight the retry ladder).
-        //
-        // PlayerTouchSurface (PlayerGestures.kt) adds press and hold to play faster on a phone or tablet and the
-        // mouse wheel seek, under the same withholding plus a known duration, not live and no menu open.
-        val seekByFromChrome: (Long) -> Unit = { showControls(); userSeekLocalBy(it) }
-        PlayerTouchSurface(
-            engine = engine,
-            userSpeed = speed,
-            seekable = playerState.durationMs > 0L && !currentPlayable.isLive && !overlayOpen && !controlsLocked &&
-                !pip.isInPip && !effectiveError,
-            holdable = !isTvPlayer && !playerState.isPaused,
-            pinchEnabled = !isTvPlayer && !controlsLocked && !overlayOpen && !pip.isInPip && !effectiveError &&
-                !playerExitRequested && !castOwned && !stillWatchingPrompt && !showStartupCover &&
-                !sourceSwitchState.isSwitching,
-            touchGuard = touchGuard,
-            pictureZoom = pictureZoom,
-            partyState = partySession?.state,
-            wheelStepMs = seekStepMs,
-            backStepMs = backStepMs,
-            onWheelSeekBy = seekByFromChrome,
-            emberAccent = emberAccent,
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(engine, controlsLocked, pip.isInPip, stillWatchingPrompt, overlayOpen, effectiveError) {
-                    // The Still Watching modal owns the surface while it is up: no bare-video tap should
-                    // toggle the chrome or seek underneath it.
-                    if (pip.isInPip || stillWatchingPrompt || overlayOpen || effectiveError) return@pointerInput
-                    if (controlsLocked) {
-                        // Locked: taps only reveal the unlock affordance; the double-tap seek is
-                        // deliberately absent so no gesture can move playback.
-                        detectTapGestures(onTap = { revealUnlockHint() })
-                    } else {
-                        detectTapGestures(
-                            onTap = {
-                                if (controlsVisible) controlsVisible = false else showControls()
-                            },
-                            onDoubleTap = { offset ->
-                                val forward = offset.x >= size.width / 2
-                                userEdgeSeek(forward)
-                                showControls()
-                            },
-                        )
-                    }
-                }
-                .pointerInput(engine, controlsLocked, pip.isInPip, effectiveError, stillWatchingPrompt, overlayOpen) {
-                    if (controlsLocked || pip.isInPip || effectiveError || stillWatchingPrompt || overlayOpen) return@pointerInput
-                    detectPlayerDragGestures(
-                        currentPositionMs = { latestState.positionMs },
-                        currentDurationMs = { latestState.durationMs },
-                        currentBrightness = { windowBrightnessFraction(hostActivity) },
-                        // RIGHT-HALF SWIPE now drives the APP (engine) volume, not the system STREAM_MUSIC
-                        // level, so the in-player slider, the mute button and the swipe all move one value
-                        // (Apple `stremiox.playerVolume`). setPlayerVolume persists + un-mutes on a raise.
-                        currentVolumeFraction = { (playerVolume / 100.0).toFloat() },
-                        onBrightness = { setWindowBrightnessFraction(hostActivity, it) },
-                        onVolumeFraction = { setPlayerVolume((it * 100.0)) },
-                        onSeekCommit = { target ->
-                            showControls()
-                            userSeekLocalTo(target)
-                        },
-                        onHud = { gestureHud = it },
-                    )
-                },
-        )
-
-        PlayerChrome(
-            playable = currentPlayable,
-            scrubOwner = remember(playbackSessionKey, engine) { Any() },
-            beginExternalHandoff = handoff@{
-                val source = sourceSwitchState
-                val seekRevision = skipSeekRevision
-                fun ownsReturn(): Boolean = sourceSwitchState === source && source.playable === currentPlayable &&
-                    sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
-                    !partyFollower() && !castManager.state.value.let { it.isConnected && it.owner == castOwner } &&
-                    skipSeekRevision == seekRevision && withCurrentSubtitleOwnerState { true }
-                if (!ownsReturn()) return@handoff null
-                // A temporarily blocked player can look paused while still intending to play.
-                if (playbackIntent.snapshot().userWantsPlay) userSetPlaying(false)
-                val paused = playbackIntent.snapshot()
-                if (!playbackIntent.ownsPause(engine, paused)) return@handoff null
-                return@handoff { ownsReturn() && playbackIntent.ownsPause(engine, paused) }
-            },
-            trackChoices = trackSelectionPhases,
-            inheritedAudio = admission.intent ?: admission.preferred,
-            queueCount = queueCount,
-            onShowQueue = onShowQueue,
-            liveRestartLabel = when {
-                restartPending -> "Checking programme access…"
-                returnLive -> "Return to live"
-                liveShow != null -> "Restart programme · " + liveShow.title
-                else -> null
-            },
-            onLiveRestart = restartLive,
-            liveChannels = if (liveChannels == null || liveChannels.steps.isEmpty() || !evidenceActive() || pip.isInPip || controlsLocked)
-                emptyList() else liveChannels.steps.filter { currentPlayable.isGuideChannel(it.from, liveChannels.visit.owner) },
-            onLiveChannel = { channel ->
-                if (sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
-                    liveChannels != null && sourceSwitchState.playable.isGuideChannel(channel.from, liveChannels.visit.owner) && !pip.isInPip && !controlsLocked &&
-                    lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                    withCurrentSubtitleOwnerState { true }) channel.open(::exitPlayer)
-            },
-            jellyfinProgress = jellyfinProgress,
-            jellyfinText = jellyfinText,
-            jellyfinVideo = jellyfinVideo,
-            controlSheet = controlSheet,
-            // The watchdog's stall verdict and the runtime-mismatch verdict both ride the same
-            // hasError the engines publish, so the chrome has exactly one error surface (the overlay
-            // + "Choose another source" retry path). A mismatch additionally clears hasEnded: the
-            // junk file may genuinely have EOF'd, but presenting "ended" for a wrong file would be
-            // the exact lie this fix removes.
-            state = when {
-                runtimeMismatch || knownAudioMismatch || qualityMismatch -> playerState.copy(hasError = true, hasEnded = false)
-                stallError -> playerState.copy(hasError = true)
-                else -> playerState
-            },
-            torrentStatus = if (!effectiveError && !castOwned && !sourceSwitchState.isSwitching &&
-                !playerExitRequested && playerState.isBuffering && !playerState.hasEnded) {
-                com.vortx.android.ui.components.torrentWaitLine(currentPlayable, readWindowHistory, ::readRevision) {
-                    val live = engine.state.value
-                    originalPlaybackOwner?.isActive == true && engineHolder.get() === engine &&
-                        sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
-                        !playerExitRequested && !castOwned && live.isBuffering && !live.hasError && !live.hasEnded
-                }
-            } else null,
-            seekStepMs = seekStepMs,
-            backStepMs = backStepMs,
-            seekStepSeconds = seekStepSeconds,
-            playerVolume = playerVolume,
-            playerMuted = playerMuted,
-            onSetVolume = { setPlayerVolume(it) },
-            onToggleMute = { togglePlayerMute() },
-            emberAccent = emberAccent,
-            speed = speed,
-            scaleMode = scaleMode,
-            chapters = chapters,
-            skipBands = skipSegments.map { seg ->
-                com.vortx.android.player.extras.SkipBand(seg.start, seg.end, skipBandColor(seg.kind), seg.kind.raw)
-            },
-            subtitleTiming = subtitleTimingUi,
-            onTimingRow = { row ->
-                // A timing row is the viewer's own decision: an automatic community pick still downloading must
-                // not replace the subtitle it times. The file being mounted for it keeps mounting.
-                cancelAutomaticPoolSelection()
-                showControls()
-                subtitlePoolScope.launch {
-                    if (!admitCurrentSubtitleEngine { true }) return@launch
-                    subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
-                    when (row) {
-                        SubtitleTimingRow.R_LINE -> subtitleTimingHost.openLine()
-                        SubtitleTimingRow.R_TAP -> subtitleTimingHost.openEar(
-                            if (isTvPlayer) SubtitleEarTool.Form.REMOTE else SubtitleEarTool.Form.TOUCH,
-                        )
-                        else -> subtitleTimingHost.pick(row)
-                    }
-                }
-            },
-            subtitleTimingTools = SubtitleTimingToolActions(
-                onChooseRatio = { ratio ->
-                    subtitlePoolScope.launch {
-                        if (admitCurrentSubtitleEngine { true }) subtitleTimingHost.chooseRatio(ratio)
-                    }
-                },
-                onLinePause = { if (subtitleTimingHost.requestLinePause()) userSetPlaying(false) },
-                onLinePick = { index ->
-                    subtitlePoolScope.launch {
-                        if (!admitCurrentSubtitleEngine { true }) return@launch
-                        // Playback resumes only after a pause the tool's own control made.
-                        if (subtitleTimingHost.pickLine(index)) userSetPlaying(true)
-                    }
-                },
-                onLineClose = subtitleTimingHost::closeLine,
-                onEarPress = { control ->
-                    // The playhead at the press itself, read before anything else runs.
-                    val atMs = engine.currentPositionMs
-                    subtitlePoolScope.launch { subtitleTimingHost.earPress(control, atMs) }
-                },
-                onEarAnswer = { first -> subtitlePoolScope.launch { subtitleTimingHost.earAnswer(first) } },
-                onEarClose = subtitleTimingHost::closeEar,
-            ),
-            subtitleStyle = subtitleStyle,
-            captionSettings = captionSettings,
-            adjustment = adjustment,
-            pooledSubtitles = pooledSubtitles,
-            poolLoadingId = poolLoadingId,
-            onSelectPooledSubtitle = ::selectPooledSubtitle,
-            onChangeSubtitleStyle = { next ->
-                showControls()
-                if (captionSettings.apply(next) { SubtitleStyle.save(context, next) }) {
-                    admitCaptionAction { engine.applySubtitleStyle(); true }
-                }
-            },
-            audioDelayAvailable = engine.audioDelayAvailable,
-            soundFacts = soundFacts,
-            audioDelaySeconds = audioDelaySeconds,
-            audioOutputModeAvailable = engine.audioOutputModeAvailable,
-            audioOutputMode = audioOutputMode,
-            sessionAudioPreset = playerState.sessionAudioPreset,
-            savedSoundPreset = savedSoundPreset,
-            onSelectSessionAudioPreset = { preset ->
-                showControls()
-                if (soundPanelActive() && !pip.isInPip && routeChangedAtMs == soundRoute &&
-                    engine.state.value.audioTracks == playerState.audioTracks &&
-                    engine.state.value.sessionAudioPreset == playerState.sessionAudioPreset &&
-                    playerState.sessionAudioPreset.canSelect(preset)) {
-                    engine.setSessionAudioPreset(preset)
-                }
-            },
-            onAdjustAudioDelay = adjust@{ delta ->
-                if (!soundPanelActive() || !engine.audioDelayAvailable) return@adjust
-                showControls()
-                audioDelaySeconds = adjustedPlayerDelay(audioDelaySeconds, delta)
-                engine.setAudioDelay(audioDelaySeconds)
-            },
-            onSelectAudioOutputMode = { mode ->
-                showControls()
-                if (soundPanelActive() && engine.audioOutputModeAvailable && engine.trySetAudioOutputMode(mode)) {
-                    playbackIntent.reapplyIfBound(engine, pauseOnly = true)
-                    audioOutputMode = mode
-                    AudioOutputMode.setCurrent(context, mode)
-                }
-            },
-            // Also withheld in PiP: the tiny window gets video only (the system draws the PiP
-            // controls; ours would be unreachable dead pixels under them).
-            controlsVisible = controlsVisible && !controlsLocked && !pip.isInPip,
-            onCaptionTransportHeight = remember(engine) { (engine as? DownloadCaptionRenderer)?.let { it::setCaptionTransportHeight } },
-            // Continuous interactions the chrome owns internally (scrubber drags, sheet opens) re-arm
-            // the auto-hide timer through this seam; the discrete actions below re-arm via [showControls].
-            onInteraction = { showControls() },
-            onBack = ::exitPlayer,
-            onTogglePause = {
-                showControls()
-                userTogglePlayback()
-            },
-            onSeek = { position ->
-                // A release can precede disposal of the old gesture after a switch.
-                withCurrentSubtitleOwner {
-                    if (!playerExitRequested && !sourceSwitchState.isSwitching &&
-                        sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
-                        sourceSwitchState.sessionKey == playbackSessionKey &&
-                        builtEngine === engine && engineHolder.get() === engine
-                    ) {
-                        showControls()
-                        userSeekLocalTo(position)
-                        true
-                    } else false
-                }
-            },
-            onSeekBy = seekByFromChrome,
-            onSelectAudio = ::selectPlaybackAudio,
-            onSelectSubtitle = ::selectPrimarySubtitle,
-            onSetSpeed = ::setPlayerSpeed,
-            onSelectScaleMode = ::setPlayerScaleMode,
-            onErrorRetry = {
-                cancelAddonSubtitlePreparation()
-                currentOnError()
-            },
-            errorDetail = when {
-                playerState.hasError && currentPlayable.serverPlaybackIssue() != null -> currentPlayable.serverPlaybackIssue()?.message
-                qualityMismatch -> BingeQualityAdmission.BELOW_FLOOR_MESSAGE
-                knownAudioMismatch -> "Could not confirm the requested audio. Choose another source."
-                stallError && currentPlayable.isTorrent -> "Torrent playback stalled. Try another source."
-                else -> null
-            },
-            sourceOptions = if (currentOnSwitchSource != null) sourceOptions else emptyList(),
-            qualityOptions = if (currentOnSwitchSource != null) qualityOptions else null,
-            episodeOptions = if (currentOnSwitchEpisode != null) episodeOptions else emptyList(),
-            currentSource = sourceSwitchState.currentSource,
-            sourceSwitching = sourceSwitchState.isSwitching,
-            episodeSwitchPending = sourceSwitchState.pendingEpisodeSwitch != null,
-            sourceSwitchError = sourceSwitchState.errorMessage,
-            failedEpisode = sourceSwitchState.failedEpisode,
-            onRetryEpisode = {
-                sourceSwitchState.failedEpisode?.let { failed ->
-                    if (currentOnSwitchEpisode != null) {
-                        cancelAddonSubtitlePreparation()
-                        sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
-                        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
-                            sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority, retry = true)
-                        }
-                    }
-                }
-            },
-            onSwitchSource = { source ->
-                val resolver = currentOnSwitchSource
-                if (
-                    resolver != null &&
-                    !playerSourceIsCurrent(source, sourceSwitchState.currentSource)
-                ) {
-                    cancelAddonSubtitlePreparation()
-                    watchPartyRoom?.markManual(partyVideoId)
-                    val replacement = requestPlayerSourceSwitch(sourceSwitchState, source, sourceSwitchCoordinator)
-                    if (replacement !== sourceSwitchState) {
-                        sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
-                        sourceSwitchState = replacement
-                    }
-                }
-            },
-            onSwitchEpisode = { requestEpisodeSwitch(it) },
-            // The explicit PiP entry (user action); null on devices/hosts that cannot PiP, which
-            // hides the control entirely. Home-press entry rides auto-enter / onUserLeaveHint.
-            onEnterPip = if (pip.supported) {
-                { pip.enter() }
-            } else {
-                null
-            },
-            // Leave the More sheet and its TV focus trap before opening the device chooser.
-            castButton = {
-                if (castManager.isEnabled) {
-                    CastButton(state = castState, emberAccent = emberAccent,
-                        onClick = {
-                            controlSheet.value = ControlSheet.NONE
-                            showControls()
-                            castChooserOpen = true
-                        })
-                }
-            },
-            partyButton = if (partyEntryOwner == null || partySession == null) null else { modifier ->
-                val entry = if (isTvPlayer && sidebar != null) {
-                    modifier.focusProperties { right = sidebarToggleFocus }
-                } else modifier
-                WatchPartyButton(partySession, entry.focusRequester(partyButtonFocus), compact = sidebar?.expanded == true) {
-                    if (currentPartyOwner() == partyEntryOwner) {
-                        showControls()
-                        partyPanelOwner = partyEntryOwner
-                    }
-                }
-            },
-            onLock = {
-                controlsLocked = true
-                controlsVisible = false
-                // Show the unlock pill once on engage so the viewer learns where unlock lives.
-                revealUnlockHint()
-            },
-            addonSubtitles = StreamSubtitleChoices.menu(sourceSwitchState, streamSubtitles, addonSubtitles),
-            onSelectAddonSubtitle = { sub ->
-                admitCaptionAction {
-                    if (sub !in StreamSubtitleChoices.menu(sourceSwitchState, streamSubtitles, addonSubtitles)) return@admitCaptionAction false
-                    cancelAutomaticPoolSelection()
-                    cancelAddonSubtitlePreparation()
-                    showControls()
-                    trackSelectionPhases = trackSelectionPhases.holdSubtitle()
-                    val request = engine.beginSubtitleSelection() ?: return@admitCaptionAction false
-                    if (sub.streamAttachment != null) {
-                        val selected = sourceSwitchState
-                        subtitleCandidateScope.launch {
-                            val repository = subtitleApplication?.catalogRepository as? com.vortx.android.engine.NativeCatalogRepository
-                                ?: return@launch
-                            val snapshot = repository.addonManagementSnapshot().getOrNull() ?: return@launch
-                            val retainsOwner = repository.streamSubtitleLifetime(snapshot) ?: return@launch
-                            val permit = StreamSubtitleChoices.permit(sub, selected, snapshot, { sourceSwitchState }, retainsOwner) {
-                                originalPlaybackOwner?.isActive == true && !playerExitRequested &&
-                                    com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false &&
-                                    !castManager.state.value.isConnected
-                            } ?: return@launch
-                            if (permit() && admitCurrentSubtitleEngine { engine.isSubtitleSelectionCurrent(request) }) {
-                                mountAddonSubtitle(sub, request, permit)
-                            }
-                        }
-                        return@admitCaptionAction true
-                    }
-                    val installation = AutomaticCaptionChoice.forcedInstallation(sub, subtitleSeriesKey)
-                    val admitted = withCurrentSubtitleOwnerState {
-                        rememberSeriesSubtitle(sub.lang, com.vortx.android.sources.SeriesSubtitleChoice.Kind.ADDON,
-                            AutomaticCaptionChoice.isForced(sub), installation)
-                        true
-                    }
-                    if (!admitted) return@admitCaptionAction false
-                    mountAddonSubtitle(sub, request)
-                    true
-                }
-            },
-            // The viewer's own files (design S6); the add row only when a document picker can answer.
-            ownSubtitleFiles = ownSubtitleFiles,
-            downloadCaptions = if (!downloadedFileMounted || pip.isInPip || !evidenceActive()) null else
-                rememberDownloadCaptions(currentPlayable, engine, playerState.startupEvidence, trackViewer, subtitleTimingHost,
-                    ownSubtitleFiles.singleOrNull { subtitleTimingUi.isActive(it.subtitleKey) && engine.hasUnlistedPrimarySubtitle },
-                    partySession,
-                    admit = { evidenceActive() && !pip.isInPip && admitCaptionAction { true } }) {
-                    cancelAutomaticPoolSelection()
-                    cancelAddonSubtitlePreparation()
-                    trackSelectionPhases = trackSelectionPhases.holdSubtitle()
-                    subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
-                },
-            onSelectOwnSubtitleFile = { file -> selectOwnSubtitleFile(file) },
-            onAddSubtitleFile = if (ownSubtitlePickerAvailable) ({ openOwnSubtitlePicker() }) else null,
-            // Secondary (dual) subtitles: mpv-only; the ids are re-read from the live engine on each
-            // recomposition so the checkmarks reflect the current secondary-sid / sid after a pick.
-            secondarySubtitleAvailable = engine.secondarySubtitleAvailable,
-            primarySubtitleId = engine.primarySubtitleId,
-            secondarySubtitleId = engine.secondarySubtitleId,
-            onSelectSecondarySubtitle = { id ->
-                cancelAutomaticPoolSelection()
-                cancelAddonSubtitlePreparation()
-                showControls()
-                trackSelectionPhases = trackSelectionPhases.holdSubtitle()
-                engine.setSecondarySubtitleTrack(id)
-            },
-            // Sleep timer. End-of-episode is offered only for a series episode (it stops the auto-advance).
-            sleepSelectionMinutes = sleepMinutes,
-            sleepAtEpisodeEnd = sleepAtEpisodeEnd,
-            sleepEndOfEpisodeAvailable = currentPlayable.mediaRef?.isSeries == true,
-            onSetSleepTimer = { minutes, atEnd ->
-                showControls()
-                sleepMinutes = minutes
-                sleepAtEpisodeEnd = atEnd
-            },
-            // In-player engine switch. Hidden for torrents / trailers where the switch is not valid; the
-            // live engine name shows which player is active, and picking a preference rebuilds at position.
-            engineSwitchAvailable = PlayerLaunchPolicy.choices(MpvEngineFactory.isBundled).size > 1 &&
-                !currentPlayable.isTorrent && !currentPlayable.isTrailer,
-            enginePreference = enginePreference,
-            liveEngineLabel = if (engine is ExoPlayerEngine) "Media3" else "VortX Player",
-            onSelectEnginePreference = { pref ->
-                showControls()
-                explainServerPlayer(pref)
-                val effective = PlayerLaunchPolicy.effectivePreference(
-                    requested = pref,
-                    playable = currentPlayable,
-                    mpvAvailable = MpvEngineFactory.isBundled,
-                )
-                if (effective != enginePreference) {
-                    cancelAddonSubtitlePreparation()
-                    engineSwitchResumeMs[0] = latestState.positionMs.coerceAtLeast(0L)
-                    enginePreference = effective
-                }
-            },
-            // Recheck ownership before handing the current sample to either host.
-            playbackInfo = {
-                selectedFilePlaybackInfo(infoRows, currentPlayable) {
-                    playbackInfoActive() && sourceSwitchState.playable === currentPlayable &&
-                        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-                }
-            },
-            serverVideoChoices = serverVideoChoices,
-            serverStereoTrack = {
-                if (serverFile?.editionHandle == null || serverRead == null || controlSheet.value != ControlSheet.AUDIO ||
-                    engine !is ExoPlayerEngine || engine.serverReadKey(serverFile) != serverRead) null
-                else jellyfinPlayback(serverFile)?.takeIf {
-                    it.audioTracks == playerState.audioTracks && it.metadata == playerState.metadata
-                }?.serverStereoAlternative()
-            },
-            // Hardware/software decode (mpv-only). Host-tracked so the checkmark is reactive.
-            hardwareDecodingAvailable = engine.hardwareDecodingAvailable,
-            hardwareDecoding = hardwareDecoding,
-            onSetHardwareDecoding = { hw ->
-                showControls()
-                hardwareDecoding = hw
-                engine.setHardwareDecoding(hw)
-            },
-            // HDR tone-map (mpv-only). The chrome persists the mode; the host re-applies it to the live engine.
-            hdrToneMapAvailable = engine.hdrToneMapAvailable,
-            onApplyHdrToneMap = { engine.applyHdrToneMap() },
-            serverSkipAction = serverReader?.let {
-                val choice = markerChoice
-                val label = when {
-                    choice.checking -> R.string.server_markers_cancel
-                    choice.markers == null -> R.string.server_markers_check
-                    choice.markers.isEmpty() -> R.string.server_markers_retry
-                    else -> R.string.server_markers_hide
-                }
-                ServerSkipAction(label) {
-                    if (markerChoice === choice && serverReaderCurrent()) markerChoice = choice.picked()
-                }
-            },
-            // Skip-time editor: offered only for a submittable title (an IMDb id, not live), on either engine.
-            onSubmitSkipTime = if (
-                !currentPlayable.isTrailer && com.vortx.android.player.extras.SkipEditPolicy.canEdit(
-                    isLiveContent = currentPlayable.isLive,
-                    contentId = currentPlayable.mediaRef?.imdb ?: "",
-                )
-            ) {
-                { if (withCurrentSubtitleOwnerState { true } && !sourceSwitchState.isSwitching) showSkipEditor = true }
-            } else {
-                null
-            },
-            // SERVE: bitmap work and bounded local disk fallback stay on the session's worker context.
-            // Revision also refreshes a stationary scrub when a sheet or local frame arrives.
-            scrubPreview = trickplay::loadPreviewAt,
-            scrubPreviewRevision = trickplayPreviewRevision,
-            // TV-only chrome opt-ins (both default off on the phone host, leaving its chrome unchanged).
-            shareLink = shareLink,
-            isTvPlayer = isTvPlayer,
-            keyboardEpisodeShortcutsAvailable = !isLocalSession && currentOnSwitchEpisode != null,
-            gamepadHints = when {
-                !controllerEnabled -> null
-                controlSheet.value == ControlSheet.GAMEPAD_SHORTCUTS -> gamepadContext().hints(gamepad.family) { id, args ->
-                    context.getString(id, *args)
-                }
-                else -> emptyList()
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+    // Keep overlays in a separate Compose lambda. Combining them with the full
+    // control surface can produce invalid DEX registers on Android 16.
+    val playerOverlays: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {
+        if (!awaitingQuality && playable.privateSession == null && currentPlayable.privateSession == null) {
+            advisories.Banner(currentPlayable, playerState, originalPlaybackOwner,
+                allowed = evidenceActive() && !pip.isInPip && !overlayOpen && !controlsLocked && !showStartupCover &&
+                    canObserveLocalBuffering(partyUi?.phase, partyPanelOpen),
+                tv = isTvPlayer, chrome = controlsVisible, skipOwnsBack = isTvPlayer && !controlsVisible && visibleSkip != null,
+                cancelShortcuts = playbackKeys::cancel,
+                modifier = Modifier.align(Alignment.TopStart))
+        }
 
         // The Skip Intro / Skip Recap / Skip Credits affordance, drawn OVER the chrome (declared last) at
-        // the bottom-right, clear of the transport bar. Shows only while the playhead sits inside a
-        // resolved segment; a tap seeks to the segment end. Engine-agnostic (drives the same local seek
+        // the bottom-right, clear of the transport bar. A tap seeks to the resolved segment end.
+        // Only the intro prompt's appearance can move. Engine-agnostic (drives the same local seek
         // fence the scrubber does), so it works identically on libmpv and ExoPlayer.
         // While locked, the skip affordance is withheld too: it is a tappable seek, exactly the class
         // of accidental input the lock exists to prevent. Withheld in PiP for the same reason the
         // chrome is: nothing in the small window is tappable by the app.
-        if (visibleSkip != null) {
-            val skipActionOwner = AutoSkipActionOwner(
-                mediaId = autoSkipIdentity,
-                sessionKey = playbackSessionKey,
-                engine = engine,
-                epoch = autoSkipCountdown.epoch,
-                seekRevision = skipSeekRevision,
-            )
+        if (visibleSkip != null && episodeEnd?.presentingCredits != true) {
+            val skipActionOwner = skipOwner()
             key(playbackSessionKey, engine, skipSeekRevision, visibleSkip.kind) {
                 SkipButton(
                     segments = skipSegments,
                     positionMs = playerState.positionMs,
+                    introPrompts = introPrompts,
                     emberAccent = emberAccent,
                     decision = autoSkipDecision,
                     countdownState = autoSkipCountdown,
@@ -4666,6 +4304,10 @@ fun PlayerScreen(
                     onCancel = { segment -> cancelAutomaticSkip(segment, skipActionOwner) },
                 )
             }
+        }
+
+        if (seekNudgeTargetMs == null && !showStartupCover && controlSheet.value == ControlSheet.NONE) {
+            SceneCareNotice(sceneCare.notice, Modifier.align(Alignment.TopCenter))
         }
 
         // The live gesture HUD (seek target / brightness / volume), centered over everything the
@@ -4742,7 +4384,7 @@ fun PlayerScreen(
                 restorePartyFocus = isTvPlayer
             }
         }
-        if (castManager.isEnabled) {
+        if (currentPlayable.privateSession == null && castManager.isEnabled) {
             if (castChooserOpen) {
                 CastRouteChooserSheet(
                     manager = castManager, owner = castOwner, playable = currentPlayable, engine = engine,
@@ -4791,7 +4433,8 @@ fun PlayerScreen(
         val skipMedia = currentPlayable.mediaRef
         val skipImdb = skipMedia?.imdb
         if (showSkipEditor && skipMedia != null && skipImdb != null && !pip.isInPip) {
-            key(playbackSessionKey, engine) {
+            val skipPage = controlSheet.page
+            key(playbackSessionKey, engine, skipPage) {
                 com.vortx.android.player.extras.SkipSubmitEditor(
                     isSeries = skipMedia.isSeries,
                     imdbId = skipImdb,
@@ -4804,7 +4447,7 @@ fun PlayerScreen(
                     mountedDurationMs = { engine.state.value.durationMs },
                     emberAccent = emberAccent,
                     current = {
-                        showSkipEditor && !playerExitRequested && !pip.isInPip &&
+                        controlSheet.page === skipPage && !playerExitRequested && !pip.isInPip &&
                             sourceSwitchState.playable == currentPlayable && !currentPlayable.isLive && !currentPlayable.isTrailer &&
                             sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
                             sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
@@ -4813,9 +4456,902 @@ fun PlayerScreen(
                             !stallError && !engine.state.value.hasError &&
                             withCurrentSubtitleOwnerState { true } && originalPlaybackOwner?.isActive == true
                     },
-                    onDismiss = { showSkipEditor = false },
+                    onCancel = { controlSheet.back(skipPage) },
+                    onDismiss = { if (controlSheet.page === skipPage) controlSheet.value = ControlSheet.NONE },
                 )
             }
+        }
+    }
+    PlayerSurfaceBox(
+        modifier = modifier,
+        chat = sidebar, toggleFocus = sidebarToggleFocus,
+        returnFocus = partyButtonFocus.takeIf { isTvPlayer && partyEntryOwner != null } ?: rootFocus,
+        onChatFocus = { sidebarFocused = it },
+        videoModifier = Modifier
+            .fillMaxSize()
+            .pointerInput(touchGuard) { guardPictureContacts(touchGuard) { gestureHud = null } }
+            .focusRequester(rootFocus)
+            .playerSheetBackKeys(controlSheet.page.takeIf { it.sheet != ControlSheet.NONE })
+            .onFocusChanged { if (!it.hasFocus) playbackKeys.cancel() }
+            .onPreviewKeyEvent { event ->
+                val native = event.nativeKeyEvent
+                if ((!keyboardOverlayOpen() && !pip.isInPip && problem?.key(native) == true) || advisories.key(native)) {
+                    playbackKeys.cancel()
+                    return@onPreviewKeyEvent true
+                }
+                gamepad.observeFamily(native)
+                playbackKeys.key(native)?.let { return@onPreviewKeyEvent it }
+                if (gamepad.key(native)) return@onPreviewKeyEvent true
+                val key = native.deviceId to native.keyCode
+                // Pair a handled down with its up, even if that down opened a sheet or changed focus.
+                if (event.type == KeyEventType.KeyUp) return@onPreviewKeyEvent consumedKeyboardKeys.remove(key)
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                // The release may have gone to a separate dialog window. A fresh press owns itself.
+                if (native.repeatCount == 0) consumedKeyboardKeys.remove(key)
+                val consumedDown = key in consumedKeyboardKeys
+                val shortcut = playerKeyboardShortcut(
+                    keyCode = native.keyCode,
+                    fromKeyboard = native.isFromSource(InputDevice.SOURCE_KEYBOARD),
+                    unmodified = native.hasNoModifiers(),
+                    alphabeticKeyboard = native.device?.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC,
+                    isTvPlayer = isTvPlayer,
+                ) ?: return@onPreviewKeyEvent consumedDown
+                if (native.repeatCount > 0 && (!consumedDown || !shortcut.repeats)) return@onPreviewKeyEvent consumedDown
+                if (keyboardOverlayOpen() || controlsLocked || effectiveError || pip.isInPip ||
+                    playerExitRequested || sourceSwitchState.isSwitching || engine.state.value.hasEnded ||
+                    originalPlaybackOwner?.isActive != true || engineHolder.get() !== engine
+                ) return@onPreviewKeyEvent consumedDown
+                val handled = performKeyboardShortcut(shortcut, native.keyCode)
+                if (handled) consumedKeyboardKeys.add(key)
+                handled || consumedDown
+            }
+            .onKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                // The active sheet must receive system Back ahead of the hidden-chrome skip pill.
+                if (event.key == Key.Back && controlSheet.value != ControlSheet.NONE) return@onKeyEvent false
+                // Let Android translate raw confirm/back presses even when the chrome is hidden or locked.
+                if (event.nativeKeyEvent.isFromSource(InputDevice.SOURCE_GAMEPAD) &&
+                    event.nativeKeyEvent.keyCode in listOf(AndroidKeyEvent.KEYCODE_BUTTON_A, AndroidKeyEvent.KEYCODE_BUTTON_B)
+                ) return@onKeyEvent false
+                // MEDIA transport keys (TV remote play/pause/ffwd/rew, BT keyboards) drive the
+                // engine directly, before every other branch: a deliberate hardware transport press
+                // is never the accidental touch the lock guards, and a blind press while the chrome
+                // is hidden should ACT, not merely reveal. Consuming here also keeps the window
+                // authoritative over the MediaSession for these keys (the session only receives
+                // media keys the foreground window did not handle), so D-pad focus handling below
+                // and in the chrome is untouched by the session by construction.
+                when (event.key) {
+                    Key.MediaPlayPause -> {
+                        showControls()
+                        // While the line picker waits, this key is its Pause control (design S3).
+                        if (subtitleTimingHost.requestLinePause()) userSetPlaying(false) else userTogglePlayback()
+                        return@onKeyEvent true
+                    }
+                    Key.MediaPlay -> {
+                        showControls()
+                        userSetPlaying(true)
+                        return@onKeyEvent true
+                    }
+                    Key.MediaPause -> {
+                        showControls()
+                        userSetPlaying(false)
+                        return@onKeyEvent true
+                    }
+                    Key.MediaFastForward -> {
+                        showControls()
+                        userEdgeSeek(true)
+                        return@onKeyEvent true
+                    }
+                    Key.MediaRewind -> {
+                        showControls()
+                        userEdgeSeek(false)
+                        return@onKeyEvent true
+                    }
+                    else -> if (event.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_MEDIA_NEXT &&
+                        event.nativeKeyEvent.repeatCount == 0 && windowMediaNext?.invoke() == true
+                    ) return@onKeyEvent true
+                }
+                if (controlsLocked) {
+                    // Locked: swallow everything except Back/Escape (leaving the player must always
+                    // work). OK/Enter UNLOCKS, so a D-pad-only device (TV, or a phone with a remote)
+                    // can always get out of the lock without a touchscreen; any other key just
+                    // surfaces the unlock affordance so the press is not a dead end.
+                    if (event.key == Key.Back || event.key == Key.Escape) return@onKeyEvent false
+                    if (event.key == Key.Enter || event.key == Key.NumPadEnter || event.key == Key.DirectionCenter) {
+                        controlsLocked = false
+                        unlockHintVisible = false
+                        showControls()
+                        return@onKeyEvent true
+                    }
+                    revealUnlockHint()
+                    return@onKeyEvent true
+                }
+                val native = event.nativeKeyEvent
+                if (native.isFromSource(InputDevice.SOURCE_KEYBOARD) &&
+                    native.device?.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+                ) {
+                    // Keep unhandled typing and modifier chords available to the focused UI. Real TV
+                    // direction/select and the existing Back/Escape path still use the remote rules below.
+                    val navigation = when (event.key) {
+                        Key.DirectionLeft, Key.DirectionRight, Key.DirectionUp, Key.DirectionDown,
+                        Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> isTvPlayer
+                        Key.Back, Key.Escape -> true
+                        else -> false
+                    }
+                    if (!native.hasNoModifiers() || !navigation) return@onKeyEvent false
+                }
+                if (!controlsVisible) {
+                    // TV hidden-chrome SKIP PILL reachability: while a resolved prompt is visible
+                    // and its pill has not been waved off, Select seeks past it and Back dismisses the
+                    // pill (rather than leaving the player), so the couch reaches the skip without raising the
+                    // whole transport bar. The phone host passes isTvPlayer=false, so this is inert there and
+                    // Back keeps its "leave the player" meaning.
+                    val activeSkip = visibleSkip.takeIf { isTvPlayer }
+                    if (activeSkip != null && !autoSkipCountdown.isSuppressed(activeSkip)) {
+                        val countdownPromptVisible = visiblePrompt?.remainingSeconds != null
+                        val activeSkipOwner = skipOwner()
+                        when (event.key) {
+                            Key.Back, Key.Escape -> {
+                                cancelAutomaticSkip(activeSkip, activeSkipOwner)
+                                return@onKeyEvent true
+                            }
+                            Key.Enter, Key.NumPadEnter, Key.DirectionCenter -> {
+                                if (visiblePrompt?.selectsCancel(skipPillFocusedCancel) == true) {
+                                    cancelAutomaticSkip(activeSkip, activeSkipOwner)
+                                } else {
+                                    manualSkip(activeSkip, activeSkipOwner)
+                                }
+                                return@onKeyEvent true
+                            }
+                            Key.DirectionLeft, Key.DirectionRight -> if (countdownPromptVisible) {
+                                // With a live countdown, Left/Right chooses the primary action or the
+                                // reachable X; without a countdown (Off), those keys retain seek meaning.
+                                skipPillFocusedCancel = event.key == Key.DirectionRight || !visiblePrompt.manual
+                                return@onKeyEvent true
+                            }
+                            else -> Unit
+                        }
+                    }
+                    // Back must keep meaning "leave the player", never be swallowed into a reveal.
+                    if (event.key == Key.Back || event.key == Key.Escape) return@onKeyEvent false
+                    // HIDDEN-CHROME D-PAD NUDGE: Left/Right does a small seek and shows a floating time pill
+                    // WITHOUT raising the whole transport bar, so a quick correction stays unobtrusive.
+                    // Mirrors Apple's `hiddenSeek`.
+                    if (event.key == Key.DirectionLeft || event.key == Key.DirectionRight) {
+                        val forward = event.key == Key.DirectionRight
+                        seekNudgeTargetMs = userEdgeSeek(forward) ?: return@onKeyEvent false
+                        seekNudgeTick++
+                        return@onKeyEvent true
+                    }
+                    showControls()
+                    true
+                } else {
+                    // Escape clears the visible TV chrome under the same guard as the mounted TV Back
+                    // handler above. On a phone, under a failure, in picture in picture or with an overlay
+                    // open it keeps its leave meaning.
+                    if (event.key == Key.Escape && isTvPlayer && !pip.isInPip && !effectiveError && !keyboardOverlayOpen()) {
+                        controlsVisible = false
+                        return@onKeyEvent true
+                    }
+                    // A key travelling through while the chrome is up (D-pad focus moves between the
+                    // buttons bubble up here unconsumed) counts as interaction: re-arm the hide timer.
+                    controlsInteractionTick++
+                    false
+                }
+            }
+            .focusable(),
+    ) {
+        val browseAllowed = browseHost != null && !isLocalSession && !currentPlayable.isTrailer &&
+            !currentPlayable.isLive && !controlsLocked && !pip.isInPip && !stillWatchingPrompt &&
+            !showSkipEditor && !castChooserOpen && subtitleTimingUi.ear == null &&
+            canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) && evidenceActive()
+        fun ownsBrowser() = browseAllowed && evidenceActive() && controlSheet.value == ControlSheet.BROWSE &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            !castManager.state.value.let { it.isConnected && it.owner == castOwner } &&
+            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && sourceSwitchState.playable === currentPlayable &&
+            canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+            browseHost?.current() == true
+        val mini = rememberPlayerMini(
+            admitted = browseHost != null && browseAllowed &&
+                (controlSheet.value == ControlSheet.BROWSE || controlSheet.value == ControlSheet.MORE) &&
+                pip.canDock() && browseHost.current(),
+            sheet = controlSheet, engine = engine, paused = playerState.isPaused, route = { routeChangedAtMs },
+            current = { pip.canDock() && ownsBrowser() }, toggle = ::userTogglePlayback,
+            close = ::exitPlayer, showControls = ::showControls,
+        )
+        val dock = mini?.takeIf { controlSheet.value == ControlSheet.BROWSE }
+        if (dock != null) Box(Modifier.fillMaxSize().background(Color.Black))
+        engine.VideoSurface(modifier = miniVideoSurface(dock), emberArgb = emberAccent.toArgb(), scaleMode = scaleMode)
+        if (showStartupCover) PlayerStartupCover(startupArtwork)
+
+        // Tap layer: single tap toggles the chrome; double-tap seeks (right half = +10s, left half =
+        // -10s, the standard mobile-player gesture) and re-shows the chrome so the seek is visible.
+        // Layered OVER the video surface and UNDER the chrome, so the chrome's own controls keep their
+        // taps (they hit-test first) and only bare-video taps land here. Keyed on the engine so a
+        // mid-session ExoPlayer fallback rebinds the gesture to the live engine. A PiP window
+        // receives no app touch input, so both detectors stand down while [pip.isInPip].
+        //
+        // The SECOND pointerInput is the drag-gesture surface (PlayerGestures.kt): left-half
+        // vertical = window brightness, right-half vertical = media volume, horizontal = seek with a
+        // live target HUD, committed on release. The two detectors run in parallel on this one Box;
+        // the drag consuming its position changes is what makes the tap detector give up on drags,
+        // so a brightness swipe never also toggles the chrome. Drags are withheld while locked (the
+        // lock's whole point), in PiP, and under the error overlay (seeking a dead source from a
+        // half-visible gesture would fight the retry ladder).
+        //
+        // PlayerTouchSurface (PlayerGestures.kt) adds press and hold to play faster on a phone or tablet and the
+        // mouse wheel seek, under the same withholding plus a known duration, not live and no menu open.
+        val seekByFromChrome: (Long) -> Unit = { showControls(); userSeekLocalBy(it) }
+        PlayerTouchSurface(
+            engine = engine,
+            userSpeed = speed,
+            seekable = playerState.durationMs > 0L && !currentPlayable.isLive && !overlayOpen && !controlsLocked &&
+                !pip.isInPip && !effectiveError,
+            holdable = !isTvPlayer && !playerState.isPaused,
+            pinchEnabled = !isTvPlayer && !controlsLocked && !overlayOpen && !pip.isInPip && !effectiveError &&
+                !playerExitRequested && !castOwned && !stillWatchingPrompt && !showStartupCover &&
+                !sourceSwitchState.isSwitching,
+            touchGuard = touchGuard,
+            pictureZoom = pictureZoom,
+            partyState = partySession?.state,
+            wheelStepMs = seekStepMs,
+            backStepMs = backStepMs,
+            onWheelSeekBy = seekByFromChrome,
+            emberAccent = emberAccent,
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(engine, controlsLocked, pip.isInPip, stillWatchingPrompt, overlayOpen, effectiveError) {
+                    // The Still Watching modal owns the surface while it is up: no bare-video tap should
+                    // toggle the chrome or seek underneath it.
+                    if (pip.isInPip || stillWatchingPrompt || overlayOpen || effectiveError) return@pointerInput
+                    if (controlsLocked) {
+                        // Locked: taps only reveal the unlock affordance; the double-tap seek is
+                        // deliberately absent so no gesture can move playback.
+                        detectTapGestures(onTap = { revealUnlockHint() })
+                    } else {
+                        detectTapGestures(
+                            onTap = {
+                                if (controlsVisible) controlsVisible = false else showControls()
+                            },
+                            onDoubleTap = { offset ->
+                                val forward = offset.x >= size.width / 2
+                                userEdgeSeek(forward)
+                                showControls()
+                            },
+                        )
+                    }
+                }
+                .pointerInput(engine, controlsLocked, pip.isInPip, effectiveError, stillWatchingPrompt, overlayOpen) {
+                    if (controlsLocked || pip.isInPip || effectiveError || stillWatchingPrompt || overlayOpen) return@pointerInput
+                    detectPlayerDragGestures(
+                        currentPositionMs = { latestState.positionMs },
+                        currentDurationMs = { latestState.durationMs },
+                        currentBrightness = { windowBrightnessFraction(hostActivity) },
+                        // RIGHT-HALF SWIPE now drives the APP (engine) volume, not the system STREAM_MUSIC
+                        // level, so the in-player slider, the mute button and the swipe all move one value
+                        // (Apple `stremiox.playerVolume`). setPlayerVolume persists + un-mutes on a raise.
+                        currentVolumeFraction = { (playerVolume / 100.0).toFloat() },
+                        onBrightness = { setWindowBrightnessFraction(hostActivity, it) },
+                        onVolumeFraction = { setPlayerVolume((it * 100.0)) },
+                        onSeekCommit = { target ->
+                            showControls()
+                            rewindInput.manual { userSeekLocalTo(target) }
+                        },
+                        onHud = {
+                            gestureHud = if (it is PlayerGestureHud.Volume)
+                                PlayerGestureHud.Volume((playerVolume / 100.0).toFloat()) else it
+                        },
+                    )
+                },
+        )
+
+        val localPlayback = !castOwned && !pip.isInPip
+        SideEffect { problem?.localPlayback(localPlayback) }
+        val stationSource = sourceSwitchState.currentSource
+        val stationMatches = remember(liveChannels?.visit, playbackSessionKey, stationSource, sourceOptions) {
+            liveChannels != null && sourceOptions.matchesLiveSource(stationSource, currentPlayable, liveChannels.visit.station.channel)
+        }
+        fun liveActive() = stationMatches && evidenceActive() && !pip.isInPip && !controlsLocked &&
+            !castChooserOpen && !castManager.state.value.isConnected && !stillWatchingPrompt &&
+            canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && sourceSwitchState.playable === currentPlayable &&
+            sourceSwitchState.currentSource === stationSource && currentPlayable.providerIsCurrent() &&
+            withCurrentSubtitleOwnerState { true }
+        val liveHud = rememberLiveHud(liveChannels?.hud, liveEdits, currentPlayable, engine, playerState,
+            trackSelectionPhases.audio, stationMatches && localPlayback && !controlsLocked &&
+                canObserveLocalBuffering(partyUi?.phase, partyPanelOpen) && evidenceActive(),
+            current = ::liveActive, exit = ::exitPlayer,
+            confirmed = { view ->
+                if (liveChannels != null && playerState.hasPlaybackReceipt() && liveActive())
+                    liveChannels.confirmPlayback(currentPlayable, engine.state.value, view)
+            },
+            audio = { id ->
+                if (trackSelectionPhases.audio == DefaultTrackPhase.DEFAULT_APPLIED) {
+                    trackSelectionPhases = trackSelectionPhases.holdAudio().copy(
+                        audioChoice = TrackChoice(id, R.string.track_reason_saved_audio))
+                    engine.selectAudioTrack(id)
+                }
+            },
+            delay = { seconds -> audioDelaySeconds = seconds; engine.setAudioDelay(seconds) },
+            fit = { mode -> pictureZoom.reset(); scaleMode = mode },
+        )
+        PlayerChrome(
+            playable = currentPlayable,
+            problem = problem.takeIf { localPlayback && !partyPanelOpen && !showSkipEditor &&
+                !stillWatchingPrompt && !castChooserOpen && subtitleTimingUi.ear == null },
+            browseHost = browseHost?.takeIf { browseAllowed },
+            miniPlayer = mini,
+            onBrowseEpisode = { episode ->
+                if (ownsBrowser()) {
+                    requestEpisodeSwitch(episode)
+                    // A successful switch replaces this session. Until then keep failure and Retry reachable.
+                    if (sourceSwitchState.pendingEpisodeSwitch?.episode == episode) {
+                        controlSheet.value = ControlSheet.EPISODES
+                    }
+                }
+            },
+            onBrowseTitle = { item ->
+                if (ownsBrowser()) {
+                    exitPlayer()
+                    browseHost?.open?.invoke(item)
+                }
+            },
+            scrubOwner = remember(playbackSessionKey, engine) { Any() },
+            replay = replay,
+            sceneMenu = sceneCare.menu,
+            beginExternalHandoff = handoff@{
+                val source = sourceSwitchState
+                val seekRevision = skipSeekRevision
+                fun ownsReturn(): Boolean = sourceSwitchState === source && source.playable === currentPlayable &&
+                    sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
+                    !partyFollower() && !castManager.state.value.let { it.isConnected && it.owner == castOwner } &&
+                    skipSeekRevision == seekRevision && withCurrentSubtitleOwnerState { true }
+                if (!ownsReturn()) return@handoff null
+                // A temporarily blocked player can look paused while still intending to play.
+                if (playbackIntent.snapshot().userWantsPlay) userSetPlaying(false)
+                val paused = playbackIntent.snapshot()
+                if (!playbackIntent.ownsPause(engine, paused)) return@handoff null
+                return@handoff { ownsReturn() && playbackIntent.ownsPause(engine, paused) }
+            },
+            trackChoices = trackSelectionPhases,
+            inheritedAudio = admission.intent ?: admission.preferred,
+            queueCount = queueCount,
+            onShowQueue = onShowQueue,
+            liveRestartLabel = when {
+                restartPending -> "Checking programme access…"
+                returnLive -> "Return to live"
+                liveShow != null -> "Restart programme · " + liveShow.title
+                else -> null
+            },
+            liveHud = liveHud,
+            onLiveRestart = restartLive,
+            onLiveRecording = rememberLiveRecording(liveChannels, currentPlayable, liveEngine, isTvPlayer,
+                ::userSetPlaying, ::seekLocalTo) {
+                localPlayback && evidenceActive() && !castManager.state.value.isConnected &&
+                    sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && sourceSwitchState.playable === currentPlayable
+            },
+            // Failure offers the same explicit alternatives. Never treat a failed decoder as
+            // playback evidence, or let its action outlive an in-flight source replacement.
+            onLiveBackup = rememberLiveBackupAction(liveChannels?.backups, isTvPlayer, canSwitch = {
+                liveChannels != null && liveChannels.canChooseBackup() && !playerExitRequested && !castOwned &&
+                    !pip.isInPip && !controlsLocked &&
+                    !stillWatchingPrompt && !sourceSwitchState.isSwitching && !partyFollower() &&
+                    sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                    sourceSwitchState.sessionKey == playbackSessionKey && sourceSwitchState.playable === currentPlayable &&
+                    currentPlayable.isGuideChannel(liveChannels.visit.item, liveChannels.visit.owner) &&
+                    builtEngine === engine && engineHolder.get() === engine && withCurrentSubtitleOwnerState { true }
+            }, exit = ::exitPlayer, mount = playbackSessionKey),
+            liveChannels = if (liveChannels == null || liveChannels.steps.isEmpty() || !evidenceActive() || pip.isInPip || controlsLocked)
+                emptyList() else liveChannels.steps.filter { currentPlayable.isGuideChannel(it.from, liveChannels.visit.owner) },
+            onLiveChannel = { channel ->
+                if (sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
+                    liveChannels != null && sourceSwitchState.playable.isGuideChannel(channel.from, liveChannels.visit.owner) && !pip.isInPip && !controlsLocked &&
+                    lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                    withCurrentSubtitleOwnerState { true }) channel.open(::exitPlayer)
+            },
+            jellyfinProgress = jellyfinProgress,
+            jellyfinText = jellyfinText,
+            jellyfinVideo = jellyfinVideo,
+            controlSheet = controlSheet,
+            // The watchdog's stall verdict and the runtime-mismatch verdict both ride the same
+            // hasError the engines publish, so the chrome has exactly one error surface (the overlay
+            // + "Choose another source" retry path). A mismatch additionally clears hasEnded: the
+            // junk file may genuinely have EOF'd, but presenting "ended" for a wrong file would be
+            // the exact lie this fix removes.
+            state = when {
+                runtimeMismatch || knownAudioMismatch || qualityMismatch -> playerState.copy(hasError = true, hasEnded = false)
+                stallError -> playerState.copy(hasError = true)
+                else -> playerState
+            },
+            torrentStatus = if (!effectiveError && !castOwned && !sourceSwitchState.isSwitching &&
+                !playerExitRequested && playerState.isBuffering && !playerState.hasEnded) {
+                com.vortx.android.ui.components.torrentWaitLine(currentPlayable, readWindowHistory, ::readRevision) {
+                    val live = engine.state.value
+                    originalPlaybackOwner?.isActive == true && engineHolder.get() === engine &&
+                        sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
+                        !playerExitRequested && !castOwned && live.isBuffering && !live.hasError && !live.hasEnded
+                }
+            } else null,
+            seekStepMs = seekStepMs,
+            backStepMs = backStepMs,
+            seekStepSeconds = seekStepSeconds,
+            playerVolume = playerVolume,
+            playerMuted = playerMuted || sceneCare.notice == SceneNotice.MUTED && sceneGuard.muting,
+            onSetVolume = { setPlayerVolume(it) },
+            onToggleMute = { togglePlayerMute() },
+            emberAccent = emberAccent,
+            speed = speed,
+            scaleMode = scaleMode,
+            chapters = chapters,
+            creditScenes = skipTimeline.creditScenes.takeIf { currentPlayable.privateSession == null &&
+                !currentPlayable.isTrailer && !currentPlayable.isLive && !castOwned && !sourceSwitchState.isSwitching },
+            skipBands = skipSegments.map { seg ->
+                com.vortx.android.player.extras.SkipBand(seg.start, seg.end, skipBandColor(seg.kind), seg.kind.raw)
+            },
+            subtitleTiming = subtitleTimingUi,
+            onTimingRow = { row ->
+                // A timing row is the viewer's own decision: an automatic community pick still downloading must
+                // not replace the subtitle it times. The file being mounted for it keeps mounting.
+                cancelAutomaticPoolSelection()
+                showControls()
+                subtitlePoolScope.launch {
+                    if (!admitCurrentSubtitleEngine { true }) return@launch
+                    subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+                    when (row) {
+                        SubtitleTimingRow.R_LINE -> subtitleTimingHost.openLine()
+                        SubtitleTimingRow.R_TAP -> subtitleTimingHost.openEar(
+                            if (isTvPlayer) SubtitleEarTool.Form.REMOTE else SubtitleEarTool.Form.TOUCH,
+                        )
+                        else -> subtitleTimingHost.pick(row)
+                    }
+                }
+            },
+            subtitleTimingTools = SubtitleTimingToolActions(
+                onChooseRatio = { ratio ->
+                    subtitlePoolScope.launch {
+                        if (admitCurrentSubtitleEngine { true }) subtitleTimingHost.chooseRatio(ratio)
+                    }
+                },
+                onLinePause = { if (subtitleTimingHost.requestLinePause()) userSetPlaying(false) },
+                onLinePick = { index ->
+                    subtitlePoolScope.launch {
+                        if (!admitCurrentSubtitleEngine { true }) return@launch
+                        // Playback resumes only after a pause the tool's own control made.
+                        if (subtitleTimingHost.pickLine(index)) userSetPlaying(true)
+                    }
+                },
+                onLineClose = subtitleTimingHost::closeLine,
+                onEarPress = { control ->
+                    // The playhead at the press itself, read before anything else runs.
+                    val atMs = engine.currentPositionMs
+                    subtitlePoolScope.launch { subtitleTimingHost.earPress(control, atMs) }
+                },
+                onEarAnswer = { first -> subtitlePoolScope.launch { subtitleTimingHost.earAnswer(first) } },
+                onEarClose = subtitleTimingHost::closeEar,
+            ),
+            subtitleStyle = subtitleStyle,
+            captionSettings = captionSettings,
+            captionVoiceSource = if (dock == null && (currentPlayable.mediaRef != null ||
+                currentPlayable.playbackContext?.type in setOf("movie", "series")))
+                CaptionVoiceSource(engine, subtitleTimingHost) {
+                    !playerMuted && !liveSceneGuard.muting && playbackIntent.isBound(engine) &&
+                        playbackIntent.snapshot().shouldPlay
+                } else null,
+            captionReading = if (currentPlayable.privateSession == null && localPlayback && evidenceActive() &&
+                !showStartupCover && !stillWatchingPrompt && !partyPanelOpen && !showSkipEditor && !castChooserOpen)
+                rememberCaptionReading(engine, playbackSessionKey, playerState.seekLoad, captionSettings.viewer, trackViewer,
+                    authority = playerAuthority, masking = sceneCare.masking) { action ->
+                    evidenceActive() && !pip.isInPip && withCurrentSubtitleOwnerState(action)
+                } else null,
+            adjustment = adjustment,
+            pooledSubtitles = pooledSubtitles,
+            poolLoadingId = poolLoadingId,
+            onSelectPooledSubtitle = ::selectPooledSubtitle,
+            onChangeSubtitleStyle = { next ->
+                showControls()
+                if (currentPlayable.privateSession == null && captionSettings.apply(next) { SubtitleStyle.save(context, next) }) {
+                    admitCaptionAction { engine.applySubtitleStyle(); true }
+                }
+            },
+            audioDelayAvailable = engine.audioDelayAvailable,
+            soundFacts = soundFacts,
+            audioDelaySeconds = audioDelaySeconds,
+            audioOutputModeAvailable = engine.audioOutputModeAvailable,
+            audioOutputMode = audioOutputMode,
+            sessionAudioPreset = playerState.sessionAudioPreset,
+            savedSoundPreset = savedSoundPreset,
+            soundRules = soundRules,
+            nightSession = scheduledSound,
+            onResumeNightSchedule = {
+                showControls()
+                if (soundPanelActive() && !pip.isInPip && routeChangedAtMs == soundRoute &&
+                    engine.state.value.audioTracks == playerState.audioTracks) scheduledSound?.followSchedule()
+            },
+            onSelectSessionAudioPreset = { preset ->
+                showControls()
+                if (soundPanelActive() && !pip.isInPip && routeChangedAtMs == soundRoute &&
+                    engine.state.value.audioTracks == playerState.audioTracks &&
+                    engine.state.value.sessionAudioPreset == playerState.sessionAudioPreset &&
+                    playerState.sessionAudioPreset.canSelect(preset)) {
+                    if (engine.setSessionAudioPreset(preset) && scheduledSound != null) nightSession.choose(preset)
+                }
+            },
+            onAdjustAudioDelay = adjust@{ delta ->
+                if (!soundPanelActive() || !engine.audioDelayAvailable) return@adjust
+                showControls()
+                audioDelaySeconds = adjustedPlayerDelay(audioDelaySeconds, delta)
+                engine.setAudioDelay(audioDelaySeconds)
+                liveEdits?.delay(audioDelaySeconds)
+            },
+            onSelectAudioOutputMode = { mode ->
+                showControls()
+                if (soundPanelActive() && engine.audioOutputModeAvailable && engine.trySetAudioOutputMode(mode)) {
+                    playbackIntent.reapplyIfBound(engine, pauseOnly = true)
+                    audioOutputMode = mode
+                    if (!privateSound) AudioOutputMode.setCurrent(context, mode)
+                }
+            },
+            // Also withheld in PiP: the tiny window gets video only (the system draws the PiP
+            // controls; ours would be unreachable dead pixels under them).
+            controlsVisible = controlsVisible && !controlsLocked && !pip.isInPip,
+            onCaptionTransportHeight = remember(engine) { (engine as? DownloadCaptionRenderer)?.let { it::setCaptionTransportHeight } },
+            // Continuous interactions the chrome owns internally (scrubber drags, sheet opens) re-arm
+            // the auto-hide timer through this seam; the discrete actions below re-arm via [showControls].
+            onInteraction = { showControls() },
+            onBack = ::exitPlayer,
+            onTogglePause = {
+                showControls()
+                userTogglePlayback()
+            },
+            onSeek = { position ->
+                // A release can precede disposal of the old gesture after a switch.
+                withCurrentSubtitleOwner {
+                    if (!playerExitRequested && !sourceSwitchState.isSwitching &&
+                        sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                        sourceSwitchState.sessionKey == playbackSessionKey &&
+                        builtEngine === engine && engineHolder.get() === engine
+                    ) {
+                        showControls()
+                        userSeekLocalTo(position)
+                        true
+                    } else false
+                }
+            },
+            onSeekBy = seekByFromChrome,
+            onSelectAudio = ::selectPlaybackAudio,
+            onSelectSubtitle = ::selectPrimarySubtitle,
+            onSetSpeed = ::setPlayerSpeed,
+            onSelectScaleMode = ::setPlayerScaleMode,
+            onErrorRetry = {
+                cancelAddonSubtitlePreparation()
+                currentOnError()
+            },
+            errorDetail = when {
+                playerState.hasError && currentPlayable.serverPlaybackIssue() != null -> currentPlayable.serverPlaybackIssue()?.message
+                qualityMismatch -> BingeQualityAdmission.BELOW_FLOOR_MESSAGE
+                knownAudioMismatch -> "Could not confirm the requested audio. Choose another source."
+                stallError && currentPlayable.isTorrent -> "Torrent playback stalled. Try another source."
+                else -> null
+            },
+            sourceOptions = if (currentOnSwitchSource != null) sourceOptions else PlayerSourceMenu.Empty,
+            qualityOptions = if (currentOnSwitchSource != null) qualityOptions else null,
+            episodeOptions = if (currentOnSwitchEpisode != null) episodeOptions else emptyList(),
+            currentSource = sourceSwitchState.currentSource,
+            sourceSwitching = sourceSwitchState.isSwitching,
+            episodeSwitchPending = sourceSwitchState.pendingEpisodeSwitch != null,
+            sourceSwitchError = sourceSwitchState.errorMessage,
+            failedEpisode = sourceSwitchState.failedEpisode,
+            onRetryEpisode = {
+                sourceSwitchState.failedEpisode?.let { failed ->
+                    if (currentOnSwitchEpisode != null) {
+                        cancelAddonSubtitlePreparation()
+                        sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
+                        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
+                            sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority, retry = true)
+                        }
+                    }
+                }
+            },
+            onSwitchSource = { source ->
+                val resolver = currentOnSwitchSource
+                if (
+                    resolver != null &&
+                    !playerSourceIsCurrent(source, sourceSwitchState.currentSource)
+                ) {
+                    cancelAddonSubtitlePreparation()
+                    watchPartyRoom?.markManual(partyVideoId)
+                    val replacement = requestPlayerSourceSwitch(sourceSwitchState, source, sourceSwitchCoordinator)
+                    if (replacement !== sourceSwitchState) {
+                        sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
+                        sourceSwitchState = replacement
+                    }
+                }
+            },
+            onSwitchEpisode = { requestEpisodeSwitch(it) },
+            // The explicit PiP entry (user action); null on devices/hosts that cannot PiP, which
+            // hides the control entirely.
+            onEnterPip = if (pip.supported) {
+                { pip.enter() }
+            } else {
+                null
+            },
+            // Leave the More sheet and its TV focus trap before opening the device chooser.
+            castButton = {
+                if (currentPlayable.privateSession == null && castManager.isEnabled) {
+                    CastButton(state = castState, emberAccent = emberAccent,
+                        onClick = {
+                            controlSheet.value = ControlSheet.NONE
+                            showControls()
+                            castChooserOpen = true
+                        })
+                }
+            },
+            partyButton = if (partyEntryOwner == null || partySession == null) null else { modifier ->
+                val entry = if (isTvPlayer && sidebar != null) {
+                    modifier.focusProperties { right = sidebarToggleFocus }
+                } else modifier
+                WatchPartyButton(partySession, entry.focusRequester(partyButtonFocus), compact = sidebar?.expanded == true) {
+                    if (currentPartyOwner() == partyEntryOwner) {
+                        showControls()
+                        partyPanelOwner = partyEntryOwner
+                    }
+                }
+            },
+            onLock = {
+                controlsLocked = true
+                controlsVisible = false
+                // Show the unlock pill once on engage so the viewer learns where unlock lives.
+                revealUnlockHint()
+            },
+            addonSubtitles = StreamSubtitleChoices.menu(sourceSwitchState, streamSubtitles, addonSubtitles),
+            onSelectAddonSubtitle = { sub ->
+                admitCaptionAction {
+                    if (sub !in StreamSubtitleChoices.menu(sourceSwitchState, streamSubtitles, addonSubtitles)) return@admitCaptionAction false
+                    cancelAutomaticPoolSelection()
+                    cancelAddonSubtitlePreparation()
+                    showControls()
+                    trackSelectionPhases = trackSelectionPhases.holdSubtitle()
+                    val request = engine.beginSubtitleSelection() ?: return@admitCaptionAction false
+                    if (sub.streamAttachment != null) {
+                        val selected = sourceSwitchState
+                        subtitleCandidateScope.launch {
+                            val repository = subtitleApplication?.catalogRepository as? com.vortx.android.engine.NativeCatalogRepository
+                                ?: return@launch
+                            val snapshot = repository.addonManagementSnapshot().getOrNull() ?: return@launch
+                            val retainsOwner = repository.streamSubtitleLifetime(snapshot) ?: return@launch
+                            val permit = StreamSubtitleChoices.permit(sub, selected, snapshot, { sourceSwitchState }, retainsOwner) {
+                                originalPlaybackOwner?.isActive == true && !playerExitRequested &&
+                                    com.vortx.android.profile.ProfileStore.sharedOrNull()?.active?.isKids == false &&
+                                    !castManager.state.value.isConnected
+                            } ?: return@launch
+                            if (permit() && admitCurrentSubtitleEngine { engine.isSubtitleSelectionCurrent(request) }) {
+                                mountAddonSubtitle(sub, request, permit)
+                            }
+                        }
+                        return@admitCaptionAction true
+                    }
+                    val installation = AutomaticCaptionChoice.forcedInstallation(sub, subtitleSeriesKey)
+                    val admitted = withCurrentSubtitleOwnerState {
+                        rememberSeriesSubtitle(sub.lang, com.vortx.android.sources.SeriesSubtitleChoice.Kind.ADDON,
+                            AutomaticCaptionChoice.isForced(sub), installation)
+                        true
+                    }
+                    if (!admitted) return@admitCaptionAction false
+                    mountAddonSubtitle(sub, request)
+                    true
+                }
+            },
+            // The viewer's own files (design S6); the add row only when a document picker can answer.
+            ownSubtitleFiles = ownSubtitleFiles,
+            offlineSave = rememberPlayerOfflineSave(switchHost, sourceSwitchCoordinator, engine, playerState,
+                episodeOptions, trackViewer, playerAuthority, controlSheet,
+                localPlayback && !awaitingQuality && !castState.isConnected && evidenceActive() &&
+                    canObserveLocalBuffering(partyUi?.phase, partyPanelOpen)) {
+                evidenceActive() && !pip.isInPip && !castManager.state.value.isConnected && withCurrentSubtitleOwnerState { true }
+            },
+            downloadCaptions = if (!downloadedFileMounted || pip.isInPip || !evidenceActive()) null else
+                rememberDownloadCaptions(currentPlayable, engine, playerState.startupEvidence, trackViewer, subtitleTimingHost,
+                    ownSubtitleFiles.singleOrNull { subtitleTimingUi.isActive(it.subtitleKey) && engine.hasUnlistedPrimarySubtitle },
+                    partySession,
+                    admit = { evidenceActive() && !pip.isInPip && admitCaptionAction { true } }) {
+                    cancelAutomaticPoolSelection()
+                    cancelAddonSubtitlePreparation()
+                    trackSelectionPhases = trackSelectionPhases.holdSubtitle()
+                    subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+                },
+            onSelectOwnSubtitleFile = { file -> selectOwnSubtitleFile(file) },
+            onAddSubtitleFile = openOwnSubtitle,
+            seasonCaptions = rememberSeasonCaptions(
+                playbackSessionKey, currentPlayable, episodeOptions, engine, trackViewer, isTvPlayer, emberAccent,
+                authority = playerAuthority,
+                admit = { !pip.isInPip && evidenceActive() &&
+                    (currentPlayable.downloadedPlaybackAdmission == null || downloadedFileMounted) && admitCaptionAction { true } },
+                host = subtitleTimingHost,
+                mount = { file, permitsUse -> selectOwnSubtitleFile(file, permitsUse) },
+                retire = { key ->
+                    admitCaptionAction {
+                        retireSeasonCaption(key, engine, subtitleTimingHost, subtitleTimingFiles, subtitleTimingKeptLines)
+                        true
+                    }
+                },
+            ),
+            // Secondary (dual) subtitles: mpv-only; the ids are re-read from the live engine on each
+            // recomposition so the checkmarks reflect the current secondary-sid / sid after a pick.
+            secondarySubtitleAvailable = engine.secondarySubtitleAvailable,
+            primarySubtitleId = engine.primarySubtitleId,
+            secondarySubtitleId = engine.secondarySubtitleId,
+            onSelectSecondarySubtitle = secondary@{ id ->
+                if (!engine.secondarySubtitleAvailable || id != null && (id == engine.primarySubtitleId ||
+                        isSeasonCaptionKey(engine.mountedSubtitleKey(id)) ||
+                        engine.state.value.subtitleTracks != playerState.subtitleTracks)) return@secondary
+                cancelAutomaticPoolSelection()
+                cancelAddonSubtitlePreparation()
+                showControls()
+                trackSelectionPhases = trackSelectionPhases.holdSubtitle()
+                engine.setSecondarySubtitleTrack(id)
+            },
+            // Sleep timer. End-of-episode is offered only for a series episode (it stops the auto-advance).
+            sleepSelectionMinutes = sleepMinutes,
+            sleepAtEpisodeEnd = sleepAtEpisodeEnd,
+            sleepEndOfEpisodeAvailable = currentPlayable.mediaRef?.isSeries == true,
+            onSetSleepTimer = { minutes, atEnd ->
+                showControls()
+                sleepMinutes = minutes
+                sleepAtEpisodeEnd = atEnd
+            },
+            // In-player engine switch. Hidden for torrents / trailers where the switch is not valid; the
+            // live engine name shows which player is active, and picking a preference rebuilds at position.
+            engineSwitchAvailable = PlayerLaunchPolicy.choices(MpvEngineFactory.isBundled).size > 1 &&
+                !currentPlayable.isTorrent && !currentPlayable.isTrailer,
+            enginePreference = enginePreference,
+            liveEngineLabel = if (engine is ExoPlayerEngine) "Media3" else "VortX Player",
+            onSelectEnginePreference = { pref ->
+                showControls()
+                explainServerPlayer(pref)
+                val effective = PlayerLaunchPolicy.effectivePreference(
+                    requested = pref,
+                    playable = currentPlayable,
+                    mpvAvailable = MpvEngineFactory.isBundled,
+                )
+                if (effective != enginePreference) {
+                    cancelAddonSubtitlePreparation()
+                    engineSwitchResumeMs[0] = latestState.positionMs.coerceAtLeast(0L)
+                    enginePreference = effective
+                }
+            },
+            // Recheck ownership before handing the current sample to either host.
+            playbackInfo = {
+                selectedFilePlaybackInfo(infoRows, currentPlayable) {
+                    playbackInfoActive() && sourceSwitchState.playable === currentPlayable &&
+                        playerState.matchesPlaybackInfo(engine.state.value) &&
+                        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                }
+            },
+            playbackMeters = {
+                val revision = readRevision()
+                val display = diagnosticsView.display
+                val mode = display?.takeIf { it.isValid }?.mode?.modeId
+                key(engine, playbackSessionKey, serverRead, playerState.seekLoad, revision, soundRoute,
+                    display, mode, speed, hardwareDecoding, audioOutputMode, playerState.metadata,
+                    playerState.audioTracks, playerState.subtitleTracks) {
+                    PlaybackMeterPanel(engine as? PlaybackMeterSource, isTvPlayer) {
+                        revision != null && revision == readRevision() && soundRoute == routeChangedAtMs &&
+                            playbackInfoActive() && sourceSwitchState.playable === currentPlayable &&
+                            currentPlayable.providerIsCurrent() && playerState.matchesPlaybackInfo(engine.state.value) &&
+                            display === diagnosticsView.display && mode == display?.takeIf { it.isValid }?.mode?.modeId
+                    }
+                }
+            },
+            serverVideoChoices = serverVideoChoices,
+            serverStereoTrack = {
+                if (serverFile?.editionHandle == null || serverRead == null || controlSheet.value != ControlSheet.AUDIO ||
+                    engine !is ExoPlayerEngine || engine.serverReadKey(serverFile) != serverRead) null
+                else jellyfinPlayback(serverFile)?.takeIf {
+                    it.audioTracks == playerState.audioTracks && it.metadata == playerState.metadata
+                }?.serverStereoAlternative()
+            },
+            // Hardware/software decode (mpv-only). Host-tracked so the checkmark is reactive.
+            hardwareDecodingAvailable = engine.hardwareDecodingAvailable,
+            hardwareDecoding = hardwareDecoding,
+            onSetHardwareDecoding = { hw ->
+                showControls()
+                hardwareDecoding = hw
+                engine.setHardwareDecoding(hw)
+            },
+            // HDR tone-map (mpv-only). The chrome persists the mode; the host re-applies it to the live engine.
+            hdrToneMapAvailable = engine.hdrToneMapAvailable,
+            onApplyHdrToneMap = { engine.applyHdrToneMap() },
+            titleSkipMenu = titleSkipMenu(),
+            serverSkipAction = serverReader?.let {
+                val choice = markerChoice
+                val label = when {
+                    choice.checking -> R.string.server_markers_cancel
+                    choice.markers == null -> R.string.server_markers_check
+                    choice.markers.isEmpty() -> R.string.server_markers_retry
+                    else -> R.string.server_markers_hide
+                }
+                ServerSkipAction(label) {
+                    if (markerChoice === choice && serverReaderCurrent()) markerChoice = choice.picked()
+                }
+            },
+            // Skip-time editor: offered only for a submittable title (an IMDb id, not live), on either engine.
+            onSubmitSkipTime = if (
+                !currentPlayable.isTrailer && com.vortx.android.player.extras.SkipEditPolicy.canEdit(
+                    isLiveContent = currentPlayable.isLive,
+                    contentId = currentPlayable.mediaRef?.imdb ?: "",
+                )
+            ) {
+                {
+                    val page = controlSheet.page
+                    if (page.sheet == ControlSheet.PLAYER_SETTINGS && withCurrentSubtitleOwnerState { true } &&
+                        !sourceSwitchState.isSwitching) controlSheet.openChild(page, ControlSheet.SKIP_EDITOR)
+                }
+            } else {
+                null
+            },
+            // Decode only a frame captured in this load, off the UI thread.
+            playbackPicture = trickplayCapture,
+            // TV-only chrome opt-ins (both default off on the phone host, leaving its chrome unchanged).
+            shareLink = shareLink,
+            isTvPlayer = isTvPlayer,
+            controlStore = controlStore,
+            shortcutContext = if (controlSheet.value == ControlSheet.KEYBOARD_SHORTCUTS) gamepadContext() else null,
+            keyboardEpisodeShortcutsAvailable = !isLocalSession && currentOnSwitchEpisode != null,
+            gamepadHints = when {
+                !controllerEnabled -> null
+                controlSheet.value == ControlSheet.GAMEPAD_SHORTCUTS -> gamepadContext().hints(
+                    gamepad.family, if (currentPlayable.privateSession == null) controlStore.keys.value else PlaybackKeys.Default,
+                ) { id, args ->
+                    context.getString(id, *args)
+                }
+                else -> emptyList()
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+        playerOverlays()
+    }
+}
+
+@Composable
+private fun ConnectingPlayer(
+    modifier: Modifier, gamepad: PlayerGamepadInput, controllerEnabled: Boolean,
+    startupWindow: StartupCoverWindow, subtitleProfileRevision: Long, playerExitRequested: Boolean,
+    hostActivity: Activity?, currentPlayable: Playable, emberAccent: Color, recorder: PlaybackProblemUi?,
+) {
+    val problem = recorder?.takeIf { it.mode.showsShortcut(controlsVisible = true) }
+    val connectingFocus = remember { FocusRequester() }
+    val problemFocus = remember { FocusRequester() }
+    LaunchedEffect(gamepad, problem) {
+        val focus = if (problem?.tv == true) problemFocus else connectingFocus
+        if (controllerEnabled || problem != null) {
+            try { focus.requestFocus() } catch (_: IllegalStateException) { /* Engine already published. */ }
+        }
+    }
+    val showStartup = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,
+        PlaybackStartupEvidence.AWAITING, allowed = !playerExitRequested && hostActivity?.isInPictureInPictureMode != true)
+    val startupArtwork = playerStartupPlaceholder(currentPlayable)
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { problem?.key(it.nativeKeyEvent) == true || gamepad.key(it.nativeKeyEvent) }
+            .then(if (controllerEnabled || problem != null) Modifier.focusRequester(connectingFocus).focusable() else Modifier)
+            .background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (showStartup) PlayerStartupCover(startupArtwork)
+        PlaybackProblemControls(problem, Modifier.align(Alignment.TopEnd).padding(16.dp), problemFocus)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            CircularProgressIndicator(color = emberAccent, modifier = Modifier.size(44.dp))
+            Text(
+                text = "Connecting...",
+                color = Color.White.copy(alpha = 0.85f),
+                fontWeight = FontWeight.Medium,
+                fontSize = 13.sp,
+            )
         }
     }
 }
@@ -4939,13 +5475,46 @@ private data class AutoSkipActionOwner(
     val engine: PlayerEngine,
     val epoch: Long,
     val seekRevision: Long,
-)
+    val sample: PlayerState,
+) {
+    fun stillMounted(current: PlayerState): Boolean =
+        !sample.seekPending && !current.seekPending && current.seekLoad == sample.seekLoad &&
+            current.seekRevision == sample.seekRevision && current.durationMs == sample.durationMs
+}
+
+@Composable
+private fun rememberSkipTimeline(
+    session: PlayerPlaybackSessionKey, title: List<SegmentCandidate>, server: List<SegmentCandidate>?,
+    durationMs: Long, chapters: List<PlayerChapter>, ignoreChapters: Boolean,
+    choices: TitleSkipChoices, waiting: Boolean,
+): TitleSkipPlan = remember(session, title, server, durationMs, chapters, ignoreChapters, choices, waiting) {
+    val markers = if (ignoreChapters) emptyList() else chapters.map { MpvChapter(it.title, it.startMs / 1000.0) }
+    choices.plan(title + server.orEmpty(), durationMs / 1000.0, markers, waiting)
+}
+
+@Composable
+private fun rememberIntroPrompts(
+    store: TrackPreferencesStore, viewer: CaptionViewer?, timeline: SkipTimeline,
+    waitingForMarkers: Boolean,
+): androidx.compose.runtime.State<IntroPromptTiming> {
+    var seconds by remember(store, viewer) { mutableStateOf(store.introPromptSeconds) }
+    DisposableEffect(store, viewer) {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            seconds = store.introPromptSeconds
+        }
+        store.skipKindPrefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { store.skipKindPrefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    return rememberUpdatedState(remember(timeline, seconds, waitingForMarkers) {
+        timeline.introPrompts(seconds, waitingForMarkers)
+    })
+}
 
 private fun activeSkipSegment(segments: List<SkipSegment>, positionMs: Long): SkipSegment? =
     SkipSegments.activeAt(segments, positionMs)
 
-/// The Skip Intro / Skip Recap / Skip Credits button. Renders only while the playhead is inside one of the
-/// resolved [segments]; a tap seeks to that segment's end (ms). Positioned bottom-right, above the
+/// Each prompt uses the original [segments] entry for its label, cancellation key and seek target.
+/// The optional intro offset only moves when the button appears. Positioned bottom-right, above the
 /// transport bar, as ember glass matching the player's other badges. Match the exact TV input sample
 /// because adjacent markers can change within a single second.
 /// A live countdown gets a separate, reachable 48dp X action; Off keeps the manual Skip pill without X.
@@ -4960,20 +5529,18 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
     onSkip: (SkipSegment) -> Unit,
     onCancel: (SkipSegment) -> Unit,
     modifier: Modifier = Modifier,
+    introPrompts: IntroPromptTiming = IntroPromptTiming.Original,
 ) {
     if (segments.isEmpty()) return
-    val active = activeSkipSegment(segments, positionMs) ?: return
+    val prompt = introPrompts.presentedAt(segments, positionMs, decision) ?: return
+    val active = prompt.segment
     if (countdownState.isSuppressed(active)) return
-    val activeKey = AutoSkipSegmentKey(active)
-    val remainingSeconds = (decision as? AutoSkipCountdownDecision.Prompt)
-        ?.takeIf { !active.serverPrompt && it.segment == activeKey }
-        ?.remainingSeconds
-        ?.let { kotlin.math.ceil(it).toInt().coerceAtLeast(1) }
+    val remainingSeconds = prompt.remainingSeconds
     val words = playerSkipWords(active.kind)
     val displayLabel = if (remainingSeconds == null) stringResource(words.manual)
         else stringResource(words.timer, remainingSeconds)
     val spokenLabel = if (remainingSeconds == null) displayLabel else playerCount(words.spoken, remainingSeconds)
-    val cancelActionSelected = remainingSeconds != null && cancelFocused
+    val cancelActionSelected = prompt.selectsCancel(cancelFocused)
     val primaryActionSelected = !cancelActionSelected
     val action = VortXTheme.colors.glassAction(tint = emberAccent)
     val shape = RoundedCornerShape(10.dp)
@@ -4986,7 +5553,7 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(
+        if (prompt.manual) Row(
             modifier = Modifier
                 .sizeIn(minHeight = 48.dp)
                 .vortxGlassProminent(shape, emberAccent)
@@ -5014,26 +5581,29 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
         }
         if (remainingSeconds != null) {
             val cancelLabel = stringResource(words.cancel)
+            val countdown = if (prompt.manual) null else playerCount(R.plurals.intro_prompt_remaining, remainingSeconds)
             val selection = if (cancelActionSelected) VortXTheme.colors.glassAction(VortXGlass.chipSelectedAlpha, emberAccent) else null
             Box(
                 modifier = Modifier
-                    .size(48.dp)
+                    .then(if (prompt.manual) Modifier.size(48.dp) else Modifier.sizeIn(minHeight = 48.dp))
                     .then(if (selection != null) Modifier.vortxGlass(shape, fill = selection.fill,
                         activeFill = Color.White, shadow = VortXGlass.Shadow.disc)
                     else Modifier.vortxPlayerGlass(shape, emberAccent))
                     .clickable(role = Role.Button) { onCancel(active) }
                     .clearAndSetSemantics {
                         contentDescription = cancelLabel
+                        if (countdown != null) stateDescription = countdown
                         selected = cancelActionSelected
                     },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "×",
+                    text = if (prompt.manual) "×" else stringResource(R.string.intro_prompt_cancel_timer, remainingSeconds),
+                    modifier = if (prompt.manual) Modifier else Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     color = selection?.ink ?: Color.White,
                     style = LocalTextStyle.current.copy(shadow = if (cancelActionSelected) null else VortXGlass.inkShadow),
                     fontWeight = FontWeight.Bold,
-                    fontSize = 24.sp,
+                    fontSize = if (prompt.manual) 24.sp else 14.sp,
                 )
             }
         }
@@ -5045,7 +5615,7 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
 /// [PlayerEngine.playbackStats] "Resolution" entry ("1920x1080"), which BOTH engines already publish, so
 /// this needs no new engine API. Returns 0 when unknown, which the Worker accepts; Apple passes its
 /// `videoHeight` here. Never throws: an absent or unparseable entry is simply 0.
-private fun videoHeightOf(engine: PlayerEngine): Int {
+internal fun videoHeightOf(engine: PlayerEngine): Int {
     val resolution = runCatching { engine.playbackStats() }.getOrNull()
         ?.firstOrNull { it.first == "Resolution" }?.second ?: return 0
     return resolution.substringAfter('x', "").toIntOrNull() ?: 0
@@ -5120,6 +5690,48 @@ internal class SubtitleTimingFile(
 private fun ViewerSubtitleFile.Result.Loaded.asExternalSubtitle() =
     AddonSubtitle(id = subtitleKey, url = identityUrl, lang = "", addonName = "")
 
+/** A timing adjustment may have replaced the original request while leaving this copy on screen. */
+private fun retireSeasonCaption(
+    key: String, engine: PlayerEngine, host: PlayerSubtitleTimingHost,
+    files: ConcurrentHashMap<String, SubtitleTimingFile>, lines: AtomicReference<Pair<String, List<TimedCue>>?>,
+) {
+    if (!isSeasonCaptionKey(key)) return
+    files.remove(key)
+    lines.get()?.takeIf { it.first == key }?.let { lines.compareAndSet(it, null) }
+    val second = engine.secondarySubtitleId
+    if (second >= 0 && engine.mountedSubtitleKey(second) == key) engine.setSecondarySubtitleTrack(null)
+    val primary = engine.primarySubtitleId
+    val timed = host.ui.value.isActive(key)
+    if (if (primary >= 0) engine.mountedSubtitleKey(primary) == key else timed) engine.selectSubtitleTrack(null)
+    if (timed) host.subtitleOff()
+}
+
+@Composable
+private fun rememberOwnSubtitlePicker(
+    subtitleImports: SubtitleFileImport, importOwnSubtitleFile: (OwnSubtitleDocument) -> Unit,
+    admitPicker: () -> Boolean,
+): (() -> Unit)? {
+    val context = LocalContext.current
+    var ownSubtitlePickerAvailable by remember(context) { mutableStateOf(canPickSubtitleDocument(context)) }
+    val ownSubtitleFilePicker = rememberLauncherForActivityResult(OpenableSubtitleDocument) { uri ->
+        // Picker cancelled: nothing changes.
+        if (uri != null) importOwnSubtitleFile(PickedSubtitleFile(uri))
+        else subtitleImports.takePicker()
+    }
+    fun openOwnSubtitlePicker() {
+        if (!admitPicker()) return
+        try {
+            ownSubtitleFilePicker.launch(arrayOf("*/*"))
+        } catch (failure: RuntimeException) {
+            if (failure !is ActivityNotFoundException && failure !is SecurityException) throw failure
+            subtitleImports.takePicker()
+            ownSubtitlePickerAvailable = false
+        }
+    }
+    val onAddSubtitleFile = if (ownSubtitlePickerAvailable) ({ openOwnSubtitlePicker() }) else null
+    return onAddSubtitleFile
+}
+
 /** The document picker an own subtitle file is chosen with: openable documents only, and opening it is not the
  *  viewer leaving the player, so it never sends the player to picture-in-picture. */
 private object OpenableSubtitleDocument : ActivityResultContracts.OpenDocument() {
@@ -5154,7 +5766,10 @@ private fun readOwnSubtitleFile(resolver: ContentResolver, uri: Uri): ViewerSubt
         }
         if (declaredSize > SubtitleTimingContract.VIEWER_FILE_MAX_BYTES) return tooBig
         resolver.openInputStream(uri)?.use { stream ->
-            ViewerSubtitleFile.readCapped(stream)?.let { bytes -> ViewerSubtitleFile.load(bytes, name) } ?: tooBig
+            ViewerSubtitleFile.readCapped(stream)?.let { bytes ->
+                if (uri.isLocalCueDocument()) ViewerSubtitleFile.loadLocal(bytes, name)
+                else ViewerSubtitleFile.load(bytes, name)
+            } ?: tooBig
         } ?: unreadable
     } catch (_: Exception) {
         unreadable
@@ -5238,11 +5853,6 @@ private fun isJunkEof(positionMs: Long, fileDurationMs: Long, playable: Playable
     return isJunkPlayerEof(positionMs, fileDurationMs, playable)
 }
 
-/// Tile width for a captured trickplay frame, in pixels. 480 == the `maxWidth` Apple passes on both of its
-/// capture paths. The sheet builder downscales again to its own 320x180 tile, so this is only the
-/// intermediate that keeps a 4K grab from being carried around at full size.
-private const val TRICKPLAY_TILE_MAX_WIDTH = 480
-
 /// Progress writeback cadence: report the live position to the host every few seconds while playing. The
 /// host debounces the actual engine dispatch, so this only needs to be frequent enough that a save-on-
 /// exit lands near where the viewer actually stopped.
@@ -5254,8 +5864,16 @@ private fun rememberPlaybackStall(
     playbackSessionKey: PlayerPlaybackSessionKey,
     playerState: PlayerState,
     afrHolder: AtomicReference<AfrController?>,
+    window: RepeatedBufferingWindow?,
+    speed: Float,
+    intent: () -> PlaybackIntentState,
+    onRepeated: (PlayerState) -> Boolean?,
 ): Boolean {
     val latestState by rememberUpdatedState(playerState)
+    val latestWindow by rememberUpdatedState(window)
+    val latestSpeed by rememberUpdatedState(speed)
+    val latestIntent by rememberUpdatedState(intent)
+    val latestOnRepeated by rememberUpdatedState(onRepeated)
     // STALL / START WATCHDOG (engine-agnostic). Neither engine has a timeout of its own for a source
     // that connects but never delivers (or stops delivering) data: mpv's `paused-for-cache` can sit
     // true forever with no error event, which used to mean an infinite silent black frame. This loop
@@ -5272,19 +5890,30 @@ private fun rememberPlaybackStall(
         var lastPositionMs = -1L
         var lastProgressAt = SystemClock.elapsedRealtime()
         var everAdvanced = false
+        var repeatedHandled = false
+        var lastViewerRevision = latestIntent().viewerIntentRevision
         while (true) {
             delay(WATCHDOG_POLL_MS)
             val s = latestState
             val now = SystemClock.elapsedRealtime()
-            if (s.hasError || s.hasEnded || s.isPaused) {
+            val intentState = latestIntent()
+            val viewerChanged = lastViewerRevision != intentState.viewerIntentRevision
+            lastViewerRevision = intentState.viewerIntentRevision
+            if (s.hasError || s.hasEnded || s.isPaused || afrHolder.get()?.isSettling() == true) {
+                latestWindow?.reset()
                 lastProgressAt = now
                 continue
             }
-            // AFR SETTLE GATE (audit 05.6): during a display-mode relock no new frames arrive; that is
-            // hardware transition, not a dead source. Hold the clock open instead of tripping the bound.
-            if (afrHolder.get()?.isSettling() == true) {
-                lastProgressAt = now
-                continue
+            if (viewerChanged || !intentState.shouldPlay || !s.canSampleRepeatedBuffering()) {
+                latestWindow?.reset()
+            } else if (!repeatedHandled && everAdvanced &&
+                latestWindow?.record(now, s.positionMs, s.isBuffering, latestSpeed) == true) {
+                val retry = latestOnRepeated(s)
+                repeatedHandled = retry != null
+                if (retry == true) {
+                    stallError = true
+                    continue
+                }
             }
             if (s.positionMs != lastPositionMs) {
                 // First sample just seeds the baseline; only a CHANGE from a real prior sample proves
@@ -5323,6 +5952,7 @@ private fun PlaybackScrobbleEffect(
     viewer: com.vortx.android.sources.TrackViewer?,
     rejected: Boolean,
 ) {
+    if (currentPlayable.privateSession != null) return
     val app = LocalContext.current.applicationContext as? VortXApplication
     val latestRejected by key(playbackSessionKey) { rememberUpdatedState(rejected) }
     // A missing credential is also a decision. A later pause, relink or disposal must never
@@ -5358,6 +5988,7 @@ private fun rememberPlayerAdmission(key: PlayerPlaybackSessionKey, playable: Pla
 /** A rejected switch keeps the original history session. A server retry gets a fresh session even on the same file. */
 internal object ServerSwitchHistory {
     fun publish(previous: PlayerSourceSwitchState, replacement: PlayerSourceSwitchState, notify: (Playable, Long) -> Unit) {
+        if (previous.playable.privateSession != null || replacement.playable.privateSession != null) return
         if (previous.pendingSwitch == null || replacement.pendingSwitch != null ||
             previous.outerSessionId != replacement.outerSessionId || replacement.revision != previous.revision + 1) return
         if (previous.playable.playbackLease is MediaServerPlayback || replacement.playable.playbackLease is MediaServerPlayback)
@@ -5367,6 +5998,7 @@ internal object ServerSwitchHistory {
     /** The old clock can still fire between accepting a switch and updating the host's Compose callbacks. */
     fun admits(expected: PlayerPlaybackSessionKey, current: PlayerPlaybackSessionKey, engineMatches: Boolean,
                evidence: PlaybackStartupEvidence): Boolean {
+        if (expected.playable.privateSession != null || current.playable.privateSession != null) return false
         if (expected.playable.playbackLease !is MediaServerPlayback) return current.playable.playbackLease !is MediaServerPlayback
         if (!expected.ownsPlaybackReceipt(current, engineMatches)) return false
         return evidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME ||

@@ -66,7 +66,7 @@ function closePlayer() {
   const close = productionFunction("./player.ts", "export function close(): void {", "/** Whether the player overlay is currently open.", {
     nativePlaybackOwned: desktop.nativePlaybackOwned,
     nativePlaybackActive: desktop.nativePlaybackActive,
-    releaseNative,
+    nativePlayer: { releaseNative },
     el: () => null,
     teardownMedia: () => undefined,
     endSessionMemory: () => undefined,
@@ -80,6 +80,7 @@ function closePlayer() {
     sessionFallbacks: [],
     sessionIndex: 0,
     sessionOptions: {},
+    sessionProgressAdmission: () => true,
   }, "close");
   close();
 }
@@ -87,12 +88,15 @@ function httpSourcePlayer(played) {
   let linkPosition = 37;
   return productionFunction("../views/detail.ts", "async function playStream(", "/** The episode that follows", {
     state: null,
+    titleTracks: () => undefined,
+    liveLocks: () => ({ restricted: false }),
     hasArchive,
     isPlayerOpen: () => false,
     playNative: (...args) => played.push(args),
     detailActionToken: 0,
     captureProgressAdmission: () => () => true,
     activeProfile: () => ({ id: "fixture" }),
+    isSchedule: () => false,
     sourceAnchor: () => null,
     admittedGroups: () => [],
     desktop,

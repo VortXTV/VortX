@@ -205,7 +205,7 @@ internal class DownloadedContinueWatchingRequest private constructor(
     }
 
     fun isCurrent(): Boolean = selection.isCurrent() &&
-        activeDownloadedPlaybackOwner() == selection.owner && item.continueWatchingAdmission?.isCurrent() == true
+        activeDownloadedPlaybackOwner() == selection.owner && item.continueWatchingAdmission?.canStart() == true
 
     suspend fun open(context: Context): DownloadedContinueWatchingResult {
         if (!isCurrent()) return DownloadedContinueWatchingResult.Unavailable
@@ -216,10 +216,14 @@ internal class DownloadedContinueWatchingRequest private constructor(
             is Copy.Exact -> DownloadStore.record(copy.id)?.takeIf(target::matches)
                 ?: return DownloadedContinueWatchingResult.Unavailable
         }
+        val expected = item.resumeSeconds?.let { Math.round(it * 1000.0) }
         val local = openDownloadedPlaybackWithResume(context, record, selection, episodeTitle = null,
-            refreshSeasonBoundaryOnMount = true)
-        return if (local != null && isCurrent()) DownloadedContinueWatchingResult.Ready(local)
-            else DownloadedContinueWatchingResult.Unavailable
+            refreshSeasonBoundaryOnMount = true, continueWatchingMs = expected)
+            ?: return DownloadedContinueWatchingResult.Unavailable
+        // A missing edition-specific position must not turn a resume into Play from start.
+        if (!isCurrent() || expected != null && expected != local.startPositionMs ||
+            local.startPositionMs == 0L && (item.progress ?: 0f) > 0f) return DownloadedContinueWatchingResult.Unavailable
+        return DownloadedContinueWatchingResult.Ready(local)
     }
 
     companion object {
@@ -274,8 +278,10 @@ internal fun immediateDownloadedSuccessor(
     return ServerDownloads.implicitCopies(coordinate).firstOrNull(isAvailable)
 }
 
-internal fun playableDownloadResumeMs(offsetMs: Long, durationMs: Long): Long {
-    if (offsetMs <= 0L || durationMs <= 0L) return 0L
+internal fun playableDownloadResumeMs(offsetMs: Long, durationMs: Long, continueWatchingMs: Long? = null): Long {
+    if (offsetMs <= 0L || offsetMs >= durationMs) return 0L
+    // A current, unfinished card can carry a real clock inside the usual end-credit cutoff.
+    if (continueWatchingMs == offsetMs) return offsetMs
     return offsetMs.takeUnless { cwItemIsFinished("series", it.toFloat() / durationMs, 0, 0) } ?: 0L
 }
 
@@ -306,24 +312,34 @@ internal suspend fun openDownloadedPlayback(
         refreshSeasonBoundaryOnMount = true)
 }
 
+/** Opening the Offline shelf never opts a legacy series into a network metadata refresh. */
+internal suspend fun openOfflinePlayback(
+    context: Context, record: DownloadRecord, selection: DownloadedSelection,
+): Playable? = openDownloadedPlaybackWithResume(context, record, selection, episodeTitle = null,
+    refreshSeasonBoundaryOnMount = false)
+
 private suspend fun openDownloadedPlaybackWithResume(
     context: Context,
     record: DownloadRecord,
     selection: DownloadedSelection,
     episodeTitle: String?,
     refreshSeasonBoundaryOnMount: Boolean = false,
+    continueWatchingMs: Long? = null,
 ): Playable? {
     val local = openDownloadedPlayback(context, record, selection, episodeTitle,
         refreshSeasonBoundaryOnMount) ?: return null
     val bound = local.playbackContext ?: return null
     val native = nativeDownloads(context)
-    // Shared title history has no proof of the saved cut.
-    val resume = if (record.serverOriginal != null) 0L else if (native != null) {
-        native.downloadedResumePositionMs(bound, selection.ownerToken)
+    val resume = if (record.remoteURL == OfflineSource.MARKER) {
+        val estimate = native?.downloadFinishTimes(listOf(record), bound.owner.profileId, selection.ownerToken)
+        OfflineSource.resume(record, estimate?.current()?.get(record)?.remainingMs)
+    // Other server editions have no proof that shared title history matches the saved cut.
+    } else if (record.serverOriginal != null) 0L else if (native != null) {
+        native.downloadedResumePositionMs(bound, selection.ownerToken, continueWatchingMs)
     } else if (!selection.owner.usesEngineHistory) {
         val entry = ProfileStore.sharedOrNull()?.watch?.get(bound.contentId)
         if (entry != null && entry.videoId == bound.videoId && entry.type == bound.type) {
-            playableDownloadResumeMs(entry.timeOffsetMs.toLong(), entry.durationMs.toLong())
+            playableDownloadResumeMs(entry.timeOffsetMs.toLong(), entry.durationMs.toLong(), continueWatchingMs)
         } else 0L
     } else 0L
     val admitted = refreshDownloadedPlaybackAdmission(context, local) ?: return null
@@ -337,6 +353,7 @@ internal suspend fun refreshMountedDownloadSeasonBoundaries(
     routeGenerationCurrent: () -> Boolean,
     routeCurrentOnMain: () -> Boolean,
 ) {
+    if (playable.privateSession != null) return
     val admission = playable.downloadedPlaybackAdmission ?: return
     val launchFile = admission.seasonBoundaryLaunchFile ?: return
     val target = admission.target
@@ -372,6 +389,7 @@ internal suspend fun refreshMountedDownloadSeasonBoundaries(
 }
 
 internal suspend fun nextDownloadedPlayback(context: Context, ended: Playable): Playable? {
+    if (ended.privateSession != null) return null
     val current = ended.playbackContext ?: return null
     val admission = ended.downloadedPlaybackAdmission ?: return null
     if (!isDownloadedPlaybackOwnerCurrent(ended) || !ended.url.startsWith("file:")) return null
@@ -419,12 +437,34 @@ internal suspend fun refreshDownloadedPlaybackAdmission(context: Context, playab
     )).takeIf(::isDownloadedPlaybackAdmissionCurrent)
 }
 
+/** Use the normal file and owner checks, without a resume lookup, metadata writes or a next-file refresh. */
+internal suspend fun openPrivateDownload(
+    context: Context,
+    record: DownloadRecord,
+    selection: DownloadedSelection,
+): Playable? = if (record.serverOriginal != null) null else openDownloadedPlayback(
+    context, record, selection, episodeTitle = null, refreshSeasonBoundaryOnMount = false, persistCapabilities = false,
+)
+
+internal fun DownloadedMediaCapabilityResolution.recordForPlayback(
+    original: DownloadRecord,
+    persist: ((DownloadRecord) -> DownloadRecord?)?,
+    available: (DownloadRecord) -> Boolean,
+): DownloadRecord? {
+    // File admission compares the whole index record. A private capability probe changes only
+    // the in-memory decoder input, so the file must still match the untouched original row.
+    val indexed = if (shouldPersist && persist != null) persist(record) ?: return null else original
+    if (!available(indexed)) return null
+    return if (persist == null) record else indexed
+}
+
 private suspend fun openDownloadedPlayback(
     context: Context,
     record: DownloadRecord,
     selection: DownloadedSelection,
     episodeTitle: String?,
     refreshSeasonBoundaryOnMount: Boolean,
+    persistCapabilities: Boolean = true,
 ): Playable? {
     val target = record.playbackContext(selection.owner)
     val initial = readDownloadedAdmission(context, target, record.id, selection) ?: return null
@@ -434,15 +474,17 @@ private suspend fun openDownloadedPlayback(
         val resolution = DownloadedMediaCapabilityResolver.resolve(record, file, AndroidDownloadedMediaCapabilityProbe)
         coroutineContext.ensureActive()
         if (!initial.selection.isCurrent()) return@withContext null
-        val accepted = if (resolution.shouldPersist) {
-            DownloadStore.updateIf(record.id, predicate = { it == record }) { resolution.record }
-        } else {
-            record
-        } ?: return@withContext null
-        if (DownloadStore.completedPlaybackFile(accepted) != file) return@withContext null
+        val accepted = resolution.recordForPlayback(
+            record,
+            persist = if (!persistCapabilities) null else { updated ->
+                DownloadStore.updateIf(record.id, predicate = { it == record }) { updated }
+            },
+            available = { DownloadStore.completedPlaybackFile(it) == file },
+        ) ?: return@withContext null
         accepted.localPlayable(file.toURI().toString(), selection.owner).copy(episodeTitle = episodeTitle)
     } ?: return null
-    val launchFile = if (refreshSeasonBoundaryOnMount && target.type == "series") DownloadedSeasonFile(record) else null
+    val launchFile = if (refreshSeasonBoundaryOnMount && target.type == "series" &&
+        record.remoteURL != OfflineSource.MARKER) DownloadedSeasonFile(record) else null
     val admission = readDownloadedAdmission(context, target, record.id, initial.selection, launchFile) ?: return null
     return prepared.copy(downloadedPlaybackAdmission = admission).takeIf(::isDownloadedPlaybackAdmissionCurrent)
 }

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="detail_read_open">Подробнее</string>
+    <string name="detail_read_episode">Об эпизоде</string>
+    <string name="detail_read_episode_code">С%1$d · Э%2$d</string>
+    <string name="detail_read_close">Закрыть</string>
+    <string name="detail_read_options">Вид страницы</string>
+    <string name="detail_read_save">Сохранить</string>
+    <string name="detail_read_cancel">Отмена</string>
+    <string name="detail_read_hide_text">Скрывать описания</string>
+    <string name="detail_read_hide_cast">Скрывать актёров и гостей</string>
+    <string name="detail_read_original">Предпочитать изображения на языке оригинала</string>
+    <string name="detail_read_order">Порядок разделов</string>
+    <string name="detail_read_scope">Для этого профиля на этом устройстве. Защита от спойлеров эпизодов продолжает действовать.</string>
+    <string name="detail_read_story">Обзор</string>
+    <string name="detail_read_providers">Где смотреть</string>
+    <string name="detail_read_cast">Актёры и съёмочная группа</string>
+    <string name="detail_read_episodes">Эпизоды</string>
+    <string name="detail_read_related">Похожие фильмы и сериалы</string>
+    <string name="detail_read_up">Выше</string>
+    <string name="detail_read_down">Ниже</string>
+    <string name="detail_read_position">%1$d. %2$s</string>
+    <string name="detail_read_failed">Не удалось сохранить изменения. Откройте страницу снова и повторите попытку.</string>
+    <string name="detail_read_guests">Актёры и гости эпизода</string>
+    <string name="detail_read_directors">Режиссура · %1$s</string>
+    <string name="detail_read_writers">Сценарий · %1$s</string>
+    <string name="detail_read_person">Открыть профиль</string>
+    <string name="detail_read_appearance">Показать %1$s в списке эпизодов</string>
+    <string name="detail_read_budget">Бюджет</string>
+    <string name="detail_read_revenue">Кассовые сборы</string>
+    <string name="detail_read_previous">Назад</string>
+    <string name="detail_read_next">Далее</string>
+    <string name="detail_read_page">Страница %1$d из %2$d</string>
+    <string name="detail_read_empty">Дополнительных сведений нет.</string>
+</resources>

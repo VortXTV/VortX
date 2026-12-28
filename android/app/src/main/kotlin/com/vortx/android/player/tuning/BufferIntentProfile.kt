@@ -1,6 +1,9 @@
 package com.vortx.android.player.tuning
 
 import android.content.Context
+import com.vortx.android.player.PlaybackAdjustment
+import com.vortx.android.player.effective
+import com.vortx.android.player.retire
 
 /**
  * The viewer's playback-buffering INTENT: how aggressively the player should trade start latency and RAM
@@ -40,11 +43,12 @@ enum class BufferIntentProfile(val storageValue: String, val label: String) {
 
         /** The persisted intent, read fresh per play so a change applies to the next title. */
         fun current(context: Context): BufferIntentProfile =
-            fromStorage(prefs(context).getString(KEY, null))
+            fromStorage(PlaybackAdjustment.BUFFER.effective(context, prefs(context).getString(KEY, null) ?: DEFAULT.storageValue))
 
         /** Persist the viewer's choice. The write side of [current]. */
         fun setCurrent(context: Context, profile: BufferIntentProfile) {
             prefs(context).edit().putString(KEY, profile.storageValue).apply()
+            PlaybackAdjustment.BUFFER.retire(context)
         }
     }
 }

@@ -63,7 +63,9 @@ require(rootView.contains("ViewThatFits(in: .horizontal)") && rootView.contains(
         "wide horizontal navigation hugs its destinations with a scrolling overflow fallback")
 require(rootView.contains("if topNavigation {\n                    CinemaNavigationShell {")
         && rootView.contains("CinemaCompactNavigationShell {\n                        measuredTabContent\n                    } navigation: {\n                        bottomTabBarRow")
-        && rootView.contains(".safeAreaInset(edge: .bottom, spacing: 0) { navigation }"),
+        && rootView.contains(".safeAreaInset(edge: compactTop ? .top : .bottom, spacing: 0) { navigation }")
+        && rootView.contains("@Entry var cinemaCompactTopNavigation = false")
+        && rootView.contains(".environment(\\.cinemaCompactTopNavigation, simpleViewOptions.compactTop)"),
         "mobile shell reserves real top/bottom chrome space outside the detail viewport")
 require(rootView.contains("ScrollView(.horizontal, showsIndicators: false)") && rootView.contains("proxy.scrollTo(item.rawValue, anchor: .center)"),
         "narrow desktop navigation scrolls selected routes into view")
@@ -118,7 +120,11 @@ require(settings.contains("private var macSettingsShell: some View"), "Settings 
 require(settings.contains("private var macSettingsCategoryRail: some View"), "Settings exposes navigable categories")
 require(settings.contains("@State private var macSettingsCategory: MacSettingsCategory = .profile"),
         "Settings keeps explicit category selection")
-require(settings.contains("ForEach(MacSettingsCategory.allCases)"), "all desktop categories are navigable")
+require(settings.contains("ForEach(macVisibleCategories)") &&
+        settings.contains("sectionLayout.sections(showingAll: showAllSettings)") &&
+        settings.contains("sectionLayout.selection(macSettingsCategory") &&
+        settings.contains("SettingsSectionControls(layout: $sectionLayout, showAll: $showAllSettings, searching: isSearching)"),
+        "desktop categories follow the local layout with Show all and a visible selection")
 require(settings.contains("macSettingsCategory == category ? Theme.Palette.onAccent : Theme.Palette.textSecondary") &&
         settings.contains("macSettingsCategory == category ? VortXGlass.selectedFace(Theme.Palette.accent) : .clear"),
         "selected Settings labels and icons use contrasting ink on the selected profile colour")
@@ -132,10 +138,10 @@ require(interests.contains(".vortxDialogSurface()") &&
         "the shared interests footer stays visible and can stack long actions")
 require(settings.contains("private func settingsSection(_ section: SettingsSearchSection) -> AnyView") &&
         settings.components(separatedBy: "settingsSection(section)").count == 3 &&
-        settings.contains("ForEach(SettingsSearchSection.allCases.filter(sectionMatches), id: \\.self)") &&
+        settings.contains("ForEach(touchVisibleSettingsSections, id: \\.self)") &&
         settings.components(separatedBy: "return AnyView(styledSettingsSection(").count == 19,
         "mobile and desktop build the same 18 individual sections without a stack-heavy aggregate Form")
-require(settings.contains("SettingsSearchSection.allCases.filter(sectionMatches)"),
+require(occurrences(of: "SettingsSearchSection.allCases.filter(sectionMatches)", in: settings) == 2,
         "settings search spans every category")
 require(settings.contains(".safeAreaInset(edge: .top, spacing: 0) { macSettingsSearchField }") &&
         settings.contains(".focused($macSettingsSearchFocused)") &&

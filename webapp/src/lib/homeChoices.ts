@@ -1,10 +1,20 @@
+import type { ContinueOptions } from "./continueView";
 import type { CatalogRef } from "./addon";
 import type { MetaItem } from "./types";
 import { canonicalJSONHashSync, newProfileEditEventID } from "./nativeProfileEvents";
 import { homeProfile, libraryText } from "./store";
 import { canDisplaySavedPosters, sessionOwner } from "./vault";
 
+export interface HomeWatchOptions {
+  visibility: "show" | "dim" | "hide";
+  split: boolean;
+  recent: boolean;
+  row?: ContinueOptions;
+}
+
 export interface HomeChoices {
+  watch?: HomeWatchOptions;
+  releases?: string[];
   featured: string[];
   dismissed: string[];
   tasteEnabled?: boolean;
@@ -66,11 +76,18 @@ export function openHomeChoices() {
     }
   }
   if (!reload()) return null;
+  function ownsChoices(): boolean {
+    try { return !!current() && localStorage.getItem(key) === raw; }
+    catch { return false; }
+  }
   return {
-    key, current, reload, get choices() { return choices; },
+    key, current, reload, ownsChoices, get choices() { return choices; },
+    get releaseSources(): string[] | null {
+      const selected = choices.releases;
+      return selected === undefined ? [] : validList(selected, 512) ? selected : null;
+    },
     allowsTaste(): boolean {
-      try { return choices.tasteEnabled === true && !unsavedOptOuts.has(key) && !!current() && localStorage.getItem(key) === raw; }
-      catch { return false; }
+      return choices.tasteEnabled === true && !unsavedOptOuts.has(key) && ownsChoices();
     },
     save(next: HomeChoices): boolean {
       try {

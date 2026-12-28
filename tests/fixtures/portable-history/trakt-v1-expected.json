@@ -1,0 +1,9 @@
+{
+  "duplicates": 2,
+  "unavailable": 6,
+  "entries": [
+    {"type":"series","metaId":"tt0000212","videoId":"tt0000212:1:2","title":"Café 🌙","watchedAt":"2024-03-02T00:00:00Z","watched":true,"offsetMs":0,"durationMs":0,"timesWatched":1},
+    {"type":"series","metaId":"tt0000212","videoId":"tt0000212:0:2","title":"Café 🌙","watchedAt":"2024-03-01T00:00:00Z","watched":true,"offsetMs":0,"durationMs":0,"timesWatched":1},
+    {"type":"movie","metaId":"tt0000101","videoId":"tt0000101","title":"Monkey: Journey to the West","watchedAt":"2024-02-29T12:00:00Z","watched":true,"offsetMs":0,"durationMs":0,"timesWatched":3}
+  ]
+}

@@ -103,13 +103,16 @@ import Foundation
         let libraryTask = libraryCW.range(of: "Task { @MainActor in")!.lowerBound
         precondition(ownerCheck < libraryTask && libraryCW.contains("&& owner.stillOwnsCurrentContext(core: core)"))
         precondition(libraryCW.components(separatedBy: "guard stillCurrent() else { return }").count == 3)
-        precondition(root.contains("items: shelf.items, onTap: { resumeLibraryContinueWatching($0, producer: shelf.owner) }"))
+        precondition(root.contains("let grouped = display.groups(shelf.items)"))
+        precondition(root.contains("HomeContinueSection.sections(items: grouped.items, split: false)"))
+        precondition(root.contains("display.unknownSections(grouped.unknown)"))
+        precondition(root.contains("items: group.items, onTap: { resumeLibraryContinueWatching($0, producer: shelf.owner) }"))
         let tvCW = try String(contentsOfFile: "app/SourcesTV/HomeView.swift", encoding: .utf8)
         let tvResume = tvCW.components(separatedBy: "private func directResume(_ item:")[1]
             .components(separatedBy: "private func resumeSource")[0]
         precondition(tvResume.range(of: "url.isFileURL {")!.lowerBound < tvResume.range(of: "CWResume.resolvedURL")!.lowerBound)
         precondition(tvResume.contains("presenter.presentDownloaded(candidate, core: core, displayedResume: item.resumeSeconds"))
-        precondition(tvResume.contains("onUnavailable: { openDetails(item) }, stillCurrent: {"))
+        precondition(tvResume.contains("onUnavailable: { resolveResume(item) }, stillCurrent: {"))
         precondition(tvResume.contains("continueWatchingRequestID == requestID"))
         precondition(tvResume.contains("candidate.ownsCurrentContext(core: core)"))
         let tvOffline = tvResume.components(separatedBy: "private func resumeOfflineDownload(")[1]

@@ -76,6 +76,8 @@ struct CinemaQuickView: View {
     let onWatch: () -> Void
     let onDetails: () -> Void
     var onClose: (() -> Void)? = nil
+    @State private var sourceFocusTicket: UUID?
+    @Environment(\.scenePhase) private var sourceFocusPhase
     @State private var sheetDetent: PresentationDetent = .large
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -130,7 +132,7 @@ struct CinemaQuickView: View {
                             .accessibilityHidden(true)
                         titleAndFacts(wide: wide)
                         if let description = synopsis, !description.isEmpty {
-                            Text(description)
+                            Text(verbatim: description.addonDisplayParagraph)
                                 .font(Theme.Typography.body)
                                 .foregroundStyle(Theme.Palette.textPrimary.opacity(0.92))
                                 .fixedSize(horizontal: false, vertical: true)
@@ -155,8 +157,19 @@ struct CinemaQuickView: View {
         .presentationDetents([.medium, .large], selection: $sheetDetent)
         .presentationDragIndicator(.visible)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Quick view for \(item.name)")
+        .accessibilityLabel("Quick view for \(item.name.addonDisplayText)")
         .onAppear(perform: refreshWatchlist)
+        #if !CINEMA_UI_SMOKE_RENDERER
+        .task(id: [item.type, item.id]) {
+            SourceFocus.shared.leave(sourceFocusTicket)
+            guard item.permitsFocusLookup, sourceFocusPhase == .active, !Task.isCancelled else { return }
+            sourceFocusTicket = SourceFocus.shared.begin(.preview, type: item.type, id: item.id)
+        }
+        .onValueChange(of: sourceFocusPhase) { phase in
+            if phase != .active { SourceFocus.shared.leave(sourceFocusTicket) }
+        }
+        .onDisappear { SourceFocus.shared.leave(sourceFocusTicket) }
+        #endif
         .task(id: item.type + ":" + item.id) { await loadMissingSynopsis() }
         .task(id: ratingRequest) { await loadPreviewArtwork() }
         .task(id: ratingRequest) { await loadPreviewCredits() }
@@ -187,7 +200,16 @@ struct CinemaQuickView: View {
         if let onClose { onClose() } else { dismiss() }
     }
 
+    private func adoptSourceFocus() {
+        #if !CINEMA_UI_SMOKE_RENDERER
+        if item.permitsFocusLookup, sourceFocusTicket != nil {
+            SourceFocus.shared.adopt(type: item.type, id: item.id)
+        }
+        #endif
+    }
+
     private func openDetails() {
+        adoptSourceFocus()
         close()
         onDetails()
     }
@@ -248,12 +270,12 @@ struct CinemaQuickView: View {
             ResolvedTitleLogo(id: LibraryWatchedMutationPolicy.isCanonicalCatalogID(item.id) ? item.id : nil, type: item.type,
                               fallbackLogo: loadedArtworkKey == ratingRequest ? loadedLogo : nil,
                               maxWidth: wide ? 460 : 320, maxHeight: 84,
-                              accessibilityName: item.name) { titleText }
+                              accessibilityName: item.name.addonDisplayText) { titleText }
                 .frame(minHeight: 84, alignment: .bottomLeading)
                 .accessibilityAddTraits(.isHeader)
             #endif
             if !facts.isEmpty {
-                Text(facts.joined(separator: "  ·  "))
+                Text(verbatim: facts.map(\.addonDisplayText).joined(separator: "  ·  "))
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textPrimary.opacity(0.92))
                     .fixedSize(horizontal: false, vertical: true)
@@ -261,7 +283,7 @@ struct CinemaQuickView: View {
             if let genres = item.genres, !genres.isEmpty {
                 FlowLayout(spacing: Theme.Space.xs) {
                     ForEach(Array(genres.prefix(4)), id: \.self) { genre in
-                        Text(genre)
+                        Text(verbatim: genre.addonDisplayText)
                             .font(Theme.Typography.eyebrow)
                             .foregroundStyle(Theme.Palette.textPrimary.opacity(0.9))
                             .padding(.horizontal, Theme.Space.sm)
@@ -276,7 +298,7 @@ struct CinemaQuickView: View {
     }
 
     private var titleText: some View {
-        Text(item.name)
+        Text(verbatim: item.name.addonDisplayText)
             .font(Theme.Typography.hero)
             .foregroundStyle(Theme.Palette.textPrimary)
             .lineLimit(2)
@@ -298,6 +320,7 @@ struct CinemaQuickView: View {
 
     private var watchButton: some View {
         Button {
+            adoptSourceFocus()
             close()
             onWatch()
         } label: {
@@ -374,10 +397,10 @@ struct CinemaQuickView: View {
                                 .frame(width: 72, height: 92)
                                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 .accessibilityHidden(true)
-                            Text(member.name).font(Theme.Typography.label)
+                            Text(verbatim: member.name.addonDisplayText).font(Theme.Typography.label)
                                 .foregroundStyle(Theme.Palette.textPrimary).lineLimit(2)
                             if let character = member.character {
-                                Text(character).font(Theme.Typography.eyebrow)
+                                Text(verbatim: character.addonDisplayText).font(Theme.Typography.eyebrow)
                                     .foregroundStyle(Theme.Palette.textPrimary.opacity(0.82)).lineLimit(2)
                             }
                         }
@@ -620,6 +643,7 @@ struct CinemaBoardCatalogTarget: Hashable {
     let rowID: String
     let title: String
     let engineIndex: Int
+    let viewer: UUID?
 }
 
 /// The full-grid counterpart to a Home add-on shelf. Paging delegates to the existing per-row engine action,
@@ -628,13 +652,17 @@ struct CinemaBoardCatalogBrowse: View {
     let target: CinemaBoardCatalogTarget
     @Binding var path: NavigationPath
     @EnvironmentObject private var core: CoreBridge
+    @ObservedObject private var home = HomeCatalogueStore.shared
+    @ObservedObject private var preferences = CatalogPreferences.shared
+    @State private var order = HomeCatalogueGridOrder()
 
     private var row: CoreBoardRow? {
-        core.boardRows.first(where: { $0.id == target.rowID })
+        guard home.owner?.id == target.viewer, home.layout.admitsCatalogue(target.rowID) else { return nil }
+        return core.boardRows.first(where: { $0.id == target.rowID && $0.engineIndex == target.engineIndex })
     }
 
-    private var items: [RailItem] {
-        (row?.items ?? []).map {
+    private func items(_ row: CoreBoardRow?, style: HomeCatalogueLayout.RowStyle) -> [RailItem] {
+        order.ranked(row?.items ?? [], by: style.ranking, region: preferences.homeCatalogueRegion).map {
             RailItem(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, progress: 0,
                      background: $0.background, description: $0.description,
                      releaseInfo: $0.releaseInfo, imdbRating: $0.imdbRating, genres: $0.genres)
@@ -642,16 +670,24 @@ struct CinemaBoardCatalogBrowse: View {
     }
 
     var body: some View {
+        let row = row
+        let style = home.layout[style: HomeCatalogueLayout.catalogue(target.rowID)]
+        let items = items(row, style: style)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Space.md) {
                 if items.isEmpty {
-                    ContentUnavailableViewCompat(title: target.title, systemImage: "film.stack",
+                    ContentUnavailableViewCompat(title: target.title.addonDisplayText, systemImage: "film.stack",
                                                  message: "This catalog has no available titles right now.")
                         .frame(minHeight: 360)
                 } else if let row {
                     PosterGrid(items: items, onTap: openDetails, onWatch: watch,
                                menu: .catalog, showWatchedBadges: true,
                                onReachEnd: { core.loadBoardRowNextPage(row) })
+                        .environment(\.homeCatalogueShape, style.shape)
+                    if style.ranking != .provider, core.canLoadHomeWatchPage(row) {
+                        Button("Load more") { core.loadBoardRowNextPage(row) }
+                            .buttonStyle(ChipButtonStyle())
+                    }
                 }
                 if let row, row.pageFailed {
                     Button("Retry") { core.loadBoardRowNextPage(row, retry: true) }
@@ -662,7 +698,7 @@ struct CinemaBoardCatalogBrowse: View {
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
         #if os(iOS)
-        .navigationTitle(target.title)
+        .navigationTitle(target.title.addonDisplayText)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .macBackAffordance()
@@ -699,7 +735,7 @@ struct CinemaSearchResults: View {
                     CinemaSearchResultCard(item: item)
                 }
                 .buttonStyle(CardFocusStyle(scale: 1.015))
-                .accessibilityLabel(item.name)
+                .accessibilityLabel(item.name.addonDisplayText)
                 .accessibilityHint(quickViewEnabled ? "Opens quick view" : "Opens details")
             }
         }
@@ -762,13 +798,13 @@ private struct CinemaSearchResultCard: View {
 
     private var copy: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(item.name).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(2)
+            Text(verbatim: item.name.addonDisplayText).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(2)
             if !facts.isEmpty {
-                Text(facts.joined(separator: "  ·  "))
+                Text(verbatim: facts.map(\.addonDisplayText).joined(separator: "  ·  "))
                     .font(Theme.Typography.eyebrow).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
             }
             if let description = item.description, !description.isEmpty {
-                Text(description).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary).lineLimit(3)
+                Text(verbatim: description.addonDisplayParagraph).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary).lineLimit(3)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

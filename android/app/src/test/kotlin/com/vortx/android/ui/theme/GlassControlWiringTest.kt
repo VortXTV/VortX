@@ -12,6 +12,32 @@ class GlassControlWiringTest {
         return listOf(File(relative), File("app/$relative"), File("android/app/$relative")).first(File::isFile).readText()
     }
 
+    @Test fun playerPanelsProtectBrightFootageWithoutWeakeningOpaqueMode() {
+        for (path in listOf("player/PlayerChrome", "player/SubtitleEarTimingBar", "player/StillWatching")) {
+            val host = source(path)
+            assertTrue(path, ".vortxPlayerPanel(" in host)
+            assertFalse(path, ".vortxGlassPanel(" in host)
+        }
+        val theme = source("ui/theme/VortXGlass")
+        assertTrue("A neutral 60% shade", "playerPanelShade = 0.60f" in theme)
+        val panel = theme.substringAfter("fun Modifier.vortxPlayerPanel(").substringBefore("@Composable")
+        assertTrue("Respect opaque controls", "rememberGlassOpaque()" in panel && "surface1" in panel)
+        assertTrue("Use the neutral shade", "scrimColor.copy(alpha = VortXGlass.playerPanelShade)" in panel)
+    }
+
+    @Test fun brightFootageKeepsNestedPanelPromptsReadable() {
+        val player = source("player/PlayerChrome")
+        val picker = player.substringAfter("private fun SubtitleLinePickerSheet(").substringBefore("internal fun rememberSubtitleFileImport(")
+        for (label in listOf("strings.linePrompt", "strings.lineNoMatch", "lineClock(line.shownStartMs)")) {
+            assertTrue(label, "$label, color = Color.White.copy(alpha = .94f)" in picker)
+        }
+        assertTrue("selection?.fill ?: VortXTheme.colors.artworkFill(" in player)
+        assertFalse("color = if (muted) emberAccent" in player)
+        val ear = source("player/SubtitleEarTimingBar")
+        assertFalse("color = if (done) emberAccent" in ear)
+        assertTrue("Keep the first mark visible under TV focus", "textDecoration = if (done) TextDecoration.Underline" in ear)
+    }
+
     @Test fun interestsUseDialogControlsAndKeepActionsOutsideTheScroll() {
         for (file in listOf("ui/foryou/ForYouHomeRows", "ui/tv/TvForYou")) {
             val chip = source(file).substringAfter(": ForYouChip = ").substringBefore("\n}")
@@ -43,11 +69,11 @@ class GlassControlWiringTest {
 
     @Test fun playerLeavesTheBottomOfThePictureClear() {
         val chrome = source("player/PlayerChrome")
-        val transport = chrome.substringAfter("private fun TransportBar(").substringBefore("private fun tvHeaderControlModifier(")
+        val transport = chrome.substringAfter("fun TransportBar(").substringBefore("private fun tvHeaderControlModifier(")
         assertFalse("No strip behind the scrubber", "Gradient(" in transport || ".background(" in transport)
         assertTrue(chrome.substringAfter("private fun PlaybackIconButton(").substringBefore("private fun ChromeIcon(")
             .contains("VortXGlass.playerControlFillAlpha"))
-        val next = source("ui/VortXApp").substringAfter("fun UpNextOverlay(").substringBefore("fun RetryingSourceOverlay(")
+        val next = source("player/EpisodeEndCard")
         assertTrue("The episode label has its own shadow", "VortXGlass.inkShadow" in next)
         assertTrue("The primary episode action stays filled", "vortxGlassProminent(" in next)
         assertTrue("The secondary action stays visible", "glassAction(VortXGlass.chipSelectedAlpha)" in next)

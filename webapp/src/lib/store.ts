@@ -1,13 +1,19 @@
 import type { Addon, MetaItem } from "./types";
+import { liveLocks, type LiveLocks } from "./liveLocks";
+import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { canDisplaySavedPosters, sessionOwner } from "./vault";
 import { CINEMETA_URL, loadAddon, type CommunityReview } from "./addon";
+import { AddonHttpError, measureAddonReadiness } from "./serviceHealth";
 import * as profileStore from "./profiles";
 import { BADGE_KEYS } from "./sourceBadgeSettings";
-import { nativeAddonIdentity, nativeWatchHistory, watchOrderUnresolved, type NativeMediaItem, type NativeSyncProjection } from "./nativeSyncProjection";
+import { nativeAddonIdentity, nativeLibraryMovieTail, nativeWatchHistory, watchOrderUnresolved, type NativeMediaItem, type NativeSyncProjection } from "./nativeSyncProjection";
 import { historyArchive } from "./watchHistoryDevice";
+import { libraryTiming, movieMinutes } from "./libraryTime";
 import {
   canonicalPlaybackIdentity,
   continueWatchingIdentityKeys,
   episodeFinishKeys,
+  episodeFinishForSeries,
   isEpisodeFinishKey,
   foldContinueWatching,
   identityKeysIntersect,
@@ -57,8 +63,10 @@ export function nativeLibraryItems(): MetaItem[] {
     ? nativeLibraryRows(nativeProjection!, profile.id) : [];
 }
 function nativeLibraryRows(view: NativeSyncProjection, profileId: string): MetaItem[] {
+  const locks = liveLocks();
   return (view.libraryByProfile[profileId] ?? []).filter((row) =>
-    row.type !== "native_magnet" && row.type !== "torrent_playlist" && libraryText(row.id) && libraryText(row.type)) as MetaItem[];
+    row.type !== "native_magnet" && row.type !== "torrent_playlist" && libraryText(row.id) && libraryText(row.type) &&
+    locks.allowsTitle(row)) as MetaItem[];
 }
 export function nativeWatchlistItems(): MetaItem[] {
   if (nativeBlockedScope) return [];
@@ -72,7 +80,8 @@ export function nativeWatchlistItems(): MetaItem[] {
     else rows.set(key, { id: edit.id, type: edit.type, name: typeof edit.value.name === "string" ? edit.value.name : edit.id,
       poster: typeof edit.value.poster === "string" ? edit.value.poster : undefined, source: "vortx", addedAt: edit.value.addedAt } as MetaItem);
   }
-  return [...rows.values()].sort((a, b) => Number((b as any).addedAt ?? 0) - Number((a as any).addedAt ?? 0) || a.id.localeCompare(b.id));
+  const locks = liveLocks();
+  return [...rows.values()].filter(row => locks.allowsTitle(row)).sort((a, b) => Number((b as any).addedAt ?? 0) - Number((a as any).addedAt ?? 0) || a.id.localeCompare(b.id));
 }
 export function hasNativeAccountProjection(): boolean { return nativeProjection !== null || !!nativeBlockedScope; }
 let watchlistPusher: (item: MetaItem, added: boolean) => boolean = () => false;
@@ -122,6 +131,15 @@ export function sourcePreferenceProfile(accountId?: string) {
     !profile.pending && !profile.kids && !profile.locked ? selected : null;
 }
 
+/** A navigation fallback to Main is insufficient to change device restrictions. */
+export function liveLockOwner(account: string, id: string): boolean {
+  const viewer = sourcePreferenceProfile(account);
+  if (!viewer || viewer.id !== id || !viewer.owner || profileStore.movieCountSlot(id) === null) return false;
+  if (viewer.nativeScope && nativeProfile()?.main !== true) return false;
+  const key = "vortx.web.activeProfile.v1" + (viewer.nativeScope ? "." + viewer.nativeScope : "");
+  try { return localStorage.getItem(key) === id; } catch { return false; }
+}
+
 // The installed-add-on store. The web client has no account engine (that is the native app's job), so
 // it keeps the list of installed add-on transport URLs in localStorage and resolves their manifests
 // on boot. Cinemeta is always present so Home and Detail work out of the box; the user adds stream
@@ -130,7 +148,7 @@ export function sourcePreferenceProfile(accountId?: string) {
 const STORAGE_KEY = "vortx.web.addons.v1";
 
 /** The persisted transport URLs (manifest.json links), Cinemeta first, then user-added. */
-export function installedUrls(): string[] {
+export function installedUrls(purpose?: "search"): string[] {
   if (nativeBlockedScope) return [];
   const profile = nativeProfile();
   if (nativeProjection && !profile) return [];
@@ -141,7 +159,12 @@ export function installedUrls(): string[] {
     const urls = (nativeProjection!.addonOrderByProfile[profile.id] ?? []).map((key) => byIdentity.get(key)?.addon?.transportUrl as string)
       .filter((url) => typeof url === "string" && /^https:\/\//i.test(url));
     let edits: Record<string, { added: boolean; basis: string }> = {};
-    try { edits = JSON.parse(localStorage.getItem(nativeKey(STORAGE_KEY + ".edits")) ?? "{}"); } catch { /* optional */ }
+    // An unreadable edit may be a withdrawal. Never restore its provider for Search.
+    try {
+      edits = JSON.parse(localStorage.getItem(nativeKey(STORAGE_KEY + ".edits")) ?? "{}");
+      if (purpose === "search" && (!edits || typeof edits !== "object" || Array.isArray(edits) ||
+          Object.values(edits).some(edit => typeof edit?.added !== "boolean" || typeof edit.basis !== "string"))) return [];
+    } catch { if (purpose === "search") return []; }
     const apply = (url: string, added: boolean): void => {
       const index = urls.findIndex((value) => addonIdentity(value) === addonIdentity(url));
       if (added && index < 0) urls.push(url);
@@ -155,17 +178,61 @@ export function installedUrls(): string[] {
       for (const edit of nativePending().addons) apply(edit.url, edit.added);
     }
     const disabled = new Set((profile.settings.disabledAddons as string[]).map(nativeAddonIdentity));
-    return [CINEMETA_URL, ...urls.filter((url) => url !== CINEMETA_URL && !disabled.has(nativeAddonIdentity(url)))];
+    // The built-in metadata fallback does not authorise sending a search to a disabled installation.
+    const defaults = purpose === "search" && disabled.has(nativeAddonIdentity(CINEMETA_URL)) ? [] : [CINEMETA_URL];
+    return [...defaults, ...urls.filter((url) => url !== CINEMETA_URL && !disabled.has(nativeAddonIdentity(url)))];
   }
   let saved: string[] = [];
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) saved = JSON.parse(raw) as string[];
+    if (raw !== null) saved = JSON.parse(raw) as string[];
+    if (purpose === "search" && (!Array.isArray(saved) || saved.some(url => typeof url !== "string"))) return [];
   } catch {
+    if (purpose === "search") return [];
     saved = [];
   }
   const urls = Array.isArray(saved) ? saved.filter((u) => typeof u === "string") : [];
   return urls.includes(CINEMETA_URL) ? urls : [CINEMETA_URL, ...urls];
+}
+
+/** A shared installation grants access to its catalogue, never to its owner's watch flags.
+ *  For native secondary viewers require a distinct live installation and an own-account binding. */
+export function ownsCatalogueWatch(transport: string): boolean {
+  try {
+    const view = nativeProjection;
+    const selected = sourcePreferenceProfile(sessionOwner().session?.account.id);
+    if (!selected || nativeProjection !== view) return false;
+    if (!view) {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]");
+      return selected.owner && Array.isArray(saved) && saved.some(url =>
+        typeof url === "string" && url.trim().replace(/^stremio:\/\//i, "https://") === transport);
+    }
+    const profile = nativeProfile();
+    const entries = view.addonsByProfile[selected.id];
+    const identity = nativeAddonIdentity(transport);
+    if (!profile || profile.id !== selected.id || !view.ownerProfileId || !Array.isArray(view.ownerAddons) ||
+        entries.filter(row => row.live && row.identity === identity && row.addon?.transportUrl === transport).length !== 1 ||
+        !view.addonOrderByProfile[selected.id].includes(identity)) return false;
+    if (profile.main) return selected.owner && profile.id === view.ownerProfileId &&
+      view.ownerAddons.some(row => row.live && row.identity === identity && row.addon?.transportUrl === transport);
+    const account = JSON.parse(profile.binding)?.account;
+    return !selected.owner && profile.id !== view.ownerProfileId && account?.kind === "own" &&
+      typeof account.value === "string" && !!account.value.trim() && entries !== view.ownerAddons &&
+      !view.ownerAddons.some(row => row.identity === identity) &&
+      !Object.entries(view.addonsByProfile).some(([id, list]) => id !== selected.id && list.some(row => row.identity === identity));
+  } catch { return false; }
+}
+
+/** The default catalogue is pinned for ordinary navigation, even when the profile has
+ *  disabled it. Optional requests must still honour that explicit choice. */
+export function allowsFocusMetadata(): boolean {
+  if (nativeBlockedScope) return false;
+  if (!nativeProjection) return true;
+  const profile = nativeProfile();
+  if (!profile || profile.pending || profile.locked || profile.kids) return false;
+  const disabled = profile.settings.disabledAddons;
+  return Array.isArray(disabled) && disabled.every(url => typeof url === "string" &&
+    nativeAddonIdentity(url) !== nativeAddonIdentity(CINEMETA_URL));
 }
 
 const addonIdentity = nativeAddonIdentity;
@@ -200,12 +267,15 @@ export function isReviewedCommunityAddon(addon: Addon): boolean { return reviewe
  *  show its own error); a user add-on failing is dropped from this session's list. */
 export async function loadInstalledAddons(checked?: Addon): Promise<Addon[]> {
   const urls = installedUrls();
+  const ready = measureAddonReadiness(urls.length);
   const results = await Promise.allSettled(urls.map(url =>
     checked?.transportUrl === url && reviewed.has(checked) ? checked : loadAddon(url)));
   const addons: Addon[] = [];
   for (const r of results) {
     if (r.status === "fulfilled") addons.push(r.value);
+    else if (ready && r.reason instanceof AddonHttpError) ready.failed(r.reason.status);
   }
+  ready?.finish(addons.length);
   return addons;
 }
 
@@ -227,6 +297,9 @@ export function registerAddonsSyncPusher(fn: ((hint?: AddonSyncHint) => void) | 
 export class AddonEditUnavailable extends Error {}
 
 export function addonEditNotice(): string | null {
+  const protection = liveLocks();
+  if (protection.protectedSettings && (!protection.available || installedUrls().some(protection.protects)))
+    return "Live source edits are locked on this device. The signed-in owner can change this in Live.";
   if (nativeBlockedScope) return "Your add-ons are unavailable. Open Settings and select Sync now to retry.";
   if (!nativeProjection) return null;
   const profile = nativeProfile();
@@ -430,9 +503,22 @@ export function hasWatchClockWarning(): boolean {
 export function browserLibraryItems(): MetaItem[] {
   return browserLibraryRows(mediaTarget()?.key(LIBRARY_KEY) ?? null);
 }
+// Browser bookmarks can remember a movie's displayed runtime without adding a
+// field to an account projection, progress record or synced Library item.
+function browserBookmark(value: unknown): MetaItem | null {
+  const item = libraryItem(value);
+  if (!item) return null;
+  const minutes = movieMinutes(value as MetaItem);
+  if (minutes) item.runtime = minutes + " min";
+  return item;
+}
 function browserLibraryRows(key: string | null): MetaItem[] {
   const current = key && readLibrary(key);
-  return current ? current.rows.map(libraryItem).filter(item => item !== null) : [];
+  const locks = liveLocks();
+  return current ? current.rows.flatMap(row => {
+    const item = browserBookmark(row);
+    return item && locks.allowsTitle(row) ? [item] : [];
+  }) : [];
 }
 
 /** Capture one exact profile for a whole Home read. Never look the viewer up again
@@ -455,11 +541,33 @@ export function homeProfile(accountId?: string) {
       return rows.filter(({ type, id }) => browserSaves.get(JSON.stringify([slot, id])) === type ||
         received?.has(JSON.stringify([type, id])));
     },
+    confirmedHistory() {
+      try { return openWatchHistory(target.id, target.binding)?.confirmed() ?? null; }
+      catch { return null; }
+    },
+    finishedEpisodes(series: string, ids: string[]) {
+      try {
+        const archive = openWatchHistory(target.id, target.binding);
+        if (!archive) return null;
+        const { ids: done, limited } = playedEpisodeIds(target, series, ids, "inventory");
+        if (limited) return "limited" as const;
+        for (const id of archive.markedEpisodes(series)) done.add(id);
+        return done;
+      } catch { return null; } // Unreadable finishes cannot mean that all episodes remain.
+    },
+    libraryTimes() {
+      const older: CWEntry[] = [];
+      const locks = liveLocks();
+      const progress = profile ? foldContinueWatching(rawCW(target, undefined, older, locks), cwIdentity).concat(older)
+        .filter(locks.allowsTitle) : this.history();
+      return { progress, time: libraryTiming(progress, profile ? nativeWatchHistory(profile) : null) };
+    },
     history(): CWEntry[] {
-      const known = homeProgress.get(key(CW_KEY));
-      const rows = profile ? rawCW(target) : readCWKey(key(CW_KEY), key(CW_TOMBSTONE_KEY))
+      const known = profile ? undefined : viewerProgress(key(CW_KEY));
+      const locks = liveLocks();
+      const rows = profile ? rawCW(target, undefined, undefined, locks) : readCWKey(key(CW_KEY), key(CW_TOMBSTONE_KEY))
         .filter(row => known?.get(row.resumeId) === progressProof(row));
-      return foldContinueWatching(rows, cwIdentity);
+      return foldContinueWatching(rows, cwIdentity).filter(locks.allowsTitle);
     },
   };
 }
@@ -497,7 +605,7 @@ function changeBrowserSave(id: string, addIfMissing?: MetaItem): boolean {
 
 /** Add or remove a title; return its actual membership even if storage rejected the edit. */
 export function toggleLibrary(item: MetaItem): boolean {
-  const valid = libraryItem(item);
+  const valid = browserBookmark(item);
   if (!valid) return false;
   changeBrowserSave(valid.id, valid);
   return inLibrary(valid.id);
@@ -639,19 +747,21 @@ function cwIdentity(entry: CWEntry): ContinueWatchingIdentity {
   };
 }
 
-function readCWTombstones(key: string): CWTombstone[] {
+function readCWTombstones(key: string, strict = false): CWTombstone[] {
   try {
-    const raw = localStorage.getItem(key);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(parsed)) return [];
-    return (parsed as CWTombstone[]).filter(
+    const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
+    if (!Array.isArray(parsed)) throw Error("Invalid finish records");
+    const markers = (parsed as CWTombstone[]).filter(
       (entry) =>
         entry &&
         Array.isArray(entry.keys) &&
         entry.keys.every((value) => typeof value === "string") &&
         Number.isFinite(entry.removedAt),
     );
-  } catch {
+    if (strict && markers.length !== parsed.length) throw Error("Incomplete finish records");
+    return markers;
+  } catch (error) {
+    if (strict) throw error;
     return [];
   }
 }
@@ -703,18 +813,43 @@ function readCWKey(key: string, tombstoneKey: string): CWEntry[] {
 
 // Legacy progress from multiple viewers may share a browser key. Only confirmed
 // plays and accepted sync entries in this session may explain recommendations.
-const homeProgress = new Map<string, Map<string, string>>();
+const homeProgress = new Map<string, { viewer: string; proofs: Map<string, string> }>();
 function progressProof(row: CWEntry): string {
-  return JSON.stringify([row.type, row.id, row.updatedAt]);
+  // A tied timestamp can leave a different viewer’s title or position on disk.
+  return canonicalJSONHashSync(JSON.stringify([row.type, row.id, row.updatedAt, row.name, row.position, row.duration]), "history-row-v1");
 }
+
+function progressViewer(key: string) {
+  const { session, mode, revision } = sessionOwner();
+  if (mode === "blocked" || profileStore.hasNativeProfiles() || !canDisplaySavedPosters(revision)) return null;
+  if (!session) {
+    const selected = profileStore.selectedStorageProfile();
+    return selected && !selected.kids && key === scopedBaseKey(CW_KEY, selected.owner ? "" : selected.id)
+      ? JSON.stringify([revision, selected.id]) : null;
+  }
+  // Incoming progress may be for an inactive overlay. The base key belongs to
+  // the admitted main, whose account identity can change under one local ID.
+  const id = key === CW_KEY ? profileStore.profiles()[0]?.id : key.slice(CW_KEY.length + 1);
+  const slot = id ? profileStore.movieCountSlot(id) : null;
+  return slot == null ? null : JSON.stringify([revision, session.account.id, id, slot]);
+}
+
+function viewerProgress(key: string) {
+  const known = homeProgress.get(key);
+  return known && known.viewer === progressViewer(key) ? known.proofs : undefined;
+}
+
 function rememberHomeProgress(key: string, rows: CWEntry[]): void {
-  const proofs = homeProgress.get(key) ?? new Map<string, string>();
+  const viewer = progressViewer(key);
+  if (!viewer) return;
+  const previous = homeProgress.get(key);
+  const proofs = previous?.viewer === viewer ? previous.proofs : new Map<string, string>();
   for (const row of rows.slice(0, 40)) {
     proofs.delete(row.resumeId);
     proofs.set(row.resumeId, progressProof(row));
     if (proofs.size > 40) proofs.delete(proofs.keys().next().value!);
   }
-  homeProgress.set(key, proofs);
+  homeProgress.set(key, { viewer, proofs });
 }
 
 /** Files have a separate, device-only collection. Nothing in a file becomes a playback,
@@ -726,14 +861,16 @@ export function openWatchHistory(id: string, binding?: string, mounted: () => bo
     const profile = nativeProjection.profiles.find(row => row.id === selected.id);
     return profile && nativeWatchHistory(profile) ? selected : null;
   }
-  return historyArchive(id, binding, viewer, () => {
+  return historyArchive(id, binding, viewer, (completedOnly) => {
     const target = mediaTarget(profileStore.selectedStorageProfile());
     if (!target || target.id !== id || target.binding !== binding || target.kids) return null;
     const { profile, key } = target;
     const native = profile ? nativeWatchHistory(profile) : null;
     if (profile && !native) return null;
+    // Continue Watching is partial progress. Avoid scanning it for a film rail.
+    if (completedOnly) return native ?? { entries: [], skipped: 0, retired: new Map<string, number>() };
     const entries = [...(native?.entries ?? [])];
-    const known = homeProgress.get(key(CW_KEY));
+    const known = profile ? undefined : viewerProgress(key(CW_KEY));
     for (const row of rawCW(target)) {
       // Shared historical browser keys have no owner evidence after reload.
       if (row.nativeAccepted || (!profile && known?.get(row.resumeId) !== progressProof(row))) continue;
@@ -742,12 +879,21 @@ export function openWatchHistory(id: string, binding?: string, mounted: () => bo
         durationMs: Math.round(row.duration * 1000), timesWatched: 0 });
     }
     return { entries, skipped: native?.skipped ?? 0, retired: native?.retired ?? new Map<string, number>(),
-      canonical: native?.canonical };
-  }, mounted);
+      canonical: native?.canonical, retiredEpisodeParents: native?.retiredEpisodeParents };
+  }, mounted, () => profileStore.movieCountSlot(id));
+}
+
+/** Reuse the history viewer gate without parsing or promoting imported files. */
+export function completedMovieIds(): ReadonlySet<string> | null {
+  try {
+    const target = mediaTarget(profileStore.selectedStorageProfile());
+    if (!target || target.kids) return null;
+    return openWatchHistory(target.id, target.binding)?.watchedMovies() ?? null;
+  } catch { return null; }
 }
 
 /** Every stored progress entry (one per played id), most-recently-watched first. */
-function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWEntry[] {
+function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>, libraryMovies?: CWEntry[], locks?: LiveLocks): CWEntry[] {
   if (nativeBlockedScope || !target) return [];
   const { profile, key: keyFor } = target;
   if (profile) {
@@ -764,14 +910,14 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWE
     });
     const remote: CWEntry[] = [];
     for (const row of view.continueByProfile[profile.id] ?? []) {
-      if (typeof row.type !== "string") continue;
+      if (typeof row.type !== "string" || (locks && !locks.allowsTitle(row))) continue;
       const winner = fromNative(row);
       if (!isTombstoned(winner, finishes)) {
         remote.push(winner);
         continue;
       }
       for (const alternate of view.episodeAlternatesByProfile?.[profile.id]?.[row.id] ?? []) {
-        if (alternate.type !== row.type) continue;
+        if (alternate.type !== row.type || (locks && !locks.allowsTitle(alternate))) continue;
         // An opaque video ID is unique only within its original title. Check that
         // provider's marks before promoting the episode to the visible title.
         const original = fromNative(alternate);
@@ -799,7 +945,10 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWE
         const keys = episode.size ? episode : continueWatchingIdentityKeys({ ...row, aliases: [row.resumeId, ...row.aliases] });
         return { keys: [...keys], removedAt: row.removedAt };
       })] : [];
-    for (const row of [...remote, ...local, ...queued]) {
+    // Only a Library read includes movies beyond the Home cap. Run them through
+    // the same dismissal, queued-edit and fresh local position checks as the rail.
+    const older = libraryMovies ? nativeLibraryMovieTail(profile).filter(row => !locks || locks.allowsTitle(row)).map(fromNative) : [];
+    for (const row of [...remote, ...older, ...local, ...queued]) {
       const key = canonicalPlaybackIdentity(row.resumeId, row.type) ?? row.resumeId;
       const dirty = queued.includes(row);
       // A pending title dismissal owns the overlay until acknowledged. A finish yields to a newer rewatch.
@@ -818,6 +967,13 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWE
         byKey.set(key, row);
       }
     }
+    // These exact movie winners need neither episode folding nor another sort.
+    if (libraryMovies) for (const row of older) {
+      const key = canonicalPlaybackIdentity(row.resumeId, row.type) ?? row.resumeId;
+      if (byKey.get(key) !== row) continue;
+      libraryMovies.push(row);
+      byKey.delete(key);
+    }
     return [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
   return readCWKey(keyFor(CW_KEY), keyFor(CW_TOMBSTONE_KEY));
@@ -826,7 +982,8 @@ function rawCW(target = mediaTarget(), promotedFrom?: Map<CWEntry, string>): CWE
 /** In-progress titles for the rail, most-recent first, collapsed to ONE card per title (a series with
  *  several watched episodes shows once and links to its Detail). */
 export function continueWatching(): CWEntry[] {
-  return foldContinueWatching(rawCW(), cwIdentity);
+  const locks = liveLocks();
+  return foldContinueWatching(rawCW(mediaTarget(), undefined, undefined, locks), cwIdentity).filter(locks.allowsTitle);
 }
 
 /** The saved resume position (seconds) for a PLAYED id (episode id for a series), or 0 if none. */
@@ -837,15 +994,93 @@ export function cwPosition(resumeId: string): number {
   );
 }
 
-/** Read once per season render. Keep exact episode ids and the most recent matching position. */
+/** Index this viewer's newest positions once. Provider aliases can depend on the stored media type. */
 export function cwProgressForEpisodes(resumeIds: readonly string[]): number[] {
   const entries = rawCW();
+  const types = new Set<string>();
+  const newest = new Map<string, number>();
+  entries.forEach((entry, index) => {
+    const key = canonicalPlaybackIdentity(entry.resumeId, entry.type);
+    if (!key || newest.has(key)) return;
+    types.add(entry.type);
+    newest.set(key, index);
+  });
   return resumeIds.map((id) => {
-    const e = entries.find(
-      (entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) === canonicalPlaybackIdentity(id, entry.type),
-    );
+    let index = entries.length;
+    for (const type of types) {
+      const key = canonicalPlaybackIdentity(id, type);
+      if (key) index = Math.min(index, newest.get(key) ?? index);
+    }
+    const e = entries[index];
     return e && e.duration > 0 ? Math.min(1, e.position / e.duration) : 0;
   });
+}
+
+/** A bulk edit never overrides a resume, including a zero-duration one or an
+ *  older browser position which lacks the proof required for a history export. */
+export function unplayedEpisodes(seriesId: string, ids: readonly string[]): string[] {
+  const target = mediaTarget(profileStore.selectedStorageProfile());
+  if (!target || target.kids || (target.profile && watchOrderUnresolved(target.profile))) return [];
+  // Browsing may recover from a failed read by showing an empty rail. An edit
+  // cannot take that as evidence that there is no existing viewer decision.
+  const local: CWEntry[] = JSON.parse(localStorage.getItem(target.key(CW_KEY)) ?? "[]");
+  if (!Array.isArray(local) || local.some(row => typeof row?.resumeId !== "string" || typeof row.type !== "string")) {
+    throw Error("Unreadable progress");
+  }
+  const rows = target.profile ? [...local, ...rawCW(target)] : local;
+  const decisions = new Set(rows.map(row => canonicalPlaybackIdentity(row.resumeId, row.type)));
+  if (decisions.has(canonicalPlaybackIdentity(seriesId, "series"))) return [];
+  const finished = playedEpisodeIds(target, seriesId, ids, true).ids;
+  return ids.filter(id => !finished.has(id) && !decisions.has(canonicalPlaybackIdentity(id, "series")));
+}
+
+/** Only this viewer's exact finishes and explicit local decisions lift the spoiler cover. */
+export function completedEpisodeIds(seriesId: string, resumeIds: readonly string[],
+  acceptMark?: (id: string) => boolean, manual?: Set<string>): Set<string> {
+  manual?.clear();
+  const target = mediaTarget();
+  if (!target || target.kids || !seriesId) return new Set();
+  const result = playedEpisodeIds(target, seriesId, resumeIds).ids;
+  // A mark is for display. Preserve the actual playback evidence used by Series Mixes.
+  if (!acceptMark) return result;
+  try {
+    const marks = openWatchHistory(target.id, target.binding)?.markedEpisodes(seriesId);
+    if (marks?.size) for (const id of resumeIds) if (marks.has(id) && acceptMark(id)) {
+      result.add(id);
+      manual?.add(id);
+    }
+  } catch { /* An unavailable optional archive cannot establish a manual mark. */ }
+  return result;
+}
+
+const episodeFinishLimit = 100;
+
+function playedEpisodeIds(target: NonNullable<ReturnType<typeof mediaTarget>>, seriesId: string,
+  resumeIds: readonly string[], strict: boolean | "inventory" = false) {
+  const result = new Set<string>();
+  const markers = readCWTombstones(target.key(CW_TOMBSTONE_KEY), !!strict).filter(isEpisodeFinish);
+  // The log is bounded across all titles. Once full, absence can mean eviction.
+  // A pending copy of a local finish must not count toward the limit twice.
+  let limited = markers.length >= episodeFinishLimit;
+  if (target.profile) {
+    const scope = target.profile.main ? "" : target.profile.id;
+    const pending = (nativePending().progress[scope]?.tombstones ?? []).filter(isEpisodeFinish);
+    limited ||= pending.length >= episodeFinishLimit;
+    markers.push(...pending);
+  }
+  const finished = new Set(markers.flatMap(marker => marker.keys));
+  if (finished.size) {
+    const title = { id: seriesId, type: "series" };
+    const missing = strict === "inventory" ? new Set([...finished].filter(key => episodeFinishForSeries(key, seriesId))) : null;
+    for (const id of resumeIds) {
+      for (const key of episodeFinishKeys(title, id)) if (finished.has(key)) {
+        result.add(id);
+        missing?.delete(key);
+      }
+    }
+    if (missing?.size) throw Error("Incomplete episode listing");
+  }
+  return { ids: result, limited };
 }
 
 /** The PLAYED id to resume for a title (e.g. the last-watched episode id of a series), or null if the
@@ -867,8 +1102,33 @@ export function cwResumeId(titleId: string): string | null {
 export interface ProgressSyncHint { entry?: CWEntry; removal?: CWTombstone; scope: string; binding?: string }
 let cwSyncPusher: ((hint?: ProgressSyncHint) => void) | null = null;
 let progressAdmission: (() => (() => boolean)) | null = null;
-export function captureProgressAdmission(): () => boolean {
-  return progressAdmission?.() ?? (() => true);
+/** An opted-in movie play keeps the exact viewer and consent from before playback.
+ *  Import, clear, off/on and viewer changes cannot confer credit at the end. */
+export function captureProgressAdmission(item?: { id: string; type: string; resumeId?: string }):
+  (() => boolean) & { movieEnd?: () => void } {
+  const admitted = progressAdmission?.() ?? (() => true);
+  if (item?.type !== "movie" || (item.resumeId ?? item.id) !== item.id) return admitted;
+  try {
+    const id = item.id;
+    const selected = sourcePreferenceProfile(sessionOwner().session?.account.id);
+    if (!selected || !admitted()) return admitted;
+    const archive = openWatchHistory(selected.id, selected.binding);
+    const original = archive?.movieCounts();
+    if (!archive || !original?.on) return admitted;
+    let ended = false;
+    return Object.assign(() => admitted(), {
+      movieEnd() {
+        if (ended) return;
+        ended = true;
+        try {
+          if (!admitted() || !original.current() || item.id !== id || item.type !== "movie" ||
+              (item.resumeId ?? id) !== id) return;
+          const live = archive.movieCounts();
+          if (live?.on && live.grant === original.grant && admitted()) live.finish(id);
+        } catch { /* Losing optional local counts must not interrupt playback. */ }
+      },
+    });
+  } catch { return admitted; }
 }
 export function registerCwSyncPusher(fn: ((hint?: ProgressSyncHint) => void) | null,
   admission: (() => (() => boolean)) | null = null): void {
@@ -930,7 +1190,7 @@ export function mergeCWTombstones(left: CWTombstone[], right: CWTombstone[]): CW
   // A run through a long season must not evict deliberate title dismissals.
   let episodes = 0, titles = 0;
   return merged.sort((a, b) => b.removedAt - a.removedAt)
-    .filter((marker) => isEpisodeFinish(marker) ? ++episodes <= 100 : ++titles <= 100);
+    .filter((marker) => isEpisodeFinish(marker) ? ++episodes <= episodeFinishLimit : ++titles <= 100);
 }
 
 function writeCWTombstone(key: string, keys: Set<string>, removedAt: number): void {
@@ -1025,14 +1285,15 @@ function titleRemovalKeys(seed: ContinueWatchingIdentity, entries: CWEntry[]): S
 }
 
 /** Remove a title from Continue Watching (every played-id entry that shares this display id). */
-export function clearProgress(id: string): void {
+export function clearProgress(id: string, type?: string): void {
   const target = mediaTarget();
   if (!target) return;
   const { key, scope, binding } = target;
   const entries = rawCW(target);
   const rows = foldContinueWatching(entries, cwIdentity);
-  const visible = rows.find((entry) => entry.id === id) ??
-    rows.find((entry) => entry.id.trim().toLowerCase() === id.trim().toLowerCase());
+  const visible = type === undefined
+    ? rows.find(entry => entry.id === id) ?? rows.find(entry => entry.id.trim().toLowerCase() === id.trim().toLowerCase())
+    : rows.find(entry => entry.type === type && entry.id === id);
   if (!visible) return;
   const removalKeys = titleRemovalKeys(cwIdentity(visible), entries);
   if (mediaTarget()?.key(CW_KEY) !== key(CW_KEY)) return;
@@ -1058,11 +1319,11 @@ function persistCW(key: string, entries: CWEntry[], played?: CWEntry): void {
  *  overlay profile, mirroring how mergeLibrary always targets the base key. Union by canonical resumeId; a fresher
  *  local entry (newer updatedAt) is never clobbered. Only in-progress entries (0 < position/duration <
  *  0.95) are kept. Returns whether anything changed (so the caller can trigger a re-render). */
-export function mergeContinueWatching(entries: CWEntry[]): boolean {
-  return mergeContinueWatchingAt(CW_KEY, CW_TOMBSTONE_KEY, entries);
+export function mergeContinueWatching(entries: CWEntry[], afterAdmission?: (() => void)[]): boolean {
+  return mergeContinueWatchingAt(CW_KEY, CW_TOMBSTONE_KEY, entries, afterAdmission);
 }
 
-function mergeContinueWatchingAt(key: string, tombstoneKey: string, entries: CWEntry[]): boolean {
+function mergeContinueWatchingAt(key: string, tombstoneKey: string, entries: CWEntry[], afterAdmission?: (() => void)[]): boolean {
   const tombstones = readCWTombstones(tombstoneKey);
   const incoming = entries.filter(
     (entry) =>
@@ -1076,7 +1337,6 @@ function mergeContinueWatchingAt(key: string, tombstoneKey: string, entries: CWE
       !isTombstoned(entry, tombstones),
   );
   if (!incoming.length) return false;
-  rememberHomeProgress(key, incoming);
   const existing = readCWKey(key, tombstoneKey);
   const byResume = new Map<string, CWEntry>();
   let changed = false;
@@ -1098,14 +1358,26 @@ function mergeContinueWatchingAt(key: string, tombstoneKey: string, entries: CWE
   for (const entry of incoming) merge(entry, true);
   // Canonical variants already present on disk collapse on the next real merge too.
   if (byResume.size < existing.length) changed = true;
-  if (!changed) return false;
   const next = [...byResume.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 40);
-  try {
-    localStorage.setItem(key, JSON.stringify(next));
-  } catch {
-    /* best-effort */
+  if (changed) {
+    try { localStorage.setItem(key, JSON.stringify(next)); }
+    catch { return false; }
   }
-  return true;
+  // Confirm only exact received winners. A stale projection must neither displace
+  // this visit's newer proof nor vouch for a different viewer's on-disk row.
+  const winners = new Map(next.map(row => [row.resumeId, row]));
+  const accepted = new Set<CWEntry>();
+  for (const entry of incoming) {
+    const winner = winners.get(entry.resumeId);
+    if (winner && (entry === winner || (entry.updatedAt === winner.updatedAt &&
+        progressProof(entry) === progressProof(winner)))) accepted.add(winner);
+  }
+  if (accepted.size) {
+    const confirm = () => rememberHomeProgress(key, [...accepted]);
+    if (afterAdmission) afterAdmission.push(confirm);
+    else confirm();
+  }
+  return changed;
 }
 
 // --- Per-profile (scoped) hydration -------------------------------------------------------------
@@ -1145,9 +1417,9 @@ export function mergeLibraryForScope(scope: string, items: unknown): boolean {
 }
 
 /** Merge a profile's synced continue-watching into its scoped key (union by resumeId, fresher wins). */
-export function mergeContinueWatchingForScope(scope: string, entries: CWEntry[]): boolean {
+export function mergeContinueWatchingForScope(scope: string, entries: CWEntry[], afterAdmission?: (() => void)[]): boolean {
   const key = scopedBaseKey(CW_KEY, scope);
-  return mergeContinueWatchingAt(key, scopedBaseKey(CW_TOMBSTONE_KEY, scope), entries);
+  return mergeContinueWatchingAt(key, scopedBaseKey(CW_TOMBSTONE_KEY, scope), entries, afterAdmission);
 }
 
 /** Merge remote timestamped removals before live hydration, then prune any now-covered local rows. */
@@ -1188,29 +1460,51 @@ export function mergeContinueWatchingTombstonesForScope(scope: string, incoming:
 const RECENT_KEY = "vortx.web.recent.v1";
 const RECENT_MAX = 8;
 
+/** Legacy local slots belong to guests. A signed-in viewer may already be active before
+ * its native projection arrives, so the presence of a projection cannot identify a guest. */
+function recentTarget() {
+  const { session, revision } = sessionOwner();
+  const account = session?.account.id;
+  const selected = sourcePreferenceProfile(account);
+  if (!selected || !canDisplaySavedPosters(revision)) return null;
+  const key = account
+    ? "vortx.web.account-recent." + canonicalJSONHashSync([account, selected.id, selected.nativeScope,
+        selected.binding ?? null, selected.owner], "recent-search-viewer-v1")
+    : scopedBaseKey(RECENT_KEY, selected.owner ? "" : selected.id);
+  const legacy = selected.nativeScope && selected.binding
+    ? nativeProfileKey(RECENT_KEY, selected.nativeScope, selected.id, selected.binding) : null;
+  const current = () => {
+    const active = sourcePreferenceProfile(account);
+    return active?.id === selected.id && active.binding === selected.binding && active.owner === selected.owner &&
+      active.nativeScope === selected.nativeScope && canDisplaySavedPosters(revision);
+  };
+  return { key, legacy, current };
+}
+
+function readRecent(target: NonNullable<ReturnType<typeof recentTarget>>): string[] {
+  const raw = localStorage.getItem(target.key) ?? (target.legacy && localStorage.getItem(target.legacy));
+  const parsed: unknown = raw ? JSON.parse(raw) : [];
+  return Array.isArray(parsed) && target.current() ? parsed.filter(s => typeof s === "string") : [];
+}
+
 /** Recent search queries, newest first. */
 export function recentSearches(): string[] {
-  if (nativeBlockedScope || (nativeProjection && (!nativeProfile() || nativeProfile()!.pending || nativeProfile()!.locked || nativeProfile()!.kids))) return [];
   try {
-    const raw = localStorage.getItem(scopedKey(RECENT_KEY));
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? (parsed as string[]).filter((s) => typeof s === "string") : [];
-  } catch {
-    return [];
-  }
+    const target = recentTarget();
+    return target ? readRecent(target) : [];
+  } catch { return []; }
 }
 
 /** Record a search query (trimmed, de-duped case-insensitively, capped). */
 export function addRecentSearch(query: string): void {
-  if (nativeBlockedScope || (nativeProjection && (!nativeProfile() || nativeProfile()!.pending || nativeProfile()!.locked || nativeProfile()!.kids))) return;
   const q = query.trim();
   if (!q) return;
-  const next = [q, ...recentSearches().filter((s) => s.toLowerCase() !== q.toLowerCase())].slice(0, RECENT_MAX);
   try {
-    localStorage.setItem(scopedKey(RECENT_KEY), JSON.stringify(next));
-  } catch {
-    /* storage disabled or full: best-effort */
-  }
+    const target = recentTarget();
+    if (!target) return;
+    const next = [q, ...readRecent(target).filter(s => s.toLowerCase() !== q.toLowerCase())].slice(0, RECENT_MAX);
+    if (target.current()) localStorage.setItem(target.key, JSON.stringify(next));
+  } catch { /* Storage disabled or full. */ }
 }
 
 /** Remove a title from the Library by id (the rail × control). */
@@ -1255,11 +1549,16 @@ function keepBrowserPermissions(settings: object, previous: string | null = null
  *  credential-bearing for the export UI to warn on. */
 export function exportBackup(): string {
   const data: Record<string, unknown> = {};
+  const locks = liveLocks();
   for (const key of BACKUP_KEYS) {
+    if (key === STORAGE_KEY && (locks.protectedSettings || locks.restricted)) continue;
+    if (key === RECENT_KEY && recentTarget()?.key !== RECENT_KEY) continue;
     const raw = localStorage.getItem(key);
     if (raw == null) continue;
     try {
-      data[key] = JSON.parse(raw);
+      const value = JSON.parse(raw);
+      data[key] = locks.restricted && (key === LIBRARY_KEY || key === CW_KEY) && Array.isArray(value)
+        ? value.filter(row => libraryText(row?.type) && libraryText(row?.id) && locks.allowsTitle(row)) : value;
     } catch {
       // skip a corrupt key rather than fail the whole export
     }
@@ -1328,6 +1627,7 @@ export function importBackup(json: string): boolean {
     if (!data || typeof data !== "object" || Array.isArray(data)) return false;
     const keys = BACKUP_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(data, key));
     if (!keys.length || keys.some((key) => !validBackupValue(key, data[key]))) return false;
+    if (keys.includes(STORAGE_KEY) && liveLocks().protectedSettings) return false;
     const settings = data["vortx.web.settings.v1"];
     const writes: Record<string, string> = {};
     if (settings && typeof settings === "object") {
@@ -1335,7 +1635,10 @@ export function importBackup(json: string): boolean {
       Object.assign(settings, plan.active);
       Object.assign(writes, plan.writes);
     }
-    for (const key of keys) writes[key] = JSON.stringify(data[key]);
+    for (const key of keys) {
+      if (key === RECENT_KEY && recentTarget()?.key !== RECENT_KEY) continue;
+      writes[key] = JSON.stringify(data[key]);
+    }
     const changes = Object.entries(writes).map(([key, next]) => ({ key, previous: localStorage.getItem(key), next }));
     for (const change of changes) {
       if (change.key === "vortx.web.settings.v1" && settings && typeof settings === "object") {

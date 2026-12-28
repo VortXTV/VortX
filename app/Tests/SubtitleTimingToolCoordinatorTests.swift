@@ -389,7 +389,99 @@ private typealias C = SubtitleTimingContract
     check(coordinator.earTool == nil, "a new load closes the ear bar")
 }
 
+@MainActor private func driftFromConfirmedLines() {
+    for reversed in [false, true] { checkDriftOrder(reversed: reversed) }
+}
+
+@MainActor private func checkDriftOrder(reversed: Bool) {
+    let player = FakePlayer()
+    let defaults = freshDefaults()
+    let coordinator = makeCoordinator(player, defaults: defaults)
+    func scope(_ cut: String) -> SubtitleTimingScope {
+        let fingerprint = SubtitleReleaseFingerprint.releaseFingerprint(releaseName: cut + ".1080p.x264")
+        return SubtitleTimingScope(contentKey: "tt0000001:1:2", releaseFingerprint: fingerprint)!
+    }
+    let first = scope("Theatrical"), second = scope("Extended")
+    check(first == second, "the release-quality fingerprint cannot identify an edit")
+    coordinator.didLoad(scope: first, profile: Fixture.profile, resetsDelay: false)
+    let key = SubtitleTimingKey(scope: first, subtitleKey: Fixture.keyA)!
+    func saved() -> SubtitleTimingRecord? {
+        coordinator.flush()
+        return SubtitleTimingMemory.record(for: key, profile: Fixture.profile, defaults: defaults)
+    }
+    let cues = [SubtitleTimedCue(startMs: 24_000, endMs: 25_000, text: "First"),
+                SubtitleTimedCue(startMs: 504_000, endMs: 505_000, text: "Second")]
+    func mount() {
+        coordinator.didMount(subtitleKey: Fixture.keyA, kind: .addon, url: Fixture.urlA,
+            mount: player.action(Fixture.keyA), prepare: player.prepareAction(), cues: { cues })
+        coordinator.didReceive(.mounted(url: Fixture.urlA))
+        coordinator.didReceive(.verdict(url: Fixture.urlA, .noReference))
+    }
+    func match(_ index: Int, heard: Int64, apply: Bool = true) {
+        coordinator.openLineTool(paused: false, positionMs: 0)
+        coordinator.playbackPaused(atMs: heard + C.LINE_REACTION_MS, byTool: false)
+        player.runJobs()
+        guard let list = coordinator.linePicker else { check(false, "missing line list"); return }
+        coordinator.compareLine(index, from: list.presentation)
+        guard let comparison = coordinator.linePicker?.comparison else { check(false, "missing preview"); return }
+        _ = coordinator.finishComparison(comparison.id, apply: apply)
+        coordinator.closeTool(.line)
+    }
+    mount()
+    if reversed { coordinator.nudge(0.3) }
+    let manual = saved()
+    check(manual == (reversed ? Fixture.record(0.3, .none) : nil), "independent nudges persist before measuring")
+    player.calls = []
+    match(0, heard: 25_500, apply: false)
+    match(reversed ? 1 : 0, heard: reversed ? 525_500 : 25_500)
+    check(coordinator.driftOffer == nil, "a cancelled line is never an anchor")
+    check(saved() == manual && !player.calls.contains { $0.hasPrefix("postCommunity") },
+          "the first mark belongs to its physical mount only")
+    match(reversed ? 0 : 1, heard: reversed ? 25_500 : 525_500)
+    check(saved() == manual && !player.calls.contains { $0.hasPrefix("postCommunity") },
+          "neither order can save or share the second match")
+    guard let offer = coordinator.driftOffer else { check(false, "missing measured correction"); return }
+    check(offer.ratio == .r25_24 && offer.tenths == 5, "both lines need a rate change plus half a second")
+    check(player.prepared.isEmpty, "the measured suggestion never applies itself")
+    player.calls = []
+    coordinator.applyDrift(offer.id)
+    player.runJobs()
+    check(player.prepared.count == 1 && delayWrites(player).isEmpty, "wait for the exact retimed file")
+    check(contents(player.preparedFiles.last) == SubtitleTimingMath.retimed(cues, by: .r25_24).flatMap(SubtitleTimingMath.srt),
+          "the actual subtitle cues are retimed")
+    player.finishPrepared()
+    check(delayWrites(player) == ["applyDelay(0.5)"] && !player.calls.contains { $0.hasPrefix("postCommunity") },
+          "the intercept replaces the old hand value and does not become a community offset")
+    check(coordinator.driftOffer == nil, "a consumed offer is retired")
+    check(saved() == manual, "the measured ratio and intercept never overwrite the manual preference")
+    coordinator.nudge(0.1)
+    check(saved() == manual, "nudging from a measured ratio remains mount-only")
+    coordinator.chooseRatio(nil)
+    coordinator.nudge(0.1)
+    check(saved() == manual && !player.calls.contains { $0.hasPrefix("postCommunity") },
+          "ratio-off and derived nudges cannot escape the measured mount")
+    coordinator.didLoad(scope: second, profile: Fixture.profile, resetsDelay: false)
+    player.calls = []
+    coordinator.applyDrift(offer.id)
+    check(player.calls.isEmpty, "a stale action cannot retime another load")
+    mount()
+    check(coordinator.handSeconds == (manual?.handSeconds ?? 0) && !player.calls.contains { $0.hasPrefix("prepare(") },
+          "a matching release signature on another cut restores no line-derived adjustment")
+    coordinator.nudge(0.1)
+    check(saved() == Fixture.record(reversed ? 0.4 : 0.1, .none),
+          "a new mount restores ordinary hand timing behavior")
+    check(SubtitleTimingMath.measuredDrift(.init(videoMs: 1000, cueMs: 1000),
+          .init(videoMs: 627_080, cueMs: 601_000)) == nil, "reject an offset jump outside the measured residual")
+    check(SubtitleTimingMath.measuredDrift(.init(videoMs: 1000, cueMs: 1000),
+          .init(videoMs: 601_000, cueMs: 601_000)) == nil, "no drift stays unchanged")
+    check(SubtitleTimingMath.measuredDrift(.init(videoMs: 1000, cueMs: 1000),
+          .init(videoMs: 26_000, cueMs: 25_000)) == nil, "nearby lines are insufficient evidence")
+    check(SubtitleTimingMath.measuredDrift(.init(videoMs: .min, cueMs: 0),
+          .init(videoMs: .max, cueMs: .max)) == nil, "hostile inputs fail closed")
+}
+
 @MainActor func runToolCoordinatorTests() {
+    group("measured drift stays on the accepted subtitle and release", driftFromConfirmedLines)
     group("the tool rows follow the subtitle and the player", toolRowsFollowTheSubtitle)
     group("opened while playing, the line tool waits for a pause", openedWhilePlayingWaitsForAPause)
     group("the tool's own pause anchors and a pick resumes", toolPauseAnchorsAndPickResumes)

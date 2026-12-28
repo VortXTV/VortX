@@ -8,7 +8,12 @@ import com.vortx.android.player.subtitles.SubtitleTimingContract
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.sources.trackViewerScope
+import com.vortx.android.trickplay.PreviewSharing
 import com.vortx.android.skip.AutoSkipKinds
+import com.vortx.android.skip.IntroPromptTiming
+import com.vortx.android.skip.TitleSkipChoices
+import com.vortx.android.skip.TitleSkipKey
 import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.trailer.TrailerAutoplay
 import java.security.MessageDigest
@@ -35,6 +40,7 @@ data class TrackPreferences(
     val preferDefaultAudio: Boolean = false,
     val preferSdh: Boolean = false,
     val followPlayingAudio: Boolean = false,
+    val regional: RegionalTrackPreferences = RegionalTrackPreferences(),
 ) {
     enum class AudioRole { ANY, DESCRIPTION, HEARING_IMPAIRED }
 
@@ -169,6 +175,7 @@ class TrackPreferencesStore internal constructor(
                 preferDefaultAudio = "defaultAudio" in saved,
                 preferSdh = "sdh" in saved,
                 followPlayingAudio = "followAudio" in saved,
+                regional = RegionalTrackPreferences.read(saved),
             )
         }
 
@@ -180,12 +187,17 @@ class TrackPreferencesStore internal constructor(
             .putString(KEY_FORCED, p.forcedPolicy.storageValue)
             .putString(KEY_REJECT, p.rejectTerms.joinToString(","))
             .apply()
+        savePriorities(p)
+    }
+
+    internal fun savePriorities(p: TrackPreferences) {
         if (viewer == null || viewer != currentViewer()) return
         val saved = buildSet {
             if (p.audioRole != TrackPreferences.AudioRole.ANY) add(p.audioRole.name)
             if (p.preferDefaultAudio) add("defaultAudio")
             if (p.preferSdh) add("sdh")
             if (p.followPlayingAudio) add("followAudio")
+            p.regional.store(this)
         }
         priorities.edit().putStringSet(viewer.key, saved.takeIf { it.isNotEmpty() }).apply()
     }
@@ -264,6 +276,42 @@ class TrackPreferencesStore internal constructor(
             }
             skipKindPrefs.edit().putStringSet(key, manual.takeIf { it.isNotEmpty() }).apply()
         }
+
+    // A separate key in the same local-only file keeps countdown opt-outs independent.
+    internal var introPromptSeconds: Int
+        get() {
+            val key = viewer?.takeIf { it == currentViewer() }?.key ?: return 0
+            return IntroPromptTiming.clamp(runCatching { skipKindPrefs.getInt("prompt.$key", 0) }.getOrDefault(0))
+        }
+        set(value) {
+            val key = viewer?.takeIf { it == currentViewer() }?.key ?: return
+            val edit = skipKindPrefs.edit()
+            if (value == 0) edit.remove("prompt.$key") else edit.putInt("prompt.$key", IntroPromptTiming.clamp(value))
+            edit.apply()
+        }
+
+    // Same local-only file and renewable access check as the intro offset. No catalogue ids in keys.
+    internal fun titleSkips(title: TitleSkipKey): TitleSkipChoices? {
+        val owner = viewer?.takeIf { it == currentViewer() } ?: return null
+        val key = "title.${owner.keys.bound}.${title.digest}"
+        val choices = runCatching {
+            if (!skipKindPrefs.contains(key)) TitleSkipChoices()
+            else skipKindPrefs.getString(key, null)?.let(TitleSkipChoices::decode)
+        }.getOrNull() ?: TitleSkipChoices.Unreadable
+        return choices.takeIf { owner == currentViewer() }
+    }
+
+    internal fun saveTitleSkips(title: TitleSkipKey, expected: TitleSkipChoices, next: TitleSkipChoices): Boolean {
+        val owner = viewer ?: return false
+        if (titleSkips(title) != expected) return false
+        val key = "title.${owner.keys.bound}.${title.digest}"
+        val edit = skipKindPrefs.edit()
+        val replacement = next.copy(recovering = false)
+        if (replacement == TitleSkipChoices()) edit.remove(key) else edit.putString(key, replacement.encode())
+        if (owner != currentViewer()) return false
+        edit.apply()
+        return titleSkips(title) == replacement
+    }
 
     // Keep sound consent and spoiler controls out of the device-wide backup. A retired screen must
     // neither read another viewer's preferences nor save its switches against a new mount.
@@ -346,12 +394,35 @@ class TrackPreferencesStore internal constructor(
 
         internal fun forgetPriorities(context: Context, owner: String?, profile: String) {
             if (owner.isNullOrBlank() || profile.isBlank()) return
-            context.getSharedPreferences(PRIORITIES_FILE, Context.MODE_PRIVATE).edit()
-                .remove(trackViewerKey(owner, profile)).apply()
-            context.getSharedPreferences(TRAILER_AUTOPLAY_FILE, Context.MODE_PRIVATE).edit()
-                .remove(trackViewerKey(owner, profile)).apply()
-            context.getSharedPreferences(AUTO_SKIP_KINDS_FILE, Context.MODE_PRIVATE).edit()
-                .remove(trackViewerKey(owner, profile)).apply()
+            val key = trackViewerKey(owner, profile).id
+            context.getSharedPreferences(PRIORITIES_FILE, Context.MODE_PRIVATE).edit().remove(key).apply()
+            context.getSharedPreferences(TRAILER_AUTOPLAY_FILE, Context.MODE_PRIVATE).edit().remove(key).apply()
+            retireMediaChoices(context, owner, emptySet(), key)
+            val skips = context.getSharedPreferences(AUTO_SKIP_KINDS_FILE, Context.MODE_PRIVATE)
+            val edit = skips.edit().remove(key).remove("prompt.$key")
+            edit.apply()
+        }
+
+        /** Only an authenticated roster is exhaustive. Never infer deletion from a missing player. */
+        internal fun retainMediaChoices(context: Context, owner: String, slots: Map<String, String>) {
+            if (owner.isBlank()) return
+            val keep = slots.mapTo(hashSetOf()) { (id, slot) ->
+                trackViewerKey(owner, id, trackViewerScope(owner, id, slot)).bound
+            }
+            retireMediaChoices(context, owner, keep)
+        }
+
+        private fun retireMediaChoices(context: Context, owner: String, keep: Set<String>, deleted: String? = null) {
+            val prefix = trackAccountTag(owner) + "." + (deleted?.let { "$it." } ?: "")
+            fun prune(file: String, family: String) {
+                val preferences = context.getSharedPreferences(file, Context.MODE_PRIVATE)
+                val obsolete = preferences.all.keys.filter {
+                    it.startsWith(family + prefix) && it.removePrefix(family).substringBeforeLast('.') !in keep
+                }
+                if (obsolete.isNotEmpty()) preferences.edit().apply { obsolete.forEach(::remove) }.apply()
+            }
+            prune(AUTO_SKIP_KINDS_FILE, "title.")
+            prune(PreviewSharing.FILE, "preview.v2.")
         }
         const val KEY_SUB_ONLY_PREFERRED = "stremiox.tracks.subOnlyPreferred"
         const val KEY_PREFER_ADDON_SUBTITLES = "stremiox.tracks.preferAddonSubtitles"
@@ -364,11 +435,20 @@ class TrackPreferencesStore internal constructor(
 }
 
 /** A profile can reappear under the same account. Old controls must not edit the new mount. */
-internal data class TrackPreferenceViewer(val key: String, val generation: Long, val access: Any?)
+internal data class TrackPreferenceViewer(val keys: TrackViewerKeys, val generation: Long, val access: Any?) {
+    val key get() = keys.id
+}
 
-internal fun trackViewerKey(owner: String, profile: String): String =
-    MessageDigest.getInstance("SHA-256").digest("tracks|${owner.length}|$owner|$profile".toByteArray())
-        .joinToString("") { "%02x".format(it) }
+internal data class TrackViewerKeys(val id: String, val bound: String)
+
+private fun trackDigest(text: String) = MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).toHexString()
+private fun trackAccountTag(owner: String) = trackDigest("playback-owner-v1|$owner")
+
+internal fun trackViewerKey(owner: String, profile: String, scope: String = ""): TrackViewerKeys {
+    // Keep the original key for ordinary preferences. New grants are prunable by account and exact binding.
+    val id = trackDigest("tracks|${owner.length}|$owner|$profile")
+    return TrackViewerKeys(id, trackAccountTag(owner) + "." + id + "." + trackDigest(scope))
+}
 
 private fun trackViewerReader(app: Context): () -> TrackPreferenceViewer? = reader@{
     val owner = LastStreamStore.confirmedOwner() ?: return@reader null
@@ -380,7 +460,8 @@ private fun trackViewerReader(app: Context): () -> TrackPreferenceViewer? = read
             if (owner != session.id || roster.account != session) return@reader null
             val access = roster.comparisonAccess(store.profiles, store.active, store.needsPicker, roster.activeID)
                 ?: return@reader null
-            TrackPreferenceViewer(trackViewerKey(owner, roster.activeID), session.generation, access)
+            val scope = trackViewerScope(owner, roster.activeID, store.activeKeychainAccount)
+            TrackPreferenceViewer(trackViewerKey(owner, roster.activeID, scope), session.generation, access)
         }
         is SessionOwnerSnapshot.SignedOutLocal -> if (owner == "signed-out")
             TrackPreferenceViewer(trackViewerKey(owner, UserProfile.OWNER_ID), session.generation, null) else null

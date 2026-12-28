@@ -16,6 +16,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Group
@@ -38,6 +41,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
@@ -65,7 +69,10 @@ import com.vortx.android.ui.screens.DebridLibraryScreen
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.vortxControlLift
+import com.vortx.android.ui.settings.LocalViewerLayout
+import com.vortx.android.ui.settings.ViewerSettingsVisit
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.viewerCanvas
 import com.vortx.android.ui.theme.glassAction
 import com.vortx.android.ui.theme.artworkFill
 import com.vortx.android.ui.theme.glassFill
@@ -135,6 +142,8 @@ fun TvShell(
     onLocalResume: (MetaItem) -> Unit = onItem,
     partyRoom: WatchPartyRoom? = null,
     onLiveItem: (LiveViewModel, MetaItem, String) -> Unit = { _, item, _ -> onItem(item) },
+    onMixPlay: ((com.vortx.android.ui.library.SeriesMixLaunch) -> Boolean)? = null,
+    onCalendarStation: ((LiveViewModel, MetaItem, String) -> Unit)? = null,
 ) {
     val appContext = LocalContext.current.applicationContext
     // Bumped when the active tab is re-selected on the rail. A depth-aware destination (Add-ons) pops its own
@@ -246,22 +255,18 @@ fun TvShell(
         homeSurface = HomeRailSurface.TV,
     )
 
-    Box(modifier = modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .focusProperties { canFocus = !modalVisible },
-        ) {
-            TvNavRail(
-                destinations = destinations,
-                selected = destination,
-                partyRoom = partyRoom,
-                // Re-selecting the active tab pops Add-ons to root or scrolls a catalog to the top.
-                onSelect = { dest ->
-                    if (dest == TvDestination.LIBRARY && libraryRoute != TvLibraryRoute.LANDING) closeLibraryRoute()
-                    if (dest == destination) reselectSignal++ else changeDestination(dest)
-                },
-            )
+    ViewerSettingsVisit(destination == TvDestination.SETTINGS)
+    val top = LocalViewerLayout.current?.value?.topOnTv == true
+    val selectDestination: (TvDestination) -> Unit = { dest ->
+        if (dest == TvDestination.LIBRARY && libraryRoute != TvLibraryRoute.LANDING) closeLibraryRoute()
+        if (dest == destination) reselectSignal++ else changeDestination(dest)
+    }
+    Box(modifier = modifier.fillMaxSize().viewerCanvas(tv = true)) {
+        Column(Modifier.fillMaxSize().focusProperties { canFocus = !modalVisible }) {
+        if (top) TvNavRail(destinations, destination, partyRoom, top = true, onSelect = selectDestination)
+        // Keep the destination at the same composition path while the navigation moves.
+        Row(Modifier.weight(1f).fillMaxWidth()) {
+            if (!top) TvNavRail(destinations, destination, partyRoom, onSelect = selectDestination)
             Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
             // Only the selected destination's ViewModel is instantiated (lazily inside the branch); each is
             // retained in the Activity's ViewModelStore by its default class key, so switching tabs keeps a
@@ -281,8 +286,12 @@ fun TvShell(
                     if (mergeHomeDiscover && homeBrowseSelected && !hiddenTabs.hideDiscover) {
                         TvDiscoverScreen(viewModel<DiscoverViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), signedIn = signedIn, reselectSignal = reselectSignal)
                     } else HomeWithPinnedFolders(tv = true, onPlay = onPlayDownloaded) {
+                        TvFavouriteAppsRow()
                         TvHomeScreen(viewModel<HomeViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), reselectSignal = reselectSignal,
+                            liveRow = com.vortx.android.ui.components.rememberLiveHomeRow(
+                                factory, !hiddenTabs.hideLive, tv = true, open = onLiveItem),
                             onImportedCollections = onImportedCollections?.let { open -> { open(true) } },
+                            onAddons = { changeDestination(TvDestination.ADDONS) },
                             importedReturnSignal = if (importedFromHome) importedReturnSignal else 0,
                             partyRoom = partyRoom,
                             onLocalResume = onLocalResume)
@@ -308,6 +317,7 @@ fun TvShell(
                             landingViewModel = landingViewModel,
                             onItem = onItem,
                             onRandomPlay = onRandomPlay,
+                            onMixPlay = onMixPlay,
                             onLocalResume = onLocalResume,
                             pickerActive = libraryRoute == TvLibraryRoute.LANDING,
                             onDownloads = { openLibraryRoute(TvLibraryRoute.DOWNLOADS) },
@@ -324,7 +334,7 @@ fun TvShell(
                         TvLibraryRoute.LANDING -> Unit
                         TvLibraryRoute.DOWNLOADS -> Column(modifier = Modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
                             TvLibraryRouteHeader("Downloads", onBack = ::closeLibraryRoute)
-                            TvDownloadsScreen(onPlay = onPlayDownloaded, modifier = Modifier.weight(1f), onChooseSource = onItem)
+                            TvDownloadsScreen(onPlay = onPlayDownloaded, modifier = Modifier.weight(1f), onChooseSource = onItem, repo = repo, partyRoom = partyRoom)
                         }
                         TvLibraryRoute.WATCHLIST -> TvWatchlistScreen(
                             store = WatchlistStore.shared(appContext),
@@ -342,11 +352,12 @@ fun TvShell(
                     }
                 }
                 TvDestination.DOWNLOADS ->
-                    TvDownloadsScreen(onPlay = onPlayDownloaded, onChooseSource = onItem)
+                    TvDownloadsScreen(onPlay = onPlayDownloaded, onChooseSource = onItem, repo = repo, partyRoom = partyRoom)
                 TvDestination.SEARCH ->
                     TvSearchScreen(
                         viewModel = viewModel<SearchViewModel>(factory = factory),
                         onItem = onItem,
+                        onLiveItem = if (hiddenTabs.hideLive) null else onLiveItem,
                         onPlayLinkClick = {
                             showPlayLinkSheet = true
                         },
@@ -364,6 +375,8 @@ fun TvShell(
                     )
                 TvDestination.SETTINGS ->
                     TvSettingsScreen(repo = repo, auth = auth, syncManager = syncManager, onItem = onItem, onProfileSelected = onProfileSelected,
+                        onOpenDownloads = { changeDestination(TvDestination.DOWNLOADS) },
+                        onCalendarStation = if (hiddenTabs.hideLive) null else onCalendarStation,
                         onOpenProfilePickerTools = onOpenProfilePickerTools,
                         onImportedCollections = onImportedCollections?.let { open -> { open(false) } },
                         importedReturnSignal = if (!importedFromHome) importedReturnSignal else 0)
@@ -381,9 +394,12 @@ fun TvShell(
             }
             }
         }
+        }
 
         if (showPlayLinkSheet) {
             TvPlayLinkSheet(
+                repo = repo,
+                partyRoom = partyRoom,
                 onPlay = {
                     showPlayLinkSheet = false
                     onPlayLocal(it)
@@ -416,15 +432,11 @@ internal fun TvNavRail(
     destinations: List<TvDestination>,
     selected: TvDestination,
     partyRoom: WatchPartyRoom?,
+    top: Boolean = false,
     onSelect: (TvDestination) -> Unit,
 ) {
-    val colors = VortXTheme.colors
-    LazyColumn(
-        modifier = Modifier.fillMaxHeight().width(TvDimens.railWidth)
-            .background(colors.glassFill(VortXGlass.navigationFillAlpha)),
-        contentPadding = PaddingValues(vertical = TvDimens.edge, horizontal = VortXTheme.spacing.sm),
-        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
-    ) {
+    val fill = VortXTheme.colors.glassFill(VortXGlass.navigationFillAlpha)
+    val entries: LazyListScope.() -> Unit = {
         items(destinations, key = { it.name }) { dest ->
             TvNavItem(dest.label, dest.icon, selected = dest == selected, onClick = { onSelect(dest) })
         }
@@ -433,6 +445,32 @@ internal fun TvNavRail(
             TvNavItem(label = "Watch Party", icon = Icons.Filled.Group, selected = false,
                 description = state.partyActionDescription, onClick = partyRoom::open)
         }
+    }
+    if (top) {
+        val tabs = rememberLazyListState()
+        LaunchedEffect(selected, destinations) {
+            val index = destinations.indexOf(selected)
+            val viewport = tabs.layoutInfo
+            val shown = viewport.visibleItemsInfo.any {
+                it.index == index && it.offset >= viewport.viewportStartOffset &&
+                    it.offset + it.size <= viewport.viewportEndOffset
+            }
+            if (index >= 0 && !shown) tabs.scrollToItem(index)
+        }
+        LazyRow(
+            state = tabs,
+            modifier = Modifier.fillMaxWidth().background(fill),
+            contentPadding = PaddingValues(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
+            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+            content = entries,
+        )
+    } else {
+        LazyColumn(
+            modifier = Modifier.fillMaxHeight().width(TvDimens.railWidth).background(fill),
+            contentPadding = PaddingValues(vertical = TvDimens.edge, horizontal = VortXTheme.spacing.sm),
+            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+            content = entries,
+        )
     }
 }
 
@@ -451,7 +489,10 @@ private fun TvNavItem(label: String, icon: ImageVector, selected: Boolean, descr
             .fillMaxWidth()
             .then(if (selected || focused) Modifier.vortxControlLift(VortXShapes.control) else Modifier)
             .onFocusChanged { focused = it.isFocused }
-            .semantics { if (description != null) stateDescription = description },
+            .semantics {
+                this.selected = selected
+                if (description != null) stateDescription = description
+            },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = selection?.fill ?: Color.Transparent,
@@ -460,7 +501,7 @@ private fun TvNavItem(label: String, icon: ImageVector, selected: Boolean, descr
             focusedContentColor = content,
             disabledContainerColor = colors.control,
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = if (VortXTheme.reducedMotion) 1f else 1.03f),
         border = ClickableSurfaceDefaults.border(
             focusedBorder = Border(
                 border = BorderStroke(3.dp, selection?.ink ?: colors.accentBright),
@@ -477,7 +518,6 @@ private fun TvNavItem(label: String, icon: ImageVector, selected: Boolean, descr
             Text(
                 text = label,
                 style = VortXTheme.type.body.copy(color = content),
-                maxLines = 1,
             )
         }
     }

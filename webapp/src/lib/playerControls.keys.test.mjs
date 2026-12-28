@@ -845,7 +845,7 @@ test("unsupported display controls stay hidden and programmatic clicks cannot in
   ui.dispose();
 });
 
-function withScrubFrames(run, { live = false, media = {}, admitted = true } = {}) {
+function withScrubFrames(run, { live = false, media = {}, admitted = true, context = {} } = {}) {
   const create = dom.document.createElement.bind(dom.document);
   const draws = [], atlases = [], writes = [];
   let current = true, position = 600;
@@ -867,7 +867,7 @@ function withScrubFrames(run, { live = false, media = {}, admitted = true } = {}
   const ui = mount({
     media: { src, currentSrc: src, isConnected: true, videoWidth: 1920, videoHeight: 1080, readyState: 4, ...media },
     context: { live, momentSource: admitted ? { url: src, identity: ["item"], current: () => current } : undefined,
-      canPreviewFrame: () => admitted && current },
+      canPreviewFrame: () => admitted && current, ...context },
   });
   const frame = ui.host.querySelector("#pl-frame");
   if (frame) fakeCanvas(frame);
@@ -1220,4 +1220,1281 @@ test("keyboard speed cannot interrupt pinch and a connected receiver clears comm
     remote.dispatchEvent(new Event("connect"));
     assert.ok(!ui.video.style.scale);
   } finally { ui.dispose(); }
+});
+
+test("reported source honours local category order and visibility without changing source facts", async () => {
+  const {badgePackEditor} = await import("./sourceBadges.ts");
+  const editor = badgePackEditor({id:"viewer"});
+  const pack = {version:1,style:"plain",order:["codec","range","audio","sourceType","quality","direct","size","seeders","languages"],hidden:["range"],tints:{}};
+  assert.ok(editor.save(pack));
+  const fact = Object.freeze({quality:"720p",pills:["DV"],facts:["HEVC"],factsLine:"HEVC",showsCached:false});
+  const ui = mount({context:{sourcePresentation:()=>fact}});
+  try {
+    ui.host.querySelector("#pl-settings-btn").click();
+    const info = ui.host.querySelector(".pl-source-details");
+    assert.match(info.innerHTML,/codec.hevc.*quality.720p/);
+    assert.doesNotMatch(info.innerHTML,/range.dv/);
+    assert.deepEqual(fact.pills,["DV"]);
+  } finally { ui.dispose(); editor.save(null); }
+});
+
+test("Playback info measures the element only while visible and keeps release names out of the panel", () => {
+  let samples = 0;
+  const ui = mount({ media: {
+    videoWidth: 1280, videoHeight: 720, readyState: 4, sinkId: "device-secret",
+    currentSrc: "https://media.invalid/secret/2160p.Atmos.HEVC.mkv?token=a",
+    buffered: { length: 2, start: i => [570, 640][i], end: i => [605.5, 800][i] },
+    getVideoPlaybackQuality() { samples++; return { totalVideoFrames: 180, droppedVideoFrames: 2 }; },
+  } });
+  try {
+    assert.equal(samples, 0);
+    assert.equal(padPress(ui, "info"), true);
+    const item = ui.host.querySelector('[data-action="player-info"]');
+    assert.equal(item?.textContent, "Playback info");
+    assert.equal(document.activeElement, item, "Info then OK on a controller");
+    padPress(ui, "select");
+    const panel = ui.host.querySelector(".pl-info");
+    assert.ok(panel?.contains(document.activeElement));
+    assert.equal(ui.controller.gamepadTarget(), panel);
+    assert.match(panel.textContent, /1280 × 720/);
+    assert.match(panel.textContent, /5\.5 s/);
+    assert.match(panel.textContent, /Dropped.*2/);
+    assert.doesNotMatch(panel.textContent, /secret|2160|Atmos|HEVC|mkv|https|Hardware|Software|passthrough/i);
+    assert.equal(samples, 1);
+    const focus = document.activeElement;
+    ui.video.videoWidth = 1920;
+    ui.video.videoHeight = 1080;
+    ui.video.buffered = { length: 0 };
+    tick();
+    assert.equal(samples, 2);
+    assert.equal(document.activeElement, focus);
+    assert.match(panel.textContent, /1920 × 1080/);
+    assert.doesNotMatch(panel.textContent, /1280|5\.5 s/);
+    ui.wheel({ target: panel, deltaY: 150 });
+    focus.dispatchEvent(keydown("ArrowDown"));
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.paused, false);
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(panel.isConnected, false);
+    assert.ok(document.activeElement.isConnected);
+    tick();
+    assert.equal(samples, 2, "closing stops all measurement");
+  } finally { ui.dispose(); }
+});
+
+test("TV Info, visibility and source disposal dismiss the panel without capturing playback controls", () => {
+  const ui = mount({ media: {
+    videoWidth: NaN, videoHeight: 1080, readyState: 4, getVideoPlaybackQuality() { throw Error("private path"); },
+  } });
+  try {
+    const remote = () => ui.stage.dispatchEvent(keydown("Unidentified", { keyCode: 457 }));
+    remote();
+    const panel = ui.host.querySelector(".pl-info");
+    assert.ok(panel);
+    assert.match(panel.textContent, /HTML video/);
+    assert.doesNotMatch(panel.textContent, /private|NaN|1080|Dropped/);
+    document.hidden = true;
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    assert.equal(panel.isConnected, false);
+    document.hidden = false;
+    remote();
+    assert.ok(ui.host.querySelector(".pl-info"));
+    document.activeElement.dispatchEvent(keydown("Escape"));
+    assert.equal(ui.host.querySelector(".pl-info"), null);
+    assert.equal(ui.video.paused, false);
+    remote();
+    ui.controller.dispose();
+    assert.equal(ui.host.querySelector(".pl-info"), null);
+  } finally { document.hidden = false; ui.host.remove(); }
+});
+
+test("HLS info follows the playing fragment, never a future level, unparsed declaration or previous audio", () => {
+  const ui = mount({ media: { readyState: 4, videoWidth: 1280, videoHeight: 720 } });
+  const listeners = new Map();
+  class Hls {
+    static Events = { FRAG_PARSING_INIT_SEGMENT: "init", FRAG_CHANGED: "playing", FRAG_BUFFERED: "buffered",
+      AUDIO_TRACK_SWITCHING: "switch", MEDIA_DETACHING: "detach" };
+    media = ui.video;
+    currentLevel = 0;
+    audioTrack = -1;
+    levels = [{ videoCodec: "av01", audioCodec: "ec-3", videoRange: "SDR", bitrate: 99_000_000,
+      attrs: { "VIDEO-RANGE": "PQ" } }, { videoCodec: "vp09" }];
+    on(event, fn) { listeners.set(event, fn); }
+    off(event, fn) { if (listeners.get(event) === fn) listeners.delete(event); }
+    emit(event, data) { listeners.get(event)?.(event, data); }
+  }
+  const hls = new Hls();
+  try {
+    ui.controller.setHls(hls);
+    const frag = { type: "main", level: 0, cc: 7, start: 599, duration: 4, stats: { loaded: 750000, total: 750000 } };
+    hls.emit("init", { frag, tracks: {
+      video: { codec: "avc1.42E01E", levelCodec: "av01", container: "video/mp4" },
+      audio: { codec: "mp4a.40.2", metadata: { channelCount: 2 } },
+    } });
+    hls.emit("buffered", { frag });
+    hls.emit("playing", { frag });
+    hls.emit("init", { frag: { ...frag, start: 603, level: 1 }, tracks: { video: { codec: "vp09" } } });
+    ui.host.querySelector("#pl-settings-btn").click();
+    ui.host.querySelector('[data-action="player-info"]')?.click();
+    const panel = ui.host.querySelector(".pl-info");
+    assert.ok(panel);
+    assert.match(panel.textContent, /H\.264/);
+    assert.match(panel.textContent, /AAC/);
+    assert.match(panel.textContent, /2 ch/);
+    assert.match(panel.textContent, /MP4/);
+    assert.match(panel.textContent, /1\.5 Mb\/s/);
+    assert.match(panel.textContent, /PQ/);
+    assert.doesNotMatch(panel.textContent, /AV1|E-AC-3|VP9|99 Mb|SDR/);
+    hls.emit("switch", {});
+    hls.audioTrack = 1;
+    hls.audioTracks = [{}, { url: "https://private.invalid/audio" }];
+    tick();
+    assert.doesNotMatch(panel.textContent, /AAC|2 ch|private/);
+    const alternate = { ...frag, type: "audio", level: 1 };
+    hls.emit("init", { frag: alternate, tracks: { audio: { codec: "ec-3", metadata: { channelCount: 6 } } } });
+    hls.emit("buffered", { frag: alternate });
+    tick();
+    assert.match(panel.textContent, /E-AC-3.*6 ch/);
+    hls.emit("switch", {});
+    hls.emit("buffered", { frag: { ...alternate } });
+    tick();
+    assert.doesNotMatch(panel.textContent, /E-AC-3|6 ch/, "a reused audio group ID needs fresh parsed metadata");
+    ui.video.currentTime = 604;
+    tick();
+    assert.doesNotMatch(panel.textContent, /H\.264|PQ/);
+    ui.controller.setHls(null);
+    assert.equal(listeners.size, 0);
+    tick();
+    assert.doesNotMatch(panel.textContent, /HLS|MP4/);
+  } finally { ui.dispose(); }
+});
+
+test("a detached info button cannot dismiss, strand or refresh a newer panel", () => {
+  let samples = 0;
+  const ui = mount({ media: { readyState: 4, getVideoPlaybackQuality() { ++samples; } } });
+  try {
+    const remote = () => ui.stage.dispatchEvent(keydown("Info"));
+    remote();
+    const stale = document.activeElement;
+    stale.click();
+    remote();
+    const current = ui.host.querySelector(".pl-info");
+    assert.equal(samples, 2);
+    stale.click();
+    assert.equal(ui.controller.gamepadTarget(), current);
+    assert.ok(current?.contains(document.activeElement));
+    tick();
+    assert.equal(samples, 3);
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(current.isConnected, false);
+  } finally { ui.dispose(); }
+});
+
+test("interval estimates ignore seeks and pause, and remote output never exposes a device ID", () => {
+  const clock = globalThis.performance;
+  let time = 10_000, frames = 250;
+  globalThis.performance = { now: () => time };
+  const ui = mount({ media: {
+    readyState: 4, remote: { state: "connected" }, sinkId: "private-sink", webkitVideoDecodedByteCount: 1000,
+    getVideoPlaybackQuality() { return { totalVideoFrames: frames, droppedVideoFrames: 0 }; },
+  } });
+  try {
+    ui.stage.dispatchEvent(keydown("Info"));
+    const panel = ui.host.querySelector(".pl-info");
+    assert.match(panel.textContent, /Remote playback/);
+    assert.doesNotMatch(panel.textContent, /private-sink|fps|Mb\/s/);
+    time += 1000;
+    frames += 24;
+    ui.video.currentTime++;
+    ui.video.webkitVideoDecodedByteCount += 1_000_000;
+    tick();
+    assert.match(panel.textContent, /24 fps/);
+    assert.match(panel.textContent, /8 Mb\/s/);
+    time += 1000;
+    ui.video.currentTime += 120;
+    tick();
+    assert.doesNotMatch(panel.textContent, /fps|Mb\/s/);
+    ui.video.paused = true;
+    time += 1000;
+    tick();
+    assert.doesNotMatch(panel.textContent, /fps|Mb\/s/);
+    ui.video.seeking = true;
+    tick();
+    assert.doesNotMatch(panel.textContent, /Dropped/);
+  } finally { ui.dispose(); globalThis.performance = clock; }
+});
+
+test("Play, the picture button and gamepad can resume a failed source without replaying its expired address", () => {
+  let admitted = true, expired = true, requests = 0;
+  const ui = mount({ paused: true, context: {
+    canSeek: () => admitted, onResumeFailedSource: () => { requests++; return expired; },
+  } });
+  try {
+    ui.host.querySelector("#pl-play").click();
+    ui.host.querySelector("#pl-bigplay").click();
+    padPress(ui, "playPause");
+    assert.equal(requests, 3);
+    assert.equal(ui.video.paused, true);
+    admitted = false;
+    ui.host.querySelector("#pl-play").click();
+    assert.equal(requests, 3);
+    admitted = true;
+    expired = false;
+    padPress(ui, "playPause");
+    assert.equal(ui.video.paused, false, "an ordinary resume still plays the original video");
+  } finally { ui.dispose(); }
+});
+
+const actionKey = "vortx.web.player.actions.v1";
+const arrange = (root, op, key) => root.querySelector('[data-organize="' + op + '"]' + (key ? '[data-control="' + key + '"]' : ""));
+
+test("the player edits real toolbar buttons, keeps More and transport, and restores the stock layout", () => {
+  store.delete(actionKey);
+  const ui = mount();
+  try {
+    const find = selector => ui.host.querySelector(selector);
+    const bar = find(".pl-bar");
+    const stock = bar.querySelectorAll("button").map(button => button.id);
+    const subtitles = find("#pl-subs-btn");
+    const more = find("[data-player-more]");
+    assert.equal(more, find("#pl-settings-btn"), "the existing gear remains the entry point");
+    more.click();
+    find("[data-player-edit]").click();
+    const editor = find("[data-player-editor]");
+    assert.equal(editor.hidden, false);
+    assert.ok(editor.contains(document.activeElement));
+    arrange(editor, "show", "sleep").click();
+    arrange(editor, "up", "sleep").click();
+    assert.equal(document.activeElement.dataset.control, "sleep");
+    assert.ok(bar.querySelector('[data-quick="sleep"]'));
+    arrange(editor, "hide", "subtitles").click();
+    assert.equal(bar.contains(subtitles), false);
+    assert.ok(bar.contains(more));
+    assert.ok(bar.contains(find("#pl-play")));
+    assert.ok(find("#pl-seek"));
+    assert.ok(find(".pl-back"));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(document.activeElement, find("[data-player-edit]"));
+    assert.ok(find("#pl-menu-settings").contains(subtitles));
+    subtitles.click();
+    assert.equal(find("#pl-menu-subs").hidden, false);
+    assert.ok(find("#pl-menu-subs").contains(document.activeElement));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(find("#pl-menu-settings").hidden, false);
+    assert.equal(document.activeElement, subtitles);
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(document.activeElement, more);
+    more.click();
+    subtitles.click();
+    const off = find('[data-action="player-subtitle"][data-value="-1"]');
+    off.focus();
+    off.click();
+    assert.equal(document.activeElement.id, "pl-settings-btn", "a selection cannot leave focus on a hidden track");
+    bar.querySelector('[data-quick="sleep"]').click();
+    assert.equal(document.activeElement.dataset.action, "player-sleep");
+    find('[data-action="player-sleep"][data-value="15"]').click();
+    fire(15 * 60_000);
+    assert.equal(ui.video.paused, true);
+    assert.equal(ui.video.currentTime, 600);
+    find("[data-player-edit]").click();
+    arrange(editor, "reset").click();
+    assert.equal(store.has(actionKey), false);
+    assert.deepEqual(bar.querySelectorAll("button").map(button => button.id), stock);
+    assert.equal(find("#pl-subs-btn"), subtitles, "reset keeps the wired control");
+  } finally { ui.dispose(); store.delete(actionKey); }
+});
+
+test("all optional actions can live in More without exposing unsupported controls or losing gamepad input", () => {
+  store.set(actionKey, JSON.stringify({ bar: [], more: ["sources", "subtitles", "frame", "cast", "pip"] }));
+  const ui = mount({ context: { live: true } });
+  try {
+    const find = selector => ui.host.querySelector(selector);
+    const menu = find("#pl-menu-settings");
+    assert.equal(find(".pl-bar").contains(find("#pl-subs-btn")), false);
+    assert.equal(padPress(ui, "info"), true);
+    assert.equal(document.activeElement.dataset.action, "player-info");
+    padPress(ui, "moveDown");
+    assert.equal(document.activeElement, find("[data-player-edit]"));
+    padPress(ui, "select");
+    const editor = find("[data-player-editor]");
+    assert.equal(ui.controller.gamepadTarget(), editor);
+    assert.equal(arrange(editor, "show", "speed"), null);
+    assert.equal(arrange(editor, "show", "audio"), null);
+    assert.equal(arrange(editor, "show", "sources"), null);
+    assert.equal(arrange(editor, "show", "pip"), null);
+    assert.equal(arrange(editor, "show", "frame"), null);
+    assert.equal(arrange(editor, "show", "cast"), null);
+    assert.equal(padPress(ui, "playPause"), false);
+    arrange(editor, "show", "subtitles").focus();
+    padPress(ui, "select");
+    assert.equal(find(".pl-bar").contains(find("#pl-subs-btn")), true);
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(ui.controller.gamepadTarget(), menu);
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(ui.video.paused, false);
+    assert.equal(ui.video.currentTime, 600);
+  } finally { ui.dispose(); store.delete(actionKey); }
+});
+
+test("remote OK still opens info and leads to More, keyboard edits respect held OK and stale sessions", () => {
+  store.delete(actionKey);
+  document.documentElement.classList.add("tv");
+  let current = true;
+  const ui = mount({ context: { canSeek: () => current } });
+  try {
+    const key = (name, init) => document.activeElement.dispatchEvent(keydown(name, init));
+    key("Enter");
+    const info = ui.host.querySelector(".pl-info");
+    assert.ok(info?.contains(document.activeElement));
+    key("ArrowRight");
+    assert.equal(document.activeElement.textContent, "More");
+    key("Select");
+    const menu = ui.host.querySelector("#pl-menu-settings");
+    assert.ok(menu.contains(document.activeElement));
+    key("ArrowDown");
+    key("Select");
+    const editor = ui.host.querySelector("[data-player-editor]");
+    assert.ok(editor.contains(document.activeElement));
+    key("ArrowDown");
+    assert.equal(document.activeElement.dataset.control, "subtitles");
+    key("Enter", { repeat: true });
+    assert.equal(store.has(actionKey), false);
+    key("Enter");
+    assert.equal(document.activeElement.dataset.organize, "show");
+    assert.ok(menu.contains(ui.host.querySelector("#pl-subs-btn")));
+    key("Escape");
+    assert.equal(editor.hidden, true);
+    assert.equal(document.activeElement, ui.host.querySelector("[data-player-edit]"));
+    key("Select");
+    const old = arrange(editor, "show", "subtitles");
+    const saved = store.get(actionKey);
+    current = false;
+    old.click();
+    assert.equal(store.get(actionKey), saved);
+    key("Escape");
+    assert.equal(editor.hidden, true);
+    assert.equal(menu.hidden, true, "a retired source cannot restore More");
+    assert.equal(ui.controller.dismissSurface(), false);
+    assert.equal(ui.video.paused, false);
+    assert.equal(ui.video.currentTime, 600);
+  } finally { ui.dispose(); store.delete(actionKey); document.documentElement.classList.remove("tv"); }
+});
+
+test("pinned shortcuts follow media eligibility, recheck the owner and use the original audio and speed actions", () => {
+  store.set(actionKey, JSON.stringify({ bar: ["speed", "audio", "aspect", "quality", "speed", "invalid"], more: ["audio"] }));
+  let chosen = 0, allowed = true;
+  const ui = mount({ context: { canSeek: () => allowed, audioMenu: () => ({
+    reason: "", tracks: [{ label: "English", active: true, choose() { chosen++; } }],
+  }) } });
+  try {
+    const quick = name => ui.host.querySelector('[data-quick="' + name + '"]');
+    assert.equal(ui.host.querySelectorAll('[data-quick="speed"]').length, 1);
+    assert.equal(quick("quality")?.hidden ?? true, true);
+    assert.equal(quick("invalid"), null);
+    assert.equal(quick("audio").hidden, false);
+    quick("audio").click();
+    assert.equal(document.activeElement.dataset.action, "player-audio");
+    document.activeElement.click();
+    assert.equal(chosen, 1);
+    ui.controller.dismissSurface();
+    quick("speed").click();
+    assert.equal(document.activeElement.dataset.action, "player-speed");
+    ui.host.querySelector('[data-action="player-speed"][data-value="1.5"]').click();
+    assert.equal(ui.video.playbackRate, 1.5);
+    ui.controller.dismissSurface();
+    ui.video.duration = Infinity;
+    ui.video.dispatchEvent(new Event("durationchange"));
+    assert.equal(quick("speed")?.hidden ?? true, true);
+    allowed = false;
+    quick("audio").click();
+    assert.equal(ui.host.querySelector("#pl-menu-settings").hidden, true);
+    assert.equal(chosen, 1);
+  } finally { ui.dispose(); store.delete(actionKey); }
+});
+
+test("scrolling the editor leaves media alone and dismissing the menu resumes auto-hide", () => {
+  const ui = mount();
+  try {
+    const more = ui.host.querySelector("[data-player-more]");
+    more.click();
+    ui.host.querySelector("[data-player-edit]").click();
+    const editor = ui.host.querySelector("[data-player-editor]");
+    for (const shiftKey of [true, false]) {
+      const wheel = ui.wheel({ target: editor, shiftKey, deltaY: 160 });
+      assert.equal(wheel.defaultPrevented, false);
+    }
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.volume, 0.5);
+    assert.equal(pending(3000).length, 0, "editing holds the controls on screen");
+    arrange(editor, "done").click();
+    more.click();
+    fire(3000);
+    assert.equal(ui.hidden(), true);
+  } finally { ui.dispose(); }
+});
+
+test("TV can reach a pinned action on the visible bar, Sources returns to More and Down still opens titles", () => {
+  store.set(actionKey, JSON.stringify({ bar: ["sleep"], more: ["sources", "subtitles", "frame", "cast", "pip"] }));
+  document.documentElement.classList.add("tv");
+  dom.FakeElement.prototype.append = function (...nodes) {
+    for (const node of nodes) this.appendChild(node);
+  };
+  const ui = mount({ context: { browse: {
+    item: { type: "series", id: "tt0000001", name: "Series" }, current: () => true,
+    metadataKey: () => "", episodes: () => [], related: async () => [], sources: () => [],
+  } } });
+  try {
+    const key = name => document.activeElement.dispatchEvent(keydown(name));
+    const more = ui.host.querySelector("[data-player-more]");
+    const sources = ui.host.querySelector("#pl-sources");
+    more.click();
+    assert.ok(ui.host.querySelector("#pl-menu-settings").contains(sources));
+    sources.click();
+    assert.ok(ui.host.querySelector(".pb-sources"));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(ui.host.querySelector("#pl-menu-settings").hidden, false);
+    assert.equal(document.activeElement, sources);
+    key("Escape");
+    assert.equal(document.activeElement, more);
+    key("ArrowLeft");
+    assert.equal(document.activeElement.dataset.quick, "sleep");
+    key("Select");
+    assert.equal(document.activeElement.dataset.action, "player-sleep");
+    key("Escape");
+    assert.equal(document.activeElement.dataset.quick, "sleep");
+    key("ArrowDown");
+    assert.ok(ui.host.querySelector(".pb-titles"));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(document.activeElement, ui.host.querySelector("#pl-browse"));
+    assert.equal(ui.video.volume, 0.5);
+    assert.equal(ui.video.currentTime, 600);
+  } finally {
+    ui.dispose(); store.delete(actionKey); document.documentElement.classList.remove("tv");
+    delete dom.FakeElement.prototype.append;
+  }
+});
+
+test("Back retraces TV Info, More and moved Subtitles, one layer per press", () => {
+  store.set(actionKey, JSON.stringify({ bar: [], more: ["subtitles"] }));
+  document.documentElement.classList.add("tv");
+  const ui = mount();
+  const find = selector => ui.host.querySelector(selector);
+  const key = (name, init) => document.activeElement.dispatchEvent(keydown(name, init));
+  try {
+    key("Select");
+    key("ArrowRight");
+    key("Enter");
+    const settings = find("#pl-menu-settings");
+    const subtitles = find("#pl-subs-btn");
+    subtitles.click();
+    key("Escape");
+    assert.equal(settings.hidden, false);
+    assert.equal(document.activeElement, subtitles);
+    key("Escape", { repeat: true });
+    assert.equal(settings.hidden, false);
+    const info = find('[data-action="player-info"]');
+    info.click();
+    assert.ok(find(".pl-info"));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(settings.hidden, false);
+    assert.equal(document.activeElement, info);
+    key("Escape");
+    assert.ok(find(".pl-info")?.contains(document.activeElement));
+    assert.equal(document.activeElement.textContent, "More");
+    key("Escape");
+    assert.equal(document.activeElement, ui.stage);
+    assert.equal(ui.controller.dismissSurface(), false);
+    assert.equal(ui.video.currentTime, 600);
+  } finally { ui.dispose(); store.delete(actionKey); document.documentElement.classList.remove("tv"); }
+});
+
+test("on-screen Back consumes a nested panel click, while explicit Close ends the menu path", () => {
+  const ui = mount();
+  const find = selector => ui.host.querySelector(selector);
+  const settings = find("#pl-menu-settings");
+  const info = find('[data-action="player-info"]');
+  let exits = 0;
+  ui.host.addEventListener("click", event => { if (event.target === find(".pl-back")) exits++; });
+  try {
+    find("#pl-settings-btn").click();
+    info.click();
+    ui.pointer("pointerdown", { target: find(".pl-back") });
+    ui.pointer("click", { target: find(".pl-back"), detail: 1 });
+    assert.equal(exits, 0);
+    assert.equal(settings.hidden, false);
+    assert.equal(document.activeElement, info);
+    info.click();
+    find(".pl-back").focus();
+    const enter = keydown("Enter");
+    document.activeElement.dispatchEvent(enter);
+    assert.equal(enter.defaultPrevented, true);
+    assert.equal(settings.hidden, false);
+    assert.equal(document.activeElement, info);
+    info.click();
+    find(".pl-info button").click();
+    assert.equal(settings.hidden, true);
+    assert.equal(ui.controller.dismissSurface(), false);
+    find(".pl-back").click();
+    assert.equal(exits, 1);
+  } finally { ui.dispose(); }
+});
+
+test("browser Back keys pop a moved Subtitles panel once without leaving playback", () => {
+  store.set(actionKey, JSON.stringify({ bar: [], more: ["subtitles"] }));
+  const ui = mount();
+  const find = selector => ui.host.querySelector(selector);
+  try {
+    for (const key of ["GoBack", "BrowserBack", "XF86Back", "Backspace"]) {
+      find("#pl-settings-btn").click();
+      find("#pl-subs-btn").click();
+      const back = keydown(key);
+      document.activeElement.dispatchEvent(back);
+      assert.equal(back.defaultPrevented, true, key);
+      assert.equal(document.activeElement, find("#pl-subs-btn"));
+      document.activeElement.dispatchEvent(keydown(key, { repeat: true }));
+      assert.equal(find("#pl-menu-settings").hidden, false);
+      document.activeElement.dispatchEvent(keydown(key));
+      assert.equal(find("#pl-menu-settings").hidden, true);
+      assert.equal(ui.controller.dismissSurface(), false);
+    }
+  } finally { ui.dispose(); store.delete(actionKey); }
+});
+
+test("a direct shortcut never invents More and Back cannot restore a retired menu", () => {
+  store.set(actionKey, JSON.stringify({ bar: ["info"], more: ["subtitles"] }));
+  let current = true;
+  const ui = mount({ context: { canSeek: () => current } });
+  const find = selector => ui.host.querySelector(selector);
+  try {
+    const quick = find('[data-quick="info"]');
+    quick.click();
+    assert.ok(ui.controller.dismissSurface());
+    assert.equal(find("#pl-menu-settings").hidden, true);
+    assert.equal(document.activeElement, quick);
+    padPress(ui, "tracks");
+    assert.ok(ui.controller.dismissSurface());
+    assert.equal(find("#pl-menu-settings").hidden, true, "direct Tracks while the button lives in More");
+    find("#pl-settings-btn").click();
+    find('[data-action="player-info"]').click();
+    current = false;
+    assert.ok(ui.controller.dismissSurface());
+    current = true;
+    assert.equal(find("#pl-menu-settings").hidden, true);
+    assert.equal(ui.controller.dismissSurface(), false);
+    find("#pl-settings-btn").click();
+    find("#pl-subs-btn").click();
+    window.dispatchEvent(new Event("vortx:profile-changed"));
+    ui.controller.dismissSurface();
+    assert.equal(find("#pl-menu-settings").hidden, true);
+  } finally { ui.dispose(); store.delete(actionKey); }
+});
+
+test("a switched or kids viewer keeps playback and More but cannot change the device layout", () => {
+  const roster = "vortx.web.profiles.v1";
+  const saved = store.get(roster);
+  store.delete(actionKey);
+  const ui = mount();
+  try {
+    ui.host.querySelector("#pl-settings-btn").click();
+    ui.host.querySelector("[data-player-edit]").click();
+    const button = arrange(ui.host, "hide", "subtitles");
+    store.set(roster, JSON.stringify([{ id: "viewer", name: "Viewer", look: {}, kids: true }]));
+    button.click();
+    assert.equal(store.has(actionKey), false);
+    arrange(ui.host, "done").click();
+    assert.equal(ui.host.querySelector("#pl-menu-settings").hidden, true, "Done retires the old editor");
+    ui.dispose();
+    const child = mount();
+    try {
+      child.host.querySelector("#pl-settings-btn").click();
+      const edit = child.host.querySelector("[data-player-edit]");
+      assert.ok(edit.disabled);
+      edit.click();
+      assert.ok(child.host.querySelector("[data-player-editor]").hidden);
+      assert.equal(child.controller.dismissSurface(), true);
+      child.host.querySelector("#pl-subs-btn").click();
+      assert.equal(child.host.querySelector("#pl-menu-subs").hidden, false);
+    } finally { child.dispose(); }
+  } finally {
+    if (ui.host.isConnected) ui.dispose();
+    store.set(roster, saved); store.delete(actionKey);
+  }
+});
+
+test("the Speed shortcut focuses the current rate even when Remember is checked", () => {
+  store.set(actionKey, JSON.stringify({ bar: ["speed"], more: [] }));
+  const ui = mount();
+  try {
+    const speed = ui.host.querySelector('[data-quick="speed"]');
+    const options = ui.host.querySelector("#pl-menu-settings");
+    speed.click();
+    options.querySelector('[data-action="player-speed"][data-value="remember"]').click();
+    assert.equal(options.querySelector('[data-value="remember"]').getAttribute("aria-checked"), "true");
+    ui.controller.dismissSurface();
+    speed.click();
+    assert.equal(document.activeElement.dataset.value, "1");
+    assert.equal(document.activeElement.getAttribute("role"), "menuitemradio");
+    options.querySelector('[data-action="player-speed"][data-value="reset"]').click();
+  } finally { ui.dispose(); store.delete(actionKey); }
+});
+
+test("the episode drawer keeps the search field, controller and touch drags inside the current play", t => {
+  const { FakeElement } = dom;
+  FakeElement.prototype.append = function (...children) { for (const child of children) this.appendChild(child); };
+  FakeElement.prototype.replaceChildren = function (...children) { this.textContent = ""; this.append(...children); };
+  const focus = FakeElement.prototype.focus;
+  t.mock.method(FakeElement.prototype, "focus", function () {
+    const prior = document.activeElement;
+    if (prior === this) return;
+    prior?.onblur?.();
+    focus.call(this);
+    this.onfocus?.({ relatedTarget: prior });
+  });
+  const videos = Array.from({ length: 305 }, (_, i) => ({
+    id: "opaque-" + i, season: 1, episode: i + 1, title: i === 142 ? "Le marché" : "Snow",
+    overview: i === 142 ? "A city awakes" : "Hiver",
+  }));
+  let reads = 0;
+  const played = [], ui = mount({ context: { browse: {
+    item: { type: "series", name: "Show", id: "tt1111111" }, episode: videos[99],
+    episodes: () => videos, current: () => true, metadataKey: () => "", related: async () => [],
+    watched: () => { reads++; return new Set(["opaque-142"]); }, play: video => played.push(video),
+  } } });
+  const query = selector => ui.host.querySelector(selector);
+  try {
+    query("#pl-browse").click();
+    const field = query(".episode-query");
+    assert.ok(field);
+    const range = query("[data-episode-page]");
+    assert.ok(range);
+    assert.equal(ui.wheel({ target: field, deltaY: 120 }).defaultPrevented, false);
+    assert.equal(ui.wheel({ target: range, deltaY: 120, shiftKey: true }).defaultPrevented, false);
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.volume, .5);
+    assert.match(document.activeElement.textContent, /S1 E101/);
+    padPress(ui, "moveLeft");
+    assert.match(document.activeElement.textContent, /S1 E100/);
+    padPress(ui, "moveRight");
+    assert.match(document.activeElement.textContent, /S1 E101/);
+    padPress(ui, "moveUp");
+    padPress(ui, "moveUp");
+    assert.equal(document.activeElement, field);
+    assert.equal(ui.controller.gamepadTarget(), query(".pb-overlay"));
+    field.value = "marche";
+    field.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    assert.equal(reads, 1);
+    assert.equal(ui.host.querySelectorAll(".pb-episode").length, 1);
+    const result = query(".pb-episode");
+    assert.match(result.textContent, /S1 E143/);
+    assert.match(result.textContent, /A city awakes/);
+    field.dispatchEvent(keydown("Enter", { isComposing: true }));
+    assert.equal(document.activeElement, field);
+    field.dispatchEvent(keydown("ArrowLeft"));
+    assert.equal(document.activeElement, field);
+    padPress(ui, "moveDown");
+    assert.equal(document.activeElement, result);
+    const touch = { target: result, pointerType: "touch" };
+    ui.pointer("pointerdown", touch);
+    ui.pointer("pointermove", { ...touch, clientX: 150 });
+    ui.pointer("pointerup", { ...touch, clientX: 150 });
+    const drag = new FakeEvent("click", { bubbles: true, detail: 1 });
+    if (result.dispatchEvent(drag)) result.onclick(drag);
+    assert.deepEqual(played, []);
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.paused, false);
+    assert.equal(ui.controller.dismissSurface(), true);
+    result.onclick();
+    assert.deepEqual(played, []);
+    assert.equal(document.activeElement, query("#pl-browse"));
+    for (const key of ["Enter", "Select", " "]) {
+      const held = keydown(key, { repeat: true });
+      document.activeElement.dispatchEvent(held);
+      assert.equal(held.defaultPrevented, true, "holding OK cannot reopen the drawer");
+    }
+    query("#pl-browse").click();
+    assert.equal(query(".episode-query").value, "");
+    window.dispatchEvent(new Event("vortx:profile-changed"));
+    assert.equal(query(".pb-overlay"), null);
+    assert.equal(played.length, 0);
+  } finally {
+    ui.dispose();
+    delete FakeElement.prototype.append;
+    delete FakeElement.prototype.replaceChildren;
+  }
+});
+
+test("device choices affect the real bar and local capture without changing the seek target", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-choices").key;
+  store.set(key, JSON.stringify({ revision: 1, applied: ["linger", "contrast", "frames"] }));
+  try {
+    withScrubFrames(({ ui, sample, scrub, draws, atlases, writes }) => {
+      assert.ok(ui.stage.classList.contains("pl-solid-controls"));
+      assert.equal(pending(3000).length, 0);
+      fire(6000);
+      assert.ok(ui.hidden());
+      sample(600);
+      scrub("pointerdown", 605);
+      scrub("pointerup", 605);
+      assert.deepEqual(writes, [605]);
+      assert.deepEqual(draws, []);
+      assert.deepEqual(atlases, []);
+    });
+    store.set(key, '{"revision":2,"applied":["linger","unsafe"]}');
+    const ui = mount();
+    try {
+      assert.ok(!ui.stage.classList.contains("pl-solid-controls"));
+      fire(3000);
+      assert.ok(ui.hidden());
+    } finally { ui.dispose(); }
+  } finally { store.delete(key); }
+});
+
+test("night sound clamps before playback, honours local boundaries and restores a manual choice on a new title", async t => {
+  const viewer = (await import("./viewerLocal.ts")).viewerLocal("night-sound");
+  assert.ok(viewer);
+  const prefs = JSON.stringify({ enabled: true, start: 1320, end: 420, ceiling: 75, codecs: 0 });
+  store.set(viewer.key, prefs);
+  t.after(() => store.delete(viewer.key));
+  const ui = mount({ media: { volume: .9 } });
+  t.after(() => ui.dispose());
+  const find = selector => ui.host.querySelector(selector);
+  const choice = value => find('[data-action="player-night"][data-value="' + value + '"]');
+  assert.equal(ui.video.volume, .75, "normal cap applies before play");
+  assert.equal(find("#pl-vol").max, "0.75");
+  ui.host.querySelector("#pl-settings-btn").click();
+  assert.equal(choice("auto")?.getAttribute("aria-checked"), "true");
+  now += 60 * 60_000;
+  fire(60_000);
+  assert.equal(ui.video.volume, .5, "inclusive start");
+  ui.video.dispatchEvent(new Event("volumechange"));
+  assert.equal(JSON.parse(store.get("vortx.web.player.volume.v2")).volume, .9, "the automatic cap is never a saved preference");
+  choice("off").focus();
+  choice("off").click();
+  assert.equal(document.activeElement, choice("off"));
+  assert.equal(ui.video.volume, .75);
+  now += 2 * 60 * 60_000;
+  window.dispatchEvent(new Event("pageshow"));
+  assert.equal(ui.video.volume, .75, "manual choice survives sleep and midnight");
+  choice("auto").click();
+  assert.equal(ui.video.volume, .5);
+  now += 7 * 60 * 60_000;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  assert.equal(ui.video.volume, .75, "exclusive end checked on wake");
+  choice("on").click();
+  assert.equal(ui.video.volume, .5);
+  assert.equal(store.get(viewer.key), prefs);
+  ui.dispose();
+  const next = mount({ media: { volume: .9 } });
+  assert.equal(next.video.volume, .75, "manual choice belongs only to the old player");
+  next.dispose();
+});
+
+test("the ceiling covers private slider, wheel, keys, touch, mute and resumed local output without persisting", async t => {
+  updateSettings({ verticalSwipes: true });
+  const viewer = (await import("./viewerLocal.ts")).viewerLocal("night-sound");
+  const { changeVolume } = await import("./playerVolume.ts");
+  const prefs = JSON.stringify({ enabled: false, start: 0, end: 0, ceiling: 35, codecs: 0 });
+  store.set(viewer.key, prefs);
+  const remote = Object.assign(new EventTarget(), { state: "disconnected" });
+  const ui = mount({ media: { remote, volume: .2 }, context: { privatePlayback: true } });
+  t.after(() => { ui.dispose(); store.delete(viewer.key); updateSettings({ verticalSwipes: false }); });
+  const slider = ui.host.querySelector("#pl-vol");
+  assert.equal(ui.video.volume, .2, "never raise a quieter selection");
+  slider.value = "1";
+  slider.dispatchEvent(new FakeEvent("input"));
+  assert.equal(ui.video.volume, .35);
+  changeVolume(ui.video, .1);
+  ui.wheel({ deltaY: -100, shiftKey: true });
+  assert.equal(ui.video.volume, .35);
+  const target = ui.host.querySelector("#pl-touch-volume");
+  ui.stage.getBoundingClientRect = () => ({ height: 100, width: 200 });
+  target.setPointerCapture = () => {};
+  ui.pointer("pointerdown", { target, pointerType: "touch", clientY: 90 });
+  ui.pointer("pointermove", { target, pointerType: "touch", clientY: 5 });
+  ui.pointer("pointerup", { target, pointerType: "touch", clientY: 5 });
+  assert.equal(ui.video.volume, .35);
+  ui.video.volume = 0;
+  ui.video.muted = true;
+  ui.controller.setAutoMuted(true);
+  ui.host.querySelector("#pl-unmute").click();
+  assert.equal(ui.video.volume, .35);
+  remote.state = "connected";
+  remote.dispatchEvent(new Event("connect"));
+  ui.video.volume = .9;
+  ui.video.dispatchEvent(new Event("volumechange"));
+  changeVolume(ui.video, -.1);
+  assert.equal(ui.video.volume, .9, "leave receiver volume alone");
+  remote.state = "disconnected";
+  remote.dispatchEvent(new Event("disconnect"));
+  assert.equal(ui.video.volume, .35, "reapply on return before another gesture");
+  ui.video.volume = .95;
+  ui.video.dispatchEvent(new Event("volumechange"));
+  assert.equal(ui.video.volume, .35, "native browser adjustment is reconciled");
+  assert.equal(store.get(viewer.key), prefs);
+  assert.equal(store.has("vortx.web.player.volume.v2"), false);
+});
+
+test("night sound on a fixed-volume browser explains the limitation and keeps mute intact", async t => {
+  const viewer = (await import("./viewerLocal.ts")).viewerLocal("night-sound");
+  const ui = mount({ media: { muted: true, volume: .8 } });
+  t.after(() => { ui.dispose(); store.delete(viewer.key); });
+  Object.defineProperty(ui.video, "volume", { get: () => .8, set() { throw Error("fixed"); } });
+  ui.host.querySelector("#pl-settings-btn").click();
+  ui.host.querySelector('[data-action="player-night"][data-value="on"]').click();
+  assert.match(ui.host.querySelector("#pl-menu-settings").textContent, /device volume/i);
+  assert.equal(ui.video.muted, true);
+  assert.equal(ui.video.volume, .8);
+  assert.equal(ui.host.querySelector('[data-action="player-night"]'), null);
+});
+
+test("a fixed browser never offers night controls even when the normal limit equals its read-only volume", t => {
+  const create = document.createElement;
+  t.after(() => { document.createElement = create; });
+  document.createElement = function (tag) {
+    const node = create.call(this, tag);
+    if (tag === "audio") Object.defineProperty(node, "volume", { get: () => 1, set() {} });
+    return node;
+  };
+  const ui = mount({ media: { muted: true, volume: 1 } });
+  t.after(() => ui.dispose());
+  ui.host.querySelector("#pl-settings-btn").click();
+  window.dispatchEvent(new Event("pageshow"));
+  assert.equal(ui.host.querySelector('[data-action="player-night"]'), null);
+  assert.equal(ui.host.querySelector("#pl-vol").disabled, true);
+  assert.equal(ui.video.muted, true);
+});
+
+test("a deferred browser volume event cannot discard a quieter choice on a schedule change", async t => {
+  const viewer = (await import("./viewerLocal.ts")).viewerLocal("night-sound");
+  const prefs = JSON.stringify({ enabled: true, start: 1320, end: 420, ceiling: 80, codecs: 0 });
+  store.set(viewer.key, prefs);
+  const ui = mount({ media: { volume: .9 } });
+  t.after(() => { ui.dispose(); store.delete(viewer.key); });
+  ui.video.volume = .15;
+  now += 60 * 60_000;
+  fire(60_000);
+  assert.equal(ui.video.volume, .15);
+  ui.video.dispatchEvent(new Event("volumechange"));
+  assert.equal(JSON.parse(store.get("vortx.web.player.volume.v2")).volume, .15);
+});
+
+test("Live meters isolate the contiguous buffer, short frame history, route and callback lifecycle", () => {
+  const original = performance;
+  let wall = 10000, seq = 0, drops = 2, total = 180;
+  globalThis.performance = { now: () => wall };
+  const callbacks = new Map();
+  const ui = mount({ media: {
+    readyState: 4, videoWidth: 640, videoHeight: 360, sinkId: "",
+    buffered: { length: 2, start: i => [580, 700][i], end: i => [606.25, 900][i] },
+    getVideoPlaybackQuality: () => ({ totalVideoFrames: total, droppedVideoFrames: drops }),
+    requestVideoFrameCallback(fn) { callbacks.set(++seq, fn); return seq; },
+    cancelVideoFrameCallback(id) { callbacks.delete(id); },
+  } });
+  function frame(n, at) {
+    assert.equal(callbacks.size, 1);
+    const fn = callbacks.get(seq);
+    callbacks.delete(seq);
+    fn(at + 5, { presentedFrames: n, presentationTime: at });
+  }
+  try {
+    assert.equal(callbacks.size, 0);
+    ui.stage.dispatchEvent(keydown("Info"));
+    const panel = ui.host.querySelector(".pl-info");
+    const button = document.activeElement;
+    assert.match(panel.textContent, /Buffered range580 to 606\.3 s/);
+    assert.doesNotMatch(panel.textContent, /700|900|p95|NaN/);
+    for (let i = 0; i <= 20; i++) frame(i + 1, wall + i * 40);
+    frame(23, wall + 995); // skipped callback is not a frame-time observation
+    wall += 1000; ui.video.currentTime++; total += 23; drops++;
+    tick();
+    assert.match(panel.textContent, /Frame interval.*p50.*p95.*40.0 .*40.0 ms/);
+    assert.match(panel.textContent, /Buffer low.*high5.3 .*6.3 s/);
+    assert.match(panel.textContent, /Output drops1(?!\d)/);
+    assert.ok(panel.querySelector(".pl-history")?.children.length >= 2);
+    assert.equal(panel.querySelector(".pl-history").getAttribute("aria-hidden"), "true");
+    assert.equal(document.activeElement, button);
+    ui.video.sinkId = "private-speaker";
+    tick();
+    assert.doesNotMatch(panel.textContent, /p95|Buffer low|private-speaker|Output drops/);
+    const prior = callbacks.get(seq);
+    ui.video.dispatchEvent(new Event("seeking"));
+    prior(wall, { presentedFrames: 1, presentationTime: wall });
+    assert.equal(callbacks.size, 1, "a cancelled frame cannot schedule a second callback");
+    for (let i = 0; i <= 20; i++) frame(i + 1, wall + i * 30);
+    wall += 1000; ui.video.currentTime++; tick();
+    assert.match(panel.textContent, /30.0 .*30.0 ms/);
+    wall += 31000; ui.video.currentTime += 31; tick();
+    assert.doesNotMatch(panel.textContent, /p95|Buffer low|Output drops/);
+    ui.video.dispatchEvent(new Event("emptied"));
+    const late = callbacks.get(seq);
+    document.hidden = true;
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    assert.equal(callbacks.size, 0);
+    late(wall, { presentedFrames: 2, presentationTime: wall });
+    assert.equal(callbacks.size, 0);
+  } finally { document.hidden = false; globalThis.performance = original; ui.dispose(); }
+});
+
+test("HLS meters count completed active media bytes only, never playlist bitrate, local replay or a retired loader", () => {
+  const original = performance;
+  let wall = 10000;
+  globalThis.performance = { now: () => wall };
+  const ui = mount({ media: { readyState: 4, videoWidth: 1280, videoHeight: 720 } });
+  const listeners = new Map();
+  class Hls {
+    static Events = { FRAG_LOADED: "load", MANIFEST_LOADING: "manifest", MEDIA_DETACHING: "detach" };
+    media = ui.video;
+    levels = [{ bitrate: 90000000 }];
+    on(name, fn) { listeners.set(name, fn); }
+    off(name, fn) { if (listeners.get(name) === fn) listeners.delete(name); }
+  }
+  try {
+    ui.controller.setHls(new Hls());
+    assert.equal(listeners.has("load"), false);
+    ui.stage.dispatchEvent(keydown("Info"));
+    const panel = ui.host.querySelector(".pl-info");
+    const load = listeners.get("load");
+    assert.equal(typeof load, "function");
+    const stats = { loaded: 1250000, loading: { start: wall + 100, end: wall + 600 } };
+    const event = { frag: { type: "main", stats }, networkDetails: { responseURL: "private" } };
+    wall += 1000;
+    for (const invalid of [
+      { ...event, networkDetails: null },
+      { ...event, frag: {type:"subtitle", stats} },
+      { ...event, frag: {type:"main", stats:{...stats, aborted:true}} },
+      { ...event, frag: {type:"main", stats:{...stats, loaded:Infinity}} },
+      { ...event, frag: {type:"main", stats:{...stats, loading:{start:1, end:2}}} },
+    ]) load("load", invalid);
+    tick();
+    assert.doesNotMatch(panel.textContent, /Mb\/s|private|NaN/);
+    load("load", event);
+    load("load", event);
+    wall += 1000;
+    load("load", {...event, part: {stats:{loaded:250000, loading:{start:11300, end:11800}}}});
+    tick();
+    assert.match(panel.textContent, /Last HLS load4.00 Mb\/s/);
+    assert.match(panel.textContent, /HLS received1.50 MB/);
+    assert.doesNotMatch(panel.textContent, /private|90.00 Mb/);
+    ui.video.dispatchEvent(new Event("playing"));
+    tick();
+    assert.match(panel.textContent, /HLS received1.50 MB/, "resuming the same source retains current transfer history");
+    listeners.get("detach")();
+    tick();
+    assert.doesNotMatch(panel.textContent, /Mb\/s|HLS received/);
+    wall += 1000;
+    load("load", {...event, part: {stats:{ loaded: 500000, loading:{start:12200,end:12800} }}});
+    tick();
+    assert.match(panel.textContent, /HLS received0.50 MB/);
+    listeners.get("manifest")();
+    tick();
+    assert.doesNotMatch(panel.textContent, /Mb\/s|HLS received/);
+    ui.controller.setHls(null);
+    assert.equal(listeners.size, 0);
+    load("load", event);
+    tick();
+    assert.doesNotMatch(panel.textContent, /HLS|Mb\/s/);
+    ui.controller.setHls(new Hls());
+    tick();
+    assert.equal(listeners.has("load"), true);
+    ui.controller.dismissSurface();
+    assert.equal(listeners.size, 0);
+  } finally { globalThis.performance = original; ui.dispose(); }
+});
+
+test("direct playback labels decoded byte deltas separately and shows an empty buffer while stalled", () => {
+  const original = performance;
+  let wall = 10000;
+  globalThis.performance = {now:()=>wall};
+  const ui = mount({media:{
+    readyState:4, webkitVideoDecodedByteCount:20000000, webkitAudioDecodedByteCount:4000000,
+    buffered:{length:1,start:()=>500,end:()=>610},
+  }});
+  try {
+    ui.stage.dispatchEvent(keydown("Info"));
+    const panel = ui.host.querySelector(".pl-info");
+    wall += 1000; ui.video.currentTime++;
+    ui.video.webkitVideoDecodedByteCount += 1250000;
+    ui.video.webkitAudioDecodedByteCount += 250000;
+    tick();
+    assert.match(panel.textContent,/Video decoded1.25 MB/);
+    assert.match(panel.textContent,/Audio decoded0.25 MB/);
+    assert.doesNotMatch(panel.textContent,/HLS received|Player input/);
+    ui.video.buffered = {length:1,start:()=>700,end:()=>800};
+    ui.video.readyState = 1;
+    wall += 1000; tick();
+    assert.match(panel.textContent,/Buffered ahead0 s/);
+    assert.doesNotMatch(panel.textContent,/Buffered range|700|800/);
+    ui.video.dispatchEvent(new Event("seeking"));
+    ui.video.readyState = 4;
+    wall += 1000; tick();
+    assert.doesNotMatch(panel.textContent,/Video decoded|Audio decoded/);
+  } finally { globalThis.performance = original; ui.dispose(); }
+});
+
+test("preview density controls the bounded atlas, delay follows the latest pointer, and Off keeps the time", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-choices").key;
+  const tune = (density, delay) => store.set(key, JSON.stringify({ revision: 1, applied: [], previews: { density, delay } }));
+  try {
+    for (const [density, limit] of [["off", 0], ["light", 32], ["standard", 64], ["dense", 128]]) {
+      tune(density, 500);
+      withScrubFrames(({ ui, sample, scrub, draws, atlases, frame, writes }) => {
+        for (let t = 0; t < 3000; t += 2) sample(t);
+        assert.equal(draws.length, limit, density);
+        assert.ok(atlases.every(a => a.width * a.height <= 1024 ** 2));
+        scrub("pointermove", 5);
+        assert.equal(frame.hidden, true);
+        assert.match(ui.host.querySelector("#pl-tip-label").textContent, /0:05/);
+        if (!limit) {
+          assert.equal(pending(500).length, 0);
+          return;
+        }
+        const first = pending(500)[0][1];
+        scrub("pointermove", 13);
+        first.fn();
+        assert.equal(frame.hidden, true, "a superseded seek timer cannot paint");
+        fire(500);
+        assert.equal(frame.hidden, false);
+        scrub("pointermove", 15);
+        assert.equal(frame.hidden, true);
+        scrub("pointerleave", 15);
+        assert.equal(pending(500).length, 0);
+        scrub("pointerdown", 11);
+        scrub("pointerup", 11);
+        assert.deepEqual(writes, [11]);
+        assert.equal(pending(500).length, 0);
+      });
+    }
+    for (const cantShow of ["private", "protected", "credits", "preview"]) {
+      tune("standard", 0);
+      withScrubFrames(({ sample, scrub, draws, frame }) => {
+        sample(600);
+        scrub("pointermove", 603);
+        assert.equal(frame.hidden, true, cantShow);
+        assert.deepEqual(draws, [], cantShow);
+      }, { context: { privatePlayback: cantShow === "private",
+        canPreviewRange: () => cantShow !== "protected",
+        skipSegments: ["credits", "preview"].includes(cantShow) ? [{ kind: cantShow, start: 590, end: 625 }] : [] } });
+    }
+  } finally { store.delete(key); }
+});
+
+test("seeking, permission changes and profile changes cancel delayed previews and erase old pixels", async () => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const key = viewerLocal("playback-choices").key;
+  try {
+    for (const cause of ["profile", "mode", "seeking", "withdraw", "scene"]) {
+      let protectedScene = false;
+      store.set(key, JSON.stringify({ revision: 1, applied: [], previews: { density: "standard", delay: 250 } }));
+      withScrubFrames(({ ui, frame, atlases, sample, scrub, revoke }) => {
+        sample(600);
+        scrub("pointermove", 604);
+        const delayed = pending(250)[0][1];
+        assert.equal(frame.hidden, true);
+        if (cause === "profile") window.dispatchEvent(new Event("vortx:profile-changed"));
+        if (cause === "mode") {
+          store.set(key, JSON.stringify({ revision: 2, applied: [], previews: { density: "off", delay: 250 } }));
+          window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+        }
+        if (cause === "seeking") ui.video.dispatchEvent(new Event("seeking"));
+        if (cause === "withdraw") revoke();
+        if (cause === "scene") protectedScene = true;
+        delayed.fn();
+        assert.equal(frame.hidden, true, cause);
+        if (["profile", "withdraw", "mode"].includes(cause)) assert.equal(atlases[0].width, 0);
+      }, { context: { canPreviewRange: () => !protectedScene } });
+    }
+  } finally { store.delete(key); }
+});
+
+function withPicture(run, { media = {}, context = {}, supported = true } = {}) {
+  const src = "https://media.invalid/film.mp4";
+  const oldCss = globalThis.CSS;
+  globalThis.CSS = { supports: property => property === "filter" && supported };
+  const ui = mount({ media: { src, currentSrc: src, videoWidth: 1920, videoHeight: 1080,
+    readyState: 4, isConnected: true, style: { filter: "" }, ...media },
+    context: { canAdjustPicture: () => true, ...context } });
+  const get = selector => ui.host.querySelector(selector);
+  const preset = value => get(`[data-action="player-picture"][data-value="${value}"]`);
+  const slider = name => get(`input[data-picture="${name}"]`);
+  try {
+    get("#pl-settings-btn").click();
+    run({ ui, preset, slider, get });
+  } finally {
+    ui.dispose();
+    globalThis.CSS = oldCss;
+  }
+  return ui.video;
+}
+
+test("picture presets and sliders affect only the mounted video and reset without saving", () => {
+  const before = [...store.entries()];
+  const video = withPicture(({ ui, preset, slider, get }) => {
+    assert.equal(preset("original")?.getAttribute("aria-checked"), "true");
+    for (const name of ["cinema", "vivid", "night"]) {
+      preset(name).focus();
+      preset(name).click();
+      assert.equal(document.activeElement, preset(name));
+      assert.equal(preset(name).getAttribute("aria-checked"), "true");
+      assert.match(ui.video.style.filter, /^brightness\(\d+%\) contrast\(\d+%\) saturate\(\d+%\)$/);
+      assert.ok(!ui.stage.style.filter);
+      assert.ok(!get("#pl-menu-settings").style.filter);
+    }
+    const brightness = slider("brightness");
+    assert.equal(brightness.getAttribute("aria-label"), "Brightness");
+    brightness.value = "114";
+    brightness.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    assert.match(ui.video.style.filter, /^brightness\(114%\)/);
+    assert.equal(brightness.getAttribute("aria-valuetext"), "114%");
+    assert.equal(preset("night").getAttribute("aria-checked"), "false");
+    assert.equal(get('[data-picture-value="brightness"]').textContent, "114%");
+    for (const value of ["-100", "400", "url(unsafe)", "NaN"]) {
+      brightness.value = value;
+      brightness.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+      assert.match(ui.video.style.filter, /^brightness\(114%\)/);
+    }
+    preset("original").click();
+    assert.equal(ui.video.style.filter, "");
+    assert.equal(String(slider("brightness").value), "100");
+    preset("vivid").click();
+  });
+  assert.equal(video.style.filter, "", "closing restores the video");
+  assert.deepEqual([...store.entries()], before);
+});
+
+test("picture slider arrows adjust without seeking and traverse controls on TV and gamepad", () => {
+  document.documentElement.classList.add("tv");
+  try {
+    withPicture(({ ui, slider }) => {
+      const brightness = slider("brightness");
+      assert.ok(brightness);
+      brightness.focus();
+      const right = keydown("ArrowRight");
+      brightness.dispatchEvent(right);
+      assert.ok(right.defaultPrevented);
+      assert.equal(String(brightness.value), "101");
+      brightness.dispatchEvent(keydown("ArrowDown"));
+      assert.equal(document.activeElement, slider("contrast"));
+      const pad = action => ui.controller.gamepad({ action, repeat: false, multiplier: 1 });
+      assert.ok(pad("moveLeft"));
+      assert.equal(String(slider("contrast").value), "99");
+      assert.ok(pad("moveDown"));
+      assert.equal(document.activeElement, slider("saturation"));
+      assert.equal(ui.video.currentTime, 600);
+      assert.equal(ui.video.volume, 0.5);
+      slider("saturation").dispatchEvent(keydown("Escape"));
+      assert.equal(document.activeElement, ui.host.querySelector("#pl-settings-btn"));
+    });
+  } finally { document.documentElement.classList.remove("tv"); }
+});
+
+test("picture adjustments retire on source, viewer, protected video and output changes", () => {
+  for (const cause of ["profile", "encrypted", "output", "source", "owner", "retired", "pagehide"]) {
+    let allowed = true;
+    const remote = Object.assign(new EventTarget(), { state: "disconnected" });
+    withPicture(({ ui, preset }) => {
+      assert.ok(preset("night"));
+      preset("night").click();
+      assert.ok(ui.video.style.filter);
+      const stale = preset("vivid");
+      if (cause === "profile") window.dispatchEvent(new Event("vortx:profile-changed"));
+      if (cause === "encrypted") ui.video.dispatchEvent(new Event("encrypted"));
+      if (cause === "output") { remote.state = "connected"; remote.dispatchEvent(new Event("connect")); }
+      if (cause === "source") { ui.video.src = "another"; ui.video.dispatchEvent(new Event("loadstart")); }
+      if (cause === "owner") { allowed = false; ui.video.dispatchEvent(new Event("timeupdate")); }
+      if (cause === "retired") ui.controller.retirePicture();
+      if (cause === "pagehide") window.dispatchEvent(new Event("pagehide"));
+      assert.equal(ui.video.style.filter, "", cause);
+      stale.click();
+      assert.equal(ui.video.style.filter, "", cause);
+    }, { media: { remote }, context: { canAdjustPicture: () => allowed } });
+  }
+  for (const opts of [{ supported: false }, { media: { mediaKeys: {} } },
+      { context: { canAdjustPicture: () => false } }, { context: { sourcePresentation: () => ({ pills: ["HDR10"], facts: [] }) } }]) {
+    withPicture(({ preset }) => assert.equal(preset("original"), null), opts);
+  }
+});
+
+test("nearby capture buckets cannot spend two draws across one split second", () => {
+  withScrubFrames(({ sample, draws }) => {
+    sample(46.8);
+    sample(46.9);
+    assert.equal(draws.length, 1);
+    sample(57);
+    assert.equal(draws.length, 2);
+    sample(140.7);
+    sample(140.5);
+    assert.equal(draws.length, 3, "the same minimum applies after a backward seek");
+  });
+});
+
+test("spoiler-safe server previews require played time and a changed disclosure cancels the read", async () => {
+  const { previewEditor, previewTarget } = await import("./hostedPreview.ts");
+  const src = "https://media.invalid/film.mp4";
+  const target = previewTarget({ id: "tt1234567", type: "movie" }, undefined,
+    { url: src, behaviorHints: { videoHash: "0123456789abcdef", videoSize: 42 } });
+  const before = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = (_url, options) => {
+    calls.push(options);
+    return new Promise((_resolve, reject) =>
+      options.signal.addEventListener("abort", () => reject(Error("cancelled")), { once: true }));
+  };
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  updateSettings({ spoilerSafe: true });
+  assert.ok(previewEditor("viewer").allow("https://tiles.invalid"));
+  const played = { length: 1, start: () => 0, end: () => 300 };
+  const ui = mount({ media: { src, currentSrc: src, isConnected: true, videoWidth: 1920, videoHeight: 1080, readyState: 4, played },
+    context: { momentSource: { url: src, preview: target, identity: ["film"], current: () => true }, canPreviewFrame: () => true } });
+  try {
+    const seek = ui.host.querySelector("#pl-seek");
+    seek.getBoundingClientRect = () => ({ left: 0, width: 3000 });
+    ui.pointer("pointermove", { target: seek, clientX: 600 });
+    for (let i = 0; i < 8; i++) await turn();
+    assert.equal(calls.length, 0, "unseen time is never requested");
+    ui.pointer("pointermove", { target: seek, clientX: 150 });
+    const deadline = performance.now() + 1000;
+    while (!calls.length && performance.now() < deadline) await turn();
+    assert.equal(calls.length, 1);
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: "vortx.web.settings.v1" }));
+    assert.ok(calls[0].signal.aborted);
+  } finally { ui.dispose(); previewEditor("viewer")?.stop(); globalThis.fetch = before; }
+});
+
+test("editing personal scenes erases old pictures and guards the entire preview interval", () => {
+  const captions = { active: () => false, available: () => false, automatic: () => false, cancel() {} };
+  withScrubFrames(({ ui, sample, scrub, draws, frame, atlases }) => {
+    const get = action => ui.host.querySelector('[data-scene="' + action + '"]');
+    ui.video.dispatchEvent(new Event("playing"));
+    sample(600);
+    scrub("pointermove", 604);
+    assert.equal(frame.hidden, false);
+    ui.host.querySelector("#pl-settings-btn").click();
+    get("tools").click();
+    get("start").value = "602";
+    get("end").value = "606";
+    get("warn").click();
+    assert.ok(get("remove-0"));
+    ui.host.querySelector("#pl-settings-btn").click();
+    assert.equal(atlases[0].width, 0);
+    assert.equal(frame.hidden, true);
+    const before = draws.length;
+    sample(604);
+    assert.equal(draws.length, before, "no capture inside a warning");
+    sample(600);
+    scrub("pointermove", 604);
+    assert.equal(frame.hidden, true);
+    scrub("pointermove", 608);
+    assert.equal(frame.hidden, true, "a nearby sample cannot cross the protected interval");
+    scrub("pointermove", 601);
+    assert.equal(frame.hidden, false);
+    ui.host.querySelector("#pl-settings-btn").click();
+    get("remove-0").click();
+    ui.host.querySelector("#pl-settings-btn").click();
+    sample(604);
+    scrub("pointermove", 605);
+    assert.equal(frame.hidden, false);
+  }, { context: { replay: { current: () => true, captions },
+    scene: { identity: ["movie", "scene-check"], maySkip: () => true } } });
 });

@@ -1,30 +1,8 @@
 import Foundation
 
-/// Pure, Foundation-only state core for the SIMKL title-ratings shadow (see `SIMKLRatingsStore`).
-///
-/// The SIMKL peer of `TraktRatingsStore`, and extracted for the same reason `SIMKLWatchedCore` was: the impure
-/// `SIMKLRatingsStore` pulls in `SIMKLService` / `SIMKLAuth` and cannot link standalone, so every rule about
-/// WHAT a rating row may change lives here where a self-contained test exercises it. `SIMKLRatingsStore` holds
-/// ONE of these under its lock and owns only the impure edges (network mirror, persistence, generation, the
-/// change notification).
-///
-/// # The merge rules (the four that keep a two-authority sync from corrupting the user's data)
-///
-/// These are `TraktRatingsStore`'s rules, ported verbatim, because SIMKL's read-back has the same hazards (a
-/// partial / rate-limited / half-migrated response, an offline edit, a re-pull that must be idempotent):
-///
-///  1. **Absence never deletes.** A title missing from SIMKL's response changes NOTHING. There is no code path
-///     that removes an entry because SIMKL did not mention it.
-///  2. **A failed or empty pull is not evidence.** The caller only calls `merge` on a decoded 200; an error /
-///     timeout / empty array leaves the store untouched (enforced at the call site, like Trakt's `pullRatings`).
-///  3. **An unpushed local edit is immune.** While `pushed == false` the user's VortX-side rating has not
-///     reached SIMKL yet, so anything SIMKL says about that title is older than what the user just did. Local
-///     wins; the queued push then converges SIMKL to it.
-///  4. **Otherwise, strictly-newer wins.** For an already-mirrored entry (`pushed == true`), a SIMKL row whose
-///     `user_rated_at` is strictly newer is adopted (the same user's later action on the mirror). Equal
-///     timestamps change nothing, so a re-pull can never flap.
-///
-/// A cleared rating is a TOMBSTONE (`rating == nil`), not a deletion, so rule 4 can compare against it.
+/// Local rating rules shared by the two independent, session-bound shadows.
+/// A missing remote row never clears a rating. Pending edits are immutable until
+/// exact acknowledgement. Only a newer remote edit can replace a settled score.
 struct SIMKLRatingsCore: Equatable, Sendable {
     /// Valid SIMKL rating range. A value outside this is refused rather than clamped.
     static let validRange = 1...10
@@ -43,6 +21,14 @@ struct SIMKLRatingsCore: Equatable, Sendable {
         var ratedAt: Date
         /// False while this edit still owes SIMKL a write. An unpushed entry is immune to read-back.
         var pushed: Bool
+        // Missing on older protected snapshots. Those rows never authorise a write.
+        var profileID: UUID?
+        var editID: UUID?
+        var season: Int?
+        var episode: Int?
+        var dropped: Bool?
+        var unsent: Bool?
+        var sentIMDb: Bool?
     }
 
     /// Entries by an opaque, stable primary key (never re-keyed once assigned; a later read-back may enrich an
@@ -56,49 +42,85 @@ struct SIMKLRatingsCore: Equatable, Sendable {
         rebuildAliases()
     }
 
-    // MARK: - Read side (the app's ONLY SIMKL-rating source)
-
-    /// The user's rating for a title, or nil when unrated / tombstoned / not known.
-    func rating(imdb: String?, tmdb: Int?) -> Int? {
-        guard let key = primaryKey(imdb: imdb, tmdb: tmdb) else { return nil }
-        return entries[key]?.rating
+    /// Only an exact namespace can own an edit. In particular, show 42 and movie 42 are unrelated.
+    private static func prefix(series: Bool, season: Int?, episode: Int?, drop: Bool) -> String {
+        if drop { return "drop:" }
+        if let season, let episode { return "episode:\(season):\(episode):" }
+        return series ? "series:" : "movie:"
     }
 
-    // MARK: - Write side (user action)
+    func entry(imdb: String?, tmdb: Int?, isSeries: Bool,
+               season: Int? = nil, episode: Int? = nil, drop: Bool = false) -> RatingEntry? {
+        let prefix = Self.prefix(series: isSeries, season: season, episode: episode, drop: drop)
+        guard let key = primaryKey(imdb: imdb, tmdb: tmdb, prefix: prefix),
+              !key.isEmpty, let row = entries[key], row.isSeries == isSeries, row.season == season, row.episode == episode,
+              (row.dropped == true) == drop, compatible(row, imdb: imdb, tmdb: tmdb) else { return nil }
+        return row
+    }
 
-    /// Record the user's rating (or a clear, `rating == nil`) locally and return the entry to mirror, or nil
-    /// when there is no usable identity to key on. Mirrors `TraktRatingsStore.write`'s id-union discipline: the
-    /// entry keeps its ORIGINAL key and only ACCUMULATES ids, so a re-rate from a tmdb-keyed page never drops
-    /// an imdb id the entry already had.
-    mutating func write(rating: Int?, imdb: String?, tmdb: Int?, isSeries: Bool) -> RatingEntry? {
-        let cleanIMDb = (imdb?.isEmpty == false) ? imdb : nil
-        guard cleanIMDb != nil || tmdb != nil else { return nil }
-        guard let key = primaryKey(imdb: cleanIMDb, tmdb: tmdb)
-                ?? Self.makeKey(imdb: cleanIMDb, tmdb: tmdb) else { return nil }
+    func rating(imdb: String?, tmdb: Int?, isSeries: Bool = false) -> Int? {
+        entry(imdb: imdb, tmdb: tmdb, isSeries: isSeries)?.rating
+    }
+
+    private func compatible(_ row: RatingEntry, imdb: String?, tmdb: Int?) -> Bool {
+        if let imdb, let other = row.imdb, imdb != other { return false }
+        if let tmdb, let other = row.tmdb, tmdb != other { return false }
+        return true
+    }
+
+    private static func validIDs(_ imdb: String?, _ tmdb: Int?) -> Bool {
+        if let imdb {
+            guard (3...12).contains(imdb.utf8.count), imdb.hasPrefix("tt"),
+                  imdb.utf8.dropFirst(2).allSatisfy({ (48...57).contains($0) }),
+                  imdb.utf8.dropFirst(2).contains(where: { $0 != 48 }) else { return false }
+        }
+        if let tmdb, tmdb <= 0 || tmdb > Int32.max { return false }
+        return imdb != nil || tmdb != nil
+    }
+
+    mutating func write(rating: Int?, imdb: String?, tmdb: Int?, isSeries: Bool,
+                        season: Int? = nil, episode: Int? = nil, profileID: UUID? = nil, drop: Bool = false) -> RatingEntry? {
+        guard Self.validIDs(imdb, tmdb), rating.map(Self.validRange.contains) != false,
+              !drop || (isSeries && rating == nil && season == nil && episode == nil) else { return nil }
+        if season != nil || episode != nil {
+            guard isSeries, let season, let episode, (0...9999).contains(season),
+                  (1...99999).contains(episode), rating != nil else { return nil }
+        }
+        let prefix = Self.prefix(series: isSeries, season: season, episode: episode, drop: drop)
+        guard let key = primaryKey(imdb: imdb, tmdb: tmdb, prefix: prefix)
+                ?? Self.makeKey(imdb: imdb, tmdb: tmdb, prefix: prefix) else { return nil }
+        guard !key.isEmpty else { return nil }
         let known = entries[key]
-        let entry = RatingEntry(imdb: cleanIMDb ?? known?.imdb, tmdb: tmdb ?? known?.tmdb,
-                                isSeries: isSeries, rating: rating, ratedAt: Date(), pushed: false)
-        entries[key] = entry
+        if let known {
+            guard compatible(known, imdb: imdb, tmdb: tmdb), known.pushed,
+                  known.profileID == nil || known.profileID == profileID else { return nil }
+        }
+        let row = RatingEntry(imdb: imdb ?? known?.imdb, tmdb: tmdb ?? known?.tmdb,
+                              isSeries: isSeries, rating: rating, ratedAt: Date(), pushed: false,
+                              profileID: profileID, editID: UUID(), season: season, episode: episode,
+                              dropped: drop ? true : nil, sentIMDb: imdb != nil)
+        entries[key] = row
         rebuildAliases()
         prune()
-        return entry
+        return row
     }
 
-    /// Flip an entry to `pushed` once SIMKL has it. Matches on the EXACT value + timestamp that was pushed so a
-    /// rating changed while the push was in flight (a different, still-unpushed edit) keeps its rule-3 immunity.
-    /// Returns true when something changed (so the caller persists).
+    /// The original id, full-precision timestamp, score, viewer and unique edit token must still match.
     @discardableResult
     mutating func markPushed(_ pushed: RatingEntry) -> Bool {
-        guard let key = primaryKey(imdb: pushed.imdb, tmdb: pushed.tmdb),
-              var current = entries[key],
-              current.rating == pushed.rating,
-              // Dates round-trip through epoch seconds, so compare at that resolution.
-              Int(current.ratedAt.timeIntervalSince1970) == Int(pushed.ratedAt.timeIntervalSince1970),
-              !current.pushed
-        else { return false }
-        current.pushed = true
-        entries[key] = current
-        return true
+        replace(pushed, pushed: true, unsent: nil) != nil
+    }
+
+    mutating func replace(_ original: RatingEntry, pushed: Bool, unsent: Bool?) -> RatingEntry? {
+        guard !original.pushed, let id = original.editID,
+              let key = entries.first(where: { $0.value.editID == id && $0.value == original })?.key else { return nil }
+        var next = original
+        next.pushed = pushed
+        next.unsent = unsent
+        if pushed { next.editID = nil }
+        else if unsent == true { next.editID = UUID() } // A second tap on the same review cannot send again.
+        entries[key] = next
+        return next
     }
 
     // MARK: - Read-back (convergence, NOT authority)
@@ -122,7 +144,7 @@ struct SIMKLRatingsCore: Equatable, Sendable {
         func fold(_ rows: [SIMKLRatingEntry]?, isSeries: Bool) {
             for row in rows ?? [] {
                 let ids = isSeries ? row.show?.ids : row.movie?.ids
-                guard let ids else { continue }
+                guard let ids, isSeries ? row.movie == nil : row.show == nil else { continue }
                 let imdb = (ids.imdb?.isEmpty == false) ? ids.imdb : nil
                 let tmdb = ids.tmdb
                 guard imdb != nil || tmdb != nil else { continue }
@@ -149,27 +171,25 @@ struct SIMKLRatingsCore: Equatable, Sendable {
         for row in rows {
             let imdb = (row.imdb?.isEmpty == false) ? row.imdb : nil
             let tmdb = row.tmdb
-            guard imdb != nil || tmdb != nil else { continue }
-            guard Self.validRange.contains(row.rating) else { continue }
-
-            guard let key = primaryKey(imdb: imdb, tmdb: tmdb) else {
+            guard Self.validIDs(imdb, tmdb), Self.validRange.contains(row.rating) else { continue }
+            let prefix = Self.prefix(series: row.isSeries, season: nil, episode: nil, drop: false)
+            guard let key = primaryKey(imdb: imdb, tmdb: tmdb, prefix: prefix) else {
                 // Rule 4 (fill): a title the shadow has never heard of. Insert already-pushed; it came FROM
                 // SIMKL, so it owes SIMKL nothing.
-                guard let newKey = Self.makeKey(imdb: imdb, tmdb: tmdb) else { continue }
+                guard let newKey = Self.makeKey(imdb: imdb, tmdb: tmdb, prefix: prefix),
+                      entries[newKey] == nil else { continue }
                 entries[newKey] = RatingEntry(imdb: imdb, tmdb: tmdb, isSeries: row.isSeries,
                                               rating: row.rating, ratedAt: row.ratedAt ?? Date(), pushed: true)
                 valueChanged = true
                 dirty = true
                 continue
             }
-            guard var local = entries[key] else { continue }
+            guard !key.isEmpty, var local = entries[key], local.pushed, compatible(local, imdb: imdb, tmdb: tmdb) else { continue }
             // Enrich ids either way (learning a tt id from SIMKL is not a value change, just makes the entry
             // findable from a tt-keyed page later).
             if local.imdb == nil, let imdb { local.imdb = imdb; entries[key] = local; dirty = true }
             if local.tmdb == nil, let tmdb { local.tmdb = tmdb; entries[key] = local; dirty = true }
 
-            // Rule 3: an unpushed local edit is immune.
-            guard local.pushed else { continue }
             // Rule 4: adopt ONLY on a strictly newer remote stamp.
             guard let remoteAt = row.ratedAt, remoteAt > local.ratedAt else { continue }
             guard local.rating != row.rating else { continue }
@@ -197,31 +217,32 @@ struct SIMKLRatingsCore: Equatable, Sendable {
 
     // MARK: - Keys + aliases (ported from TraktRatingsStore)
 
-    private func primaryKey(imdb: String?, tmdb: Int?) -> String? {
-        if let imdb, !imdb.isEmpty, let key = aliases[imdb] { return key }
-        if let tmdb, let key = aliases["tmdb:\(tmdb)"] { return key }
-        return nil
+    private func primaryKey(imdb: String?, tmdb: Int?, prefix: String) -> String? {
+        let first = imdb.flatMap { aliases[prefix + $0] }
+        let second = tmdb.flatMap { aliases[prefix + "tmdb:\($0)"] }
+        if let first, let second, first != second { return "" }
+        return first ?? second
     }
 
-    private static func makeKey(imdb: String?, tmdb: Int?) -> String? {
-        if let imdb, !imdb.isEmpty { return imdb }
-        if let tmdb { return "tmdb:\(tmdb)" }
+    private static func makeKey(imdb: String?, tmdb: Int?, prefix: String) -> String? {
+        if let imdb, !imdb.isEmpty { return prefix + imdb }
+        if let tmdb { return prefix + "tmdb:\(tmdb)" }
         return nil
     }
 
     private mutating func rebuildAliases() {
         var next: [String: String] = [:]
-        // Two entries can legitimately claim one alias (a tmdb-keyed entry enriched to share a tt-keyed entry's
-        // tmdb id); resolve it the way `merge` resolves every conflict: the NEWER edit wins, with the key
-        // breaking an exact timestamp tie so the result never depends on dictionary iteration order.
+        // More than one candidate means the alias is ambiguous. Preserve both rows, but never
+        // infer ownership from their timestamps. Empty keys cannot own an edit.
         func claim(_ alias: String, _ key: String) {
             guard let held = next[alias] else { next[alias] = key; return }
-            guard let candidate = entries[key], let incumbent = entries[held] else { return }
-            if (candidate.ratedAt, key) > (incumbent.ratedAt, held) { next[alias] = key }
+            if held != key { next[alias] = "" }
         }
         for (key, entry) in entries {
-            if let imdb = entry.imdb, !imdb.isEmpty { claim(imdb, key) }
-            if let tmdb = entry.tmdb { claim("tmdb:\(tmdb)", key) }
+            let prefix = Self.prefix(series: entry.isSeries, season: entry.season, episode: entry.episode,
+                                     drop: entry.dropped == true)
+            if let imdb = entry.imdb, !imdb.isEmpty { claim(prefix + imdb, key) }
+            if let tmdb = entry.tmdb { claim(prefix + "tmdb:\(tmdb)", key) }
         }
         aliases = next
     }
@@ -231,7 +252,7 @@ struct SIMKLRatingsCore: Equatable, Sendable {
     private mutating func prune() {
         guard entries.count > Self.entryCap else { return }
         let droppable = entries
-            .filter { $0.value.rating == nil && $0.value.pushed }
+            .filter { $0.value.rating == nil && $0.value.pushed && $0.value.dropped != true }
             .sorted { $0.value.ratedAt < $1.value.ratedAt }
         for (key, _) in droppable.prefix(entries.count - Self.entryCap) { entries.removeValue(forKey: key) }
         rebuildAliases()

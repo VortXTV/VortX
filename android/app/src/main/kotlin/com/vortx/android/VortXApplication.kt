@@ -101,6 +101,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     /// Process-owned recovery work. A failed cleanup cannot cancel another startup child, and IO keeps
     /// encrypted preference reads, engine add-on inspection, and Worker revocation off the main thread.
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val networkUse by lazy { com.vortx.android.ui.prefs.DeviceNetworkUse(this, applicationScope) }
     internal val watchPartyVisibility by lazy {
         val prefs = getSharedPreferences("vortx_watch_party_device", Context.MODE_PRIVATE)
         val key = "vortx.watchParty.enabled"
@@ -124,6 +125,11 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             queue = playbackQueue,
             scope = applicationScope,
             currentQueueOwner = { catalogRepository.continueWatchingOwner() },
+            admitTitles = { owner, items ->
+                com.vortx.android.player.queue.PlaybackQueuePolicy.visible(
+                    catalogRepository, noBackupFilesDir, owner, items,
+                ).getOrNull() == items
+            },
         )
     }
     internal val savedPlaylistStore: com.vortx.android.playlists.SavedPlaylistStore
@@ -263,8 +269,23 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     private val nativeWatchlist by lazy { com.vortx.android.engine.NativeWatchlistAccess(nativeAccounts) }
     private val nativeForYou by lazy { com.vortx.android.engine.NativeForYouAccess(nativeAccounts) }
     private val nativeStreamingAuth by lazy { com.vortx.android.engine.NativeStreamingAuthRepository(nativeAccounts, applicationScope) }
+    private val filmOrders by lazy {
+        try {
+            assets.open("filmOrders.json").bufferedReader().use { com.vortx.android.catalog.FilmWatchOrders(it.readText()) }
+        } catch (_: java.io.IOException) {
+            null
+        } catch (_: org.json.JSONException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    internal val liveLocks by lazy { com.vortx.android.iptv.LiveLockStore(noBackupFilesDir) }
     private val nativeRepository: NativeCatalogRepository by lazy { NativeCatalogRepository(AndroidNativePlaybackResolver(this), nativeAccounts.changes.map { Unit },
         { check(syncManager?.signOut() == true) { "Account sign-out could not be stored securely" } },
+        filmOrders = { filmOrders },
+        liveLocks = liveLocks,
         captureReclaimAdmission = { session, owner ->
             syncManager?.let { manager -> com.vortx.android.engine.captureNativeReclaimAdmission(nativeAccounts, session, owner,
                 { if (syncManager === manager) manager.sessionOwnerSnapshot() else com.vortx.android.sync.SessionOwnerSnapshot.UnknownOrUnavailable(0) },
@@ -272,6 +293,13 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         },
         withReclaimLifecycle = { action -> DownloadManager.withWatchedReclaimAdmission(this, action) },
         addonRoutes = com.vortx.android.usenet.AddonUsenetStore.instance(this),
+        addonSearch = com.vortx.android.engine.AddonSearchStore(if (BuildConfig.DEBUG) "debug" else "release") { noBackupFilesDir },
+        captureSearchViewer = {
+            val history = com.vortx.android.search.SearchHistoryStore(this)
+            val original = history.viewer()
+            val admission: com.vortx.android.data.SearchAdmission = { mount, profile -> history.admits(original, mount, profile) }
+            admission
+        },
         sourceIndexSource = com.vortx.android.engine.NativeSourceIndexSource(applicationScope,
             ::captureNativeSourceIndexAuthorization),
         captureAddonPublication = { session, update ->
@@ -364,6 +392,8 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         // ProfileStore.shared/activeProfileId available to the source-pin per-profile key.
         runCatching { ProfileStore.init(this) }
             .onFailure { Log.w(TAG, "Profile store init failed; profiles stay at defaults", it) }
+        // Retain the weak preference listeners before account sync or a file import can replace settings.
+        playbackAdviceRetirement = runCatching { com.vortx.android.player.observePlaybackAdvice(this) }.getOrNull()
         if (hasWatchNextLauncher()) {
             tvLists = runCatching { com.vortx.android.tv.TvListManager(this, applicationScope) }.getOrNull()
         }
@@ -417,10 +447,16 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         startIPTVCleanupReplay()
         initDownloads()
         wireAccountSync()
-        // New-episode alerts (F5): (re)arm the WorkManager library sweep if the user has alerts on (default
-        // ON), so a followed show pings even with no UI opened. Fail-soft: never break app start.
-        runCatching { NewEpisodeNotifications.scheduleSweepIfEnabled(this) }
-            .onFailure { Log.w(TAG, "New-episode sweep scheduling failed; alerts stay dormant this launch", it) }
+        // Local episode queues follow the mounted viewer across both launchers and foreground changes.
+        applicationScope.launch {
+            try {
+                NewEpisodeNotifications.observe(this@VortXApplication, accountForeground)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Log.w(TAG, "New-episode scheduling unavailable this launch")
+            }
+        }
         // In-app update checker: poll vortx.tv/appcast.json for a newer sideload build, driving the Settings
         // banner and the once-per-launch popup. Idempotent + off the critical path.
         runCatching { UpdateChecker.start(this) }
@@ -516,6 +552,8 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     internal val accountSyncStartup = _accountSyncStartup.asStateFlow()
     private val accountForeground = MutableStateFlow(AccountSyncForeground(active = false))
     private var sourceIndexConsentObserver: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null
+    internal var playbackAdviceRetirement: com.vortx.android.player.PlaybackAdviceRetirement? = null
+        private set
 
     val syncManager: VortXSyncManager?
         get() = (_accountSyncStartup.value as? AccountSyncStartup.Ready)?.manager
@@ -552,7 +590,20 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 val current = runCatching { manager.sessionOwnerSnapshot() }.getOrNull()
                 MediaServerRepository.activateAccount(current)
                 watchPartyHosts.follow(current)
-                if (current is SessionOwnerSnapshot.SignedOutLocal) retireWatchNextAfterSignOut(manager, current)
+                if (current is SessionOwnerSnapshot.SignedOutLocal) {
+                    retireWatchNextAfterSignOut(manager, current)
+                    manager.captureLocalLibraryMutationAdmission()?.invoke {
+                        if (syncManager === manager && manager.sessionOwnerSnapshot() == current) {
+                            val file = com.vortx.android.player.captionFile(this@VortXApplication)
+                            com.vortx.android.player.clearReadingGlossaries(file)
+                            com.vortx.android.player.clearAccountCaptionLooks(file, noBackupFilesDir)
+                            com.vortx.android.player.subtitles.SeasonCaptionStore.clearAll(noBackupFilesDir)
+                            val shelves = file.all.keys.filter { com.vortx.android.ui.library.VideoShelfAccess.isShelfKey(it) }
+                            if (shelves.isNotEmpty()) file.edit().apply { shelves.forEach(::remove) }.apply()
+                            com.vortx.android.player.clearSceneCare(file)
+                        } else false
+                    }
+                }
                 val watchNextAccount = current as? SessionOwnerSnapshot.Account
                 tvLists?.accountChanged(manager, current)
                 if (watchNextAccount == null) {
@@ -610,29 +661,33 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     private fun captureNativeLibraryMirrorOrigin(session: VortxNativeSession,
         owner: com.vortx.android.engine.VortxNativeOwner): com.vortx.android.engine.NativeLibraryMirrorOrigin? {
         val manager = syncManager ?: return null
+        val choice = com.vortx.android.integrations.TrackerLibraryChoice.atCommit() ?: return null
         val mounted = nativeAccounts.captureLibraryMirrorMount(session) ?: return null
+        if (choice.account != mounted.account || !choice.current()) return null
         if (com.vortx.android.integrations.NativeProviderVault.scope(mounted.account) != owner.scope.accountID) return null
+        val viewer = com.vortx.android.integrations.TrackerOwner.capture(mounted.account) ?: return null
+        if (viewer.id != owner.profileID) return null
         val original = manager.captureProviderMirrorCallAuthority() ?: return null
         // Verify persistence with the captured generation held, before the library dispatch.
         if (!original.admit { syncManager === manager && manager.sessionOwnerSnapshot() == mounted.account }) return null
         return com.vortx.android.engine.NativeLibraryMirrorOrigin(session, owner, mounted.account,
-            { action -> original.admit { syncManager === manager && action() } }, mounted::admit, original.acquire)
+            { action -> original.admit { syncManager === manager && viewer.current() && choice.current() && action() } }, mounted::admit, original.acquire)
     }
 
     /** Typed native mount plus persistence-backed VortX credential epoch, captured before any query. */
     private fun captureNativeSourceIndexAuthorization(session: VortxNativeSession,
         owner: com.vortx.android.engine.VortxNativeOwner): com.vortx.android.singularity.SourceIndexAuthorization? = runCatching {
         val manager = syncManager ?: return@runCatching null
-        session.owned(owner) {
-            val account = nativeAccounts.accountFor(session) ?: return@owned null
+        session.withSourceOwner(owner) {
+            val account = nativeAccounts.accountFor(session) ?: return@withSourceOwner null
             if (manager.sessionOwnerSnapshot() != account ||
-                com.vortx.android.integrations.NativeProviderVault.scope(account) != owner.scope.accountID) return@owned null
-            val admission = manager.captureLocalLibraryMutationAdmission() ?: return@owned null
+                com.vortx.android.integrations.NativeProviderVault.scope(account) != owner.scope.accountID) return@withSourceOwner null
+            val admission = manager.captureLocalLibraryMutationAdmission() ?: return@withSourceOwner null
             com.vortx.android.singularity.SourceIndexLifecycle.issue(
                 isCurrent = {
                     runCatching {
                         // Existing lock order: Session -> captured authenticated account -> mounted lifecycle.
-                        session.owned(owner) {
+                        session.sourceIndexAllowed(owner) {
                             admission {
                                 syncManager === manager && manager.sessionOwnerSnapshot() == account &&
                                     nativeAccounts.withMountedSession(session, account) {

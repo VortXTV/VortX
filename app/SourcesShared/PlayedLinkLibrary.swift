@@ -18,7 +18,7 @@ enum PlayedLinkLibrary {
         let parsed = cleanTitle(raw)
         guard parsed.query.count >= 2, !isPlaceholder(parsed.query) else { return }
 
-        let client = AddonClient()
+        let client = AddonClient.forTitleSearch()
         // Filenames misclassify, so try the guessed type first, then the other.
         let primary = parsed.isSeries ? "series" : "movie"
         let secondary = parsed.isSeries ? "movie" : "series"
@@ -31,12 +31,13 @@ enum PlayedLinkLibrary {
             preview = bestMatch(in: (try? await client.search(type: secondary, query: parsed.query)) ?? [],
                                 query: parsed.query)
         }
-        guard let preview else { return }   // unknown title: leave it in SavedLinksStore only
+        guard let preview, client.titleSearch?(preview.type, parsed.query) == true else { return }   // unknown title: leave it in SavedLinksStore only
 
         if ProfileStore.shared.activeUsesEngineHistory {
             // Main profile → account library. Hand the engine the full Cinemeta meta object (the same
             // shape addDetailToLibrary dispatches); a real catalog id, safe for official-client sync.
-            if let meta = await rawMeta(type: preview.type, id: preview.id) {
+            if let meta = await rawMeta(type: preview.type, id: preview.id),
+               client.titleSearch?(preview.type, parsed.query) == true {
                 CoreBridge.shared.addRawMetaToLibrary(meta)
             }
         } else {

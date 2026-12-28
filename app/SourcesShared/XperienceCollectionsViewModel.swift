@@ -57,6 +57,7 @@ struct XperienceBindingPreview: Identifiable {
     struct Choice: Identifiable { let id: String; let title: String }
     let id: String
     let title: String
+    let genre: String?
     let status: String
     let choices: [Choice]
     let selection: String?
@@ -329,12 +330,25 @@ final class XperienceCollectionsViewModel: ObservableObject {
                     ? "An installed configuration is unavailable. Choose a listed valid instance or repair your add-ons."
                     : "The installed registry is ambiguous; resolve duplicate instances first"
             }
-            return .init(id: entry.key, title: entry.title, status: status, choices: offered, selection: selection)
+            return .init(id: entry.key, title: entry.title, genre: entry.source.genre,
+                         status: status, choices: offered, selection: selection)
         }
     }
 
     private func acceptsPreview(_ original: XperiencePresentationIdentity) -> Bool {
         !busy && preview != nil && previewIdentity == original && accepts(original.generation)
+    }
+
+    /// The local Home preview may use only the original preview's active, explicit bindings.
+    func homeBindings(_ original: XperiencePresentationIdentity) -> [String: XperienceAddonBinding.Mapping]? {
+        guard acceptsPreview(original) else { return nil }
+        var result: [String: XperienceAddonBinding.Mapping] = [:]
+        for entry in sourceOrder {
+            guard let mapping = mappings[entry.key],
+                  case .resolved = installed.resolve(entry.source, mapping: mapping) else { continue }
+            result[entry.key] = mapping
+        }
+        return result
     }
 
     func setLabel(_ value: String, original: XperiencePresentationIdentity) {

@@ -211,14 +211,16 @@ test("Playback shows the prompt switch, and the episode count only while the pro
     viewPart("const SKIP_STEPS", "const MAX_QUALITY_OPTS"),
     viewPart("function group(", "function row("),
     viewPart("function row(", "function profilesSection("),
+    "const previewSettings = null;",
+    viewPart("function previewTuning(", "function previewRow("),
     viewPart("function playbackSection(", "function notificationsSection("),
     viewPart("function segmented(", "function toggle("),
     viewPart("function toggle(", "/** A -/+ stepper"),
   ].join("\n").replace(/^export /gm, ""), { mode: "strip" });
   const copy = { SETTING_TIME_LABEL: "Time", SETTING_TIME_LABEL_DESCRIPTION: "", MODE_TOTAL: "Total", MODE_REMAINING: "Left",
     MODE_ENDS_AT: "Ends", SETTING_CLOCK: "Clock", SETTING_CLOCK_DESCRIPTION: "", SETTING_HOLD_SPEED: "Hold", SETTING_HOLD_SPEED_DESCRIPTION: "" };
-  const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES",
-    "STILL_WATCHING_EPISODE_CHOICES", source + ";return playbackSection;")(escapeHtml, copy, [2], () => ({ text: "2x" }),
+  const playbackSection = Function("activeProfile", "previewRow", "escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES",
+    "STILL_WATCHING_EPISODE_CHOICES", source + ";return playbackSection;")(() => ({}), () => "", escapeHtml, copy, [2], () => ({ text: "2x" }),
     AUTO_SKIP_CHOICES, still.STILL_WATCHING_EPISODE_CHOICES);
 
   const on = playbackSection(false, 10, 0, true, { ...settings.getSettings(), stillWatchingAfterEpisodes: 6 });

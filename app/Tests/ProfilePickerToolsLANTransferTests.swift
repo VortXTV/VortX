@@ -132,7 +132,10 @@ private final class FakeConnection: ProfilePickerToolsLANConnection, @unchecked 
             self.capabilityIndex += 1
             self.token = String(repeating: "0", count: 62) + String(format: "%02x", self.capabilityIndex)
             return try P.Capability(hex: self.token)
-        }, ipv4: { "192.168.1.7" }, qr: { _ in imageFails ? nil : Self.pixel() }, listener: { self.listener },
+        }, ipv4: { "192.168.1.7" }, qr: { _ in imageFails ? nil : Self.pixel() }, listener: { address in
+            precondition(address == (mode == .subtitle ? "192.168.1.7" : nil))
+            return self.listener
+        },
         timer: { queue, tick, cancelled in
             let timer = FakeTimer(queue: queue, tick: tick, cancelled: cancelled); self.timer = timer; return timer
         })
@@ -188,6 +191,35 @@ private final class FakeConnection: ProfilePickerToolsLANConnection, @unchecked 
     }
     static func main() async throws {
         VXLocalLANAddressTests.run()
+        do {
+            typealias P = ProfilePickerToolsTransferPolicy
+            check(["10.0.0.1", "192.168.8.1", "172.31.255.3"].allSatisfy(P.Endpoint.privateIPv4)
+                  && !["127.0.0.1", "0.0.0.0", "172.32.0.1", "192.169.1.1", "10.01.0.2", "100.64.0.1"]
+                    .contains(where: P.Endpoint.privateIPv4), "subtitle accepts only canonical private network addresses")
+            let h = try Harness(.subtitle); try await h.startReady()
+            let page = await h.peer(); page.reply(0, h.head("/"))
+            await until { page.sendCount == 1 }
+            let html = String(decoding: page.sent[0].bytes, as: UTF8.self)
+            check(html.contains("Send subtitles") && !html.contains("account") && !html.contains(h.token),
+                  "subtitle bootstrap exposes neither backup actions nor the QR secret")
+            let unauth = await h.peer()
+            unauth.reply(0, h.head("/input", token: String(repeating: "a", count: 64), length: 1) + Data([1]))
+            await until { unauth.cancels > 0 }
+            check(h.input.isEmpty && unauth.sendCount == 0, "invalid QR cannot submit a subtitle")
+            let peer = await h.peer()
+            peer.reply(0, h.head("/input", length: 2) + Data([1, 2]))
+            await until { h.input.count == 1 && h.listener.cancels > 0 }
+            h.listener.emit(.cancelled)
+            let replay = FakeConnection(); h.listener.accept(replay)
+            await until { replay.cancels > 0 }
+            check(h.adapter.publication == nil && peer.sendCount == 1 && replay.starts == 0,
+                  "one subtitle removes the QR and closes admission before TV review")
+            try h.adapter.showReview(owner: h.owner)
+            h.clock += 120
+            do { try h.adapter.authorizeSubtitleConfirmation(owner: h.owner); preconditionFailure("expired review approved") }
+            catch { check(true, "TV confirmation rechecks the deadline without a timer tick") }
+            await h.finish()
+        }
         do {
             do { _ = try Harness(.download, entropyFails: true); preconditionFailure("entropy accepted") }
             catch { check(true, "injected entropy-provider failure stops before listener/timer/publication") }

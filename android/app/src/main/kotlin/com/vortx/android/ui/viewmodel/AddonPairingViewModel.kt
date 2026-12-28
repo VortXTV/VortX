@@ -1,7 +1,9 @@
 package com.vortx.android.ui.viewmodel
 
+import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.vortx.android.R
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.AddonViewer
 import com.vortx.android.data.addonViewers
@@ -11,6 +13,9 @@ import com.vortx.android.pairing.AddonPairingProtocol.Authority
 import com.vortx.android.pairing.AddonPairingReducer
 import com.vortx.android.pairing.PairingDelivery
 import com.vortx.android.pairing.PairingInstallOutcome
+import com.vortx.android.ui.isPairingPage
+import com.vortx.android.ui.pairingExpired
+import com.vortx.android.ui.safeAddonHost
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,7 +30,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.net.URI
 import java.util.UUID
 
 /// Install-by-QR pairing driver (Apple `AddonPairingView` + `AddonPairingReducer` + `AddonPairingClient`).
@@ -45,7 +49,7 @@ class AddonPairingViewModel(
         data class Active(val pageUrl: String, val items: List<PairingItem>) : UiState
 
         /// The session could not start (or a fatal error). [canRetry] offers a Try-again.
-        data class Failed(val message: String, val canRetry: Boolean) : UiState
+        data class Failed(@StringRes val message: Int, val canRetry: Boolean) : UiState
 
         /// The relay closed / expired / released the session. [items] preserved so the user sees the result.
         data class Ended(val items: List<PairingItem>) : UiState
@@ -53,8 +57,7 @@ class AddonPairingViewModel(
 
     data class PairingItem(
         val deliveryId: String,
-        val url: String,
-        val label: String,
+        val host: String?,
         val status: PairingItemStatus,
     )
 
@@ -65,8 +68,14 @@ class AddonPairingViewModel(
 
     private var token: String? = null
     private var authority: Authority? = null
-    private var pageUrl: String = ""
     private var pollJob: Job? = null
+    private var expiresAt: Long? = null
+
+    internal fun ownsPage(expected: AddonViewer, page: String): Boolean {
+        val currentToken = token ?: return false
+        return pairingOwner === expected && viewer.value === expected && expected.canEdit && expected.isCurrent() &&
+            (state.value as? UiState.Active)?.pageUrl == page && isPairingPage(page, currentToken) && !pairingExpired(expiresAt)
+    }
 
     /// Highest delivery revision fully resolved per delivery id (the dedupe key), and per-delivery attempt
     /// counts so a transient failure retries a bounded number of times.
@@ -94,13 +103,16 @@ class AddonPairingViewModel(
             val session = client.createSession()
             requireViewer(expected)
             if (session == null) {
-                _state.value = UiState.Failed("Couldn't start pairing. Check your connection and try again.", canRetry = true)
+                _state.value = UiState.Failed(R.string.addon_pairing_start_failed, canRetry = true)
                 return@launch
             }
             token = session.token
             authority = session.authority
-            pageUrl = session.pageUrl
-            _state.value = UiState.Active(pageUrl = pageUrl, items = emptyList())
+            if (!isPairingPage(session.pageUrl, session.token)) {
+                _state.value = UiState.Failed(R.string.addon_pairing_invalid, canRetry = true)
+                return@launch
+            }
+            _state.value = UiState.Active(pageUrl = session.pageUrl, items = emptyList())
             pollLoop(expected)
         }
     }
@@ -118,6 +130,11 @@ class AddonPairingViewModel(
             val currentToken = token ?: return
             val poll = client.poll(currentToken, authority)
             requireViewer(expected)
+            poll?.expiresAtEpochSeconds?.let { expiresAt = it }
+            if (pairingExpired(expiresAt)) {
+                _state.value = UiState.Ended(items.values.toList())
+                return
+            }
             if (poll != null) {
                 poll.authority?.let { authority = it }
                 if (poll.closed || poll.terminal || poll.released) {
@@ -140,8 +157,7 @@ class AddonPairingViewModel(
         fresh.forEach { delivery ->
             items[delivery.deliveryId] = PairingItem(
                 deliveryId = delivery.deliveryId,
-                url = delivery.url,
-                label = labelFor(delivery.url),
+                host = safeAddonHost(delivery.url),
                 status = PairingItemStatus.INSTALLING,
             )
         }
@@ -194,9 +210,6 @@ class AddonPairingViewModel(
         PairingInstallOutcome.REJECTED, PairingInstallOutcome.RETRYABLE -> PairingItemStatus.FAILED
     }
 
-    private fun labelFor(url: String): String =
-        runCatching { URI(url).host ?: url }.getOrDefault(url)
-
     override fun onCleared() {
         super.onCleared()
         pairingOwner?.let(::stop)
@@ -209,7 +222,7 @@ class AddonPairingViewModel(
         pollJob = null
         _state.value = UiState.Starting
         items.clear()
-        pageUrl = ""
+        expiresAt = null
         // Best-effort release so the relay retires the token promptly (Apple releases on sheet dismiss).
         // viewModelScope is already cancelling here, so run the single release on a short-lived detached
         // scope that completes on its own; if it never lands the token simply expires.

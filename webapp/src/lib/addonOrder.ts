@@ -1,4 +1,6 @@
 import type { Addon } from "./types";
+import { LIVE_LOCKS_KEY } from "./liveLocks";
+import { searchChoices, searchStorageChanged } from "./addonSearch";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { sourcePreferenceProfile, installedUrls, hasNativeAccountProjection, captureProgressAdmission } from "./store";
 import { profiles, temporaryGuestProfile, activeProfile, hasNativeProfiles, selectedStorageProfile } from "./profiles";
@@ -7,7 +9,7 @@ import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from ".
 export type AddonTask = "catalog" | "search" | "stream";
 
 export function affectsAddonOrder(key: string | null): boolean {
-  return !key || key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1" ||
+  return !key || key === LIVE_LOCKS_KEY || key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1" ||
     key.startsWith("vortx.web.addons.v1");
 }
 
@@ -16,12 +18,15 @@ if (typeof window !== "undefined") {
   window.addEventListener?.("vortx:profile-changed", () => generation++);
   window.addEventListener?.("vortx:addons-changed", () => generation++);
   window.addEventListener?.("storage", ({ key }) => {
-    if (affectsAddonOrder(key)) generation++;
+    if (affectsAddonOrder(key)) {
+      generation++;
+      searchStorageChanged(null);
+    } else searchStorageChanged(key);
   });
 }
 
-function enabled(): string[] {
-  return installedUrls().map(url => url.trim().replace(/^stremio:\/\//i, "https://"));
+function enabled(task?: AddonTask): string[] {
+  return installedUrls(task === "search" ? task : undefined).map(url => url.trim().replace(/^stremio:\/\//i, "https://"));
 }
 
 // Every metadata subscriber shares this generation, even for different providers or titles.
@@ -95,10 +100,10 @@ function streamRoles(key: string, addons: Addon[], identity: (addon: Addon) => s
 /** A saved preference can only rearrange supplied, enabled installations. Neither the list nor
  *  an installation's address is written to account settings, profiles or portable backups. */
 export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover" | "home") {
-  const denied = { backups: null, addons: [] as Addon[], custom: false, editable: false, bound: false,
+  const denied = { backups: null, search: null, addons: [] as Addon[], custom: false, editable: false, bound: false,
     current: () => false, save: (_next: Addon[] | null) => false };
   try {
-    const urls = enabled();
+    const urls = enabled(task);
     const allowed = new Set(urls);
     // Consume each enabled URL once, keeping the supplied manifest and its original position.
     const addons = input.filter(addon => allowed.delete(addon.transportUrl));
@@ -119,7 +124,7 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
         if (retired) return false;
         try {
           retired = !matches() || sessionOwner().revision !== revision || generation !== captured ||
-            !owns() || JSON.stringify(enabled()) !== stamp;
+            !owns() || JSON.stringify(enabled(task)) !== stamp;
         } catch { retired = true; }
         return !retired;
       };
@@ -160,13 +165,17 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
     const binding = canonicalJSONHashSync([account ?? null, profile.id, profile.binding ?? null], "addon-order-viewer-v1");
     const key = `vortx.web.addon-order.${binding}.${task}`;
     const raw = localStorage.getItem(key);
-    const current = guard(() => {
+    const admitted = guard(() => {
       const active = sourcePreferenceProfile(account);
       return active?.id === profile.id && active.binding === profile.binding && active.owner === profile.owner &&
         active.nativeScope === profile.nativeScope && localStorage.getItem(key) === raw;
     });
+    const search = task === "search" ? searchChoices(
+      canonicalJSONHashSync([binding, profile.nativeScope, profile.owner], "addon-search-viewer-v1"), addons, admitted,
+    ) : null;
+    const current = search?.current ?? admitted;
     if (!current()) return denied;
-    const unreadable = { ...denied, addons, bound: true, current };
+    const unreadable = { ...denied, addons, bound: true, current, search };
     let custom = false;
     const identity = (addon: Addon) => canonicalJSONHashSync([binding, addon.transportUrl], "addon-order-install-v1");
     if (raw !== null) {
@@ -193,6 +202,6 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
     const backups = task === "stream" ? streamRoles(key + ".backups." + Number(profile.owner), addons, identity, current) : null;
     // An unavailable optional preference permits the ordinary search. A changed viewer never does.
     if (task === "stream" && !current()) return denied;
-    return { addons, custom, editable: true, bound: true, current, save, backups };
+    return { addons, custom, editable: true, bound: true, current, save, backups, search };
   } catch { return denied; }
 }

@@ -1,5 +1,9 @@
 import SwiftUI
 
+private extension CoreCWItem {
+    var libraryIdentity: LibraryGenreFilter.Key { .init(id: id, type: type) }
+}
+
 /// Client-side type segmentation for the Library (Movies / TV / Anime). The engine's own type filter
 /// only knows movie vs. series and cannot surface Anime, so the type row is derived here from each saved
 /// title's meta type, a pure presentation grouping that leaves the engine's SORT chips and every
@@ -78,6 +82,7 @@ struct LibraryView: View {
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @ObservedObject private var apiKeys = ApiKeys.shared
     @ObservedObject private var serverDownloads = ServerOriginalStore.shared
+    @ObservedObject private var offlineFeedback = RecommendationFeedback.shared
     @ObservedObject private var downloads = DownloadStore.shared   // offline downloads section (#30)
     @ObservedObject private var watchedIndex = WatchedIndex.shared   // series-completion badge (#143) refreshes reactively
     /// Active client-side type segment (Movies / TV / Anime); `.all` keeps the flat, mixed grid.
@@ -90,6 +95,8 @@ struct LibraryView: View {
     @State private var activeFilters: Set<LibrarySmartFilter> = []
     @State private var genreChoice: LibraryGenreFilter.Choice = .all
     @State private var genreOwner: PlaybackMutationTarget?
+    @State private var finishWithin: FinishWithin = .off
+    @State private var noTimedPick = false
 
     private struct LibraryLoadRequest: Equatable {
         let profileID: UUID?
@@ -120,11 +127,34 @@ struct LibraryView: View {
                     VStack(alignment: .leading, spacing: Theme.Space.md) {
                         Color.clear.frame(height: 0).scrollToTopAnchor()   // re-select Library tab -> scroll here
                         Text("Library").screenTitleStyle().padding(.horizontal, Theme.Space.screenEdge)
-                        Button(action: selectRandomLibraryItem) {
-                            Label("Random pick", systemImage: "shuffle")
+                        HStack(spacing: Theme.Space.sm) {
+                            if let viewer = OfflineViewer.current {
+                                NavigationLink { OfflineHome(viewer: viewer) } label: {
+                                    Label("Offline", systemImage: "play.rectangle.on.rectangle.fill")
+                                }
+                                .buttonStyle(ChipButtonStyle())
+                            }
+                            Button(action: selectRandomLibraryItem) {
+                                Label("Random pick", systemImage: "shuffle")
+                            }
+                            .buttonStyle(ChipButtonStyle())
+                            if let viewer = VideoShelfViewer.current {
+                                NavigationLink { VideoShelfView(viewer: viewer).id(viewer) } label: {
+                                    Label("Videos", systemImage: "play.square.stack")
+                                }
+                                .buttonStyle(ChipButtonStyle())
+                            }
+                            if profiles.active?.isKids == false {
+                                NavigationLink { SeriesMixLibraryView() } label: {
+                                    Label("Series Mixes", systemImage: "rectangle.stack.play.fill")
+                                }
+                                .buttonStyle(ChipButtonStyle())
+                            }
                         }
-                        .buttonStyle(ChipButtonStyle())
                         .padding(.horizontal, Theme.Space.screenEdge)
+                        .alert("No timed titles fit.", isPresented: $noTimedPick) {
+                            Button("OK", role: .cancel) {}
+                        }
                         // Watchlist is the profile's watch-later ledger, separate from saved Library titles.
                         // Smart collections are the profile's own rule-built rows (synced like the watchlist).
                         HStack(spacing: Theme.Space.sm) {
@@ -149,7 +179,8 @@ struct LibraryView: View {
                         // least one download exists. Plays from the local file with pause/resume/delete +
                         // total storage used, and carries the storage-eviction caption. Device-local only.
                         if downloads.permitsLibrary &&
-                            (!downloads.records.isEmpty || !serverDownloads.copies.isEmpty || serverDownloads.transfer != nil ||
+                            (!downloads.records.isEmpty || downloads.hasReviewableRemovals ||
+                             !serverDownloads.copies.isEmpty || serverDownloads.transfer != nil ||
                              serverDownloads.interrupted != nil) {
                             TVDownloadsView()
                                 .padding(.bottom, Theme.Space.lg)
@@ -169,7 +200,6 @@ struct LibraryView: View {
                                     genreFilterBar(genres)
                                     smartFilterBar(source)
                                     let shown = genres.filter(smartFiltered(source), selected: genreChoice, key: genreKey)
-                                    if shown.isEmpty { hint(String(localized: "Nothing matches these filters.")) }
                                     grid(shown)
                                 }
                             } else if vortxSync.isSignedIn, vortxSync.accountReconnectRequired {
@@ -217,7 +247,6 @@ struct LibraryView: View {
                                 genreFilterBar(genres)
                                 smartFilterBar(source)
                                 let shown = genres.filter(smartFiltered(source), selected: genreChoice, key: genreKey)
-                                if shown.isEmpty { hint(String(localized: "Nothing matches these filters.")) }
                                 grid(shown)
                             }
                         }
@@ -229,7 +258,8 @@ struct LibraryView: View {
                 // Re-selecting the active Library tab scrolls back to the top.
                 .scrollToTopOnBump(TabScrollKeys.library)
             }
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
+            .background(TVTabStackAnchor(tab: 2))
             .navigationDestination(isPresented: randomLibraryPresented) { randomLibraryDestination }
         }
 
@@ -249,6 +279,7 @@ struct LibraryView: View {
         }
         .onReceive(profiles.$activeID) { profileID in
             genreChoice = .all
+            finishWithin = .off
             if let ticket = randomLibrarySession.ticket, ticket.profileID != profileID { clearRandomLibraryPick() }
         }
         .onReceive(profiles.$profiles) { incoming in
@@ -261,10 +292,11 @@ struct LibraryView: View {
         .onReceive(profiles.$pickedThisLaunch) { picked in
             if !picked, profiles.profiles.count > 1 { clearRandomLibraryPick() }
         }
-        .onChange(of: account.credentialBoundaryGeneration) { genreOwner = nil; genreChoice = .all; clearRandomLibraryPick() }
+        .onChange(of: account.credentialBoundaryGeneration) { genreOwner = nil; genreChoice = .all; finishWithin = .off; clearRandomLibraryPick() }
         .onChange(of: segment) { clearRandomLibraryPick(); resetFilteredHero() }
         .onChange(of: activeFilters) { clearRandomLibraryPick(); resetFilteredHero() }
         .onChange(of: genreChoice) { clearRandomLibraryPick(); resetFilteredHero() }
+        .onValueChange(of: finishWithin) { _ in clearRandomLibraryPick(); resetFilteredHero() }
         .onReceive(core.$revision) { _ in
             resetGenreOwnerIfNeeded()
             if let route = randomLibraryRoute {
@@ -329,21 +361,31 @@ struct LibraryView: View {
     }
 
 
+    private var watchTime: WatchTimePlan {
+        .current(core: core, profiles: profiles, enabled: finishWithin != .off)
+    }
+
     // BEGIN RANDOM PICK LIBRARY HELPERS
     private var randomLibraryScope: String {
-        "library:\(segment.rawValue):\(activeFilters.map(\.rawValue).sorted().joined(separator: ",")):\(genreChoice.id)"
+        "library:\(segment.rawValue):\(activeFilters.map(\.rawValue).sorted().joined(separator: ",")):\(genreChoice.id):\(finishWithin.rawValue)"
     }
 
     /// Runs on an explicit pick/revalidation, never as a body signature.
     private func randomLibraryCandidates() -> [CoreCWItem] {
         let source = core.usesNativeProfileState || profiles.activeUsesEngineHistory
             ? (core.library?.catalog ?? []) : profiles.libraryItems
-        return RandomPickPolicy.eligibleLibraryItems(genreFiltered(smartFiltered(segmented(source))))
+        let items = genreFiltered(smartFiltered(segmented(source)))
+        return RandomPickPolicy.eligibleLibraryItems(watchTime.library(items, limit: finishWithin, key: { ($0.id, $0.type) }).matches)
     }
 
     private func selectRandomLibraryItem() {
         guard let access = RandomPickUIAccess.capture(profiles: profiles, core: core) else { clearRandomLibraryPick(); return }
         let records = randomLibraryCandidates().map(RandomPickPolicy.libraryRecord)
+        if finishWithin != .off, records.isEmpty {
+            clearRandomLibraryPick()
+            noTimedPick = true
+            return
+        }
         var generator = SystemRandomNumberGenerator()
         randomLibraryAccess = access
         randomLibraryPreview = randomLibrarySession.select(records, profileID: profiles.activeID,
@@ -430,9 +472,10 @@ struct LibraryView: View {
             ? (core.library?.catalog ?? []) : profiles.libraryItems
         let source = segment == .all ? items : segmented(items)
         let filtered = activeFilters.isEmpty ? source : smartFiltered(source)
-        let first = genreChoice == .all ? filtered.first
-            : genreProjection(source).filter(filtered, selected: genreChoice, key: genreKey).first
-        focusModel.seedIfEmpty(first?.focusedHero)
+        let rows = genreChoice == .all ? filtered
+            : genreProjection(source).filter(filtered, selected: genreChoice, key: genreKey)
+        let timed = watchTime.library(rows, limit: finishWithin, key: { ($0.id, $0.type) })
+        focusModel.seedIfEmpty((timed.matches.first ?? timed.unknown.first)?.focusedHero)
     }
 
     /// The engine's SORT chips (Recent / Name / Most watched …). The type row is now the client-side
@@ -500,7 +543,7 @@ struct LibraryView: View {
     }
     private func resetGenreOwnerIfNeeded() {
         let owner = PlaybackMutationTarget.capture(core: core)
-        if genreOwner != owner { genreOwner = owner; genreChoice = .all }
+        if genreOwner != owner { genreOwner = owner; genreChoice = .all; finishWithin = .off }
     }
     private func genreFilterBar(_ genres: LibraryGenreFilter.Projection) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -578,13 +621,22 @@ struct LibraryView: View {
         }
     }
 
-    private func grid(_ items: [CoreCWItem]) -> some View {
+    @ViewBuilder private func grid(_ rows: [CoreCWItem]) -> some View {
+        let timed = watchTime.library(rows, limit: finishWithin, key: { ($0.id, $0.type) })
+        let items = timed.matches
+        FinishWithinBar(limit: $finishWithin, timedTitles: timed.matches.count)
+            .padding(.horizontal, Theme.Space.screenEdge)
+        if finishWithin == .off && items.isEmpty { hint(String(localized: "Nothing matches these filters.")) }
         LibraryFranchiseGrid(items: items, key: { ($0.id, $0.type) }, grid: posterGrid)
+        if !timed.unknown.isEmpty {
+            UnknownDurationHeading(count: timed.unknown.count)
+            posterGrid(timed.unknown)
+        }
     }
 
     private func posterGrid(_ items: [CoreCWItem]) -> some View {
         LazyVGrid(columns: columns, spacing: Theme.Space.xl) {
-            ForEach(items) { item in
+            ForEach(items, id: \.libraryIdentity) { item in
                 PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,
                            progress: item.progress > 0 ? item.progress : nil,
                            isWatched: isWatched(item),

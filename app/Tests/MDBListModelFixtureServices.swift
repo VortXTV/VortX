@@ -39,8 +39,11 @@ struct RawListEntry: Sendable {
 }
 
 typealias ImportedListItem = RawListEntry
+struct AddonClient {
+    @MainActor static func forTitleSearch() -> Self { Self() }
+}
 enum ListImport {
-    static func resolve(_ entries: [RawListEntry]) async -> [ImportedListItem] { entries }
+    static func resolve(_ entries: [RawListEntry], client: AddonClient) async -> [ImportedListItem] { entries }
 }
 
 struct ImportedListCatalog {

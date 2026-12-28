@@ -30,7 +30,8 @@ enum TVWatchlistPresentationTests {
         let library = try String(contentsOfFile: "app/SourcesTV/LibraryView.swift", encoding: .utf8)
         let bridge = try String(contentsOfFile: "app/SourcesShared/CoreBridge.swift", encoding: .utf8)
         precondition(library.contains("NavigationLink { TVWatchlistView() }"))
-        precondition(library.contains("TVDownloadsView()") && library.contains("smartFiltered(segmented(library.catalog))"))
+        precondition(library.contains("TVDownloadsView()") && library.contains("let source = segmented(library.catalog)")
+                     && library.contains("let shown = genres.filter(smartFiltered(source)") && library.contains("grid(shown)"))
         precondition(view.contains("loaded = try core.nativeWatchlist().map"))
         precondition(!view.contains("core.library") && !view.contains("profiles.libraryItems") && !view.contains("continueWatching"),
                      "Saved Library and Continue Watching cannot be unioned into app Watchlist.")
@@ -57,6 +58,13 @@ enum TVWatchlistPresentationTests {
             .components(separatedBy: "private func retireNavigationIfNeeded")[0]
         precondition(card.contains("let fence = displayedFence") && card.contains("let navigation = displayedNativeTarget"))
         precondition(card.contains("fence.allows(owner: CredentialScopeRegistry.shared.capture()"))
+        let trailer = card.components(separatedBy: ".posterTrailerWhile {").last!
+            .components(separatedBy: "private func openDetails")[0]
+        precondition(trailer.contains("isVisible && selectedDetail == nil")
+                     && trailer.contains("core.nativeNavigationTargetIsCurrent(navigation)")
+                     && trailer.contains("fence.allows(owner: CredentialScopeRegistry.shared.capture()")
+                     && trailer.contains("entries.contains { $0.tvWatchlistIdentity == entry.tvWatchlistIdentity }"),
+                     "A delayed trailer uses the same visible watchlist, viewer and typed row.")
         precondition(!view.contains("removeFromLibrary") && !view.contains("setNativeWatchlist"))
         precondition(view.contains("Button { dismiss() }") && view.contains("DetailView(type: detail.type, id: detail.id)"))
         precondition(view.contains("var tvWatchlistIdentity: String { type + \":\" + id }"))

@@ -20,6 +20,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.vortx.android.R
+import com.vortx.android.ui.components.Badge
+import com.vortx.android.ui.components.BadgeStyle
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXTheme
 import org.json.JSONArray
 import org.json.JSONObject
@@ -53,6 +56,7 @@ internal class BadgeArt(
     val palette: BadgePalette,
     val prefs: BadgePreferences,
     val tv: Boolean,
+    val pack: BadgePack?,
 ) {
     val surface: Color
         @Composable get() = with(VortXTheme.colors) {
@@ -63,7 +67,7 @@ internal class BadgeArt(
 internal val LocalBadgeArt = compositionLocalOf<BadgeArt?> { null }
 
 @Composable
-internal fun rememberBadgeArt(prefs: BadgePreferences, tv: Boolean): BadgeArt {
+internal fun rememberBadgeArt(prefs: BadgePreferences, tv: Boolean, pack: BadgePack? = null): BadgeArt {
     val context = LocalContext.current
     val catalog = remember(context) {
         val text = context.resources.openRawResource(R.raw.source_badges).bufferedReader().use { it.readText() }
@@ -80,13 +84,29 @@ internal fun rememberBadgeArt(prefs: BadgePreferences, tv: Boolean): BadgeArt {
     }
     val accent = VortXTheme.colors.accent.toArgb() and 0xFFFFFF
     val palette = remember(accent) { BadgePalette(accent) }
-    return remember(catalog, palette, prefs, tv) { BadgeArt(catalog, paths, palette, prefs, tv) }
+    return remember(catalog, palette, prefs, tv, pack) { BadgeArt(catalog, paths, palette, prefs, tv, pack) }
+}
+
+/** Null selects the original layout. An empty list is an intentional choice to show no optional facts. */
+@Composable
+internal fun BadgeArt.arranged(quality: String?, pills: List<String>, facts: List<String>): List<PresentedBadge>? {
+    val custom = pack ?: return null
+    return remember(catalog, custom, quality, pills, facts) { custom.arrange(catalog, quality, pills, facts) }
+}
+
+@Composable
+internal fun PresentedSourceBadge(art: BadgeArt, item: PresentedBadge, spokenByRow: Boolean = true) {
+    if (art.prefs.style == "classic") {
+        Badge(item.raw, style = if (item.kind == "quality") BadgeStyle.Quality else BadgeStyle.Neutral)
+    } else {
+        SourceBadge(art, item.kind, item.raw, spokenByRow = spokenByRow) { Badge(item.raw) }
+    }
 }
 
 @Composable
 internal fun SourceBadge(art: BadgeArt, kind: String, raw: String, surface: Color = art.surface,
                          spokenByRow: Boolean = false,
-                         fallback: @Composable () -> Unit = { Text(raw, style = VortXTheme.type.label) }) {
+                         fallback: @Composable () -> Unit = { Text(raw.displayLabel(), style = VortXTheme.type.label) }) {
     val badge = remember(art.catalog, kind, raw) { art.catalog.resolve(kind, raw) }
     if (badge == null) {
         fallback()

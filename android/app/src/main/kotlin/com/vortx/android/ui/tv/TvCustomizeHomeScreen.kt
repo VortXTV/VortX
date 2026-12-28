@@ -38,14 +38,17 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.R
 import com.vortx.android.home.CatalogLayoutEditor
+import com.vortx.android.home.HomeLayout
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeCatalogLayout
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
+import com.vortx.android.ui.components.HomeLayoutButton
 import com.vortx.android.ui.components.CatalogLayoutEditorState
 import com.vortx.android.ui.components.catalogLayoutChangeMessage
 import com.vortx.android.ui.components.catalogLayoutTitle
 import com.vortx.android.ui.components.rememberCatalogLayoutEditorState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 
@@ -55,6 +58,9 @@ fun TvCustomizeHomeScreen(
     preferences: HomeRailPreferences,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onAddons: (() -> Unit)? = null,
+    onImportedCollections: (() -> Unit)? = null,
+    onItem: ((com.vortx.android.model.MetaItem) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     val layout by preferences.state.collectAsStateWithLifecycle()
@@ -75,6 +81,9 @@ fun TvCustomizeHomeScreen(
                     "Move or hide Home rows. Continue Watching always stays first.",
                     style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                 )
+                HomeLayoutButton(true, onAddons, onImportedCollections, existing = catalogs, onItem = onItem)
+                com.vortx.android.ui.components.RecommendationSettings(
+                    com.vortx.android.ui.components.rememberRecommendations(), tv = true)
                 if (taste != null) {
                     TvHomeEditorAction(
                         label = if (taste.enabled) "History recommendations on" else "History recommendations off",
@@ -108,6 +117,7 @@ fun TvCustomizeHomeScreen(
                 }
             }
         }
+        item(key = "tv-favourite-apps") { TvFavouriteAppsEditor() }
         item {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(VortXTheme.spacing.md),
@@ -227,7 +237,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.catalogLayoutItems(ed
         }
     }
     val entries = editor.entries
-    itemsIndexed(entries, key = { _, entry -> "catalog:${entry.key}" }) { index, entry ->
+    itemsIndexed(entries, key = { _, entry -> "catalog:${entry.localId}" }) { index, entry ->
         val title = catalogLayoutTitle(entry)
         val shown = !entry.hidden
         val toggleFocus = remember { FocusRequester() }
@@ -246,7 +256,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.catalogLayoutItems(ed
                         color = if (shown) VortXTheme.colors.textPrimary else VortXTheme.colors.textTertiary,
                     ),
                 )
-                Text(entry.addonName, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+                Text(entry.addonName.displayLabel(allowed = HomeLayout::validLabel), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
                 if (undoHere) {
                     // This row is on screen with focus, so TalkBack hears the change here.
                     Text(
@@ -293,7 +303,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.catalogLayoutItems(ed
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun TvHomeEditorAction(
+internal fun TvHomeEditorAction(
     label: String,
     enabled: Boolean,
     selected: Boolean = false,

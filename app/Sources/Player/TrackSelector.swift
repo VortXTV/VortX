@@ -3,6 +3,40 @@ import Foundation
 /// Picks the audio and subtitle track to auto-select from the available tracks and the user's
 /// preferences. Pure and side-effect free, so it is unit-testable. Shared by both players.
 enum TrackSelector {
+    /// Track-list notifications also echo selection changes and unrelated metadata.
+    /// Only a material inventory change within the same load can revisit the initial picks.
+    struct Inventory<Owner: Equatable> {
+        private var owner: Owner?
+        private var previousAudio = [MPVTrack]()
+        private var previousSubtitles = [MPVTrack]()
+
+        private func same(_ lhs: [MPVTrack], _ rhs: [MPVTrack]) -> Bool {
+            lhs.count == rhs.count && zip(lhs, rhs).allSatisfy { a, b in
+                a.id == b.id && a.lang == b.lang && a.title == b.title && a.forced == b.forced &&
+                a.isSelectable == b.isSelectable && a.original == b.original &&
+                a.hearingImpaired == b.hearingImpaired && a.isAddedSubtitle == b.isAddedSubtitle
+            }
+        }
+
+        mutating func publish(owner: Owner, first: Bool, audio: [MPVTrack], subtitles: [MPVTrack],
+                              protectAudio: Bool, protectSubtitles: Bool) -> (audio: Bool, subtitles: Bool) {
+            let continuing = !first && self.owner == owner
+            let sound = audio.sorted { $0.id < $1.id }
+            let captions = subtitles.sorted { $0.id < $1.id }
+            let audioChanged = !same(previousAudio, sound)
+            let subtitlesChanged = !same(previousSubtitles, captions)
+            if audioChanged { previousAudio = sound }
+            if subtitlesChanged { previousSubtitles = captions }
+            if self.owner != owner { self.owner = owner }
+            guard continuing else { return (false, false) }
+            // Late audio can change whether the subtitle policy wants dialogue or forced captions.
+            let chooseAudio = audioChanged && !protectAudio && !audio.isEmpty
+            let chooseSubtitles = (subtitlesChanged || audioChanged) && !protectSubtitles &&
+                !subtitles.isEmpty && !subtitles.contains(where: { $0.isAddedSubtitle && $0.selected })
+            return (chooseAudio, chooseSubtitles)
+        }
+    }
+
     /// Selection setters may have side effects even when the requested row is already active (MPV arms a
     /// cache hold; AVPlayer's source-audio lane can remount). Make that no-op executable for both engines.
     static func shouldApplyAudioSelection(_ id: Int, to tracks: [MPVTrack]) -> Bool {
@@ -19,19 +53,32 @@ enum TrackSelector {
     /// The audio and subtitle track ids to select. A subtitle id of -1 means "off"; a nil audio id
     /// means "leave the engine's default" (neither the user's chain nor the English fallback matched).
     static func select(audio: [MPVTrack], subtitles: [MPVTrack], preferences p: TrackPreferences) -> (audio: Int?, subtitle: Int?) {
-        let chainPick = firstAudioMatch(audio, languages: p.audioLanguages, reject: p.rejectTerms)
-        // No track matches the user's language chain (#76, ozdek's report): do NOT leave the pick to the
-        // engine default. Unpicked, both engines defer to the container's default/first audio track, which
-        // on multi-language European releases is frequently the local dub, so a Turkish-only preference
-        // played French. Fall back to English, the original language of the overwhelming majority of the
-        // catalog (the app has no per-title original-language metadata to prefer first, and MPVTrack
-        // carries no channel counts to break ties on, so English is the strongest fallback available).
-        // A file with neither a chain match nor an English track still leaves the engine default.
-        // The subtitle policy keys off the CHAIN match, not the fallback: English-fallback audio counts as
-        // foreign-language content, so full subtitles in the user's language still auto-enable.
-        let audioPick = chainPick ?? firstAudioMatch(audio, languages: ["en"], reject: p.rejectTerms)
-        let subtitle = selectSubtitle(subtitles, preferences: p, gotPreferredAudio: chainPick != nil)
+        let (audioPick, preferred) = audioDecision(audio, preferences: p)
+        let subtitle = selectSubtitle(subtitles, preferences: p, gotPreferredAudio: preferred)
         return (audioPick?.id, subtitle)
+    }
+
+    static func originalLanguage(in audio: [MPVTrack]) -> String? {
+        let originals = audio.filter { $0.id >= 0 && $0.isSelectable &&
+            ($0.original || TrackLanguage.isOriginal($0.title)) && !$0.title.localizedCaseInsensitiveContains("commentary") }
+        let tags = originals.compactMap { TrackLanguage.resolve($0.lang, title: $0.title) }
+        guard let first = tags.first, tags.count == originals.count,
+              tags.allSatisfy({ $0.base == first.base }) else { return nil }
+        return tags.allSatisfy({ $0 == first }) ? first.code : first.base
+    }
+
+    private static func audioDecision(_ tracks: [MPVTrack], preferences p: TrackPreferences) -> (MPVTrack?, Bool) {
+        let eligible = tracks.filter { $0.isSelectable && $0.id >= 0 && !isRejected($0, p.rejectTerms) }
+        if p.originalAudio {
+            let originals = eligible.filter { $0.original || TrackLanguage.isOriginal($0.title) }
+            let result = bestAudio(originals, languages: p.audioLanguages) ?? originals.first(where: \.selected)
+                ?? originals.first ?? eligible.first(where: \.selected)
+            let preferred = result.flatMap { bestAudio([$0], languages: p.audioLanguages) } != nil
+            return (result, preferred)
+        }
+        if let track = bestAudio(eligible, languages: p.audioLanguages) { return (track, true) }
+        // An English fallback still counts as foreign for the subtitle policy.
+        return (bestAudio(eligible, languages: ["en"]), false)
     }
 
     /// Whether the chrome should fall back to an EXTERNAL (add-on) subtitle for this load: the user's
@@ -41,109 +88,130 @@ enum TrackSelector {
     /// track already satisfies the chain (the embedded auto-select handles that case).
     static func wantsExternalSubtitle(audio: [MPVTrack], subtitles: [MPVTrack], preferences p: TrackPreferences,
                                       preferAddonSubtitles: Bool = false) -> Bool {
-        let gotPreferredAudio = firstMatch(audio, languages: p.audioLanguages, reject: p.rejectTerms) != nil
+        let gotPreferredAudio = audioDecision(audio, preferences: p).1
         // With preferred audio present, only the "always" policy shows full subtitles; off/forced-only must
         // not trigger a full external sub. Foreign-language content (no preferred audio) always wants them.
         if gotPreferredAudio && p.forcedPolicy != .always { return false }
-        return preferAddonSubtitles || firstMatch(subtitles, languages: p.subtitleLanguages, reject: p.rejectTerms) == nil
+        return preferAddonSubtitles || firstMatch(subtitles, languages: p.subtitleLanguages, reject: p.rejectTerms, hearing: p.hearing) == nil
     }
 
-    /// The same priority rule for add-on and community lists on both Apple player surfaces.
-    static func preferredSubtitle<T>(in items: [T], languages: [String], language: (T) -> String) -> T? {
-        for preferred in languages {
-            if let item = items.first(where: { matches(language($0), preferred) }) { return item }
+    /// Resolve to the original row, preserving real track IDs, stable ties and provider order.
+    /// Metadata is considered only after the caller has gated the inventory for this load.
+    private static func best<T>(_ rows: [T], languages: [String],
+                                candidate: (T) -> (TrackLanguage?, Int)?) -> T? {
+        let wanted = languages.compactMap(TrackLanguage.init)
+        guard !wanted.isEmpty else { return nil }
+        var winner: T?
+        var lowest = (Int.max, Int.max, Int.max)
+        for row in rows {
+            guard let (tag, tie) = candidate(row), let tag else { continue }
+            for (index, language) in wanted.enumerated() {
+                guard let rank = tag.rank(for: language) else { continue }
+                let priority = (index, rank, tie)
+                if priority < lowest { lowest = priority; winner = row }
+                if lowest == (0, 0, 0) { return winner }
+                break
+            }
         }
-        return nil
+        return winner
     }
 
-    /// A deliberate subtitle pick can use the full language preference even when the automatic policy is Off.
-    static func preferredSelectableSubtitle(
-        in tracks: [MPVTrack], language: String, rejectTerms: [String]
-    ) -> MPVTrack? {
-        firstMatch(tracks, languages: [language], reject: rejectTerms)
+    static func preferredSubtitle<T>(in items: [T], languages: [String], language: (T) -> String) -> T? {
+        best(items, languages: languages) { (TrackLanguage(language($0)), 0) }
+    }
+
+    /// A provider's forced file can be picked by hand or restored by installation, never
+    /// substituted for full dialogue. A hearing preference is softer than a language choice.
+    static func dialogue<T>(in items: [T], languages: [String], reject: [String], hearing: TrackHearingPreference,
+                            metadata: (T) -> (language: String, title: String?, forced: Bool)) -> T? {
+        best(items, languages: languages) { item in
+            let row = metadata(item)
+            let title = row.title ?? ""
+            guard !row.forced, title.utf8.count <= 512, !hasForcedLabel(title),
+                  !hearing.rejects(title: title, terms: reject) else { return nil }
+            return (TrackLanguage.resolve(row.language, title: title),
+                    hearing.penalty(marked: TrackHearingPreference.isMarked(title)))
+        }
+    }
+
+    static func preferredSelectableSubtitle(in tracks: [MPVTrack], language: String, rejectTerms: [String],
+                                            hearing: TrackHearingPreference = .auto) -> MPVTrack? {
+        firstMatch(tracks, languages: [language], reject: rejectTerms, hearing: hearing)
     }
 
     /// The active primary language. Dual-track engines supply their primary ID because a secondary can
     /// also have a selected flag; a single-track engine can use the selected row.
     static func primarySubtitleLanguage(in tracks: [MPVTrack], primaryID: Int?) -> String? {
-        tracks.first { track in
+        guard let track = tracks.first(where: { track in
             track.isSelectable && (primaryID.map { $0 == track.id } ?? track.selected)
-        }?.lang
+        }) else { return nil }
+        if let tag = TrackLanguage.resolve(track.lang, title: track.title), tag.isVariant { return tag.code }
+        return track.lang
     }
 
-    /// Audio rows within one language tier are otherwise ordered only by the engine/container. Keep the row
-    /// already playing so an automatic pass cannot turn a no-op into a source-audio remount.
-    private static func firstAudioMatch(_ tracks: [MPVTrack], languages: [String], reject: [String]) -> MPVTrack? {
-        for lang in languages {
-            var firstEligible: MPVTrack?
-            for track in tracks where track.isSelectable
-                && matches(track.lang, lang)
-                && !isRejected(track, reject) {
-                if track.selected { return track }
-                if firstEligible == nil { firstEligible = track }
-            }
-            if let firstEligible { return firstEligible }
-        }
-        return nil
+    enum SubtitleShortcut { case off, loaded, addon, sibling, pooled }
+
+    /// Use only the caller's eligible rows. For equal variants the active one toggles
+    /// off, then the viewer's source preference and the original source order break ties.
+    static func subtitleShortcut(for language: String, active: String?, loaded: MPVTrack?,
+                                 addon: String?, sibling: String?, pooled: String?,
+                                 preferAddon: Bool) -> SubtitleShortcut? {
+        let embedded = loaded.flatMap { TrackLanguage.resolve($0.lang, title: $0.title)?.code }
+        var choices: [(SubtitleShortcut, String?)] = [(.off, active), (.loaded, embedded), (.addon, addon),
+                                                     (.sibling, sibling), (.pooled, pooled)]
+        if preferAddon { choices.swapAt(1, 2) }
+        return best(choices, languages: [language]) { ($0.1.flatMap(TrackLanguage.init), 0) }?.0
     }
 
-    /// First track whose language matches the priority list and whose title isn't rejected.
-    private static func firstMatch(_ tracks: [MPVTrack], languages: [String], reject: [String]) -> MPVTrack? {
-        for lang in languages {
-            if let t = tracks.first(where: {
-                $0.isSelectable
-                    && matches($0.lang, lang)
-                    && !isRejected($0, reject)
-            }) { return t }
+    private static func bestAudio(_ tracks: [MPVTrack], languages: [String]) -> MPVTrack? {
+        best(tracks, languages: languages) {
+            (TrackLanguage.resolve($0.lang, title: $0.title), $0.selected ? 0 : 1)
         }
-        return nil
+    }
+
+    private static func firstMatch(_ tracks: [MPVTrack], languages: [String], reject: [String],
+                                   hearing: TrackHearingPreference) -> MPVTrack? {
+        best(tracks, languages: languages) { track in
+            guard track.id >= 0, track.isSelectable, !hearing.rejects(title: track.title, terms: reject)
+            else { return nil }
+            return (TrackLanguage.resolve(track.lang, title: track.title),
+                    hearing.penalty(marked: track.hearingImpaired || TrackHearingPreference.isMarked(track.title)))
+        }
+    }
+
+    static func hasForcedLabel(_ title: String) -> Bool {
+        title.lowercased().split { !$0.isLetter && !$0.isNumber }.contains("forced")
     }
 
     private static func selectSubtitle(_ subs: [MPVTrack], preferences p: TrackPreferences, gotPreferredAudio: Bool) -> Int? {
-        let selectable = subs.filter(\.isSelectable)
-        guard !selectable.isEmpty else { return -1 }
-        // Foreign-language content (no preferred audio matched): show full subtitles so you can follow.
-        if !gotPreferredAudio {
-            return firstMatch(selectable, languages: p.subtitleLanguages, reject: p.rejectTerms)?.id ?? -1
+        func match(_ candidates: [MPVTrack]) -> MPVTrack? {
+            firstMatch(candidates, languages: p.subtitleLanguages, reject: p.rejectTerms, hearing: p.hearing)
         }
-        switch p.forcedPolicy {
-        case .off:
-            return -1
-        case .always:
-            return firstMatch(selectable, languages: p.subtitleLanguages, reject: p.rejectTerms)?.id ?? -1
-        case .forced:
-            // Match by the container's FORCED disposition flag FIRST: real forced tracks are flagged
-            // (AV_DISPOSITION_FORCED / mpv track-list forced), not labelled "forced" in the title, so the old
-            // title-only match never fired for them and forced subtitles never turned on. Prefer a forced track
-            // in a preferred subtitle language, then ANY forced track (forced subs are meant to show regardless
-            // of language), then fall back to the legacy title-contains-"forced" heuristic for the rare
-            // container that only labels forced in its title. Off if nothing qualifies.
-            for lang in p.subtitleLanguages {
-                if let t = selectable.first(where: { $0.forced && matches($0.lang, lang) && !isRejected($0, p.rejectTerms) }) {
-                    return t.id
-                }
-            }
-            if let t = selectable.first(where: { $0.forced && !isRejected($0, p.rejectTerms) }) {
-                return t.id
-            }
-            for lang in p.subtitleLanguages {
-                if let t = selectable.first(where: { matches($0.lang, lang) && $0.title.lowercased().contains("forced") && !isRejected($0, p.rejectTerms) }) {
-                    return t.id
-                }
-            }
-            return -1
+        if !gotPreferredAudio || p.forcedPolicy == .always {
+            // A signs-only track must not outrank full dialogue. Keep signs if there is nothing else.
+            return (match(subs.filter { !$0.forced && !hasForcedLabel($0.title) }) ?? match(subs))?.id ?? -1
         }
+        guard p.forcedPolicy == .forced else { return -1 }
+        let forced = subs.filter { $0.forced && $0.isSelectable && $0.id >= 0 &&
+            !p.hearing.rejects(title: $0.title, terms: p.rejectTerms) }
+        if let selected = match(forced) { return selected.id }
+        // The generic forced fallback can still be untagged or in another language.
+        // A same-language row that failed the rank check has a conflicting script.
+        let bases = Set(p.subtitleLanguages.compactMap { TrackLanguage($0)?.base })
+        let fallback = forced.first { track in
+            guard let tag = TrackLanguage.resolve(track.lang, title: track.title) else { return true }
+            return !bases.contains(tag.base)
+        }
+        return (fallback ?? match(subs.filter { hasForcedLabel($0.title) }))?.id ?? -1
     }
 
     static func isRejected(_ track: MPVTrack, _ reject: [String]) -> Bool {
-        let title = track.title.lowercased()
-        return reject.contains { !$0.isEmpty && title.contains($0.lowercased()) }
+        TrackHearingPreference.auto.rejects(title: track.title, terms: reject)
     }
 
-    /// Language match, tolerant of 2- vs 3-letter ISO codes (en/eng) and region suffixes (en-US).
     static func matches(_ a: String, _ b: String) -> Bool {
-        let ca = canonical(a)
-        return !ca.isEmpty && ca == canonical(b)
+        guard let row = TrackLanguage(a), let preferred = TrackLanguage(b) else { return false }
+        return row.rank(for: preferred) != nil
     }
 
     /// Filter an external-subtitle list to the preferred subtitle languages when the opt-in
@@ -152,9 +220,9 @@ enum TrackSelector {
     /// option (add-on and embedded-upload subs frequently report no language). Uses the tolerant `matches`, so
     /// "tur"/"tr-TR" still satisfy a "tr" preference. Generic over the row type via a `language` accessor so
     /// both the add-on rows (`AddonSubtitle`) and the community-pooled rows share one path.
-    static func keepingPreferredSubtitleLanguages<T>(_ items: [T], language: (T) -> String) -> [T] {
+    static func keepingPreferredSubtitleLanguages<T>(_ items: [T], languages: [String]? = nil, language: (T) -> String) -> [T] {
         guard TrackPreferences.subtitlesOnlyPreferred else { return items }
-        let prefs = TrackPreferences.current.subtitleLanguages
+        let prefs = languages ?? TrackPreferences.current.subtitleLanguages
         guard !prefs.isEmpty else { return items }
         return items.filter { item in
             let raw = language(item).trimmingCharacters(in: .whitespaces).lowercased()

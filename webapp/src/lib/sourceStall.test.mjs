@@ -8,6 +8,7 @@ import {
   hopTargetIndex,
   lines,
   observeStall,
+  persistentBuffering,
   playingFloor,
   startStallClock,
 } from "./sourceStall.ts";
@@ -139,4 +140,19 @@ test("a stall in a known length's last seconds is never due; one before them is,
   assert.equal(playedTo(3600 - END_HOLD_SECONDS - 1, 3600), (120 + STALL_HOP_SECONDS) * S);
   assert.equal(playedTo(3597, Number.POSITIVE_INFINITY), (120 + STALL_HOP_SECONDS) * S, "a live stream has no end to hold for");
   assert.ok(END_HOLD_SECONDS > 5, "longer than the player's own resume margin, so a hand over always resumes in place");
+});
+
+test("the starvation clock ignores isolated freezes, healthy rates and suspended page gaps", () => {
+  for (const kind of ["freeze", "sparse", "slowMotion", "gap", "backwards", "seek", "zeroRate", "end"]) {
+    const observe = persistentBuffering();
+    for (let i = 0; i < 42; i++) {
+      const time = (i + (kind === "gap" && i > 24 ? 20 : 0)) * S;
+      const position = kind === "freeze" ? 1 : kind === "slowMotion" ? i / 4 + 1 :
+        kind === "backwards" && i > 24 ? 1 : kind === "seek" && i > 24 ? 200 : 1 + i / 8;
+      assert.equal(observe(sample(time, position, {
+        duration: kind === "end" ? 10 : 400,
+        readyState: kind === "sparse" && i % 4 !== 0 ? 4 : 2,
+      }), kind === "slowMotion" ? 0.25 : kind === "zeroRate" ? 0 : 1), false, kind);
+    }
+  }
 });

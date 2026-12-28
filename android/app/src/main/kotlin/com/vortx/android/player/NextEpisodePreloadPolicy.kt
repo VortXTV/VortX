@@ -3,7 +3,11 @@ package com.vortx.android.player
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -340,7 +344,14 @@ internal class NextEpisodePreloadTaskOwner(
     private val scope: CoroutineScope,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private data class Lease(val id: Long, val target: NextEpisodePreloadPolicy.Target)
+    private data class Lease(
+        val id: Long,
+        val target: NextEpisodePreloadPolicy.Target,
+        val attempt: NextEpisodePreloadPolicy.Attempt?,
+    ) {
+        var waiters = 0
+        var pauseRequested = false
+    }
 
     private var nextId = 0L
     private var active: Lease? = null
@@ -352,39 +363,133 @@ internal class NextEpisodePreloadTaskOwner(
         prepare: suspend () -> Boolean,
         onComplete: (Boolean) -> Unit,
         timeoutMs: Long = NextEpisodePreloadPolicy.ATTEMPT_TIMEOUT_MS,
-    ) = synchronized(lock) {
-        activeJob?.cancel()
-        val lease = Lease(++nextId, target)
-        active = lease
-        val admittedAt = nowMs()
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            val prepared = try {
-                val remaining = (timeoutMs - (nowMs() - admittedAt).coerceAtLeast(0L)).coerceAtLeast(0L)
-                withTimeoutOrNull(remaining) { prepare() } == true
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
-                false
+        attempt: NextEpisodePreloadPolicy.Attempt? = null,
+    ): Boolean {
+        val previous: Job?
+        val job: Job
+        synchronized(lock) {
+            previous = activeJob
+            val lease = Lease(++nextId, target, attempt)
+            active = lease
+            val admittedAt = nowMs()
+            job = scope.launch(start = CoroutineStart.LAZY) {
+                val prepared = try {
+                    val remaining = (timeoutMs - (nowMs() - admittedAt).coerceAtLeast(0L)).coerceAtLeast(0L)
+                    withTimeoutOrNull(remaining) { prepare() } == true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    false
+                }
+                if (isCurrent(lease)) onComplete(prepared)
             }
-            if (isCurrent(lease)) onComplete(prepared)
-        }
-        activeJob = job
-        job.invokeOnCompletion {
-            synchronized(lock) {
-                if (active == lease) {
-                    active = null
-                    activeJob = null
+            activeJob = job
+            job.invokeOnCompletion {
+                synchronized(lock) {
+                    if (active == lease) {
+                        active = null
+                        activeJob = null
+                    }
                 }
             }
         }
-        job.start()
+        // Immediate dispatchers may run cancellation handlers or preparation inline.
+        previous?.cancel()
+        return job.start()
     }
 
-    fun cancel() = synchronized(lock) {
+    /**
+     * Give only the exact incoming preparation a short chance to publish. A failed producer wakes
+     * the switch too. Never join transport refreshes or make a ready slot wait on its optional probe.
+     * A newer lease, even a completed one for the same episode, owns its own cancellation.
+     */
+    suspend fun handoff(
+        policy: NextEpisodePreloadPolicy,
+        target: NextEpisodePreloadPolicy.Target,
+        publication: Deferred<Unit>?,
+        remainingMs: Long,
+        current: () -> Boolean,
+    ): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (!current()) return false
+        val (revision, lease, job) = synchronized(lock) { Triple(nextId, active, activeJob) }
+        val attempt = lease?.attempt
+        val observed = policy.activeAttempt
+        if (observed != null && observed.target.generation != target.generation) return false
+        if (lease != null && (lease.target.generation != target.generation ||
+                observed != null && observed !== attempt)) return false
+        var joined: Lease? = null
+        try {
+            if (publication != null && !publication.isCompleted && job != null && job.isActive &&
+                lease != null && lease.target == target && attempt != null && attempt === observed &&
+                attempt.target == target && attempt.kind != NextEpisodePreloadPolicy.AttemptKind.REWARM &&
+                !policy.isReady(target)) {
+                val waitMs = minOf(350L, remainingMs, attempt.deadlineMs - nowMs())
+                if (waitMs > 0) {
+                    synchronized(lock) {
+                        lease.waiters++
+                        joined = lease
+                    }
+                    withTimeoutOrNull(waitMs) {
+                        select<Unit> {
+                            publication.onAwait { }
+                            job.onJoin { }
+                        }
+                    }
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            if (!current()) return false
+            val retired = synchronized(lock) {
+                if (nextId != revision || policy.activeAttempt != null && policy.activeAttempt !== observed) return false
+                policy.invalidate()
+                retire()
+            }
+            retired?.cancel()
+            return true
+        } finally {
+            // A withdrawn Play Next makes only its own lookup speculative again. A
+            // successful handoff or a replacement has already retired this lease.
+            joined?.let { held ->
+                val retired = synchronized(lock) {
+                    held.waiters--
+                    if (held.pauseRequested && held.waiters == 0 && active === held) {
+                        retireSpeculation(held, policy)
+                    } else null
+                }
+                retired?.cancel()
+            }
+        }
+    }
+
+    /** Called on the player dispatcher. A pending Next has first claim on its lookup.
+     * Keep the attempt budget so network flapping cannot manufacture new requests. */
+    fun pauseSpeculation(policy: NextEpisodePreloadPolicy) {
+        val retired = synchronized(lock) {
+            val lease = active ?: return
+            if (lease.waiters > 0) {
+                lease.pauseRequested = true
+                return
+            }
+            retireSpeculation(lease, policy)
+        }
+        retired?.cancel()
+    }
+
+    private fun retireSpeculation(lease: Lease, policy: NextEpisodePreloadPolicy): Job? {
+        lease.attempt?.let { policy.complete(it, false, nowMs()) }
+        return retire()
+    }
+
+    fun cancel() {
+        val retired = synchronized(lock) { retire() }
+        retired?.cancel()
+    }
+
+    private fun retire(): Job? {
         nextId += 1L
         active = null
-        activeJob?.cancel()
-        activeJob = null
+        return activeJob.also { activeJob = null }
     }
 
     private fun isCurrent(lease: Lease): Boolean = synchronized(lock) { active == lease }

@@ -235,6 +235,27 @@ enum ApplePlaybackStartPolicy {
 /// Track inventories arrive in stages. Keep explicit choices pending until their own media type
 /// can act, rather than converting an early empty subtitle inventory into a permanent Off choice.
 enum AppleTrackRecoveryPolicy {
+    /// An explicit mix is scoped to this series and presentation. Give the new episode's
+    /// existing language gate first say, and only supply a mix that the new inventory proves.
+    struct EpisodeMix {
+        private let series: String
+        private let choice: PlayerRecoveryAudioChoice
+
+        init?(series: String?, track: MPVTrack) {
+            guard let series, !series.isEmpty, track.isSelectable else { return nil }
+            self.series = series
+            choice = .init(language: track.lang, title: track.title)
+        }
+
+        func matchingChoice(series: String, desired: String, tracks: [MPVTrack]) -> PlayerRecoveryAudioChoice? {
+            guard self.series == series,
+                  PlayerRecoveryAudioChoice.identity(desired) == PlayerRecoveryAudioChoice.identity(choice.language),
+                  case .reapply = AppleTrackRecoveryPolicy.audioAction(choice: choice, tracks: tracks, automaticID: nil)
+            else { return nil }
+            return choice
+        }
+    }
+
     enum AudioAction: Equatable {
         case retain
         case reapply(Int)
@@ -276,6 +297,8 @@ enum AppleTrackRecoveryPolicy {
             self.owner = owner
             row = track
         }
+
+        func belongs(to owner: Owner?) -> Bool { owner == self.owner }
 
         func currentID(owner: Owner?, tracks: [MPVTrack]) -> Int? {
             guard owner == self.owner, tracks.contains(where: {
@@ -322,16 +345,12 @@ enum AppleTrackRecoveryPolicy {
         case .pooled:
             return pooledChoiceAvailable ? .applyImmediately : .retain
         case let .embedded(lang, title):
-            let language = lang.lowercased()
-            let title = title.lowercased()
-            if let exact = tracks.first(where: {
-                $0.isSelectable && $0.lang.lowercased() == language && $0.title.lowercased() == title
-            }) {
-                return .selectEmbedded(exact.id)
+            let language = TrackLanguage.resolve(lang, title: title)?.code ?? lang.lowercased()
+            let matches = tracks.filter {
+                $0.isSelectable && $0.id >= 0 &&
+                    (TrackLanguage.resolve($0.lang, title: $0.title)?.code ?? $0.lang.lowercased()) == language
             }
-            if let match = tracks.first(where: {
-                $0.isSelectable && $0.lang.lowercased() == language
-            }) {
+            if let match = matches.first(where: { $0.title.lowercased() == title.lowercased() }) ?? matches.first {
                 return .selectEmbedded(match.id)
             }
             return .retain

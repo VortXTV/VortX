@@ -2,8 +2,13 @@ package com.vortx.android.profile
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.vortx.android.VortXApplication
 import com.vortx.android.data.AddonTombstones
+import com.vortx.android.home.HomeRailPreferences
+import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
 import com.vortx.android.engine.AccountFileLocalPresence
+import com.vortx.android.engine.VortxNativeOwner
+import com.vortx.android.engine.VortxNativeSession
 import com.vortx.android.sync.LibraryTombstones
 import com.vortx.android.sync.NativeSettingsFence
 import com.vortx.android.sync.SessionOwnerSnapshot
@@ -198,6 +203,32 @@ class ProfileStore private constructor(context: Context) {
 
     private val badgeMirror = BadgeMirror()
     private var acceptedBadges: NativeBadgeRecord? = null
+
+    // Revoke on a roster policy change even when the public profile fields compare equal.
+    // The viewer token is a state-only check, safe inside existing account admission.
+    @Volatile private var acceptedAdult: Pair<VortxNativeOwner, Any>? = null
+
+    private fun publishAdult(owner: VortxNativeOwner?) {
+        val session = nativeProjectionMount as? VortxNativeSession
+        val viewer = session?.addonViewer?.value
+        val next = if (owner != null && session != null && viewer != null && session.sourceGenerationMatches(owner))
+            owner to viewer else null
+        val previous = acceptedAdult
+        acceptedAdult = next
+        if (previous?.first?.profileID != next?.first?.profileID) preparedProfileToken.value = Any()
+    }
+
+    internal fun isUnrestrictedAdult(roster: AdmittedPickerRoster): Boolean {
+        val (owner, viewer) = acceptedAdult ?: return false
+        val session = roster.mount as? VortxNativeSession ?: return false
+        val selected = active ?: return false
+        return roster === pickerRoster.value && session === nativeProjectionMount && roster.profiles === profiles &&
+            roster.account == acknowledgedNativeAccount && !roster.needsSelection && !needsPicker &&
+            owner.scope.accountID.equals("account.${roster.account.id}", ignoreCase = true) &&
+            owner.profileID == roster.activeID && selected.id == roster.activeID && !selected.isKids && !selected.hasPin &&
+            session.addonViewer.value === viewer
+    }
+
     internal val sourceBadges get() = badgeMirror.active
 
     /** The original picker, owner, profile revision and local choice must all still agree. */
@@ -248,7 +279,9 @@ class ProfileStore private constructor(context: Context) {
     var deletedProfileIDs: Set<String> = emptySet()
         private set(value) { noteRestoreProfileWrite(); field = value }
 
-    private fun publishPickerRoster(account: com.vortx.android.sync.SessionOwnerSnapshot.Account?) {
+    private fun publishPickerRoster(
+        account: SessionOwnerSnapshot.Account?, projection: NativeProfileGateway.Projection? = null,
+    ) {
         val mount = nativeProjectionMount
         val selected = active
         if (mount == null || account == null || selected == null) {
@@ -262,7 +295,22 @@ class ProfileStore private constructor(context: Context) {
             previous.activeID == selected.id && previous.selectionPending == selectionPending &&
             previous.launchConfirmed == pickedThisLaunch) previous else AdmittedPickerRoster(
                 mount, account, profiles, selected.id, selectionPending, pickedThisLaunch)
+        // Include remote removals. Only a complete, authenticated roster can retire local choices.
+        if (previous?.account != account || previous.profiles !== profiles) {
+            com.vortx.android.home.HomeRailPreferences.shared(appContext)
+                .retainRecommendations(account.id, account.generation, profiles)
+        }
+        // A native ceiling may change without any public roster changes. A missing or stale
+        // playback receipt by itself denies access but is never a reason to discard saved work.
+        val restricted = projection != null && projection.activeID == selected.id &&
+            projection.adultOwner == null && projection.profiles == profiles
+        if (previous?.account != account || previous.profiles !== profiles || restricted) {
+            retainPlayerPreferences(account, profiles, if (restricted) setOf(selected.id) else emptySet())
+        }
         badgeMirror.publish(prefs, roster, acceptedBadges?.takeIf { NativeSourceBadges.enabled })
+        if (previous?.account != account || previous.profiles !== profiles) {
+            com.vortx.android.home.HomeRailPreferences.shared(appContext).retainMoviePlays(account.id, account.generation, profiles)
+        }
         _pickerRoster.value = roster
     }
 
@@ -485,6 +533,48 @@ class ProfileStore private constructor(context: Context) {
         return NativeProjectionEffects(guard.owner, epoch, checkpoint.snapshot(), clearLegacy, providerRevision, acknowledgement)
     }
 
+    private fun retainPlayerPreferences(
+        account: SessionOwnerSnapshot.Account, next: List<UserProfile>, retired: Set<String>,
+    ) {
+        val file = com.vortx.android.player.captionFile(appContext)
+        val liveSlots = next.filterNot { it.id in deletedProfileIDs }.associate { it.id to keychainAccount(it) }
+        com.vortx.android.player.retainSoundPreferences(file, account.id, liveSlots)
+        com.vortx.android.iptv.LiveTVPreferences.retainStationHistory(appContext, account.id, liveSlots.keys)
+        val adults = com.vortx.android.player.sceneAdultIds(next, deletedProfileIDs + retired)
+        TrackPreferencesStore.retainMediaChoices(appContext, account.id, liveSlots.filterKeys { it in adults })
+        com.vortx.android.player.retainReadingGlossaries(file, account.id, account.generation,
+            next.filter { it.id in adults }, ::keychainAccount)
+        com.vortx.android.player.retainSceneCare(file, account.id, adults)
+        com.vortx.android.downloads.retainOfflineOwners(file, account.id, account.generation, adults)
+        com.vortx.android.ui.library.retainTripRules(file, account.id, next.filter { it.id in adults }.map {
+            com.vortx.android.downloads.DownloadViewer.create(account.id, account.generation, it.id,
+                keychainAccount(it), activeUsesEngineHistory)
+        })
+        com.vortx.android.player.retainCaptionLooks(file, appContext.noBackupFilesDir, account.id,
+            next.mapTo(hashSetOf()) { it.id } - deletedProfileIDs,
+            next.filter { it.id in adults }.associate { it.id to keychainAccount(it) })
+        retired.forEach { id ->
+            if (id !in liveSlots) com.vortx.android.player.forgetSavedSoundPreset(file, id, account.id)
+            com.vortx.android.player.forgetCaptionLooks(file, id, account.id, appContext.noBackupFilesDir,
+                personalOnly = next.any { it.id == id } && id !in deletedProfileIDs)
+            com.vortx.android.ui.library.forgetTripRules(file, account.id, id)
+            com.vortx.android.ui.episodes.forgetEpisodeOrders(appContext.noBackupFilesDir, account.id, id)
+            com.vortx.android.player.subtitles.SeasonCaptionStore.removeViewer(appContext.noBackupFilesDir, account.id, id)
+        }
+    }
+
+    private fun retireViewerPreferences(account: com.vortx.android.sync.SessionOwnerSnapshot.Account?, next: List<UserProfile>) {
+        if (account == null || account != acknowledgedNativeAccount || account.id.isBlank() || profiles == next) return
+        val retired = com.vortx.android.player.retiredPlayerProfiles(profiles, next)
+        if (retired.isNotEmpty()) retainPlayerPreferences(account, next, retired)
+        com.vortx.android.advisories.retiredAdvisoryProfiles(profiles, next).forEach { id ->
+            com.vortx.android.advisories.forgetAdvisories(appContext, account.id, id)
+            com.vortx.android.ui.library.forgetSeriesMixes(appContext.noBackupFilesDir, account.id, id)
+            com.vortx.android.home.HomeRailPreferences.shared(appContext).discoverDraws.forget(account.id, account.generation, id)
+            com.vortx.android.iptv.LiveTVPreferences.retireFixtures(appContext, account.id, id)
+        }
+    }
+
     /** Only the admitted immutable payload is consumed here. Switch listeners must schedule captures. */
     private fun applyPreparedNativeProjection(value: NativeProfileGateway.Projection, effects: NativeProjectionEffects, forceSettings: Boolean) {
         noteRestoreProfileWrite()
@@ -499,6 +589,7 @@ class ProfileStore private constructor(context: Context) {
             if (forceSettings || profiles != value.profiles || activeID != value.activeID ||
                 transition == PlaylistScopeTransition.AUTHORITY_BOUNDARY) {
                 ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
+                    retireViewerPreferences(effects.account, value.profiles)
                     profiles = value.profiles; activeID = value.activeID
                     active?.let { activateProfileState(it, resetUnset = true, playlistTransition = transition) }
                         ?: run { notifyHomeTransitionListeners(); notifyPlaylistScopeListeners(transition) }
@@ -508,7 +599,8 @@ class ProfileStore private constructor(context: Context) {
         acknowledgedNativeAccount = effects.account; acknowledgedNativeTraktEpoch = effects.traktEpoch
         initialNativeMigrationProfile = null
         acceptedBadges = value.badges
-        publishPickerRoster(effects.account)
+        publishAdult(value.adultOwner)
+        publishPickerRoster(effects.account, value)
     }
     internal fun refreshNativeProjection(forceSettings: Boolean = false) = withDirectProfileWrite {
         checkNotNull(nativeGateway).withCurrentProjection { current ->
@@ -522,6 +614,7 @@ class ProfileStore private constructor(context: Context) {
         nativeProjectionRequest++
         nativeProjectionMount = null
         acceptedBadges = null
+        publishAdult(null)
         ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
             if (retireMigration) {
                 continueWatchingMigration.retire()
@@ -585,19 +678,21 @@ class ProfileStore private constructor(context: Context) {
             playlistScopeEvidence(captureActiveProfileBinding(acknowledged.profiles, acknowledged.activeID), providerGuard?.owner, traktEpoch),
         )
         acceptedBadges = acknowledged.badges
+        publishAdult(acknowledged.adultOwner)
         if (!forceSettings && profiles == acknowledged.profiles && activeID == acknowledged.activeID) {
             if (transition == PlaylistScopeTransition.AUTHORITY_BOUNDARY) notifyPlaylistScopeListeners(transition)
             acknowledgedNativeAccount = providerGuard?.owner; acknowledgedNativeTraktEpoch = traktEpoch
-            publishPickerRoster(providerGuard?.owner)
+            publishPickerRoster(providerGuard?.owner, acknowledged)
             return
         }
         ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
+            retireViewerPreferences(providerGuard?.owner, acknowledged.profiles)
             profiles = acknowledged.profiles; activeID = acknowledged.activeID
             active?.let { activateProfileState(it, resetUnset = true, playlistTransition = transition) }
                 ?: run { notifyHomeTransitionListeners(); notifyPlaylistScopeListeners(transition) }
             acknowledgedNativeAccount = providerGuard?.owner; acknowledgedNativeTraktEpoch = traktEpoch
         }
-        publishPickerRoster(providerGuard?.owner)
+        publishPickerRoster(providerGuard?.owner, acknowledged)
     }
 
     /** State-only capture in the established CW -> native Session -> account admission order. */
@@ -831,6 +926,48 @@ class ProfileStore private constructor(context: Context) {
         return if (!token.isNullOrEmpty()) SwitchOutcome.SwitchAccount(token) else SwitchOutcome.NeedsSignIn
     }
 
+    /** Freeze the selected, signed-in viewer when the creation editor opens. No picker fallback. */
+    internal fun previewPreferenceCopy(
+        draft: UserProfile, mount: Any, account: SessionOwnerSnapshot.Account, sourceID: String,
+    ): ProfilePreferenceCopy? {
+        val app = appContext as? VortXApplication ?: return null
+        val manager = app.syncManager ?: return null
+        val roster = pickerRoster.value ?: return null
+        val access = preparedPlaybackAccess ?: return null
+        val source = active ?: return null
+        if (roster.mount !== mount || roster.account != account || source.id != sourceID ||
+            !isUnrestrictedAdult(roster) || !app.isPickerRosterCurrent(manager, roster)) return null
+        // The UI projection can lag a new PIN or Kids policy. Check the authenticated source before preview.
+        val native = nativeGateway?.read() ?: return null
+        if (!native.permitsAdult(roster, source)) return null
+        val home = HomeRailPreferences.shared(app).homeLayout
+        val owner = home.owner() ?: return null
+        if (owner.access !== access || owner.account != account.id || owner.profile != source.id) return null
+        val revision = home.revision.value
+        return ProfilePreferenceCopy.capture(roster, source, draft, home.read(owner), native) {
+            isUnrestrictedAdult(roster) && preparedPlaybackAccess === access &&
+                activeID == sourceID && !needsPicker && app.isPickerRosterCurrent(manager, roster) &&
+                home.revision.value == revision && home.isCurrent(owner)
+        }
+    }
+
+    internal fun addWithPreferences(
+        draft: UserProfile, preview: ProfilePreferenceCopy, groups: Set<ProfileCopyGroup>,
+    ) = withDirectProfileWrite {
+        val roster = checkNotNull(pickerRoster.value)
+        val gateway = checkNotNull(nativeGateway)
+        check(preview.current() && draft.id !in deletedProfileIDs && profiles.none { it.id == draft.id })
+        gateway.withCurrentProjection { before ->
+            check(preview.permitsSave(before, roster, checkNotNull(active)))
+            HomeRailPreferences.shared(appContext).createWithLayout(roster.account.id, draft, preview, groups) { requested ->
+                val saved = gateway.save(requested, adding = true)
+                check(saved.activeID == before.activeID)
+                applyNativeProjection(saved)
+                profiles.single { it.id == requested.id }
+            }
+        }
+    }
+
     fun add(profile: UserProfile) = withDirectProfileWrite {
         applyNativeProjection(checkNotNull(nativeGateway).save(profile, adding = true))
     }
@@ -875,14 +1012,23 @@ class ProfileStore private constructor(context: Context) {
         val priorityOwner = LastStreamStore.confirmedOwner()
         applyNativeProjection(checkNotNull(nativeGateway).remove(profile.id))
         com.vortx.android.model.TrackPreferencesStore.forgetPriorities(appContext, priorityOwner, profile.id)
-        com.vortx.android.player.forgetCaptionLooks(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        com.vortx.android.player.forgetCaptionLooks(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner,
+            appContext.noBackupFilesDir)
         acknowledgedNativeAccount?.id?.takeIf { account ->
             account.isNotBlank() && profiles.none { it.id == profile.id }
         }?.let {
+            com.vortx.android.home.HomeRailPreferences.shared(appContext).homeLayout.forget(it, profile.id)
+            com.vortx.android.home.HomeRailPreferences.shared(appContext).continueShelf.forget(it, profile.id)
+            com.vortx.android.ui.library.forgetSeriesMixes(appContext.noBackupFilesDir, it, profile.id)
+            com.vortx.android.ui.episodes.forgetEpisodeBook(appContext.noBackupFilesDir, it, profile.id)
             com.vortx.android.downloads.DownloadCaptions.removeViewer(appContext.noBackupFilesDir,
                 com.vortx.android.downloads.ServerDownloads.owner(it, profile.id))
         }
         com.vortx.android.player.forgetSavedSoundPreset(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        com.vortx.android.player.forgetPlayerControls(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        com.vortx.android.sources.forgetSourceShortlist(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        com.vortx.android.player.forgetPlaybackAdvice(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        com.vortx.android.ui.settings.forgetSettingsOrder(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
         // The removed profile's saved source, per-series subtitle choices and remembered source list chips must not
         // outlive it. The settings file refuses edits while an account Restore holds it; they then stay unreadable
         // to every other owner.
@@ -1205,12 +1351,15 @@ class ProfileStore private constructor(context: Context) {
         if (touch) active?.let { profile ->
             val gateway = checkNotNull(nativeGateway)
             try {
-                acceptedBadges = gateway.save(profile, adding = false).badges
-                _pickerRoster.value?.let { publishPickerRoster(it.account) }
+                val durable = gateway.save(profile, adding = false)
+                acceptedBadges = durable.badges
+                publishAdult(durable.adultOwner)
+                _pickerRoster.value?.let { publishPickerRoster(it.account, durable) }
             } catch (error: Throwable) {
                 val durable = gateway.read(); profiles = durable.profiles; activeID = durable.activeID
                 acceptedBadges = durable.badges
-                _pickerRoster.value?.let { publishPickerRoster(it.account) }
+                publishAdult(durable.adultOwner)
+                _pickerRoster.value?.let { publishPickerRoster(it.account, durable) }
                 throw error
             }
         }
@@ -1422,9 +1571,21 @@ class ProfileStore private constructor(context: Context) {
         val pruned = profiles.filterNot { deletedProfileIDs.contains(it.id) && !it.isOwner }
         if (pruned == beforeProfiles) return@withDirectProfileWrite
         ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
+            retireViewerPreferences(beforeAccount, pruned)
             profiles = pruned
             if (activeID == null || profiles.none { it.id == activeID }) activeID = profiles.firstOrNull()?.id
             persist(touch = false)
+            if (beforeAccount != null && beforeAccount == acknowledgedNativeAccount && beforeAccount.id.isNotBlank()) {
+                (beforeProfiles - pruned.toSet()).forEach { deleted ->
+                    com.vortx.android.ui.library.forgetSeriesMixes(appContext.noBackupFilesDir, beforeAccount.id, deleted.id)
+                    com.vortx.android.ui.episodes.forgetEpisodeBook(appContext.noBackupFilesDir, beforeAccount.id, deleted.id)
+                    val local = com.vortx.android.player.captionFile(appContext)
+                    com.vortx.android.ui.settings.forgetSettingsOrder(local, deleted.id, beforeAccount.id)
+                    com.vortx.android.sources.forgetSourceShortlist(local, deleted.id, beforeAccount.id)
+                    com.vortx.android.player.forgetPlaybackAdvice(local, deleted.id, beforeAccount.id)
+                    com.vortx.android.player.forgetPlayerControls(local, deleted.id, beforeAccount.id)
+                }
+            }
             val transition = playlistScopeTransition(
                 playlistScopeEvidence(beforeBinding, beforeAccount, beforeTraktEpoch),
                 playlistScopeEvidence(captureActiveProfileBinding(profiles, activeID), acknowledgedNativeAccount, acknowledgedNativeTraktEpoch),
@@ -1445,6 +1606,7 @@ class ProfileStore private constructor(context: Context) {
             val beforeBinding = captureActiveProfileBinding(profiles, activeID)
             val beforeAccount = acknowledgedNativeAccount
             val beforeTraktEpoch = acknowledgedNativeTraktEpoch
+            retireViewerPreferences(beforeAccount, remote)
             profiles = remote
             afterRosterFold(beforeBinding, beforeAccount, beforeTraktEpoch)
         }
@@ -1484,6 +1646,7 @@ class ProfileStore private constructor(context: Context) {
             transition = transition,
             replaceProfiles = { merged ->
                 ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
+                    retireViewerPreferences(beforeAccount, merged)
                     profiles = merged
                     afterRosterFold(beforeBinding, beforeAccount, beforeTraktEpoch)
                 }
@@ -1595,7 +1758,9 @@ class ProfileStore private constructor(context: Context) {
         }
         if (dropIDs.isEmpty()) return
         dropIDs.forEach { tombstone(it) }   // durable: never resurrects via the union-merge
-        profiles = profiles.filterNot { dropIDs.contains(it.id) }
+        val retained = profiles.filterNot { dropIDs.contains(it.id) }
+        retireViewerPreferences(acknowledgedNativeAccount, retained)
+        profiles = retained
         if (activeID != null && dropIDs.contains(activeID)) activeID = profiles.firstOrNull()?.id
     }
 

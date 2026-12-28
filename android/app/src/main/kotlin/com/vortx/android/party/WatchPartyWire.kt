@@ -66,13 +66,20 @@ internal object WatchPartyWire {
         val playback get() = action == "play" || action == "pause" || action == "seek"
         fun needsSeek(current: Long, target: Long) =
             action == "seek" || kotlin.math.abs(current - target) > (if (action == "pause") 250L else 1500L)
-        fun adjustment(current: Long, duration: Long): PlaybackAdjustment? {
+        fun adjustment(current: Long, duration: Long, timing: WatchPartyLocalTiming? = null): PlaybackAdjustment? {
             if (!playback || duration <= 0L || positionMs !in 0L..86_400_000L || positionMs >= duration) return null
             // Another cut can end earlier. Keep a five-second margin on long titles,
             // without rewinding a guest already aligned to the host or that margin.
-            val target = if (duration > 30_000L) minOf(positionMs, duration - 5_000L) else positionMs
+            val adjusted = (positionMs + (timing?.offsetMs ?: 0L)).coerceAtLeast(0L)
+            val requested = if (adjusted < duration) adjusted else positionMs
+            val target = if (duration > 30_000L) minOf(requested, duration - 5_000L) else requested
             val local = current.coerceAtLeast(0L)
-            return PlaybackAdjustment(target.takeIf { needsSeek(local, positionMs) && needsSeek(local, it) })
+            if (duration > 30_000L && requested > duration - 5_000L &&
+                positionMs >= duration - 5_000L && local >= duration - 5_000L &&
+                !needsSeek(local, positionMs)) return PlaybackAdjustment(null)
+            fun outside(point: Long) = if (timing?.pending == true && action != "seek")
+                kotlin.math.abs(local - point) > 50L else needsSeek(local, point)
+            return PlaybackAdjustment(target.takeIf { outside(requested) && outside(it) })
         }
         override fun toString() = "WatchPartyControl(action=$action, positionMs=$positionMs)"
     }

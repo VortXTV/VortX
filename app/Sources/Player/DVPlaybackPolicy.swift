@@ -103,6 +103,55 @@ enum DVPlaybackPolicy {
             && hasStreamCopyAudio
     }
 
+    /// A dvh1 sample entry alone cannot distinguish single-layer Profile 5 from dual-layer
+    /// Profile 7. Read the version-1 decoder configuration record, never a filename or atom name
+    /// alone. AVFoundation normally supplies the payload. Also accept a complete matching box.
+    struct NativeDVConfiguration: Equatable, Sendable {
+        let profile: Int
+        let level: Int
+        let compatibilityID: Int
+        let hasRPU: Bool
+        let hasEnhancementLayer: Bool
+        let hasBaseLayer: Bool
+
+        init?(dvcC: Data?, dvvC: Data?) {
+            guard (dvcC == nil) != (dvvC == nil), let data = dvcC ?? dvvC else { return nil }
+            if data.count == 32 {
+                guard data.prefix(4).elementsEqual([0, 0, 0, 32]),
+                      data.dropFirst(4).prefix(4).elementsEqual((dvcC != nil ? "dvcC" : "dvvC").utf8)
+                else { return nil }
+            } else if data.count != 24 { return nil }
+            let header = Array(data.suffix(24).prefix(5))
+            guard header[0] == 1, header[1] == 0 else { return nil }
+            profile = Int(header[2] >> 1)
+            level = Int(header[2] & 1) << 5 | Int(header[3] >> 3)
+            hasRPU = header[3] & 4 != 0
+            hasEnhancementLayer = header[3] & 2 != 0
+            hasBaseLayer = header[3] & 1 != 0
+            compatibilityID = Int(header[4] >> 4)
+        }
+
+        // Preserve the Profile 5 veto across a player handoff. Leave transfer selection to
+        // decoded parameters for all other native tracks, including the HLG base of P8.4.
+        var fallbackInfo: DolbyVisionFallbackInfo {
+            profile == 5 ? .init(profile: 5, baseLayerHDR10Compatible: false) : .unknown
+        }
+    }
+
+    static func nativeDVRequiresRemux(sampleEntry: String, configuration: NativeDVConfiguration?,
+                                      contentIsDolbyVision: Bool) -> Bool {
+        switch sampleEntry {
+        case "dvhe": return true
+        case "hev1": return contentIsDolbyVision || configuration != nil
+        case "hvc1", "dvh1":
+            guard let configuration, configuration.hasBaseLayer, configuration.hasRPU else { return false }
+            // Reuse the existing P7 → 8.1 converter. A P5 stream is IPT-only and requires
+            // the Dolby Vision sample entry. A healthy dvh1 P5 and native P8 stay untouched.
+            return configuration.profile == 7 || (configuration.profile == 5 && sampleEntry == "hvc1")
+        default: return false
+        }
+    }
+
     enum NativePreAttachOutcome: Equatable, Sendable {
         case stale
         case attachedWithLoadedCriteria

@@ -47,6 +47,7 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   app/Sources/Player/VortXRemuxBuffer.swift "$policy" \
   app/Sources/Player/DVPlaybackPolicy.swift app/Sources/Player/PlayerStallPolicy.swift \
   app/Sources/Player/VortXHLSSeekAnchorState.swift app/Sources/Player/AudioLanguagePolicy.swift \
+  app/Sources/Player/PlainCaptionText.swift \
   app/Sources/Player/MultiAudioPolicy.swift app/Sources/Player/SubtitleRenditionPolicy.swift \
   "$fixture_dir/preparation-gate.swift" "$fixture_dir/actual-server.swift" \
   -o "$fixture_dir/startup-reservation"

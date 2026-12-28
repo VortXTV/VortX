@@ -204,6 +204,7 @@ final class TraktHomeNextEpisodeProducer {
     func offers(intent: HomeContinueWatchingSelection.Intent, owner: CoreBridge.NativePlaybackReadCapability, paused: [CoreCWItem], now: Date) -> [TraktNextEpisodeOffer] { [] }
 }
 struct CoreCWItem {
+    var indicatesLive = false
     let id: String
     let type: String
     let name: String

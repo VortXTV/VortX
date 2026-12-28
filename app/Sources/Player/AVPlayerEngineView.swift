@@ -31,6 +31,20 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
     @ObservedObject var coordinator: MPVMetalPlayerView.Coordinator
     private var resumeOriginSeconds = 0.0
     private var startsPaused = false
+    private var localOnly = false
+    private var initialAudioLanguages: (@MainActor () -> [String])?
+
+    func initialAudio(_ read: @escaping @MainActor () -> [String]) -> Self {
+        var copy = self
+        copy.initialAudioLanguages = read
+        return copy
+    }
+
+    func localPlaybackOnly(_ enabled: Bool) -> Self {
+        var copy = self
+        copy.localOnly = enabled
+        return copy
+    }
 
     init(coordinator: MPVMetalPlayerView.Coordinator) {
         self.coordinator = coordinator
@@ -78,6 +92,7 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
     private func makeHostView() -> AVPlayerLayerHostView {
         let view = AVPlayerLayerHostView()
         let engine = AVPlayerEngineController()
+        engine.localPlaybackOnly = localOnly
         engine.playDelegate = coordinator
         coordinator.player = engine            // weak; the host view below retains the engine
         view.engine = engine
@@ -88,6 +103,7 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
         if let url = coordinator.playUrl {
             coordinator.prepareNativeLoad(url, lease: coordinator.nativePlaybackLease, on: engine)
             engine.configureResumeOrigin(seconds: resumeOriginSeconds)
+            engine.nextAudioLanguages = initialAudioLanguages?()
             engine.loadFile(url, headers: coordinator.playHeaders, live: coordinator.playLive)
             if startsPaused { engine.pause() }
         }
@@ -126,6 +142,7 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
         override func layout() {
             super.layout()
+            engine?.updateSubtitleViewport(bounds.size)
             playerLayer.frame = bounds
             syncSubtitleInset()
         }
@@ -174,6 +191,7 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
         override func layoutSubviews() {
             super.layoutSubviews()
+            engine?.updateSubtitleViewport(bounds.size)
             #if os(iOS)
             // A transformed CALayer has no stable frame. Keep its unscaled bounds and centre.
             CATransaction.begin()

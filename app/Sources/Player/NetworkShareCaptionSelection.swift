@@ -7,9 +7,12 @@ struct NetworkShareCaptionSelection {
     static func preferred(_ choices: [NetworkShareSubtitle], preferences: TrackPreferences,
                           language: String? = nil) -> NetworkShareSubtitle? {
         guard !choices.isEmpty else { return nil }
+        let hearing = preferences.hearing
+        let rejected = preferences.rejectTerms.filter { hearing == .auto || $0.lowercased() != "sdh" }
         for hint in language.map({ [$0] }) ?? preferences.subtitleLanguages {
-            if let match = NetworkSharePolicy.preferredSubtitle(choices, language: hint,
-                    rejected: preferences.rejectTerms, canonical: TrackSelector.canonical) { return match }
+            if let match = NetworkSharePolicy.preferredSubtitle(choices, language: hint, rejected: rejected,
+                    preferHearing: hearing == .auto ? nil : hearing == .prefer,
+                    canonical: TrackSelector.canonical) { return match }
         }
         return nil
     }

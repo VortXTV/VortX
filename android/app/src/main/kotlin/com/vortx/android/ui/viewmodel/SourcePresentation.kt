@@ -21,7 +21,7 @@ internal class SourcePresentation(
 
     /** Only a still-owned rollback may transfer the same decoder to a fresh source request. */
     fun restore(restored: SourceRequestFence.Token): Boolean {
-        if (restored.profileId != request.profileId || restored.targetId != request.targetId ||
+        if (expected.privateSession != null || restored.profileId != request.profileId || restored.targetId != request.targetId ||
             !current(restored) || !expected.providerIsCurrent()) return false
         request = restored
         return true
@@ -33,7 +33,8 @@ internal class SourcePresentation(
         private set
 
     private fun accepts(video: Playable): Boolean =
-        video.mountIdentity != null && video.mountIdentity === expected.mountIdentity &&
+        expected.privateSession == null && video.privateSession == null &&
+            video.mountIdentity != null && video.mountIdentity === expected.mountIdentity &&
             video.watchPartyVideoId == expected.watchPartyVideoId && video.url == expected.url &&
             !video.isTrailer && !video.isLive && current(request) && video.providerIsCurrent()
 
@@ -42,6 +43,9 @@ internal class SourcePresentation(
         progressOwner = owner
         return true
     }
+
+    /** Failure may precede the first playback receipt. It must still belong to this mount. */
+    fun failedRow(video: Playable): StreamSource? = source.takeIf { accepts(video) }
 
     fun dimensions(video: Playable, width: Int, height: Int): Boolean {
         if (width <= 0 || height <= 0 || !accepts(video)) return false

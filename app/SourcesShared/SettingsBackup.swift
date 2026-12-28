@@ -40,6 +40,7 @@ enum SettingsBackup {
     /// streaming server is per-device (one device may point at a custom/local server). A device that pulls a
     /// peer's settings keeps its own cache/server choice; its own choice is never pushed up to overwrite others.
     static let deviceLocalKeys: Set<String> = [
+        "stremiox.notifyNewEpisodes", // Legacy seed for this device's notification preference.
         "vortx.watchParty.enabled", // Opting out on one device must not change a different player.
         "vortx.addons.tmdbMetaInstalled", // descriptor-derived resolver cache, not a user preference;
                                          // each device rebuilds it from its published add-on registry.
@@ -78,6 +79,11 @@ enum SettingsBackup {
         "vortx.effects.glass",
         "vortx.effects.motion",
         "vortx.effects.artwork",
+        "vortx.effects.lightweight",
+        "vortx.effects.ambient",
+        "vortx.effects.trailerDelay",
+        "vortx.effects.trailerFraming",
+        "vortx.effects.trailerFocal",
         // Infuse launches waiting for Infuse's callback on this device; meaningless anywhere else.
         "vortx.infuse.handoffs",
         // Which account this device's last streams, prepared picks and pending handoffs belong to. It
@@ -107,6 +113,7 @@ enum SettingsBackup {
         // would leave a change that can never settle. The chips it keeps are per profile, under
         // "vortx.streams.savedQuickFilters." in deviceLocalKeyPrefixes. Android lists the same keys.
         "vortx.streams.rememberQuickFilters",
+        "vortx.streams.showSourceExplanations",
         // Settings > Game controller (ControllerActionTable.settingKey): chosen for the controller paired with THIS
         // device, and the pinned engine's website parser rejects unknown synced keys, so it never travels.
         "vortx.input.controllerEnabled",
@@ -127,6 +134,8 @@ enum SettingsBackup {
         "vortx.player.timeLabelMode",
         "vortx.player.showClock",
         "vortx.player.holdSpeed",
+        "vortx.player.actionLayout", // Toolbar space and the available actions vary by device.
+        "vortx.settings.sectionOrder", // Settings routes and their order belong to this device.
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
@@ -153,12 +162,36 @@ enum SettingsBackup {
     /// shared add-on order's real carrier is the doc's own top-level `addonOrder` key, which
     /// VortXSyncManager writes on push and applies on pull. The blob was never its transport.
     static let deviceLocalKeyPrefixes: [String] = [
+        "vortx.local.updateNotices.v1.", // Public beta notices are a choice for this installation.
+        "vortx.episodeReminders.", // Per-viewer alert choices, schedules and spent local-day slots.
         "vortx.sync.",
+        "vortx.playbackCheck.", // Undo belongs to the device where playback choices were applied.
         // Provider consent belongs to this device. Keep manifest URLs and settings local too,
         // including the older keys that predate account and profile scoping.
         "jsProviders.",
         // A local colour overlay. The profile keeps its portable, built-in appearance.
         "vortx.localTheme.v1.",
+        "vortx.local.simpleView.v1.",
+        "vortx.streams.localBadgePack.v1.", // Exported only by the badge editor, without its owner or profile key.
+        // Local folder names and source choices belong to one viewer on this installation.
+        "vortx.local.homeLayout.v1.",
+        "vortx.local.playerShortcuts.v1.", // Physical inputs and bindings belong to this device.
+        "vortx.local.movieWatchCounts.v1.",
+        "vortx.local.cinemaIntro.v1.",
+        "vortx.local.seriesMixes.v1.",
+        "vortx.streams.focusLookup.v1.",
+        // Local viewer choices and recents. Legacy search keys carry no account identity.
+        "vortx.local.addonSearch.v1.",
+        "vortx.local.searchRecents.v1.",
+        "vortx.local.hiddenRecommendations.v1.",
+        "vortx.local.readingGlossary.v1.",
+        "vortx.local.sceneCare.v1.",
+        "vortx.local.postPlay.v1.",
+        "vortx.local.seekPreviews.v1.",
+        "vortx.local.detailPresentation.v1.",
+        "vortx.local.rewindCaptions.v1.",
+        "vortx.local.downloadTrips.v1.", // An offline budget or deletion consent belongs to this device alone.
+        "stremiox.searchHistory.",
         // Never move an install identity, legacy unclaimed collection or private
         // account partition through generic settings. Only verified account
         // settlement may restore a server grant.
@@ -195,13 +228,16 @@ enum SettingsBackup {
         "vortx.subtitleTiming.v3.",
         // Per-profile source list chips Remember filters keeps (SourceQuickFilterMemory), `<prefix><profile id>`. They
         // name this device's profiles, and the account boundary forgets them with this device's playback memory.
+        "vortx.streams.shortlist.v1.",
         "vortx.streams.savedQuickFilters.",
         // Pattern consent and exceptions belong to this device and viewer, even on file restore.
         "vortx.streams.sourceLimits.",
         // Explicitly saved sound preset for a profile on this device only.
         "vortx.audio.savedPreset.",
-        "vortx.preferAddonSDH.",
-        "vortx.autoSkipIntro.", "vortx.autoSkipRecap.",
+        "vortx.preferAddonSDH.", "vortx.local.trackOptions.v1.",
+        "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
+        "vortx.local.episodeEnd.v1.",
+        "vortx.local.episodeLinks.v1.",
         // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.
         // Device-local until they have a synced per-profile record; the account boundary forgets them with the
         // rest of this device's playback memory.
@@ -407,9 +443,9 @@ enum SettingsBackup {
     ///  - A key ABSENT locally is resolved by the applied-blob BASELINE (`appliedBaseline`), the set of syncable
     ///    keys the LAST account document this device applied actually wrote. The claim that used to sit here, that
     ///    "the app has no delete-a-setting path so absence can only mean not-yet-learned", was FALSE, and it is
-    ///    false on at least five syncable keys: the language override and the Discover region + filter overrides
-    ///    (each cleared with `removeObject` when the user picks "System" / clears the override), per-profile search
-    ///    history (`clear`), and the per-profile track/subtitle keys (a `resetUnset` sweep on a profile switch).
+    ///    false for the language override and the Discover region + filter overrides (each cleared with
+    ///    `removeObject` when the user picks "System" / clears the override), and the per-profile track/subtitle
+    ///    keys (a `resetUnset` sweep on a profile switch). Search history now stays on the device.
     ///    Without the baseline, clearing one of those on a RESTORED device left the key absent locally but still
     ///    present in the account, so the very next pull wrote it back and re-pinned it (the resurrection bug). The
     ///    baseline splits the two meanings of "absent":
@@ -536,6 +572,8 @@ enum SettingsBackup {
             let destination = migratedKey(key)
             let tracking = destination == ExternalSyncToggle.traktScrobble
                 || destination == ExternalSyncToggle.simklScrobble || destination == ExternalSyncToggle.traktCheckin
+                || destination == ExternalSyncToggle.simklWatchlist || destination == ExternalSyncToggle.traktWatchlist
+                || destination == ExternalSyncToggle.simklRatings || destination == ExternalSyncToggle.traktRatings
             let defaultOn = destination != ExternalSyncToggle.traktCheckin
             let previous = tracking ? ExternalSyncToggle.isOn(destination, default: defaultOn) : nil
             if profileBadgeKeys.contains(destination) {

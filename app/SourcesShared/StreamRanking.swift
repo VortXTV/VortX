@@ -233,6 +233,18 @@ enum StreamRanking {
         } ?? rows.map(score)
     }
 
+    /// Initialise the same immutable parsers used for a first result. There is
+    /// no sample stream, provider data, preference or score in this preparation.
+    static func prepareSourcePatterns() async {
+        guard !Task.isCancelled else { return }
+        _ = diagnosticPattern
+        _ = heightPattern
+        _ = resolutionMeasurements
+        guard !Task.isCancelled else { return }
+        _ = gradePatterns
+        _ = negatedRange
+    }
+
     private static func regex(_ pattern: String) -> NSRegularExpression? {
         regexCache.value(for: pattern) { try? NSRegularExpression(pattern: pattern) }
     }
@@ -347,7 +359,10 @@ enum StreamRanking {
     }
 
     static func episodeFile(_ stream: CoreStream) -> EpisodeFile {
-        let name = episodeBasename(stream)
+        episodeFile(stream, basename: episodeBasename(stream))
+    }
+
+    static func episodeFile(_ stream: CoreStream, basename name: String) -> EpisodeFile {
         let height = minimumEpisodeHeight(name)
         let grade = sourceGrade(name) ?? sourceGrade(technicalTags(signature(stream)))
         func key(_ value: String) -> String {
@@ -357,6 +372,100 @@ enum StreamRanking {
         let numbered = matches(name, #"(?:^|\s+\p{Pd}\s+)[0-9]{1,4}(?:v[0-9]+)?(?=[ ._\[]|$)"#)
         return EpisodeFile(height: height, grade: grade, teamKey: fileTeam(name).map(key),
                            numberedFileKey: numbered ? key(name) : nil)
+    }
+
+    /// Some per-file releases use a final parenthesized encoder credit, e.g.
+    /// "(2160p x265 10bit Team)". Compare it locally without changing saved team keys.
+    static func perFileTeam(_ file: String) -> String? {
+        fileTeam(file) ?? firstMatch(file, #"(?<=\b(?:8|10|12)bit )[a-z][a-z0-9]{2,23}(?=\)\.(?:mkv|mp4|m4v|webm|mov)$)"#)
+    }
+
+    /// Read each numbered member on its own. A provider's quality-only heading
+    /// cannot turn the series title on the next line into a technical tag.
+    static func perFileTags(_ text: String, audioOnly: Bool = false) -> String {
+        guard let episode = firstMatch(text, #"(?<![a-z0-9])(?:s[0-9]{1,4}e|[0-9]{1,3}x)[0-9]{1,4}(?![a-z0-9])"#),
+              let end = text.range(of: episode)?.upperBound else { return text }
+        let suffix = String(text[end...])
+        guard audioOnly, let marker = technicalTagsStart(suffix) else { return suffix }
+        // A descriptive episode title can intervene before the height. A
+        // language alongside a release or encoding tag is technical evidence
+        // regardless of which order the provider printed those tags in.
+        let prefix = suffix[..<marker].trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        if declaredAudioCodes[prefix] != nil || sourceGrade(prefix) != nil || hdrTag(prefix) != nil
+            || boundedMatch(prefix, #"audio|[xh][ ._-]?26[45]|hevc|avc|av1|[0-9]{1,2}bit|aac|e-?ac3|ac3|dts|truehd|atmos"#) {
+            return suffix
+        }
+        return String(suffix[marker...])
+    }
+
+    static func perFileTags(_ stream: CoreStream) -> String {
+        [stream.name, stream.description, stream.behaviorHints?.filename].compactMap { $0 }
+            .flatMap { $0.lowercased().split(whereSeparator: \.isNewline) }
+            .map { perFileTags(String($0)) }.joined(separator: " ")
+    }
+
+    enum PerFileService: Equatable {
+        case unlabelled, identified(String)
+
+        func admits(_ next: Self?, recovering: Bool) -> Bool {
+            // An already proven release can omit both labels. The alternate
+            // needs a positive service match even when its token is unchanged.
+            self == next && (!recovering || self != .unlabelled)
+        }
+    }
+
+    /// A ranking preference can choose the first service it recognizes. An
+    /// automatic change of file must account for every service claim instead.
+    static func perFileService(_ stream: CoreStream, addon: String) -> PerFileService? {
+        guard let url = stream.playableURL else { return nil }
+        let raw = [signature(stream), addon, url.host ?? "", url.path].joined(separator: " ").lowercased()
+        let tags = [perFileTags(stream), addon, url.host ?? "", url.deletingLastPathComponent().path,
+                    perFileTags(url.lastPathComponent.lowercased())].joined(separator: " ").lowercased()
+        var claims = Set<String>()
+        let services: [(String, String?)] = [
+            ("rd", "real[ ._-]?debrid|rd"), ("ad", "all[ ._-]?debrid"), ("pm", "premiumize"),
+            ("tb", "torbox"), ("dl", "debrid[ ._-]?link"), ("oc", "offcloud"), ("ed", "easy[ ._-]?debrid"),
+            ("pp", "pikpak"), ("putio", "put[.]?io"), ("st", nil), ("db", nil)
+        ]
+        guard let markers = regex(#"\[([a-z]{2,8})(?:[+⚡⏳⬇🔄]|\s+download|\s+[cu]\])"#) else { return nil }
+        for match in markers.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)) {
+            guard let range = Range(match.range(at: 1), in: raw),
+                  services.contains(where: { $0.0 == raw[range] }) else { return nil }
+        }
+        for (code, name) in services {
+            if name.map({ boundedMatch(tags, $0) }) == true
+                || matches(raw, #"\[\#(code)(?![a-z0-9])|(?<![a-z0-9])\#(code)\s*[+⚡⏳⬇🔄)]"#) {
+                claims.insert(code)
+            }
+        }
+        guard claims.count <= 1 else { return nil }
+        return claims.first.map(PerFileService.identified) ?? .unlabelled
+    }
+
+    static func perFileURLLabel(_ stream: CoreStream) -> String? {
+        // A simple opaque transport key such as play.mkv supplies no title.
+        guard let url = stream.playableURL else { return nil }
+        let key = url.deletingPathExtension().lastPathComponent.lowercased()
+        if matches(key, #"^[a-z0-9]+$"#) || UUID(uuidString: key) != nil { return nil }
+        if key.contains("-"), key.contains("_"), matches(key, #"^[a-z0-9]+(?:[-_][a-z0-9]+)+$"#),
+           !boundedMatch(key, #"s[0-9]{1,4}(?:e[0-9]{1,4})?|[0-9]{1,3}x[0-9]{1,4}|(?:19|20)[0-9]{2}|season|episode|movie|sample|trailer"#),
+           minimumEpisodeHeight(key) == nil, sourceGrade(key) == nil, junkClass(key) == nil { return nil }
+        return url.lastPathComponent
+    }
+
+    /// Compare each release independently. The display filter uses the best
+    /// line, which would let a correct filename hide a different show elsewhere.
+    static func perFileSeries(_ stream: CoreStream, title: String, required: Bool) -> Bool {
+        let target = SourceTitleMatch.Target(title: title)
+        var proven = false
+        for case let field? in [stream.behaviorHints?.filename, stream.description, stream.name, perFileURLLabel(stream)] {
+            for line in field.split(whereSeparator: \.isNewline) {
+                guard let score = SourceTitleMatch.score(texts: [String(line)], target: target) else { continue }
+                guard score == 100 else { return false }
+                proven = true
+            }
+        }
+        return proven || !required
     }
 
     private static func fileTeam(_ file: String) -> String? {
@@ -460,9 +569,28 @@ enum StreamRanking {
         return dead.isEmpty ? streams : live + dead
     }
 
-    private static func knownDeadLast(_ groups: [CoreStreamSourceGroup],
+    static func knownDeadLast(_ groups: [CoreStreamSourceGroup],
                                       in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> [CoreStreamSourceGroup] {
         groups.map { CoreStreamSourceGroup(id: $0.id, addon: $0.addon, streams: knownDeadLast($0.streams, in: snapshot)) }
+    }
+
+    /// Only an explicit session choice changes provider order within a manual list.
+    /// A positive audio match moves ahead of other rows, with ties left exactly as supplied.
+    static func manualSourceOrder(_ groups: [CoreStreamSourceGroup], language: String?,
+                                  releases: UsenetReleaseMemory.Snapshot) -> [CoreStreamSourceGroup] {
+        let hinted: [CoreStreamSourceGroup]
+        if let language, !language.isEmpty {
+            hinted = groups.map { group in
+                var matches: [CoreStream] = [], other: [CoreStream] = []
+                for stream in group.streams {
+                    if advertisesAudio(stream, language: language) { matches.append(stream) }
+                    else { other.append(stream) }
+                }
+                guard !matches.isEmpty, !other.isEmpty else { return group }
+                return .init(id: group.id, addon: group.addon, streams: matches + other)
+            }
+        } else { hinted = groups }
+        return releases.isEmpty ? hinted : knownDeadLast(hinted, in: releases)
     }
 
     /// The add-on-order pick: the first playable row, skipping a known-dead release while another is left.
@@ -874,7 +1002,9 @@ enum StreamRanking {
                 && lhs.qualityAudio == rhs.qualityAudio && lhs.releases.revision == rhs.releases.revision
         }
 
-        var sameAudio: Bool { sourceAudio == qualityAudio }
+        func manualSources(_ groups: [CoreStreamSourceGroup], language: String?) -> [CoreStreamSourceGroup] {
+            StreamRanking.manualSourceOrder(groups, language: language, releases: releases)
+        }
 
         func rank(_ stream: CoreStream, quality: Bool) -> Int {
             score(stream, debridCachedHashes: [], preferredAudioLanguages: quality ? qualityAudio : sourceAudio,
@@ -1166,8 +1296,11 @@ enum StreamRanking {
     }
 
     static func advertisesAudio(in text: String, language: String) -> Bool {
+        advertisesTaggedAudio(in: technicalTags(text.lowercased()), language: language)
+    }
+
+    private static func advertisesTaggedAudio(in raw: String, language: String) -> Bool {
         let code = AudioLanguagePolicy.canonical(language)
-        let raw = technicalTags(text.lowercased())
         let tags = withoutSubtitleLabels(raw)
         if (langTokens[code] ?? []).contains(where: {
             !subtitleContextTokens.contains($0) && boundedMatch(tags, $0)
@@ -1263,6 +1396,35 @@ enum StreamRanking {
         return true
     }
 
+    /// A per-file group gives no cross-episode audio assurance. Check the original
+    /// fields too, including complete Audio lines before the first quality tag.
+    static func permitsPerFileAudio(_ stream: CoreStream, language: String, advertised: Bool) -> Bool {
+        guard let code = TrackLanguage(language)?.base, langTokens[code] != nil else { return false }
+        if !advertised && (code != "en" || SourcePreferences.reading.preferredAudioOnly) { return false }
+        for case let field? in [stream.name, stream.description, stream.behaviorHints?.filename,
+                               stream.playableURL?.lastPathComponent] {
+            for line in field.lowercased().split(whereSeparator: \.isNewline) {
+                if let tracks = declaredAudioTracks(in: line) {
+                    guard tracks.contains(code) else { return false }
+                    continue
+                }
+                let tags = perFileTags(String(line), audioOnly: true)
+                // Each independent claim must support the observed language. An
+                // English/French member does not override a French-only URL.
+                if advertisesTaggedAudio(in: tags, language: code) { continue }
+                if !advertised && (isMultiLanguage(tags) || flagCount(tags) != 0 ||
+                    boundedMatch(tags, #"audio|dub(?:bed)?|sub(?:title)?s?"#)) { return false }
+                let text = withoutSubtitleLabels(tags)
+                // The other common picker languages have no positive ranker aliases.
+                if boundedMatch(text, #"tr|tur|turkish|türkçe|nl|nld|dut|dutch|nederlands|pl|pol|polish|polski|sv|swe|swedish|svenska"#) { return false }
+                if langTokens.keys.contains(where: {
+                    $0 != code && (claimsAudioLanguage(text, $0) || boundedMatch(text, audioAliases[$0] ?? $0))
+                }) { return false }
+            }
+        }
+        return true
+    }
+
     /// The technical-tags substring (from the first year or resolution marker onward), where audio
     /// language tags live. The title precedes it; a language WORD in the title is not an audio claim.
     private static func technicalTags(_ text: String) -> String {
@@ -1355,8 +1517,12 @@ enum StreamRanking {
         // SxxEyy token (or "season"/"episode") is the only content-type signal in the stream text.
         let isEpisode = firstMatch(text, #"s\d{1,2}[ ._-]?e\d{1,2}"#) != nil
             || hasTag(text, "season") || hasTag(text, "episode")
-        let height = knownResolution(text)
-        if height == 4000 {
+        return implausibleForResolution(height: knownResolution(text), megabytes: mb, isEpisode: isEpisode)
+    }
+
+    /// Share this floor with exact-file checks. The ranker represents 2160p with a 4000 score.
+    static func implausibleForResolution(height: Int?, megabytes mb: Double, isEpisode: Bool) -> Bool {
+        if height == 4000 || height == 2160 {
             // A real 4K movie is multi-GB; a 4K episode is hundreds of MB. A 720p file merely TAGGED 4K
             // (the "200 MB 4K" case) sits far below these floors and is distrusted.
             return mb < (isEpisode ? 700 : 1800)
@@ -1520,6 +1686,18 @@ enum StreamRanking {
         passesUserFilters(s, debridCachedHashes: debridCachedHashes,
             preferences: SourcePreferences.reading,
             preferredAudioLanguages: Set(canonicalAudioLanguagePreference()), kids: ProfileStore.activeIsKids())
+    }
+
+    /// Capture once per manual listing, including during a filter or audio preference change.
+    static func manualFilter(debridCachedHashes: Set<String> = []) -> (CoreStream) -> Bool {
+        let preferences = SourcePreferences.reading
+        let kids = ProfileStore.activeIsKids()
+        guard kids || !preferences.noFiltersActive else { return { _ in true } }
+        let audio = Set(canonicalAudioLanguagePreference())
+        return {
+            passesUserFilters($0, debridCachedHashes: debridCachedHashes, preferences: preferences,
+                              preferredAudioLanguages: audio, kids: kids)
+        }
     }
 
     /// Shared filter body. Snapshot callers never dispatch to a live preference
@@ -1727,6 +1905,30 @@ enum StreamRanking {
         var indexerRefused: @Sendable (CoreStream) -> Bool = { _ in false }
     }
 
+    /// Display only. Share the score predicates and the exact worker snapshot. Avoid
+    /// exposing filter terms, provider text or numeric scores in presentation strings.
+    struct ChoiceFactors {
+        let preferred, avoided, audioMatch, audioPenalty, preferredType, cacheClaim: Bool
+        let linkBoost, av1Penalty: Bool
+    }
+
+    static func choiceFactors(_ stream: CoreStream, preferences: WorkerPreferences) -> ChoiceFactors {
+        let prefs = preferences.source
+        let audio = canonicalAudioLanguagePreference(preferences.audioLanguages)
+        let text = qualityText(stream)
+        let ranked = !prefs.useAddonOrder
+        let offset = ranked ? chipScoreOffset(text, preferences: ScorePreferences(prefs)) : 0
+        let marker = cacheMarker(stream, text)
+        return ChoiceFactors(
+            preferred: offset > 0, avoided: offset < 0,
+            audioMatch: audio.contains { advertisesAudio(stream, language: $0) },
+            audioPenalty: ranked && languageScore(stream, text: text, preferredAudioLanguages: Set(audio)) < 0,
+            preferredType: ranked && prefs.typeOrder.first == sourceType(stream, text),
+            cacheClaim: stream.vortxProvider == nil && marker == true,
+            linkBoost: ranked && marker == nil && stream.url != nil && stream.infoHash == nil,
+            av1Penalty: ranked && boundedMatch(text, "av1"))
+    }
+
     /// Only for an explicit press on the displayed, already filtered winner. A pending
     /// provider must not turn a preference fallback into a one-press recommendation.
     static func canWatchWhileLoading(_ stream: CoreStream, preferences: WorkerPreferences,
@@ -1821,6 +2023,22 @@ enum StreamRanking {
             return value == nil || value == 2160 ? 2160 : nil
         }
         return value
+    }
+
+    /// The normal published rows are already scored unless automatic playback follows
+    /// add-on order. Retain only that publication's frozen ranking inputs for manual Best.
+    static func manualBestScore(preferences: WorkerPreferences, pin: ResolvedPin?,
+                                debridCachedHashes: Set<String>) -> (@Sendable (CoreStreamSourceGroup, CoreStream) -> Int)? {
+        guard preferences.source.useAddonOrder else { return nil }
+        let audio = canonicalAudioLanguagePreference(preferences.audioLanguages)
+        let scoring = ScorePreferences(preferences.source)
+        let releases = preferences.releases
+        return { group, stream in
+            score(stream, debridCachedHashes: debridCachedHashes,
+                  preferredAudioLanguages: audio, preferences: scoring)
+                + releaseSink(stream, in: releases)
+                + pinBonus(stream, addon: group.addon, groupID: group.id, pin: pin)
+        }
     }
 
     /// Exact SourceList presentation policy: ordinary (non-preserveChosenRelease)
@@ -2210,6 +2428,16 @@ enum StreamRanking {
     /// previously cached torrent cannot become an apparent swarm on reopen.
     static func displayedRowFacts(_ s: CoreStream, debridCached: Bool?) -> SourceRowFacts? {
         guard let parse = rowParseCache.existingValue(for: ScoreStreamKey(s)) else { return nil }
+        return displayFacts(s, parse: parse, debridCached: debridCached)
+    }
+
+    /// The custom player can open directly on an unseen source. Project only advertised
+    /// facts, just as for a warm menu, without populating the detail list's row memo.
+    static func customBadgeFacts(_ s: CoreStream) -> SourceRowFacts {
+        displayFacts(s, parse: parseRow(s), debridCached: nil)
+    }
+
+    private static func displayFacts(_ s: CoreStream, parse: RowParse, debridCached: Bool?) -> SourceRowFacts {
         var result = projectRow(s, parse: parse, debridCached: debridCached == true)
             .admitted(showSwarm: debridCached != nil)
         // Direct URLs retain their existing instant-play ranking. A new

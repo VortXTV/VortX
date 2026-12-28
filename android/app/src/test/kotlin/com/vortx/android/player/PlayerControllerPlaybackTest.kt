@@ -146,12 +146,12 @@ class PlayerControllerPlaybackTest {
         assertTrue("ControllerAction.TRACKS -> PlayerKeyboardShortcut.SUBTITLE_MENU" in source("player/PlayerKeyboardShortcut"))
         val tracks = chrome.substringAfter("ControlSheet.SUBTITLE -> ControlSelectionSheet(")
             .substringBefore("ControlSheet.SECOND_SUBTITLE ->")
-        assertTrue("openSheet = ControlSheet.AUDIO" in tracks)
+        assertTrue("opens = ControlSheet.AUDIO" in tracks)
         assertTrue(tracks.indexOf("R.string.pad_audio") in
             tracks.indexOf("onSelectSubtitle(null)") until tracks.indexOf("state.subtitleTracks.forEach"))
         assertTrue("KEYCODE_BUTTON_A" in screen && "KEYCODE_BUTTON_B" in screen)
         assertTrue("return super.dispatchGenericMotionEvent(event)" in source("MainActivity"))
-        assertTrue("onDismiss = { openSheet = ControlSheet.PLAYER_SETTINGS }" in
+        assertTrue("onDismiss = stepBack" in
             chrome.substringAfter("ControlSheet.GAMEPAD_SHORTCUTS ->").substringBefore("ControlSheet.KEYBOARD_SHORTCUTS ->"))
         assertTrue("ControllerShoulder.resolve(" in source("player/PlayerGamepadInput"))
         assertTrue("ControllerAction.SOURCES ->" in screen && "controlSheet.value = ControlSheet.SOURCES" in screen)

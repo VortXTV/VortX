@@ -10,6 +10,19 @@ struct MetaPreview: Identifiable, Decodable, Hashable, Sendable {
     let poster: String?
     let posterShape: String?
     let popularity: Double?
+    var adult: AdultFlag?
+
+    // Some catalogues use numbers or strings. An unexpected flag must not break the rest of the page.
+    struct AdultFlag: Decodable, Hashable, Sendable {
+        let isAdult: Bool
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if let flag = try? value.decode(Bool.self) { isAdult = flag }
+            else if let number = try? value.decode(Int.self) { isAdult = number != 0 }
+            else { isAdult = !["false", "0", "no"].contains((try? value.decode(String.self))?.lowercased() ?? "") }
+        }
+    }
 }
 
 /// Full meta (detail page). `videos` is present for series (episodes).
@@ -25,6 +38,7 @@ struct MetaItem: Identifiable, Decodable, Hashable {
     let imdbRating: String?
     let genres: [String]?
     let videos: [Video]?
+    var adult: MetaPreview.AdultFlag?
 }
 
 /// An episode (series), id is `imdbId:season:episode`.
@@ -91,6 +105,17 @@ struct AddonClient {
     /// Stream-providing addons (base + name) from the signed-in account, e.g. AIOStreams, Torrentio.
     var streamSources: [StreamSource] = []
 
+    typealias TitleSearchPermit = @Sendable (String, String) -> Bool
+    private(set) var titleSearch: TitleSearchPermit?
+
+    /// Capture once at the initiating gesture. Follow-up lookups must never inherit a
+    /// different viewer's settings, even when the first title or media type failed.
+    @MainActor static func forTitleSearch() -> Self {
+        var client = Self()
+        client.titleSearch = CoreBridge.shared.captureCinemetaSearch()
+        return client
+    }
+
     private static func get<T: Decodable>(_ urlString: String, as: T.Type,
                                            current: (@MainActor @Sendable () -> Bool)? = nil) async throws -> T {
         guard let url = URL(string: urlString) else { throw URLError(.badURL) }
@@ -136,6 +161,7 @@ struct AddonClient {
         let genresToQuery = Array(genres.prefix(3))
         guard !genresToQuery.isEmpty else { return [] }
         let keyword = franchiseKeyword(from: title)
+        let client = await Self.forTitleSearch()
         return await withTaskGroup(of: (isKeyword: Bool, items: [MetaPreview]).self) { group in
             for genre in genresToQuery {
                 group.addTask {
@@ -147,20 +173,25 @@ struct AddonClient {
             }
             if let kw = keyword {
                 group.addTask {
-                    let q = kw.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? kw
-                    let items = (try? await get("\(cinemeta)/catalog/\(type)/top/search=\(q).json",
-                                               as: MetasResponse.self))?.metas ?? []
+                    let items = (try? await client.search(type: type, query: kw)) ?? []
                     return (true, items)
                 }
             }
             var byId: [String: MetaPreview] = [:]
             var keywordIds = Set<String>()
             var genreHits: [String: Int] = [:]   // how many of the seed's genre lists each item appeared in = shared-genre count
+            var keywordItems: [MetaPreview] = []
             for await (isKeyword, items) in group {
+                if isKeyword { keywordItems = items; continue }
                 for item in items where item.id != excludingId {
                     byId[item.id] = item
-                    if isKeyword { keywordIds.insert(item.id) }
-                    else { genreHits[item.id, default: 0] += 1 }
+                    genreHits[item.id, default: 0] += 1
+                }
+            }
+            if let keyword, client.titleSearch?(type, keyword) == true {
+                for item in keywordItems where item.id != excludingId {
+                    byId[item.id] = item
+                    keywordIds.insert(item.id)
                 }
             }
             // Rank by how "like this" each result really is, not by raw popularity. A franchise (keyword)
@@ -187,7 +218,7 @@ struct AddonClient {
         return await TMDBClient.recommendations(imdbID: imdbID, type: type, current: current) { id in
             guard !Task.isCancelled, await current(),
                   let m = try? await client.meta(base: Self.cinemeta, type: type, id: id, current: current),
-                  m.id == id, m.type == type, !m.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  m.id == id, m.type == type, m.adult?.isAdult != true, !m.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return nil }
             return MetaPreview(id: id, type: type, name: m.name, poster: m.poster,
                                posterShape: nil, popularity: nil)
@@ -211,8 +242,14 @@ struct AddonClient {
     }
 
     func search(type: String, query: String) async throws -> [MetaPreview] {
-        let q = query.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? query
-        return try await Self.get("\(Self.cinemeta)/catalog/\(type)/top/search=\(q).json", as: MetasResponse.self).metas
+        guard let titleSearch, !Task.isCancelled, titleSearch(type, query),
+              ["movie", "series"].contains(type), !query.isEmpty,
+              let q = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              let url = URL(string: "\(Self.cinemeta)/catalog/\(type)/top/search=\(q).json") else { throw CancellationError() }
+        let response = try await AddonURLGuard.fetch(url, context: .xperienceCatalog,
+            followRedirects: false, permitted: { titleSearch(type, query) })
+        guard !Task.isCancelled, response.finalURL == url, titleSearch(type, query) else { throw CancellationError() }
+        return try JSONDecoder().decode(MetasResponse.self, from: response.data).metas.filter { titleSearch($0.type, query) }
     }
 
     func meta(type: String, id: String) async throws -> MetaItem {

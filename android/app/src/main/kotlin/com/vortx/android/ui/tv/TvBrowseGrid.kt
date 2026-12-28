@@ -17,6 +17,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.components.BrowseMotion
 import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.prefs.PosterStylePreferences
 
@@ -48,18 +49,20 @@ internal fun TvBrowseGrid(
     val deduped = remember(items) { items.distinctBy(::searchResultItemKey) }
     val posterStyle by PosterStylePreferences.state.collectAsStateWithLifecycle()
     val layout = TvPosterLayoutPolicy.layout(posterStyle)
-    LazyVerticalGrid(
-        state = gridState,
-        columns = GridCells.Adaptive(minSize = minCardWidth ?: layout.width),
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(TvDimens.edge),
-        horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
-        verticalArrangement = Arrangement.spacedBy(TvDimens.rowGap),
-    ) {
-        header?.invoke(this)
-        items(deduped, key = ::searchResultItemKey) { item -> card(item) }
-        if (footer != null) {
-            item(span = { GridItemSpan(maxLineSpan) }) { footer() }
+    BrowseMotion(gridState) {
+        LazyVerticalGrid(
+            state = gridState,
+            columns = GridCells.Adaptive(minSize = minCardWidth ?: layout.width),
+            modifier = modifier.fillMaxSize(),
+            contentPadding = PaddingValues(TvDimens.edge),
+            horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
+            verticalArrangement = Arrangement.spacedBy(TvDimens.rowGap),
+        ) {
+            header?.invoke(this)
+            items(deduped, key = ::searchResultItemKey) { item -> card(item) }
+            if (footer != null) {
+                item(span = { GridItemSpan(maxLineSpan) }) { footer() }
+            }
         }
     }
 }

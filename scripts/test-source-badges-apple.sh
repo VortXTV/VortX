@@ -60,27 +60,33 @@ def wired(paths):
             assert ".admitted(showSwarm: enabled)" in text and "StreamRanking.spokenSourceText(" in text
             assert "facts.swarmDescription" in text
 wired({
-    "SourcesTV/TVSourceRowBadgeLine.swift": ["if let palette", "SourceBadgeLines(row: SourceBadgeRow(", "languageCodes: facts.languageCodes"],
-    "SourcesiOS/iOSSourceRowBadges.swift": ["if let palette", "SourceBadgeLines(row: SourceBadgeRow(", "languageCodes: facts.languageCodes"],
     "SourcesTV/DetailView.swift": [".modifier(SourceBadgeOpacity(enabled: enabled))", ".modifier(SourceBadgeOpacity(enabled: enabled, detail: true))", "SourceBadgeScope(rows: shownRows.count, playback: presenter.request != nil)"],
     "SourcesiOS/iOSDetailView.swift": [".modifier(SourceBadgeOpacity(enabled: enabled))", ".modifier(SourceBadgeOpacity(enabled: enabled, detail: true))", "SourceBadgeScope(rows: plan.shown, playback: isSuspended)", r".environment(\.sourceBadgeHighlighted, active)"],
     "SourcesTV/SettingsView.swift": ["SourceBadgeSettings()"],
     "Sources/PlayerScreen.swift": ["let badgeStyle = PlayerSourceBadges.Style()", "StreamRanking.displayedRowFacts(stream, debridCached: nil)",
-        "sourceBadges: badges", "badges.line", "row.sourceBadges?.spoken ?? row.label",
+        "sourceBadges: badges", "PlayerSourceCard(", "isSourceChoice: true", "row.sourceBadges?.spoken ?? row.label",
         "pickSource(stream, origin: SourceOrigin(id: group.id, addon: group.addon))",
         "private func pickSource(_ stream: CoreStream, origin: SourceOrigin?) {\n        if let url = playableURL(for: stream) {\n            movieFiles.cancel()\n            switchStream(to: stream, url: url, userInitiated: true, explicitPick: true,",
         "addon: origin?.addon ?? addonName(for: stream), engineAddonBaseOverride: origin?.engineBase"],
     "SourcesTV/TVPlayerView.swift": ["let badgeStyle = PlayerSourceBadges.Style()", "StreamRanking.displayedRowFacts(stream, debridCached: nil)",
-        "sourceBadges: badges", "sourceBadges: sourceBadges", "badges.line", "row.sourceBadges?.spoken ?? row.label",
+        "sourceBadges: badges", "sourceBadges: sourceBadges", "PlayerSourceCard(", "isSourceChoice: true", "row.sourceBadges?.spoken ?? row.label",
         "resolveAndSwitchStream(row)"],
     "SourcesiOS/iOSSettingsView.swift": ["SourceBadgeSettings()"],
     "SourcesShared/SourceRowBadges.swift": ["SourceBadgeShape(drawing:", "Text(verbatim: badge.spoken)", "plate(short)", "highlighted: focused || highlighted"],
-    "SourcesShared/SourceBadgeSettings.swift": ["choice.shouldShow(rows: rows, kids: viewer.isKids",
+    "SourcesShared/SourceBadgeSettings.swift": ["if let badges, badges.showsDetails", "badges.line", "choice.shouldShow(rows: rows, kids: viewer.isKids",
         "picker: profiles.needsPicker", "playback || gate.playerActive", "pinChallenge != nil", "eligible(choice.wrappedValue) == offered",
         '.onExitCommand { answer("back") }', ".keyboardShortcut(.cancelAction)", "SourceBadgeBook.shared.swatches",
         "await Task.yield()", "visit == Self.currentVisit", "ContinueWatchingPreferences.selectionEpoch",
         "sample: preview?().map(SourceBadgeSample.init)", "SourceBadgePreview(sample: .partial",
-        'if selected.style == "tinted"', "ColorPicker(", "choice.tints.removeAll()"]
+        'if selected.style == "tinted"', "ColorPicker(", "choice.tints.removeAll()",
+        "SourceBadgePackEditor(", "SourceBadgePack.read(", "sample = ", "applying(style.layout)",
+        "StreamRanking.customBadgeFacts(stream)", "StreamRanking.releaseLabel(stream)", "sourceBadgeLayout,",
+        "profiles.editableBadgeVisit", "SourceBadgePack.replace("],
+    "SourcesShared/SourceBadgePackEditor.swift": ["SourceBadgePack.preview(", "SourceBadgeImport.load(", "SourceBadgePreview(",
+        "SourceBadgeLayout.Preset.allCases", "layout.toggle(", "layout.move(", "ShareLink(", "SourceBadgeEditor(",
+        "StreamRanking.customBadgeFacts(", "keyboardShortcut(.cancelAction)", ".onExitCommand"],
+    "SourcesTV/TVSourceRowBadgeLine.swift": ["if let palette", "SourceBadgeLines(row: SourceBadgeRow(", "languageCodes: facts.languageCodes", "layout: layout"],
+    "SourcesiOS/iOSSourceRowBadges.swift": ["if let palette", "SourceBadgeLines(row: SourceBadgeRow(", "languageCodes: facts.languageCodes", "layout: layout"]
 })
 # Keep the production serializer and all its filters. Only the secret key prefixes need stubs.
 prefix=backup.split("    // MARK: App I/O")[0]
@@ -105,6 +111,19 @@ xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -wa
   app/SourcesShared/NativeBadgeProjection.swift app/Tests/SourceBadgeProjectionTests.swift -o "$dir/badge-projection"
 "$dir/badge-projection"
 
+# Exercise only offline fixtures. The badge importer uses the public address guard.
+echo 'enum AddonPairingProtocol { static let maxManifestURLBytes = 8192 }' > "$dir/Pairing.swift"
+packs=(
+    app/SourcesShared/SourceBadgeRules.swift app/SourcesShared/SourceBadgeGlyphs.swift
+    app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/SourceBadgePack.swift
+    app/SourcesShared/SourceBadgeImport.swift app/SourcesShared/AddonURLGuard.swift "$dir/Pairing.swift"
+)
+for fixture in SourceBadgePackTests SourceBadgeImportTests; do
+    xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 \
+        "${packs[@]}" "$dir/Backup.swift" "app/Tests/$fixture.swift" -o "$dir/$fixture"
+    "$dir/$fixture"
+done
+
 # Use the actual production chrome, motion and playback gate. Only the ranker
 # and profile roster need stubs for this separate cross-SDK type check.
 cat > "$dir/UIStubs.swift" <<'SWIFT'
@@ -121,7 +140,15 @@ enum ContinueWatchingPreferences { static let selectionEpoch: UInt64 = 0 }
 SWIFT
 sed -n '/^struct SourceRowFacts: /,/^}/p' app/SourcesShared/StreamRanking.swift >> "$dir/UIStubs.swift"
 cat >> "$dir/UIStubs.swift" <<'SWIFT'
+struct CoreStream: Decodable {
+    struct Hints: Decodable { let filename: String? }
+    let name, description, mediaServerSelectionID: String?
+    let behaviorHints: Hints?
+}
 enum StreamRanking {
+    static func customBadgeFacts(_ stream: CoreStream) -> SourceRowFacts { fatalError() }
+    static func releaseLabel(_ stream: CoreStream) -> String? { "Unavailable" }
+    static func spokenSourceText(_ text: String) -> String { text }
     static func spokenFacts(_ facts: SourceRowFacts) -> String { facts.factsLine }
     static func spokenPill(_ pill: String) -> String { pill }
 }
@@ -138,7 +165,8 @@ enum StreamRanking {
     var active: Profile?
     var sourceBadgeViewer: SourceBadgeViewer?
     var needsPicker = false
-    func pickerPresentation() -> PickerPresentation { PickerPresentation(pinChallenge: nil) }
+    var pinChallenge: Profile?
+    func pickerPresentation() -> PickerPresentation { PickerPresentation(pinChallenge: pinChallenge) }
 }
 SWIFT
 check() {
@@ -149,7 +177,10 @@ check() {
       app/SourcesShared/FlowLayout.swift app/SourcesShared/FullscreenPlaybackGate.swift app/SourcesShared/ThemeManager.swift \
       app/SourcesShared/VisualEffects.swift app/SourcesShared/ReducedMotion.swift app/Sources/Player/PerformanceMode.swift \
       app/SourcesShared/Theme.swift app/SourcesShared/GlassStyle.swift app/SourcesShared/ChipButtonStyle.swift \
-      app/SourcesShared/SourceBadgeRules.swift app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeColours.swift \
+      "${packs[@]}" app/SourcesShared/SourceBadgeColours.swift app/SourcesShared/QRCodeImage.swift \
+      app/SourcesShared/SourceBadgePackEditor.swift \
+      app/SourcesShared/SourcePresentationPolicy.swift \
+      app/SourcesShared/AddonDisplayText.swift app/SourcesShared/AddonSourceDisplay.swift \
       app/SourcesShared/SourceRowBadges.swift app/SourcesShared/SourceBadgeSettings.swift
     echo "Apple source badge settings and chooser type-checked on $target"
 }

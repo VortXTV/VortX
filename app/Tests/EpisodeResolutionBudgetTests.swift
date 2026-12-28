@@ -11,6 +11,8 @@ import Foundation
         for (source, expected) in [(detailRoutes, 2), (tvRoutes, 1)] {
             precondition(source.components(separatedBy: "resolutionBudget.collectRanked(").count - 1 == expected)
             precondition(source.components(separatedBy: "refind: refind, isCurrent: admitted").count - 1 == expected)
+            precondition(source.components(separatedBy: "ifExhausted: {").count - 1 == expected)
+            precondition(source.components(separatedBy: "recoverDirectNext(v, choice: choice, rank: rank)").count - 1 == expected)
         }
         // A provider returned 129 raw rows and zero acceptable releases after a pause.
         // A second list must replace the first, and must not start another playback budget.
@@ -49,6 +51,42 @@ import Foundation
             let stale = await attempt(auto, retireAt: stage)
             precondition(stale == nil && deadlines.count == stage)
         }
+
+        // Automatic recovery can inspect only the final, still-owned listing. Re-listing never
+        // changes the budget, and a successful strict result suppresses recovery entirely.
+        var recoveredListings: [Int] = []
+        func recovery(_ budget: EpisodeResolutionBudget, enabled: Bool = true, now: TimeInterval = 120,
+                      strict: Int? = nil, retire: Bool = false) async -> Pick? {
+            var listing = 0
+            active = true
+            recoveredListings = []
+            return await budget.collectRanked(firstDeadline: 125, refindEnabled: { enabled },
+                isCurrent: { active }, now: { now }, ifExhausted: {
+                    recoveredListings.append(listing)
+                    return (listing, ["direct"])
+                }) { _, refind in
+                listing += 1
+                precondition(refind == (listing == 2))
+                if refind && retire { active = false }
+                return (listing, strict == listing ? ["strict"] : [])
+            }
+        }
+        let final = await recovery(auto)
+        precondition(final?.candidates == ["direct"] && recoveredListings == [2])
+        let single = await recovery(auto, enabled: false)
+        precondition(single?.candidates == ["direct"] && recoveredListings == [1])
+        for stage in 1...2 {
+            let preferred = await recovery(auto, strict: stage)
+            precondition(preferred?.candidates == ["strict"] && preferred?.groups == stage && recoveredListings.isEmpty)
+        }
+        for origin in [EpisodeResolutionBudget.Origin.manual, .retry, .languageRecovery] {
+            let other = await recovery(.init(episodeID: "episode2", origin: origin, now: 100))
+            precondition(other?.candidates.isEmpty == true && recoveredListings.isEmpty)
+        }
+        let retired = await recovery(auto, retire: true)
+        precondition(retired == nil && recoveredListings.isEmpty)
+        let tooLate = await recovery(auto, now: 155)
+        precondition(tooLate?.candidates.isEmpty == true && recoveredListings.isEmpty)
 
         // Exact observed ordering: contributors take their full20s, then the preferred local
         // NNTP leg can use35s without losing a race to the old30s surface timer.
@@ -121,6 +159,10 @@ import Foundation
                          .first!.contains("pending resolution retained"),
                      "Apple TV holds the pending identity before scheduling resolution")
         for surface in [ios, tv] {
+            precondition(surface.contains(".expectDirectNext(from:") && surface.contains(".admitsDirectNext(")
+                         && surface.contains("audio: selected?.lang ?? observedAudioLanguage")
+                         && surface.contains("exhausted: exhaustedURLs"),
+                         "both cold players bind the recovery to watched tracks, blocked media and issue-time admission")
             precondition(surface.contains("episodeResolutionDeadlineSeconds = EpisodeResolutionBudget.maximumDuration"))
             precondition(surface.contains("budget.deadline - ProcessInfo.processInfo.systemUptime"))
             precondition(surface.contains("origin=\\(budget.origin.rawValue)"))

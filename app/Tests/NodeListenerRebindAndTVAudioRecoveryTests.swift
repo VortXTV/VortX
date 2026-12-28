@@ -126,6 +126,18 @@ private enum NativeServerAndTVAudioRecoveryTests {
             choice: .embedded(lang: "en", title: "English"), tracks: subtitleTracks, pooledChoiceAvailable: false) == .selectEmbedded(17))
         check("later audio arrival restores exact manual audio", AppleTrackRecoveryPolicy.audioAction(
             choice: manualAudio, tracks: audioTracks, automaticID: nil) == .reapply(8))
+        let regional = [MPVTrack(id: 21, type: "sub", title: "Dialogue", lang: "pt-PT", selected: false),
+                        MPVTrack(id: 37, type: "sub", title: "Dialogue", lang: "por_BR", selected: false)]
+        check("embedded recovery rematches aliases with the same region and a fresh ID",
+              AppleTrackRecoveryPolicy.subtitleAction(choice: .embedded(lang: "pob", title: "Dialogue"),
+                  tracks: regional, pooledChoiceAvailable: false) == .selectEmbedded(37))
+        check("an incompatible regional subtitle is not an exact recovery match",
+              AppleTrackRecoveryPolicy.subtitleAction(choice: .embedded(lang: "pob", title: "Dialogue"),
+                  tracks: [regional[0]], pooledChoiceAvailable: false) == .retain)
+        let mixes = regional.map { MPVTrack(id: $0.id, type: "audio", title: "Main", lang: $0.lang, selected: false) }
+        check("manual recovery distinguishes a Brazilian alias from a Portugal dub",
+              AppleTrackRecoveryPolicy.audioAction(choice: .init(language: "pob", title: "Main"),
+                  tracks: mixes, automaticID: nil) == .reapply(37))
         check("manual subtitle Off is actionable before track discovery", AppleTrackRecoveryPolicy.subtitleAction(
             choice: .off, tracks: [], pooledChoiceAvailable: false) == .applyImmediately)
         check("manual external subtitle is actionable before track discovery", AppleTrackRecoveryPolicy.subtitleAction(
@@ -137,6 +149,19 @@ private enum NativeServerAndTVAudioRecoveryTests {
 
         let special = PlayerRecoveryAudioChoice(language: "en", title: "Director commentary")
         let commentary = MPVTrack(id: 99, type: "audio", title: "Director Commentary", lang: "en", selected: false)
+        let picked = AppleTrackRecoveryPolicy.EpisodeMix(series: "show", track: commentary)
+        let newRow = MPVTrack(id: 34, type: "audio", title: commentary.title, lang: "eng", selected: false)
+        let mix = picked?.matchingChoice(series: "show", desired: "en", tracks: audioTracks + [newRow])
+        check("manual next-episode mix restores the physical row on its own load",
+              mix == .init(language: "en", title: commentary.title)
+                && AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: audioTracks + [newRow],
+                    pending: mix) == .init(id: newRow.id, restoredID: newRow.id))
+        check("a missing manual mix does not reject a playable next episode or override a new language",
+              picked?.matchingChoice(series: "show", desired: "en", tracks: audioTracks) == nil &&
+              picked?.matchingChoice(series: "show", desired: "ja", tracks: [newRow]) == nil)
+        check("a manual mix is confined to its originating series",
+              picked?.matchingChoice(series: "other", desired: "en", tracks: [newRow]) == nil &&
+              AppleTrackRecoveryPolicy.EpisodeMix(series: nil, track: commentary) == nil)
         let main = MPVTrack(id: 45, type: "audio", title: "Main mix", lang: "en", selected: true)
         let dub = MPVTrack(id: 46, type: "audio", title: "Dub", lang: "ja", selected: false)
         let english = PlayerRecoveryAudioChoice(language: "eng", title: "Original")
@@ -175,6 +200,8 @@ private enum NativeServerAndTVAudioRecoveryTests {
         let inventory = [selectedDub, british, commentary]
         let restored = AppleTrackRecoveryPolicy.audioAction(choice: special, tracks: inventory, automaticID: british.id)
         let ticket = AppleTrackRecoveryPolicy.IssuedAudio(owner: 9, track: commentary)
+        check("a manual choice protects its load even while its row temporarily disappears",
+              ticket?.belongs(to: 9) == true && ticket?.belongs(to: 10) == false)
         check("a track-list issue survives first-frame admission while AVKit is unsettled",
               restored == .reapply(commentary.id)
                 && AppleTrackRecoveryPolicy.admissionAudio(

@@ -84,3 +84,19 @@ internal fun JSONObject.optStringOrNull(key: String): String? {
     if (!has(key) || isNull(key)) return null
     return optString(key).ifBlank { null }
 }
+
+private val backdropPath = Regex("/[a-zA-Z0-9_-]+[.](?:jpg|jpeg|png|webp|avif)", RegexOption.IGNORE_CASE)
+
+/** Reuse the wide art already returned with each collection or recommendation. */
+internal fun JSONObject.tmdbCardBackdrop(): String? =
+    optStringOrNull("backdrop_path")?.takeIf(backdropPath::matches)?.let { "${CatalogTmdbEdge.IMAGE_BASE}/w780$it" }
+
+/** Catalogue images must never resolve to a local file or an Android content provider. */
+internal fun String?.catalogueArtworkUrl(): String? {
+    val value = this?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    val url = runCatching { java.net.URI(value) }.getOrNull() ?: return null
+    return value.takeIf {
+        (url.scheme.equals("https", true) || url.scheme.equals("http", true)) &&
+            !url.host.isNullOrBlank() && url.rawUserInfo == null
+    }
+}

@@ -31,6 +31,43 @@ import org.junit.Test
 class SourceListTargetSettlementTest {
 
     @Test
+    fun changingOnlyTemporaryAudioReprojectsTheSameSourceRequest() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val torbox = TorBoxSearchSource(scope = scope, fetchStreams = { _, _, _, _ ->
+            TorBoxSearch.Result(emptyList(), rateLimited = false, transportError = false)
+        })
+        val singularity = SourceIndexServeSource(scope = scope, fetchStreams = { _, _ -> emptyList() }, testMarker = Unit)
+        val model = SourceListModel(scope, coalesceMs = 0L)
+        val prefs = SourceListModel.Context().prefs.copy(useAddonOrder = true, audioLanguages = listOf("ja"))
+        val context = SourceListModel.Context(streamId = "tt1234567:1:3", requestGeneration = 9L, prefs = prefs)
+        val english = direct("en", "Raw").copy(title = "Title.720p.English.WEB")
+        val japanese = direct("ja", "Raw").copy(title = "Title.1080p.Japanese.WEB")
+        try {
+            model.setContext(context)
+            model.setRawGroups(listOf(StreamGroup("Raw", listOf(english, japanese))))
+            model.bind(torbox, singularity)
+            suspend fun awaitFirst(row: StreamSource) {
+                withTimeout(3_000) {
+                    model.state.first { state ->
+                        state.requestGeneration == 9L &&
+                            com.vortx.android.sources.SourceSortPolicy.addonGroups(state.groups)
+                                .firstOrNull()?.streams?.firstOrNull() === row
+                    }
+                }
+            }
+            awaitFirst(english)
+            model.setContext(context.copy(sourceAudioHint = "ja"))
+            awaitFirst(japanese)
+            model.setContext(context)
+            awaitFirst(english)
+        } finally {
+            model.close()
+            torbox.close()
+            singularity.close()
+        }
+    }
+
+    @Test
     fun contributorSnapshotRetriesOldRowsPairedWithNewEpoch() {
         val epoch = AtomicInteger(0)
         val streams = AtomicReference(listOf("old"))

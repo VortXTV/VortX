@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="movie_plays_title">Movie play counts</string>
+    <string name="movie_plays_help" formatted="false">Count movies you finish in this profile on this device from now on. Watch at least 90% in one session to count a play. Badges appear after two plays. Turning this off clears the counts.</string>
+    <string name="movie_plays_hidden">Badges stay hidden while Watched on Home is set to Hide.</string>
+    <string name="movie_plays_off">Off</string>
+    <string name="movie_plays_on">Count on this device</string>
+    <string name="movie_plays_badge">%1$d×</string>
+    <plurals name="movie_plays_local">
+        <item quantity="one">Watched %1$d time on this device</item>
+        <item quantity="other">Watched %1$d times on this device</item>
+    </plurals>
+</resources>

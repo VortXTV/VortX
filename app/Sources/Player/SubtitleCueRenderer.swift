@@ -1,4 +1,6 @@
 #if os(iOS) || os(tvOS) || os(macOS)
+import Combine
+import CoreText
 import Foundation
 import QuartzCore
 #if canImport(UIKit)
@@ -251,7 +253,7 @@ final class SubtitleCueRenderer {
                   start.isFinite, end.isFinite, start >= 0, end > start,
                   start <= maximumTimelineSeconds, end <= maximumTimelineSeconds,
                   end - start <= maximumCueDuration else { continue }
-            let cleaned = cleanASSText(fields[textIdx])
+            let cleaned = cleanText(fields[textIdx])
             guard !cleaned.isEmpty, cleaned.unicodeScalars.count <= maximumCueTextScalars else { continue }
             cues.append(SubtitleCue(start: start, end: end, text: cleaned, followsControls: false))
         }
@@ -281,17 +283,6 @@ final class SubtitleCueRenderer {
             active.append(cue)
         }
         return accepted
-    }
-
-    /// Flatten one ASS Dialogue Text field to plain display text: convert `\N` / `\n` hard breaks to newlines
-    /// and `\h` to a space, then reuse `cleanText` to strip `{\...}` override blocks, any inline tags, and HTML
-    /// entities. (`parseTimestamp` already accepts the `H:MM:SS.cc` ASS time form.)
-    nonisolated private static func cleanASSText(_ input: String) -> String {
-        var out = input
-        out = out.replacingOccurrences(of: "\\N", with: "\n")
-        out = out.replacingOccurrences(of: "\\n", with: "\n")
-        out = out.replacingOccurrences(of: "\\h", with: " ")
-        return cleanText(out)
     }
 
     // MARK: - Leaked ASS metadata repair (issue #76)
@@ -414,9 +405,7 @@ final class SubtitleCueRenderer {
     /// ASS override blocks (`{\an8}`), and HTML entities. libmpv/libass would style these; our overlay renders
     /// plain text, so we remove the tags rather than half-render them. Leaves the line breaks intact.
     nonisolated private static func cleanText(_ input: String) -> String {
-        var out = input
-        // Remove ASS/SSA override blocks: {\an8}, {\i1}, etc.
-        out = out.replacingOccurrences(of: "\\{[^}]*\\}", with: "", options: .regularExpression)
+        var out = PlainCaptionText.display(input)
         // Remove any angle-bracket tag: <i>, </i>, <b>, <font color="...">, <c.yellow>, <00:00:01.000>, etc.
         out = out.replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
         // Decode the handful of entities that show up in subtitle text.
@@ -632,6 +621,8 @@ final class SubtitleOverlayView: UIView {
     private var labelBottom: NSLayoutConstraint!
     private var labelTop: NSLayoutConstraint!
     private var captionLook = SubtitleStyle.Look()
+    private var localFace: CTFont?
+    private var fontAuthority: AnyCancellable?
     private var styledSize = CGSize.zero
     /// The letterbox bar height (points) between the picture's bottom edge and the host view's bottom, for the
     /// current gravity. Zero when the video fills the height (fill/zoom/stretch, or an exact aspect match).
@@ -641,6 +632,7 @@ final class SubtitleOverlayView: UIView {
     /// Last text pushed into the label, so `setText` can skip the reassign (and its layout invalidation) on the
     /// ~99% of ~4 Hz ticks where the active cue is unchanged.
     private var lastText: String?
+    private var sceneFilter: ((NSAttributedString) -> NSAttributedString)?
     /// Retain the exact active-set object, not just its boundary number (numbers repeat per file).
     private var preparedPresentation: SubtitleReferencePresentation.Presentation?
     /// Distinguishes a prepared clear from ordinary text, so either path can always replace the other.
@@ -704,12 +696,13 @@ final class SubtitleOverlayView: UIView {
         let value = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard wasPrepared || value != lastText else { return }
         lastText = value
+        let visible = sceneFilter?(NSAttributedString(string: value)).string ?? value
         label.attributedText = nil
-        label.font = fittedFont(for: value)
+        label.font = fittedFont(for: visible)
         if wasPrepared { label.textColor = preparedDefaultColor }
-        label.text = value
+        label.text = visible
         applyStrongEdge()
-        label.isHidden = value.isEmpty
+        label.isHidden = visible.isEmpty
     }
 
     /// Render the complete prepared active set. Identical ticks perform no string/font/layout work.
@@ -737,6 +730,7 @@ final class SubtitleOverlayView: UIView {
     /// Apply the current `SubtitleStyle` (size / colour / background). Re-called live when the user changes it.
     func applyStyle() {
         captionLook = SubtitleStyle.activeLook
+        refreshLocalFace()
         refreshAppearance()
     }
 
@@ -750,15 +744,15 @@ final class SubtitleOverlayView: UIView {
         let scaled = updatePlacement(fontScale: fontScale)
         let classic = captionLook.font == "classic"
         let weight: UIFont.Weight = captionLook.adjustments.bold ? (classic ? .heavy : .bold) : (classic ? .bold : .semibold)
-        let font = UIFont.systemFont(ofSize: scaled, weight: weight)
+        let font = localFace.map { CTFontCreateCopyWithAttributes($0, scaled, nil, nil) as UIFont }
+            ?? UIFont.systemFont(ofSize: scaled, weight: weight)
         let color = (uiColor(fromHex: captionLook.rgb) ?? .white).withAlphaComponent(captionLook.textAlpha)
         preparedDefaultFont = font
         preparedDefaultColor = color
         label.textColor = color
         label.font = font
-        label.backgroundColor = UIColor.black.withAlphaComponent(captionLook.boxAlpha)
-        setShadow(on: captionLook.boxAlpha == 0 && captionLook.edgeWidth > 0,
-                  heavy: classic || captionLook.adjustments.edge == .strong)
+        label.backgroundColor = (uiColor(fromHex: captionLook.boxRGB) ?? .black).withAlphaComponent(captionLook.boxAlpha)
+        setShadow(on: captionLook.drawsShadow, heavy: captionLook.deepShadow)
         if usesPreparedPresentation {
             redrawPreparedPresentation()
         } else if let text = lastText {
@@ -801,6 +795,8 @@ final class SubtitleOverlayView: NSView {
     private var labelBottom: NSLayoutConstraint!
     private var labelTop: NSLayoutConstraint!
     private var captionLook = SubtitleStyle.Look()
+    private var localFace: CTFont?
+    private var fontAuthority: AnyCancellable?
     private var styledSize = CGSize.zero
     private var letterboxBottom: CGFloat = 0
     private var controlsHeight: CGFloat = 0
@@ -808,6 +804,7 @@ final class SubtitleOverlayView: NSView {
     /// Last text pushed into the label; lets `setText` skip the reassign (and its layout invalidation) on the
     /// ~99% of ~4 Hz ticks where the active cue is unchanged. See the UIKit twin.
     private var lastText: String?
+    private var sceneFilter: ((NSAttributedString) -> NSAttributedString)?
     /// Retain the exact active-set object, not just its boundary number (numbers repeat per file).
     private var preparedPresentation: SubtitleReferencePresentation.Presentation?
     /// Distinguishes a prepared clear from ordinary text, so either path can always replace the other.
@@ -862,11 +859,12 @@ final class SubtitleOverlayView: NSView {
         let value = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard wasPrepared || value != lastText else { return }
         lastText = value
-        label.stringValue = value
-        label.font = fittedFont(for: value)
+        let visible = sceneFilter?(NSAttributedString(string: value)).string ?? value
+        label.stringValue = visible
+        label.font = fittedFont(for: visible)
         if wasPrepared { label.textColor = preparedDefaultColor }
         applyStrongEdge()
-        label.isHidden = value.isEmpty
+        label.isHidden = visible.isEmpty
     }
 
     /// AppKit uses the same complete active-set projection as UIKit, without a parser round trip.
@@ -892,6 +890,7 @@ final class SubtitleOverlayView: NSView {
 
     func applyStyle() {
         captionLook = SubtitleStyle.activeLook
+        refreshLocalFace()
         refreshAppearance()
     }
 
@@ -905,16 +904,16 @@ final class SubtitleOverlayView: NSView {
         let scaled = updatePlacement(fontScale: 0.42)
         let classic = captionLook.font == "classic"
         let weight: NSFont.Weight = captionLook.adjustments.bold ? (classic ? .heavy : .bold) : (classic ? .bold : .semibold)
-        let font = NSFont.systemFont(ofSize: scaled, weight: weight)
+        let font = localFace.map { CTFontCreateCopyWithAttributes($0, scaled, nil, nil) as NSFont }
+            ?? NSFont.systemFont(ofSize: scaled, weight: weight)
         let color = (nsColor(fromHex: captionLook.rgb) ?? .white).withAlphaComponent(captionLook.textAlpha)
         preparedDefaultFont = font
         preparedDefaultColor = color
         label.textColor = color
         label.font = font
         label.drawsBackground = captionLook.boxAlpha > 0
-        label.backgroundColor = NSColor.black.withAlphaComponent(captionLook.boxAlpha)
-        setShadow(on: captionLook.boxAlpha == 0 && captionLook.edgeWidth > 0,
-                  heavy: classic || captionLook.adjustments.edge == .strong)
+        label.backgroundColor = (nsColor(fromHex: captionLook.boxRGB) ?? .black).withAlphaComponent(captionLook.boxAlpha)
+        setShadow(on: captionLook.drawsShadow, heavy: captionLook.deepShadow)
         if usesPreparedPresentation {
             redrawPreparedPresentation()
         } else if let text = lastText {
@@ -947,6 +946,16 @@ final class SubtitleOverlayView: NSView {
 #endif
 
 extension SubtitleOverlayView {
+    /// Use the actual displayed glyphs, including any prepared overlapping lines.
+    var readingCaptionText: String? {
+        guard !label.isHidden else { return nil }
+        #if canImport(UIKit)
+        return label.attributedText?.string ?? label.text
+        #else
+        return label.stringValue
+        #endif
+    }
+
     func setCue(_ cue: SubtitleCue?) {
         setText(cue?.text, followsControls: cue?.followsControls == true)
     }
@@ -967,14 +976,42 @@ extension SubtitleOverlayView {
     }
 }
 
+extension SubtitleOverlayView {
+    /// Reproject the active cue immediately, including paused and prepared captions. The
+    /// original remains the renderer’s cache key, so a later change can restore it exactly.
+    func setSceneFilter(_ filter: ((NSAttributedString) -> NSAttributedString)?) {
+        sceneFilter = filter
+        if usesPreparedPresentation {
+            redrawPreparedPresentation()
+        } else if let original = lastText {
+            lastText = nil
+            setText(original, followsControls: followsControls)
+        }
+    }
+}
+
 private extension SubtitleOverlayView {
+    func refreshLocalFace() {
+        #if !os(tvOS)
+        fontAuthority = nil
+        localFace = nil
+        guard captionLook.adjustments.fontID != nil, let menu = SubtitleAppearanceActions(),
+              let grant = menu.grant, let face = menu.localFont() else { return }
+        localFace = face
+        fontAuthority = RecommendationFeedback.shared.$revision.dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                if RecommendationFeedback.shared.viewer != grant { self?.applyStyle() }
+            }
+        #endif
+    }
+
     func updatePlacement(fontScale: CGFloat) -> CGFloat {
         #if canImport(UIKit)
         let normal = bottomInset
         #else
         let normal = Self.baseInset
         #endif
-        let position = captionLook.adjustments.position
+        let position = captionLook.adjustments.position(in: bounds.size)
         let saved = position.inset(height: bounds.height, letterbox: letterboxBottom, normal: normal)
         let top = position == .top
         let clearance = min(bounds.height * 0.48, controlsHeight + 12)
@@ -1004,8 +1041,9 @@ private extension SubtitleOverlayView {
 
     func fittedPresentation(_ presentation: SubtitleReferencePresentation.Presentation) -> NSAttributedString {
         fitCue { font in
-            SubtitlePreparedOverlayText.make(
+            let cues = SubtitlePreparedOverlayText.make(
                 presentation, defaultFont: font, defaultColor: preparedDefaultColor)
+            return sceneFilter?(cues) ?? cues
         } measure: { value, size in
             value.boundingRect(with: size, options: [.usesLineFragmentOrigin, .usesFontLeading],
                                context: nil).height
@@ -1025,7 +1063,7 @@ private extension SubtitleOverlayView {
             #if canImport(UIKit)
             return base.withSize(size)
             #else
-            return NSFontManager.shared.convert(base, toSize: size)
+            return CTFontCreateCopyWithAttributes(base as CTFont, size, nil, nil) as NSFont
             #endif
         }
         var lower: CGFloat = 12
@@ -1045,14 +1083,16 @@ private extension SubtitleOverlayView {
     }
 
     func applyStrongEdge() {
-        guard captionLook.boxAlpha == 0, captionLook.adjustments.edge == .strong else { return }
+        guard captionLook.boxAlpha == 0, captionLook.edgeWidth > 0,
+              captionLook.adjustments.edge == .strong || captionLook.adjustments.shadow != nil else { return }
         #if canImport(UIKit)
         guard let source = label.attributedText else { return }
         #else
         let source = label.attributedStringValue
         #endif
         let decorated = NSMutableAttributedString(attributedString: source)
-        decorated.addAttributes([.strokeColor: SubtitleOverlayColor.black, .strokeWidth: -4.0],
+        decorated.addAttributes([.strokeColor: SubtitleOverlayColor.black,
+                                 .strokeWidth: captionLook.adjustments.edge == .strong ? -4.0 : -2.0],
                                 range: NSRange(location: 0, length: decorated.length))
         #if canImport(UIKit)
         label.attributedText = decorated

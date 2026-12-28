@@ -296,8 +296,7 @@ final class SourcePreferences: ObservableObject {
     @Published var excludeAV1: Bool {
         didSet { publishReadingSnapshot(); UserDefaults.standard.set(excludeAV1, forKey: Self.excludeAV1Key) }
     }
-    /// The remembered Sources-list sort ("best" / "size" / "seeders"), so the list opens the way the user
-    /// last left it. "best" (the engine ranking) by default.
+    /// Legacy stored value kept for compatibility. Each title opens in Add-on order.
     @Published var defaultSourceSort: String {
         didSet { UserDefaults.standard.set(defaultSourceSort, forKey: Self.defaultSortKey) }
     }

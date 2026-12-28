@@ -1,0 +1,72 @@
+package com.vortx.android.trailer
+
+import com.vortx.android.home.HomeRail
+import com.vortx.android.home.isHomeWatchRail
+import com.vortx.android.model.Catalog
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
+import com.vortx.android.model.MetaItem
+import com.vortx.android.model.Playable
+import com.vortx.android.sources.CanonicalContentIdentity
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
+private val publicTitle = Regex("""(?:tmdb|tvdb|kitsu|anilist|mal|anidb):(?:(movie|series|tv|show):)?[1-9][0-9]{0,9}""")
+
+/** Read-only shelves allow playback without granting any library edits to a preview or remote list. */
+internal fun Catalog.offersReadOnlyTrailers() = readOnly && (isHomeWatchRail(id) ||
+    when (HomeRail.forCatalog(this)) {
+        HomeRail.FOR_YOU, HomeRail.SMART_COLLECTIONS -> true
+        else -> false
+    })
+
+/** Safe to evaluate while drawing the card. Only a menu selection may resolve metadata or media. */
+internal fun MetaItem.supportsCardTrailer(): Boolean {
+    if (type != MediaType.MOVIE && type != MediaType.SERIES || serverTitleOnly || inferredEditorialType ||
+        continueWatchingUnavailableMessage != null || continueWatchingAdmission?.peerTarget != null ||
+        continueWatchingPermit != null && continueWatchingAdmission == null) return false
+    if (CanonicalContentIdentity.imdb(id) != null) return id.any { it in '1'..'9' }
+    val kind = publicTitle.matchEntire(id)?.groupValues?.get(1) ?: return false
+    return kind.isEmpty() || kind == type.id || (type == MediaType.SERIES && kind in listOf("tv", "show"))
+}
+
+/** TMDB movie and series numbers overlap. A failed mapping can only fall back to the original typed id. */
+internal suspend fun MetaItem.cardTrailerTarget(
+    current: () -> Boolean,
+    lookup: suspend (String, MediaType) -> String?,
+): MetaItem? {
+    if (!current() || !supportsCardTrailer()) return null
+    if (trailerYouTubeId != null || !id.startsWith("tmdb:")) return this
+    val imdb = lookup("tmdb:${id.substringAfterLast(':')}", type)
+    currentCoroutineContext().ensureActive()
+    if (!current()) return null
+    if (imdb == null) return this
+    return copy(id = imdb).takeIf { CanonicalContentIdentity.imdb(it.id) != null && it.supportsCardTrailer() }
+}
+
+/** Keep the original card and viewer across both suspensions. Never resolve a feature source. */
+internal suspend fun resolveCardTrailer(
+    item: MetaItem,
+    languages: List<String>,
+    current: () -> Boolean,
+    metadata: suspend (MetaItem) -> MetaDetail?,
+    youtube: suspend (String) -> Playable?,
+): Playable? {
+    suspend fun admitted(): Boolean {
+        currentCoroutineContext().ensureActive()
+        return current() && item.continueWatchingAdmission?.isCurrent() != false
+    }
+    if (!item.supportsCardTrailer() || !admitted()) return null
+    val detail = if (item.trailerYouTubeId != null) null else {
+        val loaded = metadata(item) ?: return null
+        if (!admitted() || loaded.type != item.type || loaded.id != item.id) return null
+        loaded
+    }
+    val key = item.trailerYouTubeId ?: detail?.trailerYouTubeId
+    val result = when {
+        key == null -> detail?.manualDirectTrailer(languages)
+        trailerKey.matches(key) -> youtube(key)
+        else -> null
+    } ?: return null
+    return result.takeIf { admitted() && it.isTrailer && it.mediaRef == null && it.playbackContext == null }
+}

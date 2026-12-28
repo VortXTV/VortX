@@ -70,6 +70,8 @@ final class BatchDownloadCoordinator: ObservableObject {
         let pin: ResolvedPin?
         let sticky: (addon: String?, bingeGroup: String?)?
         let desiredAudioLanguage: String?
+        let minimum: Int
+        let keepInstant: Bool
         let providers: DebridProviderSnapshot
         let downloadOwner: NativeDownloadOwner
         let permitsMirror: Bool
@@ -130,6 +132,10 @@ final class BatchDownloadCoordinator: ObservableObject {
     private var pending: [Job] = []
     private var worker: Task<Void, Never>?
     private var currentVideoId: String?
+
+    func containsPending(videoID: String) -> Bool {
+        currentVideoId == videoID || pending.contains { $0.video.id == videoID }
+    }
     private var currentLabel: String?
     private var tally: BatchSummary?
     /// Per-series "N of M" counters behind `statusText`.
@@ -190,10 +196,12 @@ final class BatchDownloadCoordinator: ObservableObject {
         }
         tally?.seriesIds.insert(seriesId)
 
-        let pendingIds = Set(pending.map { $0.video.id })
+        var pendingIds = Set(pending.map { $0.video.id })
         var jobs: [Job] = []
         let choice = SeriesSourceSticky.snapshot(for: seriesId)
         let sticky = choice.source
+        let minimum = DownloadSourcePolicy.floor(preference: DownloadTripSettings.shared.quality.rawValue,
+                                                  label: choice.resolution, decoded: choice.measuredResolution)
         let downloadOwner = NativeDownloadOwner()
         let permitsMirror = BadSourceAutoRetrySetting.isEnabled()
         for video in episodes {
@@ -201,10 +209,11 @@ final class BatchDownloadCoordinator: ObservableObject {
                 tally?.alreadyDownloaded += 1
                 continue
             }
-            guard !pendingIds.contains(video.id), video.id != currentVideoId else { continue }
+            guard pendingIds.insert(video.id).inserted, video.id != currentVideoId else { continue }
             jobs.append(Job(seriesId: seriesId, seriesName: seriesName, identityRoles: identityRoles,
                             fallbackPoster: fallbackPoster, video: video, continuity: continuity,
                             pin: pin, sticky: sticky, desiredAudioLanguage: choice.audioLanguage,
+                            minimum: minimum, keepInstant: choice.keepsInstantSource,
                             providers: providers, downloadOwner: downloadOwner, permitsMirror: permitsMirror))
         }
 
@@ -251,6 +260,8 @@ final class BatchDownloadCoordinator: ObservableObject {
                 tally?.alreadyDownloaded += 1
                 continue
             }
+            guard job.downloadOwner.isCurrent, job.downloadOwner.ownsDevice,
+                  DownloadStore.shared.permitsLibrary else { finish(cancelled: true); return }
             refreshContributorsIfNeeded(for: job)
             switch await resolveAndQueue(job) {
             case .queued: tally?.queued += 1
@@ -331,7 +342,7 @@ final class BatchDownloadCoordinator: ObservableObject {
         }
         var groups: [CoreStreamSourceGroup] = []
         while true {
-            if Task.isCancelled { return .cancelled }
+            if Task.isCancelled || !job.downloadOwner.isCurrent || !job.downloadOwner.ownsDevice { return .cancelled }
             let selected = core.metaDetails?.selected
             let ownsPublishedSlot = core.currentMetaLoadTarget == expected
                 && selected?.metaPath.id == expected.metaID && selected?.streamPath?.id == expected.streamID
@@ -365,10 +376,9 @@ final class BatchDownloadCoordinator: ObservableObject {
             if elapsed >= StreamRanking.completeSetDeadline || now - slotPolicy.startedAt >= slotPolicy.maximumDuration { break }
             try? await Task.sleep(for: .milliseconds(250))
         }
-        let candidates = StreamRanking.rankedCandidates(groups, continuity: job.continuity, pin: job.pin,
-                                            sticky: job.sticky, stickyAuthoritative: false, preserveChosenRelease: true,
-                                            desiredAudioLanguage: job.desiredAudioLanguage,
-                                            debridCachedHashes: job.providers.hashes)
+        let candidates = DownloadSourcePolicy.ranked(groups, continuity: job.continuity, pin: job.pin,
+            sticky: job.sticky, language: job.desiredAudioLanguage, minimum: job.minimum,
+            instant: job.keepInstant, cached: job.providers.hashes)
         if Task.isCancelled { return .cancelled }   // don't start a debrid resolve for a stopped batch
         // PRESENCE, not truthiness: episode ZERO is a valid coordinate (specials), and both coordinates are
         // already optionals here, so absence is expressed by the flatMap rather than by a sentinel value.
@@ -378,7 +388,9 @@ final class BatchDownloadCoordinator: ObservableObject {
             }
         }
         // A failed resolution cannot silently authorise the rest of the ranked list.
-        guard let index = candidates.firstIndex(where: { job.downloadOwner.allows($0) }),
+        guard let ep, job.downloadOwner.isCurrent, let index = candidates.firstIndex(where: {
+                  job.downloadOwner.allows($0) && DownloadSourcePolicy.permits($0, episode: ep, minimum: job.minimum)
+              }),
               !DownloadStore.shared.hasDownload(videoId: job.video.id) else { return .noSource }
         let first = candidates[index]
         let permitsMirror = job.permitsMirror && BadSourceAutoRetrySetting.isEnabled()
@@ -387,12 +399,13 @@ final class BatchDownloadCoordinator: ObservableObject {
             deadline: slotPolicy.startedAt + slotPolicy.maximumDuration,
             stillCurrent: {
                 self.currentSeriesId == job.seriesId && self.currentVideoId == job.video.id
-                    && job.downloadOwner.allows(first)
+                    && job.downloadOwner.isCurrent && job.downloadOwner.allows(first)
             }
         ) else { return Task.isCancelled ? .cancelled : .noSource }
         guard !Task.isCancelled, currentSeriesId == job.seriesId, currentVideoId == job.video.id,
               ProcessInfo.processInfo.systemUptime < slotPolicy.startedAt + slotPolicy.maximumDuration,
-              job.downloadOwner.allows(selected.stream),
+              job.downloadOwner.isCurrent, job.downloadOwner.allows(selected.stream),
+              DownloadSourcePolicy.permits(selected.stream, episode: ep, minimum: job.minimum, resolved: selected.url),
               !DownloadStore.shared.hasDownload(videoId: job.video.id) else {
             selected.ref?.nativeUsenetLease?.close()
             return .cancelled

@@ -4,8 +4,8 @@
 #   platforms/build-tv.sh webos     # stage + validate + (if ares-cli present) package an .ipk
 #   platforms/build-tv.sh tizen     # stage + validate + (if tizen CLI present) package a .wgt
 #
-# It is ADDITIVE to the web build: it runs the SAME `npm run build` the browser target uses, then wraps
-# the resulting dist/ (index.html + hashed assets) with the platform manifest + icons in a staging dir.
+# Build the shared web app with paths relative to the installed package. Keep the browser
+# target's dist/ untouched, even when a TV build fails.
 # The webapp is never forked; the TV behaviour is the runtime `html.tv` layer (src/lib/tvnav.ts +
 # src/styles/tv.css), which only activates on a webOS/Tizen user agent.
 #
@@ -17,7 +17,6 @@ set -euo pipefail
 PLATFORM="${1:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WEBAPP="$ROOT/webapp"
-DIST="$WEBAPP/dist"
 
 if [[ "$PLATFORM" != "webos" && "$PLATFORM" != "tizen" ]]; then
   echo "usage: platforms/build-tv.sh <webos|tizen>" >&2
@@ -31,12 +30,15 @@ OUT="$ROOT/platforms/$PLATFORM/out"
 node "$ROOT/platforms/stage-security.mjs" --check-runtime "$WEBAPP/package.json" "$(npm --version)"
 
 echo "==> Building the webapp (shared with the web target)"
-( cd "$WEBAPP" && npm run build )
+DIST="$(mktemp -d "$ROOT/platforms/$PLATFORM/.stage.XXXXXX")"
+trap 'rm -rf "$DIST"' EXIT
+( cd "$WEBAPP" && npm run build -- --base=./ --outDir "$DIST" )
 
 echo "==> Staging $PLATFORM app at $STAGE"
 rm -rf "$STAGE"
-mkdir -p "$STAGE" "$OUT"
-cp -R "$DIST"/. "$STAGE"/
+mv "$DIST" "$STAGE"
+trap - EXIT
+mkdir -p "$OUT"
 # Pages _headers are not HTTP responses in a packaged TV app. Carry the same CSP
 # into the staged document before any executable or resource element is parsed.
 node "$ROOT/platforms/stage-security.mjs" "$STAGE" "$WEBAPP/public/_headers"

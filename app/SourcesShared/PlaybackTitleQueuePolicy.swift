@@ -14,10 +14,11 @@ struct PlaybackTitleQueuePolicy {
 
         init?(contentID: String, type: String, title: String,
               videoIDHint: String? = nil, episodeLabel: String? = nil) {
-            guard Self.valid(contentID, limit: 1_024), ["movie", "series"].contains(type),
+            guard Self.validID(contentID), ["movie", "series"].contains(type),
                   Self.valid(title, limit: 512),
-                  videoIDHint.map({ Self.valid($0, limit: 1_024) }) ?? true,
+                  videoIDHint.map(Self.validID) ?? true,
                   episodeLabel.map({ Self.valid($0, limit: 512) }) ?? true,
+                  episodeLabel == nil || type == "series",
                   type == "series" || videoIDHint == nil || videoIDHint == contentID else { return nil }
             self.contentID = contentID
             self.type = type
@@ -26,10 +27,25 @@ struct PlaybackTitleQueuePolicy {
             self.episodeLabel = episodeLabel
         }
 
-        private static func valid(_ value: String, limit: Int) -> Bool {
-            !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && value.utf8.count <= limit
-                && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        // Some older playlists store coordinates alone. Keep them removable,
+        // but never treat a missing episode ID as an instruction to play the series.
+        var hasPlaybackIdentity: Bool { episodeLabel == nil || videoIDHint != nil }
+
+        private static func validID(_ id: String) -> Bool {
+            valid(id, limit: 1_024) && !id.contains(where: \.isWhitespace)
+                && !id.contains(where: { "/?#@%=".contains($0) }) && !id.contains("..")
+        }
+
+        // Catalog values may come from an add-on or a saved document. A credential or
+        // locator in a display field is as private as one in the identity itself.
+        private static let unsafeText = try! NSRegularExpression(
+            pattern: #"(?i)//|www\.|%[0-9a-f]{2}|\b(?:magnet|data|file|javascript):|(?:auth(?:orization)?|token|api[_-]?key|password|passphrase|secret|cookie|session|credentials?)\s*[:=]|\bbearer\s+"#
+        )
+
+        static func valid(_ value: String, limit: Int) -> Bool {
+            guard value.utf8.count <= limit, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
+            return unsafeText.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) == nil
         }
     }
 
@@ -74,7 +90,7 @@ struct PlaybackTitleQueuePolicy {
 
     @discardableResult
     mutating func enqueue(_ candidate: Candidate, placement: Placement, id: UUID = UUID()) -> Bool {
-        guard count < Self.capacity, active?.entry.id != id,
+        guard candidate.hasPlaybackIdentity, count < Self.capacity, active?.entry.id != id,
               !upcoming.contains(where: { $0.id == id }) else { return false }
         let entry = Entry(id: id, candidate: candidate)
         switch placement {
@@ -91,9 +107,11 @@ struct PlaybackTitleQueuePolicy {
     @discardableResult
     mutating func appendCandidates(
         _ candidates: [Candidate],
+        placement: Placement = .last,
         makeID: () -> UUID = { UUID() }
     ) -> Bool {
-        guard !candidates.isEmpty, candidates.count <= Self.capacity - count else { return false }
+        guard !candidates.isEmpty, candidates.count <= Self.capacity - count,
+              candidates.allSatisfy(\.hasPlaybackIdentity) else { return false }
         var knownIDs = Set(durableEntries.map(\.id))
         var appended: [Entry] = []
         appended.reserveCapacity(candidates.count)
@@ -102,7 +120,10 @@ struct PlaybackTitleQueuePolicy {
             guard knownIDs.insert(id).inserted else { return false }
             appended.append(.init(id: id, candidate: candidate))
         }
-        upcoming.append(contentsOf: appended)
+        switch placement {
+        case .last: upcoming.append(contentsOf: appended)
+        case .next: upcoming.insert(contentsOf: appended, at: 0)
+        }
         revision = UUID()
         return true
     }
@@ -126,8 +147,17 @@ struct PlaybackTitleQueuePolicy {
         return true
     }
 
+    @discardableResult
+    mutating func makeNext(_ id: UUID) -> Bool {
+        guard let index = upcoming.firstIndex(where: { $0.id == id }), index > 0 else { return false }
+        let entry = upcoming.remove(at: index)
+        upcoming.insert(entry, at: 0)
+        revision = UUID()
+        return true
+    }
+
     func nextTicket(id: UUID = UUID()) -> Ticket? {
-        guard active == nil, let first = upcoming.first else { return nil }
+        guard active == nil, let first = upcoming.first, first.candidate.hasPlaybackIdentity else { return nil }
         return Ticket(id: id, entryID: first.id, revision: revision)
     }
 

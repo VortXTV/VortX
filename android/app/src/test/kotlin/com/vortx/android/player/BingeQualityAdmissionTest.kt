@@ -308,14 +308,14 @@ class BingeQualityAdmissionTest {
         assertTrue(budget.contains("StreamRanking.admitsBingeSource(candidate, sticky, keepsInstantSource(), allowDebridResolution = true)"))
         assertTrue(budget.contains("fallbacks = if (preserveAudioIntent && keepsInstantSource()) bingeFallbacks(current?.groups.orEmpty(), hint, sticky,"))
         val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")
-        assertTrue(play.contains("val instantOnly = !manualPick && !freshPlayback && keepsInstantSource()"))
+        assertTrue(play.contains("val instantOnly = continueWatching != null || (!manualPick && !freshPlayback && keepsInstantSource())"))
         assertTrue(play.contains("BingeCandidates.firstPlayable(candidates, instantOnly)"))
         assertTrue(play.contains("withBingeTransport(instantOnly)"))
         // In-player Next.
         val next = vm.substringAfter("suspend fun resolveEpisodeSwitch(").substringBefore("private fun preparedEpisodeResolution(")
         val discovery = next.substringAfter("val ranked = budget.collectRanked(").substringBefore("if (ranked.isEmpty())")
         assertTrue(discovery.contains("advance = selection != null"))
-        assertTrue(discovery.contains("startSourceLoad(target.id, forceRefresh = true)"))
+        assertTrue(discovery.contains("startSourceLoad(target.id, forceRefresh = true, advance = selection)"))
         assertTrue(discovery.contains("selectionLease = selectionLease.copy(request = token)"))
         assertTrue(discovery.contains("groups = selection?.eligible(groups) ?: groups"))
         assertTrue(discovery.lines().joinToString("\n") { it.trim() }

@@ -45,7 +45,7 @@ private func runSourceRowBadgeContracts() throws {
     let tvPills = section(tv, from: "@ViewBuilder private func pills(withFacts: Bool) -> some View {",
                           to: "@ViewBuilder private var factsTail")
     expect(inOrder(tvPills, ["pin.fill", "SourceRowBadge(text: \"✓ PLAYED\", style: .status)",
-                             "SourceRowBadge(text: quality, style: .quality)", "SourceRowBadge(text: addon.uppercased())",
+                             "SourceRowBadge(text: quality, style: .quality)", "SourceRowBadge(text: label.uppercased(), spoken: label)",
                              "SourceRowBadge(text: \"TORRENT\")", "SourceRowBadge(text: \"⚡ CACHED\", style: .status)",
                              "if let release { SourceRowBadge(text: release.uppercased(), spoken: release)",
                              "ForEach(facts.pills, id: \\.self)"]),
@@ -72,7 +72,7 @@ private func runSourceRowBadgeContracts() throws {
            && line(tvPills, "style: .quality)").contains(".fixedSize()")
            && line(tvPills, "spoken: StreamRanking.spokenPill(pill)").contains(".fixedSize()"),
            "status, quality, TORRENT, range and audio pills are never cut on a normal row")
-    let addonPill = line(tvPills, "addon.uppercased()")
+    let addonPill = line(tvPills, "label.uppercased()")
     expect(addonPill.contains(".modifier(fit(.truncates, withFacts))") && !addonPill.contains("fixedSize"),
            "the add-on name alone truncates, so a long name never runs past the row and its focus ring")
     expect(tv.contains("PillFit(rule: withFacts ? rule : .asToday)")
@@ -90,7 +90,7 @@ private func runSourceRowBadgeContracts() throws {
     let phone = try source("app/SourcesiOS/iOSSourceRowBadges.swift")
     let flow = section(phone, from: "FlowLayout(spacing: 8, constrainOversizedItems: true) {", to: "#if os(macOS)")
     expect(inOrder(flow, ["pin.fill", "SourceRowBadge(text: quality, style: .quality)",
-                          "SourceRowBadge(text: addon.uppercased())", "SourceRowBadge(text: \"TORRENT\")",
+                          "SourceRowBadge(text: label.uppercased(), spoken: label)", "SourceRowBadge(text: \"TORRENT\")",
                           "SourceRowBadge(text: \"⚡ CACHED\", style: .status)",
                           "if let release { SourceRowBadge(text: release.uppercased(), spoken: release) }",
                           "ForEach(facts.pills, id: \\.self)"]),

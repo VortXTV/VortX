@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="community_scrub_preview_sharing">Показывать кадры текущего видео при перемотке. Интервал и задержку можно изменить в плеере. Этот параметр не даёт разрешения на отправку кадров.</string>
+    <string name="community_scrub_preview_contribution">Отправлять сообществу миниатюры, идентификатор фильма или сериала и данные эпизода из этого профиля на этом устройстве. Действует со следующего видео.</string>
+    <string name="community_scrub_preview_unavailable">Для предпросмотра при перемотке войдите во взрослый профиль.</string>
+    <string name="community_sharing_settings">Публикация миниатюр необязательна. Чтобы прекратить отправку, отключите её для своего профиля.</string>
+</resources>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="caption_translate">Translate local subtitles</string>
+    <string name="caption_translate_hint">For this play only. Your original stays selected. No uploads or language downloads.</string>
+    <string name="caption_translate_check">Check installed languages</string>
+    <string name="caption_translate_offline">No installed translation pair is available. You can use a translated file.</string>
+    <string name="caption_translate_local">Translate on this device</string>
+    <string name="caption_translate_from">Translate from</string>
+    <string name="caption_translate_change">Change source language</string>
+    <string name="caption_translate_pair">%1$s → %2$s</string>
+    <string name="caption_translate_file">Choose a translated file</string>
+    <string name="caption_translate_file_hint">Use the lines and times in an existing text file.</string>
+    <string name="caption_translate_existing">Use a file already added to this video</string>
+    <string name="caption_translate_file_name">Translated file</string>
+    <string name="caption_translate_no_picker">Add another local timed file to this video to use it here.</string>
+    <string name="caption_translate_failure">Could not prepare these captions. Check the language pair or choose a complete timed text file.</string>
+    <string name="caption_translate_preview">Preview · %1$s · %2$d of %3$d</string>
+    <string name="caption_translate_limit">Second captions and pinyin take priority. Turn them off to show a translation.</string>
+    <string name="caption_translate_show">Show alongside original</string>
+    <string name="caption_translate_hide">Show original only</string>
+    <string name="caption_translate_off">Turn off both captions</string>
+    <string name="caption_translate_clear">Clear translation</string>
+    <string name="caption_translate_cancel">Cancel preparation</string>
+    <string name="caption_translate_busy">Preparing captions on this device…</string>
+</resources>

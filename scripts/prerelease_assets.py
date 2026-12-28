@@ -1,4 +1,4 @@
-"""Create-only asset attachment for an already published, explicitly opted-in beta.
+"""Create-only asset attachment for an explicitly opted-in beta. Build 313 stages both platforms on a draft.
 
 The approval job downloads exactly this module at its trusted workflow revision
 and verifies its digest. Never import code from a build or extract a whole ZIP.
@@ -17,6 +17,7 @@ import tempfile
 import zipfile
 
 REPO = "VortXTV/VortX"
+STAGED_TAG = "v0.5.8-beta.4"
 MARKER = "<!-- vortx-distribution: incremental-beta -->"
 WORKFLOWS = {"apple": ".github/workflows/release-tvos.yml", "android": ".github/workflows/android-release.yml"}
 MAX_ARCHIVE = 5 * 1024**3
@@ -69,13 +70,20 @@ def release_build(row):
     return match[1]
 
 
-def validate_release(row, rid, tag, source):
+def validate_release(row, rid, tag, source, *, staging=False):
+    if staging:
+        require(tag == STAGED_TAG and row.get("draft") is True and
+                "published_at" in row and row["published_at"] is None, "expected the unpublished Beta 4 draft")
+    else:
+        require(row.get("draft") is False and isinstance(row.get("published_at"), str) and row["published_at"],
+                "expected a published release")
+    if tag == STAGED_TAG:
+        require(release_build(row) == "313", "wrong Beta 4 build")
     version(tag)
     require(positive(row["id"]) == positive(rid) and row["tag_name"] == tag and
             re.fullmatch("[0-9a-f]{40}", source) and row["target_commitish"] == source and
-            row.get("draft") is False and row.get("prerelease") is True and row.get("immutable") is False and
-            isinstance(row.get("published_at"), str) and row["published_at"],
-            "expected the exact mutable, published prerelease and source SHA")
+            row.get("prerelease") is True and row.get("immutable") is False,
+            "expected the exact mutable prerelease and source SHA")
     release_build(row)
     body = row.get("body") or ""
     require(body.splitlines().count(MARKER) == 1 and body.lower().count("vortx-distribution:") == 1 and
@@ -103,7 +111,7 @@ def release_source(plan):
 
 
 def checked_release(plan):
-    row = release(plan["release_id"], plan["tag"], release_source(plan))
+    row = release(plan["release_id"], plan["tag"], release_source(plan), staging=plan["tag"] == STAGED_TAG)
     if "recovery" in plan:
         ref = api("git/ref/tags/" + build_tag(plan))["object"]
         require(ref["type"] == "commit" and ref["sha"] == plan["source"], "Apple recovery tag moved")
@@ -153,7 +161,7 @@ def api(path):
     return json.loads(subprocess.check_output(["gh", "api", "--method", "GET", "--", f"repos/{REPO}/{path}"]))
 
 
-def release(rid, tag, source):
+def check_tag(tag, source):
     version(tag)
     obj = api(f"git/ref/tags/{tag}")["object"]
     for _ in range(3):
@@ -162,8 +170,12 @@ def release(rid, tag, source):
         require(re.fullmatch("[0-9a-f]{40}", obj["sha"]), "invalid tag object")
         obj = api("git/tags/" + obj["sha"])["object"]
     require(obj["type"] == "commit" and obj["sha"] == source, "release tag moved or does not match source")
+
+
+def release(rid, tag, source, *, staging=False):
+    check_tag(tag, source)
     row = api(f"releases/{positive(rid)}")
-    validate_release(row, rid, tag, source)
+    validate_release(row, rid, tag, source, staging=staging)
     return row
 
 
@@ -215,10 +227,14 @@ def upload(rid, file):
 
 
 def readback(tag, file):
+    public_readback(tag, file.name, file.stat().st_size, digest(file))
+
+
+def public_readback(tag, name, expected, checksum):
     version(tag)
-    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", file.name), "invalid asset name")
-    url = f"https://github.com/{REPO}/releases/download/{tag}/{file.name}"
-    expected = positive(file.stat().st_size)
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid asset name")
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
+    require(positive(expected) <= 2 * 1024**3 and re.fullmatch("[0-9a-f]{64}", checksum), "invalid public asset")
     size, hashed = 0, hashlib.sha256()
     command = ["curl", "-q", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "4",
                "--proto", "=https", "--proto-redir", "=https", "--max-time", "600",
@@ -228,8 +244,28 @@ def readback(tag, file):
             size += len(chunk)
             require(size <= expected, "public asset exceeds approved size")
             hashed.update(chunk)
-        require(download.wait() == 0, f"public read failed for {file.name}")
-    require(size == expected and hashed.hexdigest() == digest(file), f"public bytes differ for {file.name}")
+        require(download.wait() == 0, f"public read failed for {name}")
+    require(size == expected and hashed.hexdigest() == checksum, f"public bytes differ for {name}")
+
+
+def draft_readback(asset, file):
+    """Read only the accepted asset ID through the repository API. Never forward credentials to a redirect."""
+    size = positive(file.stat().st_size)
+    require(asset["name"] == file.name and asset["size"] == size and size <= 2 * 1024**3 and
+            asset["digest"] == "sha256:" + digest(file), "unexpected draft asset")
+    command = ["gh", "api", "--method", "GET", "-H", "Accept: application/octet-stream", "--",
+               f"repos/{REPO}/releases/assets/{positive(asset['id'])}"]
+    hashed, seen = hashlib.sha256(), 0
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as download:
+        try:
+            while chunk := download.stdout.read(1024**2):
+                seen += len(chunk)
+                require(seen <= size, "draft asset exceeds approved size")
+                hashed.update(chunk)
+        finally:
+            download.stdout.close()
+        require(download.wait() == 0, f"draft read failed for {file.name}")
+    require(seen == size and hashed.hexdigest() == digest(file), "draft bytes differ from approved artifact")
 
 
 def attach(plan, directory):
@@ -255,7 +291,7 @@ def attach(plan, directory):
 
     def inventory():
         row = current(plan)
-        validate_release(row, plan["release_id"], tag, release_source(plan))
+        validate_release(row, plan["release_id"], tag, release_source(plan), staging=tag == STAGED_TAG)
         found = {item["name"]: (item["size"], item.get("digest")) for item in row["assets"]}
         for name in expected.keys() & found.keys():
             require(found[name] == expected[name], f"conflicting asset {name}, refusing replacement")
@@ -268,10 +304,17 @@ def attach(plan, directory):
             upload(plan["release_id"], file)
             found = inventory()
             require(name in found, f"missing upload {name}, retry this attachment workflow")
-    for file in files.values():
-        readback(tag, file)
-    require(expected.keys() <= inventory().keys(), "asset removed during public verification")
-    print(f"Verified {len(files)} public {lane} assets for {tag} from hosted run {plan['run']}.")
+    if tag == STAGED_TAG:
+        staged = {item["name"]: item for item in current(plan)["assets"]}
+        for name, file in files.items():
+            draft_readback(staged[name], file)
+        final = {item["name"]: item for item in current(plan)["assets"]}
+        require(all(staged[name]["id"] == final[name]["id"] for name in files), "draft asset replaced during verification")
+    else:
+        for file in files.values():
+            readback(tag, file)
+    require(expected.keys() <= inventory().keys(), "asset removed during verification")
+    print(f"Verified {len(files)} {lane} assets for {tag} from hosted run {plan['run']}.")
 
 
 if __name__ == "__main__":

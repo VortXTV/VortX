@@ -135,7 +135,7 @@ if config.get("include-system-site-packages") != "false":
     raise SystemExit("System site packages are not permitted")
 packages = {}
 for distribution, module_name, expected_version in [
-        ("meson", "mesonbuild", "1.13.0"), ("Jinja2", "jinja2", "3.1.6"),
+        ("meson", "mesonbuild", "1.13.1"), ("Jinja2", "jinja2", "3.1.6"),
         ("MarkupSafe", "markupsafe", "3.0.4"), ("jsonschema", "jsonschema", "4.26.0"),
         ("attrs", "attrs", "26.1.0"),
         ("jsonschema-specifications", "jsonschema_specifications", "2025.9.1"),

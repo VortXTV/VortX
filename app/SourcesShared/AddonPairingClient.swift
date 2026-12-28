@@ -473,6 +473,22 @@ enum AddonPairingClient {
         active == presentation && presentation.viewer == viewer
     }
 
+    /// Recheck the displayed session at the tap. A replacement sheet, viewer, token or closed
+    /// batch must never send the previous viewer's pairing capability to the browser.
+    @MainActor static func pageForOpening(_ offered: Session, current: Session?, presentation: Presentation,
+                                          viewer: AddonPairingReducer.Viewer?, state: AddonPairingReducer.State,
+                                          now: Date = Date()) -> URL? {
+        guard offered == current, isCurrent(presentation, viewer: viewer),
+              let stored = persistedSession(for: presentation), stored.token == offered.token,
+              stored.authoritySession == offered.authoritySession, stored.pageUrl == offered.pageUrl,
+              offered.expiresAtMs.isFinite, now < offered.expiresAt,
+              !state.closedSessions.contains(offered.token), !state.releasingSessions.contains(offered.token),
+              !state.isSessionReleased(offered.token), isTrustedPageURL(offered.pageUrl),
+              offered.pageUrl == AddonPairingProtocol.relayBaseURL.absoluteString + "/p#" + offered.token
+        else { return nil }
+        return URL(string: offered.pageUrl)
+    }
+
     @MainActor static func end(_ presentation: Presentation, viewer: AddonPairingReducer.Viewer?) {
         guard active == presentation else { return }
         active = nil

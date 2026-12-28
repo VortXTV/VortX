@@ -40,7 +40,8 @@ class TrailerAutoplayTest {
         assertFalse(defaults.sound || defaults.teasersOnly || defaults.phoneEnabled)
         assertEquals("any", defaults.order.storageValue)
         first.autoplayTrailers = false
-        val chosen = oldest.copy(sound = true, teasersOnly = true, phoneEnabled = true)
+        val chosen = oldest.copy(sound = true, teasersOnly = true, phoneEnabled = true,
+            delay = PreviewDelay.TEN, framing = PreviewFraming.ZOOM, focal = PreviewFocal.BOTTOM)
         first.trailerAutoplay = chosen
         assertFalse(mounted().autoplayTrailers)
         assertEquals(chosen, mounted().trailerAutoplay)
@@ -62,7 +63,7 @@ class TrailerAutoplayTest {
         assertEquals(defaults, mounted().trailerAutoplay)
         active = viewer("owner", "b")
         assertEquals(latest, mounted().trailerAutoplay)
-        local.edit().putString(active!!.key, """{"trailerAutoplaySound":"true","trailerAutoplayOrder":"final"}""").apply()
+        local.edit().putString(active.key, """{"trailerAutoplaySound":"true","trailerAutoplayOrder":"final"}""").apply()
         assertEquals(defaults, mounted().trailerAutoplay)
         active = null
         mounted().trailerAutoplay = chosen
@@ -107,10 +108,29 @@ class TrailerAutoplayTest {
         )
         assertEquals("named000001", autoplayTrailerId(movie, teasers, "en") { rows })
         assertEquals("named000001", autoplayTrailerId(movie, oldest.copy(teasersOnly = true), "en") { rows })
-        assertEquals("typed000001", autoplayTrailerId(movie, latest.copy(teasersOnly = true), "en") { rows })
+        assertEquals("named000001", autoplayTrailerId(movie, latest.copy(teasersOnly = true), "en") { rows })
         assertEquals("final000001", autoplayTrailerId(movie, latest, "en") { rows })
         assertNull(autoplayTrailerId(movie, teasers, "en") { videos(video("final000001")) })
         assertNull(autoplayTrailerId(movie, teasers, "en") { null })
+    }
+
+    @Test fun teasersOnlyRequiresTheTrailerCategoryAndAWholeWordBeforeApplyingDateOrder() = runBlocking {
+        val portrait = video("portrait001", "2027-01-01", "Official Teaser", "Teaser")
+        val noMatch = videos(
+            portrait, video("regular0001", name = "Nonteaser"), video("suffix00001", name = "TeaserÉ"),
+            video("ignore00001", name = "Vertical_Teaser_2"), video("ignore00002", name = "Social_Teaser_9x16"),
+            video("ignore00003", name = "Watch_IMAX_Teaser"),
+        )
+        for (order in TrailerAutoplayOrder.entries) {
+            assertNull(autoplayTrailerId(movie, teasers.copy(order = order), "en") { noMatch })
+        }
+        val matches = videos(
+            portrait, video("early000001", "2025-01-01", "Official TEASER Trailer"),
+            video("later000001", "2026-01-01", "Official_Teaser_2"),
+        )
+        assertEquals("early000001", autoplayTrailerId(movie, oldest.copy(teasersOnly = true), "en") { matches })
+        assertEquals("later000001", autoplayTrailerId(movie, latest.copy(teasersOnly = true), "en") { matches })
+        assertEquals("portrait001", autoplayTrailerId(movie, latest, "en") { matches })
     }
 
     @Test fun standaloneSpotIsAnAdvertButSpotlightIsNot() = runBlocking {
@@ -167,6 +187,13 @@ class TrailerAutoplayTest {
             movie.copy(id = "tmdb:-1"), movie.copy(id = "kitsu:1"), movie.copy(type = MediaType.CHANNEL),
             movie.copy(serverTitleOnly = true), movie.copy(continueWatchingPermit = "opaque"))) {
             assertNull(autoplayTrailerId(bad, oldest, "en") { error("unexpected lookup") })
+        }
+    }
+
+    @Test fun aMalformedOrRestrictedInlineIdNeverBecomesAPlayerRequest() = runBlocking {
+        for (item in listOf(movie.copy(trailerYouTubeId = "../private?key"),
+                movie.copy(continueWatchingUnavailableMessage = "Unavailable"), movie.copy(inferredEditorialType = true))) {
+            assertNull(autoplayTrailerId(item, TrailerAutoplay(), "en") { error("lookup") })
         }
     }
 

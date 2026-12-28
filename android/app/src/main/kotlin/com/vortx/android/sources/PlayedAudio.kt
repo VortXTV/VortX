@@ -14,13 +14,13 @@ internal fun trackViewerScope(owner: String, profile: String, slot: String): Str
 
 /** One selected adult viewer. A fresh picker confirmation cannot renew an open player. */
 internal data class TrackViewer(
-    val epoch: PlaybackOwnerToken, val access: Any, val profileId: String, val scope: String,
+    val epoch: PlaybackOwnerToken, val access: Any, val profileId: String, val scope: String, val account: String,
 ) {
     override fun toString() = "TrackViewer"
 
     fun retainedBy(now: TrackViewer?): Boolean =
         epoch.isActive && now != null && now.epoch === epoch && now.access === access &&
-            now.profileId == profileId && now.scope == scope
+            now.profileId == profileId && now.scope == scope && now.account == account
 
     companion object {
         fun current(app: VortXApplication?): TrackViewer? {
@@ -38,7 +38,7 @@ internal data class TrackViewer(
             val scope = trackViewerScope(roster.account.id, profile.id, store.activeKeychainAccount)
             if (!PlaybackOwnerEpoch.isCurrent(epoch) || store.preparedPlaybackAccess !== access ||
                 store.pickerRoster.value !== roster || app.syncManager !== manager) return null
-            return TrackViewer(epoch, access, profile.id, scope)
+            return TrackViewer(epoch, access, profile.id, scope, roster.account.id)
         }
     }
 }

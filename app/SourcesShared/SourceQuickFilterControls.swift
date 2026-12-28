@@ -16,6 +16,19 @@ struct SourceQuickFilterControls: View {
             }
             .buttonStyle(ChipButtonStyle(selected: selection.confirmedCacheOnly))
             .accessibilityHint("Shows only sources confirmed cached by your account. No new cache check is requested.")
+            Button {
+                var next = selection
+                next.device = selection.device == nil ? .local : nil
+                change(next)
+            } label: {
+                if selection.device == nil {
+                    Label("Compatible links", systemImage: "cpu")
+                } else {
+                    Label("Show all codecs and routes", systemImage: "checkmark")
+                }
+            }
+            .buttonStyle(ChipButtonStyle(selected: selection.device != nil))
+            .accessibilityHint("Direct links with one reported codec that has hardware support. Playback and tracks are unverified.")
             Button { showRange = true } label: {
                 Text("Reported range: \(selection.range?.rawValue ?? "All")")
             }
@@ -174,6 +187,7 @@ struct SourceWaitingFilterControls: View {
 }
 
 struct SourceQuickFilterHelp: View {
+    @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     let pinContext: SourcePinContext?
     let groups: [SourceQuickFilterPolicy.Group]
     let hasSourceMenu: @MainActor (CoreStream) -> Bool
@@ -209,12 +223,21 @@ struct SourceQuickFilterHelp: View {
                 .font(Theme.Typography.label)
             #endif
         }
-        Text("List only; Play and Quality are unchanged. Cache reflects the last successful account check, not guaranteed availability. Range and codec are provider-reported, not verified. Unknown is not SDR or uncached.")
-            .font(Theme.Typography.label)
-            #if os(tvOS)
-            .vortxSourceCaption()
-            #else
-            .foregroundStyle(Theme.Palette.textTertiary)
-            #endif
+        if showSourceExplanations {
+            Text("This filter checks reported video codecs against this device’s hardware decoders. Playback, display and tracks may vary.")
+                .font(Theme.Typography.label)
+                #if os(tvOS)
+                .vortxSourceCaption()
+                #else
+                .foregroundStyle(Theme.Palette.textSecondary)
+                #endif
+            Text("List only; Play and Quality are unchanged. Cache reflects the last successful account check, not guaranteed availability. Range and codec are provider-reported, not verified. Unknown is not SDR or uncached.")
+                .font(Theme.Typography.label)
+                #if os(tvOS)
+                .vortxSourceCaption()
+                #else
+                .foregroundStyle(Theme.Palette.textTertiary)
+                #endif
+        }
     }
 }

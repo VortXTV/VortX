@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="search_intent_refine">Уточнить поиск</string>
+    <string name="search_intent_count">Подходящие названия · %1$d</string>
+    <string name="search_intent_apply">Показать совпадения · %1$d</string>
+    <string name="search_intent_cancel">Отмена</string>
+    <string name="search_intent_reset">Сбросить</string>
+    <string name="search_intent_hint">Фильтры применяются к уже загруженным названиям. Если нужные данные отсутствуют, название не попадёт в выборку. Люди, ТВ и подборки показаны отдельно.</string>
+    <string name="search_intent_title">Название или его вариант</string>
+    <string name="search_intent_aliases">Другие названия</string>
+    <string name="search_intent_year">Год выхода</string>
+    <string name="search_intent_type">Тип контента</string>
+    <string name="search_intent_season">Сезон</string>
+    <string name="search_intent_specials">Сезон 0</string>
+    <string name="search_intent_region">Регион</string>
+    <string name="search_intent_edition">Версия</string>
+    <string name="search_intent_unknown">Нет данных</string>
+    <string name="search_intent_person">Возможно, вы имели в виду %1$s?</string>
+    <string name="search_intent_library">Включить совпадения из библиотеки</string>
+    <string name="search_intent_saved">В библиотеке</string>
+    <string name="search_intent_library_pending">Проверка библиотеки…</string>
+    <string name="search_intent_library_missing">Библиотека недоступна для этого поиска.</string>
+    <string name="search_intent_empty">Среди загруженных названий нет совпадений. Сбросьте фильтры или загрузите ещё одну страницу.</string>
+    <string name="search_intent_conflict_title">У версии нет отдельной ссылки</string>
+    <string name="search_intent_conflict_hint">Разные версии используют одну ссылку. Выберите запись с другой ссылкой, чтобы случайно не открыть другую версию.</string>
+    <string name="search_intent_back">К результатам</string>
+    <string name="search_intent_also">Другое название — %1$s</string>
+    <string name="search_intent_limited">Для фильтров нужен подтверждённый профиль без ограничений.</string>
+</resources>

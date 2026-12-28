@@ -1,0 +1,111 @@
+[data-cinema-error]:empty { display: none; }
+
+#cinema-intro {
+  position: fixed;
+  inset: 0;
+  z-index: 19;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  padding: max(1rem, 6vh) max(1rem, 6vw);
+  gap: var(--space-lg);
+  background: var(--bg) radial-gradient(ellipse at 50% 0, var(--accent-glass), transparent 64%);
+  color: var(--text);
+  text-align: center;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.cinema-stage {
+  align-self: center;
+  max-height: 100%;
+  overflow: auto;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#cinema-label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1em;
+  margin-block-end: 1.3em;
+  font-size: .9rem;
+  font-weight: 700;
+  letter-spacing: .18em;
+  text-transform: uppercase;
+}
+#cinema-label::before, #cinema-label::after {
+  content: "";
+  height: 1px;
+  width: min(12vw, 8rem);
+  background: currentColor;
+  opacity: .6;
+}
+
+#cinema-card {
+  margin-inline: auto;
+  width: min(100%, 44rem);
+  font-size: clamp(1.1rem, 2vw, 1.5rem);
+  font-variant-numeric: tabular-nums;
+}
+#cinema-card h2 {
+  font-family: var(--serif);
+  font-size: clamp(1.65rem, 5vw, 3.25rem);
+  letter-spacing: -.035em;
+  line-height: 1.1;
+  margin-block-end: .55em;
+}
+#cinema-card p + p { margin-block-start: .25em; }
+#cinema-card video {
+  display: block;
+  max-width: 100%;
+  max-height: 52vh;
+  margin: var(--space-md) auto 0;
+  background: #000;
+  border-radius: var(--radius-card);
+}
+
+.cinema-timing {
+  margin-block-start: 1.2rem;
+  font-size: 1rem;
+}
+.cinema-timing::before {
+  content: "";
+  display: block;
+  margin: 0 auto .7rem;
+  width: min(16rem, 60%);
+  height: 3px;
+  border-radius: 3px;
+  background: var(--accent-bright);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .cinema-timing::before { animation: cinema-card-time 5s linear forwards; }
+}
+@keyframes cinema-card-time { to { transform: scaleX(0); } }
+
+.cinema-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-md);
+  padding: .4rem;
+}
+.cinema-actions button {
+  min-height: 48px;
+  max-width: 100%;
+  white-space: normal;
+  font-size: 1.05rem;
+}
+.cinema-actions .chip { background: var(--surface-2); color: var(--text); }
+.cinema-actions button:focus { outline: 3px solid var(--text); outline-offset: 3px; }
+@media (max-height: 30rem) {
+  #cinema-intro { padding-block: .6rem; gap: .5rem; }
+  #cinema-label { margin-block-end: .4rem; }
+  #cinema-card h2 { font-size: 1.5rem; margin-block-end: .25rem; }
+  #cinema-card video { max-height: 40vh; }
+  .cinema-timing { margin-block-start: .5rem; }
+}
+@media (forced-colors: active) {
+  .cinema-actions button { border: 1px solid ButtonText; }
+  .cinema-actions button:focus { outline-color: Highlight; }
+}

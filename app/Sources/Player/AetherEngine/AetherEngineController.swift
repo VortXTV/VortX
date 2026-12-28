@@ -16,6 +16,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private let startError: String?
     #if os(iOS) || os(tvOS)
     let pictureInPicture = AetherPictureInPicture()
+    var continuityGeneration: UInt64 { mount }
+    var permitsContinuity: Bool { ownsMount(mount) && player != nil }
+    private(set) var continuityOrigin: URL?
     #endif
     #if os(tvOS)
     func reconcileTVPictureInPicture() {
@@ -40,6 +43,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private var settledProgressPosition: Double?
     // A logical playback token may survive a retry. Callbacks belong to one physical load.
     private var mount: UInt64 = 0
+    private var terminalMount: UInt64?
     private var seekRevision: UInt64 = 0
     private var trace: AetherPlaybackTrace?
     private var pendingInput: AetherPlaybackTrace.Input?
@@ -97,6 +101,19 @@ final class AetherEngineController: NSObject, PlayerEngine {
         playDelegate?.propertyChange(propertyName: name, data: data, loadToken: token)
     }
 
+    // State arrives in the SDK's willSet. A synchronous fallback can stop the player
+    // before the old setter finishes, overwriting its idle state. A failed load can
+    // also report through both the state callback and its completion.
+    private func scheduleTerminal(error: String? = nil) {
+        let generation = mount
+        guard terminalMount != generation else { return }
+        terminalMount = generation
+        Task { @MainActor [weak self] in
+            guard let self, ownsMount(generation) else { return }
+            emit(error == nil ? MPVProperty.endFileEof : MPVProperty.endFileError, error)
+        }
+    }
+
     private func ownsMount(_ generation: UInt64) -> Bool {
         generation == mount && activeLoadToken != nil && nativeMediaAdmission?() != false
     }
@@ -125,11 +142,13 @@ final class AetherEngineController: NSObject, PlayerEngine {
         player.onState = { [weak self] (state: VortXAetherBridgeState, message: String?) in
             guard let self, ownsMount(generation) else { return }
             switch state {
-            case .playing: emitPause(false)
-            case .paused: emitPause(true)
-            case .ended: trace?.retire("ended"); emit(MPVProperty.endFileEof, nil)
-            case .failed: trace?.retire("failed"); emit(MPVProperty.endFileError, message ?? "AetherEngine stopped")
-            case .loading: trace?.retire("reload")
+            case .playing, .paused:
+                if audioCaptions?.phase == .loading { audioCaptions?.phase = .settled }
+                restoreAudioCaptions()
+                emitPause(state == .paused)
+            case .ended: audioCaptions = nil; trace?.retire("ended"); scheduleTerminal()
+            case .failed: audioCaptions = nil; trace?.retire("failed"); scheduleTerminal(error: message ?? "AetherEngine stopped")
+            case .loading: audioCaptions?.phase = .loading; trace?.retire("reload")
             case .idle, .seeking: break
             }
         }
@@ -158,6 +177,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         }
         player.onTracksChanged = { [weak self] in
             guard let self, ownsMount(generation) else { return }
+            restoreAudioCaptions()
             emit(MPVProperty.trackList, nil)
         }
         player.onSubtitleText = { [weak self] (text: String?) in
@@ -234,6 +254,12 @@ final class AetherEngineController: NSObject, PlayerEngine {
         player?.cancelLoad()
         replaceSidecarFile(with: nil); externalRecords.removeAll()
         activeLoadToken = token
+        #if os(iOS) || os(tvOS)
+        continuityOrigin = nil
+        if url.scheme == "http", url.host == "127.0.0.1", let port = url.port {
+            continuityOrigin = URL(string: "http://127.0.0.1:\(port)")
+        }
+        #endif
         nativeMediaAdmission = admission
         loadedResumeOriginSeconds = nil
         settledProgressPosition = nil
@@ -245,17 +271,12 @@ final class AetherEngineController: NSObject, PlayerEngine {
         lastSeekable = nil
         subtitleOverlay.setText(nil)
         guard let player else {
-            // Reported on the next turn, after the surface finishes mounting, like any engine's own failure.
-            let reason = startError ?? "AetherEngine could not start"
-            Task { @MainActor [weak self] in
-                guard let self, ownsMount(generation) else { return }
-                emit(MPVProperty.endFileError, reason)
-            }
+            scheduleTerminal(error: startError ?? "AetherEngine could not start")
             return token
         }
         guard audioSidecar == nil else {
             // A separate audio URL needs libmpv; report it so the chrome's failure handling can move on.
-            emit(MPVProperty.endFileError, String(localized: "AetherEngine can't play a source with separate audio. Choose VortX Player for this source."))
+            scheduleTerminal(error: String(localized: "AetherEngine can't play a source with separate audio. Choose VortX Player for this source."))
             return token
         }
         if VXProbe.enabled { trace = AetherPlaybackTrace(atLoad: true) }
@@ -264,7 +285,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         player.keepsPlayingInBackground = Self.keepsPlayingInBackground
         if let admission {
             guard let authorise = player.authoriseNextLoad else {
-                emit(MPVProperty.endFileError, String(localized: "This source needs a fresh player."))
+                scheduleTerminal(error: String(localized: "This source needs a fresh player."))
                 return token
             }
             authorise(admission)
@@ -279,7 +300,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
             }
         }
         player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay) { [weak self] (error: NSError?) in
-            guard let self, ownsMount(generation) else { return }
+            guard let self, ownsMount(generation), terminalMount != generation else { return }
             guard let error else {
                 emitSeekability()
                 if ownsMount(generation) { self.player?.setRate(speed) }
@@ -288,7 +309,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
             if error.domain == VortXAetherBridgeErrorDomain, error.code == VortXAetherBridgeErrorCode.cancelled.rawValue {
                 return
             }
-            emit(MPVProperty.endFileError, error.localizedDescription)
+            scheduleTerminal(error: error.localizedDescription)
         }
         return token
     }
@@ -436,7 +457,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     // MARK: Tracks and subtitles
 
     /// One engine track, read from the bridge's plain dictionary.
-    private struct Track {
+    private struct Track: Equatable {
         let id: Int
         let title: String
         let language: String
@@ -478,14 +499,93 @@ final class AetherEngineController: NSObject, PlayerEngine {
                 MPVTrack(id: track.id, type: "sub", title: track.displayTitle, lang: track.language,
                          selected: track.id == active, forced: track.isForced,
                          unavailableReason: track.codec.lowercased() == "xsub"
-                            ? String(localized: "This subtitle format is unavailable in AetherEngine") : nil)
+                            ? String(localized: "This subtitle format is unavailable in AetherEngine") : nil,
+                         isAddedSubtitle: externalRecords[track.id] != nil, subtitleCodec: track.codec)
             }
         default:
             return []
         }
     }
 
-    func setAudioTrack(_ id: Int) { player?.selectAudioTrack(id: id) }
+    // An audio switch can rebuild the same source. Keep both choices, including an explicit Off,
+    // until the requested audio and the original caption identities are present together.
+    private struct AudioCaptions {
+        var audio: Int
+        let revision: UInt64
+        let primary: Track?
+        let secondary: Track?
+        let credential: CredentialScopeRegistry.Capture
+        let epoch: UUID
+        enum Phase { case requested, loading, settled }
+        var phase: Phase = .requested
+    }
+    private var audioCaptions: AudioCaptions?
+
+    func setAudioTrack(_ id: Int) {
+        guard let player, ownsMount(mount), player.activeAudioTrackID?.intValue != id else { return }
+        if audioCaptions?.revision == sidecarRevision {
+            audioCaptions?.audio = id
+        } else {
+            audioCaptions = nil
+            let inventory = subtitleTracks
+            let primary = inventory.first { $0.id == primarySubtitleID }
+            let secondary = inventory.first { $0.id == secondarySubtitleID }
+            if localSubtitleTask == nil, !inventory.isEmpty,
+               primary != nil || primarySubtitleID < 0, secondary != nil || secondarySubtitleID < 0,
+               let epoch = LegacyWatchOwnership.captureApplicationEpoch() {
+                audioCaptions = .init(audio: id, revision: sidecarRevision, primary: primary, secondary: secondary,
+                                      credential: CredentialScopeRegistry.shared.capture(), epoch: epoch)
+            }
+        }
+        player.selectAudioTrack(id: id)
+        restoreAudioCaptions()
+    }
+
+    private func restoreAudioCaptions() {
+        guard let hold = audioCaptions, let player else { return }
+        guard hold.revision == sidecarRevision, ownsMount(mount), localSubtitleTask == nil,
+              CredentialScopeRegistry.shared.isCurrent(hold.credential),
+              LegacyWatchOwnership.applicationEpochIsCurrent(hold.epoch) else {
+            audioCaptions = nil
+            return
+        }
+        guard hold.phase != .loading, player.activeAudioTrackID?.intValue == hold.audio else { return }
+        let inventory = subtitleTracks
+        guard hold.primary.map(inventory.contains) ?? true, hold.secondary.map(inventory.contains) ?? true else { return }
+        let primaryChanged = primarySubtitleID != (hold.primary?.id ?? -1)
+        let secondaryChanged = secondarySubtitleID != (hold.secondary?.id ?? -1)
+        // A changed audio index can be published BEFORE the same-source reload starts. Keep an
+        // unchanged choice through that acknowledgement, including when both channels were Off.
+        guard primaryChanged || secondaryChanged || hold.phase == .settled else { return }
+        audioCaptions = nil
+        func restore(_ track: Track, secondary: Bool) {
+            guard hold.revision == sidecarRevision, ownsMount(mount),
+                  CredentialScopeRegistry.shared.isCurrent(hold.credential),
+                  LegacyWatchOwnership.applicationEpochIsCurrent(hold.epoch) else { return }
+            var lease: CredentialPublicationOutbox.SubtitleEffectLease?
+            defer { if let lease { CredentialPublicationOutbox.endSubtitleEffect(lease) } }
+            if let record = externalRecords[track.id] {
+                guard let publication = subtitlePublications[secondary], !publication.isRevoked,
+                      record.source.permitsUse(), record.lifetime.isCurrent,
+                      record.credential == hold.credential, record.epoch == hold.epoch else { return }
+                if let owner = record.owner {
+                    guard owner.account == record.credential, owner.applicationEpoch == record.epoch,
+                          let effect = CredentialPublicationOutbox.tryBeginSubtitleEffect(owner.mount) else { return }
+                    lease = effect
+                    guard !publication.isRevoked else { return }
+                }
+            } else if track.id >= 100_000 { return }
+            if secondary { player.selectSecondarySubtitleTrack(id: track.id) }
+            else { player.selectSubtitleTrack(id: track.id) }
+        }
+        if secondaryChanged && secondarySubtitleID >= 0 { player.clearSecondarySubtitle() }
+        if primaryChanged, hold.revision == sidecarRevision, ownsMount(mount) {
+            if let primary = hold.primary { restore(primary, secondary: false) }
+            else { player.clearSubtitle() }
+        }
+        if secondaryChanged, let secondary = hold.secondary { restore(secondary, secondary: true) }
+    }
+
     func setSubtitleTrack(_ id: Int) {
         let originalRecord = externalRecords[id]
         if id >= 0, id == secondarySubtitleID { retireSubtitlePublication(secondary: true); player?.clearSecondarySubtitle() }
@@ -497,6 +597,15 @@ final class AetherEngineController: NSObject, PlayerEngine {
         localSubtitleTask?.cancel(); localSubtitleTask = nil
         if id < 0 { player?.clearSubtitle() } else { player?.selectSubtitleTrack(id: id) }
     }
+    var mountedCaptionURLs: Set<String> {
+        Set(subtitleTracks.compactMap { track in
+            guard let record = externalRecords[track.id], record.source.permitsUse(), record.lifetime.isCurrent,
+                  CredentialScopeRegistry.shared.isCurrent(record.credential),
+                  LegacyWatchOwnership.applicationEpochIsCurrent(record.epoch) else { return nil }
+            return record.source.identityURL.absoluteString
+        })
+    }
+
     var currentExternalSubtitle: (url: String, title: String, lang: String)? {
         guard let record = externalRecords[primarySubtitleID], record.source.permitsUse(),
               record.lifetime.isCurrent, CredentialScopeRegistry.shared.isCurrent(record.credential),
@@ -685,6 +794,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     }
 
     private func retireSubtitlePublication(secondary: Bool) {
+        audioCaptions = nil
         let original = subtitlePublications[secondary]
         original?.close()
         if subtitlePublications[secondary] === original { subtitlePublications[secondary] = nil }
@@ -711,6 +821,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
                     return
                 }
                 self.replaceSidecarFile(with: file)
+                self.audioCaptions = nil
                 self.player?.selectSidecarSubtitle(url: file, headers: nil)
                 finish(true)
             }
@@ -816,20 +927,138 @@ final class AetherEngineController: NSObject, PlayerEngine {
         }
         return facts
     }
+    var playbackInfoGeneration: UInt64? { hasFirstFrame ? mount : nil }
+
     func playbackStats() -> [(String, String)] {
-        guard let player else { return [("Engine", "AetherEngine (not started)")] }
-        var rows: [(String, String)] = [("Engine", "AetherEngine"), ("Route", player.videoRoute),
-                                        ("Video", player.videoFormat), ("Source video", player.sourceVideoFormat),
-                                        ("Audio delivery", player.audioDelivery)]
-        if let profile = player.sourceDolbyVisionProfile { rows.append(("Dolby Vision profile", profile.stringValue)) }
-        if let decoder = player.videoDecoder { rows.append(("Video decoder", decoder)) }
-        if let decoder = player.audioDecoder { rows.append(("Audio decoder", decoder)) }
-        return rows
+        playbackStats(readMeter: nil)
+    }
+
+    func playbackStats(readMeter: ((PlaybackMeterInput) -> Void)?) -> [(String, String)] {
+        let generation = mount
+        guard hasFirstFrame, ownsMount(generation), let player else { return [] }
+        var rows = [("Player", "AetherEngine")]
+        func add(_ name: String, _ value: String?) {
+            if let value { rows.append((name, value)) }
+        }
+        let selected = player.activeAudioTrackID?.intValue
+        let sample = player.playbackReadings ?? [:]
+        let facts = playbackMetadataFacts()
+        add("Container", PlaybackInfo.container(sample["container"] as? String))
+        let route = player.videoRoute
+        switch route {
+        case "loopback": add("Video path", "AVPlayer · HLS remux")
+        case "remoteBypass": add("Video path", "AVPlayer · HLS")
+        case "software": add("Video path", String(localized: "Sample buffer"))
+        default: break
+        }
+        if let size = PlaybackInfo.resolution(facts.width, facts.height) {
+            add("Resolution", size)
+            add("Video codec", PlaybackInfo.videoCodec(sample["videoCodec"] as? String))
+            add("Frame rate", PlaybackInfo.fps(containerFrameRate()))
+            add("Input range", PlaybackInfo.range(player.sourceVideoFormat))
+            add("Renderer range", PlaybackInfo.range(player.videoFormat))
+            if let profile = player.sourceDolbyVisionProfile?.intValue, (1...10).contains(profile) {
+                add("Dolby Vision profile", String(profile))
+            }
+            // Only the sample-buffer path probes the decoder that actually opened.
+            if route == "software" {
+                add("Video decoder", PlaybackInfo.decoder(player.videoDecoder))
+                add("Decoded pixels", PlaybackInfo.pixels(sample["pixels"] as? String))
+                add("Display buffer", PlaybackInfo.pixels(sample["pixelBuffer"] as? String))
+            }
+            add("Measured FPS", PlaybackInfo.fps(sample["observedFPS"] as? Double))
+            if let count = sample["dropped"] as? Int, count >= 0 { add("Dropped", "\(count) total") }
+        }
+        let delivery = player.audioDelivery
+        let pipeline = player.audioDecoder
+        if player.activeAudioTrackID?.intValue == selected {
+            if facts.audioSelected, let selected {
+                let matches = sample["audioID"] as? Int == selected
+                add("Audio codec", PlaybackInfo.audioCodec(facts.audioCodec))
+                add("Audio format", PlaybackInfo.audioFormat(channels: facts.audioChannels,
+                    layout: matches ? sample["layout"] as? String : nil,
+                    rate: matches ? (sample["sampleRate"] as? Int).map(Double.init) : nil))
+            }
+            if delivery != "droppedNoPipeline", delivery != "noAudioInSource", delivery != "none" {
+                add("Audio pipeline", PlaybackInfo.decoder(pipeline))
+            }
+            switch delivery {
+            case "streamCopy": add("Delivery", String(localized: "Stream copy to renderer"))
+            case "bridged": add("Delivery", String(localized: "Audio bridge"))
+            case "decoded": add("Delivery", String(localized: "Decoded PCM"))
+            case "playerManaged": add("Delivery", String(localized: "Managed by AVPlayer"))
+            case "droppedNoPipeline": add("Delivery", String(localized: "No audio pipeline"))
+            case "noAudioInSource": add("Delivery", String(localized: "No audio track"))
+            default: break
+            }
+        }
+        if let rate = sample["bitrateMbps"] as? Double {
+            // Direct HLS reports declared variant bandwidth, not a packet measurement.
+            add(route == "remoteBypass" ? "Indicated bitrate" : "Stream bitrate", PlaybackInfo.bitrate(rate * 1e6))
+        }
+        if readMeter == nil, let transfer = sample["transferMbps"] as? Double {
+            add("Transfer rate", PlaybackInfo.bitrate(transfer * 1e6))
+        }
+        if !player.isSeeking, !awaitingSeekCompletion {
+            let path: PlaybackMeterInput.Path? = switch route {
+            case "software": .sampleBuffer
+            case "loopback": .hlsRemux
+            case "remoteBypass": .hls
+            default: nil
+            }
+            if let path {
+                var input = PlaybackMeterInput(path: path, revision: seekRevision, running: lastPaused == false)
+                if path == .sampleBuffer {
+                    let ahead = player.bufferedPosition - player.currentTime
+                    if ahead > 0 { input.ahead = ahead }
+                } else {
+                    input.ahead = sample["contiguousBuffer"] as? Double
+                    if let start = sample["bufferStart"] as? Double, let end = sample["bufferEnd"] as? Double,
+                       start.isFinite, end.isFinite, start < end { input.cached = start...end }
+                }
+                if let readMeter {
+                    if player.positionIsSettled {
+                        input.dropped = sample["dropped"] as? Int
+                        if path == .sampleBuffer, let queued = sample["queuedFrames"] as? Int, queued > 0 {
+                            input.outputCount = UInt64(queued)
+                        }
+                        input.activeTransferMbps = sample["transferMbps"] as? Double
+                        input.bytes = sample["inputBytes"] as? Int64
+                        input.sourceEpoch = sample["sourceEpoch"] as? UInt64
+                        input.totalFrameDelay = sample["frameDelay"] as? Double
+                        // A loopback consumer can drain local fragments while its
+                        // source reader is idle, or refill at a different rate.
+                        if path == .hlsRemux, let bytes = sample["sourceBytes"] as? Int64, bytes > 0 {
+                            input.sourceBytes = bytes
+                        }
+                        readMeter(input)
+                    }
+                } else {
+                    add("Buffer", PlaybackInfo.buffer(input.ahead))
+                }
+            }
+        }
+        return ownsMount(generation) ? rows : []
     }
 
     func setHardwareDecoding(_ on: Bool) {}
     var hardwareDecoding: Bool { true }
     func setAudioOutputMode(_ mode: AudioOutputMode) {}
+
+    /// Local, user-initiated requests stay separate from the periodic community capture path.
+    func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
+                           completion: @escaping (VortXAetherBridgeImage) -> Void) {
+        let generation = mount
+        let valid = { [weak self] in
+            guard let self else { return false }
+            return hasFirstFrame && ownsMount(generation) && current()
+        }
+        guard seconds.isFinite, seconds >= 0, valid() else { return }
+        player?.requestScrubImage?(at: seconds, current: valid) { image in
+            guard valid() else { return }
+            completion(image)
+        }
+    }
 
     func captureFrameJPEGData(maxWidth: CGFloat, completion: @escaping (Data?) -> Void) { completion(nil) }
     var hdrAvailable: Bool {
@@ -837,6 +1066,16 @@ final class AetherEngineController: NSObject, PlayerEngine {
         return ["pq", "hlg", "dolbyVision"].contains(player.videoDynamicRange)
     }
     var playbackPositionSeconds: Double { player?.currentTime ?? 0 }
+
+    var replayMediaEligible: Bool {
+        activeLoadToken != nil && hasFirstFrame && nativeMediaAdmission?() != false && player?.canSeek == true
+    }
+
+    var replayTransportReady: Bool {
+        replayMediaEligible && !awaitingSeekCompletion && player?.positionIsSettled == true && player?.isSeeking == false
+    }
+
+    var replayAudioMuted: Bool? { player == nil ? nil : isMuted }
 
     func setVolume(_ volume0to100: Double) {
         userVolume = min(max(volume0to100, 0), 100)

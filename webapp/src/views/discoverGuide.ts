@@ -1,3 +1,4 @@
+import { displayText } from "../lib/displayText";
 import { supportsResource, type CatalogRef } from "../lib/addon";
 import { escapeHtml } from "../lib/dom";
 import { readProviderText } from "../lib/responseBytes";
@@ -46,7 +47,7 @@ export function mountGuide(dialog: HTMLElement, url: string, item: MetaItem, cur
     const times = new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
     body.innerHTML = rows.length ? `<ol>${rows.map(p => `<li tabindex="0">
       <time datetime="${new Date(p.start).toISOString()}">${p.start < start.getTime() ? "Previous day " : ""}${escapeHtml(times.format(p.start))}</time>
-      <span>${escapeHtml(p.title)}</span></li>`).join("")}</ol>` : "Nothing listed for this day.";
+      <span>${escapeHtml(displayText(p.title))}</span></li>`).join("")}</ol>` : "Nothing listed for this day.";
   }
   days.forEach((button, index) => button.addEventListener("click", () => { selected = index; showDay(); }));
 

@@ -10,5 +10,6 @@ xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/InfuseRetur
 "$dir/policy"
 xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/InfuseReturn.swift app/SourcesShared/InfuseDeepLink.swift \
   app/SourcesShared/ReceiverURLPolicy.swift app/SourcesShared/SourcePlayerChoicePolicy.swift \
+  app/SourcesShared/SourceIndexContract.swift app/SourcesShared/VidHubHandoff.swift \
   app/Sources/ExternalPlayer.swift app/SourcesTV/ExternalPlayers.swift app/Tests/ExternalPlayerHandoffContractTests.swift -o "$dir/handoff"
 "$dir/handoff"

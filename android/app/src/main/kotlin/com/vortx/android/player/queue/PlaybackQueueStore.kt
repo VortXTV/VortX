@@ -3,6 +3,7 @@ package com.vortx.android.player.queue
 import android.content.Context
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.episodes.episodeBookChanges
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -103,15 +104,40 @@ internal class PlaybackQueueStore internal constructor(
     fun appendCandidatesIfCurrent(
         owner: ContinueWatchingOwner,
         items: List<MetaItem>,
+        playNext: Boolean = false,
         lockFreeAdmission: () -> Boolean,
     ): Boolean = mutate(owner) { state ->
-        if (lockFreeAdmission()) PlaybackQueueModel.appendCandidates(state, owner, items) else null
+        when {
+            !lockFreeAdmission() -> null
+            playNext -> items.singleOrNull()?.let { PlaybackQueueModel.add(state, owner, it, playNext = true) }
+            else -> PlaybackQueueModel.appendCandidates(state, owner, items)
+        }
     }
 
     fun move(owner: ContinueWatchingOwner, id: String, delta: Int): Boolean =
         mutate(owner) { PlaybackQueueModel.move(it, owner, id, delta) }
     fun remove(owner: ContinueWatchingOwner, id: String): Boolean =
         mutate(owner) { PlaybackQueueModel.remove(it, owner, id) }
+
+    fun moveVisible(visible: PlaybackQueueState, id: String, delta: Int) = editVisible(visible, id) { state, owner ->
+        PlaybackQueueModel.move(state, owner, id, delta, visible.entries)
+    }
+
+    fun removeVisible(visible: PlaybackQueueState, id: String) = editVisible(visible, id) { state, owner ->
+        PlaybackQueueModel.remove(state, owner, id)
+    }
+
+    private fun editVisible(
+        visible: PlaybackQueueState,
+        id: String,
+        edit: (PlaybackQueueState, ContinueWatchingOwner) -> PlaybackQueueState?,
+    ): Boolean {
+        val owner = visible.owner ?: return false
+        val token = PlaybackQueueModel.capture(visible, owner, id) ?: return false
+        return mutate(owner) { state ->
+            if (PlaybackQueueModel.accepts(state, owner, token)) edit(state, owner) else null
+        }
+    }
 
     /** Snapshot only the exact current owner before/after the monitor read; never substitute a successor. */
     fun playlistSnapshot(owner: ContinueWatchingOwner): PlaybackQueuePlaylistSnapshot? {
@@ -129,7 +155,7 @@ internal class PlaybackQueueStore internal constructor(
 
     fun capture(owner: ContinueWatchingOwner, id: String): PlaybackQueueToken? {
         if (ownerNow() != owner) return null
-        val token = synchronized(monitor) { PlaybackQueueModel.capture(_state.value, owner, id) }
+        val token = synchronized(monitor) { PlaybackQueueModel.capture(_state.value, owner, id, episodeBookChanges.value) }
         return token?.takeIf { ownerNow() == owner }
     }
 
@@ -176,11 +202,14 @@ internal class PlaybackQueueStore internal constructor(
     fun accepts(token: PlaybackQueueToken): Boolean {
         val owner = ownerNow() ?: return false
         val accepted = synchronized(monitor) { PlaybackQueueModel.accepts(_state.value, owner, token) }
-        return accepted && ownerNow() == token.owner
+        return accepted && ownerNow() == token.owner && token.episodeRevision == episodeBookChanges.value
     }
     /** Call only AFTER the existing resolved-playback onPlay admission accepted this exact request. */
     fun consumeAfterAccepted(token: PlaybackQueueToken): Boolean =
-        mutate(token.owner) { PlaybackQueueModel.consumeAfterAccepted(it, token.owner, token) }
+        mutate(token.owner) {
+            if (token.episodeRevision == episodeBookChanges.value) PlaybackQueueModel.consumeAfterAccepted(it, token.owner, token)
+            else null
+        }
 
     private fun mutate(owner: ContinueWatchingOwner, transform: (PlaybackQueueState) -> PlaybackQueueState?): Boolean {
         if (ownerNow() != owner) return false

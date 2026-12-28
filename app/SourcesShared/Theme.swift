@@ -172,9 +172,11 @@ extension View {
     }
     func sectionTitleStyle() -> some View {
         font(Theme.Typography.sectionTitle).tracking(-0.3).foregroundStyle(Theme.Palette.textPrimary)
+            .accessibilityAddTraits(.isHeader)
     }
     func screenTitleStyle() -> some View {
         font(Theme.Typography.screenTitle).tracking(-1).foregroundStyle(Theme.Palette.textPrimary)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 

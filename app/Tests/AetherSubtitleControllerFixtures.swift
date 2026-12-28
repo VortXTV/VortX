@@ -54,7 +54,10 @@ enum LegacyWatchOwnership {
 enum CredentialPublicationOutbox {
     struct SubtitleEffectLease: Sendable {}
     struct SubtitleRendererRegistration: Sendable {}
-    static func tryBeginSubtitleEffect(_ owner: Int) -> SubtitleEffectLease? { .init() }
+    static let permitsEffects = OSAllocatedUnfairLock(initialState: true)
+    static func tryBeginSubtitleEffect(_ owner: Int) -> SubtitleEffectLease? {
+        permitsEffects.withLock { $0 } ? .init() : nil
+    }
     static func endSubtitleEffect(_ lease: SubtitleEffectLease) {}
     static func unregisterSubtitleRenderer(_ registration: SubtitleRendererRegistration) -> Bool { true }
     static func registerSubtitleRenderer(_ lease: SubtitleEffectLease,

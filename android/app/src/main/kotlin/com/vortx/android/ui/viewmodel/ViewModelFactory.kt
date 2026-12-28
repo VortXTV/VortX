@@ -12,6 +12,7 @@ import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.library.WatchlistStore
 import com.vortx.android.home.SimklRailsModel
@@ -51,6 +52,8 @@ class StremioXViewModelFactory(
         val preferredEpisode: PreferredEpisode? = null,
         val continueWatchingAdmission: com.vortx.android.home.ContinueWatchingAdmission? = null,
         val liveStation: com.vortx.android.iptv.LiveStationSelection? = null,
+        val seriesMix: com.vortx.android.ui.library.SeriesMixLaunch? = null,
+        val queueAdmission: (suspend (MetaDetail) -> Boolean)? = null,
     )
 
     @Suppress("UNCHECKED_CAST")
@@ -120,7 +123,8 @@ class StremioXViewModelFactory(
             val context = requireNotNull(appContext) {
                 "DetailViewModel requires an app Context (debrid keys + source-list assembly)"
             }
-            DetailViewModel(repo, args.type, args.id, context, args.name, args.preferredEpisode, args.continueWatchingAdmission, args.liveStation) as T
+            DetailViewModel(repo, args.type, args.id, context, args.name, args.preferredEpisode,
+                args.continueWatchingAdmission, args.liveStation, args.seriesMix, args.queueAdmission) as T
         }
         else -> throw IllegalArgumentException("Unknown ViewModel: ${modelClass.name}")
     }

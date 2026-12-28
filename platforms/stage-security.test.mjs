@@ -13,7 +13,8 @@ test('packaged TV inherits the actual Pages CSP before script/resource parsing',
   const stage = secureHtml(html, policy);
   const position = stage.indexOf('http-equiv="Content-Security-Policy"');
   assert(position > stage.indexOf('<head>') && position < stage.indexOf('<meta charset='));
-  assert(position < stage.indexOf('<script') && position < stage.indexOf('<link'));
+  assert(position < stage.search(/<script\b/i), 'CSP must precede the first script');
+  assert(position < stage.search(/<link\b/i), 'CSP must precede the first link');
   assert(stage.includes('media-src &#39;') === false, 'single quotes need no HTML attribute escaping');
   assert(policy.includes('connect-src') && policy.includes('https:') && policy.includes('worker-src') && policy.includes('blob:'));
   assert(policy.includes('frame-src https://www.youtube-nocookie.com'));
@@ -49,9 +50,16 @@ test('shared package engine requirements gate old Node and wrong npm', () => {
   for (const version of ['18.20.0', belowFloor, `${minimum}-pre`, 'unknown']) assert.throws(() => checkRuntime(manifest, version, manifest.engines.npm));
   assert.throws(() => checkRuntime(manifest, '26.7.0', '10.0.0'));
 });
+test('TV builds use package-relative assets and leave the hosted web output alone', () => {
+  const builder = read('platforms/build-tv.sh');
+  const runtime = builder.indexOf('--check-runtime');
+  const build = builder.indexOf('npm run build -- --base=./ --outDir "$DIST"');
+  assert(runtime >= 0 && build > runtime);
+  assert(builder.includes('DIST="$(mktemp -d "$ROOT/platforms/$PLATFORM/.stage.XXXXXX")"'));
+  assert(builder.indexOf('mv "$DIST" "$STAGE"') > build);
+});
 test('builder secures the stage before any SDK invocation; Tizen has no wildcard document-navigation grant', () => {
   const builder = read('platforms/build-tv.sh');
-  assert(builder.indexOf('--check-runtime') < builder.indexOf('( cd "$WEBAPP" && npm run build )'));
   assert(builder.indexOf('"$STAGE" "$WEBAPP/public/_headers"') < builder.indexOf('ares-package "$STAGE"'));
   assert(builder.indexOf('"$STAGE" "$WEBAPP/public/_headers"') < builder.indexOf('tizen build-web'));
   const xml = read('platforms/tizen/config.xml');

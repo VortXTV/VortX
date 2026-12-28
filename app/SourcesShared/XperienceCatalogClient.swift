@@ -110,7 +110,8 @@ enum XperienceCatalogClient {
             return CoreMeta(id: preview.id, type: preview.type, name: preview.name,
                             poster: preview.poster, posterShape: preview.posterShape, logo: preview.logo,
                             background: preview.background, description: preview.description,
-                            releaseInfo: preview.releaseInfo, links: links.isEmpty ? nil : links)
+                            releaseInfo: preview.releaseInfo, links: links.isEmpty ? nil : links,
+                            released: preview.released, releaseDate: preview.releaseDate)
         }
     }
 }

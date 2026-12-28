@@ -98,6 +98,7 @@ enum NZBIndexerConnectionTest {
         /// nil when nothing was sent (the address or key was refused first).
         let elapsedMilliseconds: Int?
         let requests: [Step]
+        var quota: NZBQuota?
     }
 
     // MARK: - Choosing the key
@@ -145,9 +146,11 @@ enum NZBIndexerConnectionTest {
         }
         let live = NZBIndexerTestSession(origin: origin)
         defer { live.close() }
-        return try await run(endpoint: endpoint, apiKey: apiKey, isCurrent: isCurrent) { url, timeLeft in
+        var report = try await run(endpoint: endpoint, apiKey: apiKey, isCurrent: isCurrent) { url, timeLeft in
             try await live.fetch(url, timeout: timeLeft)
         }
+        report.quota = live.observations.latest
+        return report
     }
 
     static func run(endpoint: String, apiKey: String, timeout: TimeInterval = timeout,

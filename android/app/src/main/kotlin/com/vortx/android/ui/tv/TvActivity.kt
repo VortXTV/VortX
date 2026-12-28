@@ -2,7 +2,9 @@ package com.vortx.android.ui.tv
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.KeyEvent
 import android.media.tv.TvContract
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.CompositionLocalProvider
@@ -12,11 +14,13 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import com.vortx.android.tv.AndroidListProvider
 import com.vortx.android.tv.LaunchResult
 import androidx.activity.ComponentActivity
+import kotlinx.coroutines.flow.MutableSharedFlow
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.vortx.android.player.PlayerPipBridge
+import com.vortx.android.player.PlayerPipHost
+import com.vortx.android.trailer.PreviewWake
 import com.vortx.android.ui.components.AccountStartupLoading
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -34,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.isActive
@@ -60,6 +65,28 @@ internal val LocalTvListHost = staticCompositionLocalOf<TvActivity?> { null }
 /// way the phone does (the source ranking's `isKids` gate lives inside [DetailViewModel], so it applies on
 /// TV with no extra code). Splash + edge-to-edge mirror [com.vortx.android.MainActivity].
 class TvActivity : ComponentActivity() {
+    internal val pictureHost = PlayerPipHost()
+    internal val previewInput = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    internal val previewWake = PreviewWake()
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        previewWake.consume(event.keyCode, event.downTime, event.action == KeyEvent.ACTION_DOWN) ||
+            super.dispatchKeyEvent(event)
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        previewInput.tryEmit(Unit)
+    }
+
+    // The player observes only trigger axes. Keep normal D-pad and stick navigation with Android.
+    internal var playerGamepadMotion: ((MotionEvent) -> Unit)? = null
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        playerGamepadMotion?.invoke(event)
+        return super.dispatchGenericMotionEvent(event)
+    }
+
     private val deepLinks = ActivityDeepLinkDelivery()
     internal var listToken by mutableStateOf<String?>(null)
     private var requestId: Long? = null
@@ -105,6 +132,7 @@ class TvActivity : ComponentActivity() {
         // the default fade is fine at 10 feet.
         installSplashScreen()
         super.onCreate(savedInstanceState)
+        if (!pictureHost.install(this)) return
         deepLinks.restore(savedInstanceState)
         requestId = savedInstanceState?.getLong("vortx.preview.request")?.takeIf { it > 0 }
         listToken = savedInstanceState?.getString("vortx.preview.token")
@@ -142,15 +170,20 @@ class TvActivity : ComponentActivity() {
                         app.awaitAccountSyncStartup()
                         val repo = app.catalogRepository
                         var published: Triple<PlaybackOwnerToken, WatchNextOwnerStamp, WatchNextPublication>? = null
-                        repo.ctxUpdates().onStart { emit(Unit) }.flowOn(Dispatchers.IO).conflate().collect {
+                        val updates = repo.ctxUpdates().onStart { emit(Unit) }.flowOn(Dispatchers.IO)
+                        updates.combine(app.liveLocks.contentChanges) { _, rules -> rules }.conflate().collect { rules ->
                             val previous = published
                             published = withContext(Dispatchers.IO) {
                                 val epoch = PlaybackOwnerEpoch.capture() ?: return@withContext null
                                 val mount = app.captureWatchNextMount(epoch) ?: return@withContext null
-                                val admit: (() -> Boolean) -> Boolean = { write -> mount.admit { isActive && write() } }
+                                val admit: (() -> Boolean) -> Boolean = { write ->
+                                    mount.admit { isActive && app.liveLocks.contentChanges.value === rules && write() }
+                                }
                                 val stamp = WatchNextPublisher.prepareMountedOwner(applicationContext, mount.identity, admit)
                                     ?: return@withContext null
-                                val candidate = watchNextPublication(mount.owner, repo.continueWatchingSnapshot(mount.owner))
+                                val candidate = watchNextPublication(mount.owner, repo.continueWatchingSnapshot(mount.owner),
+                                    (repo as? com.vortx.android.engine.NativeCatalogRepository)?.livePolicy(mount.owner)
+                                        ?: app.liveLocks.read(mount.owner.accountSlot).rules)
                                     ?: return@withContext null
                                 val projection = Triple(epoch, stamp, candidate)
                                 if (projection == previous) return@withContext previous
@@ -168,13 +201,6 @@ class TvActivity : ComponentActivity() {
         listToken = null
         if (!routePreview(intent)) deepLinks.route(intent, forceNewDelivery = true)
         setIntent(intent)
-    }
-
-    /// TV shares the phone Activity's pre-S Home-press PiP bridge. The bridge is intentionally a no-op
-    /// on API 31+ where params-based auto-enter owns the transition.
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        PlayerPipBridge.onUserLeaveHint()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

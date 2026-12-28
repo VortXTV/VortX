@@ -77,22 +77,28 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
     /// for the same reason `planToWatch` is: three authenticated POSTs fired together is exactly the burst shape
     /// that gets rate-limited.
     func ratings(expectedSession: SIMKLSessionID) async throws -> SIMKLRatingsResponse {
+        let permit = ServiceHealthHistory.shared.batchPermit()
         _ = try await auth.validToken(for: expectedSession)
         var movies: [SIMKLRatingEntry] = []
         var shows: [SIMKLRatingEntry] = []
         var anime: [SIMKLRatingEntry] = []
         for type in SIMKLListType.allCases {
             do {
-                let leg = try await ratingsRead(type: type, expectedSession: expectedSession)
+                let leg = try await ServiceHealthHistory.$batch.withValue(permit) {
+                    try await ratingsRead(type: type, expectedSession: expectedSession)
+                }
                 movies += leg.movies ?? []
                 shows += leg.shows ?? []
                 anime += leg.anime ?? []
             } catch SIMKLError.sessionChanged {
                 throw SIMKLError.sessionChanged
             } catch {
+                // A passive import is additive. A user-requested reconciliation requires all three legs.
+                if TrackerViewer.origin != nil { throw error }
                 continue
             }
         }
+        if let owner = TrackerViewer.origin, !(await owner.isCurrent()) { throw SIMKLError.sessionChanged }
         return SIMKLRatingsResponse(movies: movies, shows: shows, anime: anime)
     }
 
@@ -107,6 +113,7 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
         )
         // SIMKL answers an EMPTY BODY for a type the user has rated nothing in; that is a success with zero rows.
         guard !data.isEmpty else { return SIMKLRatingsResponse(movies: nil, shows: nil, anime: nil) }
+        if TrackerViewer.origin != nil, (try? OwnerHistoryExactJSON.Object(data)) == nil { throw SIMKLError.decoding }
         return try decode(SIMKLRatingsResponse.self, from: data)
     }
 
@@ -138,13 +145,19 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
         status: SIMKLListStatus,
         expectedSession: SIMKLSessionID
     ) async throws -> [SIMKLListEntry] {
+        let viewer = TrackerViewer.origin
         let data = try await read(
             path: "/sync/all-items/\(type.rawValue)/\(status.rawValue)",
-            expectedSession: expectedSession
+            expectedSession: expectedSession,
+            beforeDispatch: {
+                guard let viewer else { return true }
+                return await viewer.isCurrent()
+            }
         )
         // SIMKL answers an EMPTY BODY (not `{}`) for a list with nothing in it. That is a success with zero
         // rows, so it must not surface as a decode error the caller might treat as an outage.
         guard !data.isEmpty else { return [] }
+        if status == .dropped, (try? OwnerHistoryExactJSON.Object(data)) == nil { throw SIMKLError.decoding }
         let response = try decode(SIMKLAllItemsResponse.self, from: data)
         switch type {
         case .movies:
@@ -154,6 +167,10 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
             }
         case .shows, .anime:
             let rows = (type == .anime ? response.anime : response.shows) ?? []
+            if status == .dropped {
+                guard type == .shows, response.movies?.isEmpty != false, response.anime?.isEmpty != false,
+                      rows.allSatisfy({ $0.status == status.rawValue && $0.show != nil }) else { throw SIMKLError.decoding }
+            }
             return rows.compactMap { entry in
                 guard let show = entry.show else { return nil }
                 return Self.entry(ids: show.ids, title: show.title, added: entry.addedToWatchlistAt, type: type)
@@ -173,14 +190,13 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
     /// Signing-in state is checked ONCE up front so "not connected" surfaces as a thrown error rather than
     /// as an innocent-looking empty list, which the rail would otherwise render as "you have nothing saved".
     func planToWatch(expectedSession: SIMKLSessionID) async throws -> [SIMKLListEntry] {
+        let permit = ServiceHealthHistory.shared.batchPermit()
         _ = try await auth.validToken(for: expectedSession)
         var out: [SIMKLListEntry] = []
         for type in SIMKLListType.allCases {
-            out += try await list(
-                type: type,
-                status: .planToWatch,
-                expectedSession: expectedSession
-            )
+            out += try await ServiceHealthHistory.$batch.withValue(permit) {
+                try await list(type: type, status: .planToWatch, expectedSession: expectedSession)
+            }
         }
         return out
     }
@@ -205,7 +221,9 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
         guard ["/sync/activities", "/sync/playback", "/sync/all-items/movies", "/sync/all-items/shows", "/sync/all-items/anime"].contains(path) else { throw SIMKLError.badURL }
         return try await read(path: path, expectedSession: session, query: query)
     }
-    private func read(path: String, expectedSession: SIMKLSessionID, query: [String: String] = [:]) async throws -> Data {
+    private func read(path: String, expectedSession: SIMKLSessionID, query: [String: String] = [:],
+                      beforeDispatch: (@Sendable () async -> Bool)? = nil) async throws -> Data {
+        let health = ServiceHealthHistory.shared.begin(.simkl)
         let token = try await auth.validToken(for: expectedSession)
         guard var components = URLComponents(string: SIMKLAuth.apiBase + path) else { throw SIMKLError.badURL }
         components.queryItems = SIMKLAuth.requiredQueryItems + query.keys.sorted().map { URLQueryItem(name: $0, value: query[$0]) }
@@ -218,12 +236,17 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
         request.setValue(SIMKLAuth.clientID, forHTTPHeaderField: "simkl-api-key")
         request.setValue(SIMKLAuth.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let beforeDispatch, !(await beforeDispatch()) { throw SIMKLError.sessionChanged }
+        let timing = health?.startingNow()
         let (data, status) = try await perform(
-            request,
+            request, timing: timing,
             maxResponseBytes: AuthenticatedHTTPTransport.snapshotResponseLimit
         )
+        let received = ContinuousClock.now
         guard await auth.sessionID == expectedSession else { throw SIMKLError.sessionChanged }
+        ServiceHealthHistory.shared.finish(timing, .http(status), at: received)
         try expectSuccess(status)
+        guard beforeDispatch == nil || status == 200 else { throw SIMKLError.decoding }
         return data
     }
 
@@ -248,7 +271,22 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
         body: T,
         expectedSession: SIMKLSessionID
     ) async throws -> Int {
+        let health = ServiceHealthHistory.shared.begin(.simkl)
         try await rateGate()
+        let attempt = TrackerDestination.attempt
+        if path == "/sync/ratings" || path == "/sync/ratings/remove" {
+            guard let attempt, let items = body as? SIMKLRatingItems, attempt.change.simklItems(at: attempt.date) == items,
+                  (attempt.change.action == .remove) == (path == "/sync/ratings/remove") else { throw SIMKLError.badURL }
+        } else if path == "/sync/add-to-list" {
+            guard let items = body as? SIMKLSyncItems else { throw SIMKLError.badURL }
+            if let attempt {
+                guard attempt.change.dropItems == items else { throw SIMKLError.badURL }
+            } else {
+                guard (items.shows ?? []).allSatisfy({ $0.to == SIMKLListStatus.planToWatch.rawValue }),
+                      (items.movies ?? []).allSatisfy({ $0.to == SIMKLListStatus.planToWatch.rawValue })
+                else { throw SIMKLError.badURL }
+            }
+        }
         let bodyData = try JSONEncoder().encode(body)
         let transport = transport
         let status: Int = try await auth.performSessionBoundWrite(
@@ -268,22 +306,41 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
             request.setValue(SIMKLAuth.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.httpBody = bodyData
-            if path == "/sync/history" {
-                guard let viewer = TrackerViewer.origin, await viewer.isCurrent(),
-                      ExternalSyncToggle.isOn(ExternalSyncToggle.simklScrobble) else { throw SIMKLError.sessionChanged }
+            let key: String
+            switch path {
+            case "/sync/history": key = ExternalSyncToggle.simklScrobble
+            case "/sync/add-to-list": key = ExternalSyncToggle.simklWatchlist
+            case "/sync/ratings", "/sync/ratings/remove": key = ExternalSyncToggle.simklRatings
+            default: throw SIMKLError.badURL
             }
+            guard SIMKLAuth.isConfigured, let viewer = TrackerViewer.origin,
+                  await TrackerViewer.capture(key) == viewer, !Task.isCancelled,
+                  ExternalSyncToggle.isOn(key) else { throw SIMKLError.sessionChanged }
+            let timing = health?.startingNow()
             do {
                 let response = try await transport.send(
                     request,
                     allowedHosts: ["api.simkl.com"],
-                    maxResponseBytes: AuthenticatedHTTPTransport.controlResponseLimit
+                    maxResponseBytes: AuthenticatedHTTPTransport.controlResponseLimit,
+                    reportNotSent: attempt != nil
                 )
+                ServiceHealthHistory.shared.finish(timing, .http(response.statusCode))
+                if let attempt, (200..<300).contains(response.statusCode),
+                   !attempt.change.confirms(response.statusCode, response.data) {
+                    throw SIMKLError.decoding
+                }
                 return response.statusCode
+            } catch AuthenticatedHTTPTransportError.requestNotSent {
+                throw AuthenticatedHTTPTransportError.requestNotSent
+            } catch SIMKLError.decoding {
+                throw SIMKLError.decoding
             } catch {
+                ServiceHealthHistory.shared.finish(timing, .transport(error))
                 throw SIMKLError.transport("SIMKL request failed.")
             }
         }
-        if status == 401 || status == 403 {
+        // A forbidden operation may indicate a missing scope. It does not invalidate the account.
+        if status == 401 {
             await auth.signOut(ifCurrent: expectedSession)
         }
         try expectSuccess(status)
@@ -294,6 +351,7 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
     /// SIMKL models as a POST even though it retrieves. NOT rate-gated: it is a read (the S-3 gate exists for the
     /// 1-POST/sec WRITE limit, and gating reads would serialize convergence behind a user's "mark watched").
     private func readPost(path: String, expectedSession: SIMKLSessionID) async throws -> Data {
+        let health = ServiceHealthHistory.shared.begin(.simkl)
         let token = try await auth.validToken(for: expectedSession)
         guard var components = URLComponents(string: SIMKLAuth.apiBase + path) else { throw SIMKLError.badURL }
         components.queryItems = SIMKLAuth.requiredQueryItems
@@ -306,12 +364,17 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
         request.setValue(SIMKLAuth.clientID, forHTTPHeaderField: "simkl-api-key")
         request.setValue(SIMKLAuth.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let owner = TrackerViewer.origin, !(await owner.isCurrent()) { throw SIMKLError.sessionChanged }
+        let timing = health?.startingNow()
         let (data, status) = try await perform(
-            request,
+            request, timing: timing,
             maxResponseBytes: AuthenticatedHTTPTransport.snapshotResponseLimit
         )
+        let received = ContinuousClock.now
         guard await auth.sessionID == expectedSession else { throw SIMKLError.sessionChanged }
+        ServiceHealthHistory.shared.finish(timing, .http(status), at: received)
         try expectSuccess(status)
+        guard TrackerViewer.origin == nil || status == 200 else { throw SIMKLError.decoding }
         return data
     }
 
@@ -331,7 +394,7 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
     }
 
     private func perform(
-        _ request: URLRequest,
+        _ request: URLRequest, timing: ServiceHealthHistory.Request?,
         maxResponseBytes: Int
     ) async throws -> (Data, Int) {
         do {
@@ -342,6 +405,7 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
             )
             return (response.data, response.statusCode)
         } catch {
+            ServiceHealthHistory.shared.finish(timing, .transport(error))
             throw SIMKLError.transport("SIMKL request failed.")
         }
     }
@@ -349,7 +413,7 @@ actor SIMKLService: SIMKLContinueWatchingTransport {
     private func expectSuccess(_ status: Int) throws {
         switch status {
         case 200..<300: return
-        case 401, 403: throw SIMKLError.notSignedIn
+        case 401: throw SIMKLError.notSignedIn
         default: throw SIMKLError.server(status: status)
         }
     }

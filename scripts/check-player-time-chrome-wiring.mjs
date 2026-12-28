@@ -20,7 +20,8 @@ function section(text, start, end, label = start) {
 // Apple TV: the label is a stop of its own, cycles on Select, follows the playback rate and redraws every second
 // only while it shows a time of day; the clock sits on the bar; the bar stays while paused or while VoiceOver runs.
 const tv = read('app/SourcesTV/TVPlayerView.swift');
-check(/private enum Control: Hashable \{[^}]*\btimeLabel\b/.test(tv), 'TV: the time label is a Control the remote can select');
+check(/private enum Control: String, Hashable \{\s*case\b[^}]*\btimeLabel\b/.test(tv) &&
+      tv.includes('case .select: activate(selected)'), 'TV: the time label is a Control the remote can select');
 check(tv.includes('@AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode)'), 'TV: the player reads the saved time label mode');
 check(tv.includes('@AppStorage(PlayerTimeLabelCore.Keys.showClock)'), 'TV: the player reads the clock setting');
 check(!tv.includes('endsAtClock'), 'TV: the fixed-rate Ends at line is gone');

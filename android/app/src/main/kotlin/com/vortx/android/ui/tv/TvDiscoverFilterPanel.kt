@@ -30,6 +30,9 @@ import com.vortx.android.model.AdvancedDiscoverFilters
 import com.vortx.android.model.GenreFilterState
 import com.vortx.android.model.selectedDecadeStarts
 import com.vortx.android.model.toggleDecade
+import com.vortx.android.ui.components.DiscoverDrawAccess
+import com.vortx.android.ui.components.DiscoverFilterDraft
+import com.vortx.android.ui.components.DiscoverRefinementFields
 import com.vortx.android.ui.theme.VortXTheme
 
 private data class TvDiscoverFilterChip(
@@ -41,11 +44,12 @@ private data class TvDiscoverFilterChip(
 )
 
 @Composable
-fun TvDiscoverFilterPanel(
-    filters: AdvancedDiscoverFilters,
+internal fun TvDiscoverFilterPanel(
+    draft: DiscoverFilterDraft,
     genreOptions: List<String>,
     showSeasons: Boolean,
-    onChange: (AdvancedDiscoverFilters) -> Unit,
+    access: DiscoverDrawAccess?,
+    onApply: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val doneFocus = remember { FocusRequester() }
@@ -57,8 +61,7 @@ fun TvDiscoverFilterPanel(
             modifier = Modifier
                 .fillMaxSize()
                 .background(VortXTheme.colors.control)
-                .verticalScroll(rememberScrollState())
-                .padding(vertical = TvDimens.edge),
+                .padding(top = TvDimens.edge),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
             Row(
@@ -68,129 +71,151 @@ fun TvDiscoverFilterPanel(
             ) {
                 Text(stringResource(R.string.discover_filters), style = VortXTheme.type.screenTitle)
                 Spacer(Modifier.weight(1f))
-                if (filters.isActive) {
+                if (draft.active) {
                     TvFilterChip(
                         label = stringResource(R.string.discover_clear_all),
                         selected = false,
-                        onClick = { onChange(AdvancedDiscoverFilters.EMPTY) },
+                        onClick = { draft.replace() },
                     )
                 }
                 TvFilterChip(
+                    label = stringResource(R.string.discover_draw_cancel),
+                    selected = false,
+                    onClick = onDismiss,
+                )
+                TvFilterChip(
                     label = stringResource(R.string.discover_done),
                     selected = true,
-                    onClick = onDismiss,
+                    onClick = onApply,
+                    enabled = draft.valid,
                     modifier = Modifier.focusRequester(doneFocus),
                 )
             }
 
-            if (genreOptions.isNotEmpty()) {
-                TvFilterSection(
-                    title = R.string.discover_genres,
-                    caption = R.string.discover_genre_caption,
-                    chips = genreOptions.map { genre ->
-                        val state = filters.genreState(genre)
-                        TvDiscoverFilterChip(
-                            key = "genre:$genre",
-                            label = when (state) {
-                                GenreFilterState.OFF -> genre
-                                GenreFilterState.INCLUDE -> "+ $genre"
-                                GenreFilterState.EXCLUDE -> "- $genre"
-                            },
-                            selected = state != GenreFilterState.OFF,
-                            stateDescription = when (state) {
-                                GenreFilterState.OFF -> null
-                                GenreFilterState.INCLUDE -> stringResource(R.string.discover_genre_included, genre)
-                                GenreFilterState.EXCLUDE -> stringResource(R.string.discover_genre_excluded, genre)
-                            },
-                            onClick = { onChange(filters.cycleGenre(genre)) },
-                        )
-                    },
-                )
-            }
+            TvDiscoverFilterBody(draft, genreOptions, showSeasons, access)
+        }
+        LaunchedEffect(Unit) { doneFocus.requestFocus() }
+    }
+}
 
-            val selectedDecades = filters.selectedDecadeStarts()
-            TvFilterSection(
-                title = R.string.discover_release_years,
-                caption = R.string.discover_year_caption,
-                chips = AdvancedDiscoverFilterOptions.decades.map { decade ->
-                    TvDiscoverFilterChip(
-                        key = "decade:${decade.start}",
-                        label = tvDecadeLabel(decade.start),
-                        selected = decade.start in selectedDecades,
-                        onClick = { onChange(filters.toggleDecade(decade)) },
-                    )
-                } + TvDiscoverFilterChip(
-                    key = "upcoming",
-                    label = stringResource(R.string.discover_upcoming_only),
-                    selected = filters.upcomingOnly,
-                    onClick = { onChange(filters.copy(upcomingOnly = !filters.upcomingOnly)) },
-                ),
-            )
+@Composable
+private fun TvDiscoverFilterBody(
+    draft: DiscoverFilterDraft, genreOptions: List<String>, showSeasons: Boolean, access: DiscoverDrawAccess?,
+) {
+    val filters = draft.filters
+    val onChange = { next: AdvancedDiscoverFilters -> draft.filters = next }
+    Column(
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = TvDimens.edge),
+        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+    ) {
+        DiscoverRefinementFields(draft, access, tv = true, modifier = Modifier.padding(horizontal = TvDimens.edge))
 
+        if (genreOptions.isNotEmpty()) {
             TvFilterSection(
-                title = R.string.discover_age_rating,
-                chips = AdvancedDiscoverFilterOptions.ageRatings.map { rating ->
+                title = R.string.discover_genres,
+                caption = R.string.discover_genre_caption,
+                chips = genreOptions.map { genre ->
+                    val state = filters.genreState(genre)
                     TvDiscoverFilterChip(
-                        key = "rating:$rating",
-                        label = rating,
-                        selected = rating in filters.ageRatings,
-                        onClick = {
-                            onChange(
-                                filters.copy(
-                                    ageRatings = filters.ageRatings.toMutableSet().apply {
-                                        if (!add(rating)) remove(rating)
-                                    },
-                                ),
-                            )
+                        key = "genre:$genre",
+                        label = when (state) {
+                            GenreFilterState.OFF -> genre
+                            GenreFilterState.INCLUDE -> "+ $genre"
+                            GenreFilterState.EXCLUDE -> "- $genre"
                         },
+                        selected = state != GenreFilterState.OFF,
+                        stateDescription = when (state) {
+                            GenreFilterState.OFF -> null
+                            GenreFilterState.INCLUDE -> stringResource(R.string.discover_genre_included, genre)
+                            GenreFilterState.EXCLUDE -> stringResource(R.string.discover_genre_excluded, genre)
+                        },
+                        onClick = { onChange(filters.cycleGenre(genre)) },
                     )
                 },
             )
+        }
 
+        val selectedDecades = filters.selectedDecadeStarts()
+        TvFilterSection(
+            title = R.string.discover_release_years,
+            caption = R.string.discover_year_caption,
+            chips = AdvancedDiscoverFilterOptions.decades.map { decade ->
+                TvDiscoverFilterChip(
+                    key = "decade:${decade.start}",
+                    label = tvDecadeLabel(decade.start),
+                    selected = decade.start in selectedDecades,
+                    onClick = { onChange(filters.toggleDecade(decade)) },
+                )
+            } + TvDiscoverFilterChip(
+                key = "upcoming",
+                label = stringResource(R.string.discover_upcoming_only),
+                selected = filters.upcomingOnly,
+                onClick = { onChange(filters.copy(upcomingOnly = !filters.upcomingOnly)) },
+            ),
+        )
+
+        TvFilterSection(
+            title = R.string.discover_age_rating,
+            chips = AdvancedDiscoverFilterOptions.ageRatings.map { rating ->
+                TvDiscoverFilterChip(
+                    key = "rating:$rating",
+                    label = rating,
+                    selected = rating in filters.ageRatings,
+                    onClick = {
+                        onChange(
+                            filters.copy(
+                                ageRatings = filters.ageRatings.toMutableSet().apply {
+                                    if (!add(rating)) remove(rating)
+                                },
+                            ),
+                        )
+                    },
+                )
+            },
+        )
+
+        TvFilterSection(
+            title = R.string.discover_duration,
+            chips = AdvancedDiscoverFilterOptions.durationBuckets.mapIndexed { index, bucket ->
+                val selected = filters.minMinutes == bucket.min && filters.maxMinutes == bucket.max
+                TvDiscoverFilterChip(
+                    key = "duration:$index",
+                    label = tvDurationLabel(index),
+                    selected = selected,
+                    onClick = {
+                        onChange(
+                            filters.copy(
+                                minMinutes = if (selected) null else bucket.min,
+                                maxMinutes = if (selected) null else bucket.max,
+                            ),
+                        )
+                    },
+                )
+            },
+        )
+
+        if (showSeasons) {
             TvFilterSection(
-                title = R.string.discover_duration,
-                chips = AdvancedDiscoverFilterOptions.durationBuckets.mapIndexed { index, bucket ->
-                    val selected = filters.minMinutes == bucket.min && filters.maxMinutes == bucket.max
+                title = R.string.discover_seasons,
+                chips = AdvancedDiscoverFilterOptions.seasonBuckets.mapIndexed { index, bucket ->
+                    val selected = filters.minSeasons == bucket.min && filters.maxSeasons == bucket.max
                     TvDiscoverFilterChip(
-                        key = "duration:$index",
-                        label = tvDurationLabel(index),
+                        key = "seasons:$index",
+                        label = tvSeasonLabel(index),
                         selected = selected,
                         onClick = {
                             onChange(
                                 filters.copy(
-                                    minMinutes = if (selected) null else bucket.min,
-                                    maxMinutes = if (selected) null else bucket.max,
+                                    minSeasons = if (selected) null else bucket.min,
+                                    maxSeasons = if (selected) null else bucket.max,
                                 ),
                             )
                         },
                     )
                 },
             )
-
-            if (showSeasons) {
-                TvFilterSection(
-                    title = R.string.discover_seasons,
-                    chips = AdvancedDiscoverFilterOptions.seasonBuckets.mapIndexed { index, bucket ->
-                        val selected = filters.minSeasons == bucket.min && filters.maxSeasons == bucket.max
-                        TvDiscoverFilterChip(
-                            key = "seasons:$index",
-                            label = tvSeasonLabel(index),
-                            selected = selected,
-                            onClick = {
-                                onChange(
-                                    filters.copy(
-                                        minSeasons = if (selected) null else bucket.min,
-                                        maxSeasons = if (selected) null else bucket.max,
-                                    ),
-                                )
-                            },
-                        )
-                    },
-                )
-            }
         }
     }
-    LaunchedEffect(Unit) { runCatching { doneFocus.requestFocus() } }
 }
 
 @Composable

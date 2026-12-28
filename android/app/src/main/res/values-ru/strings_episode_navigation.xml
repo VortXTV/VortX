@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="episode_find">Найти серию</string>
+    <string name="episode_find_season">Поиск в сезоне %1$d</string>
+    <string name="episode_find_hint">Номер, название, описание или S2E14</string>
+    <string name="episode_find_empty">Серии не найдены. Введите номер серии или S2E14.</string>
+    <string name="episode_find_clear">Очистить поиск серий</string>
+    <string name="episode_find_close">Закрыть поиск серий</string>
+    <string name="episode_find_jump">Перейти к сезону %1$d, серии %2$d</string>
+    <string name="episode_find_range">Серии %1$d–%2$d</string>
+    <string name="episode_find_hidden">Превью скрыто</string>
+    <string name="episode_order_first">Сначала первые</string>
+    <string name="episode_order_last">Сначала последние</string>
+    <string name="episode_order_rating">По рейтингу</string>
+    <string name="episode_order_unwatched">Сначала непросмотренные</string>
+    <string name="episode_order_oldest">Сначала старые</string>
+    <string name="episode_order_newest">Сначала новые</string>
+    <string name="episode_shuffle">Перемешать</string>
+    <string name="episode_shuffle_show">Весь сериал</string>
+    <string name="episode_shuffle_season">Сезон %1$d</string>
+    <string name="episode_shuffle_repeats">Без повторов</string>
+    <string name="episode_shuffle_guide">Без спецвыпусков и ещё не вышедших серий.</string>
+    <string name="episode_shuffle_unwatched">Без просмотренных и ещё не вышедших серий и спецвыпусков. Повторы начнутся, когда список закончится.</string>
+    <string name="episode_shuffle_jump">Перейти к серии</string>
+    <string name="episode_shuffle_close">Закрыть случайный выбор</string>
+    <string name="episode_shuffle_private_pending">Ищем источники для приватного просмотра…</string>
+    <string name="episode_shuffle_filters_unavailable">Ждём загрузки фильтров серий. Если они не загрузятся, откройте сериал заново.</string>
+</resources>

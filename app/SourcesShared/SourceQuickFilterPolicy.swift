@@ -59,8 +59,79 @@ struct SourceResultWindow: Equatable {
 /// A display-only projection of already admitted/ranked sources. Reported tags are not measured
 /// playback properties; missing range tags never imply SDR, and missing cache proof never means uncached.
 enum SourceQuickFilterPolicy {
+    /// Exact installation identities keep configurations with identical names separate.
+    /// Unknown and synthetic groups keep their relative order after the installed add-ons.
+    static func inAddonOrder(_ groups: [CoreStreamSourceGroup], order: [String]) -> [CoreStreamSourceGroup] {
+        guard groups.count > 1, !order.isEmpty else { return groups }
+        var slots: [String: Int] = [:]
+        for (slot, id) in order.enumerated() where slots[id] == nil { slots[id] = slot }
+        return groups.sorted { (slots[$0.id] ?? Int.max) < (slots[$1.id] ?? Int.max) }
+    }
+
+    /// The player eagerly formats badges and remote actions. Share its bounded window across
+    /// eligible installations, giving any unused capacity to the earlier providers.
+    static func playerWindow(_ groups: [CoreStreamSourceGroup], order: [String]) -> [CoreStreamSourceGroup] {
+        let ordered = inAddonOrder(groups, order: order)
+        let limits = SourceResultWindow().takes(ordered.map { ($0.id, $0.streams.count) }, limit: 60)
+        return zip(ordered, limits).compactMap { group, count in
+            guard let count, count > 0 else { return nil }
+            return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: Array(group.streams.prefix(count)))
+        }
+    }
+
     enum Range: String, CaseIterable, Sendable { case dv = "DV", hdr10Plus = "HDR10+", hdr10 = "HDR10", hdr = "HDR", unknown = "Unknown" }
     enum Codec: String, CaseIterable, Sendable { case hevc = "HEVC", av1 = "AV1", h264 = "H.264", unknown = "Unknown" }
+    /// Decoder availability is a local hint for an explicitly labelled direct link.
+    /// No observation of the container, actual tracks or display is implied.
+    struct Device: Equatable, Sendable {
+        let hardware: Set<Codec>
+
+        enum Video: Equatable, Sendable {
+            case reported(Codec), unknown, unresolved
+
+            // The ordinary badge chooses one best tag. For a positive compatibility hint,
+            // reject contradictory reports, even when that badge would hide a second codec.
+            private static let reports = try! NSRegularExpression(pattern: #"""
+                (?ix) (?<![a-z0-9])
+                (?:(no|not|non|without|except|exclude[d]?|excluding|unsupported|avoid|missing|disabled)[\s._:/=-]+)?
+                (?:
+                    (hevc|[xh][\s._-]?265|hvc1|hev1)
+                  | (avc1?|[xh][\s._-]?264)
+                  | (av[\s._-]?0?1)
+                  | (vp[\s._-]?[89]|mpeg[\s._-]?[124]|vvc|[xh][\s._-]?266|divx|xvid|vc[\s._-]?1)
+                ) (?![a-z0-9])
+                (?:[\s._:/=-]+(absent|false|off|missing|unsupported|disabled|not[\s._-]+(?:supported|available)))?
+                """#)
+
+            static func report(_ stream: CoreStream, codecs: Set<Codec>) -> Self {
+                guard stream.archive == nil, stream.vortxProvider == nil, stream.ytId == nil,
+                      stream.externalUrl == nil, stream.nzbUrl == nil, stream.nzbUrls == nil,
+                      let raw = stream.url, raw.utf8.count <= 8192, let url = URL(string: raw),
+                      let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                      url.host?.isEmpty == false, url.user == nil, url.password == nil else { return .unresolved }
+                guard codecs.count == 1, let codec = codecs.first else { return .unknown }
+                var found = false
+                for case let text? in [stream.name, stream.description, stream.behaviorHints?.filename] {
+                    guard text.utf8.count <= 8192 else { return .unknown }
+                    for match in reports.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                        guard match.range(at: 1).location == NSNotFound,
+                              match.range(at: 6).location == NSNotFound else { return .unknown }
+                        let reported: Codec = match.range(at: 2).location != NSNotFound ? .hevc
+                            : match.range(at: 3).location != NSNotFound ? .h264
+                            : match.range(at: 4).location != NSNotFound ? .av1 : .unknown
+                        guard reported == codec && reported != .unknown else { return .unknown }
+                        found = true
+                    }
+                }
+                return found ? .reported(codec) : .unknown
+            }
+        }
+
+        func matches(_ video: Video) -> Bool {
+            guard case .reported(let codec) = video else { return false }
+            return hardware.contains(codec)
+        }
+    }
     /// Only the direct account search can attach a waiting observation. Missing data,
     /// recent cache hits and expired observations all leave a route visible.
     struct Swarm: Equatable, Sendable {
@@ -92,13 +163,14 @@ enum SourceQuickFilterPolicy {
         var confirmedCacheOnly = false
         var range: Range?
         var codec: Codec?
+        var device: Device?
         /// The typed source search. It is part of the list filters, so Reset clears it, and it is never
         /// remembered: a new title always opens with an empty search.
         var search: SourceSearch.Query = .empty
         var comparison: Comparison?
         var swarm = Swarm()
         var isActive: Bool { swarm.active || comparison != nil || confirmedCacheOnly || requiresReportedTags }
-        var requiresReportedTags: Bool { range != nil || codec != nil || search.isActive }
+        var requiresReportedTags: Bool { device != nil || range != nil || codec != nil || search.isActive }
         /// Editing or clearing the field leaves the current chips in place.
         func searching(_ text: String) -> Self {
             var next = self
@@ -113,8 +185,10 @@ enum SourceQuickFilterPolicy {
         let addon: String
         let groupID: String
         let stream: CoreStream
+        fileprivate let addonIndex: Int
         fileprivate let ranges: Set<Range>
         fileprivate let codecs: Set<Codec>
+        let video: Device.Video?
         fileprivate let cacheHash: String?
         fileprivate let cacheURLs: [String]
         /// The reported tags, parsed once: they serve the chips here and the search words when a search is typed.
@@ -123,8 +197,19 @@ enum SourceQuickFilterPolicy {
     struct Group: Identifiable, Equatable, Sendable {
         let group: CoreStreamSourceGroup
         let rows: [Row]
+        var addonRows: [Row]
         let latestWaitingExpiry: Date?
         var id: String { group.id }
+
+        init(group: CoreStreamSourceGroup, rows: [Row], latestWaitingExpiry: Date?) {
+            self.group = group
+            self.rows = rows
+            self.latestWaitingExpiry = latestWaitingExpiry
+            // Both views contain only the rows that survived admission and the current
+            // list filters. Preserve occurrence IDs, including identical releases.
+            self.addonRows = zip(rows, rows.dropFirst()).allSatisfy { $0.addonIndex <= $1.addonIndex }
+                ? rows : rows.sorted { $0.addonIndex < $1.addonIndex }
+        }
     }
     /// A choice holds only the row identities from the current visible list. Replacements
     /// and newly arrived providers must never inherit an earlier comparison.
@@ -221,7 +306,11 @@ enum SourceQuickFilterPolicy {
         }
     }
     struct Index: Sendable {
+        typealias BestScore = @Sendable (CoreStreamSourceGroup, CoreStream) -> Int
         let groups: [Group]
+        fileprivate var wantsBest = false
+        private let bestScore: BestScore?
+        private var bestGroups: [Group]?
         private let searchWords: SearchWords
         let waitingExpiries: [Date]
         func nextWaitingExpiry(now: Date) -> Date? {
@@ -234,22 +323,36 @@ enum SourceQuickFilterPolicy {
         /// Reuse IDs by full record before filtering/sorting, including across changed ranking order.
         /// `searchLabel` is the row's quality label for search ("Other" adds nothing). The search words are
         /// not built here: see `SearchWords`.
-        init(groups: [CoreStreamSourceGroup], previous: Index? = nil, includeReportedTags: Bool = true,
-             reportedTags: (CoreStream) -> [String], searchLabel: @escaping @Sendable (CoreStream) -> String = { _ in "Other" }) {
+        init(groups: [CoreStreamSourceGroup], previous: Index? = nil,
+             supplied: [CoreStreamSourceGroup]? = nil, addonOrder: [String] = [], includeReportedTags: Bool = true,
+             reportedTags: (CoreStream) -> [String], searchLabel: @escaping @Sendable (CoreStream) -> String = { _ in "Other" },
+             bestScore: BestScore? = nil) {
+            self.bestScore = bestScore
             self.includesReportedTags = includeReportedTags
             let priorWords = previous?.searchWords.reusable() ?? [:]
             var keptWords: [UUID: SourceSearch.Document] = [:]
             var priorIDs: [RecordKey: [UUID]] = [:]
+            var positions: [RecordKey: [Int]] = [:]
             for group in previous?.groups ?? [] {
                 for row in group.rows {
-                    priorIDs[RecordKey(groupID: group.id, addon: row.addon, stream: row.stream), default: []].append(row.id)
+                    let key = RecordKey(groupID: group.id, addon: row.addon, stream: row.stream)
+                    priorIDs[key, default: []].append(row.id)
+                    // Lazy tag/search preparation has the same rows but no provider response.
+                    if supplied == nil { positions[key, default: []].append(row.addonIndex) }
                 }
             }
+            for group in supplied ?? [] {
+                for (offset, stream) in group.streams.enumerated() {
+                    let key = RecordKey(groupID: group.id, addon: group.addon, stream: stream)
+                    positions[key, default: []].append(offset)
+                }
+            }
+            let display = SourceQuickFilterPolicy.inAddonOrder(groups, order: addonOrder)
             var used: [RecordKey: Int] = [:]
             var expiries: Set<Date> = []
-            self.groups = groups.map { group in
+            self.groups = display.map { group in
                 var latest: Date?
-                let rows = group.streams.map { stream in
+                let rows = group.streams.enumerated().map { offset, stream in
                     if let sample = stream.waitingObservedAt {
                         let expiry = sample.addingTimeInterval(Swarm.lifetime)
                         expiries.insert(expiry)
@@ -268,8 +371,12 @@ enum SourceQuickFilterPolicy {
                     var codecs = Set(Codec.allCases.filter { $0 != .unknown && tags.contains($0.rawValue) })
                     if ranges.isEmpty { ranges.insert(.unknown) }
                     if codecs.isEmpty { codecs.insert(.unknown) }
+                    let offsets = positions[key] ?? []
+                    let index = occurrence < offsets.count ? offsets[occurrence] : offset
                     return Row(id: id,
-                        addon: group.addon, groupID: group.id, stream: stream, ranges: ranges, codecs: codecs,
+                        addon: group.addon, groupID: group.id, stream: stream,
+                        addonIndex: index, ranges: ranges, codecs: codecs,
+                        video: includeReportedTags ? .report(stream, codecs: codecs) : nil,
                         cacheHash: stream.isUsenet ? nil : stream.infoHash?.lowercased(),
                         cacheURLs: stream.isUsenet ? stream.usenetURLs : [], tags: reported)
                 }
@@ -283,7 +390,8 @@ enum SourceQuickFilterPolicy {
         /// interpret a missing scan as a reported Unknown or show unfiltered search results.
         fileprivate func needsPreparation(_ selection: Selection) -> Bool {
             !groups.isEmpty && ((!includesReportedTags && selection.requiresReportedTags)
-                || (selection.search.isActive && !searchWords.isReady))
+                || (selection.search.isActive && !searchWords.isReady)
+                || (wantsBest && bestScore != nil && bestGroups == nil))
         }
 
         /// A snapshot owns one word store, including for identical re-ranks of the same title.
@@ -291,6 +399,8 @@ enum SourceQuickFilterPolicy {
 
         private init(copying source: Index) {
             groups = source.groups
+            bestScore = source.bestScore
+            bestGroups = source.bestGroups
             waitingExpiries = source.waitingExpiries
             includesReportedTags = source.includesReportedTags
             searchWords = SearchWords(label: source.searchWords.label, kept: source.searchWords.reusable())
@@ -300,9 +410,27 @@ enum SourceQuickFilterPolicy {
         /// for a scan under its lock. A search following a chip reuses that chip's parsed rows.
         func prepared(for selection: Selection, reportedTags: (CoreStream) -> [String]) -> Index? {
             guard !Task.isCancelled else { return nil }
-            let ready = includesReportedTags ? Index(copying: self) :
+            var ready = includesReportedTags || !selection.requiresReportedTags ? Index(copying: self) :
                 Index(groups: groups.map(\.group), previous: self,
-                      reportedTags: { Task.isCancelled ? [] : reportedTags($0) }, searchLabel: searchWords.label)
+                      reportedTags: { Task.isCancelled ? [] : reportedTags($0) }, searchLabel: searchWords.label,
+                      bestScore: bestScore)
+            ready.wantsBest = wantsBest
+            if wantsBest, ready.bestGroups == nil, let bestScore {
+                // Keep the original projection for Add-on and tie-breaking in Size/Seeders.
+                // Score once per admitted occurrence, never while rendering or opening Watch.
+                var sorted: [Group] = []
+                for group in ready.groups {
+                    var scored: [(row: Row, score: Int)] = []
+                    for row in group.rows {
+                        guard !Task.isCancelled else { return nil }
+                        scored.append((row, bestScore(group.group, row.stream)))
+                    }
+                    let rows = scored.sorted { $0.score > $1.score }.map(\.row)
+                    sorted.append(.init(group: .init(id: group.id, addon: group.group.addon, streams: rows.map(\.stream)),
+                                        rows: rows, latestWaitingExpiry: group.latestWaitingExpiry))
+                }
+                ready.bestGroups = sorted
+            }
             guard !Task.isCancelled else { return nil }
             if selection.search.isActive { ready.prepareSearch() }
             return Task.isCancelled ? nil : ready
@@ -316,14 +444,16 @@ enum SourceQuickFilterPolicy {
 
         func project(_ selection: Selection, cachedHashes: Set<String>, cachedUsenetURLs: Set<String>,
                      now: Date = Date()) -> [Group] {
-            guard selection.isActive else { return groups }
+            let visible = wantsBest ? bestGroups ?? groups : groups
+            guard selection.isActive else { return visible }
             guard includesReportedTags || !selection.requiresReportedTags else { return [] }
             let words = selection.search.isActive ? searchWords.documents(for: groups) : [:]
-            return groups.compactMap { group in
+            return visible.compactMap { group in
                 let rows = group.rows.filter { row in
                     let confirmed = row.cacheHash.map(cachedHashes.contains) == true
                         || row.cacheURLs.contains(where: cachedUsenetURLs.contains)
                     return (selection.comparison?.ids.contains(row.id) ?? true)
+                        && (selection.device?.matches(row.video ?? .unknown) ?? true)
                         && (!selection.confirmedCacheOnly || confirmed)
                         && selection.swarm.admits(row.stream, confirmed: confirmed, now: now)
                         && (selection.range.map(row.ranges.contains) ?? true)
@@ -381,6 +511,10 @@ enum SourceQuickFilterPolicy {
     struct Session: Sendable {
         private(set) var index = Index.empty
         private(set) var selection = Selection()
+        var manualBest: Bool {
+            get { index.wantsBest }
+            set { index.wantsBest = newValue }
+        }
         private(set) var awaitingRefresh = false
         var isPreparing: Bool { awaitingRefresh || index.needsPreparation(selection) }
         private(set) var groups: [Group] = []
@@ -388,7 +522,9 @@ enum SourceQuickFilterPolicy {
         /// Remember filters is on, otherwise nothing. A search never survives a reset.
         mutating func install(_ index: Index, resetSelection: Bool, restoring: Selection = .init(),
                               cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) {
+            let requested = manualBest
             self.index = index
+            manualBest = requested
             awaitingRefresh = false
             if resetSelection { selection = restoring.pills }
             refresh(cachedHashes: cachedHashes, cachedUsenetURLs: cachedUsenetURLs)
@@ -407,7 +543,12 @@ enum SourceQuickFilterPolicy {
             awaitingRefresh = true
             groups = []
         }
-        mutating func invalidate() { self = Session() }
+        /// A same-title gate closure invalidates the feed, while the visible sort control stays mounted.
+        mutating func invalidate(preservingOrder: Bool = false) {
+            let requested = preservingOrder && manualBest
+            self = Session()
+            manualBest = requested
+        }
         func displayed(scopeIsCurrent: Bool, cacheIsCurrent: Bool) -> [Group] {
             guard scopeIsCurrent, !selection.confirmedCacheOnly || cacheIsCurrent else { return [] }
             return groups

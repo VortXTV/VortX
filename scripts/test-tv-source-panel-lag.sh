@@ -8,8 +8,9 @@ echo "Retained TV source panel fixture $out"
 tv=app/SourcesTV/TVPlayerView.swift
 {
   echo 'import Foundation'
+  echo 'import os'
   sed -n '/^enum DebridService: /,/^\/\/ MARK: - Assertion harness/p' app/Tests/BingeSourceMemoryRaceContractTests.swift |
-    sed -E 's/^final class (DebridKeys|DebridPlaybackAvailability|CommunityStreamGateway) \{/final class \1: Sendable {/; s/static var stub = StubPrefs\(\)/static let stub = StubPrefs()/'
+    sed -E 's/^final class (DebridKeys|DebridPlaybackAvailability|CommunityStreamGateway) \{/final class \1: Sendable {/; s/static var stub = StubPrefs\(\)/static let storage = OSAllocatedUnfairLock(initialState: StubPrefs()); static var stub: StubPrefs { storage.withLock { $0 } }/'
 } > "$out/RankingHarnessStubs.swift"
 # The accessor is test-only and shares the same file as the production task.
 cp app/SourcesTV/TVPlayerSourceRanking.swift "$out/Ranking.swift"

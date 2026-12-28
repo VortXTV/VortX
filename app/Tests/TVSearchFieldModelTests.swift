@@ -5,7 +5,7 @@ import Foundation
 @main
 @MainActor
 enum TVSearchFieldModelTests {
-    static func main() {
+    static func main() throws {
         let field = TVSearchFieldModel()
         var hostChanges = 0
         var queryChanges = 0
@@ -41,6 +41,9 @@ enum TVSearchFieldModelTests {
         field.replace(with: "")
         expect(field.programmaticRevision == 2 && hostChanges == 2,
                "same-value programmatic replacement remains an explicit refresh")
+        let view = try String(contentsOfFile: "app/SourcesTV/SearchView.swift", encoding: .utf8)
+        expect(view.contains("if searchDebouncePending { scheduleSearch(query) }"),
+               "a debounce interrupted by navigation resumes on return")
         withExtendedLifetime((host, query)) {}
         print("PASS TVSearchFieldModelTests: \(checks) actual-source input and observation checks")
     }

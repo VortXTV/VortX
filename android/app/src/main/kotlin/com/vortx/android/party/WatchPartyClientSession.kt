@@ -108,6 +108,8 @@ internal class WatchPartyClientSession(
     val presence = mutablePresence.asStateFlow()
     private var player: WatchPartyPlayer? = null
     private var boundPlayer: WatchPartyOwnerStamp? = null
+    private val mutableLocalTiming = MutableStateFlow<WatchPartyLocalTiming?>(null)
+    val localTiming = mutableLocalTiming.asStateFlow()
     private var publicationEpoch = Any()
     private var hostChoice = WatchPartyWire.browse
     private val lobby get() = owner?.titleToken == WatchPartyWire.LOBBY
@@ -630,6 +632,10 @@ internal class WatchPartyClientSession(
         main()
         return conversation?.write(ticket, text, nickname) == true
     }
+    fun sendRequest(ticket: Any, text: String, nickname: String? = null): Boolean {
+        main()
+        return state.value.followingHost && activeRoom() && sendChat(ticket, text, nickname)
+    }
     fun pauseChat() { main(); conversation?.pause() }
 
     private fun acceptEvent(value: JSONObject, op: UUID, connected: WatchPartySocket) {
@@ -729,6 +735,25 @@ internal class WatchPartyClientSession(
         return player?.owner?.invoke()?.takeIf { it.sameViewer(viewer) && it.titleToken != WatchPartyWire.LOBBY }
     }
 
+    // A UI edit never reuses a host sample or permit. Only an attended, admitted frame
+    // consumes the tighter tolerance, even if it arrives while this panel is closed.
+    private fun followingPlayer(owner: WatchPartyOwnerStamp) = state.value.followingHost &&
+        boundPlayer == owner && playerOwner() == owner && presence.value.stage == PartyStage.WATCHING &&
+        presence.value.mediaId == owner.titleToken && activeRoom()
+
+    fun timingApplied(owner: WatchPartyOwnerStamp, sample: WatchPartyLocalTiming?) {
+        main()
+        if (mutableLocalTiming.value !== sample || !followingPlayer(owner)) return
+        mutableLocalTiming.value = sample?.applied() ?: WatchPartyLocalTiming()
+    }
+
+    fun adjustTiming(id: Any, edit: WatchPartyLocalTiming.Edit) {
+        main()
+        val sample = mutableLocalTiming.value ?: return
+        val owner = boundPlayer ?: return
+        if (sample.id === id && followingPlayer(owner)) mutableLocalTiming.value = sample.edit(edit)
+    }
+
     fun attach(next: WatchPartyPlayer) {
         main()
         if (player === next) return
@@ -753,6 +778,7 @@ internal class WatchPartyClientSession(
         phoneBridge?.dismissSetup()
         phoneBridge?.forgetTV()
         publicationEpoch = Any()
+        mutableLocalTiming.value = null
         boundPlayer = next
         policy?.bindPlayer(next)
         if (state.value.followingHost) player?.waiting?.invoke(true)
@@ -768,6 +794,7 @@ internal class WatchPartyClientSession(
             "select" -> PartyStage.SELECTING
             else -> PartyStage.WATCHING
         }
+        if (!control.playback || boundPlayer?.titleToken != control.mediaId) mutableLocalTiming.value = null
         mutablePresence.value = PartyPresence(stage, control.mediaId, control.selection)
         if (state.value.followingHost) observeGuest()
     }
@@ -1059,6 +1086,7 @@ internal class WatchPartyClientSession(
         main(); operation = UUID.randomUUID()
         drafts.toList().forEach { it.close() }
         boundPlayer = null
+        mutableLocalTiming.value = null
         player?.waiting?.invoke(false)
         publicationEpoch = Any()
         hostChoice = WatchPartyWire.browse

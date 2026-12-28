@@ -374,6 +374,27 @@ final class NetworkShareStore: ObservableObject {
         return data
     }
 
+    #if os(tvOS)
+    func permitsMusic(_ share: NetworkShare, scan: NetworkShareScan, viewer: NetworkShareViewer) -> Bool {
+        guard scan.shareID == share.id, shares.contains(share) else { return false }
+        switch mode(scan, viewer: viewer) {
+        case .off, .enabled: return true
+        case .blocked, .excluded: return false
+        }
+    }
+
+    func readMusic(_ entry: NetworkMusicFile, scan: NetworkShareScan, viewer: NetworkShareViewer, maxBytes: Int,
+                   permitted: @escaping @Sendable () -> Bool) async throws -> Data {
+        guard permitsMusic(entry.share, scan: scan, viewer: viewer), permitted(), !Task.isCancelled
+        else { throw CancellationError() }
+        let data = try await NetworkShareClient.readMusic(entry, login: login(for: entry.share),
+                                                          maxBytes: maxBytes, permitted: permitted)
+        guard permitsMusic(entry.share, scan: scan, viewer: viewer), permitted(), !Task.isCancelled
+        else { throw CancellationError() }
+        return data
+    }
+    #endif
+
     private func login(for share: NetworkShare) throws -> NetworkShareClient.Login {
         guard !share.username.isEmpty else { return .init(username: "", password: "") }
         guard case .value(let password) = Keychain.confirmedString(Self.passwordAccount(share.id)) else {

@@ -4,6 +4,9 @@ cd "$(dirname "$0")/.."
 mkdir -p app/build
 scratch=$(mktemp -d app/build/tv-backdrop.XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
+    app/SourcesShared/AppleCWLaunchInventory.swift app/Tests/AppleCWLaunchInventoryTests.swift -o "$scratch/cw-inventory"
+"$scratch/cw-inventory"
 detail=app/SourcesTV/DetailView.swift
 shared=app/SourcesTV/SharedUI.swift
 if grep -Fq '.id(hero.id)' "$shared"; then

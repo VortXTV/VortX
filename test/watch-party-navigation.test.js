@@ -38,9 +38,11 @@ test("TV uses a genuine gated destination after Settings and no party footer", (
 test("Apple TV detail and Home party actions inherit the compact glass control", () => {
     const entry = lobby.split("private var entryButton:")[1].split("var body:")[0];
     assert.doesNotMatch(entry, /\.font\(|\.background\(|\.bordered/, "all platforms inherit the shared chip sizing and material");
-    for (const component of [entry, read("SourcesTV/HomeView").split("private struct TVHomeActions:")[1]]) {
-        assert.ok(component.includes("ChipButtonStyle(selected: lobby.connected, profileTinted: true)"));
-    }
+    assert.ok(entry.includes(".buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true, overArtwork: meta == nil))"));
+    const home = read("SourcesTV/HomeView").split("private struct TVHomeActions:")[1].split("\n}")[0];
+    assert.match(home, /if isActive, lobby\.eligible, let activation \{\s*Button \{ activation\.wrappedValue = UUID\(\) \}/);
+    assert.ok(home.includes(".buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true))"));
+    assert.ok(home.includes(".focusSection()"));
 });
 
 test("connected TV room separates choice from room controls and keeps all actions reachable", () => {

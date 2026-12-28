@@ -325,7 +325,7 @@ final class MediaServerCatalogsModel: ObservableObject {
 
     // MARK: Shared helpers
 
-    private nonisolated static func fetch(_ request: URLRequest, latest: Bool = false) async throws -> Data {
+    nonisolated static func fetch(_ request: URLRequest, latest: Bool = false) async throws -> Data {
         let (stream, response) = try await MediaServerAuth.client.bytes(for: request)
         let task = stream.task
         defer { task.cancel() }

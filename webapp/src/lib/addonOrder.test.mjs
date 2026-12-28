@@ -54,6 +54,7 @@ const vault = await import("./vault.ts");
 vault.startSessionAuthority();
 const { renderAddons, wireAddons } = await import("../views/addons.ts");
 const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/board.ts");
+const { disposeLibrary } = await import("../views/library.ts");
 const { disposeDiscover, renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
 const { renderSearchShell, bindSearchForm, disposeSearch, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
 const { openDetail, closeDetail, handleDetailClick, refreshDesktopSources } = await import("../views/detail.ts");
@@ -111,12 +112,1202 @@ function arrange() {
 }
 beforeEach(() => {
   streamReply=null; customMeta=null; quota=false; missingMeta=null; missingEpisodes=null; pending=new Map(); requests.length=0;
-  for (const [k] of local()) saved.delete(k);
+  for (const [k] of [...local(), ...policyEntries()]) saved.delete(k);
   saved.set(rosterKey, JSON.stringify(roster)); saved.set(selected,"one");
   allow(base);
   host.innerHTML="";
 });
 afterEach(() => { closeDetail(); });
+
+// The same poster, admission and Detail code serves web, the desktop shell and packaged TVs.
+async function focusedMovie(t, { enabled = true, frozen = true, tv = false } = {}) {
+  const { bindFocusLookup } = await import("./focusLookup.ts");
+  const { sourcePreferences, sourcePreferenceEditor } = await import("./sourcePreferences.ts");
+  const { CINEMETA_URL } = await import("./addon.ts");
+  const { posterCard } = await import("../views/board.ts");
+  const { parseRoute } = await import("./router.ts");
+  const first = { transportUrl: CINEMETA_URL, manifest: { id: "meta", name: "Movie details", resources: ["meta"] } };
+  const providers = [first, A, B];
+  allow(providers);
+  const film = { id: "tt1234567", type: "movie", name: "Selected movie" };
+  const list = document.body.appendChild(document.createElement("main"));
+  list.innerHTML = '<div class="board">' + [film, { ...film, id: "tt7654321" }, { ...film, type: "series" },
+    { ...film, id: "tmdb:123" }].map(item => posterCard(item)).join("") + '</div>';
+  const cards = list.querySelectorAll("a.poster");
+  const prior = { hash: location.hash, fetch, hidden: document.hidden, hasFocus: document.hasFocus,
+    hit: document.elementFromPoint, connection: navigator.connection, getBattery: navigator.getBattery };
+  document.hasFocus = () => true;
+  document.hidden = false;
+  const link = navigator.connection = new EventTarget();
+  location.hash = "#/";
+  if (tv) document.documentElement.classList.add("tv");
+  if (frozen) {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100_000 });
+    t.mock.method(performance, "now", () => Date.now());
+  }
+  const calls = [], meta = Promise.withResolvers(), slow = Promise.withResolvers();
+  const toggle = () => sourcePreferenceEditor().toggle("lookUpOnFocus");
+  if (!!sourcePreferences().lookUpOnFocus !== enabled) toggle();
+  globalThis.episodePlays = [];
+  globalThis.fetch = async (url, options) => {
+    const { hostname, pathname } = new URL(url);
+    calls.push({ pathname, options });
+    if (pathname.includes("/meta/")) return (await meta.promise).clone();
+    assert.match(pathname, /\/stream\/movie\/tt\d+\.json$/);
+    if (hostname === "bravo.invalid") await slow.promise;
+    return Response.json({ streams: [direct(hostname)] });
+  };
+  const scope = bindFocusLookup(() => providers);
+  t.after(() => {
+    scope.dispose();
+    closeDetail();
+    slow.resolve();
+    meta.resolve(Response.json({ meta: film }));
+    globalThis.fetch = prior.fetch;
+    list.remove();
+    document.hidden = prior.hidden;
+    document.hasFocus = prior.hasFocus;
+    document.elementFromPoint = prior.hit;
+    navigator.connection = prior.connection;
+    navigator.getBattery = prior.getBattery;
+    location.hash = prior.hash;
+    if (tv) document.documentElement.classList.remove("tv");
+    for (const key of [...saved.keys()]) if (key.startsWith("vortx.source-checks.")) saved.delete(key);
+  });
+  function point(i = 0, type = "mouse") {
+    document.elementFromPoint = () => cards[i];
+    cards[i].dispatchEvent(new FakeEvent("pointermove", { bubbles: true, pointerType:type, isTrusted:true, movementX:2 }));
+  }
+  function focus(i = 0, key = true) {
+    document.elementFromPoint = () => cards[i];
+    if (key) document.dispatchEvent(keydown(tv ? "ArrowRight" : "Tab", { isTrusted: true }));
+    cards[i].focus();
+    cards[i].dispatchEvent(new FakeEvent("focusin", { bubbles: true, isTrusted: true }));
+  }
+  function open(i = 0, remote = false) {
+    if (remote) cards[i].dispatchEvent(keydown("Enter", { isTrusted: true }));
+    cards[i].dispatchEvent(new FakeEvent("click", { bubbles:true, isTrusted: !remote, button:0 }));
+    location.hash = cards[i].getAttribute("href");
+    const route = parseRoute();
+    const handoff = scope.take(route);
+    return openDetail(host, providers, route.type, route.id, null, undefined, handoff);
+  }
+  async function pass(ms) { t.mock.timers.tick(ms); await tick(); }
+  return { meta, slow, cards, calls, first, link, providers, scope, toggle, pass, point, focus, open,
+    ready: () => meta.resolve(Response.json({ meta: film })), paths: () => calls.map(c => c.pathname) };
+}
+
+for (const tv of [false, true]) test("focus lookup transfers one in-flight read to explicit Detail and holds rows until validated, TV " + tv, async t => {
+  const f = await focusedMovie(t, { tv });
+  f.focus(0, false);
+  await f.pass(2000);
+  assert.equal(f.calls.length, 0, "automatic focus is idle");
+  if (tv) f.focus(); else f.point();
+  await f.pass(799);
+  assert.equal(f.calls.length, 0);
+  await f.pass(1);
+  assert.deepEqual(f.paths(), ["/meta/movie/tt1234567.json"]);
+  const { signal, cache, credentials, redirect, referrerPolicy } = f.calls[0].options;
+  assert.deepEqual([cache, credentials, redirect, referrerPolicy], ["no-store", "omit", "error", "no-referrer"]);
+  const opening = f.open(0, tv);
+  f.cards[0].dispatchEvent(new FakeEvent("focusout", { bubbles:true }));
+  window.dispatchEvent(new Event("blur"));
+  await tick();
+  assert.equal(signal.aborted, false);
+  assert.deepEqual(f.paths(), ["/meta/movie/tt1234567.json", "/secret-Alpha/stream/movie/tt1234567.json",
+    "/secret-Bravo/stream/movie/tt1234567.json"]);
+  assert.equal(find('[data-action="play-best"]'), null, "held until title admission");
+  f.ready(); await opening; await tick();
+  assert.ok(find('[data-action="play-best"]'), "first release survives handoff ahead of the slow peer");
+  assert.match(host.textContent, /Still finding/);
+  assert.equal(episodePlays.length, 0);
+  f.slow.resolve(); await tick();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.deepEqual(host.querySelectorAll('[data-action="play-stream"]').map(row => row.dataset.base), [A.transportUrl, B.transportUrl]);
+  await handleDetailClick(find('[data-action="refresh-sources"]')); await tick();
+  assert.deepEqual(f.calls.slice(3).map(c => c.options.cache), ["reload", "reload"]);
+  assert.equal(episodePlays.length, 0);
+});
+
+test("focus lookup reuses a ready response once and only for the exact movie and viewer", async t => {
+  const f = await focusedMovie(t);
+  f.ready(); f.point();
+  await f.pass(900);
+  assert.equal(f.calls.length, 1);
+  f.slow.resolve();
+  await f.open(); await tick();
+  assert.equal(f.calls.length, 3);
+  assert.ok(find('[data-action="play-best"]'));
+  closeDetail();
+  await f.open(); await tick();
+  assert.equal(f.calls.length, 6);
+  assert.equal(episodePlays.length, 0);
+});
+
+test("focus lookup is idle when disabled and a normal open retains its request sequence", async t => {
+  const f = await focusedMovie(t, { enabled:false });
+  f.focus(); f.point(); await f.pass(1000);
+  assert.equal(f.calls.length, 0);
+  const opening = f.open();
+  assert.deepEqual(f.paths(), ["/meta/movie/tt1234567.json"]);
+  f.slow.resolve(); f.ready(); await opening; await tick();
+  assert.equal(f.calls.length, 3);
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+for (const why of ["move", "hidden", "metered", "lost viewer", "scroll", "settings", "disabled", "provider", "expired"]) {
+  test("focus lookup retires a held read on " + why, async t => {
+    const f = await focusedMovie(t);
+    f.point(); await f.pass(800);
+    assert.equal(f.calls.length, 1);
+    if (why === "move") f.point(1);
+    if (why === "hidden") { document.hidden = true; document.dispatchEvent(new FakeEvent("visibilitychange")); }
+    if (why === "metered") { f.link.saveData = true; f.link.dispatchEvent(new Event("change")); }
+    if (why === "lost viewer") {
+      saved.set(selected,"two"); window.dispatchEvent(new Event("vortx:profile-changed")); saved.set(selected,"one");
+    }
+    if (why === "scroll") document.dispatchEvent(new FakeEvent("scroll"));
+    if (why === "settings") {
+      const { updateSettings, getSettings } = await import("./settings.ts");
+      const old = getSettings().instantOnly;
+      updateSettings({ instantOnly: !old });
+      t.after(() => updateSettings({ instantOnly: old }));
+    }
+    if (why === "disabled") f.toggle();
+    if (why === "provider") window.dispatchEvent(new Event("vortx:addons-changed"));
+    if (why === "expired") await f.pass(20_000);
+    assert.equal(f.calls[0].options.signal.aborted, true);
+    f.ready(); await tick();
+    assert.equal(f.calls.length, 1);
+    assert.equal(episodePlays.length, 0);
+  });
+}
+
+for (const why of ["fast moves", "series", "ambiguous", "touch swipe", "cellular", "save data", "battery",
+  "private", "disabled stream", "kids", "different poster", "obscured", "stale grant", "scroll", "unfocused"]) {
+  test("focus lookup skips " + why, async t => {
+    const f = await focusedMovie(t);
+    if (why === "cellular") f.link.type = "cellular";
+    if (why === "save data") f.link.saveData = true;
+    if (why === "battery") navigator.getBattery = async () => ({ charging:false, level:0.05 });
+    if (why === "private") f.first.transportUrl = A.transportUrl;
+    if (why === "disabled stream") allow([]);
+    if (why === "kids") saved.set(rosterKey, JSON.stringify([{ ...roster[0], kids:true }]));
+    if (why === "unfocused") document.hasFocus = () => false;
+    f.point(why === "series" ? 2 : why === "ambiguous" ? 3 : 0, why === "touch swipe" ? "touch" : "mouse");
+    if (why === "obscured") document.elementFromPoint = () => host;
+    if (why === "different poster") f.cards[0].setAttribute("href", "#/detail/movie/tt2222222");
+    if (why === "stale grant") saved.set(selected, "two");
+    if (why === "scroll") document.dispatchEvent(new FakeEvent("scroll"));
+    if (why === "fast moves") { await f.pass(600); f.point(1); await f.pass(600); f.point(2); }
+    await f.pass(1400);
+    assert.equal(f.calls.length, 0);
+  });
+}
+
+test("focus lookup closes in-flight title and sources together when leaving Detail", async t => {
+  const f = await focusedMovie(t);
+  f.focus(); await f.pass(810);
+  const opening = f.open();
+  assert.equal(f.calls.length, 3);
+  closeDetail();
+  assert.ok(f.calls.every(c => c.options.signal.aborted));
+  f.ready(); f.slow.resolve();
+  await opening; await tick();
+  assert.equal(f.calls.length, 3);
+  assert.equal(find('[data-action="play-best"]'), null);
+});
+
+test("a deliberate long-press menu, like a swipe, makes no request until Open", async t => {
+  const f = await focusedMovie(t);
+  const { initCardMenu } = await import("./cardmenu.ts");
+  const prior = [window.setTimeout, window.clearTimeout, dom.FakeElement.prototype.append];
+  window.setTimeout = setTimeout;
+  window.clearTimeout = clearTimeout;
+  dom.FakeElement.prototype.append = function (...nodes) { nodes.forEach(node => this.appendChild(node)); };
+  t.after(() => {
+    [window.setTimeout, window.clearTimeout, dom.FakeElement.prototype.append] = prior;
+    document.querySelector(".ctx-menu")?.remove();
+  });
+  initCardMenu();
+  const touch = (target = f.cards[0], count = 1) => target.dispatchEvent(new FakeEvent("touchstart", {
+    isTrusted:true, bubbles:true, touches:Array.from({ length:count }, () => ({ clientX:20, clientY:10 })),
+  }));
+  document.elementFromPoint = () => document.querySelector(".ctx-menu")?.children[0] ?? f.cards[0];
+  f.ready();
+  const cancelled = [];
+  for (const [event, delay] of [["touchmove", 90], ["touchcancel", 90], ["pointercancel", 90], ["second", 90],
+    ["touchcancel", 460], ["second", 460], ["scroll", 90], ["blur", 90], ["visibilitychange", 90]]) {
+    const before = f.calls.length;
+    touch(); await f.pass(delay);
+    if (event === "second") touch(document.querySelector(".ctx-menu")?.children[0] ?? f.cards[1], 2);
+    else if (event === "blur") window.dispatchEvent(new Event("blur"));
+    else f.cards[0].dispatchEvent(new FakeEvent(event, { bubbles:true }));
+    await f.pass(500); await f.pass(810);
+    if (f.calls.length > before) cancelled.push(event + " at " + delay);
+    f.cards[0].dispatchEvent(new FakeEvent("touchend", { bubbles:true }));
+    document.dispatchEvent(keydown("Escape", { isTrusted:true }));
+    await f.pass(31_000);
+  }
+  assert.deepEqual(cancelled, [], "cancelled gestures cannot start a lookup");
+  assert.equal(f.calls.length, 0);
+  touch(); await f.pass(460);
+  const button = document.querySelector(".ctx-menu").children[0];
+  document.elementFromPoint = () => button;
+  await f.pass(790);
+  assert.equal(f.calls.length, 0);
+  await f.pass(1500);
+  assert.deepEqual(f.paths(), [], "even opted-in focus lookup must not prefetch while choosing an action");
+  button.dispatchEvent(new FakeEvent("touchstart", { bubbles:true, isTrusted:true, touches:[{}] }));
+  button.dispatchEvent(new FakeEvent("click", { bubbles:true, isTrusted:true }));
+  location.hash = "#" + location.hash;
+  document.elementFromPoint = () => f.cards[0];
+  const route = { name:"detail", type:"movie", id:"tt1234567" };
+  const offer = f.scope.take(route);
+  assert.equal(offer, undefined);
+  f.slow.resolve(); f.ready();
+  await openDetail(host, f.providers, "movie", route.id, null, undefined, offer); await tick();
+  assert.equal(f.calls.length, 3);
+  assert.ok(find('[data-action="play-best"]'));
+
+  closeDetail();
+  location.hash = "#/";
+  const click = node => node.dispatchEvent(new FakeEvent("click", { bubbles:true, isTrusted:true }));
+  const menuAt = async () => {
+    touch(); await f.pass(460);
+    const menu = document.querySelector(".ctx-menu");
+    assert.ok(menu?.isConnected);
+    return menu;
+  };
+  const savedCard = await menuAt();
+  const [open, save] = savedCard.children;
+  saved.set(selected, "two");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  click(save);
+  click(open);
+  assert.equal(store.inLibrary(route.id), false, "a held button cannot edit a successor profile");
+  assert.equal(location.hash, "#/", "a detached Open action is inert");
+  assert.equal(savedCard.isConnected, false);
+  saved.set(selected, "one");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  for (const event of ["vortx:addons-changed", "vortx:profile-changed", "hashchange", "pagehide"]) {
+    const menu = await menuAt();
+    const action = menu.children[1];
+    window.dispatchEvent(new Event(event));
+    assert.equal(menu.isConnected, false, event);
+    click(action);
+    assert.equal(store.inLibrary(route.id), false, event);
+  }
+  const stale = (await menuAt()).children[0];
+  const replacement = await menuAt();
+  click(stale);
+  assert.equal(replacement.isConnected, true, "an obsolete click cannot close a new menu");
+  assert.equal(location.hash, "#/");
+  click(replacement.children[1]);
+  assert.equal(store.inLibrary(route.id), true, "the current menu can still save");
+  assert.ok(store.removeFromLibrary(route.id));
+  const unannounced = (await menuAt()).children[0];
+  saved.set(selected, "two");
+  click(unannounced);
+  assert.equal(location.hash, "#/", "storage may change before its event");
+  saved.set(selected, "one");
+  const reused = (await menuAt()).children[0];
+  f.cards[0].setAttribute("href", "#/detail/movie/tt99");
+  click(reused);
+  assert.equal(location.hash, "#/", "the original card identity must still match");
+});
+
+for (const tv of [false, true]) test("recently watched cards stay local on dwell, TV " + tv, async t => {
+  const f = await focusedMovie(t, { tv });
+  const { viewingRails } = await import("../views/board.ts");
+  const list = document.body.appendChild(document.createElement("main"));
+  t.after(() => list.remove());
+  list.innerHTML = viewingRails([], true, [{ id: "tt1234567", type: "movie", name: "Watched" }]);
+  const card = list.querySelector("a.poster");
+  assert.equal(card.getAttribute("href"), "#/detail/movie/tt1234567");
+  document.elementFromPoint = () => card;
+  if (tv) {
+    document.dispatchEvent(keydown("ArrowDown", { isTrusted: true }));
+    card.focus();
+    card.dispatchEvent(new FakeEvent("focusin", { bubbles: true, isTrusted: true }));
+  } else {
+    card.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, pointerType: "mouse", isTrusted: true, movementX: 2 }));
+  }
+  await f.pass(801);
+  assert.deepEqual(f.paths(), []);
+});
+
+test("focus lookup bypasses a stale wall clock, an expired result and a changed installation", async t => {
+  const f = await focusedMovie(t);
+  f.ready(); f.slow.resolve(); f.focus();
+  await f.pass(810);
+  assert.equal(f.calls.length, 1);
+  t.mock.timers.setTime(99_000);
+  await f.open(); await tick();
+  assert.equal(f.calls.length, 4);
+  closeDetail(); location.hash = "#/";
+  t.mock.timers.setTime(105_000);
+  f.focus(); await f.pass(810); await f.pass(15_000);
+  await f.open(); await tick();
+  assert.equal(f.calls.length, 8);
+  closeDetail(); location.hash = "#/";
+  f.focus(); await f.pass(810);
+  f.providers.splice(1, 1);
+  await f.open(); await tick();
+  assert.equal(f.calls.length, 11);
+  assert.deepEqual(f.paths().slice(-2), ["/meta/movie/tt1234567.json", "/secret-Bravo/stream/movie/tt1234567.json"]);
+});
+
+test("focus lookup aborts pending work at a profile change after activation", async t => {
+  const f = await focusedMovie(t);
+  f.focus(); await f.pass(810);
+  const opening = f.open();
+  assert.equal(f.calls.length, 3);
+  saved.set(selected,"two");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.ok(f.calls.every(c => c.options.signal.aborted));
+  saved.set(selected,"one");
+  f.ready(); f.slow.resolve();
+  await opening; await tick();
+  assert.equal(f.calls.length, 3);
+  assert.equal(find('[data-action="play-best"]'), null);
+});
+
+test("focus lookup caps total starts and retires the previous reader before the next one", async t => {
+  const f = await focusedMovie(t);
+  for (let i = 0; i < 6; i++) {
+    f.point(i % 2);
+    await f.pass(2100);
+    assert.ok(f.calls.filter(c => !c.options.signal.aborted).length <= 1);
+  }
+  assert.equal(f.calls.length, 4);
+  f.ready(); await tick(); // The synthetic transport deliberately ignores abort until released.
+  await f.pass(30_000);
+  assert.equal(f.calls.length, 4, "no idle retry");
+  f.point(); await f.pass(810);
+  assert.equal(f.calls.length, 5);
+});
+
+for (const why of ["oversized", "declared oversized", "mismatch", "redirect", "partial", "unavailable"]) {
+  test("focus lookup discards a " + why + " title response and still admits a normal open", async t => {
+    const f = await focusedMovie(t);
+    const real = globalThis.fetch;
+    let count = 0;
+    globalThis.fetch = async (url, options) => {
+      if (!count++) {
+        const meta = { id:"tt1234567", type:"movie", name:"Wrong title" };
+        if (why === "oversized") meta.description = "x".repeat(256 * 1024);
+        if (why === "mismatch") meta.id = "tt9999999";
+        if (why === "unavailable") return new Response(null, { status:503 });
+        const response = Response.json({ meta }, { status:why === "partial" ? 206 : 200 });
+        if (why === "redirect") Object.defineProperty(response, "redirected", { value:true });
+        if (why === "declared oversized") response.headers.set("content-length", "262145");
+        return response;
+      }
+      return real(url, options);
+    };
+    f.focus(); await f.pass(810);
+    assert.equal(count, 1);
+    f.ready(); f.slow.resolve();
+    await f.open(); await tick();
+    assert.equal(count, 4);
+    assert.doesNotMatch(host.textContent, /Wrong title/);
+    assert.ok(find('[data-action="play-best"]'));
+  });
+}
+
+test("focus lookup respects conditional backups and still waits for metadata to choose the primary", async t => {
+  const f = await focusedMovie(t);
+  const { addonOrder } = await import("./addonOrder.ts");
+  assert.ok(addonOrder(f.providers, "stream").backups.save([B], 1));
+  f.focus(); await f.pass(810);
+  const opening = f.open();
+  assert.equal(f.calls.length, 1);
+  f.ready(); await opening; await tick();
+  assert.deepEqual(f.paths(), ["/meta/movie/tt1234567.json", "/secret-Alpha/stream/movie/tt1234567.json"]);
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+test("focus lookup skips scheduled cards, a retired surface and a blocked public installation", async t => {
+  const f = await focusedMovie(t);
+  const { posterCard } = await import("../views/board.ts");
+  f.cards[0].parentNode.innerHTML = posterCard({ type: "movie", id:"tt1234567", name:"Live", behaviorHints:{ isLive:true } });
+  const card = document.querySelector("a.poster");
+  document.elementFromPoint = () => card;
+  card.dispatchEvent(new FakeEvent("pointermove", { bubbles:true, pointerType:"mouse", isTrusted:true }));
+  await f.pass(900);
+  assert.equal(f.calls.length, 0, "no live or scheduled item");
+  card.parentNode.innerHTML = posterCard({ type:"movie", id:"tt1234567", name:"Movie" });
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  const old = document.querySelector("a.poster");
+  document.elementFromPoint = () => old;
+  old.dispatchEvent(new FakeEvent("pointermove", { bubbles:true, pointerType:"mouse", isTrusted:true }));
+  await f.pass(900);
+  assert.equal(f.calls.length, 0, "wait for the new viewer's own render");
+  f.scope.take({ name:"home" });
+  f.first.manifest.behaviorHints = { configurationRequired:true };
+  old.dispatchEvent(new FakeEvent("pointermove", { bubbles:true, pointerType:"mouse", isTrusted:true }));
+  await f.pass(900);
+  assert.equal(f.calls.length, 0);
+});
+
+for (const [name, userAgent, touch, connection, allowed] of [
+  ["Android tablet", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, undefined, false],
+  ["iPad desktop mode", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 5, undefined, false],
+  ["tablet in TV layout", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "unknown", false],
+  ["Android tablet on Wi-Fi", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "wifi", true],
+  ["iPad on Ethernet", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 5, "ethernet", true],
+  ["Mac desktop", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 0, undefined, true],
+  ["Tizen TV", "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0)", 0, undefined, true],
+  ["webOS TV", "Mozilla/5.0 (Web0S; Linux/SmartTV)", 0, undefined, true],
+]) test("focus lookup checks the available network on " + name, async t => {
+  const f = await focusedMovie(t, { tv:name.includes("TV") });
+  for (const [key, value] of Object.entries({ userAgent, maxTouchPoints:touch, userAgentData:{ mobile:false } })) {
+    const prior = Object.getOwnPropertyDescriptor(navigator, key);
+    Object.defineProperty(navigator, key, { value, configurable:true });
+    t.after(() => { if (prior) Object.defineProperty(navigator, key, prior); else delete navigator[key]; });
+  }
+  f.link.type = connection;
+  f.focus(); await f.pass(900);
+  assert.equal(f.calls.length, Number(allowed));
+});
+
+test("focus lookup permission cannot return with a deleted secondary ID", async t => {
+  const { canonicalJSONHashSync } = await import("./nativeProfileEvents.ts");
+  const { sourcePreferences } = await import("./sourcePreferences.ts");
+  const rosterBefore = profiles.profiles().map(profile => ({ ...profile }));
+  t.after(() => profiles.mergeSyncedProfiles(rosterBefore));
+  saved.set(selected, "two");
+  const f = await focusedMovie(t);
+  assert.equal(sourcePreferences().lookUpOnFocus, true);
+  const permission = (account, id, binding) => "vortx.source-checks." +
+    canonicalJSONHashSync([account, id, binding], "source-checks-v1");
+  const neighbours = [permission(null, "one", null), permission("different", "two", null), permission(null, "two", "other")];
+  for (const key of neighbours) saved.set(key, "other profile");
+  saved.set(selected, "one");
+  profiles.deleteProfile("two");
+  assert.equal(saved.has(permission(null, "two", null)), false);
+  for (const key of neighbours) assert.equal(saved.get(key), "other profile");
+  assert.ok(profiles.mergeSyncedProfiles([{ id:"one", name:"Owner", main:true }, { id:"two", name:"Restored viewer" }]));
+  saved.set(selected, "two");
+  f.point(); await f.pass(810);
+  assert.equal(!!sourcePreferences().lookUpOnFocus, false);
+  assert.deepEqual(f.calls, []);
+});
+
+test("focus lookup waits for the TV rail to finish bringing the selected poster on screen", async t => {
+  const f = await focusedMovie(t, { tv:true });
+  f.focus();
+  document.elementFromPoint = () => host;
+  document.dispatchEvent(new FakeEvent("scroll"));
+  await f.pass(250);
+  document.elementFromPoint = () => f.cards[0];
+  document.dispatchEvent(new FakeEvent("scroll"));
+  await f.pass(790);
+  assert.equal(f.calls.length, 0, "wait after the last movement");
+  await f.pass(10);
+  assert.equal(f.calls.length, 1);
+  document.elementFromPoint = () => host;
+  document.dispatchEvent(new FakeEvent("scroll"));
+  assert.equal(f.calls[0].options.signal.aborted, true);
+});
+
+test("focus lookup never queues behind all four occupied foreground readers", async t => {
+  const f = await focusedMovie(t);
+  const { fetchStreams } = await import("./addon.ts");
+  const held = Promise.withResolvers();
+  const reads = [];
+  globalThis.fetch = async url => {
+    reads.push(new URL(url).pathname);
+    await held.promise;
+    return Response.json({ streams: [] });
+  };
+  const read = fetchStreams([A,B,C,make("Fourth")], "movie", "tt999", { current:() => true, foreground:true });
+  assert.equal(reads.length, 4);
+  f.focus(); await f.pass(850);
+  held.resolve(); await read; await tick();
+  assert.equal(reads.length, 4, "a busy browse surface must not accumulate speculative work");
+});
+
+const searchToggle = (index, type) => `[data-search-type="${type}"][data-index="${index}"]`;
+const policyEntries = () => [...saved].filter(([key]) => key.startsWith("vortx.web.addon-search."));
+const policyEvent = key => window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+function setOff(list, index, type) {
+  show(list);
+  pick("search");
+  click(searchToggle(index, type));
+  assert.equal(find(searchToggle(index, type)).getAttribute("aria-pressed"), "false");
+  return policyEntries()[0];
+}
+
+function restoreSearchStorage() {
+  const before = new Map(saved);
+  return () => {
+    disposeSearch();
+    const changed = before.get(sessionKey) !== saved.get(sessionKey);
+    saved.clear();
+    for (const [key, value] of before) saved.set(key, value);
+    if (changed) policyEvent(sessionKey);
+  };
+}
+
+async function deletionLeavesNoSearchData(t, mode) {
+  const restore = restoreSearchStorage();
+  if (mode === "account" && !saved.has(sessionKey)) {
+    saved.set(sessionKey, session("test"));
+    policyEvent(sessionKey);
+  }
+  const original = profiles.profiles().map(profile => ({ ...profile }));
+  t.after(() => { profiles.mergeSyncedProfiles(original); restore(); });
+  saved.set(selected, "one");
+  store.addRecentSearch("Owner search");
+  saved.set(selected, "two");
+  store.addRecentSearch("Earlier viewer");
+  assert.ok(store.recentSearches().includes("Earlier viewer"));
+  const [key] = setOff(base, 0, "movie");
+  saved.set(selected, "one");
+  profiles.deleteProfile("two");
+  assert.equal(profiles.profiles().some(profile => profile.id === "two"), false);
+  assert.equal(store.recentSearches()[0], "Owner search");
+  assert.ok(profiles.mergeSyncedProfiles([{ id: "one", name: "Owner", main: true }, { id: "two", name: "Restored" }]));
+  saved.set(selected, "two");
+  renderSearchShell(host, "");
+  assert.equal(host.textContent.includes("Earlier viewer"), false);
+  assert.deepEqual(store.recentSearches(), []);
+  assert.equal(saved.has(key), false);
+}
+
+test("guest profile deletion clears only its Search terms and choices", t => deletionLeavesNoSearchData(t, "guest"));
+
+for (const selector of [".recent-chip", ".suggest-recent", ".suggest-row:not(.suggest-recent)"]) {
+  test("Search links stop at a viewer change: " + selector, async t => {
+    const original = location.hash, restore = restoreSearchStorage();
+    t.after(() => { restore(); location.hash = original; });
+    location.hash = "#/search/";
+    store.addRecentSearch("Earlier");
+    renderSearchShell(host, "");
+    bindSearchForm(() => base, () => assert.fail("unexpected submit"));
+    if (selector !== ".recent-chip") await updateSearchSuggestions(base, "Ear");
+    const control = find(selector);
+    assert.ok(control);
+    const cancelled = type => {
+      const event = new FakeEvent(type, { bubbles: true, cancelable: true });
+      control.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    assert.equal(cancelled("click"), false);
+    // The storage event can arrive after the user clicks a link from the old form.
+    saved.set(selected, "two");
+    assert.equal(cancelled("click"), true);
+    assert.equal(cancelled("auxclick"), true);
+  });
+}
+
+test("Search choices are per installation and type, keep order, and cover suggestions, paging and reload", async () => {
+  const first = make("First"), second = make("Second");
+  first.manifest.name = second.manifest.name = "Same";
+  first.manifest.catalogs.push(make("Shows", "series").manifest.catalogs[0]);
+  second.manifest.catalogs.push(make("OtherShows", "series").manifest.catalogs[0]);
+  const list = [first, second, C];
+  allow(list);
+  const [key, raw] = setOff(list, 0, "movie");
+  assert.match(panel().textContent, /search only/i);
+  assert.equal(document.activeElement, find(searchToggle(0, "movie")));
+  assert.equal(find(searchToggle(0, "series")).getAttribute("aria-pressed"), "true");
+  assert.equal(find(searchToggle(2, "series")), null);
+  assert.notEqual(find(searchToggle(0, "movie")).getAttribute("aria-label"), find(searchToggle(1, "movie")).getAttribute("aria-label"));
+  assert.match(key, /^vortx\.web\.addon-search\.[0-9a-f]{64}$/);
+  assert.doesNotMatch(key + raw + panel().innerHTML, /secret|invalid|https|First|Second|shared|one/);
+  assert.doesNotMatch(store.exportBackup(), /addon-search/);
+  assert.equal(local().length, 0);
+  assert.deepEqual(requests, []);
+  show(list); pick("search");
+  assert.equal(find(searchToggle(0, "movie")).getAttribute("aria-pressed"), "false");
+  click(searchToggle(1, "series"));
+  move(1);
+  assert.equal(find(searchToggle(0, "series")).getAttribute("aria-pressed"), "false");
+  assert.equal(find(searchToggle(1, "movie")).getAttribute("aria-pressed"), "false");
+  const prior = local();
+  renderSearchShell(host, "bird");
+  await updateSearchSuggestions(list, "bird");
+  await loadSearch(list, "bird", false);
+  await loadMoreSearch();
+  const typed = requests.map(([id,path]) => id + "/" + path.split("/")[3]);
+  assert.deepEqual(typed, ["second/movie","first/series","second/movie","first/series","charlie/tv",
+    "second/movie","first/series","charlie/tv"]);
+  assert.deepEqual(local(), prior);
+  show(list); pick("search"); click("[data-order-reset]");
+  assert.equal(find(searchToggle(0, "movie")).getAttribute("aria-pressed"), "false");
+  pick("catalog"); assert.deepEqual(names(), ["Same","Same","Charlie"]);
+  pick("stream"); assert.deepEqual(names(), ["Same","Same","Charlie"]);
+  disposeSearch();
+});
+
+test("Search choices cannot promote a limited or unsupported service or fall back from explicit BingeCat", async () => {
+  const b = make("Dedicated"), invalid = make("Unsupported");
+  b.transportUrl = "https://bingecat.com/stremio/synthetic/manifest.json";
+  b.manifest.catalogs.push(make("Shows", "series").manifest.catalogs[0]);
+  invalid.manifest.resources = [{ name: "catalog", types: ["series"] }];
+  const list = [A, invalid, b];
+  allow(list);
+  setOff(list, 0, "movie");
+  assert.deepEqual(names(), ["Alpha","Dedicated"]);
+  click(searchToggle(1, "series"));
+  renderSearchShell(host, "quiet");
+  await loadSearch(list, "quiet", false);
+  await updateSearchSuggestions(list, "quiet");
+  assert.deepEqual(requests, []);
+  assert.match(find("#search-grid").textContent, /add-ons/i);
+  renderSearchShell(host, "", true);
+  bindSearchForm(() => list, () => assert.fail("wrong route"));
+  find("#search-input").value = "quiet";
+  find("#search-form").dispatchEvent(new FakeEvent("submit"));
+  await tick();
+  assert.equal(requests.length, 1);
+  assert.match(requests[0][1], /catalog\/movie\//);
+  assert.equal(requests[0][0], "bingecat");
+  disposeSearch();
+  show(list); pick("search"); click(searchToggle(1, "movie"));
+  renderSearchShell(host, "", true);
+  bindSearchForm(() => list, () => assert.fail("wrong route"));
+  find("#search-input").value = "quiet";
+  find("#search-form").dispatchEvent(new FakeEvent("submit"));
+  await tick();
+  assert.equal(requests.length, 1);
+  disposeSearch();
+});
+
+test("Search choices protect guest switches, revoked and unfamiliar installs, quota errors and unreadable settings", async () => {
+  const [key, raw] = setOff(base, 0, "movie");
+  saved.set(selected, "two");
+  click(searchToggle(0, "movie"));
+  assert.equal(saved.get(key), raw);
+  await tick();
+  show(); pick("search");
+  assert.equal(find(searchToggle(0, "movie")).getAttribute("aria-pressed"), "true");
+  saved.set(selected, "one");
+  show(); pick("search");
+  quota = true;
+  click(searchToggle(0, "movie"));
+  assert.match(panel().querySelector('[role="status"]').textContent, /save/i);
+  assert.equal(find(searchToggle(0, "movie")).getAttribute("aria-pressed"), "false");
+  quota = false;
+  await tick();
+  allow([A]); show(); pick("search");
+  assert.deepEqual(names(), ["Alpha"]);
+  requests.length = 0;
+  renderSearchShell(host, "sample");
+  await loadSearch([...base, make("Unknown")], "sample", false);
+  assert.deepEqual(requests, []);
+  saved.set(key, "{broken");
+  await updateSearchSuggestions([A], "sample");
+  await loadSearch([A], "sample", false);
+  assert.deepEqual(requests, []);
+  show(); pick("search");
+  assert.match(panel().textContent, /unavailable|unreadable|could not read/i);
+  click("[data-search-reset]");
+  assert.equal(saved.has(key), false);
+  renderSearchShell(host, "sample");
+  await loadSearch(base, "sample", false);
+  assert.deepEqual(requests.map(([id]) => id), ["alpha"]);
+  disposeSearch();
+});
+
+test("Search choices retired during a debounce, suggestion, reader wait or response never leak a query or result", async t => {
+  const [key, blocked] = setOff(base, 0, "movie");
+  saved.delete(key);
+  const page = deferredSearch(t);
+  saved.set(key, blocked);
+  page.invoke(220);
+  await tick();
+  assert.deepEqual(page.writes, []);
+  assert.deepEqual(requests, []);
+  saved.delete(key);
+  page.mount();
+  const held = holdCatalogs(t, () => true);
+  const hint = updateSearchSuggestions(base, "first");
+  const initial = loadSearch(base, "first", false);
+  const { catalogPages } = await import("./addon.ts");
+  const cursor = catalogPages({ addon: A, def: A.manifest.catalogs[0] });
+  assert.equal(held.calls.length, 4);
+  const queued = loadSearch(base, "second", false);
+  saved.set(key, blocked);
+  policyEvent(key);
+  assert.ok(held.calls.every(call => call.signal.aborted));
+  held.release();
+  await Promise.all([hint, initial, queued]);
+  assert.equal(held.calls.length, 4);
+  assert.deepEqual(requests, []);
+  assert.equal(find("#search-suggest").hidden, true);
+  assert.equal(find("#search-grid").querySelector("a.poster"), null);
+  assert.ok((await cursor.read(() => true)).length, "a browse request remains available");
+  disposeSearch();
+});
+
+test("Search choices retire a held retry and paging action, even after the setting switches back", async t => {
+  const [key, blocked] = setOff(base, 0, "movie");
+  saved.delete(key);
+  const original = globalThis.fetch;
+  const calls = [];
+  t.after(() => { globalThis.fetch = original; disposeSearch(); });
+  globalThis.fetch = async (url, options) => {
+    calls.push(url);
+    return url.includes("/movie/") ? new Response("", { status: 503 }) : original(url, options);
+  };
+  renderSearchShell(host, "sample");
+  bindSearchForm(() => base, () => assert.fail("unexpected submit"));
+  await loadSearch(base, "sample", false);
+  const retry = find('[data-action="search-retry"]'), more = find('[data-action="search-more"]');
+  assert.ok(retry && more && find("#search-grid").querySelector("a.poster"));
+  saved.set(key, blocked);
+  await loadMoreSearch(true, retry);
+  await loadMoreSearch(false, more);
+  assert.equal(calls.length, 3);
+  policyEvent(key);
+  saved.delete(key);
+  policyEvent(key);
+  await loadMoreSearch(true);
+  await loadMoreSearch(false);
+  assert.equal(calls.length, 3);
+  assert.equal(find("#search-grid").querySelector("a.poster"), null);
+});
+
+test("Search choices keep a queued provider and stale manifest from being retargeted", async t => {
+  const list = [make("Alpha"), make("Bravo", "series"), C, make("Delta", "channel"), make("Echo", "other")];
+  allow(list);
+  const held = holdCatalogs(t, () => true);
+  renderSearchShell(host, "sample");
+  const initial = loadSearch(list, "sample", false);
+  assert.equal(held.calls.length, 4);
+  list.at(-1).manifest.catalogs = [];
+  held.release();
+  await initial;
+  assert.equal(held.calls.length, 4);
+  disposeSearch();
+});
+
+test("Search choices reject cache reuse, redirects and unrecognised BingeCat configurations on every query path", async t => {
+  const b = make("Private");
+  b.transportUrl = "https://BINGECAT.COM./stremio/opaque/manifest.json?setting=test";
+  const list = [b, A];
+  allow(list);
+  const calls = [], original = globalThis.fetch;
+  globalThis.fetch = (url, init) => { calls.push({ url, init }); return original(url, init); };
+  t.after(() => { globalThis.fetch = original; disposeSearch(); });
+  renderSearchShell(host, "term");
+  await updateSearchSuggestions(list, "term");
+  await loadSearch(list, "term", false);
+  await loadMoreSearch();
+  assert.equal(calls.length, 3);
+  for (const { url, init } of calls) {
+    assert.equal(new URL(url).hostname, "alpha.invalid");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.referrerPolicy, "no-referrer");
+  }
+});
+
+test("Search choices refresh only matching controls across tabs and cannot overwrite changed or unavailable storage", async t => {
+  const [key, blocked] = setOff(base, 0, "movie");
+  const toggle = searchToggle(0, "movie");
+  const old = find(toggle);
+  policyEvent(key + "other");
+  assert.equal(find(toggle), old);
+  saved.delete(key);
+  policyEvent(key);
+  assert.equal(find(toggle).getAttribute("aria-pressed"), "true");
+  old.click();
+  assert.equal(saved.has(key), false);
+  saved.set(key, blocked);
+  click(toggle);
+  assert.equal(saved.get(key), blocked, "a pre-event click cannot overwrite the adjacent tab");
+  const get = localStorage.getItem;
+  t.after(() => { localStorage.getItem = get; disposeSearch(); });
+  localStorage.getItem = name => {
+    if (name === key) throw Error("storage unavailable");
+    return get(name);
+  };
+  renderSearchShell(host, "term");
+  await loadSearch(base, "term", false);
+  await updateSearchSuggestions(base, "term");
+  assert.deepEqual(requests, []);
+});
+
+test("Search choices exclude blocked types throughout typed grid and later focused suggestions", async t => {
+  setOff(base, 0, "movie");
+  click(searchToggle(1, "series"));
+  const page = deferredSearch(t);
+  page.invoke(220);
+  await tick();
+  assert.deepEqual(requests.map(([id]) => id), ["charlie"]);
+  assert.doesNotMatch(find("#search-suggest").textContent, /alpha|bravo/);
+  assert.doesNotMatch(find("#search-grid").textContent, /alpha|bravo/);
+  page.input.dispatchEvent(new FakeEvent("focus"));
+  await tick();
+  assert.deepEqual(requests.map(([id]) => id), ["charlie","charlie"]);
+  disposeSearch();
+});
+
+test("Search choices do not send a previous query to the built-in fallback when installation storage is unreadable", async t => {
+  const { CINEMETA_URL } = await import("./addon.ts");
+  const builtin = { ...make("Default"), transportUrl: CINEMETA_URL };
+  const get = localStorage.getItem;
+  t.after(() => { localStorage.getItem = get; disposeSearch(); });
+  renderSearchShell(host, "term");
+  for (const raw of ["{broken", "{}", '["invalid",42]', "", undefined]) {
+    localStorage.getItem = name => {
+      if (name !== installed) return get(name);
+      if (raw === undefined) throw Error("unavailable");
+      return raw;
+    };
+    assert.ok(store.installedUrls().includes(CINEMETA_URL), "metadata still has the ordinary default");
+    await loadSearch([builtin], "term", false);
+    await updateSearchSuggestions([builtin], "term");
+  }
+  assert.deepEqual(requests, []);
+});
+
+test("Search choices keep reflected configuration out of control and retry labels", async t => {
+  const provider = make("Alpha");
+  provider.manifest.name = "Provider secret-Alpha";
+  const list = [provider];
+  show(list); pick("search");
+  assert.doesNotMatch(panel().innerHTML, /secret-Alpha/);
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; disposeSearch(); });
+  globalThis.fetch = async () => new Response("", { status: 503 });
+  renderSearchShell(host, "sample");
+  await loadSearch(list, "sample", false);
+  assert.match(find("#search-more-wrap").textContent, /Retry/);
+  assert.doesNotMatch(find("#search-more-wrap").textContent, /secret-Alpha/);
+});
+
+test("Search choices do not expose the owner’s recent queries through an unavailable viewer", async t => {
+  const recent = "vortx.web.recent.v1", old = saved.get(recent);
+  t.after(() => { if (old === undefined) saved.delete(recent); else saved.set(recent, old); });
+  saved.set(recent, JSON.stringify(["owner phrase"]));
+  renderSearchShell(host, "");
+  assert.match(find("#search-grid").textContent, /owner phrase/);
+  saved.set(selected, "removed");
+  renderSearchShell(host, "");
+  await updateSearchSuggestions(base, "owner");
+  assert.doesNotMatch(host.textContent, /owner phrase/);
+  await loadSearch(base, "unknown viewer");
+  assert.deepEqual(JSON.parse(saved.get(recent)), ["owner phrase"]);
+  assert.deepEqual(requests, []);
+  disposeSearch();
+});
+
+for (const change of ["profile", "install", "local reload"]) {
+  test("Search privacy retires visible query, posters and actions immediately on " + change, async t => {
+    const previous = { history: globalThis.history, hash: location.hash, title: document.title };
+    t.after(() => { disposeSearch(); globalThis.history = previous.history; location.hash = previous.hash; document.title = previous.title; });
+    location.hash = "#/search/earlier";
+    document.title = "earlier · Search · VortX";
+    globalThis.history = { replaceState(_state, _title, hash) { location.hash = hash; } };
+    const submits = [];
+    renderSearchShell(host, "earlier");
+    bindSearchForm(() => base, query => submits.push(query));
+    const old = find("#search-form");
+    await loadSearch(base, "earlier", false);
+    await updateSearchSuggestions(base, "earlier");
+    assert.ok(find("#search-grid").querySelector("a.poster"));
+    assert.ok(find('[data-action="search-more"]'));
+    const count = requests.length;
+    if (change === "profile") { saved.set(selected, "two"); policyEvent(selected); }
+    else if (change === "install") { allow([B]); policyEvent(installed); }
+    else disposeSearch(true);
+    assert.equal(location.hash, "#/search/");
+    assert.equal(document.title, "Search · VortX");
+    assert.doesNotMatch(host.innerHTML, /earlier|alpha|bravo|charlie|search-more"/i);
+    assert.equal(old.isConnected, false);
+    old.dispatchEvent(new FakeEvent("submit"));
+    await loadMoreSearch();
+    assert.deepEqual(submits, []);
+    assert.equal(requests.length, count);
+    if (change !== "local reload") {
+      find("#search-input").value = "fresh";
+      find("#search-form").dispatchEvent(new FakeEvent("submit"));
+      assert.deepEqual(submits, ["fresh"]);
+      await loadSearch(base, "fresh", false);
+      const providers = requests.slice(count).map(([name]) => name);
+      assert.deepEqual(providers, change === "install" ? ["bravo"] : ["alpha","bravo","charlie"]);
+    }
+  });
+}
+
+test("Search privacy keeps subdomains private and removes excluded mixed titles through suggestions, retry and paging", async t => {
+  const privateHost = make("Private"), both = make("Alpha");
+  privateHost.transportUrl = "https://catalogue.BINGECAT.com./public/manifest.json";
+  both.manifest.catalogs.push(make("Shows", "series").manifest.catalogs[0]);
+  const list = [both, privateHost];
+  allow(list);
+  setOff(list, 0, "movie");
+  const original = globalThis.fetch, paths = [];
+  t.after(() => { disposeSearch(); globalThis.fetch = original; });
+  globalThis.fetch = async (url) => {
+    paths.push(url);
+    if (paths.length === 3) return new Response("", { status: 503 });
+    const more = url.includes("skip=");
+    return Response.json({metas:[
+      { type: "movie", id: "m" + more, name: "Excluded movie" },
+      { type: "series", id: "s" + more, name: more ? "More shows" : "First show" },
+    ]});
+  };
+  renderSearchShell(host, "sample");
+  await updateSearchSuggestions(list, "sample");
+  assert.match(find("#search-suggest").textContent, /First show/);
+  assert.doesNotMatch(find("#search-suggest").textContent, /Excluded/);
+  await loadSearch(list, "sample", false);
+  await loadMoreSearch();
+  const retry = find('[data-action="search-retry"]');
+  assert.ok(retry);
+  await loadMoreSearch(true, retry);
+  assert.match(find("#search-grid").textContent, /First show.*More shows/s);
+  assert.doesNotMatch(find("#search-grid").textContent, /Excluded/);
+  assert.equal(paths.length, 4);
+  assert.ok(paths.every(url => url.includes("Alpha.invalid/") && url.includes("/catalog/series/")));
+  assert.ok(paths.slice(2).every(url => url.includes("skip=2")), "excluded entries still count toward provider offsets");
+});
+
+test("Search privacy never sends ordinary queries to a private service subdomain", async () => {
+  const privateHost = make("Private");
+  privateHost.transportUrl = "https://search.BINGECAT.com./stremio/synthetic/manifest.json";
+  const list = [privateHost, A];
+  allow(list);
+  renderSearchShell(host, "sample");
+  await updateSearchSuggestions(list, "sample");
+  await loadSearch(list, "sample", false);
+  await loadMoreSearch();
+  assert.deepEqual(requests.map(([id]) => id), ["alpha","alpha","alpha"]);
+  disposeSearch();
+});
+
+for (const restriction of ["manifest type", "resource type", "duplicate search", "duplicate skip"]) {
+  test("Search capability excludes a conflicting " + restriction + " from controls and every query path", async t => {
+    t.after(disposeSearch);
+    const { catalogRefs, catalogPages, fetchSearchPage } = await import("./addon.ts");
+    const row = make("Restricted"), def = row.manifest.catalogs[0];
+    row.manifest.resources = [{ name: "catalog" }];
+    if (restriction === "manifest type") row.manifest.types = ["series"];
+    else if (restriction === "resource type") row.manifest.resources.push({ name: "catalog", types: ["series"] });
+    else {
+      const name = restriction.split(" ")[1];
+      def.extra = [{ name }, { name, options: ["permitted"] }];
+    }
+    const list = [row, A];
+    allow(list);
+    assert.equal(catalogRefs([row]).length, 1, "ordinary browse is unchanged");
+    show(list); pick("search");
+    assert.deepEqual(names(), ["Alpha"]);
+    renderSearchShell(host, "unavailable");
+    await loadSearch(list, "unavailable", false);
+    await updateSearchSuggestions(list, "unavailable");
+    await loadMoreSearch();
+    assert.deepEqual(requests.map(([name]) => name), ["alpha", "alpha", "alpha"]);
+    assert.deepEqual(await fetchSearchPage({ addon: row, def }, "unavailable"), []);
+    assert.equal(await catalogPages({ addon: row, def }, "unavailable").read(() => true), null);
+    assert.equal(requests.length, 3);
+  });
+}
+
+for (const dedicated of [false, true]) {
+  test("Search capability honours split catalogue resource grants for " + (dedicated ? "BingeCat" : "ordinary search"), async t => {
+    t.after(disposeSearch);
+    const row = make("Split");
+    if (dedicated) row.transportUrl = "https://bingecat.com/stremio/synthetic/manifest.json";
+    row.manifest.types = ["movie", "series"];
+    row.manifest.resources = [{ name: "catalog", types: ["movie"] }, { name: "catalog", types: ["series"] }];
+    row.manifest.catalogs.push(make("Shows", "series").manifest.catalogs[0]);
+    const list = [row, A, B];
+    allow(list);
+    show(list); pick("search");
+    assert.deepEqual(names(), ["Split", "Alpha", "Bravo"]);
+    for (const type of ["movie", "series"]) assert.equal(find(searchToggle(0, type)).getAttribute("aria-pressed"), "true");
+    renderSearchShell(host, "sample", dedicated);
+    if (dedicated) {
+      bindSearchForm(() => list, () => assert.fail("unexpected fallback"));
+      find("#search-input").value = "sample";
+      find("#search-form").dispatchEvent(new FakeEvent("submit"));
+      await tick();
+    } else {
+      await loadSearch(list, "sample", false);
+    }
+    assert.deepEqual(requests.map(([name]) => name), Array(2).fill(dedicated ? "bingecat" : "split"));
+    assert.match(requests[0][1], /catalog\/movie\//);
+    assert.match(requests[1][1], /catalog\/series\//);
+  });
+}
+
+test("Search capability rechecks a held direct suggestion and cursor when an object resource loses its type", async t => {
+  const { catalogPages, fetchSearchPage } = await import("./addon.ts");
+  const addon = make("Held"), ref = { addon, def: addon.manifest.catalogs[0] };
+  addon.manifest.resources = [{ name: "catalog", types: ["movie"] }];
+  const held = holdCatalogs(t, () => true);
+  const focus = fetchSearchPage(ref, "sample"), page = catalogPages(ref, "sample").read(() => true);
+  assert.equal(held.calls.length, 2);
+  addon.manifest.types = ["series"];
+  held.release();
+  assert.deepEqual(await focus, []);
+  assert.equal(await page, null);
+});
+
+test("Search capability keeps explicit BingeCat within manifest, query and continuation grants", async t => {
+  t.after(disposeSearch);
+  const service = make("Limited"), def = service.manifest.catalogs[0];
+  service.transportUrl = "https://bingecat.com/stremio/synthetic/manifest.json";
+  service.manifest.resources = [{ name: "catalog" }];
+  const list = [service, A];
+  allow(list);
+  const submit = async () => {
+    renderSearchShell(host, "", true);
+    bindSearchForm(() => list, () => assert.fail("a private query escaped to an ordinary provider"));
+    find("#search-input").value = "sample";
+    find("#search-form").dispatchEvent(new FakeEvent("submit"));
+    await tick();
+  };
+  service.manifest.types = ["series"];
+  await submit();
+  assert.deepEqual(requests, []);
+  service.manifest.types = ["movie"];
+  def.extra = [{ name: "search" }, { name: "search", options: ["permitted"] }];
+  await submit();
+  assert.deepEqual(requests, []);
+  def.extra = [{ name: "search", options: ["sample"] }];
+  await submit();
+  assert.deepEqual(requests.map(([name]) => name), ["bingecat"]);
+  service.manifest.types = ["series"];
+  await loadMoreSearch();
+  assert.equal(requests.length, 1);
+});
+
+test("Search capability applies one switch to all type spellings and mixed replies without extra fanout", async t => {
+  const row = make("Variant", "Movie");
+  row.manifest.catalogs.push(make("Shows", "SERIES").manifest.catalogs[0]);
+  const list = [row, A, B];
+  allow(list);
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; disposeSearch(); });
+  globalThis.fetch = async (url, options) => {
+    const body = await (await original(url, options)).json();
+    return Response.json({ metas: body.metas.map(item => ({ ...item, type: "mOvIe" })) });
+  };
+  renderSearchShell(host, "sample");
+  await loadSearch(list, "sample", false);
+  assert.deepEqual(requests.map(([name]) => name), ["variant", "variant"]);
+  disposeSearch();
+  requests.length = 0;
+  setOff(list, 0, "movie");
+  assert.equal(find(searchToggle(0, "series")).getAttribute("aria-pressed"), "true");
+  click(searchToggle(1, "movie"));
+  renderSearchShell(host, "sample");
+  await loadSearch(list, "sample", false);
+  await updateSearchSuggestions(list, "sample");
+  await loadMoreSearch();
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(([name, path]) => name === "variant" && path.includes("/SERIES/")));
+  assert.equal(find("#search-grid").querySelector("a.poster"), null);
+  assert.equal(find("#search-suggest").querySelector(".suggest-name"), null);
+});
+
+test("BingeCat search uses an installed search-only catalogue without forwarding to the default provider or recent history", async () => {
+  const b = make("BingeCat");
+  b.transportUrl = "https://bingecat.com/stremio/opaque/manifest.json";
+  b.manifest.catalogs = [{ type: "movie", id: "browse" }, { type: "movie", id: "private-search", extraRequired: ["search"] }];
+  const list = [A, b];
+  allow(list);
+  const recent = store.recentSearches();
+  renderSearchShell(host, "", true);
+  bindSearchForm(() => list, () => assert.fail("dedicated search escaped to the default route"));
+  find("#search-input").value = "a rainy day";
+  find("#search-form").dispatchEvent(new FakeEvent("submit"));
+  await tick();
+  assert.deepEqual(requests, [["bingecat", "/stremio/opaque/catalog/movie/private-search/search=a%20rainy%20day.json"]]);
+  assert.match(find("#search-grid").textContent, /bingecat/);
+  assert.deepEqual(store.recentSearches(), recent);
+  disposeSearch();
+  requests.length = 0;
+  allow([A]);
+  renderSearchShell(host, "", true);
+  bindSearchForm(() => list, () => assert.fail("missing provider must not fall back"));
+  find("#search-input").value = "another";
+  find("#search-form").dispatchEvent(new FakeEvent("submit"));
+  await tick();
+  assert.deepEqual(requests, []);
+  assert.match(find("#search-grid").textContent, /BingeCat/);
+  disposeSearch();
+  renderSearchShell(host, "normal");
+  await loadSearch(list, "normal", false);
+  assert.deepEqual(requests.map(([provider]) => provider), ["alpha"]);
+  disposeSearch();
+});
+
+test("dedicated BingeCat search respects visibility, resource types, catalogue selection and request privacy through retry", async t => {
+  const b = make("BingeCat");
+  b.transportUrl = "https://bingecat.com/stremio/synthetic/manifest.json";
+  b.manifest.types = ["movie"];
+  b.manifest.name = "BingeCat synthetic";
+  const def = (id, type = "movie") => ({ id, name: id, type, extraRequired: ["search"], extraSupported: ["skip"] });
+  b.manifest.catalogs = [def("blocked"), def("unsupported", "series"), def("first"), def("second")];
+  const list = [A, b];
+  allow(list);
+  const { catalogKey, openHomeViewer } = await import("./homeChoices.ts");
+  const { blankLayout, folderID } = await import("./homeLayout.ts");
+  const key = "vortx.web.catalog-layout.v1." + openHomeViewer().binding;
+  const hidden = folderID(["local","hidden"]);
+  const previous = saved.get(key);
+  saved.set(key, JSON.stringify({ ...blankLayout(), hidden: [hidden],
+    folders: [{ id: hidden, name: "Hidden", rows: [catalogKey({ addon: b, def: b.manifest.catalogs[0] })] }] }));
+  const sent = [], fetch = globalThis.fetch;
+  t.after(() => {
+    disposeSearch();
+    globalThis.fetch = fetch;
+    if (previous === undefined) saved.delete(key); else saved.set(key, previous);
+  });
+  globalThis.fetch = async (url, options) => {
+    sent.push({ url, options });
+    if (sent.length === 2) return new Response("", { status: 503 });
+    return Response.json({ metas: [{ type:"movie", id:"result-"+sent.length, name:"Film" }] });
+  };
+  renderSearchShell(host, "", true);
+  bindSearchForm(() => list, () => assert.fail("dedicated route"));
+  assert.doesNotMatch(find("#search-form").textContent + host.textContent, /blocked|unsupported|synthetic/);
+  assert.match(host.textContent, /first.*second/);
+  click('[data-binge-catalog="1"]');
+  find("#search-input").value = "secret text";
+  find("#search-form").dispatchEvent(new FakeEvent("submit"));
+  await tick();
+  await loadMoreSearch(false);
+  assert.doesNotMatch(find("#search-more-wrap").textContent, /synthetic/, "retry labels omit configured values");
+  await loadMoreSearch(true, find('[data-action="search-retry"]'));
+  assert.equal(sent.length, 3);
+  for (const { url, options } of sent) {
+    assert.match(url, /catalog\/movie\/second\/search=secret%20text/);
+    assert.equal(options.redirect, "error");
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.referrerPolicy, "no-referrer");
+    assert.equal(options.cache, "no-store");
+  }
+  saved.set(key, JSON.stringify({ ...blankLayout() }));
+  await loadMoreSearch(false);
+  assert.equal(sent.length, 3, "a changed visibility snapshot retires the prior cursor");
+});
+
+test("BingeCat search form retires a catalogue retargeted after its initial render", async () => {
+  const b = make("BingeCat");
+  b.transportUrl = "https://bingecat.com/stremio/synthetic/manifest.json";
+  const list = [b];
+  allow(list);
+  renderSearchShell(host, "", true);
+  bindSearchForm(() => list, () => assert.fail("dedicated route"));
+  b.transportUrl = A.transportUrl;
+  find("#search-input").value = "private";
+  find("#search-form").dispatchEvent(new FakeEvent("submit"));
+  await tick();
+  assert.deepEqual(requests, []);
+  disposeSearch();
+});
 
 // Exercise guest handover before the account cases deliberately retire guest authority.
 test("Live opens the lineup for a guest created in another tab without replacing the owner", async t => {
@@ -388,7 +1579,13 @@ for (const revoked of [false,true]) {
     await handleDetailClick(findEpisodes);
     assert.deepEqual(requests.filter(([,path])=>path.includes("/meta/")).map(([name])=>name),
       revoked ? ["alpha"] : ["alpha","bravo"]);
-    assert.equal(host.innerHTML.includes("Part 1"),!revoked);
+    const first = find('.episode[data-video-id="tt123:1:1"]');
+    assert.equal(!!first, !revoked);
+    if (first) {
+      assert.equal(first.innerHTML.includes("Part 1"), false);
+      first.dispatchEvent(new FakeEvent("focus", { relatedTarget: host }));
+      assert.ok(first.innerHTML.includes("Part 1"));
+    }
   });
 }
 
@@ -489,6 +1686,47 @@ test("guest retirement before a storage event, signed-in binding change and bloc
   show();assert.equal(find('[data-order-move="up"]:not([disabled])'),null);
 });
 
+test("Search privacy isolates guest and account history before native projection and across account switches", async t => {
+  const recent = "vortx.web.recent.v1", old = saved.get(recent);
+  const change = id => {
+    saved.set(sessionKey, JSON.stringify({ ...JSON.parse(session("test")), account: { id } }));
+    policyEvent(sessionKey);
+  };
+  t.after(() => {
+    disposeSearch();
+    if (old === undefined) saved.delete(recent); else saved.set(recent, old);
+    change("account");
+  });
+  saved.set(recent, JSON.stringify(["guest term"]));
+  change("account-red");
+  renderSearchShell(host, "");
+  assert.doesNotMatch(host.textContent, /guest term/);
+  assert.deepEqual(store.recentSearches(), []);
+  bindSearchForm(() => base, () => assert.fail("unexpected submit"));
+  await loadSearch(base, "red term");
+  assert.deepEqual(store.recentSearches(), ["red term"]);
+  assert.deepEqual(JSON.parse(saved.get(recent)), ["guest term"]);
+  assert.doesNotMatch(store.exportBackup(), /red term|guest term/);
+  change("account-blue");
+  assert.doesNotMatch(host.innerHTML, /red term|guest term|a class="poster/);
+  assert.deepEqual(store.recentSearches(), []);
+  store.addRecentSearch("blue term");
+  saved.set(selected, "two");
+  assert.deepEqual(store.recentSearches(), []);
+  store.addRecentSearch("second viewer");
+  saved.set(selected, "one");
+  assert.deepEqual(store.recentSearches(), ["blue term"]);
+  change("account-red");
+  assert.deepEqual(store.recentSearches(), ["red term"]);
+  assert.deepEqual(JSON.parse(saved.get(recent)), ["guest term"]);
+  for (const [key, raw] of saved) {
+    if (/red term|blue term|second viewer/.test(raw)) assert.doesNotMatch(key, /account-red|account-blue|one|two/);
+  }
+});
+
+// The account transition deliberately retires guest authority in this test process.
+test("account profile deletion clears only its Search terms and choices", t => deletionLeavesNoSearchData(t, "account"));
+
 test("native disabled providers never reach controls or search, and profile bindings stay separate", async () => {
   saved.set(sessionKey,session("native"));
   window.dispatchEvent(Object.assign(new Event("storage"),{key:sessionKey}));
@@ -501,7 +1739,12 @@ test("native disabled providers never reach controls or search, and profile bind
       addonOrderByProfile:{one:entries.map(e=>e.identity)},libraryByProfile:{},watchlistByProfile:{}});
   }
   try {
+    const { CINEMETA_URL } = await import("./addon.ts");
+    project("binding-a", { settings:{ disabledAddons:[CINEMETA_URL] } });
+    assert.ok(store.installedUrls().includes(CINEMETA_URL), "the default catalogue stays pinned");
+    assert.equal(store.allowsFocusMetadata(), false, "a disabled default cannot receive optional focus reads");
     project("binding-a");show();
+    assert.equal(store.allowsFocusMetadata(), true);
     assert.deepEqual(names(),["Alpha","Charlie"]);
     pick("search");move(1);
     renderSearchShell(host,"sample");await loadSearch(base,"sample",false);
@@ -524,6 +1767,50 @@ test("native disabled providers never reach controls or search, and profile bind
       assert.deepEqual(requests,[],"a stale loaded array cannot overrule a blocked projection");
     }
   } finally { profiles.setNativeProfiles("",null);store.setNativeAccountProjection(null); }
+});
+
+test("Search choices honour native disabled defaults, account bindings and live withdrawals", async () => {
+  const { CINEMETA_URL } = await import("./addon.ts");
+  const builtin = { ...make("Default"), transportUrl: CINEMETA_URL };
+  const list = [builtin, A, B];
+  const entries = list.map(addon => ({ identity: addon.transportUrl, addon }));
+  const scope = "account.account";
+  saved.set(sessionKey,session("native"));
+  policyEvent(sessionKey);
+  function project(binding, disabledAddons) {
+    const profile = { ...roster[0], binding, main:true, restricted:false, settings:{ disabledAddons } };
+    profiles.setNativeProfiles(scope,[profile]);
+    store.setNativeAccountProjection({ scope, profiles:[profile], ownerAddons:entries, addonsByProfile:{one:entries},
+      addonOrderByProfile:{one:entries.map(e=>e.identity)},libraryByProfile:{},watchlistByProfile:{} });
+  }
+  try {
+    project("first",[CINEMETA_URL]);
+    const [key, raw] = setOff(list, 0, "movie");
+    assert.deepEqual(names(), ["Alpha","Bravo"]);
+    project("second",[CINEMETA_URL]);
+    click(searchToggle(0,"movie"));
+    assert.equal(saved.get(key),raw);
+    show(list); pick("search");
+    assert.equal(find(searchToggle(0, "movie")).getAttribute("aria-pressed"), "true");
+    project("first",[CINEMETA_URL]);
+    renderSearchShell(host, "bird");
+    await loadSearch(list,"bird",false);
+    assert.deepEqual(requests.map(([id]) => id),["bravo"]);
+    const get = localStorage.getItem;
+    try {
+      localStorage.getItem = name => name.startsWith(installed + ".edits.") ? "{broken" : get(name);
+      await updateSearchSuggestions(list, "bird");
+      assert.equal(requests.length, 1, "an unreadable withdrawal must not restore the original provider");
+    } finally { localStorage.getItem = get; }
+    project("first",[CINEMETA_URL,B.transportUrl]);
+    await loadMoreSearch();
+    await updateSearchSuggestions(list,"bird");
+    assert.equal(requests.length,1);
+  } finally {
+    disposeSearch();
+    profiles.setNativeProfiles("",null);
+    store.setNativeAccountProjection(null);
+  }
 });
 
 test("delivered profile replacement with identical final storage retires the original controls", () => {
@@ -563,7 +1850,13 @@ test("Discover keeps an explicit choice and never pages a no-longer-installed ca
   assert.equal(requests.length,2);
 });
 
-test("Live keeps provider order when the last provider responds first and station IDs overlap", async () => {
+test("Live keeps provider order when the last provider responds first and station IDs overlap", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async url => {
+    const { metas } = await (await original(url)).json();
+    return Response.json({ metas: metas.map(row => ({ ...row, type: "tv" })) });
+  };
   const { renderLive, loadLive } = await import("../views/live.ts");
   const list = [make("Alpha","tv"),make("Bravo","tv"),C];
   show(list); move(2); move(1);
@@ -774,6 +2067,286 @@ test("the first useful stream can play before the last response and late arrival
   assert.equal(find('[data-action="refresh-sources"]').disabled, false);
 });
 
+for (const openFirst of [true, false]) {
+  test("manual choices expose every ready installation when Sources opens " + (openFirst ? "before" : "after") + " another reply", async t => {
+    globalThis.episodePlays = [];
+    const earlier = Promise.withResolvers();
+    wait("charlie");
+    streamReply = async id => {
+      if (id === "alpha") await earlier.promise;
+      return Response.json({ streams: [id === "bravo" ? { name: "720p", url: direct(id).url } : direct(id)] });
+    };
+    try {
+      await film();
+      const first = find('[data-action="play-best"]');
+      assert.match(first.textContent, /720p/);
+      const focusEvents = [];
+      if (openFirst) {
+        document.documentElement.classList.add("tv");
+        await handleDetailClick(find('[data-action="toggle-sources"]'));
+        find('[data-action="play-stream"]').focus();
+        const prototype = dom.FakeElement.prototype, focus = prototype.focus;
+        t.after(() => { prototype.focus = focus; document.documentElement.classList.remove("tv"); });
+        prototype.focus = function () {
+          if (this.dataset.action === "play-stream") focusEvents.push(this.dataset.base);
+          focus.call(this);
+        };
+      }
+      earlier.resolve();
+      await tick();
+      if (!openFirst) {
+        assert.equal(find('[data-action="play-best"]'), first, "a closed list needs no redraw");
+        await handleDetailClick(find('[data-action="toggle-sources"]'));
+      }
+      const rows = host.querySelectorAll(".stream");
+      assert.deepEqual(rows.map(row => row.dataset.base), [A.transportUrl, B.transportUrl]);
+      if (openFirst) {
+        assert.equal(document.activeElement, rows[1]);
+        assert.deepEqual(focusEvents, [B.transportUrl], "the remote must never focus another file, even briefly");
+      }
+      const watch = find('[data-action="play-best"]');
+      assert.match(watch.textContent, /720p/, "new manual choices cannot silently replace Watch");
+      assert.match(host.textContent, /Still finding/);
+      assert.equal(episodePlays.length, 0);
+      await handleDetailClick(openFirst ? rows[0] : watch);
+      assert.equal(episodePlays[0].fallbacks[0], direct(openFirst ? "alpha" : "bravo").url);
+    } finally { earlier.resolve(); await finish("charlie"); }
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+    assert.equal(episodePlays.length, 1);
+    assert.equal(episodePlays[0].subtitleChoiceCurrent(), true);
+  });
+}
+
+for (const count of [40, 80]) {
+  test("TV focus follows the exact release across " + count + " earlier rows and respects page navigation", async t => {
+    globalThis.episodePlays = [];
+    const earlier = Promise.withResolvers();
+    wait("charlie");
+    streamReply = async id => {
+      if (id === "alpha") await earlier.promise;
+      const streams = id === "alpha" ? Array.from({ length: count }, (_, i) => direct("alpha" + i)) :
+        id === "bravo" ? [direct("first"), direct("selected")] : [direct(id)];
+      return Response.json({ streams });
+    };
+    document.documentElement.classList.add("tv");
+    t.after(() => document.documentElement.classList.remove("tv"));
+    try {
+      await film();
+      await handleDetailClick(find('[data-action="toggle-sources"]'));
+      const old = host.querySelectorAll(".stream")[1];
+      old.focus();
+      const draws = recordEpisodeRenders(t);
+      earlier.resolve();
+      await tick();
+      assert.equal(draws.length, 1, "draw the correct page without first mounting the wrong rows");
+      assert.match(host.textContent, /Still finding/);
+      assert.equal(document.activeElement.dataset.base, B.transportUrl);
+      assert.equal(document.activeElement.dataset.index, "1");
+      assert.equal(host.querySelectorAll(".stream").length, 2);
+      await handleDetailClick(old);
+      assert.equal(episodePlays.length, 0, "a retired row is never reused");
+      if (count === 40) {
+        const previous = find('[data-action="source-page"][data-page="0"]');
+        previous.focus();
+        await handleDetailClick(previous);
+        assert.equal(find(".stream").dataset.base, A.transportUrl);
+        await finish("charlie");
+        assert.equal(find(".stream").dataset.base, A.transportUrl, "the explicit page survives settlement");
+        assert.equal(document.activeElement.dataset.action, "source-page");
+      } else {
+        await finish("charlie");
+        assert.equal(document.activeElement.dataset.base, B.transportUrl);
+        await handleDetailClick(document.activeElement);
+        assert.equal(episodePlays[0].fallbacks[0], direct("selected").url);
+      }
+    } finally { earlier.resolve(); await finish("charlie"); }
+  });
+}
+
+test("TV focus keeps the selected direct route visible when it becomes a file alternative", async t => {
+  globalThis.episodePlays = [];
+  const earlier = Promise.withResolvers();
+  wait("charlie");
+  streamReply = async id => {
+    if (id === "alpha") await earlier.promise;
+    return Response.json({ streams: [{ ...direct(id), name: "[RD+] 1080p English", infoHash: "a".repeat(40), fileIdx: 1 }] });
+  };
+  document.documentElement.classList.add("tv");
+  t.after(() => document.documentElement.classList.remove("tv"));
+  try {
+    await film();
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    const original = find(".stream");
+    original.focus();
+    earlier.resolve();
+    await tick();
+    const toggle = find('[data-action="source-alternatives"]');
+    const route = find('[data-alternative="true"]');
+    assert.ok(route && document.activeElement === route, "the selected route stays focused inside its new disclosure");
+    assert.equal(route.dataset.base, B.transportUrl);
+    assert.equal(route.disabled, false);
+    assert.equal(route.closest('[role="group"]').hidden, false);
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(find(".stream").dataset.base, A.transportUrl, "the primary still follows installation order");
+    await handleDetailClick(original);
+    await handleDetailClick(toggle);
+    assert.ok(route.disabled && route.closest('[role="group"]').hidden);
+    await handleDetailClick(route);
+    assert.equal(episodePlays.length, 0, "neither a detached route nor a closed alternative can play");
+    await handleDetailClick(toggle);
+    await handleDetailClick(route);
+    assert.equal(episodePlays[0].fallbacks[0], direct("bravo").url);
+  } finally { earlier.resolve(); await finish("charlie"); }
+});
+
+test("TV focus keeps an expanded fourth match when Top 3 moves the installation to another page", async t => {
+  globalThis.episodePlays = [];
+  const list = [A, ...Array.from({ length: 13 }, (_, i) => make("Other" + i)), B, C];
+  allow(list);
+  const earlier = Promise.withResolvers();
+  wait("charlie");
+  streamReply = async id => {
+    if (id === "alpha") await earlier.promise;
+    return Response.json({ streams: Array.from({ length: id === "bravo" ? 5 : 3 }, (_, i) => direct(id + i)) });
+  };
+  document.documentElement.classList.add("tv");
+  t.after(() => document.documentElement.classList.remove("tv"));
+  try {
+    await openDetail(host, list, "movie", "tt123", null);
+    await tick(); await tick();
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    await handleDetailClick(find('[data-action="source-limit"]'));
+    const more = host.querySelectorAll('[data-action="source-more"]').find(node => node.textContent.includes("Bravo"));
+    await handleDetailClick(more);
+    const selected = () => host.querySelectorAll(".stream").find(node => node.dataset.base === B.transportUrl && node.dataset.index === "3");
+    selected().focus();
+    const draws = recordEpisodeRenders(t);
+    earlier.resolve();
+    await tick();
+    assert.equal(draws.length, 1, "locate the expanded match before redrawing");
+    assert.match(host.textContent, /Still finding/);
+    assert.ok(selected() && document.activeElement === selected(), "the expanded fourth match stays focused");
+    assert.ok(find('[data-action="source-page"][data-page="0"]'));
+    assert.ok(find('[data-action="source-fewer"]'));
+    await finish("charlie");
+    assert.ok(selected() && document.activeElement === selected(), "the expanded fourth match stays focused");
+    await handleDetailClick(document.activeElement);
+    assert.equal(episodePlays[0].fallbacks[0], direct("bravo3").url);
+  } finally { earlier.resolve(); await finish("charlie"); }
+});
+
+test("a source search can play its first match during a slow reply without losing the query", async () => {
+  globalThis.episodePlays = [];
+  wait("bravo", "charlie");
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  try {
+    await film();
+    await handleDetailClick(find('[data-action="toggle-sources"]'));
+    const field = find(".source-query");
+    field.focus();
+    field.value = "Bravo";
+    field.dispatchEvent(new FakeEvent("input"));
+    assert.equal(find(".stream"), null);
+    await finish("bravo");
+    const match = find(".stream");
+    assert.equal(match?.dataset.base, B.transportUrl);
+    assert.equal(document.activeElement, find(".source-query"));
+    assert.equal(document.activeElement.value, "Bravo");
+    assert.match(host.textContent, /Still finding/);
+    await handleDetailClick(match);
+    assert.equal(episodePlays[0].fallbacks[0], direct("bravo").url);
+  } finally { await finish("bravo", "charlie"); }
+});
+
+for (const slow of [true, false]) {
+  test("simultaneous manual arrivals draw once " + (slow ? "before a slow reply" : "at completion"), async t => {
+    const list = slow ? [...base, make("Delta")] : base;
+    allow(list);
+    wait("bravo", "charlie", "delta");
+    streamReply = id => Response.json({ streams: [direct(id)] });
+    try {
+      await openDetail(host, list, "movie", "tt123", null);
+      await tick();
+      await handleDetailClick(find('[data-action="toggle-sources"]'));
+      const draws = recordEpisodeRenders(t);
+      pending.get("charlie").resolve();
+      pending.get("bravo").resolve();
+      await tick();
+      assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(a => a.transportUrl));
+      assert.equal(host.textContent.includes("Still finding"), slow);
+      assert.equal(draws.length, 1);
+    } finally { await finish("bravo", "charlie", "delta"); }
+    assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), list.map(a => a.transportUrl));
+  });
+}
+
+test("a protected leading row cannot block a clear Watch preview while other providers wait", async () => {
+  globalThis.episodePlays = [];
+  wait("bravo", "charlie");
+  streamReply = id => Response.json({ streams: [{ ...direct(id), drm: true }, { name: "720p", url: direct("clear").url }] });
+  try {
+    await film();
+    const watch = find('[data-action="play-best"]');
+    assert.match(watch.textContent, /720p/);
+    await handleDetailClick(watch);
+    assert.deepEqual(episodePlays[0].fallbacks, [direct("clear").url]);
+  } finally { await finish("bravo", "charlie"); }
+});
+
+test("a matching quality label from another provider cannot take the focused file", async t => {
+  globalThis.episodePlays = [];
+  const earlier = Promise.withResolvers();
+  wait("charlie");
+  streamReply = async id => {
+    if (id === "alpha") await earlier.promise;
+    return Response.json({ streams: [direct(id)] });
+  };
+  document.documentElement.classList.add("tv");
+  t.after(() => document.documentElement.classList.remove("tv"));
+  try {
+    await film();
+    await handleDetailClick(find('[data-action="toggle-picker"]'));
+    await handleDetailClick(find('[data-action="picker-tier"]'));
+    const old = find('[data-action="play-variant"]');
+    old.focus();
+    earlier.resolve();
+    await tick();
+    assert.equal(document.activeElement.dataset.action, "play-variant");
+    assert.equal(host.querySelectorAll('[data-action="play-variant"]').length, 1);
+    await handleDetailClick(old);
+    assert.equal(episodePlays.length, 0);
+    await finish("charlie");
+    await handleDetailClick(document.activeElement);
+    assert.equal(episodePlays[0].fallbacks[0], direct("bravo").url);
+  } finally { earlier.resolve(); await finish("charlie"); }
+});
+
+test("a ready quality variant can play before the last provider without changing the focused release", async () => {
+  globalThis.episodePlays = [];
+  const earlier = Promise.withResolvers();
+  wait("charlie");
+  streamReply = async id => {
+    if (id === "alpha") await earlier.promise;
+    return Response.json({ streams: [id === "alpha" ? { ...direct(id), name: "1080p BluRay Remux" } : direct(id)] });
+  };
+  try {
+    await film();
+    await handleDetailClick(find('[data-action="toggle-picker"]'));
+    await handleDetailClick(find('[data-action="picker-tier"]'));
+    const initial = find('[data-action="play-variant"]');
+    initial.focus();
+    earlier.resolve();
+    await tick();
+    const variants = host.querySelectorAll('[data-action="play-variant"]');
+    assert.equal(variants.length, 2);
+    assert.equal(document.activeElement, variants[1]);
+    await handleDetailClick(initial);
+    assert.equal(episodePlays.length, 0, "a detached button cannot target its replacement");
+    await handleDetailClick(variants[0]);
+    assert.equal(episodePlays[0].fallbacks[0], direct("alpha").url);
+  } finally { earlier.resolve(); await finish("charlie"); }
+});
+
 test("a late higher-priority provider restores the final order without moving focus to another file", async () => {
   globalThis.episodePlays = [];
   const delayed = Promise.withResolvers();
@@ -936,6 +2509,26 @@ for (const preparing of [false, true]) {
     assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
     assert.equal(episodePlays.length, 2);
     assert.equal(episodePlays[1].subtitleChoiceCurrent(), true);
+  });
+}
+
+for (const preparation of ["cold", "pending", "matched", "warm"]) {
+  test("Choose source keeps all installations when the next episode is " + preparation, async () => {
+    const play = await watchFirstEpisode();
+    assert.equal(play.upNext.read().code, "S1E2");
+    wait("alpha", "bravo", "charlie");
+    try {
+      if (preparation !== "cold") { play.onPrepareNextEpisode(); await tick(); }
+      if (preparation === "warm") await finish("alpha", "bravo", "charlie");
+      if (preparation === "matched") await finish("alpha");
+      play.upNext.choose();
+      await tick();
+    } finally { await finish("alpha", "bravo", "charlie"); }
+    await tick();
+    assert.equal(episodePlays.length, 1);
+    assert.deepEqual(streamHosts().sort(), ["alpha", "bravo", "charlie"]);
+    assert.deepEqual(host.querySelectorAll(".stream").map(row =>
+      base.findIndex(el => el.transportUrl === row.dataset.base)), [0, 1, 2]);
   });
 }
 
@@ -1123,6 +2716,62 @@ test("leaving Detail retires pending preload and a later reply with the same URL
   assert.equal(episodePlays.length, 1);
 });
 
+async function occupyReaders(t, count) {
+  const { catalogPages } = await import("./addon.ts");
+  const original = globalThis.fetch, gates = Array.from({ length: count }, () => Promise.withResolvers());
+  let dispatched = 0;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname.includes("/catalog/")) await gates[dispatched++].promise;
+    return original(url, init);
+  };
+  const reads = gates.map(() => catalogPages({ addon: A, def: A.manifest.catalogs[0] }).read(() => true));
+  t.after(async () => {
+    for (const gate of gates) gate.resolve();
+    await Promise.all(reads);
+    globalThis.fetch = original;
+  });
+  await tick();
+  assert.equal(dispatched, Math.min(count, 4));
+  return gates;
+}
+
+test("Next promotes its pending preparation ahead of a queued catalogue on the first free slot", async t => {
+  const play = await watchFirstEpisode();
+  const gates = await occupyReaders(t, 5);
+  play.onPrepareNextEpisode();
+  await tick();
+  assert.deepEqual(streamHosts(), []);
+  play.onNextEpisode();
+  await tick();
+  assert.deepEqual(streamHosts(), [], "keep the four-reader cap");
+  gates[0].resolve();
+  await tick();
+  assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+  assert.equal(streamHosts().filter(name => name === "alpha").length, 1);
+});
+
+test("Next gives the watched installation the only free slot even when it is third in the list", async t => {
+  globalThis.episodePlays = [];
+  streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  await handleDetailClick(host.querySelectorAll(".stream").find(row => row.dataset.base === C.transportUrl));
+  const [play] = episodePlays;
+  assert.equal(play.fallbacks[0], direct("charlie", 1).url);
+  play.continuity.measured(1920, 1080);
+  requests.length = 0;
+  await occupyReaders(t, 3);
+  wait("alpha", "bravo");
+  try {
+    play.onNextEpisode();
+    await tick();
+    assert.equal(streamHosts()[0], "charlie");
+    assert.equal(episodePlays[1]?.fallbacks[0], direct("charlie", 2).url);
+  } finally { await finish("alpha", "bravo"); }
+  assert.equal(streamHosts().filter(name => name === "charlie").length, 1);
+});
+
 test("Next gives the watched installation a slot even behind four slow providers", async () => {
   const last = make("Echo"), list = [...base, make("Delta"), last];
   allow(list);
@@ -1146,6 +2795,54 @@ test("Next gives the watched installation a slot even behind four slow providers
   assert.equal(streamHosts().filter(id => id === "echo").length, 1);
   assert.equal(episodePlays.length, 2);
 });
+
+test("joined empty Next sends each installation one ordinary read and one reload", async t => {
+  const play = await watchFirstEpisode();
+  const starts = [], prior = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (url.includes("/stream/") && url.endsWith(":2.json")) starts.push([new URL(url).hostname, init.cache]);
+    return prior(url, init);
+  };
+  t.after(() => { globalThis.fetch = prior; });
+  streamReply = () => Response.json({ streams: [] });
+  wait("alpha", "bravo", "charlie");
+  play.onPrepareNextEpisode();
+  await tick();
+  play.onNextEpisode();
+  await finish("bravo", "alpha", "charlie");
+  await tick();
+  assert.deepEqual(starts, ["default", "reload"].flatMap(mode =>
+    base.map(addon => [new URL(addon.transportUrl).hostname, mode])));
+  assert.equal(episodePlays.length, 1);
+  assert.match(host.innerHTML, /No playable source for the next episode/);
+  assert.equal(document.activeElement, find('[data-action="refresh-sources"]'));
+});
+
+for (const when of ["cold", "pending", "ready"]) {
+  test(when + " Next keeps earlier manual choices in saved order while another reply is outstanding", async t => {
+    document.documentElement.classList.add("tv");
+    t.after(() => document.documentElement.classList.remove("tv"));
+    const play = await watchFirstEpisode();
+    wait("alpha", "bravo", "charlie");
+    try {
+      if (when !== "cold") play.onPrepareNextEpisode();
+      if (when === "ready") await finish("bravo", "alpha");
+      assert.equal(episodePlays.length, 1);
+      play.onNextEpisode();
+      if (when !== "ready") await finish("bravo", "alpha");
+      await tick();
+      const next = episodePlays[1];
+      assert.deepEqual(next?.fallbacks, [direct("alpha", 2).url]);
+      assert.equal(next.onShowSources(), true);
+      const rows = host.querySelectorAll(".stream");
+      assert.deepEqual(rows.map(row => row.dataset.base), [A.transportUrl, B.transportUrl]);
+      await handleDetailClick(rows[1]);
+      assert.equal(episodePlays[2]?.fallbacks[0], direct("bravo", 2).url);
+    } finally { await finish("charlie"); }
+    assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+    assert.equal(episodePlays.length, 3, "the remaining reply cannot replace a deliberate selection");
+  });
+}
 
 test("when the watched provider finishes last, Next retains the complete list in saved order", async () => {
   globalThis.episodePlays = [];
@@ -1551,12 +3248,13 @@ test("a playing channel uses its admitted guide order and opens only adjacent de
     }
     if (!String(url).includes("/catalog/")) return original(url, init);
     return Response.json({ metas: [
+      // Keep the guide in double-digit number mode using actual channels.
+      ...Array.from({ length: 7 }, (_, i) => ({ type: "tv", id: "other-" + i, name: "Other " + i })),
       { type: "movie", id: "ignore", name: "Film" },
       { type: "tv", id: "first", name: "First" },
       { type: "tv", id: "centre", name: "Current" },
       { type: "tv", id: "centre", name: "Duplicate" },
       { type: "tv", id: "next/one", name: "Next <one>" },
-      ...Array.from({ length: 7 }, (_, i) => ({ type: "movie", id: "ignore-" + i, name: "Film" })),
     ] });
   };
   location.hash = "#/live";
@@ -2554,6 +4252,8 @@ test("overlapping Live listings keep the chosen provider, guide times and neighb
   const retained = host.querySelector('[data-action="live-open"]');
   const favourite = host.querySelector('[data-action="live-fav"]');
   window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.equal(retained.isConnected, false, "the private listing was removed");
+  assert.equal(retained.getAttribute("href"), null, "a retired link cannot be followed outside the guide");
   assert.equal(retained.dispatchEvent(new FakeEvent("click", {bubbles:true})), false, "old href was cancelled");
   const previous = [...saved];
   favourite.click();
@@ -3209,6 +4909,8 @@ test("archive descriptors retain ordinal and member facts without exposing a sec
 
 test("aborting a stalled catalogue or community body releases even an uncooperative reader", async t => {
   const { communityListings, fetchStreams, catalogPages } = await import("./addon.ts");
+  // Adding and subtracting this fractional instant rounds the deadline past 12 s.
+  t.mock.method(performance, "now", () => 4385.0005);
   const original = globalThis.fetch;
   const held = new Set();
   t.after(() => {
@@ -3387,14 +5089,19 @@ async function openingAtBoot(t, route) {
     return source.slice(from, to);
   };
   const declarations = part("let addons: Addon[]", "const APP_SHELL =") +
+    part("  focusLookup = bindFocusLookup(", "  initCardMenu(") +
     part("function setDetailVisible(", "/** Wire the search box:");
   const endOfStart = part("  const generation = ++addonReloadGeneration;\n  const initialAddons", "\n}\n\nvoid start();");
   const noop = () => {}, loads = [], renders = [];
   let notify, playing = false;
+  const { bindFocusLookup } = await import("./focusLookup.ts");
   const env = {
+    bindFocusLookup(read) { const lookup = bindFocusLookup(read); t.after(lookup.dispose); return lookup; },
+    installMiniPlayerNavigation: noop, keepMiniPlayer: () => false,
+    hashFor: (await import("./router.ts")).hashFor,
     el: () => host, closeDetail,
     disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
-    markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, liveChannelLookup: noop,
+    markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, disposeLibrary, liveChannelLookup: noop,
     isPlayerOpen: () => playing, closePlayer: () => assert.fail("boot closed playback"),
     parseRoute: () => ({ ...route }),
     onRouteChange: fn => { assert.equal(notify, undefined, "only one router subscription"); notify = fn; fn({ ...route }); },
@@ -3954,4 +5661,1017 @@ test("Discover readers ignore old catalogue chips below Detail without changing 
   assert.deepEqual(reads(), ["rails", "rails"]);
   await selectDiscoverCatalog(key);
   assert.deepEqual(reads(), ["rails", "rails", "shorts"]);
+});
+
+test("late provider results keep the selected film poster in the TV rail", async t => {
+  document.documentElement.classList.add("tv");
+  t.after(() => document.documentElement.classList.remove("tv"));
+  wait("charlie");
+  try {
+    customMeta = { id: "tt0371746", type: "movie", name: "Iron Man" };
+    streamReply = id => Response.json({ streams: [direct(id)] });
+    await openDetail(host, base, "movie", customMeta.id, null);
+    await tick();
+    const target = find(".film-order").querySelectorAll(".poster")[18];
+    target.focus();
+    const href = target.getAttribute("href");
+    assert.ok(href);
+    assert.equal(document.activeElement, target);
+    await finish("charlie");
+    assert.ok(host.contains(document.activeElement));
+    assert.equal(document.activeElement.getAttribute("href"), href);
+  } finally { await finish("charlie"); }
+});
+
+test("film recommendations exclude guide films and collapse provider aliases", async t => {
+  const baseFetch = globalThis.fetch;
+  const film = (id, name) => ({ id, name, type: "movie" });
+  let calls = 0;
+  globalThis.fetch = async (url, ...args) => {
+    if (!new URL(url).pathname.includes("genre=")) return baseFetch(url, ...args);
+    calls++;
+    return Response.json({ metas: [
+      film("tmdb:1726", "Here"), film("tmdb:movie:1771", "In this order"),
+      film("tt2911666", "Elsewhere"), film("tmdb:245891", "Duplicate"),
+    ] });
+  };
+  t.after(() => { globalThis.fetch = baseFetch; });
+  const provider = make("Alpha");
+  provider.manifest.catalogs[0].extra = [{ name: "genre", options: ["Drama"] }];
+  customMeta = { ...film("tt0371746", "Iron Man"), genres: ["Drama"] };
+  await openDetail(host, [provider, B, C], "movie", customMeta.id, null);
+  await tick();
+  assert.equal(calls, 1);
+  const rail = find("#rail-more").closest(".detail-rail");
+  assert.deepEqual(rail.querySelectorAll(".poster").map(node => node.getAttribute("title")), ["Elsewhere"]);
+});
+
+test("an outgoing Continue Watching card stays private before the profile notification arrives", async t => {
+  const f = await focusedMovie(t, { enabled: false });
+  const { openHomeChoices } = await import("./homeChoices.ts");
+  const { sourcePreferenceEditor, sourcePreferences } = await import("./sourcePreferences.ts");
+  const { viewingRails } = await import("../views/board.ts");
+  const { bindHomeWatch } = await import("../views/homeWatch.ts");
+  saved.set(selected, "two");
+  sourcePreferenceEditor().toggle("lookUpOnFocus");
+  assert.ok(sourcePreferences().lookUpOnFocus);
+  saved.set(selected, "one");
+  const view = openHomeChoices();
+  assert.ok(view);
+  saved.set("vortx.web.cw.v1", JSON.stringify([{
+    id: "tt1234567", name: "A", type: "movie", resumeId: "tt1234567", updatedAt: 1, position: 45, duration: 90,
+  }]));
+  saved.set(installed + ".two", saved.get(installed));
+  host.innerHTML = '<div id="home-viewing"></div>';
+  const watch = bindHomeWatch(view, () => true, viewingRails, () => {});
+  t.after(() => {
+    watch.dispose();
+    saved.delete("vortx.web.cw.v1");
+    saved.delete(installed + ".two");
+    saved.set(selected, "one");
+  });
+  const card = host.querySelector("a.poster");
+  assert.equal(card.getAttribute("href"), "#/detail/movie/tt1234567");
+  assert.ok(!sourcePreferences().lookUpOnFocus);
+  saved.set(selected, "two");
+  assert.ok(sourcePreferences().lookUpOnFocus);
+  assert.ok(!view.current());
+  document.elementFromPoint = () => card;
+  card.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, pointerType: "mouse", isTrusted: true, movementX: 2 }));
+  await f.pass(810);
+  assert.deepEqual(f.paths(), []);
+});
+
+let menuRegistered = false;
+
+async function mountCardMenu(t) {
+  const proto = dom.FakeElement.prototype;
+  const append = proto.append;
+  proto.append = function (...nodes) { nodes.forEach(node => this.appendChild(node)); };
+  t.after(() => {
+    proto.append = append;
+    saved.set(selected, "one");
+    saved.delete("vortx.web.library.v1");
+    saved.delete("vortx.web.library.v1.two");
+  });
+  if (!menuRegistered) {
+    const { initCardMenu } = await import("./cardmenu.ts");
+    initCardMenu();
+    menuRegistered = true;
+  }
+}
+
+function menuSave(card) {
+  card.dispatchEvent(new FakeEvent("contextmenu", { bubbles: true, isTrusted: true, clientX: 5, clientY: 5 }));
+  const menu = document.querySelector(".ctx-menu");
+  menu?.children[1].dispatchEvent(new FakeEvent("click", { bubbles: true, isTrusted: true }));
+}
+
+for (const surface of ["library", "discover", "search"]) {
+  test("an outgoing " + surface + " card cannot leak a movie through hover, click or menu", async t => {
+    const f = await focusedMovie(t, { enabled: false });
+    const { sourcePreferenceEditor, sourcePreferences } = await import("./sourcePreferences.ts");
+    const { renderLibrary } = await import("../views/library.ts");
+    await mountCardMenu(t);
+    t.after(() => { disposeDiscover(); disposeSearch(); });
+    saved.set(selected, "two");
+    sourcePreferenceEditor().toggle("lookUpOnFocus");
+    assert.ok(sourcePreferences().lookUpOnFocus);
+    saved.set(selected, "one");
+    assert.ok(!sourcePreferences().lookUpOnFocus);
+    const film = { type: "movie", id: "tt1234567", name: "Previous viewer" };
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = async (url, opt) => new URL(url).pathname.includes("/catalog/")
+      ? Response.json({ metas: [film] }) : previousFetch(url, opt);
+    if (surface === "library") {
+      location.hash = "#/library";
+      assert.equal(store.toggleLibrary(film), true);
+      renderLibrary(host);
+    } else if (surface === "discover") {
+      location.hash = "#/discover/movie";
+      renderDiscoverShell(host, f.providers, "movie");
+      await loadDiscover(f.providers, "movie");
+    } else {
+      location.hash = "#/search/probe";
+      renderSearchShell(host, "probe");
+      await loadSearch(f.providers, "probe", false);
+    }
+    const card = host.querySelector("a.poster");
+    assert.equal(card?.getAttribute("href"), "#/detail/movie/tt1234567");
+    assert.deepEqual(f.paths(), []);
+    saved.set(selected, "two");
+    assert.ok(sourcePreferences().lookUpOnFocus);
+    assert.equal(store.inLibrary(film.id), false);
+    document.elementFromPoint = () => card;
+    card.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, pointerType: "mouse", isTrusted: true, movementX: 2 }));
+    await f.pass(810);
+    menuSave(card);
+    const click = new FakeEvent("click", { bubbles: true, isTrusted: true });
+    card.dispatchEvent(click);
+    assert.deepEqual({ added: store.inLibrary(film.id), reads: f.paths().length, blocked: click.defaultPrevented },
+      { added: false, reads: 0, blocked: true });
+  });
+}
+
+test("an outgoing Library remove cannot erase another viewer's copy of a shared title", async t => {
+  const { renderLibrary } = await import("../views/library.ts");
+  const film = { type: "movie", id: "tt1234567", name: "Shared" };
+  const prior = location.hash;
+  t.after(() => {
+    location.hash = prior;
+    saved.set(selected, "one");
+    saved.delete("vortx.web.library.v1");
+    saved.delete("vortx.web.library.v1.two");
+  });
+  location.hash = "#/library";
+  saved.set(selected, "two");
+  assert.ok(store.toggleLibrary(film));
+  saved.set(selected, "one");
+  assert.ok(store.toggleLibrary(film));
+  renderLibrary(host);
+  const remove = host.querySelector(".card-remove");
+  assert.ok(remove);
+  saved.set(selected, "two");
+  const click = new FakeEvent("click", { bubbles: true });
+  remove.dispatchEvent(click);
+  assert.ok(click.defaultPrevented && click.propagationStopped);
+  assert.ok(store.inLibrary(film.id));
+});
+
+for (const stale of [true, false]) {
+  test("film guide menu checks the " + (stale ? "outgoing" : "current") + " Detail viewer", async t => {
+    await mountCardMenu(t);
+    const prior = location.hash;
+    t.after(() => { location.hash = prior; });
+    customMeta = { id: "tt0371746", type: "movie", name: "Fixture" };
+    location.hash = "#/detail/movie/" + customMeta.id;
+    await openDetail(host, base, "movie", customMeta.id, null);
+    await tick();
+    const card = host.querySelector(".film-order a.poster");
+    assert.ok(card);
+    const id = card.getAttribute("href").split("/").pop();
+    if (stale) saved.set(selected, "two");
+    assert.equal(store.inLibrary(id), false);
+    menuSave(card);
+    assert.equal(store.inLibrary(id), !stale);
+  });
+}
+
+for (const phase of ["before lookup", "before Detail", "during metadata", "queued stream", "invalid data", "unlinked"])
+test("Live alternatives fence cross-tab provider sharing · " + phase, async t => {
+  const providers = [make("Local", "tv"), ...["a", "b", "c", "d"].map(name => make(name)), make("Relay", "tv")];
+  const detail = document.body.appendChild(document.createElement("section"));
+  const calls = [];
+  let update;
+  const page = await livePaging(t, providers, (host, path) => {
+    if (path.includes("/catalog/")) return Response.json({ metas: [
+      { id: host === "local.invalid" ? "main" : "backup", type: "tv", name: "News", hasScheduledVideos: false },
+    ] });
+    calls.push([host, path]);
+    if (path.includes("/meta/")) {
+      if (phase === "during metadata") update();
+      return Response.json({ meta: { id: "main", type: "tv", name: "News" } });
+    }
+    // The first four streams take the reader slots. Retire the grant while Relay is queued.
+    if (phase === "queued stream" && host === "local.invalid") queueMicrotask(update);
+    return Response.json({ streams: [] });
+  });
+  click('[data-action="live-alternatives"]');
+  click('[data-action="live-alt-edit"][data-index="0"]');
+  click('[data-action="live-alt-toggle"][data-index="1"]');
+  click('[data-action="live-alt-save"]');
+  const key = [...saved.keys()].find(key => key.includes(".alternatives."));
+  const pair = saved.get(key);
+  assert.ok(pair);
+  t.after(() => { detail.remove(); saved.delete(key); });
+  update = () => saved.set(key, pair);
+  if (phase === "invalid data") saved.set(key, "{");
+  else saved.delete(key);
+  await page.open();
+  location.hash = page.cards()[0].getAttribute("href");
+  if (phase === "before lookup") update();
+  const lookup = page.lookup("tv", "main");
+  if (phase === "before Detail") update();
+  await openDetail(detail, providers, "tv", "main", null, lookup);
+  await tick(); await tick();
+  assert.equal(calls.some(([host]) => host === "relay.invalid"), phase === "unlinked");
+  if (phase === "queued stream") assert.ok(calls.some(([, path]) => path.includes("/stream/")));
+  if (phase === "during metadata") assert.deepEqual(calls.map(([host]) => host), ["local.invalid"]);
+  if (phase === "invalid data") assert.ok(calls.every(([host]) => host === "local.invalid"));
+});
+
+test("Live alternatives keep Detail, failed playback and metadata recovery on the chosen installation", async t => {
+  const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
+  const { parseRoute } = await import("./router.ts");
+  const original = globalThis.fetch, oldHash = location.hash;
+  const list = [make("Local", "tv"), make("Relay", "tv")];
+  const detail = document.body.appendChild(document.createElement("section"));
+  t.after(() => {
+    detail.remove(); globalThis.fetch = original; location.hash = oldHash;
+    for (const key of saved.keys()) if (key.includes(".alternatives.")) saved.delete(key);
+  });
+  allow(list);
+  globalThis.episodePlays = [];
+  const calls = [];
+  let failed = false;
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    calls.push([hostname, pathname]);
+    if (pathname.includes("/catalog/")) return Response.json({ metas: [
+      { id: hostname.startsWith("relay") ? "backup" : "main", type: "tv", name: "News" },
+    ] });
+    if (pathname.includes("/meta/")) return failed ? new Response("", {status:503}) :
+      Response.json({ meta: { id: pathname.includes("backup") ? "backup" : "main", type: "tv", name: "News" } });
+    return Response.json({streams:[{ name:"Station", url:"https://media.invalid/news.m3u8" }]});
+  };
+  location.hash = "#/live";
+  renderLive(host, list);
+  await loadLive(list);
+  click('[data-action="live-view"][data-view="channels"]');
+  click('[data-action="live-alternatives"]');
+  click('[data-action="live-alt-edit"][data-index="0"]');
+  click('[data-action="live-alt-toggle"][data-index="1"]');
+  click('[data-action="live-alt-save"]');
+  const routes = host.querySelectorAll('[aria-labelledby="live-all"] a').map(link => link.getAttribute("href"));
+  const open = async () => {
+    const route = parseRoute();
+    const lookup = liveChannelLookup(route.type,route.id);
+    await openDetail(detail, list, route.type, route.id, null, lookup);
+    await tick(); await tick();
+  };
+  const alternative = () => detail.querySelector('[data-action="live-alternative"]');
+  location.hash = routes[0];
+  await open();
+  assert.match(alternative().textContent, /Backup.*Source 2/s);
+  assert.ok(calls.filter(([, path]) => !path.includes("/catalog/")).every(([host]) => host === "local.invalid"),
+    "loading the primary cannot ask the linked backup for sources");
+  await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
+  const player = episodePlays[0], count = calls.length;
+  const offered = player.liveAlternatives()[0];
+  assert.equal(offered.primary, false);
+  player.continuity.choose();
+  assert.equal(document.activeElement === alternative(), true, "recovery focuses a deliberate backup, without opening it");
+  assert.equal(calls.length, count);
+  const old = alternative();
+  const repeat = keydown("Enter", {repeat: true});
+  old.dispatchEvent(repeat);
+  assert.equal(repeat.defaultPrevented, true, "holding Play cannot follow the replacement recovery control");
+  episodePlays.push({});
+  assert.equal(offered.open(), false, "a replaced player cannot dispatch its earlier choice");
+  episodePlays.pop();
+  await handleDetailClick(old);
+  assert.equal(location.hash, routes[1]);
+  assert.equal(episodePlays.length, 1, "a station switch opens sources without automatic Play");
+  failed = true;
+  await open();
+  assert.ok(calls.slice(count).length > 0 && calls.slice(count).every(([host]) => host === "relay.invalid"));
+  assert.match(alternative().textContent, /Return to primary.*Source 1/s);
+  assert.equal(document.activeElement === alternative(), true);
+  const held = keydown("Enter", {repeat: true});
+  alternative().dispatchEvent(held);
+  assert.equal(held.defaultPrevented, true, "metadata failure cannot follow the same held key back to primary");
+  await handleDetailClick(old);
+  assert.equal(location.hash, routes[1]);
+  await handleDetailClick(alternative());
+  assert.equal(location.hash, routes[0]);
+  assert.equal(episodePlays.length, 1);
+});
+
+const shortlistButton = (task, value) => find('[data-action="source-shortlist"][data-task="'+task+'"]' +
+  (value === undefined ? "" : '[data-value="'+value+'"]'));
+async function shortlistPress(task,value) {
+  const node = shortlistButton(task,value);
+  assert.ok(node && !node.disabled, "shortlist control " + task + " " + (value ?? ""));
+  node.focus();
+  await handleDetailClick(node);
+}
+async function shortlistFilm(t) {
+  globalThis.episodePlays = [];
+  document.documentElement.classList.add("tv");
+  t.after(() => {
+    document.documentElement.classList.remove("tv");
+    for (const key of saved.keys()) if (key.startsWith("vortx.web.source-shortlist.")) saved.delete(key);
+  });
+  customMeta = { id:"tt123", type:"movie", name:"Film", runtime:"120 min" };
+  streamReply = id => Response.json({ streams: [
+    { ...direct(id), behaviorHints:{filename:"Film.1080p.mp4", videoSize:(id==="bravo"?2:6)*1e9} },
+    { ...direct("bad"), name:"Film 4K English H264 AAC", behaviorHints:{filename:"Film.4K.mp4"}, drm:true },
+  ] });
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+}
+
+test("shortlist controls keep manual rows and only Play dispatches the exact reviewed file", async t => {
+  await shortlistFilm(t);
+  const before = requests.length, manual = host.querySelectorAll(".stream").map(b=>b.dataset.base);
+  assert.equal(shortlistButton("review"),null);
+  await shortlistPress("open");
+  assert.ok(shortlistButton("quality","1080p"));
+  assert.equal(shortlistButton("quality","4K"),null);
+  await shortlistPress("quality","1080p");
+  await shortlistPress("add");
+  assert.equal(shortlistButton("add")?.disabled,true);
+  await shortlistPress("cost");
+  assert.match(find(".stream").textContent,/3 GB\/h/);
+  await shortlistPress("layout","compact");
+  assert.match(find("[data-shortlist-preview]").textContent,/Compact/);
+  assert.ok(find(".stream").classList.contains("stream-compact"));
+  await shortlistPress("cheaper");
+  assert.match(find("[data-shortlist-offer]").textContent,/Bravo/);
+  assert.doesNotMatch(find("[data-shortlist-offer]").textContent,/secret-|media\.invalid/);
+  assert.deepEqual(host.querySelectorAll(".stream").map(b=>b.dataset.base),manual);
+  assert.equal(requests.length,before);
+  await shortlistPress("review");
+  assert.equal(document.activeElement.dataset.task,"cancel");
+  const stale = shortlistButton("play");
+  await shortlistPress("cancel");
+  await handleDetailClick(stale);
+  assert.equal(episodePlays.length,0);
+  await shortlistPress("review");
+  await shortlistPress("play");
+  assert.equal(episodePlays.length,1);
+  assert.equal(episodePlays[0].fallbacks[0],direct("bravo").url);
+  assert.equal(episodePlays[0].viewerSelectedSource,true);
+  assert.ok(![...saved.entries()].filter(([k])=>k.startsWith("vortx.web.source-shortlist."))
+    .some(([,v])=>/Alpha|Bravo|tt123|secret-|\.invalid/.test(v)));
+});
+
+test("shortlist falls back only by choice after five seconds and never retargets a pending Play", async t => {
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:100000});
+  const {shortlistEditor,sourceTier}=await import("./sourceShortlist.ts");
+  const editor=shortlistEditor({id:"one"});
+  assert.ok(editor.save({...editor.value,enabled:true,tiers:[sourceTier("4K"),sourceTier("1080p")]}));
+  wait("bravo","charlie");
+  try {
+    await shortlistFilm(t);
+    assert.ok(find(".stream"),"first result is usable immediately");
+    assert.match(host.textContent,/Still finding/);
+    const row = find(".stream");
+    row.focus();
+    t.mock.timers.tick(4999);
+    assert.equal(shortlistButton("fallback"),null);
+    t.mock.timers.tick(1);
+    assert.equal(document.activeElement,row);
+    assert.equal(find(".stream"),row,"deadline leaves manual rows mounted");
+    assert.equal(shortlistButton("play"),null);
+    await shortlistPress("fallback");
+    assert.match(find("[data-shortlist-offer]").textContent,/Tier 2/i);
+    const old=shortlistButton("play");
+    assert.ok(old);
+    await finish("bravo");
+    await handleDetailClick(old);
+    assert.equal(episodePlays.length,0);
+    assert.equal(find(".stream").dataset.base,A.transportUrl);
+    await finish("charlie");
+    assert.equal(episodePlays.length,0);
+  } finally { await finish("bravo","charlie"); }
+});
+
+for (const reason of ["profile","private","saved filter","installation","another tab","new search","new page"]) {
+  test("shortlist acceptance retires after "+reason,async t=>{
+    await shortlistFilm(t);
+    await shortlistPress("open");
+    await shortlistPress("quality","1080p");
+    await shortlistPress("add");
+    await shortlistPress("review");
+    const old=shortlistButton("play");
+    if (reason==="profile") saved.set(selected,"two");
+    if (reason==="private") await handleDetailClick(find('[data-action="private-playback"]'));
+    if (reason==="installation") allow([B,C]);
+    if (reason==="another tab") {
+      const key=[...saved.keys()].find(k=>k.startsWith("vortx.web.source-shortlist."));
+      saved.set(key,"{}");
+    }
+    if (reason==="saved filter") {
+      const {getSettings,updateSettings}=await import("./settings.ts");
+      const prior=getSettings().hideWords;
+      updateSettings({hideWords:"1080p"});
+      t.after(()=>updateSettings({hideWords:prior}));
+    }
+    if (reason==="new search") {
+      const field=find(".source-query");
+      field.value="no such release"; field.dispatchEvent(new FakeEvent("input"));
+    }
+    if (reason==="new page") await film();
+    await handleDetailClick(old);
+    assert.equal(episodePlays.length,0);
+  });
+}
+
+test("shortlist editing moves distinct rules, handles storage failure, and survives a new title visit",async t=>{
+  await shortlistFilm(t);
+  await shortlistPress("open");
+  quota=true;
+  await shortlistPress("add");
+  assert.match(find("[data-shortlist]").textContent,/Could not save/);
+  assert.equal(shortlistButton("review"),null);
+  quota=false;
+  await shortlistPress("add");
+  await shortlistPress("codec","H.264");
+  await shortlistPress("add");
+  await shortlistPress("up","1");
+  const key=[...saved.keys()].find(k=>k.startsWith("vortx.web.source-shortlist."));
+  assert.deepEqual(JSON.parse(saved.get(key)).preferences.tiers.map(t=>t.codec),["H.264",""]);
+  await shortlistPress("remove","1");
+  await shortlistPress("enabled");
+  assert.equal(shortlistButton("review"),null);
+  await shortlistPress("enabled");
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.ok(shortlistButton("review"));
+  assert.equal(shortlistButton("play"),null);
+  assert.equal(episodePlays.length,0);
+});
+
+test("shortlist shows only measured embedded languages for this file and handles a new review after playback",async t=>{
+  await shortlistFilm(t);
+  await shortlistPress("open");
+  await shortlistPress("tracks");
+  await shortlistPress("add");
+  await shortlistPress("review");
+  const old=shortlistButton("play");
+  await handleDetailClick(old);
+  assert.equal(episodePlays.length,1);
+  const play=episodePlays[0],url=play.fallbacks[0];
+  play.onSourceMedia(url,{seconds:7100,audio:["en"],captions:["fr","ja"],width:1920,height:1080});
+  await handleDetailClick(old);
+  assert.equal(episodePlays.length,1,"the acceptance is single use");
+  await handleDetailClick(find('[data-action="source-sort"][data-sort="size"]'));
+  assert.ok(shortlistButton("language","FR"));
+  assert.equal(host.querySelectorAll(".stream").filter(n=>/Embedded subtitles FR, JA/.test(n.textContent)).length,1);
+  await shortlistPress("language","FR");
+  assert.equal(shortlistButton("add").disabled,false);
+  await shortlistPress("add");
+  await shortlistPress("up","1");
+  assert.match(find("[data-shortlist-offer]").textContent,/Embedded subtitles FR, JA/);
+  await handleDetailClick(find('[data-action="private-playback"]'));
+  assert.equal(find("[data-shortlist]"),null);
+  assert.doesNotMatch(host.textContent,/Embedded subtitles FR, JA/);
+});
+
+test("shortlist changes only its preview when a release lacks safe assistance metadata",async t=>{
+  await shortlistFilm(t);
+  streamReply=id=>Response.json({streams:[{...direct(id),name:"1080p H.264 AAC",title:"opaque provider string"}]});
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  await shortlistPress("open");
+  assert.equal(shortlistButton("quality","1080p"),null);
+  assert.match(find("[data-shortlist-preview]").textContent,/1080p/);
+  assert.doesNotMatch(find("[data-shortlist-preview]").textContent,/opaque provider string/);
+  await shortlistPress("layout","full");
+  assert.ok(find(".stream-name"));
+  assert.equal(episodePlays.length,0);
+});
+
+test("shortlist has no stale controls when a provider is still loading and the viewer leaves",async t=>{
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:100000});
+  const {shortlistEditor,sourceTier}=await import("./sourceShortlist.ts");
+  const editor=shortlistEditor({id:"one"});
+  assert.ok(editor.save({...editor.value,enabled:true,tiers:[sourceTier("4K")]}));
+  wait("bravo","charlie");
+  try {
+    await shortlistFilm(t);
+    assert.match(host.textContent,/up to 5 seconds/);
+    closeDetail();
+    t.mock.timers.tick(5001);
+    assert.equal(shortlistButton("fallback"),null);
+    assert.equal(episodePlays.length,0);
+  } finally {await finish("bravo","charlie");}
+});
+
+test("shortlist only accepts the reviewed URL, addon, index and file evidence",async t=>{
+  await shortlistFilm(t);
+  const {sourceShortlist}=await import("../views/sourceShortlist.ts");
+  const {sourceMeasurements}=await import("./sourceShortlist.ts");
+  const {getSettings}=await import("./settings.ts");
+  for (const key of ["url","base","name","index","filename","bytes"]) {
+    const stream={...direct("alpha"),behaviorHints:{filename:"Film.mp4",videoSize:2e9}};
+    const group={base:"alpha",addon:"Test",streams:[stream]};
+    const editor=sourceShortlist({id:"one"},sourceMeasurements());
+    try {
+      const view=editor.project({groups:[group],watch:stream,episode:null,loading:false,settings:getSettings(),
+        allowed:()=>true,current:()=>true,host:()=>host});
+      host.innerHTML=view.html;
+      const press = task=>view.press(shortlistButton(task));
+      press("open");
+      if(!shortlistButton("review")) press("add");
+      press("review");
+      if(key==="url")stream.url=direct("bravo").url;
+      if(key==="base")group.base="new";
+      if(key==="name")stream.name+=" New";
+      if(key==="index")group.streams.unshift(direct("bravo"));
+      if(key==="filename")stream.behaviorHints.filename="another.mp4";
+      if(key==="bytes")stream.behaviorHints.videoSize=3e9;
+      assert.equal(press("play")==="redraw",true,key);
+    } finally {editor.retire();}
+  }
+});
+
+test("shortlist removes a row's estimate description when entering private playback",async t=>{
+  await shortlistFilm(t);
+  await shortlistPress("open");
+  await shortlistPress("cost");
+  const row=find(".stream");
+  assert.match(row.getAttribute("aria-describedby"),/source-estimate/);
+  await handleDetailClick(find('[data-action="private-playback"]'));
+  assert.equal(row.querySelector("[data-shortlist-extra]"),null);
+  assert.doesNotMatch(row.getAttribute("aria-describedby")??"",/source-estimate/);
+});
+
+test("Station controls use confirmed visible recents, fresh programmes and a single current installation", async t => {
+  const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
+  const { parseRoute } = await import("./router.ts");
+  const { LIVE_RECENTS_KEY } = await import("./liveGuide.ts");
+  const old = { fetch, hash: location.hash, now: Date.now, timer: window.setTimeout };
+  const detail = document.body.appendChild(document.createElement("section"));
+  const stations = [make("East", "tv"), make("West", "tv")];
+  const recent = LIVE_RECENTS_KEY + ".one";
+  saved.delete(recent);
+  t.after(() => {
+    closeDetail(); detail.remove(); globalThis.fetch = old.fetch; location.hash = old.hash;
+    Date.now = old.now; window.setTimeout = old.timer;
+    for (const key of saved.keys()) if (key.endsWith(".stations") || key === recent) saved.delete(key);
+  });
+  window.setTimeout = () => 1;
+  allow(stations);
+  const start = Math.floor(old.now() / 1000) * 1000, calls = [];
+  let now = start, title = "East station", number = 42, logo = "https://images.invalid/first";
+  let rights = {}, programmeRights = {}, streamHeaders = {}, currentTitle = "Midday";
+  Date.now = () => now;
+  globalThis.episodePlays = [];
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    const east = hostname.startsWith("east"), name = east ? title : "West station";
+    const id = east ? "east" : "west", type = "tv";
+    calls.push([hostname, pathname]);
+    if (pathname.includes("/catalog/")) return Response.json({metas:[{id,type,name,rights,...(east && {channelNumber:number,logo})}]});
+    if (pathname.includes("/meta/")) return guideReply(url, {id,type,name,rights,videos:[
+      {id:"one",title:currentTitle,rights:programmeRights,released:new Date(start - 60000).toISOString()},
+      {id:"two",title:"Weather",released:new Date(start + 60000).toISOString()},
+      {id:"three",title:"Reports",released:new Date(start + 120000).toISOString()},
+    ]});
+    return Response.json({streams:[{name:"Station",rights,url:"https://media.invalid/" + id + ".m3u8"}]}, {headers:streamHeaders});
+  };
+  const guide = async (open = true) => {
+    closeDetail();
+    location.hash = "#/live";
+    renderLive(host, stations); await loadLive(stations);
+    click('[data-action="live-view"][data-view="channels"]');
+    const routes = host.querySelectorAll('[aria-labelledby="live-all"] a').map(node => node.getAttribute("href"));
+    if (!open) return routes;
+    click('[data-action="live-view"][data-view="guide"]');
+    await tick(); await tick();
+    return routes;
+  };
+  const launch = async (address, id) => {
+    closeDetail();
+    location.hash = address;
+    const route = parseRoute();
+    const lookup = liveChannelLookup(route.type,route.id);
+    await openDetail(detail, stations,route.type,route.id,null,lookup);
+    await tick(); await tick();
+    const row = detail.querySelectorAll('[data-action="play-stream"]').find(button =>
+      button.dataset.url?.includes(id)) ?? detail.querySelector('[data-action="play-best"]');
+    await handleDetailClick(row);
+    const player = episodePlays.at(-1), url = "https://media.invalid/" + id + ".m3u8";
+    player.onSourceOutcome(url, {kind:"played",width:1280,height:720});
+    assert.equal(typeof player.livePanel, "function");
+    assert.equal(player.livePanel(url + "?different"), undefined);
+    return player.livePanel(url);
+  };
+  // Restrict stream replies to their own station, even though each installation accepts both IDs.
+  const reply = fetch;
+  let crossProvider = false;
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    if (pathname.includes("/stream/") && (crossProvider ? hostname.startsWith("east") :
+        !pathname.includes("/" + hostname.split(".")[0] + ".json"))) {
+      calls.push([hostname, pathname]); return Response.json({ streams: [] });
+    }
+    return reply(url);
+  };
+  const [east, west] = await guide();
+  const first = await launch(east,"east");
+  assert.deepEqual(first.guide().recent, []);
+  assert.equal(first.save({ language:"es", fit:"cover", delay:150 }), true);
+  const snapshot = [...saved].filter(([k]) => k.endsWith(".stations"));
+  assert.equal(snapshot.length, 1);
+  assert.doesNotMatch(JSON.stringify(snapshot), /station\s|East|Midday|Weather|https|secret|media\.invalid|manifest|\bone\b/i);
+  const second = await launch(west,"west");
+  assert.deepEqual(second.read(), {});
+  assert.equal(first.save({fit:"fill"}), false, "a retired player cannot change settings");
+  const before = calls.length;
+  const info = second.guide();
+  assert.equal(info.label, "West station");
+  assert.equal(info.now, "Midday");
+  assert.equal(info.next, "Weather");
+  assert.deepEqual(info.recent.map(row => row.label), ["East station"]);
+  now += 61000;
+  assert.equal(info.recent[0].open(), false, "programme changed while the button was visible");
+  assert.equal(location.hash, west);
+  assert.equal(second.guide().now, "Weather");
+  assert.equal(second.guide().next, "Reports");
+  now += 16 * 60000;
+  assert.equal(second.guide().now, undefined);
+  assert.equal(second.guide().next, undefined);
+  const valid = second.guide().recent[0];
+  assert.equal(valid.open(), true);
+  assert.equal(valid.open(), false);
+  assert.equal(location.hash, east);
+  assert.equal(episodePlays.length, 2, "only a new explicit play can start a source");
+  assert.equal(calls.length, before, "browsing and switching do not fetch or connect");
+  const restored = await launch(east,"east");
+  assert.deepEqual(restored.read(), { language:"es", fit:"cover", delay:150 });
+  assert.ok(calls.slice(before).every(([host]) => host === "east.invalid"), "a switch cannot probe another provider");
+  const stale = restored.guide().recent[0];
+  allow([stations[0]]);
+  assert.equal(stale.open(), false);
+  assert.equal(restored.read(), undefined);
+  allow(stations);
+  title = "Replacement";
+  const [replacement] = await guide();
+  const changed = await launch(replacement, "east");
+  assert.deepEqual(changed.read(), {}, "a recycled channel ID cannot inherit choices");
+  const retired = changed.guide().recent[0];
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.equal(retired.open(), false);
+  assert.equal(changed.save({fit:"fill"}), false);
+  const [fresh, follow] = await guide();
+  const toggle = '[data-action="live-history"]';
+  assert.equal(find(toggle)?.getAttribute("aria-pressed"), "true");
+  click(toggle);
+  assert.equal(find(toggle)?.getAttribute("aria-pressed"), "false");
+  assert.equal(saved.has(recent), false, "switching off clears existing Live history");
+  const disabled = await launch(fresh, "east");
+  assert.equal(disabled.guide().enabled, false);
+  assert.deepEqual(disabled.guide().recent, []);
+  assert.equal(disabled.save({fit:"cover"}), false);
+  assert.equal(saved.has(recent), false);
+  assert.equal(disabled.history(true), true);
+  assert.equal(saved.has(recent), false, "enabling does not backfill playback");
+  const enabled = await launch(follow, "west");
+  assert.equal(enabled.guide().enabled, true);
+  assert.equal(JSON.parse(saved.get(recent)).length, 1);
+  assert.equal(enabled.save({fit:"fill"}), true);
+  assert.equal(enabled.history(true), true, "clear keeps the preference enabled");
+  assert.deepEqual(enabled.read(), {});
+  assert.equal(saved.has(recent), false);
+  assert.equal(enabled.guide().enabled, true);
+  const initial = await launch(fresh,"east");
+  assert.deepEqual(initial.read(), {}, "all stations' old choices were purged");
+  assert.equal(initial.save({fit:"fill"}),true);
+  number++;
+  const renumbered = await launch((await guide())[0],"east");
+  assert.deepEqual(renumbered.read(),{}, "same-label station with a different number cannot inherit choices");
+  assert.equal(renumbered.save({language:"es"}),true);
+  logo = "https://images.invalid/replacement";
+  const relabelled = await launch((await guide())[0],"east");
+  assert.deepEqual(relabelled.read(),{}, "same-label station with a different logo cannot inherit choices");
+  assert.doesNotMatch(JSON.stringify([...saved].filter(([k]) => k.endsWith(".stations"))), /images\.invalid|replacement/i);
+  now = start;
+  closeDetail();
+  location.hash = "#/live";
+  click('[data-action="live-view"][data-view="channels"]');
+  const known = await launch((await guide(false))[0],"east");
+  assert.equal(known.guide().now, "Midday", "ordinary channel launch can use exact detail programmes without showing the guide");
+  assert.equal(known.guide().next, "Weather");
+  assert.ok(known.history(true));
+  crossProvider = true;
+  const plays = episodePlays.length;
+  const wrongProvider = await launch(east,"west");
+  assert.equal(episodePlays.length, plays + 1);
+  assert.equal(wrongProvider, undefined);
+  assert.equal(saved.has(recent), false, "another provider cannot confirm this channel");
+  crossProvider = false;
+  rights = programmeRights = {allowRecording:false,multiview:false,allowPlayback:true};
+  streamHeaders = {"X-No-Recording":"true","X-No-Multiview":"true"};
+  const ordinary = await launch((await guide(false))[0],"east");
+  assert.equal(ordinary?.guide()?.now, "Midday", "single-view programme labels do not require recording or multiview");
+  programmeRights = {hidden:true};
+  const censored = await launch((await guide())[0],"east");
+  assert.equal(censored.guide().now, undefined);
+  assert.equal(censored.guide().next, "Weather");
+  streamHeaders = {"X-Private":"true"};
+  assert.equal(await launch((await guide())[0],"east"),undefined);
+  streamHeaders = {};
+  rights = {hidden:true};
+  assert.equal(await launch((await guide())[0],"east"),undefined);
+  rights = programmeRights = {};
+  currentTitle = "https://media.invalid/private";
+  assert.equal((await launch((await guide())[0],"east")).guide().now,undefined);
+  logo = "\ud800";
+  assert.equal(await launch((await guide())[0],"east"),undefined, "invalid provider text must not break playback");
+});
+
+test("installed cards and ordering screen encoded credentials before adding direction markers", () => {
+  const addon = make("Alpha");
+  addon.manifest.name = "token&amp;#61;synthetic";
+  allow([addon]);
+  show([addon]);
+  assert.doesNotMatch(host.textContent, /synthetic/);
+  assert.doesNotMatch(find('[data-action="remove-addon"]').getAttribute("aria-label"), /synthetic/);
+  for (const task of ["catalog", "stream", "search"]) {
+    pick(task);
+    assert.deepEqual(names(), ["Add-on"]);
+  }
+});
+
+test("source list retry stays local while offline and never repeats a held remote press", async t => {
+  const previous = navigator.onLine;
+  t.after(() => { if (previous === undefined) delete navigator.onLine; else navigator.onLine = previous; });
+  globalThis.episodePlays = [];
+  streamReply = id => id === "alpha" ? new Response("private", { status: 429 }) : Response.json({ streams: [direct(id)] });
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  const issues = find(".stream-panel [data-provider-issues]");
+  assert.ok(issues);
+  assert.equal(host.querySelectorAll("[data-provider-issues]").length, 1);
+  assert.match(issues.textContent, /rate limit.*wait/i);
+  assert.doesNotMatch(issues.innerHTML, /private|secret-|https?:/i);
+  const button = retrySource(0);
+  const repeat = keydown("Enter", { repeat: true });
+  button.dispatchEvent(repeat);
+  assert.ok(repeat.defaultPrevented);
+  navigator.onLine = false;
+  button.focus();
+  await handleDetailClick(button);
+  assert.equal(document.activeElement, button);
+  assert.match(issues.textContent, /offline/i);
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie"]);
+  assert.equal(host.querySelectorAll(".stream").length, 2);
+  navigator.onLine = true;
+  window.dispatchEvent(new Event("online"));
+  await tick();
+  assert.equal(streamHosts().length, 3);
+  streamReply = id => Response.json({ streams: [direct(id)] });
+  await handleDetailClick(retrySource(0));
+  assert.deepEqual(streamHosts(), ["alpha", "bravo", "charlie", "alpha"]);
+  assert.equal(host.querySelectorAll(".stream").length, 3);
+  assert.equal(find("[data-provider-issues]"), null);
+});
+
+test("an offline event cancels a provider retry and late success cannot consume a newer retry", async t => {
+  globalThis.episodePlays = [];
+  const original = globalThis.fetch, old = Promise.withResolvers(), latest = Promise.withResolvers();
+  t.after(() => { globalThis.fetch = original; old.resolve(); latest.resolve(); });
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) : Response.json({ streams: [direct(id)] });
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  let signal, calls = 0;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).includes("/stream/")) return original(url, init);
+    const first = ++calls === 1;
+    if (first) signal = init.signal;
+    await (first ? old : latest).promise;
+    return Response.json({ streams: [{ ...direct("alpha"), name: first ? "STALE" : "Recovered" }] });
+  };
+  const prior = handleDetailClick(retrySource(0));
+  assert.equal(calls, 1);
+  window.dispatchEvent(new Event("offline"));
+  assert.ok(signal.aborted);
+  assert.match(retrySource(0).textContent, /Retry/);
+  assert.equal(host.querySelectorAll(".stream").length, 2);
+  window.dispatchEvent(new Event("online"));
+  const next = handleDetailClick(retrySource(0));
+  assert.equal(calls, 2);
+  old.resolve();
+  await prior;
+  assert.match(retrySource(0).textContent, /Checking/);
+  assert.doesNotMatch(host.textContent, /STALE/);
+  await handleDetailClick(retrySource(0));
+  assert.equal(calls, 2);
+  latest.resolve();
+  await next;
+  assert.equal(retrySource(0), null);
+  assert.match(host.textContent, /Recovered/);
+  assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(addon => addon.transportUrl));
+});
+
+test("a provider retry cannot change episodes when metadata is updated in place", async () => {
+  globalThis.episodePlays = [];
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) : Response.json({ streams: [direct(id, 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const current = episodePlays[0].browse.episode;
+  assert.equal(current.id, "tt123:1:1");
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  wait("alpha");
+  streamReply = () => Response.json({ streams: [{ ...direct("stale", 1), name: "Stale episode" }] });
+  const pendingRead = handleDetailClick(retrySource(0));
+  assert.equal(streamHosts().length, 4);
+  current.id = "tt123:1:2";
+  await finish("alpha");
+  await pendingRead;
+  assert.doesNotMatch(host.textContent, /Stale episode/);
+  assert.equal(episodePlays.length, 1);
+});
+
+for (const listing of ["opened", "preparing", "prepared"]) {
+  for (const field of ["id", "season", "episode"]) {
+    test("provider retry binds the " + listing + " episode's original " + field + " before the press", async () => {
+      const failed = id => id === "alpha" ? new Response("", { status: 503 }) :
+        Response.json({ streams: [direct(id, listing === "opened" ? 1 : 2)] });
+      let target;
+      if (listing === "opened") {
+        globalThis.episodePlays = [];
+        streamReply = failed;
+        await openDetail(host, base, "series", "tt123", null);
+        await handleDetailClick(find('[data-action="open-episode"]'));
+        await handleDetailClick(find('[data-action="play-best"]'));
+        target = episodePlays[0].browse.episode;
+        await handleDetailClick(find('[data-action="toggle-sources"]'));
+      } else {
+        const play = await watchFirstEpisode();
+        target = play.browse.item.videos[1];
+        streamReply = failed;
+        if (listing === "preparing") wait("alpha");
+        play.onPrepareNextEpisode();
+        await tick(); await tick();
+        play.upNext.choose();
+        if (listing === "preparing") await finish("alpha");
+        await tick(); await tick();
+      }
+      const button = retrySource(0);
+      assert.ok(button);
+      const before = movieReads();
+      assert.equal(before.length, 3);
+      assert.ok(before.every(([, id]) => id === target.id));
+      target[field] = field === "id" ? "tt123:1:3" : 3;
+      streamReply = () => Response.json({ streams: [{ ...direct("wrong"), name: "Wrong episode" }] });
+      await handleDetailClick(button);
+      assert.deepEqual(movieReads(), before);
+      assert.doesNotMatch(host.textContent, /Wrong episode/);
+      assert.equal(episodePlays.length, 1);
+    });
+  }
+}
+
+test("provider retry binds the original movie video ID before the press", async () => {
+  globalThis.episodePlays = [];
+  customMeta = aliasMovie();
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) : Response.json({ streams: [direct(id)] });
+  await openDetail(host, base, "movie", customMeta.id, null);
+  await tick(); await tick();
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const button = retrySource(0), before = movieReads();
+  assert.equal(before.length, 3);
+  assert.ok(button);
+  episodePlays[0].browse.item.behaviorHints.defaultVideoId = "tt700002";
+  await handleDetailClick(button);
+  assert.deepEqual(movieReads(), before);
+});
+
+test("sign-out retires a pending provider retry and prevents a press on the old listing", async t => {
+  const restore = restoreSearchStorage();
+  t.after(async () => {
+    restore();
+    // A missing token after a storage event leaves the synthetic vault blocked.
+    if (!saved.has(sessionKey)) await vault.clearSession();
+  });
+  saved.set(sessionKey, session("synthetic"));
+  policyEvent(sessionKey);
+  globalThis.episodePlays = [];
+  streamReply = id => id === "alpha" ? new Response("", { status: 503 }) : Response.json({ streams: [direct(id)] });
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  const old = retrySource(0);
+  assert.ok(old);
+  wait("alpha");
+  streamReply = () => Response.json({ streams: [{ ...direct("late"), name: "Prior session" }] });
+  const pendingRead = handleDetailClick(old);
+  assert.equal(streamHosts().length, 4);
+  saved.delete(sessionKey);
+  policyEvent(sessionKey);
+  await finish("alpha");
+  await pendingRead;
+  await handleDetailClick(old);
+  assert.doesNotMatch(host.textContent, /Prior session/);
+  assert.equal(streamHosts().length, 4);
+  assert.equal(episodePlays.length, 0);
+});
+
+test("data saving retires speculative focus metadata on an unmetered connection", async t => {
+  const f = await focusedMovie(t);
+  try {
+    f.point();
+    await f.pass(800);
+    assert.equal(f.calls.length, 1);
+    localStorage.setItem("vortx.network-use.v1", "always");
+    window.dispatchEvent(new Event("vortx:network-use"));
+    assert.equal(f.calls[0].options.signal.aborted, true);
+    f.point(1);
+    await f.pass(800);
+    assert.equal(f.calls.length, 1);
+  } finally { localStorage.removeItem("vortx.network-use.v1"); f.ready(); }
+});
+
+for (const mode of ["usual", "always"]) test(`focus lookup adopted by Detail survives a cross-tab network change to ${mode}`, async t => {
+  const f = await focusedMovie(t);
+  const key = "vortx.network-use.v1";
+  t.after(() => saved.delete(key));
+  f.focus();
+  await f.pass(810);
+  const opening = f.open();
+  await tick();
+  assert.equal(f.calls.length, 3);
+  const signal = f.calls[0].options.signal;
+  saved.set(key, mode);
+  window.dispatchEvent(Object.assign(new Event("storage"), { key, newValue: mode, storageArea: localStorage }));
+  await tick();
+  const aborted = signal.aborted;
+  f.ready();
+  f.slow.resolve();
+  await opening;
+  await tick();
+  assert.equal(aborted, false);
+  assert.ok(find('[data-action="play-best"]'));
+  assert.equal(f.calls.length, 3);
+});
+
+test("an incomplete series listing cannot hide a conflicting raw member from automatic Next", async () => {
+  const { fetchStreams } = await import("./addon.ts");
+  const first = direct("alpha", 1);
+  for (const extra of [[], [{ ...first, name: {} }], [{ ...first, rarUrls: [] }]]) {
+    streamReply = () => Response.json({ streams: [first, ...extra] });
+    const [group] = await fetchStreams([A], "series", "tt123:1:1");
+    assert.deepEqual(group.streams[0], first);
+    assert.equal(!!group.incompleteIdentity, !!extra.length);
+    if (extra.length) assert.equal(group.streams.filter(row => row.url).length, 1);
+  }
+});
+
+test("desktop EOF consumes the fresh direct episode without opening the native torrent player", async t => {
+  const location = globalThis.location, commands = [];
+  globalThis.location = { ...location, origin: "https://web.vortx.tv" };
+  globalThis.__TAURI__ = { core: { invoke: async command => commands.push(command) } };
+  t.after(() => { delete globalThis.__TAURI__; globalThis.location = location; });
+  const desktop = await import("./desktop.ts");
+  assert.ok(desktop.isDesktop());
+  globalThis.episodePlays = [];
+  let reads = 0;
+  const source = direct("alpha", 1);
+  source.behaviorHints.bingeGroup = "torrentio|" + "a".repeat(40);
+  source.url = "https://media.invalid/1001.mp4";
+  streamReply = (id, path) => {
+    if (id !== "alpha") return Response.json({ streams: [] });
+    if (path.endsWith(":1.json")) return Response.json({ streams: [source] });
+    const row = direct(++reads === 1 ? "old" : "new", 2);
+    row.url = `https://media.invalid/${1001 + reads}.mp4`;
+    row.name = row.name.replace("English ", "");
+    row.behaviorHints.bingeGroup = "torrentio|" + "b".repeat(40);
+    return Response.json({ streams: [row, { infoHash: "c".repeat(40), fileIdx: 0 }] });
+  };
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  play.onSourceOutcome(source.url, { kind: "played", width: 1920, height: 1080 });
+  play.onMainEnglish?.(source.url, { width: 1920, height: 1080, current: () => true });
+  play.onSourceMedia(source.url, { width: 1920, height: 1080, audio: ["en"], captions: [], seconds: 1200 });
+  play.onNextEpisode("eof");
+  await tick(); await tick();
+  assert.equal(reads, 2);
+  assert.deepEqual(episodePlays[1]?.fallbacks, ["https://media.invalid/1003.mp4"]);
+  assert.deepEqual(commands, []);
 });

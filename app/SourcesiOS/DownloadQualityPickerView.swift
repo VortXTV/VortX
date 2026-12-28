@@ -24,13 +24,12 @@ struct DownloadQualityPickerView: View {
     @State private var selection: CoreStream?
     @State private var startFailed = false
 
-    /// The ranked candidate sources, best-first + de-duplicated by playable URL, computed EXACTLY as the
-    /// play path's `StreamRanking.best` picks its winner (score + continuity + pin), so row 0 is the source
-    /// "Download best" would pick.
+    @ObservedObject private var settings = DownloadTripSettings.shared
+
     private var candidates: [CoreStream] {
-        StreamRanking.rankedCandidates(request.groups, continuity: request.continuity,
-                                       pin: request.pin, debridCachedHashes: request.providers.hashes)
-            .filter { $0.mediaServerPlaybackURL == nil }
+        guard request.owner.isCurrent, request.owner.ownsDevice, DownloadStore.shared.permitsLibrary else { return [] }
+        return settings.candidates(request.groups, meta: request.meta, continuity: request.continuity,
+                                   pin: request.pin, cached: request.providers.hashes)
     }
 
     var body: some View {
@@ -58,11 +57,11 @@ struct DownloadQualityPickerView: View {
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .task(id: selection) {
-            guard let chosen = selection else { return }
+            guard let chosen = selection, candidates.contains(chosen) else { selection = nil; return }
             let started = await DownloadPickCoordinator.startDownload(
                 chosen: chosen, providers: request.providers,
                 meta: request.meta, episode: request.episode, owner: request.owner,
-                episodeReleaseDate: request.episodeReleaseDate)
+                episodeReleaseDate: request.episodeReleaseDate, minimum: settings.minimum(for: request.meta))
             guard !Task.isCancelled else { return }
             selection = nil
             if started { dismiss() } else { startFailed = true }
@@ -79,10 +78,10 @@ struct DownloadQualityPickerView: View {
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Choose a download")
+                Text("Choose a download").accessibilityAddTraits(.isHeader)
                     .font(Theme.Typography.sectionTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
-                Text(request.subtitle ?? request.meta.name)
+                Text(verbatim: (request.subtitle ?? request.meta.name).addonDisplayText)
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .lineLimit(1)
@@ -112,7 +111,7 @@ struct DownloadQualityPickerView: View {
                     .foregroundStyle(Theme.Palette.accent)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: Theme.Space.xs) {
-                        Text(stream.name ?? String(localized: "Source"))
+                        Text(verbatim: stream.name?.addonDisplayText ?? String(localized: "Source"))
                             .font(Theme.Typography.cardTitle)
                             .foregroundStyle(Theme.Palette.textPrimary)
                             .lineLimit(2)
@@ -176,7 +175,10 @@ struct DownloadQualityPickerView: View {
             Image(systemName: "arrow.down.circle")
                 .font(.system(size: 40))
                 .foregroundStyle(Theme.Palette.textTertiary)
-            Text("No downloadable sources for this title yet.")
+            Group {
+                if settings.quality == .all { Text("No downloadable sources for this title yet.") }
+                else { Text("No available source meets your download quality.") }
+            }
                 .font(Theme.Typography.body)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .multilineTextAlignment(.center)
@@ -246,11 +248,11 @@ extension View {
 enum DownloadPickCoordinator {
     static func startDownload(chosen: CoreStream, providers: DebridProviderSnapshot,
                               meta: PlaybackMeta, episode: DebridEpisode?, owner: NativeDownloadOwner,
-                              episodeReleaseDate: Date? = nil) async -> Bool {
+                              episodeReleaseDate: Date? = nil, minimum: Int = 0) async -> Bool {
         func current() -> Bool {
-            !Task.isCancelled && owner.allows(chosen) && !DownloadStore.shared.hasDownload(videoId: meta.videoId)
+            !Task.isCancelled && owner.isCurrent && owner.allows(chosen) && !DownloadStore.shared.hasDownload(videoId: meta.videoId)
         }
-        guard current() else { return false }
+        guard current(), DownloadSourcePolicy.permits(chosen, episode: episode, minimum: minimum) else { return false }
         let isEpisode = episode != nil || EpisodePlaybackIdentity.isEpisodicContext(
             type: meta.type, season: meta.season, episode: meta.episode, videoID: meta.videoId
         )
@@ -266,7 +268,7 @@ enum DownloadPickCoordinator {
         guard current(), let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: chosen.isUsenet, resolvedURL: ref?.url,
             fallbackURL: chosen.playableURL(isEpisode: isEpisode)
-        ) else {
+        ), DownloadSourcePolicy.permits(chosen, episode: episode, minimum: minimum, resolved: url) else {
             ref?.nativeUsenetLease?.close()
             return false
         }

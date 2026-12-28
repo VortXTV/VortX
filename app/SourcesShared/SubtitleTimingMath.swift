@@ -135,6 +135,21 @@ enum SubtitleTimingMath {
         return bestDistance <= Double(Contract.RATIO_SNAP_PPM) ? best : nil
     }
 
+    /// A known rate must explain both viewer matches to within a quarter second.
+    /// Fit the intercept on the retimed file's actual rounding grid. Carrying the
+    /// last plain hand value into this file would count the drift twice.
+    static func measuredDrift(_ first: SubtitleAnchor, _ second: SubtitleAnchor)
+        -> (ratio: SubtitleFrameRatio, tenths: Int64)? {
+        guard let ratio = ratio(firstAnchor: first, secondAnchor: second),
+              let a = scaled(first.cueMs, by: ratio), let b = scaled(second.cueMs, by: ratio),
+              abs((second.videoMs - first.videoMs) - (second.cueMs - first.cueMs)) >= 750 else { return nil }
+        let firstShift = first.videoMs - a, secondShift = second.videoMs - b
+        guard abs(firstShift - secondShift) <= 250 else { return nil }
+        let offset = tenths(fromMs: (firstShift + secondShift) / 2)
+        guard abs(offset) <= handBoundTenths else { return nil }
+        return (ratio, offset)
+    }
+
     /// Every cue multiplied by `ratio`, one mapping for both edges so cues that touch keep touching.
     /// Text, order and count are unchanged. Nil when an input cue is invalid or a retimed cue ends
     /// past the parser timeline.

@@ -7,19 +7,22 @@
 // path is moved into the hash on start (adoptWatchPath) and read by the shared link parser (vortxLink.ts). It
 // opens the page with its episode and time, and never starts playback by itself.
 
+import { onDemandVisit } from "./onDemandVisit";
 import { isLiveType } from "./liveGuide";
 import { parseWatchPath, watchPathFor } from "./vortxLink";
 
 export type Route =
   | { name: "home" }
   | { name: "discover"; type: string }
-  | { name: "search"; query: string }
+  | { name: "search"; query: string; bingecat?: true }
   | {
       name: "detail";
       type: string;
       id: string;
       /** A guide locator, never a source URL or a playback grant. */
       station?: string;
+      /** Opaque and valid only for a mounted, explicitly selected installation. */
+      onDemand?: string;
       /** From a VortX link only; present together, on a series. */
       season?: number;
       episode?: number;
@@ -30,6 +33,7 @@ export type Route =
     }
   | { name: "addons" }
   | { name: "library" }
+  | { name: "offline" }
   | { name: "live" }
   | { name: "settings" }
   | { name: "login" }
@@ -54,8 +58,15 @@ function parseHash(rawHash: string): Route {
   switch (path) {
     case "discover":
       return { name: "discover", type: decodeURIComponent(rest[0] ?? "movie") };
+    case "bingecat":
+      // The dedicated provider accepts a local, explicit submit only. Shared URLs cannot send a query.
+      return { name: "search", query: "", bingecat: true };
     case "search":
       return { name: "search", query: decodeURIComponent(tail) };
+    case "on-demand": {
+      const visit = onDemandVisit(rawHash);
+      return visit ? { name: "detail", type: visit.type, id: visit.id, onDemand: rawHash } : { name: "live" };
+    }
     case "detail": {
       const type = decodeURIComponent(rest[0] ?? "");
       const raw = rest.slice(1).join("/");
@@ -70,6 +81,8 @@ function parseHash(rawHash: string): Route {
       return { name: "addons" };
     case "library":
       return { name: "library" };
+    case "offline":
+      return { name: "offline" };
     case "live":
       return { name: "live" };
     case "settings":
@@ -136,14 +149,17 @@ export function hashFor(route: Route): string {
     case "discover":
       return `#/discover/${encodeURIComponent(route.type)}`;
     case "search":
-      return `#/search/${encodeURIComponent(route.query)}`;
+      return route.bingecat ? "#/bingecat/" : `#/search/${encodeURIComponent(route.query)}`;
     case "detail":
+      if (route.onDemand) return onDemandVisit(route.onDemand)?.hash ?? "#/live";
       return watchHash(route) ?? `#/detail/${encodeURIComponent(route.type)}/${encodeURIComponent(route.id)}` +
         (isLiveType(route.type) && route.station && /^station\.[a-f0-9]{64}$/.test(route.station) ? "?station=" + route.station : "");
     case "addons":
       return "#/addons";
     case "library":
       return "#/library";
+    case "offline":
+      return "#/offline";
     case "live":
       return "#/live";
     case "settings":

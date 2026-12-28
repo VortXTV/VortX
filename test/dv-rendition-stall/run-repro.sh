@@ -330,6 +330,7 @@ xcrun swiftc -sdk "$SDK_PATH" \
   app/Sources/Player/VortXRemuxBuffer.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \
   app/Sources/Player/MultiAudioPolicy.swift \
+  app/Sources/Player/PlainCaptionText.swift \
   app/Sources/Player/SubtitleRenditionPolicy.swift \
   app/Sources/Player/RemuxResumePolicy.swift \
   app/Sources/Player/RemuxTimelineOriginPolicy.swift \

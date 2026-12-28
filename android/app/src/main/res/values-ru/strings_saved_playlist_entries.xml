@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playlist_play_next">Смотреть следующим</string>
+    <string name="playlist_move_up">Переместить вверх</string>
+    <string name="playlist_move_down">Переместить вниз</string>
+    <string name="playlist_remove">Убрать</string>
+    <string name="playlist_save_edits">Сохранить изменения</string>
+    <string name="playlist_cancel_edits">Отменить изменения</string>
+    <string name="playlist_save_hint">Проверьте порядок и сохраните изменения. Очередь воспроизведения останется прежней.</string>
+    <string name="playlist_clear_hint">После сохранения в плейлисте не останется ни одного видео.</string>
+    <string name="playlist_entry_unavailable">Плейлист изменился. Откройте его снова, чтобы увидеть актуальный список.</string>
+    <string name="playlist_next_added">Видео добавлено в начало очереди. Чтобы начать просмотр, откройте очередь.</string>
+    <string name="playlist_add_failed">Не удалось добавить видео в очередь.</string>
+</resources>

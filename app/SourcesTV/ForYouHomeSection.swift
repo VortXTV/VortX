@@ -16,6 +16,7 @@ struct ForYouHomeSectionTV: View {
     /// True once the profile has no interests (skipped, or cleared every choice): show the invite instead.
     let showInvite: Bool
     var focusModel: FocusedItemModel? = nil
+    var watchHistory = HomeWatchHistory()
     let onTune: () -> Void
 
     var body: some View {
@@ -29,7 +30,7 @@ struct ForYouHomeSectionTV: View {
             }
             .padding(.horizontal, Theme.Space.screenEdge)
             ForEach(rows) { row in
-                ExternalWatchlistRow(eyebrow: row.eyebrow, title: row.title, items: row.items, focusModel: focusModel)
+                ExternalWatchlistRow(eyebrow: row.eyebrow, title: row.title, items: row.items, focusModel: focusModel, watchHistory: watchHistory)
             }
         } else if showInvite {
             Button(action: onTune) {

@@ -37,12 +37,20 @@ internal object ViewerSubtitleFile {
             val format: Format,
             cues: List<TimedCue>,
             srt: ByteArray,
+            val localInput: LocalCueInput? = null,
         ) : Result {
             val cues: List<TimedCue> = Collections.unmodifiableList(ArrayList(cues))
             private val ownedSrt = srt.copyOf()
 
             /** UTF-8 plain SRT: numbered cues, plain text with markup characters escaped, nothing else. */
             fun srtBytes(): ByteArray = ownedSrt.copyOf()
+
+            /** A server or download may also use this parser. Its bytes never acquire document provenance. */
+            fun exportLocalSrt(offsetMs: Long, current: () -> Boolean = { true }): ByteArray? {
+                if (localInput?.encoding == null || offsetMs !in -CueDraft.MAX_SHIFT..CueDraft.MAX_SHIFT ||
+                    cues.size !in 1..SubtitleTimingContract.LINE_LIST_MAX_CUES || !current()) return null
+                return plainSrt(cues, shiftMs = offsetMs, current = current)
+            }
 
             // The title is a file name the viewer chose: it stays out of logs.
             override fun toString(): String = "Loaded($format, ${cues.size} cues)"
@@ -68,18 +76,25 @@ internal object ViewerSubtitleFile {
      * Too big: more than the bound, checked before anything else. Unreadable: empty, an archive, bytes that are
      * not text, or text that is not SRT, WebVTT, ASS, SSA or SAMI with at least one usable cue.
      */
-    fun load(bytes: ByteArray, fileName: String): Result {
+    fun load(bytes: ByteArray, fileName: String): Result = parseFile(bytes, fileName, local = false)
+
+    /** Called only by the player's direct document import, after its storage authority check. */
+    fun loadLocal(bytes: ByteArray, fileName: String): Result = parseFile(bytes, fileName, local = true)
+
+    private fun parseFile(bytes: ByteArray, fileName: String, local: Boolean): Result {
         if (bytes.size > SubtitleTimingContract.VIEWER_FILE_MAX_BYTES) return TOO_BIG
         if (bytes.isEmpty() || isArchive(bytes)) return UNREADABLE
-        val text = decode(bytes) ?: return UNREADABLE
-        if (text.trimStart().startsWith("<sami>", ignoreCase = true)) return sami(text, bytes, fileName)
+        val (text, encoding) = decode(bytes) ?: return UNREADABLE
+        val input = if (!local) null else if ('\uFFFD' in text) LocalCueInput.UNCERTAIN else encoding
+        if (text.trimStart().startsWith("<sami>", ignoreCase = true)) return sami(text, bytes, fileName, input)
         val parsed = parse(text, fileName) ?: return UNREADABLE
         val srt = plainSrt(parsed.cues) ?: return UNREADABLE
         val key = SubtitleTimingMemory.fileSubtitleKey(bytes) ?: return UNREADABLE
-        return Result.Loaded(title(fileName, parsed.format), key, identityUrl(key), parsed.format, parsed.cues, srt)
+        val checked = if (input != null && !parsed.complete) LocalCueInput.INCOMPLETE else input
+        return Result.Loaded(title(fileName, parsed.format), key, identityUrl(key), parsed.format, parsed.cues, srt, checked)
     }
 
-    private fun sami(text: String, bytes: ByteArray, fileName: String): Result {
+    private fun sami(text: String, bytes: ByteArray, fileName: String, input: LocalCueInput?): Result {
         val classes = SamiSubtitle.parse(text, ::decodeEntities) ?: return UNREADABLE
         val document = SubtitleTimingMemory.fileSubtitleKey(bytes) ?: return UNREADABLE
         val name = title(fileName, Format.SAMI)
@@ -92,7 +107,7 @@ internal object ViewerSubtitleFile {
             val key = SubtitleTimingMemory.fileSubtitleKey("sami\u0000$document\u0000${track.id}".toByteArray())
                 ?: return UNREADABLE
             val label = if (track.label.isEmpty()) name else title("${track.label} · $name", Format.SAMI)
-            Result.Loaded(label, key, identityUrl(key), Format.SAMI, track.cues, srt)
+            Result.Loaded(label, key, identityUrl(key), Format.SAMI, track.cues, srt, input)
         }
         return tracks.singleOrNull() ?: Result.Choices(tracks)
     }
@@ -148,16 +163,19 @@ internal object ViewerSubtitleFile {
      * without one; otherwise strict UTF-8, then Latin-1. Null when UTF-16 without a mark does not decode or the
      * text holds NUL, which only binary data (a picture, an archive) produces.
      */
-    private fun decode(bytes: ByteArray): String? {
-        val text = when {
-            startsWith(bytes, UTF8_MARK) -> String(bytes, UTF8_MARK.size, bytes.size - UTF8_MARK.size, Charsets.UTF_8)
-            startsWith(bytes, UTF16LE_MARK) -> String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
-            startsWith(bytes, UTF16BE_MARK) -> String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
-            bytes.size >= 4 && bytes[0] != ZERO && bytes[1] == ZERO -> strict(bytes, Charsets.UTF_16LE) ?: return null
-            bytes.size >= 4 && bytes[0] == ZERO && bytes[1] != ZERO -> strict(bytes, Charsets.UTF_16BE) ?: return null
-            else -> strict(bytes, Charsets.UTF_8) ?: String(bytes, LATIN1)
+    private fun decode(bytes: ByteArray): Pair<String, LocalCueInput>? {
+        val decoded = when {
+            startsWith(bytes, UTF8_MARK) -> String(bytes, UTF8_MARK.size, bytes.size - UTF8_MARK.size, Charsets.UTF_8) to LocalCueInput.UTF8
+            startsWith(bytes, UTF16LE_MARK) -> String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE) to LocalCueInput.UTF16LE
+            startsWith(bytes, UTF16BE_MARK) -> String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE) to LocalCueInput.UTF16BE
+            bytes.size >= 4 && bytes[0] != ZERO && bytes[1] == ZERO ->
+                (strict(bytes, Charsets.UTF_16LE) ?: return null) to LocalCueInput.UTF16LE
+            bytes.size >= 4 && bytes[0] == ZERO && bytes[1] != ZERO ->
+                (strict(bytes, Charsets.UTF_16BE) ?: return null) to LocalCueInput.UTF16BE
+            else -> strict(bytes, Charsets.UTF_8)?.let { it to LocalCueInput.UTF8 }
+                ?: (String(bytes, LATIN1) to LocalCueInput.UNCERTAIN)
         }
-        return text.takeUnless { it.contains('\u0000') }
+        return decoded.takeUnless { it.first.contains('\u0000') }
     }
 
     private const val ZERO: Byte = 0
@@ -171,7 +189,15 @@ internal object ViewerSubtitleFile {
 
     // ---- Format --------------------------------------------------------------------------------------------
 
-    private class Parsed(val format: Format, val cues: List<TimedCue>)
+    // Playback tolerates skipped and truncated blocks. Export must not silently drop or normalize a bad time.
+    private class Parsed(val format: Format) {
+        val cues = ArrayList<TimedCue>()
+        var complete = true
+
+        fun add(cue: TimedCue?) {
+            if (cue == null) complete = false else cues.add(cue)
+        }
+    }
 
     private val VTT_HEADER = Regex("^WEBVTT(?:[ \t\n]|$)")
     private val ASS_SECTION = Regex("^\\[(?:script info|events)][ \t]*$", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE))
@@ -197,9 +223,11 @@ internal object ViewerSubtitleFile {
             script != Int.MAX_VALUE -> Format.ASS
             else -> return null
         }
-        val cues = if (format == Format.ASS) assCues(head) else blockCues(head)
-        if (cues.isEmpty()) return null
-        return Parsed(format, cues.sortedWith(compareBy<TimedCue>({ it.startMs }, { it.endMs })))
+        val parsed = Parsed(format)
+        if (format == Format.ASS) assCues(head, parsed) else blockCues(head, parsed)
+        if (parsed.cues.isEmpty()) return null
+        parsed.cues.sortWith(compareBy<TimedCue>({ it.startMs }, { it.endMs }))
+        return parsed
     }
 
     // ---- SRT and WebVTT ------------------------------------------------------------------------------------
@@ -221,28 +249,37 @@ internal object ViewerSubtitleFile {
      * timing line, then the cue text. WebVTT header, NOTE, STYLE and REGION blocks are skipped whole. At most
      * LINE_LIST_MAX_CUES usable cues are kept, the first ones in the file.
      */
-    private fun blockCues(text: String): List<TimedCue> {
-        val found = ArrayList<TimedCue>()
+    private fun blockCues(text: String, parsed: Parsed) {
         val block = ArrayList<String>()
         fun flush() {
-            if (block.isNotEmpty()) blockCue(block)?.let(found::add)
+            if (block.isEmpty()) return
+            if (VTT_METADATA_BLOCK.containsMatchIn(block.first().trim())) {
+                if (block.any { "-->" in it }) parsed.complete = false
+            } else parsed.add(blockCue(block, parsed))
             block.clear()
         }
         for (line in text.lineSequence()) {
-            if (found.size >= SubtitleTimingContract.LINE_LIST_MAX_CUES) break
+            if (parsed.cues.size >= SubtitleTimingContract.LINE_LIST_MAX_CUES) {
+                if (line.isNotBlank()) {
+                    parsed.complete = false
+                    break
+                }
+                continue
+            }
             if (line.all { it == ' ' || it == '\t' }) flush() else block.add(line)
         }
-        if (found.size < SubtitleTimingContract.LINE_LIST_MAX_CUES) flush()
-        return found
+        flush()
     }
 
-    private fun blockCue(lines: List<String>): TimedCue? {
-        if (VTT_METADATA_BLOCK.containsMatchIn(lines.first().trim())) return null
+    private fun blockCue(lines: List<String>, parsed: Parsed): TimedCue? {
         val at = lines.indexOfFirst { it.contains("-->") }
         if (at < 0) return null
+        if (at > 1 || lines.indices.any {
+                it > at && "-->" in lines[it] && TIMESTAMP.matches(lines[it].substringBefore("-->").trim())
+            }) parsed.complete = false
         val arrow = lines[at].indexOf("-->")
-        val startMs = timestampMs(lines[at].substring(0, arrow), TIMESTAMP) ?: return null
-        val endMs = timestampMs(lines[at].substring(arrow + 3).trim().split(' ', '\t').first(), TIMESTAMP) ?: return null
+        val startMs = timestampMs(lines[at].substring(0, arrow), TIMESTAMP, parsed) ?: return null
+        val endMs = timestampMs(lines[at].substring(arrow + 3).trim().split(' ', '\t').first(), TIMESTAMP, parsed) ?: return null
         return usableCue(startMs, endMs, plainCueText(lines.subList(at + 1, lines.size)))
     }
 
@@ -258,11 +295,12 @@ internal object ViewerSubtitleFile {
         .filter { it.isNotEmpty() }
         .joinToString("\n")
 
-    private fun timestampMs(value: String, pattern: Regex): Long? {
+    private fun timestampMs(value: String, pattern: Regex, parsed: Parsed): Long? {
         val match = pattern.matchEntire(value.trim()) ?: return null
         val hours = match.groupValues[1].ifEmpty { "0" }.toLongOrNull() ?: return null
         val minutes = match.groupValues[2].toLongOrNull() ?: return null
         val seconds = match.groupValues[3].toLongOrNull() ?: return null
+        if (minutes >= 60 || seconds >= 60) parsed.complete = false
         val fraction = match.groupValues[4].ifEmpty { "0" }.padEnd(3, '0').toLongOrNull() ?: return null
         if (hours > SubtitleReferencePresentationCore.maximumEndMs / MS_PER_HOUR) return null
         return ((hours * 60 + minutes) * 60 + seconds) * 1000 + fraction
@@ -281,12 +319,10 @@ internal object ViewerSubtitleFile {
      * The Dialogue lines of the [Events] section, in the field order its Format line names. Every other section
      * ([Script Info], the styles, [Fonts], [Graphics]) is read past, so nothing an ASS file names is kept.
      */
-    private fun assCues(text: String): List<TimedCue> {
+    private fun assCues(text: String, parsed: Parsed) {
         var fields = ASS_DEFAULT_FIELDS
         var inEvents = false
-        val found = ArrayList<TimedCue>()
         for (raw in text.lineSequence()) {
-            if (found.size >= SubtitleTimingContract.LINE_LIST_MAX_CUES) break
             val line = raw.trim()
             if (line.startsWith("[")) {
                 inEvents = line.equals("[events]", ignoreCase = true)
@@ -297,20 +333,25 @@ internal object ViewerSubtitleFile {
             val value = line.substring(colon + 1).trim()
             when (line.substring(0, colon).trim().lowercase(Locale.ROOT)) {
                 "format" -> fields = value.split(',').map { it.trim().lowercase(Locale.ROOT) }
-                "dialogue" -> assCue(value, fields)?.let(found::add)
+                "dialogue" -> {
+                    if (parsed.cues.size >= SubtitleTimingContract.LINE_LIST_MAX_CUES) {
+                        parsed.complete = false
+                        break
+                    }
+                    parsed.add(assCue(value, fields, parsed))
+                }
             }
         }
-        return found
     }
 
     /** One Dialogue value. The text is the last field and keeps its commas. */
-    private fun assCue(value: String, fields: List<String>): TimedCue? {
+    private fun assCue(value: String, fields: List<String>, parsed: Parsed): TimedCue? {
         val textAt = fields.indexOf("text")
         if (textAt != fields.size - 1) return null
         val parts = value.split(',', limit = fields.size)
         if (parts.size < fields.size) return null
-        val startMs = parts.getOrNull(fields.indexOf("start"))?.let { timestampMs(it, ASS_TIME) } ?: return null
-        val endMs = parts.getOrNull(fields.indexOf("end"))?.let { timestampMs(it, ASS_TIME) } ?: return null
+        val startMs = parts.getOrNull(fields.indexOf("start"))?.let { timestampMs(it, ASS_TIME, parsed) } ?: return null
+        val endMs = parts.getOrNull(fields.indexOf("end"))?.let { timestampMs(it, ASS_TIME, parsed) } ?: return null
         return usableCue(startMs, endMs, assText(parts[textAt]))
     }
 
@@ -368,15 +409,28 @@ internal object ViewerSubtitleFile {
     /** Markup characters become entities, so no cue text can open a tag or a second cue. */
     private fun escape(text: String): String = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    private fun plainSrt(cues: List<TimedCue>, limit: Int = SubtitleReferencePresentationCore.maximumSrtBytes): ByteArray? {
+    private fun plainSrt(
+        cues: List<TimedCue>, limit: Int = SubtitleReferencePresentationCore.maximumSrtBytes,
+        shiftMs: Long = 0, current: (() -> Boolean)? = null,
+    ): ByteArray? {
         val out = StringBuilder()
+        var previous = -1L
         cues.forEachIndexed { index, cue ->
+            val start = cue.startMs + shiftMs
+            val end = cue.endMs + shiftMs
+            if (current != null) {
+                if (index % 64 == 0 && !current() || start < previous || start < 0 || end <= start ||
+                    end > SubtitleReferencePresentationCore.maximumEndMs || cue.text.isBlank() ||
+                    cue.text.contains("{\\") || cue.text.contains("\n\n") || cue.text.contains('\r') ||
+                    !SubtitleReferencePresentationCore.validText(cue.text)) return null
+                previous = start
+            }
             out.append(index + 1).append('\n')
-                .append(srtTime(cue.startMs)).append(" --> ").append(srtTime(cue.endMs)).append('\n')
+                .append(srtTime(start)).append(" --> ").append(srtTime(end)).append('\n')
                 .append(escape(cue.text)).append("\n\n")
             if (out.length > limit) return null
         }
-        return out.toString().toByteArray(Charsets.UTF_8).takeIf { it.size in 1..limit }
+        return out.toString().toByteArray(Charsets.UTF_8).takeIf { it.size in 1..limit && current?.invoke() != false }
     }
 
     private fun srtTime(ms: Long): String = String.format(

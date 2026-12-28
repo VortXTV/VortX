@@ -86,8 +86,45 @@ class TvBingePreloadContractTest {
         assertFalse(app.contains("LaunchedEffect(advancingEpisode, retryPlayback)"))
         val advance = app.substringAfter("onSwitchEpisode =").substringBefore("episodeHandoffRequest =")
         assertTrue(advance.contains("launchedPlayerPrincipal == currentPlayerPrincipal"))
-        assertTrue(advance.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance)"))
+        assertTrue(advance.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish)"))
         assertFalse(advance.contains("exitPlayer()"))
+    }
+
+    @Test
+    fun `TV keeps a pending preload through natural end until the acknowledged switch can claim it`() {
+        val app = source("ui/tv/TvApp.kt")
+        val ended = app.substringAfter("onEnded = {").substringBefore("onSourceFailed =")
+        assertTrue(ended.contains("val next = episodeEnd.next()"))
+        assertTrue(ended.contains("if (next != null) upNext = next"))
+        assertFalse(ended.contains("PlayerEpisodeHandoffRequest(") || ended.contains("cancelPreload()"))
+        val accepted = app.substringAfter("upNext?.let { next ->").substringBefore("if (manualSourcePick &&")
+        assertTrue(accepted.contains("episodeEnd.accepts(next)"))
+        assertTrue(accepted.contains("++episodeHandoffSequence, next, automatic"))
+        assertTrue(accepted.contains("onAutoAdvance = { requestNext(automatic = true) }"))
+        assertTrue(accepted.contains("onPlayNow = { requestNext(automatic = false) }"))
+        assertTrue(accepted.contains("episodeHandoffRequest = PlayerEpisodeHandoffRequest("))
+        assertFalse(accepted.contains("cancelPreload()") || accepted.contains("preloadTaskOwner.cancel()"))
+        assertTrue(ended.contains("exitPlayer()"))
+    }
+
+    @Test
+    fun `phone and TV settle only the exact admitted advance within its existing source budget`() {
+        for (path in listOf("ui/tv/TvApp.kt", "ui/VortXApp.kt")) {
+            val app = source(path)
+            val advance = app.substringAfter("onSwitchEpisode =").substringBefore("episodeHandoffRequest =")
+            assertTrue(advance.contains("preloadTaskOwner.handoff("))
+            assertTrue(advance.contains("requestCurrent() && ownsReplacement()"))
+            assertTrue(advance.contains("historyIdentity === identity"))
+            assertFalse(advance.contains("preloadTaskOwner.cancel()") || advance.contains("cancelPreload()"))
+        }
+        val vm = source("ui/viewmodel/DetailViewModel.kt").substringAfter("suspend fun resolveEpisodeSwitch(")
+            .substringBefore("private fun preparedEpisodeResolution(")
+        assertTrue(vm.contains("selection != null && nextEpisode()?.id == episodeId && !hasPreparedNextEpisode(episodeId)"))
+        assertTrue(vm.contains("preparedEpisodeSlot.accepts(pending)"))
+        val budget = vm.indexOf("val budget = episodeBudget()")
+        val settle = vm.indexOf("settleWarm(budget.sourceRemainingMs()")
+        val claim = vm.indexOf("preparedEpisodeSlot.claim(target.id)")
+        assertTrue(budget >= 0 && budget < settle && settle < claim && claim < vm.indexOf("startSourceLoad(target.id"))
     }
 
     @Test

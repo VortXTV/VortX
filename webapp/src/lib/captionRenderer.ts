@@ -1,12 +1,12 @@
 import { observeOutput } from "./playerReceiver";
-import { paint, type CaptionLook, type captionEditor } from "./captionStyle";
+import { paint, portraitBox, type CaptionLook, type captionEditor } from "./captionStyle";
 import { onSessionAuthority } from "./vault";
 import { onProfilesChange } from "./profiles";
 
 type Placement = Pick<VTTCue, "line" | "snapToLines" | "lineAlign">;
 
 function horizontal(cue: TextTrackCue): cue is VTTCue {
-  return "snapToLines" in cue && "line" in cue && !(cue as VTTCue).vertical && !(cue as VTTCue).region;
+  return typeof (cue as VTTCue).text === "string" && "snapToLines" in cue && "line" in cue && !(cue as VTTCue).vertical && !(cue as VTTCue).region;
 }
 
 function automaticLine(cue: TextTrackCue | Placement): boolean {
@@ -33,7 +33,12 @@ export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, edito
   capabilityChanged: () => void) {
   let borrowed: { cue: VTTCue; old: Placement } | null = null;
   let disposed = false, updating = false, style = editor.look(), status = "";
-  let available = editor.current();
+  let available = editor.current(), portrait = portraitBox(video);
+  editor.orient(portrait);
+  function look() {
+    const full = editor.look();
+    return portrait ? { ...full, position: full.portrait } : full;
+  }
   let track: TextTrack | undefined;
   const output = observeOutput(video, refresh);
   const external = () => !output.local() || document.pictureInPictureElement === video ||
@@ -94,7 +99,9 @@ export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, edito
     if (disposed) return;
     const wasAvailable = available;
     available = editor.current();
-    style = editor.look();
+    const rotated = portrait !== portraitBox(video);
+    if (rotated) { portrait = !portrait; editor.orient(portrait); }
+    style = look();
     for (const [key, value] of Object.entries(paint(style))) video.style?.setProperty?.(key, value);
     const showing = Array.from(video.textTracks).filter(t => t.mode === "showing" && ["subtitles", "captions", "forced"].includes(t.kind));
     const selected = showing.length === 1 ? showing[0] : undefined;
@@ -104,22 +111,22 @@ export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, edito
       track?.addEventListener?.("cuechange", positionIfCurrent);
     }
     position();
-    if (available !== wasAvailable) capabilityChanged();
+    if (available !== wasAvailable || rotated) capabilityChanged();
   }
   const listeners: [EventTarget, string][] = [
     // A malformed account update blocks the roster and announces only the add-on change.
-    [window, "vortx:profile-changed"], [window, "vortx:addons-changed"],
+    [window, "vortx:profile-changed"], [window, "vortx:addons-changed"], [window, "resize"],
     [video.textTracks, "change"], [video.textTracks, "addtrack"], [video.textTracks, "removetrack"],
     [video, "loadedmetadata"], [video, "resize"], [video, "enterpictureinpicture"], [video, "leavepictureinpicture"],
     [video, "webkitbeginfullscreen"], [video, "webkitendfullscreen"],
   ];
   for (const [target, event] of listeners) target.addEventListener?.(event, refresh);
-  const size = typeof ResizeObserver === "function" ? new ResizeObserver(positionIfCurrent) : null;
+  const size = typeof ResizeObserver === "function" ? new ResizeObserver(refresh) : null;
   size?.observe(video);
   const offProfile = onProfilesChange(refresh), offAccount = onSessionAuthority(refresh);
   refresh();
   return {
-    refresh, controlsChanged: positionIfCurrent, status: () => status,
+    refresh, look, controlsChanged: positionIfCurrent, status: () => status,
     dispose() {
       disposed = true;
       size?.disconnect();

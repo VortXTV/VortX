@@ -73,6 +73,24 @@ internal data class SavedPlaylistEntryView(
     val episodeLabel: String?,
 )
 
+internal enum class PlaylistEntryAction { UP, DOWN, REMOVE }
+
+/** Editing a preview does not write a register. A separate Save gesture commits its remaining IDs. */
+internal fun List<SavedPlaylistEntryView>.edited(entryID: String, action: PlaylistEntryAction): List<SavedPlaylistEntryView> {
+    val from = indexOfFirst { it.entryID == entryID }
+    if (from < 0) return this
+    val to = when (action) {
+        PlaylistEntryAction.UP -> from - 1
+        PlaylistEntryAction.DOWN -> from + 1
+        PlaylistEntryAction.REMOVE -> null
+    }
+    if (to != null && to !in indices) return this
+    return toMutableList().apply {
+        val row = removeAt(from)
+        if (to != null) add(to, row)
+    }
+}
+
 internal sealed interface SavedPlaylistDetail {
     val handle: SavedPlaylistHandle
     val status: SavedPlaylistStatus
@@ -90,6 +108,9 @@ internal sealed interface SavedPlaylistDetail {
         override val status: SavedPlaylistStatus,
     ) : SavedPlaylistDetail
 }
+
+/** A read-only catalog projection of one published register. No queue or draft contents. */
+internal class SavedMovieList(val handle: SavedPlaylistHandle, val name: String, val movies: List<MetaItem>)
 
 internal class SavedPlaylistDraftHandle internal constructor(
     val editID: String,
@@ -160,6 +181,7 @@ internal class SavedPlaylistStore(
     private val scope: CoroutineScope,
     private val currentQueueOwner: () -> ContinueWatchingOwner?,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val admitTitles: (ContinueWatchingOwner, List<MetaItem>) -> Boolean,
     private val authorityRaceTestHook: SavedPlaylistAuthorityRaceTestHook? = null,
     private val newUUID: () -> UUID = UUID::randomUUID,
 ) : AutoCloseable {
@@ -268,11 +290,12 @@ internal class SavedPlaylistStore(
             val name: String?,
         ) : WriteRequest
 
-        data class Rename(
+        data class Edit(
             override val owner: ContinueWatchingOwner,
             override val editID: String,
             val playlist: PlaylistObservation,
-            val name: String,
+            val name: String? = null,
+            val entries: List<NativePlaylist.Entry>? = null,
         ) : WriteRequest
 
         data class Delete(
@@ -292,6 +315,7 @@ internal class SavedPlaylistStore(
     private data class ImportRequest(
         val owner: ContinueWatchingOwner,
         val playlist: PlaylistObservation,
+        val nextEntryID: String? = null,
     )
 
     private data class WriteToken(
@@ -518,7 +542,7 @@ internal class SavedPlaylistStore(
                 when (val projection = record.projection) {
                     NativePlaylist.Projection.Deleted -> null
                     is NativePlaylist.Projection.Supported -> SavedPlaylistSummary(
-                        handle, projection.document.name,
+                        handle, projection.document.name.takeIf(PlaybackQueueModel::catalogText) ?: return@mapNotNull null,
                         projection.document.entries.size, editable = true,
                         status = status(source, record, receipts),
                     )
@@ -541,10 +565,46 @@ internal class SavedPlaylistStore(
         }
     }
 
+    /** Reopening after a profile change may find a retired catalog and no outstanding reload. */
+    fun prepareMovieLists(owner: ContinueWatchingOwner) {
+        val needed = synchronized(monitor) {
+            !closed && loadJob?.isActive != true && (publication as? Publication.Ready)?.source?.owner != owner
+        }
+        if (needed) requestReload()
+    }
+
+    /** One off-main certification for the whole catalog. Map entries outside the native lock. */
+    fun movieLists(owner: ContinueWatchingOwner): List<SavedMovieList>? {
+        val lists = certifiedRead(owner) { source ->
+            val certificate = sourceCertificate(source)
+            val editing = drafts.keys.filter { it.partition == source.partition }.map { it.field }.toSet()
+            source.records.values.mapNotNull { record ->
+                if (record.field in editing) return@mapNotNull null
+                val document = (record.projection as? NativePlaylist.Projection.Supported)?.document
+                    ?: return@mapNotNull null
+                SavedPlaylistHandle(record.field, PlaylistObservation(certificate, record)) to document
+            }
+        } ?: return null
+        return lists.mapNotNull { (handle, document) ->
+            if (document.entries.size < 2) return@mapNotNull null
+            val movies = document.entries.map { entry ->
+                if (entry.type != MediaType.MOVIE.id) return@mapNotNull null
+                queueCandidate(entry) ?: return@mapNotNull null
+            }
+            if (!PlaybackQueueModel.catalogText(document.name) || !admitted(owner, movies) ||
+                capturedPlaylist(owner, handle) == null) return@mapNotNull null
+            SavedMovieList(handle, document.name, movies)
+        }
+    }
+
+    /** UI freshness check only. Opening a card also re-certifies [detail] on IO. */
+    fun movieListCurrent(owner: ContinueWatchingOwner, handle: SavedPlaylistHandle, revision: Long): Boolean =
+        capturedPlaylist(owner, handle) != null && changes.value == revision
+
     /** Returns no content unless the supplied complete queue owner and original target are current. */
     fun detail(owner: ContinueWatchingOwner, handle: SavedPlaylistHandle): SavedPlaylistDetail? {
         val observation = handle.opaque as? PlaylistObservation ?: return null
-        return certifiedRead(owner) { source ->
+        val detail = certifiedRead(owner) { source ->
             if (!playlistObservationCurrent(source, observation)) return@certifiedRead null
             val record = observation.record
             val receipts = synchronized(monitor) { receiptByField.toMap() }
@@ -557,6 +617,9 @@ internal class SavedPlaylistStore(
                 )
             }
         }
+        val document = (observation.record.projection as? NativePlaylist.Projection.Supported)?.document
+        if (detail == null || (document != null && !admittedDocument(owner, document))) return null
+        return detail.takeIf { capturedPlaylist(owner, handle) != null }
     }
 
     /** Explicit local-draft access. Stable account/profile match is required; no draft is rebound. */
@@ -564,8 +627,9 @@ internal class SavedPlaylistStore(
         if (ownerNow() != owner) return null
         val partition = partition(owner) ?: return null
         val result = synchronized(monitor) {
-            val rows = drafts.values.asSequence().filter { it.key.partition == partition }.map { draft ->
+            val rows = drafts.values.asSequence().filter { it.key.partition == partition }.mapNotNull { draft ->
                 val document = draftDocument(draft)
+                if (document != null && !PlaybackQueueModel.catalogText(document.name)) return@mapNotNull null
                 val observation = draftObservation(draft)
                 SavedPlaylistDraftSummary(
                     SavedPlaylistDraftHandle(draft.editID, observation),
@@ -604,9 +668,10 @@ internal class SavedPlaylistStore(
                 document?.entries?.map(::entryView).orEmpty(), deleting = draft.value === JSONObject.NULL,
                 stale = draft.authorityEpoch != authorityEpoch || !draft.ownsWriteAuthority ||
                     draft.authority == null,
-            )
-        }
-        return result?.takeIf { ownerNow() == owner }
+            ) to document
+        } ?: return null
+        if (result.second?.let { admittedDocument(owner, it) } == false) return null
+        return result.first.takeIf { ownerNow() == owner && synchronized(monitor) { observedDraftLocked(observation) != null } }
     }
 
     /** Stable same-account/profile users may explicitly discard stale read-only drafts. */
@@ -679,7 +744,8 @@ internal class SavedPlaylistStore(
     private fun queueItemsIfCurrent(observed: QueueObservation): List<MetaItem>? {
         val current = queue.state.value
         return observed.items.takeIf {
-            current.ready && !current.order.active && current.owner == observed.owner && current.revision == observed.revision
+            current.ready && !current.order.active && current.owner == observed.owner && current.revision == observed.revision &&
+                admitted(observed.owner, it) && queue.state.value === current
         }
     }
 
@@ -687,7 +753,18 @@ internal class SavedPlaylistStore(
         val observation = capturedPlaylist(owner, handle) ?: return null
         val boundedName = capturedName(name) ?: return null
         if (observation.record.projection !is NativePlaylist.Projection.Supported) return null
-        return WriteIntent(WriteRequest.Rename(owner, canonicalUUID(), observation, boundedName))
+        return WriteIntent(WriteRequest.Edit(owner, canonicalUUID(), observation, name = boundedName))
+    }
+
+    /** Only an ordered subset of the exact rendered register. Never accept a title or video from UI state. */
+    fun captureEntryOrder(owner: ContinueWatchingOwner, handle: SavedPlaylistHandle, ids: List<String>): WriteIntent? {
+        val observation = capturedPlaylist(owner, handle) ?: return null
+        val document = (observation.record.projection as? NativePlaylist.Projection.Supported)?.document ?: return null
+        if (ids.size > document.entries.size || ids.toSet().size != ids.size) return null
+        val byID = document.entries.associateBy { it.entryID }
+        val entries = ids.map { byID[it] ?: return null }
+        if (entries == document.entries) return null
+        return WriteIntent(WriteRequest.Edit(owner, canonicalUUID(), observation, entries = entries))
     }
 
     fun captureDelete(owner: ContinueWatchingOwner, handle: SavedPlaylistHandle): WriteIntent? {
@@ -736,6 +813,7 @@ internal class SavedPlaylistStore(
             is WriteRequest.Replace -> {
                 val source = certifyObservedPlaylist(request.owner, request.playlist) ?: return null
                 val current = supported(request.playlist) ?: return null
+                if (!admittedDocument(request.owner, current.document)) return null
                 val queueItems = queueItemsIfCurrent(request.queue) ?: return null
                 val document = documentFromQueue(
                     current.document.id, request.name ?: current.document.name, queueItems,
@@ -743,15 +821,20 @@ internal class SavedPlaylistStore(
                 stage(source, request.playlist.record.field, current.register,
                     NativePlaylist.encodedValue(document), editID = request.editID)
             }
-            is WriteRequest.Rename -> {
+            is WriteRequest.Edit -> {
                 val source = certifyObservedPlaylist(request.owner, request.playlist) ?: return null
                 val current = supported(request.playlist) ?: return null
-                val value = encodedOrNull(current.document.copy(name = request.name)) ?: return null
+                if (!admittedDocument(request.owner, current.document)) return null
+                val value = encodedOrNull(current.document.copy(
+                    name = request.name ?: current.document.name,
+                    entries = request.entries ?: current.document.entries,
+                )) ?: return null
                 stage(source, request.playlist.record.field, current.register, value, editID = request.editID)
             }
             is WriteRequest.Delete -> {
                 val source = certifyObservedPlaylist(request.owner, request.playlist) ?: return null
                 val current = supported(request.playlist) ?: return null
+                if (!admittedDocument(request.owner, current.document)) return null
                 stage(source, request.playlist.record.field, current.register, JSONObject.NULL,
                     editID = request.editID)
             }
@@ -763,6 +846,7 @@ internal class SavedPlaylistStore(
                     }
                 } ?: return null
                 val original = draftDocument(retained) ?: return null
+                if (!admittedDocument(request.owner, original)) return null
                 val id = canonicalUUID()
                 val copied = original.copy(
                     id = id,
@@ -859,7 +943,14 @@ internal class SavedPlaylistStore(
         return ImportIntent(ImportRequest(owner, observation))
     }
 
-    /** One queue append, one local persistence intent, no playback or route side effect. */
+    fun capturePlayNext(owner: ContinueWatchingOwner, handle: SavedPlaylistHandle, entryID: String): ImportIntent? {
+        val observation = capturedPlaylist(owner, handle) ?: return null
+        val document = (observation.record.projection as? NativePlaylist.Projection.Supported)?.document ?: return null
+        if (document.entries.none { it.entryID == entryID }) return null
+        return ImportIntent(ImportRequest(owner, observation, entryID))
+    }
+
+    /** One queue mutation, one local persistence intent, no playback or route side effect. */
     suspend fun importIntoQueue(intent: ImportIntent): SavedPlaylistImportResult {
         val request = intent.opaque as? ImportRequest ?: return SavedPlaylistImportResult.SUPERSEDED
         return withContext(io) {
@@ -869,11 +960,10 @@ internal class SavedPlaylistStore(
                     ?: return@withLock SavedPlaylistImportResult.SUPERSEDED
                 val currentDocument = supported(request.playlist)?.document
                     ?: return@withLock SavedPlaylistImportResult.SUPERSEDED
-                val candidates = ArrayList<MetaItem>(currentDocument.entries.size)
-                for (entry in currentDocument.entries) {
-                    candidates += queueCandidate(entry)
-                        ?: return@withLock SavedPlaylistImportResult.SUPERSEDED
-                }
+                if (!PlaybackQueueModel.catalogText(currentDocument.name)) return@withLock SavedPlaylistImportResult.SUPERSEDED
+                val candidates = currentDocument.entries.filter {
+                    request.nextEntryID == null || request.nextEntryID == it.entryID
+                }.map { queueCandidate(it) ?: return@withLock SavedPlaylistImportResult.SUPERSEDED }
                 if (candidates.isEmpty()) return@withLock SavedPlaylistImportResult.REJECTED
                 val expectedRegister = clone(request.playlist.record.register)
                     ?: return@withLock SavedPlaylistImportResult.SUPERSEDED
@@ -924,11 +1014,13 @@ internal class SavedPlaylistStore(
                         (publication as? Publication.Ready)?.source === admittedSource &&
                         importCompletionCurrentLocked(token)
                 }
-                if (!consumerCurrent || ownerNow() != token.owner) {
+                val episodeRevision = com.vortx.android.ui.episodes.episodeBookChanges.value
+                if (!consumerCurrent || !admitted(token.owner, token.candidates)) {
                     return@withLock SavedPlaylistImportResult.SUPERSEDED
                 }
-                if (queue.appendCandidatesIfCurrent(token.owner, token.candidates) {
-                        authorityCut.get() == token.authorityCut
+                currentCoroutineContext().ensureActive()
+                if (queue.appendCandidatesIfCurrent(token.owner, token.candidates, playNext = request.nextEntryID != null) {
+                        authorityCut.get() == token.authorityCut && com.vortx.android.ui.episodes.episodeBookChanges.value == episodeRevision
                     }
                 ) {
                     SavedPlaylistImportResult.LOCAL_QUEUE_WRITE_ADMITTED
@@ -1351,10 +1443,26 @@ internal class SavedPlaylistStore(
                 entryID = canonicalUUID(), contentID = item.id, type = item.type.id, title = item.name,
                 videoIDHint = item.preferredEpisode?.videoIdentity,
                 episodeLabel = item.preferredEpisode?.let { "S${it.season}E${it.episode}" },
-            )
+            ).also { entry ->
+                require(item.preferredEpisode == null || entry.videoIDHint != null)
+                require(queueCandidate(entry) == item)
+            }
         }).also(NativePlaylist::encodedValue)
     } catch (_: Exception) {
         null
+    }
+
+    /** Never acquire a policy or owner lock while holding the playlist or queue monitor. */
+    private fun admitted(owner: ContinueWatchingOwner, items: List<MetaItem>): Boolean = try {
+        ownerNow() == owner && admitTitles(owner, items) && ownerNow() == owner
+    } catch (error: Exception) {
+        rethrowFatal(error)
+        false
+    }
+
+    private fun admittedDocument(owner: ContinueWatchingOwner, document: NativePlaylist.Document): Boolean {
+        if (!PlaybackQueueModel.catalogText(document.name)) return false
+        return admitted(owner, document.entries.map { queueCandidate(it) ?: return false })
     }
 
     private fun queueCandidate(entry: NativePlaylist.Entry): MetaItem? {
@@ -1363,24 +1471,44 @@ internal class SavedPlaylistStore(
             MediaType.SERIES.id -> MediaType.SERIES
             else -> return null
         }
-        if (type == MediaType.MOVIE) {
-            if (entry.episodeLabel != null || (entry.videoIDHint != null && entry.videoIDHint != entry.contentID)) return null
-            return MetaItem(entry.contentID, type, entry.title)
-        }
-        val hinted = entry.videoIDHint?.let {
-            continueWatchingEpisodeFromVideoIdentity(MediaType.SERIES, it) ?: return null
-        }
+        val video = entry.videoIDHint
+        val label = entry.episodeLabel
+        if (label != null && !PlaybackQueueModel.catalogText(label)) return null
         val preferred = when {
-            entry.episodeLabel == null && entry.videoIDHint == null -> null
-            entry.episodeLabel == null -> hinted
-            else -> episodePattern.matchEntire(entry.episodeLabel)?.let { match ->
-                val season = match.groupValues[1].toIntOrNull()?.takeIf { it >= 0 } ?: return null
-                val episode = match.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
-                if (hinted != null && (hinted.season != season || hinted.episode != episode)) return null
-                PreferredEpisode(season, episode, entry.videoIDHint)
-            } ?: return null
+            type == MediaType.MOVIE -> {
+                if (label != null || (video != null && video != entry.contentID)) return null
+                null
+            }
+            video == null && label == null -> null
+            else -> {
+                val id = entry.contentID
+                if (video == id) return null
+                val absolute = video != null && id.startsWith("kitsu:") && video.startsWith("$id:") &&
+                    ':' !in video.removePrefix("$id:")
+                val hint = when {
+                    absolute -> PreferredEpisode(1, video.substringAfterLast(':').toIntOrNull()?.takeIf { it > 0 }
+                        ?: return null, video)
+                    video != null -> continueWatchingEpisodeFromVideoIdentity(type, video)
+                    else -> null
+                }
+                if (video != null && !absolute) {
+                    if (hint != null && video.substringBeforeLast(':').substringBeforeLast(':') != id) return null
+                    if (hint == null && (video.startsWith("$id:") || structuredVideo.containsMatchIn(video))) return null
+                }
+                // Opaque provider keys are usable only with explicit coordinates. Never drop a mismatched key.
+                if (label == null) hint ?: return null
+                else {
+                    val match = episodePattern.matchEntire(label.substringBefore(" · ")) ?: return null
+                    val season = match.groupValues[1].toIntOrNull() ?: return null
+                    val episode = match.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
+                    if (hint != null && (hint.season != season || hint.episode != episode)) return null
+                    PreferredEpisode(season, episode, video)
+                }
+            }
         }
-        return MetaItem(entry.contentID, type, entry.title, preferredEpisode = preferred)
+        return runCatching {
+            PlaybackQueueModel.catalogOnly(MetaItem(entry.contentID, type, entry.title, preferredEpisode = preferred))
+        }.getOrNull()
     }
 
     private fun entryView(entry: NativePlaylist.Entry) = SavedPlaylistEntryView(
@@ -1485,7 +1613,7 @@ internal class SavedPlaylistStore(
     private fun canonicalUUID(): String = newUUID().toString().lowercase()
     /** Same bounded scalar contract as NativePlaylist names, without JSON or an encoder allocation. */
     private fun capturedName(value: String): String? {
-        if (value.isEmpty() || value != value.trim() || value.length > MAX_CAPTURED_NAME_BYTES) return null
+        if (!PlaybackQueueModel.catalogText(value) || value != value.trim() || value.length > MAX_CAPTURED_NAME_BYTES) return null
         var bytes = 0
         var index = 0
         while (index < value.length) {
@@ -1512,6 +1640,8 @@ internal class SavedPlaylistStore(
         return value
     }
     private fun encodedOrNull(document: NativePlaylist.Document): JSONObject? = try {
+        // Older coordinate-only rows can be opened after an exact catalogue match, never reissued as new identities.
+        require(document.entries.none { it.episodeLabel != null && it.videoIDHint == null })
         NativePlaylist.encodedValue(document)
     } catch (_: Exception) {
         null
@@ -1569,5 +1699,6 @@ internal class SavedPlaylistStore(
         const val DRAFT_OVERHEAD_BYTES = 512
         const val MAX_CAPTURED_NAME_BYTES = 160
         val episodePattern = Regex("S([0-9]+)E([0-9]+)")
+        val structuredVideo = Regex("^(?:tt[0-9]+(?:$|:)|(?:imdb|tmdb|tvdb|kitsu|anidb|anilist|mal):)|:[+-]?[0-9]+:[+-]?[0-9]+$", RegexOption.IGNORE_CASE)
     }
 }

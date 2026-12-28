@@ -46,8 +46,18 @@ enum AutoSkipCountdownWiringContractTests {
         let tv = source("app/SourcesTV/TVPlayerView.swift")
 
         for path in ["app/SourcesiOS/iOSSettingsView.swift", "app/SourcesTV/SettingsView.swift"] {
-            check(source(path).contains("AutoSkipKindToggles(core: core)"), "\(path) offers both profile choices")
+            let settings = source(path)
+            check(settings.contains("AutoSkipKindToggles(core: core)"), "\(path) offers both profile choices")
+            check(settings.contains("if let timing = IntroPromptControl(core: core)") &&
+                  settings.contains("timing.id(profiles.activeID)"),
+                  "\(path) offers this profile’s timing even with automatic skips off")
         }
+        let control = source("app/Sources/Player/AutoSkipKindToggles.swift")
+        let timing = section(control, from: "struct IntroPromptControl:", to: "\n}")
+        check(timing.contains("PlayerAutomaticCaptionChoice.preferenceProfile(target, core: core) == profile") &&
+              timing.contains("IntroPromptTiming.key(profile)") && timing.contains("IntroPromptTiming.example") &&
+              timing.contains("Reset intro timing") && timing.contains(".focusSection()"),
+              "timing uses a guarded profile binding, live example, reset and remote focus")
         let memory = source("app/SourcesShared/DevicePlaybackMemory.swift")
         check(memory.contains("vortx.autoSkipIntro.") && memory.contains("vortx.autoSkipRecap."),
               "account and profile changes purge both local choices")
@@ -211,10 +221,14 @@ enum AutoSkipCountdownWiringContractTests {
               invalidatesBeforeReturning(tvRelativeSeek) && invalidatesBeforeReturning(tvIssueSeek),
               "tvOS system transport seeks invalidate countdowns")
 
+        check(tv.contains("if !skipActionDelayed {") &&
+              tv.contains("if identity == \"skip.primary\", !skipActionDelayed, let segment = skipPillSegment") &&
+              tv.contains("if skipActionDelayed || skipPillFocusedCancel"),
+              "Apple TV exposes only Cancel to the remote and VoiceOver while the manual action waits")
         let tvRemote = section(tv, from: "private func handlePress(_ type:", to: "// MARK: -")
         check(tvRemote.contains("if let seg = skipPillSegment { cancelAutomaticSkip(seg) }"),
               "tvOS Back cancels and suppresses the active countdown")
-        check(tvRemote.contains("if skipPillFocusedCancel { cancelAutomaticSkip(seg) } else { skipTo(seg) }"),
+        check(tvRemote.contains("if skipActionDelayed || skipPillFocusedCancel { cancelAutomaticSkip(seg) } else { skipTo(seg) }"),
               "tvOS center activates the focused Skip or X action")
 
         let tvAccessibility = section(tv, from: "private var remoteAccessibilityItems:", to: "private func timeString")

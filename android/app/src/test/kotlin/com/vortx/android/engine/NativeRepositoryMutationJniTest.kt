@@ -140,6 +140,36 @@ class NativeRepositoryMutationJniTest {
             verifyCandidate = change.verifyCandidate, beforeCommit = change.beforeCommit)
     }
 
+    @Test fun offlineTraktPreviewRechecksOwnerAndDoesNotReplayHistory() {
+        val store = Store()
+        val transport = Transport()
+        val fixture = listOf(".", "..", "../..").map { java.io.File(it, "tests/fixtures/portable-history/trakt-v1.json") }
+            .first { it.isFile }.readBytes()
+        open(store, transport).use { session ->
+            val transfer = NativeCatalogRepository { session }.watchHistoryTransfer(::saveToTestStore)
+            val before = store.commits
+            fun review() = transfer.prepareImport(fixture.inputStream(), trakt = true)
+            val batch = review()
+            assertEquals(3, batch.count)
+            assertEquals(2, batch.duplicates)
+            assertEquals(6, batch.unavailable)
+            assertEquals(0, batch.unchanged)
+            assertEquals(before, store.commits)
+            assertTrue(runCatching { transfer.commit(batch) { false } }.isFailure)
+            assertEquals(before, store.commits)
+            transfer.commit(batch) { true }
+            assertEquals(before + 1, store.commits)
+            assertEquals(0, review().count)
+            assertEquals(3, review().unchanged)
+            val output = transfer.prepareExport(WatchHistoryFile.Format.JSON)
+            assertEquals(3, WatchHistoryFile.read(output.bytes.inputStream()).entries.single { it.type == "movie" }.timesWatched)
+            assertEquals(0, transport.calls)
+            session.dispatch(listOf(JSONObject("""{"type":"add_profile","id":"guest","name":"Guest"}"""),
+                JSONObject("""{"type":"switch_profile","id":"guest"}""")))
+            assertTrue(runCatching { transfer.commit(batch) { true } }.isFailure)
+        }
+    }
+
     @Test fun portableHistoryUsesOneVerifiedCheckpointAndRejectsStalePreviews() {
         val store = Store()
         val transport = Transport()

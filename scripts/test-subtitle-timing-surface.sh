@@ -94,6 +94,7 @@ PY
 compile -O -whole-module-optimization "$out/engine-double.swift" \
   app/SourcesShared/SubtitleReferenceNativeQuery.swift \
   app/SourcesShared/SubtitleTimingContract.swift \
+  app/SourcesShared/SubtitleReleaseFingerprint.swift \
   app/SourcesShared/SubtitleTimingMath.swift \
   app/SourcesShared/SubtitleTimingState.swift \
   app/SourcesShared/SubtitleTimingSeam.swift \
@@ -140,6 +141,7 @@ compile app/SourcesShared/AddonPairingProtocol.swift \
   app/SourcesShared/AddonURLGuard.swift \
   app/SourcesShared/SubtitleAddons.swift \
   app/Tests/AddonSubtitleFileClientFixtures.swift \
+  app/Sources/Player/PlainCaptionText.swift \
   "$out/SubtitleParser.swift" \
   app/SourcesShared/AddonSubtitleFileClient.swift \
   app/SourcesShared/PooledSubtitleSelectionPolicy.swift \

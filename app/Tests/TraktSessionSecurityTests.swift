@@ -3874,7 +3874,7 @@ private func testExternalServicesDisconnectDurabilitySourceContract() -> Bool {
           let simklBoundary = source.range(of: "// MARK: - SIMKL") else { return false }
 
     func disconnectBody(in section: String) -> String? {
-        guard let start = section.range(of: "private func disconnect() {"),
+        guard let start = section.range(of: "private func disconnect(_ shown: Disconnect) {"),
               let end = section.range(
                   of: "\n    }\n}",
                   range: start.upperBound..<section.endIndex
@@ -3887,7 +3887,8 @@ private func testExternalServicesDisconnectDurabilitySourceContract() -> Bool {
         call: String,
         resetCalls: [String]
     ) -> Bool {
-        guard let guardRange = body.range(of: "guard await \(call) else {"),
+        guard body.contains("guard shown.matches(viewer: TrackerViewer.capture()"),
+              let guardRange = body.range(of: "guard await \(call) else {"),
               let errorRange = body.range(
                   of: "errorMessage = \"Couldn't disconnect. Please try again.\"",
                   range: guardRange.upperBound..<body.endIndex
@@ -3909,7 +3910,7 @@ private func testExternalServicesDisconnectDurabilitySourceContract() -> Bool {
           let simklDisconnect = disconnectBody(in: simklSection) else { return false }
     let traktGuard = hasDurableGuard(
         traktDisconnect,
-        call: "TraktAuth.shared.revokeAndSignOut()",
+        call: "TraktAuth.shared.revokeAndSignOut(expected: shown.session)",
         resetCalls: [
             "TraktSyncEngine.shared.reset()",
             "TraktPlaybackShadow.shared.reset()",
@@ -3925,7 +3926,7 @@ private func testExternalServicesDisconnectDurabilitySourceContract() -> Bool {
     )
     let simklGuard = hasDurableGuard(
         simklDisconnect,
-        call: "SIMKLAuth.shared.signOut()",
+        call: "SIMKLAuth.shared.signOut(expected: shown.session)",
         resetCalls: [
             "SIMKLWatchedShadow.shared.reset()",
             "SIMKLRatingsStore.shared.reset()",

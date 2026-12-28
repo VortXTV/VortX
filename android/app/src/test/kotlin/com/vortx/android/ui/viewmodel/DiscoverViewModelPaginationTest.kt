@@ -6,6 +6,8 @@ import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.model.AdvancedDiscoverFilters
 import com.vortx.android.model.DiscoverFilters
 import com.vortx.android.model.DiscoverResult
+import com.vortx.android.model.DiscoverQuery
+import com.vortx.android.model.DiscoverRefinement
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
@@ -301,10 +303,58 @@ class DiscoverViewModelPaginationTest {
         } finally { Dispatchers.resetMain() }
     }
 
+    @Test fun `editing and applying local criteria cannot fetch pages or carry terms across owners`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val repo = RecordingDiscoverRepository(result(3, true))
+            val model = DiscoverViewModel(repo)
+            advanceUntilIdle()
+            val original = success(model)
+            val draft = DiscoverQuery(refinement = DiscoverRefinement(all = "missing"))
+            assertEquals(3, model.filteredItems(original).size)
+            val first = original.items.first()
+            assertTrue(model.acceptsDiscoverItem(original, first, DiscoverQuery()))
+            assertFalse(model.acceptsDiscoverItem(original, first.copy(), DiscoverQuery()))
+            assertTrue(model.applyDiscoverQuery(original, draft))
+            assertFalse(model.acceptsDiscoverItem(original, first, DiscoverQuery()))
+            advanceUntilIdle()
+            assertTrue(model.filteredItems(original).isEmpty())
+            assertEquals(0, repo.nextPageCalls)
+            repo.owner = repo.owner.copy(revision = 2)
+            assertFalse(model.acceptsDiscoverItem(original, first, draft))
+            assertFalse(model.applyDiscoverQuery(original, draft.copy(refinement = DiscoverRefinement(all = "changed"))))
+            assertTrue(model.filteredItems(original).isEmpty())
+            repo.emitContextChange()
+            advanceUntilIdle()
+            assertEquals(3, model.filteredItems(success(model)).size)
+            assertFalse(model.applyDiscoverQuery(original, draft))
+            assertEquals(0, repo.nextPageCalls)
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun `saved duration filters require actual duration and stop legacy automatic page fill`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            val repo = RecordingDiscoverRepository(result(2, true))
+            val vm = DiscoverViewModel(repo)
+            advanceUntilIdle()
+            val sparse = success(vm)
+            val saved = DiscoverQuery(AdvancedDiscoverFilters(maxMinutes = 29))
+            assertTrue(vm.applyDiscoverQuery(sparse, saved, restored = true))
+            advanceUntilIdle()
+            assertEquals(0, repo.nextPageCalls)
+            assertTrue(vm.filteredItems(sparse).isEmpty())
+            vm.clearAdvancedFilters()
+            assertEquals(2, vm.filteredItems(sparse).size)
+        } finally { Dispatchers.resetMain() }
+    }
+
     private class RecordingDiscoverRepository(
         var discoverResult: DiscoverResult,
     ) : CatalogRepository by PreviewCatalogRepository(latencyMs = 0L) {
         private val ctx = MutableSharedFlow<Unit>(replay = 1).apply { tryEmit(Unit) }
+        var owner = com.vortx.android.data.ContinueWatchingOwner("viewer", "slot", "principal", true, 1)
+        override fun continueWatchingOwner() = owner
         val nextResults = ArrayDeque<DiscoverResult>()
         var nextPageCalls = 0
         var pendingNextPage: CompletableDeferred<Result<DiscoverResult>>? = null

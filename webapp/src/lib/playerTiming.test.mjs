@@ -42,7 +42,7 @@ class FakeVideo extends EventTarget {
 }
 
 /** Real controls over a stand-in player: actions run through the timing machine as player.ts runs them. */
-function mount(cues, { key = "addon:one", onSubtitleFile } = {}) {
+function mount(cues, { key = "addon:one", onSubtitleFile, canSeek } = {}) {
   const host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
   const video = new FakeVideo();
@@ -55,7 +55,7 @@ function mount(cues, { key = "addon:one", onSubtitleFile } = {}) {
     title: "Timing",
     skipStep: 10,
     onSelectSubtitle() {},
-    onSubtitleFile,
+    onSubtitleFile, canSeek,
     timing: () => ({ state: machine, status: statusText(machine), active }),
     onTimingAction(action) {
       actions.push(action);
@@ -117,7 +117,8 @@ test("the Timing group shows the status line and the machine's rows; a step chan
   ui.openMenu();
   const headers = ui.menu.querySelectorAll(".pl-menu-h").map((header) => header.textContent);
   assert.deepEqual(headers, ["Subtitles", TIMING_COPY.H_TIMING, "Size", "Background", "Subtitle style",
-    "Caption position", "Bold text", "Outline", "Text opacity", "Background opacity", "Style 1", "Style 2",
+    "Preview and position", "Text colour", "Caption position", "Background colour", "Bold text", "Outline",
+    "Text opacity", "Background opacity", "Style 1", "Style 2",
     "Reset style"], "Timing sits after the subtitle list and before the appearance controls");
   assert.equal(ui.menu.querySelector("#pl-timing-status").textContent, TIMING_COPY.ST_ORIGINAL_PLAYER);
   assert.deepEqual(ui.rows(), ["R_STEP_EARLIER_COARSE", "R_STEP_LATER_COARSE", "R_STEP_EARLIER_FINE", "R_STEP_LATER_FINE", "R_LINE", "R_TAP", "R_RATIO"]);
@@ -250,6 +251,39 @@ test("two matched lines far enough apart apply the frame rate fix they measure, 
   assert.equal(ui.status(), TIMING_COPY.ST_HAND_ORIGINAL, "Off keeps the hand value on the file's own times");
   assert.equal(dom.document.activeElement, ui.row("R_RATIO"), "back on the Timing group");
   ui.dispose();
+});
+
+test("Back must not rebuild subtitle tools after a source loses control", () => {
+  for (const id of ["R_LINE", "R_RATIO", "R_TAP"]) {
+    let current = true;
+    const ui = mount(LINES, { canSeek: () => current });
+    try {
+      ui.openMenu();
+      ui.row(id).click();
+      current = false;
+      assert.equal(ui.controller.dismissSurface(), true);
+      assert.equal(ui.menu.hidden, true, id);
+      assert.equal(ui.bar.hidden, true, id);
+      assert.equal(ui.controller.dismissSurface(), false);
+      assert.deepEqual(ui.actions, []);
+    } finally { ui.dispose(); }
+  }
+});
+
+test("Escape while typing in retired subtitle search cannot restore a previous menu", () => {
+  let current = true;
+  const ui = mount(LINES, { canSeek: () => current });
+  try {
+    ui.video.currentTime = 62;
+    ui.video.pause();
+    ui.openMenu();
+    ui.row("R_LINE").click();
+    ui.type("First");
+    current = false;
+    ui.search().dispatchEvent(keydown("Escape"));
+    assert.equal(ui.menu.hidden, true);
+    assert.deepEqual(ui.actions, []);
+  } finally { ui.dispose(); }
 });
 
 test("the ear bar: two buttons by pointer, Mark and a question by keyboard, refusals keep it open", () => {
@@ -709,4 +743,84 @@ test("without a file handler there is no Add subtitle file row and a drop is lef
   ui.host.querySelector("#pl-stage").dispatchEvent(drop);
   assert.equal(drop.defaultPrevented, false);
   ui.dispose();
+});
+
+const driftCues = [
+  { startMs: 100_000, endMs: 101_000, text: "Early" },
+  { startMs: 1_000_000, endMs: 1_001_000, text: "Late" },
+];
+function matchAt(ui, seconds, index) {
+  ui.video.currentTime = seconds;
+  ui.video.play();
+  ui.video.pause();
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  ui.line(index).click();
+}
+
+test("the timing menu explains the two-line measurement and reports original drift for this video only", () => {
+  const ui = mount(driftCues);
+  try {
+    ui.openMenu();
+    assert.match(ui.menu.textContent, /two lines.*5 min/i);
+    matchAt(ui, 104.417, 0);
+    ui.openMenu();
+    assert.match(ui.menu.textContent, /another line.*5 min/i);
+    matchAt(ui, 1041.917, 1);
+    ui.openMenu();
+    assert.match(ui.menu.textContent, /37\.5 s early.*15:00/);
+    assert.match(ui.menu.textContent, /this video only/i);
+    ui.row("R_BACK_AUTO").click();
+    assert.doesNotMatch(ui.menu.textContent, /37\.5 s early/);
+  } finally { ui.dispose(); }
+});
+
+test("equal subtitle keys cannot carry drift anchors or pending picks across changed tracks, cuts or timelines", () => {
+  for (const change of ["cues", "track", "source", "duration", "off", "reset", "viewer"]) {
+    const ui = mount(driftCues);
+    try {
+      const track = ui.video.textTracks[0];
+      ui.video.src = "file-a";
+      ui.setActive({ key: "addon:one", cues: driftCues, track });
+      matchAt(ui, 104.417, 0);
+      if (change === "cues") ui.setActive({ key: "addon:one", cues: [...driftCues], track });
+      if (change === "track") {
+        ui.video.textTracks[0] = { ...track };
+        ui.setActive({ key: "addon:one", cues: driftCues, track: ui.video.textTracks[0] });
+      }
+      if (change === "source") ui.video.src = "file-b";
+      if (change === "duration") ui.video.duration++;
+      if (change === "off") {
+        ui.setActive(null);
+        ui.controller.refreshSubtitles();
+        ui.setActive({ key: "addon:one", cues: driftCues, track });
+      }
+      if (change === "reset") { ui.openMenu(); ui.row("R_BACK_AUTO").click(); }
+      if (change === "viewer") window.dispatchEvent(new Event("vortx:profile-changed"));
+      matchAt(ui, 1041.917, 1);
+      assert.equal(ui.actions.some(a => a.type === "chooseRatio"), false, change);
+    } finally { ui.dispose(); }
+  }
+  const ui = mount(driftCues);
+  try {
+    ui.video.currentTime = 104.417;
+    ui.video.pause();
+    ui.openMenu();
+    ui.row("R_LINE").click();
+    const first = ui.line(0);
+    ui.setActive({ key: "addon:one", cues: [...driftCues] });
+    first.click();
+    assert.deepEqual(ui.actions, []);
+  } finally { ui.dispose(); }
+});
+
+test("an imprecise rate near a known ratio changes the chosen line only", () => {
+  const ui = mount(driftCues);
+  try {
+    matchAt(ui, 104.417, 0);
+    matchAt(ui, 1041.507, 1);
+    assert.deepEqual(ui.actions.map(a => a.type), ["toolDelta", "toolDelta"]);
+    ui.openMenu();
+    assert.match(ui.menu.textContent, /no reliable frame rate/i);
+  } finally { ui.dispose(); }
 });

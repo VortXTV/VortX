@@ -37,6 +37,11 @@ enum TVGridMetrics {
 /// first (above-the-fold) rails blank on device; a `.task`-driven load re-runs on the next appear and
 /// hits the cache instantly.
 struct PosterArt: View {
+    @Environment(\.browseRendering) private var rendering
+    private struct Request: Equatable {
+        let poster: String?
+        let pixels: Int
+    }
     let poster: String?
     var width: CGFloat = kPosterWidth
     /// Poster corner radius, defaulting to the system card radius. `PosterCard` passes the user's
@@ -52,7 +57,7 @@ struct PosterArt: View {
     /// iOS `CachedPosterImage`. The `.task` still runs to load a cold poster; on a warm one it returns at once.
     private var synchronousCache: UIImage? {
         guard let raw = poster, let u = URL(string: raw) else { return nil }
-        return PosterImageLoader.cached(u)
+        return PosterImageLoader.cached(u, maxPixel: CGFloat(rendering.posterPixels))
     }
 
     var body: some View {
@@ -69,7 +74,7 @@ struct PosterArt: View {
         }
         .frame(width: width, height: width * 1.5)
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .task(id: poster) { await load() }
+        .task(id: Request(poster: poster, pixels: rendering.posterPixels)) { await load() }
     }
 
     private func load() async {
@@ -81,7 +86,9 @@ struct PosterArt: View {
         guard let raw = poster, !raw.isEmpty else { failed = true; return }   // no poster → film placeholder
         // Shared loader: dedicated large URLCache, bounded concurrency, OFF-MAIN ImageIO decode. Same fix as
         // iOS/Mac (posters were re-fetching through a tiny shared cache and decoding on the main thread).
-        if let img = await PosterImageLoader.load(raw) {
+        if let cached = synchronousCache { image = cached; return }
+        guard await rendering.readyForArtwork() else { return }
+        if let img = await PosterImageLoader.load(raw, maxPixel: CGFloat(rendering.posterPixels)), !Task.isCancelled {
             image = img
             return
         }
@@ -91,7 +98,7 @@ struct PosterArt: View {
         // permanently blank. Still bounded (a single retry) so a genuinely dead URL settles fast.
         try? await Task.sleep(nanoseconds: 400_000_000)
         if Task.isCancelled { return }
-        if let img = await PosterImageLoader.load(raw) {
+        if let img = await PosterImageLoader.load(raw, maxPixel: CGFloat(rendering.posterPixels)), !Task.isCancelled {
             image = img
         } else if !Task.isCancelled {
             failed = true   // a real failure shows the film placeholder; a scroll-away cancel retries next appear
@@ -102,13 +109,14 @@ struct PosterArt: View {
 /// Privacy-preserving poster for account-private remote rows. It may reuse an image already decoded by
 /// a local surface, but never starts a request or writes the shared artwork caches from a private row.
 struct WarmPosterArt: View {
+    @Environment(\.browseRendering) private var rendering
     let poster: String?
     var width: CGFloat = kPosterWidth
     var radius: CGFloat = Theme.Radius.card
 
     private var image: UIImage? {
         guard let poster, let url = URL(string: poster) else { return nil }
-        return PosterImageLoader.cached(url)
+        return PosterImageLoader.cached(url, maxPixel: CGFloat(rendering.posterPixels))
     }
 
     var body: some View {
@@ -130,7 +138,7 @@ struct WarmPosterArt: View {
 
 /// Which long-press (context) menu a `PosterCard` shows. `.continueWatching` offers a dismiss; `.catalog`
 /// offers add-to-library plus mark watched / unwatched; `.library` swaps add for remove-from-library;
-/// `.none` attaches no menu at all.
+/// `.none` omits engine mutations. An eligible title can still play its trailer.
 enum PosterMenu { case none, continueWatching, catalog, library }
 
 // MARK: - Focused hero (the browse pages' living backdrop)
@@ -171,13 +179,15 @@ private func metahubLogo(for id: String) -> String? {
 }
 
 extension CoreMeta {
-    var focusedHero: FocusedHero {
+    var focusedHero: FocusedHero { stationHero(title: name) }
+
+    func stationHero(title: String) -> FocusedHero {
         var parts: [String] = []
         if let releaseInfo, !releaseInfo.isEmpty { parts.append(releaseInfo) }
         if let imdbRating, !imdbRating.isEmpty { parts.append("★ \(imdbRating)") }
         parts.append(type.capitalized)
         let genreLine = (genres?.isEmpty == false) ? genres!.prefix(3).joined(separator: " · ") : nil
-        return FocusedHero(id: id, type: type, title: name,
+        return FocusedHero(id: id, type: type, title: title,
                            backdrop: background ?? metahubBackground(for: id) ?? poster,
                            metaLine: parts.joined(separator: "  ·  "), overview: description,
                            genreLine: genreLine, logo: logo ?? metahubLogo(for: id),
@@ -205,6 +215,7 @@ extension CoreCWItem {
     private let profile: UserProfile
     private let inheritedVisibility: Visibility?
     private let target: CoreBridge.NativeAcceptedNavigationTarget
+    private let stationRevision = LiveStationPrivacy.shared.revision
 
     private struct Visibility: Equatable {
         let id: UUID?
@@ -239,7 +250,7 @@ extension CoreCWItem {
 
     var isCurrent: Bool {
         let profiles = ProfileStore.shared
-        return !profiles.needsPicker && profiles.activeID == profile.id && matches(profiles.profiles)
+        return stationRevision == LiveStationPrivacy.shared.revision && !profiles.needsPicker && profiles.activeID == profile.id && matches(profiles.profiles)
             && CoreBridge.shared.nativeAcceptedNavigationTargetIsCurrent(target)
     }
 }
@@ -250,8 +261,14 @@ extension CoreCWItem {
 /// Cinemeta in the background, once per title per session.
 @MainActor final class FocusedItemModel: ObservableObject {
     @Published private(set) var hero: FocusedHero? {
-        willSet { artworkID = UUID() }
-        didSet { if oldValue?.id != hero?.id { onHeroIDChange?(hero) } }
+        willSet {
+            // A late synopsis or a progress tick must not cancel and restart both image loads.
+            if hero?.id != newValue?.id || hero?.type != newValue?.type || hero?.backdrop != newValue?.backdrop
+                || hero?.logo != newValue?.logo || hero?.allowsUltraHD != newValue?.allowsUltraHD {
+                artworkID = UUID()
+            }
+        }
+        didSet { if oldValue?.id != hero?.id || oldValue?.type != hero?.type { onHeroIDChange?(hero) } }
     }
     private(set) var artworkAccess: TVArtworkAccess?
     private(set) var artworkID = UUID()
@@ -262,7 +279,38 @@ extension CoreCWItem {
     /// backdrop art, so the details can never collide with content that scrolled up.
     @Published private(set) var detailsVisible = true
     private var pending: Task<Void, Never>?
-    private var pendingEnrichment: Task<Void, Never>?
+    private var pendingHero: FocusedHero?
+    private var pendingDetails = true
+    // One ordered provider chain per admitted page, grant and exact title. A warm subscriber
+    // may keep the request alive after focus moves, but can never publish to the current card.
+    private struct EnrichmentKey: Hashable {
+        let grant: UUID
+        let id: String
+        let type: String
+        let providers: [URL]
+    }
+    private struct Enrichment {
+        let ticket: UUID
+        let task: Task<Void, Never>
+        var warm: Bool
+        var focus: UUID?
+    }
+    private var enrichments: [EnrichmentKey: Enrichment] = [:]
+    private var focusedEnrichment: EnrichmentKey?
+    private var pendingEnrichment: Task<Void, Never>? {
+        focusedEnrichment.flatMap { enrichments[$0]?.task }
+    }
+
+    private func detachFocus(unless next: EnrichmentKey? = nil) {
+        guard let key = focusedEnrichment, key != next else { return }
+        if enrichments[key]?.warm == true {
+            enrichments[key]?.focus = nil
+        } else {
+            pendingEnrichment?.cancel()
+            enrichments[key] = nil
+        }
+        focusedEnrichment = nil
+    }
     // The previous disk format has no grant. Never adopt its artwork or text on a cold start.
     private static var enrichmentAccess: TVArtworkAccess?
     private static var enrichmentCache: [String: FocusedHero] = [:]
@@ -275,10 +323,23 @@ extension CoreCWItem {
         hero != nil && id == artworkID && artworkAccess?.isCurrent == true
     }
 
+    private var artworkSuspended = false
+
+    func resumeArtwork() {
+        guard artworkSuspended else { return }
+        artworkSuspended = false
+        guard let hero, let access = artworkAccess, access.isCurrent else { return }
+        // A warm read may have finished offscreen or still be in flight.
+        let restored = Self.resolve(hero, access: access)
+        if hero != restored { self.hero = restored }
+        enrichIfNeeded(restored)
+    }
+
     /// Keep the selected card for Back, but retire callbacks from the previous presentation.
     func suspendArtwork() {
-        pending?.cancel()
-        pendingEnrichment?.cancel()
+        artworkSuspended = true
+        cancelPending()
+        detachFocus()
         guard hero != nil else { return }
         objectWillChange.send()
         artworkID = UUID()
@@ -302,11 +363,12 @@ extension CoreCWItem {
     }
 
     func resetFocus() {
+        artworkSuspended = false
         serverSelection = nil
-        pending?.cancel()
-        pending = nil
-        pendingEnrichment?.cancel()
-        pendingEnrichment = nil
+        cancelPending()
+        for request in enrichments.values { request.task.cancel() }
+        enrichments.removeAll()
+        focusedEnrichment = nil
         artworkAccess = nil
         if hero != nil { hero = nil }
     }
@@ -318,22 +380,38 @@ extension CoreCWItem {
         return artworkAccess
     }
 
+    private func cancelPending() {
+        pending?.cancel()
+        pending = nil
+        pendingHero = nil
+    }
+
     func focus(_ hero: FocusedHero, showsDetails: Bool = true) {
         serverSelection = nil
-        // Cancel before the fast path: A -> B -> A must never allow the pending B to publish.
-        pending?.cancel()
         guard let access = accessForFocus() else { return }
-        let resolved = Self.resolve(hero, access: access)
-        if resolved == self.hero {
+        if pendingHero == hero {
+            pendingDetails = showsDetails
+            return
+        }
+        // A -> B -> A must retire B even when A is already displayed. For a different
+        // title, leave cache lookup and text formatting off the remote's movement path.
+        cancelPending()
+        if self.hero?.id == hero.id, self.hero?.type == hero.type, Self.resolve(hero, access: access) == self.hero {
             if detailsVisible != showsDetails { detailsVisible = showsDetails }
             return
         }
+        pendingHero = hero
+        pendingDetails = showsDetails
         pending = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            guard !Task.isCancelled, self?.artworkAccess?.id == access.id, access.isCurrent else { return }
-            self?.hero = resolved
-            self?.detailsVisible = showsDetails
-            self?.enrichIfNeeded(resolved)
+            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+            guard let self, !Task.isCancelled, self.artworkAccess?.id == access.id else { return }
+            self.pendingHero = nil
+            self.pending = nil
+            guard access.isCurrent else { return }
+            let settled = Self.resolve(hero, access: access)
+            if self.hero != settled { self.hero = settled }
+            if self.detailsVisible != self.pendingDetails { self.detailsVisible = self.pendingDetails }
+            self.enrichIfNeeded(settled)
         }
     }
 
@@ -441,20 +519,38 @@ extension CoreCWItem {
     /// Fill in synopsis / rating / year / genres (and better art) for heroes that came from sparse
     /// library data. Only visible providers serving this title are eligible.
     private func enrichIfNeeded(_ hero: FocusedHero, apply: Bool = true) {
-        if apply { pendingEnrichment?.cancel() }
         guard hero.overview == nil, let access = artworkAccess, Self.prepareCache(access),
-              Self.enrichmentCache[hero.id]?.type != hero.type else { return }
-        let focus = artworkID
+              Self.enrichmentCache[hero.id]?.type != hero.type else {
+            if apply { detachFocus() }
+            return
+        }
         let candidates = Self.metaURLs(for: hero, access: access)
+        let key = EnrichmentKey(grant: access.id, id: hero.id, type: hero.type, providers: candidates)
+        if apply { detachFocus(unless: key) }
         guard !candidates.isEmpty else { return }
+        if apply { focusedEnrichment = key }
+        if enrichments[key] != nil {
+            if apply { enrichments[key]?.focus = artworkID }
+            else { enrichments[key]?.warm = true }
+            return
+        }
+        let ticket = UUID()
         let task = Task { [weak self] in
+            defer {
+                if self?.enrichments[key]?.ticket == ticket {
+                    self?.enrichments[key] = nil
+                    if self?.focusedEnrichment == key { self?.focusedEnrichment = nil }
+                }
+            }
             for url in candidates {
                 guard !Task.isCancelled, self?.artworkAccess?.id == access.id, access.isCurrent else { return }
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 6
                 request.cachePolicy = .reloadIgnoringLocalCacheData
                 guard let (data, response) = try? await URLSession.shared.data(for: request),
-                      (response as? HTTPURLResponse)?.statusCode == 200,
+                      response.url == url, (response as? HTTPURLResponse)?.statusCode == 200,
+                      await LiveStationPrivacy.permitsArtwork(data, id: hero.id, type: hero.type, endpoint: url),
+                      access.isCurrent, !Task.isCancelled,
                       let decoded = try? JSONDecoder().decode(AddonMetaResponse.self, from: data),
                       let meta = decoded.meta,
                       meta.id == nil || meta.id == hero.id,
@@ -478,17 +574,18 @@ extension CoreCWItem {
                                            overview: meta.description, genreLine: genreLine,
                                            logo: meta.logo ?? hero.logo,
                                            allowsUltraHD: meta.background != nil || hero.allowsUltraHD == true)
-                await MainActor.run {
-                    guard !Task.isCancelled, self?.artworkAccess?.id == access.id, Self.prepareCache(access),
-                          !apply || self?.permitsArtwork(focus) == true else { return }
-                    Self.storeEnrichment(hero.id, enriched)
-                    guard apply, let self, self.permitsArtwork(focus) else { return }
-                    self.hero = Self.resolve(hero, access: access)   // re-resolve so the live progress tail merges in
-                }
+                guard !Task.isCancelled, let self, self.artworkAccess?.id == access.id, Self.prepareCache(access),
+                      let request = self.enrichments[key], request.ticket == ticket else { return }
+                let focused = request.focus.map(self.permitsArtwork) == true
+                guard request.warm || focused else { return }
+                // Detail may already have supplied a newer accepted value while the warm read was running.
+                if Self.enrichmentCache[hero.id]?.type != hero.type { Self.storeEnrichment(hero.id, enriched) }
+                guard focused, let current = self.hero, current.id == hero.id, current.type == hero.type else { return }
+                self.hero = Self.resolve(current, access: access)
                 return
             }
         }
-        if apply { pendingEnrichment = task }
+        enrichments[key] = Enrichment(ticket: ticket, task: task, warm: !apply, focus: apply ? artworkID : nil)
     }
 
     private struct MetaProvider: Decodable {
@@ -542,8 +639,9 @@ extension CoreCWItem {
             metaProviders = rows.compactMap(\.provider).filter { !ProfileStore.shared.isAddonDisabledForActive(base: $0.transportUrl) }
         }
         guard access.isCurrent else { return [] }
+        let membership = LiveStationPrivacy.membership
         return (metaProviders ?? []).compactMap { provider in
-            guard provider.supports(hero) else { return nil }
+            guard provider.supports(hero), !membership.withholds(hero.id, from: provider.transportUrl) else { return nil }
             let url = provider.transportUrl
             let base = url.hasSuffix("manifest.json") ? String(url.dropLast("manifest.json".count)) : url
             return URL(string: "\(base)meta/\(hero.type)/\(hero.id).json")
@@ -592,8 +690,37 @@ private struct AddonMetaResponse: Decodable {
 struct FocusReporter: View {
     @Environment(\.isFocused) private var isFocused
     let onFocus: () -> Void
+    var lookup: (() -> UUID?)? = nil
+    @Environment(\.sourceFocusVisible) private var visible
+    @Environment(\.homeTrailerFocus) private var trailerFocus
+    var trailerTitle: TrailerFocus.Title? = nil
+    @State private var trailerTicket: UUID?
+    @State private var ticket: UUID?
     var body: some View {
-        Color.clear.onChange(of: isFocused) { if isFocused { onFocus() } }
+        Color.clear
+            .onChange(of: isFocused) {
+                if isFocused {
+                    onFocus()
+                    if visible { ticket = lookup?() }
+                } else { leave() }
+            }
+            .onChange(of: visible) { if !visible { leave() } }
+            .onChange(of: isFocused && visible ? trailerTitle : nil, initial: true) { _, title in
+                if let title {
+                    trailerTicket = trailerFocus?.enter(title)
+                } else {
+                    trailerFocus?.leave(trailerTicket)
+                    trailerTicket = nil
+                }
+            }
+            .onDisappear(perform: leave)
+    }
+
+    private func leave() {
+        trailerFocus?.leave(trailerTicket)
+        trailerTicket = nil
+        SourceFocus.shared.leave(ticket)
+        ticket = nil
     }
 }
 
@@ -634,6 +761,8 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
     @Environment(\.ambientShowing) private var ambientShowing
     @Environment(\.scenePhase) private var scenePhase
     @ReducedMotion private var reduceMotion
+    @Environment(\.browseRendering) private var rendering
+    @Environment(\.browseDecorations) private var decorations
     /// Settings > Effects and performance: animated, still or no focus art.
     @AppStorage(VisualEffects.backdropKey) private var backdropChoice = VisualEffects.auto
     private var backdropMode: VisualEffects.Backdrop {
@@ -659,9 +788,9 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
         let visible = routeVisible && !ambientShowing && scenePhase == .active
         let focus = model.artworkID
         let visibleID = visible && model.permitsArtwork(focus) ? focus : nil
-        let animated = backdropMode == .animated && !reduceMotion
+        let animated = backdropMode == .animated && !reduceMotion && decorations
         ZStack(alignment: .topLeading) {
-            Theme.Palette.canvas.ignoresSafeArea()
+            Theme.Palette.canvas.viewerBackground().ignoresSafeArea()
             if let hero = model.hero, let access = model.artworkAccess, visibleID != nil {
                 if backdropMode != .off {
                     FullBleedBackdrop(url: hero.backdrop, allowsUltraHD: hero.allowsUltraHD ?? false,
@@ -676,6 +805,7 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
                 trailer()
                 if model.detailsVisible {
                     positioned(detailsBlock(hero)
+                        .trailerChrome()
                         .frame(maxWidth: 860, alignment: .leading)
                         .padding(.leading, Theme.Space.screenEdge))
                         .id("details-\(hero.id)")
@@ -687,9 +817,13 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: model.detailsVisible)
         // Resolve the focused title's clearlogo by id (TMDB, same source as the landscape cards) so the
         // hero shows the logo in place of the serif title text, matching the iOS/Mac hero. Re-runs per hero.
-        .task(id: visibleID) { await loadHeroLogo(visibleID) }
+        .task(id: rendering.lightweight ? nil : visibleID) { await loadHeroLogo(visibleID) }
         .onDisappear { model.suspendArtwork(); heroLogo = nil }
-        .onChange(of: visible) { if !visible { model.suspendArtwork(); heroLogo = nil } }
+        .onAppear { if visible { model.resumeArtwork() } }
+        .onChange(of: visible) {
+            if visible { model.resumeArtwork() }
+            else { model.suspendArtwork(); heroLogo = nil }
+        }
         .onReceive(profiles.$activeID) { id in
             if id != profiles.activeID { model.resetFocus() }
         }
@@ -700,6 +834,7 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
         }
         .onChange(of: profiles.needsPicker) { if profiles.needsPicker { model.resetFocus() } }
         .onReceive(CoreBridge.shared.$addons) { _ in retireInvalidFocus() }
+        .onReceive(LiveStationPrivacy.shared.$revision.dropFirst()) { _ in model.resetFocus() }
         .onReceive(NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
             .receive(on: DispatchQueue.main)) { _ in retireInvalidFocus() }
         // No ignoresSafeArea here: the image layer handles its own full-bleed, and keeping this
@@ -729,26 +864,27 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
                 Image(uiImage: heroLogo.image).resizable().aspectRatio(contentMode: .fit)
                     .frame(maxWidth: 540, maxHeight: 180, alignment: .leading)
                     .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
-                    .accessibilityLabel(hero.title)
+                    .accessibilityLabel(hero.title.addonDisplayText)
+                    .accessibilityAddTraits(.isHeader)
             } else {
-                Text(hero.title)
+                Text(verbatim: hero.title.addonDisplayText).accessibilityAddTraits(.isHeader)
                     .font(Theme.Typography.screenTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(2).minimumScaleFactor(0.7)
                     .shadow(color: .black.opacity(0.5), radius: 12, y: 4)
             }
-            Text(hero.metaLine)
+            Text(verbatim: hero.metaLine.addonDisplayText)
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .padding(.top, 14)
             if let genres = hero.genreLine {
-                Text(genres)
+                Text(verbatim: genres.addonDisplayText)
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
                     .padding(.top, 6)
             }
             if let overview = hero.overview, !overview.isEmpty {
-                Text(overview)
+                Text(verbatim: overview.addonDisplayParagraph)
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
                     .lineLimit(3).lineSpacing(5)
@@ -764,7 +900,7 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
     private func loadHeroLogo(_ focus: UUID?) async {
         guard !Task.isCancelled else { return }
         heroLogo = nil
-        guard let focus, model.permitsArtwork(focus), let hero = model.hero else { return }
+        guard !rendering.lightweight, let focus, model.permitsArtwork(focus), let hero = model.hero else { return }
         // fanart.tv clearlogo first (when enabled), else the ERDB-aware add-on/metahub logo. Both fail-soft.
         let resolved = await Fanart.logo(id: hero.id, type: hero.type)
             ?? PosterArtwork.logo(id: hero.id, fallback: hero.logo ?? metahubLogo(for: hero.id))
@@ -782,6 +918,8 @@ struct BrowseHeroBackdrop<TrailerLayer: View>: View {
 /// intentional. The add-on `meta.background` is deliberately NOT used (it is frequently a 2:3 poster URL, the
 /// source of the cropped art that got the first landscape attempt reverted). Same cached loader as `PosterArt`.
 struct LandscapeArt: View {
+    @Environment(\.browseRendering) private var rendering
+    @Environment(\.browseDecorations) private var decorations
     let id: String?
     let type: String
     let title: String
@@ -794,10 +932,12 @@ struct LandscapeArt: View {
         let id: String?
         let type: String
         let posters: [String]
+        let pixels: Int
     }
 
     private var request: Request {
-        .init(id: id, type: type, posters: PosterArtwork.landscapePosters(id: id, originals: [poster]).urls)
+        .init(id: id, type: type, posters: PosterArtwork.landscapePosters(id: id, originals: [poster]).urls,
+              pixels: rendering.landscapePixels)
     }
 
     @State private var image: UIImage?
@@ -815,7 +955,7 @@ struct LandscapeArt: View {
                         Image(uiImage: image).resizable().scaledToFill()
                     } else {
                         LandscapePosterFallback(image: Image(uiImage: image), background: Theme.Palette.surface2,
-                                                blurRadius: VisualEffects.glassEnabled ? 26 : nil)
+                                                blurRadius: decorations && VisualEffects.glassEnabled ? 26 : nil)
                     }
                 } else if failed {
                     Image(systemName: "film").font(.system(size: 40)).foregroundStyle(Theme.Palette.textTertiary)
@@ -849,7 +989,7 @@ struct LandscapeArt: View {
                     .frame(maxWidth: width * 0.6, maxHeight: height * 0.42, alignment: .bottomLeading)
                     .padding(Theme.Space.md)
             } else {
-                Text(title)
+                Text(verbatim: title.addonDisplayText)
                     .font(.system(size: 22, weight: .bold)).lineLimit(2)
                     .foregroundStyle(.white).shadow(color: .black.opacity(0.6), radius: 4, y: 1)
                     .padding(Theme.Space.md)
@@ -859,12 +999,15 @@ struct LandscapeArt: View {
 
     private func load(_ request: Request) async {
         image = nil; logo = nil; usedBackdrop = false; failed = false
+        guard await rendering.readyForArtwork() else { return }
         // Clean TMDB textless 16:9 backdrop (cached by id). Only a real backdrop fills the cell.
-        if let id = request.id, let bd = await LandscapeBackdropCache.backdrop(id: id, type: request.type), let img = await fetch(bd) {
+        if let id = request.id, let bd = await LandscapeBackdropCache.backdrop(id: id, type: request.type),
+           !Task.isCancelled, let img = await fetch(bd) {
             guard !Task.isCancelled else { return }
             image = img; usedBackdrop = true
             // Title overlay: prefer the clearlogo (PNG); titleLayer falls back to text when nil.
-            if let lg = await LandscapeBackdropCache.logo(id: id, type: request.type) {
+            if !rendering.lightweight, let lg = await LandscapeBackdropCache.logo(id: id, type: request.type),
+               !Task.isCancelled {
                 let loadedLogo = await fetch(lg)
                 guard !Task.isCancelled else { return }
                 logo = loadedLogo
@@ -882,7 +1025,20 @@ struct LandscapeArt: View {
         // Shared loader: dedicated large URLCache, bounded concurrency, off-main ImageIO decode, retry. 16:9
         // backdrops are wider than portrait posters, so allow a larger downsample ceiling to keep the art crisp.
         // Returns nil (without latching a failure) on a scroll-away cancel so the card retries on the next appear.
-        return await PosterImageLoader.load(raw, maxPixel: 1280)
+        return await PosterImageLoader.load(raw, maxPixel: CGFloat(rendering.landscapePixels))
+    }
+}
+
+private struct PosterSourcePressStyle: ButtonStyle {
+    let type: String
+    let id: String
+    let videoID: String?
+
+    func makeBody(configuration: Configuration) -> some View {
+        CardFocusStyle().makeBody(configuration: configuration)
+            .onChange(of: configuration.isPressed) { _, pressed in
+                if pressed { SourceFocus.shared.adopt(type: type, id: id, videoID: videoID) }
+            }
     }
 }
 
@@ -890,6 +1046,7 @@ struct LandscapeArt: View {
 /// focus (scale + ember glow + lift) comes from `CardFocusStyle`. Optional progress stripe for
 /// in-progress titles.
 struct PosterCard: View {
+    @Environment(\.movieWatchCounts) private var movieCounts
     let title: String
     let poster: String?
     let type: String
@@ -905,6 +1062,7 @@ struct PosterCard: View {
     /// category grids (via the shared per-profile `WatchedIndex` set). The default keeps every
     /// other card pixel-identical.
     var isWatched: Bool = false
+    var dimHomeArtwork = false
     /// Explicit PORTRAIT card width, for callers that lay cards into FIXED grid cells (TVCategoryBrowse's
     /// 4-across grid) and need the card to EXACTLY fill its cell. nil = the self-sizing rails/surfaces, which
     /// honor the user's Poster Style width preset (#105). A fixed-cell caller MUST pass its cell width or the
@@ -915,14 +1073,18 @@ struct PosterCard: View {
     /// this a fixed-cell grid rendered full-size landscape cards inside narrower cells and neighbouring
     /// tiles overlapped (#28). Nil = the rail-standard kLandscapeCardWidth.
     var landscapeWidth: CGFloat? = nil
+    var homeCatalogueShape = HomeCatalogueLayout.RowStyle.Shape.profile
     var menu: PosterMenu = .none
     /// Account-private remote rows may reuse only already-warm local art. They must not enrich, resolve,
     /// fetch, or persist artwork based on private playback history.
     var privateArtwork = false
     var serverTitleOnly = false
+    var focusedVideoID: String? = nil
+    var onNotInterested: (() -> Void)? = nil
     var onFocus: (() -> Void)? = nil   // browse pages report focus to drive the hero backdrop
     var directPlay: (() -> Void)? = nil   // Continue Watching: resume the same link straight into the player
     var onDetails: (() -> Void)? = nil    // Continue Watching: open the full detail page from the long-press menu
+    var watching: CWDisplayDecoration? = nil
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     @ObservedObject private var apiKeys = ApiKeys.shared
     @ObservedObject private var l10n = LocalizedMetadataStore.shared   // localized title/poster override
@@ -935,10 +1097,15 @@ struct PosterCard: View {
     /// Cinematic 16:9 landscape pill vs legacy 2:3 portrait poster, per the Appearance setting. Gated on
     /// a TMDB key: without one every backdrop falls back to the blurred-poster composite, so keyless
     /// users keep the clean portrait grid until they add a key (Settings > API keys).
-    private var landscape: Bool { (!privateArtwork || serverTitleOnly) && catalogPrefs.landscapeCards && apiKeys.hasTMDB }
+    private var landscape: Bool {
+        watching?.options.art != .poster && (!privateArtwork || serverTitleOnly)
+            && homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards && apiKeys.hasTMDB)
+    }
+    private var hidesLabels: Bool { watching?.hidesLabels(catalogPrefs.hidePosterLabels) ?? catalogPrefs.hidePosterLabels }
     /// A rendered catalog card retains the minimum engine preview needed for a menu action after the
     /// backing board/discover/search page has been unloaded. CoreBridge still prefers its resident raw
     /// engine preview and accepts this only after canonical id/type validation.
+    @State private var pendingLibraryRemoval: TrackerLibrarySelection?
     private var catalogPreview: LibraryWatchedMutationPolicy.MetaPreview {
         .init(id: id, type: type, name: title, poster: poster)
     }
@@ -951,23 +1118,41 @@ struct PosterCard: View {
     }
 
     var body: some View {
-        if menu == .none {
-            cardLink
-        } else {
-            cardLink.contextMenu { menuItems }
+        cardLink.posterTitleMenu(type: type, id: id, title: displayTitle,
+                                 restricted: privateArtwork || serverTitleOnly,
+                                 hasItems: menu != .none, onNotInterested: onNotInterested) {
+            menuItems
         }
+        .trackerLibraryConfirmation($pendingLibraryRemoval, id: id, type: type) { routes in
+            guard routes == librarySelection(removing: true) else { return }
+            TrackerLibrarySelection.$intent.withValue(routes) {
+                CoreBridge.shared.removeFromLibraryFromMenu(catalogPreview)
+            }
+        }
+    }
+
+    private func librarySelection(removing: Bool) -> TrackerLibrarySelection {
+        let watchedOnly = removing && CoreBridge.shared.library?.catalog.first { $0.id == id }?.previouslyWatched == true
+        return .capture(id: id, type: type, removing: removing,
+                        localOnly: watchedOnly || privateArtwork || serverTitleOnly)
     }
 
     @ViewBuilder private var cardLink: some View {
         if let directPlay {
-            Button(action: directPlay) { cardLabel }
+            Button {
+                if !privateArtwork { SourceFocus.shared.adopt(type: type, id: id, videoID: focusedVideoID) }
+                directPlay()
+            } label: { cardLabel }
                 .buttonStyle(CardFocusStyle())
         } else if let onDetails {
-            Button(action: onDetails) { cardLabel }
+            Button {
+                if !privateArtwork { SourceFocus.shared.adopt(type: type, id: id, videoID: focusedVideoID) }
+                onDetails()
+            } label: { cardLabel }
                 .buttonStyle(CardFocusStyle())
         } else {
             NavigationLink { DetailView(type: type, id: id) } label: { cardLabel }
-                .buttonStyle(CardFocusStyle())
+                .buttonStyle(PosterSourcePressStyle(type: type, id: id, videoID: focusedVideoID))
         }
     }
 
@@ -976,12 +1161,13 @@ struct PosterCard: View {
     }
 
     private var legacyCardLabel: some View {
-        Group {
+        let moviePlays = movieCounts.count(type: type, id: id, privateArtwork: privateArtwork || serverTitleOnly)
+        return Group {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 Group {
-                    if serverTitleOnly {
-                        ServerTitleArt(title: displayTitle, type: type, accent: Theme.Palette.accent,
-                                       showTitle: catalogPrefs.hidePosterLabels)
+                    if serverTitleOnly || watching?.options.art == .title {
+                        ServerTitleArt(title: displayTitle.addonDisplayText, type: type, accent: Theme.Palette.accent,
+                                       showTitle: hidesLabels)
                             .frame(width: cardWidth, height: landscape ? (cardWidth * 9 / 16).rounded() : cardWidth * 1.5)
                             .clipShape(RoundedRectangle(cornerRadius: catalogPrefs.posterRadius.radius, style: .continuous))
                     } else if landscape {
@@ -1003,8 +1189,11 @@ struct PosterCard: View {
                             ProgressStripe(value: progress).padding(Theme.Space.xs)
                         }
                     }
+                    .overlay(alignment: .topLeading) {
+                        CWStatusBadge(decoration: watching).padding(.top, landscape ? 44 : 0)
+                    }
                     .overlay(alignment: .bottomTrailing) {
-                        if let resumeSeconds, let timecode = resumeTimecode(resumeSeconds) {
+                        if watching?.showsTimecode != false, let resumeSeconds, let timecode = resumeTimecode(resumeSeconds) {
                             Text(timecode)
                                 .font(.system(size: 15, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.white)
@@ -1017,7 +1206,7 @@ struct PosterCard: View {
                         }
                     }
                     .overlay(alignment: .topTrailing) {
-                        if isWatched {
+                        if isWatched, moviePlays == nil {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.title2).foregroundStyle(Theme.Palette.accent)
                                 .padding(8).shadow(radius: 3)
@@ -1025,19 +1214,35 @@ struct PosterCard: View {
                         }
                     }
                     .opacity(isWatched ? 0.55 : 1)
-                if !catalogPrefs.hidePosterLabels {
-                    Text(displayTitle)
+                    .opacity(dimHomeArtwork ? 0.62 : 1)
+                    .overlay(alignment: .topTrailing) {
+                        if let moviePlays { MovieWatchBadge(count: moviePlays) }
+                    }
+                if !hidesLabels {
+                    Text(verbatim: displayTitle.addonDisplayText)
                         .font(.system(size: 18, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .foregroundStyle(Theme.Palette.textSecondary)
                         .frame(width: cardWidth, alignment: .leading)
                 }
+                if let episode = watching?.episodeLabel {
+                    Text(verbatim: episode.addonDisplayText).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true).frame(width: cardWidth, alignment: .leading)
+                }
             }
             // Read the card as one element so VoiceOver says the title and the resume
             // timecode together, not a stray "1:03" after the title.
             .accessibilityElement(children: .combine)
-            .background { if let onFocus { FocusReporter(onFocus: onFocus) } }
+            .background {
+                if let onFocus {
+                    FocusReporter(onFocus: onFocus, lookup: {
+                        guard !privateArtwork, !serverTitleOnly else { return nil }
+                        return SourceFocus.shared.begin(.navigation, type: type, id: id, videoID: focusedVideoID)
+                    }, trailerTitle: privateArtwork || serverTitleOnly ? nil : .init(id: id, type: type))
+                    .id([type, id, focusedVideoID ?? ""])
+                }
+            }
             // Pin the focus/long-press interaction region to the card's RESTING rect. Without this,
             // tvOS builds the context-menu preview from the focused card's scaled-up, shadow-offset
             // frame (see CardFocusStyle), which bleeds into the next rail and makes a long-press snap
@@ -1065,10 +1270,14 @@ struct PosterCard: View {
                 Label("Remove from Continue Watching", systemImage: "minus.circle")
             }
         case .catalog:
+            let routes = librarySelection(removing: false)
             Button {
-                CoreBridge.shared.addToLibraryFromMenu(catalogPreview)
+                guard routes == librarySelection(removing: false), routes.current else { return }
+                TrackerLibrarySelection.$intent.withValue(routes) {
+                    CoreBridge.shared.addToLibraryFromMenu(catalogPreview)
+                }
             } label: {
-                Label("Add to Library", systemImage: "plus.circle")
+                Label(routes.menuLabel, systemImage: "plus.circle")
             }
             Button {
                 CoreBridge.shared.setCatalogWatched(metaId: id, true, fallbackPreview: catalogPreview)
@@ -1092,10 +1301,12 @@ struct PosterCard: View {
                 Label("Mark as Unwatched", systemImage: "circle")
             }
             Divider()
+            let routes = librarySelection(removing: true)
             Button(role: .destructive) {
-                CoreBridge.shared.removeFromLibraryFromMenu(catalogPreview)
+                guard routes == librarySelection(removing: true), routes.current else { return }
+                pendingLibraryRemoval = routes
             } label: {
-                Label("Remove from Library", systemImage: "trash")
+                Label(routes.menuLabel, systemImage: "trash")
             }
         }
     }

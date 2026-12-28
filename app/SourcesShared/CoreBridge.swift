@@ -41,6 +41,70 @@ struct CoreBoardPageRequest {
     }
 }
 
+/// A partial, already admitted result for one metadata selection. A provider reply
+/// replaces its slot, leaving the other providers' immutable stream arrays shared.
+struct NativeStreamDecodeReuse: Sendable {
+    private let raw: [VortxJSON]
+    private let groups: [CoreStreamGroup]
+
+    private init?(value: VortxJSON, details: CoreMetaDetails) {
+        guard let raw = value["streams"]?.array, raw.count == details.streams.count,
+              raw.contains(where: { $0["content"]?["type"] == .string("Loading") })
+                || value["metaItems"]?.array?.contains(where: { $0["content"]?["type"] == .string("Loading") }) == true,
+              details.streams.contains(where: { $0.content?.ready?.isEmpty == false }) else { return nil }
+        self.raw = raw
+        groups = details.streams
+    }
+
+    private func unchanged(_ entry: VortxJSON, at slot: Int) -> [CoreStream]? {
+        guard entry["content"]?["type"] == .string("Ready"),
+              let rows = entry["content"]?["content"]?.array, !rows.isEmpty,
+              let old = raw[slot]["content"]?["content"]?.array, old.count == rows.count,
+              let decoded = groups[slot].content?.ready, decoded.count == rows.count else { return nil }
+        // Compare only live, nonempty buffers. A copy-on-write replacement, even
+        // one with the same URL and length but new headers, must be decoded again.
+        let shared = rows.withUnsafeBufferPointer { current in
+            old.withUnsafeBufferPointer { previous in current.baseAddress == previous.baseAddress }
+        }
+        return shared ? decoded : nil
+    }
+
+    static func decode(_ value: VortxJSON, reusing previous: Self?) throws -> (CoreMetaDetails?, Self?) {
+        var packet = value
+        var reused: [Int: [CoreStream]] = [:]
+        if let previous, case .object(var root) = value, var entries = root["streams"]?.array,
+           entries.count == previous.raw.count {
+            for slot in entries.indices {
+                guard let streams = previous.unchanged(entries[slot], at: slot),
+                      case .object(var entry) = entries[slot], case .object(var content) = entry["content"] else { continue }
+                // Decode every request and all other fields from the current receipt.
+                // Restore only the known Ready payload before returning the frame.
+                content["content"] = .array([])
+                entry["content"] = .object(content)
+                entries[slot] = .object(entry)
+                reused[slot] = streams
+            }
+            if !reused.isEmpty {
+                root["streams"] = .array(entries)
+                packet = .object(root)
+            }
+        }
+        try Task.checkCancellation()
+        let data = try JSONEncoder().encode(packet)
+        try Task.checkCancellation()
+        guard let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data) else { return (nil, nil) }
+        try Task.checkCancellation()
+        guard !reused.isEmpty else { return (details, Self(value: value, details: details)) }
+        var streams = details.streams
+        for (slot, rows) in reused {
+            streams[slot] = CoreStreamGroup(request: streams[slot].request, content: .ready(rows))
+        }
+        let merged = CoreMetaDetails(selected: details.selected, metaItems: details.metaItems, streams: streams,
+            metaStreams: details.metaStreams, libraryItem: details.libraryItem, watchedVideoIds: details.watchedVideoIds)
+        return (merged, Self(value: value, details: merged))
+    }
+}
+
 /// Bridges the native Rust VortX engine (VortxEngine.xcframework) to Swift.
 ///
 /// The engine owns catalogs, library, Continue-Watching, meta and streams, the same way the official
@@ -90,11 +154,14 @@ final class CoreBridge: ObservableObject {
     private let nativePlaybackReadLifetime = NativePlaybackReadLifetime()
     private let nativeMetadataAdmissionFence = VortxNativeMetadataAdmissionFence()
     private let nativeCallbackLifetime = NativeCallbackLifetime()
+    @MainActor private var ownedMetadataSelection: VortxNativeCoreFacade.MetadataSelectionReceipt? {
+        didSet { ownedStreamReuse = nil }
+    }
+    @MainActor private var ownedStreamReuse: NativeStreamDecodeReuse?
     @MainActor private lazy var nativeCallbackReceiver = NativeCallbackReceiver(core: self)
     @MainActor private lazy var metadataDecodeReceiver = NativeMetadataDecodeReceiver(core: self)
     @MainActor private var ownedMetadataHostIdentity = UUID()
     @MainActor private var ownedMetadataIntent: NativeMetadataIntent?
-    @MainActor private var ownedMetadataSelection: VortxNativeCoreFacade.MetadataSelectionReceipt?
     @MainActor private var ownedMetadataDecode = UUID()
     @MainActor private var ownedMetadataTask: Task<Void, Never>?
     @MainActor private var ownedMetadataOverlayDecode = UUID()
@@ -116,6 +183,7 @@ final class CoreBridge: ObservableObject {
     // ProfileStore publishes before the account generation is admitted. The same history can
     // arrive during that gap and never change again. Wake only Home after publication.
     @MainActor let homeProfilePublished = PassthroughSubject<PlaybackMutationTarget, Never>()
+    @MainActor let homeHistoryPublished = PassthroughSubject<PlaybackMutationTarget, Never>()
     private var nativeFacade: VortxNativeCoreFacade? { nativeFacadeLock.withLock { nativeFacadeStorage } }
     #if os(macOS)
     @MainActor
@@ -237,6 +305,9 @@ final class CoreBridge: ObservableObject {
         func owns(_ original: PlaybackMutationTarget?) -> Bool {
             original == PlaybackMutationTarget.native(binding)
         }
+        func isCurrent(registryGeneration: UUID) -> Bool {
+            isCurrent() && facade.registryBinding?.generation == registryGeneration
+        }
         func isCurrent() -> Bool {
             guard originalInstallationIsCurrent(), originalEpochIsCurrent(),
                   CredentialScopeRegistry.shared.isCurrent(binding.credential),
@@ -324,6 +395,71 @@ final class CoreBridge: ObservableObject {
             expectedAccountGeneration: epoch)
         guard nativePlaybackBinding(target)?.0 === facade else { throw VortxNativeError.superseded }
     }
+    /// A review carries the original accepted episode list, history revision and viewer
+    /// across the alert. The caller never supplies a replacement ID list on confirmation.
+    @MainActor
+    func reviewEpisodeWatchPrefix(_ anchor: CoreVideo, title: String,
+                                  viewer: EpisodeWatchViewer) async throws -> EpisodeWatchReview {
+        guard viewer.isCurrent(core: self), !playerActive,
+              let details = metaDetails, details.watchedVideoIds != nil,
+              let meta = details.meta, meta.id == title, meta.type == "series",
+              meta.behaviorHints?.hasScheduledVideos != true,
+              let reader = captureNativePlaybackReadCapability(viewer.target),
+              let revision = historyFileSnapshot(for: reader),
+              let intent = ownedMetadataIntent, let selection = ownedMetadataSelection,
+              nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection),
+              let original = reader.facade.captureHostChange(fields: ["meta_details"]),
+              reader.facade.metadataSelection(for: original, expected: intent.owner.navigation) == selection,
+              details.selected?.liveProvider == nil, details.selected?.onDemandProvider == nil,
+              let provider = details.selectedEpisodeProvider,
+              let items = original.values["meta_details"]?["metaItems"]?.array,
+              let inventory = EpisodeWatchPrefix.inventory(items, title: title, provider: provider) else {
+            throw VortxNativeError.superseded
+        }
+        let videos = details.appleCWLaunchEpisodes(for: title)
+        let worker = Task.detached(priority: .userInitiated) {
+            try EpisodeWatchPrefix.review(title: title, through: anchor, videos: videos,
+                inventory: inventory, playback: revision.playback, library: revision.library, now: Date())
+        }
+        let plan = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                         onCancel: { worker.cancel() })
+        try Task.checkCancellation()
+        let valid: @Sendable () -> Bool = {
+            reader.isCurrent() && reader.facade.metadataSelectionIsCurrent(selection)
+                && reader.facade.acceptsChange(original, field: "meta_details", settlingResource: true)
+        }
+        guard let plan, viewer.isCurrent(core: self), valid(), metaDetails?.selectedEpisodeProvider == provider else {
+            throw VortxNativeError.superseded
+        }
+        let player = playerActiveSnapshotState
+        let authority = ServerWatchAuthority {
+            guard !player.withLock({ $0 }), !ProfileStore.activeIsKids(),
+                  LegacyWatchOwnership.applicationEpochIsCurrent(viewer.epoch),
+                  let selected = ProfileSelectionRead.snapshot(), selected.activeID == reader.binding.profileID,
+                  selected.activeProfile?.id == reader.binding.profileID else { return false }
+            return reader.originalInstallationIsCurrent() && reader.originalEpochIsCurrent()
+                && CredentialScopeRegistry.shared.isCurrent(reader.binding.credential)
+        }
+        let reviewed = VortxNativeCoreFacade.WatchedReview(source: authority) {
+            // Run after earlier queued actions, outside the facade lock. Even a hidden
+            // reset or a new playhead that has not repainted the rail retires the count.
+            valid() && reader.facade.historyFileSnapshot(expected: reader.facadeBinding) == revision
+        }
+        return EpisodeWatchReview(plan: plan, viewer: viewer, title: title) { [weak self] in
+            try Task.checkCancellation()
+            guard let self, !plan.ids.isEmpty, viewer.isCurrent(core: self), valid(),
+                  self.nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection),
+                  self.metaDetails?.selectedEpisodeProvider == provider,
+                  self.metaDetails?.appleCWLaunchEpisodes(for: title) == videos,
+                  let (facade, profile) = self.nativePlaybackBinding(viewer.target),
+                  facade === reader.facade else { throw VortxNativeError.superseded }
+            try await facade.setWatchedVideosAcknowledged(metaID: title, videoIDs: plan.ids, name: meta.name,
+                type: meta.type, poster: meta.poster, watched: true, profileID: profile.uuidString,
+                expectedAccountGeneration: reader.publishedAccount, reviewed: reviewed)
+            guard viewer.isCurrent(core: self) else { throw VortxNativeError.superseded }
+        }
+    }
+
     struct NativeProfileActionAdmission {
         let credential: CredentialScopeRegistry.Capture
         let profileID: UUID?
@@ -403,7 +539,7 @@ final class CoreBridge: ObservableObject {
               let preview = Self.nativeLegacyDecode(CoreCWPreview.self, value: receipt.values[field]),
               facade.acceptsChange(receipt, field: field), facade.topShelfProjection == nil,
               nativePlaybackBinding(target)?.0 === facade else { return nil }
-        return preview.items
+        return preview.items.excludingUnboundLive(LiveStationPrivacy.membership, always: true)
     }
 
     /// If the merge committed but publication failed, clear immediately. The
@@ -635,6 +771,46 @@ final class CoreBridge: ObservableObject {
         _ = facade.dispatchForProfile(.object(["type": .string("remove_from_continue_watching"), "metaId": .string(id)]), profileID: profile.uuidString, expectedAccountGeneration: epoch)
     }
 
+    /// A settled, unlocked adult on the current account. Read the acknowledged record in
+    /// place so a view never encodes the account or trusts a partial presentation profile.
+    @MainActor func isUnrestrictedActiveAdult(_ target: PlaybackMutationTarget) -> Bool {
+        let profiles = ProfileStore.shared
+        guard !enginePublicationBlocked, !profiles.needsPicker, !ProfileStore.activeIsKids(),
+              let profile = profiles.active, case .native(let binding?) = target,
+              case .account = binding.credential.scope, profile.id == binding.profileID,
+              profiles.nativePreferenceProjectionMatches(target),
+              let (facade, _) = nativePlaybackBinding(target), let registry = facade.registryBinding,
+              registry.profileID == profile.id.uuidString, registry.scope.account == binding.credential.namespace,
+              let snapshot = facade.profileSnapshot(), snapshot.generation == binding.accountGeneration,
+              snapshot.host["scope"] == .string(registry.scope.account),
+              snapshot.host["ownerProfileId"] == .string(registry.scope.ownerProfileID),
+              UnrestrictedProfileAccess.allows(profile, state: snapshot.state, host: snapshot.host)
+        else { return false }
+        return nativePlaybackBinding(target)?.0 === facade && facade.registryBinding == registry
+    }
+
+    /// This admits a challenge, never an edit. Check the live, acknowledged owner
+    /// record, including restrictions that are absent from the display profile.
+    @MainActor func canChallengeLiveOwner(_ target: PlaybackMutationTarget) -> Bool {
+        let profiles = ProfileStore.shared
+        let sync = VortXSyncManager.shared
+        guard !enginePublicationBlocked, !profiles.needsPicker, !ProfileStore.activeIsKids(),
+              profiles.nativeProfileError == nil, profiles.pickerPresentation().pinChallenge == nil,
+              sync.isSignedIn, sync.accountRestoreState == .ready, !sync.accountSignInAgainRequired,
+              let profile = profiles.active, case .native(let binding?) = target,
+              case .account(let id) = binding.credential.scope, profile.id == binding.profileID,
+              sync.account?.id == id.uuidString.lowercased(),
+              profiles.nativePreferenceProjectionMatches(target),
+              let (facade, _) = nativePlaybackBinding(target), let registry = facade.registryBinding,
+              registry.profileID == profile.id.uuidString, registry.scope.account == binding.credential.namespace,
+              let snapshot = facade.profileSnapshot(), snapshot.generation == binding.accountGeneration,
+              snapshot.host["scope"] == .string(registry.scope.account),
+              snapshot.host["ownerProfileId"] == .string(registry.scope.ownerProfileID),
+              UnrestrictedProfileAccess.permitsLivePINChallenge(profile, state: snapshot.state, host: snapshot.host)
+        else { return false }
+        return nativePlaybackBinding(target)?.0 === facade && facade.registryBinding == registry
+    }
+
     /// Account ownership alone does not prove add-on ownership. A secondary with an independent
     /// account can still use Main's installations, which this shortcut must never reorder.
     @MainActor func nativeAddonOrderGeneration(for profile: UserProfile, requirePublishedOrder: Bool = true) -> UUID? {
@@ -665,6 +841,14 @@ final class CoreBridge: ObservableObject {
     struct NativeAddonEditTarget {
         let viewer: NativeNavigationTarget
         let generation: UUID
+
+        // Only the Main IPTV sheet supplies this check. A retained editor or an
+        // installation submitted while unlocked must observe a later lock.
+        var liveSettingsApproval: (@MainActor () -> Bool)?
+        var liveRemovalCompletion: (@MainActor () -> Bool)?
+        @MainActor var permitsLiveSettings: Bool {
+            liveSettingsApproval?() ?? !LiveStationPrivacy.settingsLocked
+        }
     }
 
     @MainActor func captureNativeAddonEditTarget(requirePublishedOrder: Bool = true) -> NativeAddonEditTarget? {
@@ -709,6 +893,7 @@ final class CoreBridge: ObservableObject {
 
     @MainActor private func dispatchNativeRemoval(_ descriptor: CoreDescriptor, target: NativeAddonEditTarget) -> Bool {
         guard !descriptor.isProtected, nativeAddonEditTargetIsCurrent(target),
+              !LiveStationPrivacy.isLive(descriptor) || target.permitsLiveSettings,
               let raw = rawAddonsByUrl[descriptor.transportUrl] else { return false }
         return dispatchCtx(["action": addonMutationAction("UninstallAddon", local: "UninstallAddonLocal"),
                             "args": raw, "expectedRegistry": target.generation.uuidString])
@@ -849,6 +1034,27 @@ final class CoreBridge: ObservableObject {
         if let subtitleRetirement { nativePlaybackReadLifetime.completeRetirement(subtitleRetirement) }
         // A profile read is admissible only after its native account generation is published.
         NativeBadgeProjection.shared.publish(state: state, target: projection, acknowledging: receipt)
+        // Use the slot already resolved for this acknowledged projection. A pending own-account
+        // profile has no settled viewer yet and cannot borrow its previous labels.
+        RecommendationFeedback.shared.reconcile(retaining: Set(profiles.map(\.id)))
+        ContentAdvisoryMemory.reconcile(retaining: Set(profiles.map(\.id)), target: projection)
+        let feedbackBinding = try? VortxNativeProfiles.expectedBinding(state: state, profileID: activeID)
+        let parental = state["roster"]?["profiles"]?[active]?["parental"]
+        let ceiling = parental?["maturityCeiling"]
+        let activeRecord = state["roster"]?["profiles"]?[active]
+        if parental?["kids"] == .bool(false), ceiling == nil || ceiling == .null,
+           activeRecord?["pin"] == nil || activeRecord?["pin"] == .null,
+           activeRecord?["locked"] == nil || activeRecord?["locked"] == .bool(false),
+           parental?["pin"] == nil || parental?["pin"] == .null,
+           parental?["locked"] == nil || parental?["locked"] == .bool(false),
+           let feedbackBinding, case .string(let kind)? = feedbackBinding.account["kind"], kind != "pending_own" {
+            let parts = [kind, feedbackBinding.account["value"]?.stringValue ?? "", feedbackBinding.transactionID ?? "", slot]
+            RecommendationFeedback.shared.install(target: projection,
+                binding: parts.map { String($0.utf8.count) + ":" + $0 }.joined())
+        } else {
+            RecommendationFeedback.shared.retire()
+        }
+        SceneCareAccess.reconcile(retaining: Set(profiles.map(\.id)), state: state, target: projection)
         SourcePatternStore.shared.refresh()
         if shouldReloadCredentials {
             VortxNativeCredentialSelectionRelay.shared.publish {
@@ -1036,6 +1242,12 @@ final class CoreBridge: ObservableObject {
             acceptedNavigationOwnerIsCurrent(target.navigation)
                 && target.navigation.owner.facade.acceptedNavigationIsCurrent(target.receipt)
         }
+    }
+    @MainActor func lookupInstalledSources(_ target: FocusedSourceLookup.Target,
+                                           navigation: NativeAcceptedNavigationTarget) -> VortxProviderLegPolicy.SourceLookup? {
+        guard nativeAcceptedNavigationTargetIsCurrent(navigation) else { return nil }
+        return navigation.navigation.owner.facade.lookupInstalledSources(request: target.request,
+            stream: target.stream, expected: navigation.receipt)
     }
     @MainActor func websiteAddonStatus(for profileID: UUID, target: NativeAcceptedNavigationTarget) async
         -> VortxNativeWebsiteAddonEdits.Status? {
@@ -1774,6 +1986,7 @@ final class CoreBridge: ObservableObject {
         rawAddonsByUrl = [:]; manifestPreviewCache = [:]
         AddonPairingClient.retireViewer()
         boardCatalogTotal = 0; boardPageInFlight = false; boardRowPageInFlight = [:]; boardRowExhausted = []
+        homeCatalogueIndex = nil; homeCatalogueOwner = nil; homeCatalogueWindowActive = false
         deferredBoardRowPages = [:]; deferredBoardRangeDepth = nil
         beforeNotifications() // synchronous,nonescaping; only original detached handles
         cancelLegacy(); cancelEffects()
@@ -1781,10 +1994,13 @@ final class CoreBridge: ObservableObject {
         // Legacy nonmetadata slots intentionally retain their existing semantics.
         // Check after EACH setter/callout, not just after the pending-M clear.
         continueWatching = []; guard owns() else { return nil }
+        stationViewer = nil
+        stationInventory = []
         boardRows = []; guard owns() else { return nil }
         library = nil; guard owns() else { return nil }
         discover = nil; guard owns() else { return nil }
         searchPageOptions = []
+        stationSearch = nil
         searchResults = []; guard owns() else { return nil }
         searchSuggestions = []; guard owns() else { return nil }
         searchIsLoading = false; guard owns() else { return nil }
@@ -1809,6 +2025,10 @@ final class CoreBridge: ObservableObject {
     /// Decoded screen state, refreshed on the main queue as the engine emits field changes.
     @Published private(set) var continueWatching: [CoreCWItem] = []
     @Published private(set) var boardRows: [CoreBoardRow] = []
+    // Retain the authorised native inventory separately from provider-free Home rows.
+    // Only the Live projection and its Main PIN editor read channel membership.
+    private var stationInventory: [CoreBoardRow] = []
+    @MainActor private var stationViewer: LiveStationAccess?
     #if os(tvOS)
     @MainActor private var shelfCatalogBoard: NativeShelfCatalogBoard?
     #endif
@@ -2040,6 +2260,8 @@ final class CoreBridge: ObservableObject {
     @MainActor private var activeNZBIndexerKey: NZBIndexerResultKey?
     @MainActor private var activeNZBIndexerCount = 0
     @MainActor private var nzbIndexerGeneration = 0
+    @MainActor private var nzbRecoveryBatch: NZBRecoveryBatch?
+    @MainActor private(set) lazy var sourceRetries = SourceRetryQueue()
     /// True while we're seeding the engine from the old app's authKey and waiting for the user fetch.
     @MainActor
     private var awaitingAuthMigration = false
@@ -2140,6 +2362,7 @@ final class CoreBridge: ObservableObject {
     // landing. Toggled from PlayerScreen (iOS/Mac) and TVPlayerView (tvOS) on appear/disappear.
     @Published private(set) var playerActive = false
     private var playerActiveDepth = 0
+    private var playerProgressFlushPending = false
     /// The Rust event callback must not read the SwiftUI-published `playerActive` directly. Keep a
     /// lock-backed copy that is updated in the same main-queue transition and can be safely captured
     /// once for a complete worker-thread library receipt.
@@ -2566,6 +2789,12 @@ final class CoreBridge: ObservableObject {
                 return .failed(retryable: true, message: "Your add-ons changed. Reopen Add-ons and try again.")
             }
             if editing { action["expectedRegistry"] = target.generation.uuidString }
+        }
+        let liveSource = LiveStationPrivacy.isLive(manifest, address: identity) ||
+            replacingDescriptor.map(LiveStationPrivacy.isLive) == true ||
+            addonsForManagement.contains { $0.transportUrl == identity && LiveStationPrivacy.isLive($0) }
+        if liveSource, target?.permitsLiveSettings != true {
+            return .failed(retryable: false, message: String(localized: "Live source changes are locked. Open Live TV settings in Main."))
         }
         let clearTombstoneBeforeDispatch: (() -> Void)? = {
             guard !self.usesNativeProfileState else { return }
@@ -3245,6 +3474,9 @@ final class CoreBridge: ObservableObject {
             let owns = { self.originalMetadataClearAuthorityIsCurrent(clear) }
             guard owns() else { return }
             self.continueWatching = []; guard owns() else { return }
+            self.homeCatalogueIndex = nil; self.homeCatalogueOwner = nil; self.homeCatalogueWindowActive = false
+            self.stationViewer = nil
+            self.stationInventory = []
             self.boardRows = []; guard owns() else { return }
             self.discover = nil; guard owns() else { return }
             self.library = nil; guard owns() else { return }
@@ -3256,31 +3488,52 @@ final class CoreBridge: ObservableObject {
     /// Load the Home board: every catalog of every installed addon, then fetch the first `rows`.
     /// (Targets the `board` field specifically, `search` is also a CatalogsWithExtra.)
     @MainActor
-    func loadBoard(rows: Int = 30) {
+    func loadBoard(rows: Int = 30, forLive: Bool = false) {
         guard !enginePublicationBlocked else { return }
-        let installedCatalogTotal = installedCatalogs(
+        let windowed = !forLive && usesHomeCatalogueWindow
+        let installedCatalogTotal = windowed ? 0 : installedCatalogs(
             includeTombstoned: true,
             includeDisabled: true
         ).count
-        let requestedRows = CatalogPrefsStore.order().isEmpty
+        let requestedRows = windowed || CatalogPrefsStore.order().isEmpty
             ? rows
             : HomeCatalogLoadPolicy.fullLoadDepth(
                 current: rows,
                 engineCatalogTotal: boardCatalogTotal,
                 installedCatalogTotal: installedCatalogTotal
             )
-        boardRowsLoaded = requestedRows
+        // A sparse range is not evidence that any contiguous prefix has been loaded.
+        boardRowsLoaded = windowed ? 0 : requestedRows
+        homeCatalogueIndex = nil
+        homeCatalogueOwner = nil
+        homeCatalogueWindowActive = windowed
         boardPageInFlight = false
         boardRowPageInFlight = [:]   // catalogs reload from page 1, so engine indices reset (#95)
         boardRowExhausted = []
         deferredBoardRowPages = [:]; deferredBoardRangeDepth = nil
-        dispatch(action: ["action": "Load",
-                          "args": ["model": "CatalogsWithExtra",
-                                   "args": ["type": NSNull(), "extra": []]]],
-                 field: "board")
-        dispatch(action: ["action": "CatalogsWithExtra",
-                          "args": ["action": "LoadRange", "args": ["start": 0, "end": requestedRows]]],
-                 field: "board")
+        guard dispatch(action: ["action": "Load",
+                                "args": ["model": "CatalogsWithExtra",
+                                         "args": ["type": NSNull(), "extra": []]]],
+                       field: "board") else { return }
+        if windowed {
+            // Load synchronously publishes request identities, with no title payloads yet.
+            // Select from this exact plan, never from the previous viewer or an add-on count.
+            guard let board = decode(CoreBoardState.self, field: "board") else { return }
+            let index = HomeCatalogueIndex(board: board, planning: true, disabled: ProfileStore.activeDisabledAddons())
+            let gated = HomeCatalogueStore.shared.owner == nil || HomeRailPreferences.shared.isHidden(.addonCatalogs)
+            let request = gated ? nil : homeDemand(index).range
+            // An empty tail settles the synthetic Load placeholders without reading a single
+            // catalogue when all rows are hidden or inside unopened folders.
+            dispatchHomeCatalogueRange(request ?? index.count...index.count)
+            if boardPageInFlight {
+                homeCatalogueIndex = index
+                homeCatalogueOwner = HomeCatalogueStore.shared.planningOwner
+            }
+            return
+        }
+        boardPageInFlight = dispatch(action: ["action": "CatalogsWithExtra",
+            "args": ["action": "LoadRange", "args": ["start": 0, "end": requestedRows]]], field: "board")
+        if boardPageInFlight { homeCatalogueOwner = HomeCatalogueStore.shared.planningOwner }
     }
 
     /// How wide a board window (catalog-row count) has been requested so far; grows as the user scrolls
@@ -3317,8 +3570,75 @@ final class CoreBridge: ObservableObject {
     /// Home was permanently capped at its first 30 catalogs.
     @MainActor
     func loadBoardNextPage(step: Int = 30) {
-        guard boardHasNextPage, !boardPageInFlight else { return }
+        guard boardHasNextPage, !boardPageInFlight, !usesHomeCatalogueWindow else { return }
         widenBoardRange(to: boardRowsLoaded + step)
+    }
+
+    private var homeCatalogueIndex: HomeCatalogueIndex? {
+        didSet { homeReleaseBoard = nil }
+    }
+    private var homeReleaseBoard: NativeHomeReleaseBoard?
+
+    /// A range request or an admitted plan does not prove who published the retained cards.
+    @MainActor var currentHomeReleaseBoard: HomeReleaseBoard? {
+        guard homeCatalogueAdmitted, let publication = homeReleaseBoard,
+              let target = captureNativeAcceptedNavigationTarget(),
+              target.navigation.owner.facade.sourceID == publication.sourceID,
+              target.receipt.owner.accountGeneration == publication.accountGeneration,
+              target.receipt.owner.profileID == publication.profileID,
+              target.receipt.owner.profileGeneration == publication.profileGeneration,
+              target.receipt.registry.generation == publication.registryGeneration else { return nil }
+        return publication.board
+    }
+    private var homeCatalogueOwner: HomeCatalogueStore.Owner?
+    private var homeCatalogueWindowActive = false
+
+    @MainActor private var usesHomeCatalogueWindow: Bool {
+        let store = HomeCatalogueStore.shared
+        return store.planningOwner != nil && (store.owner == nil || store.layout.customisesCatalogues || !CatalogPrefsStore.hidden().isEmpty
+            || HomeRailPreferences.shared.isHidden(.addonCatalogs))
+    }
+
+    @MainActor private func homeDemand(_ index: HomeCatalogueIndex) -> HomeCatalogueDemand {
+        let store = HomeCatalogueStore.shared
+        return index.demand(layout: store.layout, window: store.window,
+                            hidden: CatalogPrefsStore.hidden(), order: CatalogPrefsStore.order())
+    }
+
+    @MainActor var homeCatalogueAdmitted: Bool {
+        guard let owner = HomeCatalogueStore.shared.owner, owner == homeCatalogueOwner else { return false }
+        return boardPageInFlight || homeCatalogueIndex != nil
+    }
+
+    @MainActor var homeCatalogueDemand: HomeCatalogueDemand? {
+        guard let index = homeCatalogueIndex, homeCatalogueAdmitted, usesHomeCatalogueWindow else { return nil }
+        return homeDemand(index)
+    }
+
+    @MainActor private func dispatchHomeCatalogueRange(_ range: ClosedRange<Int>) {
+        boardPageInFlight = dispatch(action: ["action": "CatalogsWithExtra",
+            "args": ["action": "LoadRange", "args": ["start": range.lowerBound, "end": range.upperBound]]],
+            field: "board")
+    }
+
+    /// A page receipt is also the continuation for its next disjoint run. Never replace
+    /// a loading range, a retry or a horizontal page, even on an intermediate publication.
+    @MainActor func refreshHomeCatalogueDemand() {
+        guard !enginePublicationBlocked, let index = homeCatalogueIndex, !index.loading,
+              !boardPageInFlight, boardRowPageInFlight.isEmpty,
+              let owner = homeCatalogueOwner, owner == HomeCatalogueStore.shared.owner else { return }
+        if usesHomeCatalogueWindow {
+            homeCatalogueWindowActive = true
+            guard !HomeRailPreferences.shared.isHidden(.addonCatalogs),
+                  let range = homeDemand(index).range else { return }
+            dispatchHomeCatalogueRange(range)
+        } else if homeCatalogueWindowActive {
+            homeCatalogueWindowActive = false
+            // Reset resumes the ordinary first window. The separate Live and saved legacy
+            // order consumers still retain their explicit full-range behaviour.
+            if CatalogPrefsStore.order().isEmpty { widenBoardRange(to: 30) }
+            else { ensureCatalogOrderRangeLoaded(installedCatalogTotal: 0) }
+        }
     }
 
     /// Every non-restart widening shares the row-page fence, including late order hydration
@@ -3334,6 +3654,13 @@ final class CoreBridge: ObservableObject {
         dispatch(action: ["action": "CatalogsWithExtra",
                           "args": ["action": "LoadRange", "args": ["start": 0, "end": boardRowsLoaded]]],
                  field: "board")
+    }
+
+    /// A filtered Home row might have no remaining poster to carry its horizontal page trigger.
+    @MainActor func canLoadHomeWatchPage(_ row: CoreBoardRow) -> Bool {
+        guard let generation = row.pageGeneration, !row.pageFailed,
+              !boardRowExhausted.contains(row.engineIndex), !enginePublicationBlocked else { return false }
+        return nativeFacade?.canLoadHomeWatchPage(index: row.engineIndex, generation: generation) == true
     }
 
     /// Keep the settled page receipt when another row is busy. A refresh, owner change or
@@ -3418,6 +3745,7 @@ final class CoreBridge: ObservableObject {
     /// restoration that ran against an interim add-on roster.
     @MainActor
     private func ensureCatalogOrderRangeLoaded(installedCatalogTotal: Int) {
+        guard !usesHomeCatalogueWindow else { return }
         let needed = HomeCatalogLoadPolicy.fullLoadDepth(
             current: boardRowsLoaded,
             engineCatalogTotal: boardCatalogTotal,
@@ -3444,7 +3772,7 @@ final class CoreBridge: ObservableObject {
         // disabled / tombstone filters still apply where rows are built and listed.
         let needed = installedCatalogs(includeTombstoned: true, includeDisabled: true).count
         if boardRows.isEmpty {
-            loadBoard(rows: max(needed, 30))
+            loadBoard(rows: max(needed, 30), forLive: true)
             return
         }
         widenBoardRange(to: needed)
@@ -3487,18 +3815,10 @@ final class CoreBridge: ObservableObject {
         return discover.selectable.nextPage != nil
     }
     private var discoverPageInFlight = false
-    /// Fingerprint of the last `discover` payload actually published to `self.discover`. The engine
-    /// re-announces `discover` as changed on every LibraryChanged FOR FREE (`catalog_with_filters.rs`
-    /// returns `Effects::none()` for `LibraryChanged`, so `has_changed` is set with nothing actually
-    /// different), so the discover branch fires on every ~20-90s library tick. Comparing this fingerprint
-    /// against the RAW field bytes before decoding lets that branch skip the large-payload JSONDecoder
-    /// pass and the main-queue republish whenever the bytes are byte-identical to the last publish. It is
-    /// a change-detection fingerprint, NOT a parallel copy of engine-owned state: it covers every byte, so
-    /// any real change to `selected` or any catalog item always differs and always republishes. Reset to
-    /// nil wherever `self.discover` is cleared so a fresh load after a clear is never suppressed. Touched
-    /// only on main alongside the published Discover snapshot, so an old engine event cannot poison the
-    /// no-op gate for a newly settled profile.
-    private var discoverPublishedFingerprint: Int?
+    /// Share the last published receipt's immutable copy-on-write value. Encoding a dictionary
+    /// can reorder keys between calls, so comparing encoded bytes misses genuine repeats.
+    /// Clear this alongside Discover whenever the account or profile changes.
+    private var discoverPublishedFingerprint: DiscoverFingerprint?
 
     /// A card can disappear and reappear after the user has selected a different feed.
     @MainActor
@@ -3581,27 +3901,125 @@ final class CoreBridge: ObservableObject {
     private var searchLoaded = false
     @MainActor private var searchPageOptions: [VortxNativeCoreFacade.SearchPageOption] = []
     private let searchPublication = CoreSearchPublicationFence()
+    @MainActor private var stationSearch: (token: UUID, viewer: LiveStationAccess, items: [CoreMeta], revision: UUID, registry: UUID)?
+    @MainActor private var searchLibrary: (owner: PlaybackMutationTarget, revision: UUID)?
+
+    /// The compact rails collapse repeated IDs. An explicit refinement needs every
+    /// accepted catalogue row, still scoped to the original search and viewer.
+    struct TitleSearchRevision: Equatable {
+        struct Owner: Equatable {
+            let token, registry, settings: UUID
+        }
+        let owner: Owner
+        let page, library: UUID?
+    }
+
+    @MainActor func titleSearchRevision(for query: String) -> TitleSearchRevision? {
+        guard searchLoaded, !enginePublicationBlocked, SearchHistoryStore.currentViewer() != nil,
+              let registry = nativeRegistryBinding?.generation,
+              let token = searchPublication.capture(query: query.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return nil }
+        if let stationSearch {
+            guard stationSearch.token == token, stationSearch.registry == registry,
+                  stationSearch.viewer.isCurrentViewer else { return nil }
+        }
+        let saved = library != nil && searchLibrary?.owner.stillOwnsCurrentContext(core: self) == true
+        return .init(owner: .init(token: token, registry: registry, settings: installedSearchRevision),
+                     page: stationSearch?.revision, library: saved ? searchLibrary?.revision : nil)
+    }
+
+    @MainActor func titleSearchInputs(for query: String, revision: TitleSearchRevision) -> ([CoreMeta], [CoreCWItem])? {
+        guard titleSearchRevision(for: query) == revision else { return nil }
+        let membership = LiveStationPrivacy.membership
+        let cards = (stationSearch?.items ?? []).excludingUnboundLive(membership)
+        let saved = revision.library == nil ? [] : (library?.catalog ?? []).excludingUnboundLive(membership, always: true)
+        return (cards, saved)
+    }
+
     private struct SearchQueryEnvelope: Decodable {
         struct Selection: Decodable { let extra: [[String]]? }
         let selected: Selection?
     }
 
+    @Published private(set) var installedSearchRevision = UUID()
+
+    @MainActor
+    func installedSearchChoice(for transport: String) -> VortxNativeCoreFacade.SearchChoice? {
+        let profiles = ProfileStore.shared
+        guard !enginePublicationBlocked, !profiles.needsPicker, profiles.active?.isKids == false,
+              !profiles.isAddonDisabledForActive(base: transport),
+              let (facade, profile) = nativePlaybackBinding(captureNativePlaybackTarget()),
+              profile == profiles.activeID else { return nil }
+        return facade.installedSearchChoice(for: transport)
+    }
+
+    @MainActor
+    func setInstalledSearch(_ enabled: Bool, type: String, for transport: String,
+                            replacing choice: VortxNativeCoreFacade.SearchChoice) -> Bool {
+        guard let facade = nativeFacade, installedSearchChoice(for: transport) == choice else { return false }
+        let saved = facade.setInstalledSearch(enabled, type: type, for: transport, replacing: choice)
+        // Do not replay the last text against a different set of recipients.
+        nativeFacadeLock.withLock { nativeSearchRequestScope = nil }
+        searchLoaded = false
+        searchPageOptions = []
+        _ = searchPublication.prepare("")
+        stationSearch = nil
+        searchResults = []
+        searchSuggestions = []
+        searchIsLoading = false
+        installedSearchRevision = UUID()
+        return saved
+    }
+
+    /// Explicit single-provider searches also retain the original viewer and installation
+    /// through delayed title resolution, pagination and response delivery.
+    @MainActor
+    func captureInstalledSearch(for transport: String) -> (@Sendable (String) -> Bool)? {
+        guard let choice = installedSearchChoice(for: transport),
+              let reader = captureNativePlaybackReadCapability(captureNativePlaybackTarget()) else { return nil }
+        let identity = ProfileAddonPreferencesPolicy.identity(transport)
+        return { type in
+            choice.allows(type) && reader.isCurrent() && !ProfileStore.activeIsKids()
+                && !ProfileStore.activeDisabledAddons().contains(identity)
+                && reader.facade.installedSearchChoice(for: transport) == choice
+        }
+    }
+
+    @MainActor
+    func captureCinemetaSearch() -> AddonClient.TitleSearchPermit? {
+        let base = AddonClient.cinemeta + "/manifest.json"
+        guard let permitted = captureInstalledSearch(for: base),
+              let addon = addons.first(where: { $0.transportUrl == base }),
+              addon.manifest.id == "com.linvo.cinemeta" else { return nil }
+        let catalogs = addon.manifest.catalogs.filter { $0.id == "top" && $0.permitsSearch && addon.manifest.offers($0) }
+        return { type, query in
+            permitted(type) && catalogs.contains { $0.type == type && $0.accepts(query: query, skip: nil) }
+        }
+    }
+
     /// Call synchronously when the text changes, before starting a debounce. This retires the old
     /// query immediately; search(_:) still calls it for direct submissions and existing callers.
-    @MainActor
-    func prepareSearch(_ query: String) {
+    @MainActor @discardableResult
+    func prepareSearch(_ query: String) -> @MainActor () -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let prepared = searchPublication.prepare(trimmed)
-        guard prepared.changed else { return }
+        let owner = captureNativePlaybackTarget()
+        let current: @MainActor () -> Bool = { [weak self] in
+            guard let self, !ProfileStore.shared.needsPicker else { return false }
+            return self.searchPublication.accepts(prepared.token) && self.nativePlaybackTargetIsCurrent(owner)
+        }
+        guard prepared.changed else { return current }
         searchLoaded = false
         searchPageOptions = []
         dispatch(action: ["action": "Unload"], field: "search")
         let clear: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self, self.searchPublication.accepts(prepared.token) else { return }
+            self.stationSearch = nil
             self.searchResults = []; self.searchSuggestions = []
             self.searchIsLoading = trimmed.count >= 2
         }
         if Thread.isMainThread { clear() } else { DispatchQueue.main.async(execute: clear) }
+        return current
     }
 
     /// Fetch the planned search catalogs the app actually wants: indices `0...searchLoadRangeEnd`,
@@ -3660,16 +4078,17 @@ final class CoreBridge: ObservableObject {
             dispatch(action: ["action": "Unload"], field: "search")
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.searchPublication.accepts(token) else { return }
+                self.stationSearch = nil
                 self.searchResults = []
             }
             return
         }
-        searchLoaded = true
-        dispatch(action: ["action": "Load",
-                          "args": ["model": "CatalogsWithExtra",
-                                   "args": ["type": NSNull(), "extra": [["search", trimmed]]]]],
-                 field: "search")
-        loadSearchRange()
+        searchLoaded = dispatch(action: ["action": "Load",
+                                         "args": ["model": "CatalogsWithExtra",
+                                                  "args": ["type": NSNull(), "extra": [["search", trimmed]]]]],
+                                field: "search")
+        if searchLoaded { loadSearchRange() }
+        else { setSearchLoading(false, token: token) }
     }
 
     @MainActor
@@ -3759,7 +4178,8 @@ final class CoreBridge: ObservableObject {
     /// before replacing the selection so a late inline link or corrected ID always wins.
     static func emptyInlineMovieID(in details: CoreMetaDetails?) -> String? {
         guard let details, let selected = details.selected, selected.streamPath == nil,
-              selected.liveProvider == nil, selected.metaPath.resource == "meta", selected.metaPath.type == "movie",
+              selected.liveProvider == nil, selected.onDemandProvider == nil,
+              selected.metaPath.resource == "meta", selected.metaPath.type == "movie",
               details.streams.isEmpty, let inline = details.metaStreams, !inline.isEmpty else { return nil }
         let id = selected.metaPath.id
         guard !id.isEmpty, !id.hasPrefix("tt"), inline.allSatisfy({
@@ -3809,7 +4229,25 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func streamGroups() -> [CoreStreamSourceGroup] {
         guard let details = metaDetails else { return [] }
-        return assembleStreamGroups(details, streamId: nil) + indexerGroups(for: details, streamID: nil)
+        return admittedStreamGroups(details, streamID: nil)
+    }
+
+    @MainActor private func admittedStreamGroups(_ details: CoreMetaDetails, streamID: String?) -> [CoreStreamSourceGroup] {
+        guard details.selected?.onDemandProvider == nil else { return [] }
+        let groups = assembleStreamGroups(details, streamId: streamID) + indexerGroups(for: details, streamID: streamID)
+        guard LiveStationPrivacy.restrictsListings else { return groups }
+        if let selected = details.selected, LiveTypes.contains(selected.metaPath.type) || selected.liveProvider != nil {
+            guard let provider = selected.liveProvider, LiveTypes.contains(selected.metaPath.type),
+                  LiveStationPrivacy.permitsLookup(type: selected.metaPath.type, id: selected.metaPath.id, provider: provider)
+            else { return [] }
+            return groups.filter { LiveGuideChannel.digest($0.id) == provider }
+        }
+        guard details.meta?.indicatesLive != true else { return [] }
+        let membership = LiveStationPrivacy.membership
+        if let metadata = details.meta, let base = details.selectedEpisodeProvider,
+           !membership.permitsMetadata(metadata, from: base) { return [] }
+        return groups.excludingUnboundLive(membership,
+            id: streamID ?? details.selected?.streamPath?.id ?? details.selectedMetaID, titleID: details.selectedMetaID)
     }
 
     /// Management rows may be waiting for a just-replaced inventory to publish.
@@ -3914,7 +4352,7 @@ final class CoreBridge: ObservableObject {
     /// never bleed into a subsequent title or auto-next episode.
 
     @MainActor private func indexerGroups(for details: CoreMetaDetails, streamID: String?) -> [CoreStreamSourceGroup] {
-        guard details.selected?.liveProvider == nil,
+        guard details.selected?.liveProvider == nil, details.selected?.onDemandProvider == nil,
               let key = activeNZBIndexerKey, key.owner == NZBIndexerStore.captureScope().identity,
               key.titleID == details.meta?.id,
               key.streamID == (streamID ?? details.selected?.streamPath?.id),
@@ -3957,6 +4395,7 @@ final class CoreBridge: ObservableObject {
         guard var stream = try? JSONDecoder().decode(CoreStream.self, from: data) else { return nil }
         stream.indexerEvidence = UsenetIndexerRefusals.evidence(scope: scope, provider: provider,
                                                                link: release.enclosureURL.absoluteString)
+        stream.indexerEvidence?.bytes = release.size.flatMap { $0 > 0 ? $0 : nil }
         return stream
     }
 
@@ -4005,7 +4444,7 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func streamGroups(forStreamId streamId: String) -> [CoreStreamSourceGroup] {
         guard let details = metaDetails else { return [] }
-        return assembleStreamGroups(details, streamId: streamId) + indexerGroups(for: details, streamID: streamId)
+        return admittedStreamGroups(details, streamID: streamId)
     }
 
     /// Stream-addon load progress for one stream/episode id (see `streamLoadProgress`).
@@ -4052,7 +4491,7 @@ final class CoreBridge: ObservableObject {
         guard streamContributorSettlement(metaId: metaId, streamId: streamId) == .notDispatched,
               let data = metaLoadTargetLock.withLock({ nativeMetaRequestAction }),
               let action = try? JSONDecoder().decode(VortxJSON.self, from: data),
-              let args = action["args"]?["args"],
+              let args = action["args"]?["args"], args["onDemandProvider"] == nil,
               case .string(let type)? = args["metaPath"]?["type"], args["metaPath"]?["id"] == .string(metaId),
               case .string(let streamType)? = args["streamPath"]?["type"],
               args["streamPath"]?["id"] == .string(streamId) else { return }
@@ -4770,7 +5209,7 @@ final class CoreBridge: ObservableObject {
                   CredentialScopeRegistry.shared.isCurrent(credentialCapture) else { return }
             // The kernel has already selected the live title/episode and applied its tombstones.
             // Legacy owner floors/history unions must not resurrect superseded native rows.
-            self.continueWatching = preview
+            self.continueWatching = preview.excludingUnboundLive(LiveStationPrivacy.membership)
             if recordsHistoryReceipt, decodedPreview != nil {
                 self.recordAcceptedHistoryReceipt(
                     fields: ["continue_watching_preview"],
@@ -6389,6 +6828,22 @@ final class CoreBridge: ObservableObject {
         _ = json // The shared validation above remains identical on both build lanes.
         guard let nativeFacade, !enginePublicationBlocked,
               let nativeAction = try? JSONSerialization.data(withJSONObject: action) else { return false }
+        if field == "search", topLevelAction == "Load" {
+            let profiles = ProfileStore.shared
+            guard !profiles.needsPicker, let viewer = profiles.active,
+                  let reader = captureNativePlaybackReadCapability(captureNativePlaybackTarget()),
+                  viewer.id == reader.binding.profileID,
+                  reader.facade === nativeFacade, let registry = nativeFacade.registryBinding,
+                  registry.profileID == reader.binding.profileID.uuidString else { return false }
+            let credential = reader.binding.credential, profile = reader.binding.profileID
+            let installed = reader.originalInstallationIsCurrent, active = reader.originalEpochIsCurrent
+            let hidden = Set(profiles.effectiveDisabledAddons(for: viewer))
+            return nativeFacade.dispatchSearch(data: nativeAction, registry: registry, hidden: hidden) {
+                installed() && active() && CredentialScopeRegistry.shared.isCurrent(credential)
+                    && ProfileSelectionRead.snapshot()?.activeID == profile
+                    && ProfileStore.activeDisabledAddons() == hidden
+            }
+        }
         let accepted = nativeFacade.dispatch(data: nativeAction, field: field)
         if !accepted { NSLog("[CoreBridge] native action rejected: %@", nativeFacade.lastFailure ?? "unbound") }
         return accepted
@@ -6430,19 +6885,6 @@ final class CoreBridge: ObservableObject {
         return decoder
     }()
 
-    /// A cheap content fingerprint over EVERY byte of a raw engine-state field (length folded in first as
-    /// a fast discriminator). Used to suppress a redundant decode + republish when the engine re-announces
-    /// a field whose serialized bytes are byte-identical to the last publish. Because it hashes the whole
-    /// payload, any real change to the field changes the fingerprint, so a comparison against it can only
-    /// drop a genuine no-op, never a real change. `Hasher` is seeded per process, which is all this needs:
-    /// a fingerprint is only ever compared against another taken in the same run.
-    private static func fieldFingerprint(_ data: Data) -> Int {
-        var hasher = Hasher()
-        hasher.combine(data.count)
-        data.withUnsafeBytes { hasher.combine(bytes: $0) }
-        return hasher.finalize()
-    }
-
     // MARK: Event callback (invoked from a Rust worker thread)
 
     /// The native callback lane never enters handleEvent(Data). Its original producer and
@@ -6450,7 +6892,7 @@ final class CoreBridge: ObservableObject {
     private struct NativeLegacyWork: Sendable {
         let receipt: VortxNativeCoreFacade.ChangeReceipt
         let fields: Set<String>
-        let discoverFingerprint: Int?
+        let discoverFingerprint: DiscoverFingerprint?
         let discoverPageInFlight: Bool
         let includesContinueWatching: Bool
     }
@@ -6458,9 +6900,21 @@ final class CoreBridge: ObservableObject {
         let isLoading: Bool
         let items: [CoreMeta]
     }
+    private final class DiscoverFingerprint: Sendable {
+        let source: VortxJSON
+        init(_ source: VortxJSON) { self.source = source }
+    }
     private struct NativeLegacyDiscoverSample: Sendable {
-        let fingerprint: Int
+        let fingerprint: DiscoverFingerprint
         let value: CoreDiscover?
+
+        func shouldPublish(over current: DiscoverFingerprint?, work: NativeLegacyWork, pageInFlight: Bool) -> Bool {
+            if pageInFlight { return true }
+            // Reuse the worker's comparison unless another publication intervened or paging
+            // bypassed it. In particular, two concurrent decodes of the same change publish once.
+            if !work.discoverPageInFlight, current === work.discoverFingerprint { return true }
+            return fingerprint.source != current?.source
+        }
     }
     private struct NativeLegacySample: Sendable {
         let context: CoreCtx?
@@ -6477,8 +6931,25 @@ final class CoreBridge: ObservableObject {
         let hidden: Set<String>
         let order: CatalogOrderSnapshot
     }
+    private struct NativeHomeReleaseBoard: Sendable {
+        let sourceID, accountGeneration, profileGeneration, registryGeneration: UUID
+        let profileID: String
+        let board: HomeReleaseBoard
+
+        init(_ receipt: VortxNativeCoreFacade.ChangeReceipt) {
+            sourceID = receipt.sourceID
+            accountGeneration = receipt.accountGeneration
+            profileID = receipt.profileID
+            profileGeneration = receipt.profileGeneration
+            registryGeneration = receipt.registryGeneration
+            board = HomeReleaseBoard(receipt.values["board"], registry: receipt.registryGeneration)
+        }
+    }
+
     private struct NativeLegacyBoardSample: Sendable {
+        let releaseBoard: NativeHomeReleaseBoard
         let state: CoreBoardState?
+        let index: HomeCatalogueIndex?
         let rows: [CoreBoardRow]
         #if os(tvOS)
         let shelf: NativeShelfCatalogBoard
@@ -6494,7 +6965,7 @@ final class CoreBridge: ObservableObject {
     }
 
     /// Cheap query lookup from the original Sendable value. The actual search board parse,
-    /// per-catalog loading walk and result deduplication remain in the detached worker.
+    /// per-catalog loading walk and provider attribution remain in the detached worker.
     private static func nativeLegacySearchQuery(_ receipt: VortxNativeCoreFacade.ChangeReceipt) -> String? {
         for entry in receipt.values["search"]?["selected"]?["extra"]?.array ?? [] {
             guard let pair = entry.array, pair.count == 2, pair[0] == .string("search"),
@@ -6513,6 +6984,14 @@ final class CoreBridge: ObservableObject {
               receipt.sourceID == event.sourceID else { return }
         admitNativeLegacyChange(legacyFields: legacyFields, receipt: receipt,
             origin: origin, recordsCoarseEvent: true)
+        // History can change without changing a filtered Library or the resume queue.
+        // Wake the optional Home reader without widening the public presentation packet.
+        guard receipt.fields.contains("native_history") || receipt.fields.contains("native_playback"),
+              nativeCallbackOriginIsCurrent(origin), origin.producer.acceptsChange(receipt) else { return }
+        let target = captureNativePlaybackTarget()
+        guard case .native(let binding?) = target, binding.profileID.uuidString == receipt.profileID,
+              binding.accountGeneration == receipt.accountGeneration, binding.credential == origin.credential else { return }
+        homeHistoryPublished.send(target)
     }
 
     /// An explicit HOST receipt is distinct from a source callback. Initial native
@@ -6629,13 +7108,10 @@ final class CoreBridge: ObservableObject {
         }
         var discover: NativeLegacyDiscoverSample?
         if work.fields.contains("discover"), let value = values["discover"],
+           work.discoverPageInFlight || value != work.discoverFingerprint?.source,
            let data = try? JSONEncoder().encode(value) {
-            let fingerprint = fieldFingerprint(data)
-            // A byte-identical final page must still settle an existing page request.
-            if fingerprint != work.discoverFingerprint || work.discoverPageInFlight {
-                let decoded = try? JSONDecoder().decode(CoreDiscover.self, from: data)
-                discover = .init(fingerprint: fingerprint, value: decoded)
-            }
+            let decoded = try? JSONDecoder().decode(CoreDiscover.self, from: data)
+            discover = .init(fingerprint: DiscoverFingerprint(value), value: decoded)
         }
         let library = work.fields.contains("library")
             ? nativeLegacyDecode(CoreLibrary.self, value: values["library"]) : nil
@@ -6650,11 +7126,19 @@ final class CoreBridge: ObservableObject {
                     return content.isLoading
                 }
             }
-            var seen = Set<[String]>()
-            var unique: [CoreMeta] = []
-            for item in catalogs.flatMap({ $0 }).compactMap({ $0.content?.ready }).flatMap({ $0 })
-                where seen.insert(item.catalogIdentity).inserted { unique.append(item) }
-            search = .init(isLoading: isLoading, items: unique)
+            var items: [CoreMeta] = []
+            for page in catalogs.joined() {
+                guard let ready = page.content?.ready else { continue }
+                let provider = LiveGuideChannel.digest(page.request.base)
+                let catalog = LiveGuideChannel.digest(CatalogLayoutKey.make(base: page.request.base,
+                    type: page.request.path.type, id: page.request.path.id))
+                for var item in ready {
+                    item.listingProvider = provider
+                    item.listingCatalog = catalog
+                    items.append(item)
+                }
+            }
+            search = .init(isLoading: isLoading, items: items)
         }
         let local = work.fields.contains("local_search")
             ? nativeLegacyDecode(CoreLocalSearchState.self, value: values["local_search"]) : nil
@@ -6680,9 +7164,9 @@ final class CoreBridge: ObservableObject {
         }
         if let next = sample.discover,
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
-           next.fingerprint != discoverPublishedFingerprint || discoverPageInFlight {
+           next.shouldPublish(over: discoverPublishedFingerprint, work: work, pageInFlight: discoverPageInFlight) {
             discoverPublishedFingerprint = next.fingerprint
-            discover = next.value
+            discover = next.value?.excludingUnboundLive(LiveStationPrivacy.membership)
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
                next.value?.isLoadingPage != true { discoverPageInFlight = false }
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "discover"),
@@ -6705,11 +7189,14 @@ final class CoreBridge: ObservableObject {
             searchIsLoading = search.isLoading
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "search"),
                searchPublication.accepts(searchToken),
-               !search.isLoading || !search.items.isEmpty { searchResults = search.items }
+               !search.isLoading || !search.items.isEmpty {
+                stationSearch = (searchToken, LiveStationAccess(), search.items, UUID(), receipt.registryGeneration)
+                searchResults = search.items.visibleSearch(LiveStationPrivacy.membership)
+            }
         }
         if work.fields.contains("local_search"),
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "local_search") {
-            searchSuggestions = sample.suggestions
+            searchSuggestions = sample.suggestions.excludingUnboundLive(LiveStationPrivacy.membership)
         }
     }
 
@@ -6754,10 +7241,12 @@ final class CoreBridge: ObservableObject {
         if fields.contains("library"),
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
            CredentialScopeRegistry.shared.isCurrent(origin.credential) {
-            library = value
+            searchLibrary = nil
+            library = value?.excludingUnboundLive(LiveStationPrivacy.membership)
             if value != nil,
                nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
                CredentialScopeRegistry.shared.isCurrent(origin.credential) {
+                searchLibrary = (captureNativePlaybackTarget(), UUID())
                 recordAcceptedHistoryReceipt(fields: ["library"],
                     publicationToken: origin.publication, credentialCapture: origin.credential)
             }
@@ -6771,7 +7260,7 @@ final class CoreBridge: ObservableObject {
             let isLatest = cwGeneration == continueWatchingRebuildGeneration
             continueWatchingRebuildLock.unlock()
             if isLatest {
-                continueWatching = preview?.items ?? []
+                continueWatching = preview?.items.excludingUnboundLive(LiveStationPrivacy.membership) ?? []
                 continueWatchingRebuildLock.lock()
                 let stillLatest = cwGeneration == continueWatchingRebuildGeneration
                 continueWatchingRebuildLock.unlock()
@@ -6822,19 +7311,28 @@ final class CoreBridge: ObservableObject {
             guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
                   self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
             self.boardCatalogTotal = sample.state?.catalogs.count ?? 0
+            self.homeCatalogueIndex = sample.index
+            self.homeCatalogueOwner = HomeCatalogueStore.shared.planningOwner
             #if os(tvOS)
             // The synchronous publisher first announces the old board. Never pair it with the new grant.
             self.shelfCatalogBoard = nil
             #endif
-            self.boardRows = sample.rows
+            self.stationViewer = LiveStationAccess()
+            self.stationInventory = sample.rows
+            self.boardRows = sample.rows.excludingUnboundLive(LiveStationPrivacy.membership)
             guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
                   self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
+            self.refreshLiveProtection(boardRefresh: true)
+            guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
+                  self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") else { return }
+            self.homeReleaseBoard = sample.releaseBoard
             #if os(tvOS)
             if self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "addon_management") {
                 self.shelfCatalogBoard = sample.shelf
             }
             #endif
             self.boardPageInFlight = false
+            self.refreshHomeCatalogueDemand()
             if !CatalogPrefsStore.order().isEmpty {
                 self.ensureCatalogOrderRangeLoaded(installedCatalogTotal: 0)
                 guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
@@ -6879,6 +7377,7 @@ final class CoreBridge: ObservableObject {
             var row = CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
                                    type: request.path.type, items: items, engineIndex: engineIndex)
             row.pageGeneration = catalog.last?.pageGeneration
+            row.pageIncomplete = catalog.contains { $0.content?.ready == nil }
             if case .err = catalog.last?.content { row.pageFailed = true }
             rows.append(row)
         }
@@ -6886,10 +7385,11 @@ final class CoreBridge: ObservableObject {
             let left = preferences.order.rank(lhs.element.id), right = preferences.order.rank(rhs.element.id)
             return left != right ? left < right : lhs.offset < rhs.offset
         }.map(\.element)
+        let index = board.map { HomeCatalogueIndex(board: $0, disabled: preferences.disabled) }
         #if os(tvOS)
-        return .init(state: board, rows: ordered, shelf: NativeShelfCatalogBoard(receipt: receipt, board: board))
+        return .init(releaseBoard: .init(receipt), state: board, index: index, rows: ordered, shelf: NativeShelfCatalogBoard(receipt: receipt, board: board))
         #else
-        return .init(state: board, rows: ordered)
+        return .init(releaseBoard: .init(receipt), state: board, index: index, rows: ordered)
         #endif
     }
 
@@ -7007,6 +7507,7 @@ final class CoreBridge: ObservableObject {
             var row = CoreBoardRow(id: key, title: titles[key] ?? request.path.id,
                                    type: request.path.type, items: items, engineIndex: engineIndex)
             row.pageGeneration = catalog.last?.pageGeneration
+            row.pageIncomplete = catalog.contains { $0.content?.ready == nil }
             if case .err = catalog.last?.content { row.pageFailed = true }
             rows.append(row)
         }
@@ -7031,7 +7532,9 @@ final class CoreBridge: ObservableObject {
     /// catalog manager never lists a ghost entry for an add-on the user uninstalled (#121).
     @MainActor
     var allCatalogs: [CatalogInfo] {
-        installedCatalogs(includeTombstoned: false, includeDisabled: false)
+        let restricted = LiveStationPrivacy.restrictsListings || LiveStationPrivacy.settingsLocked
+        return installedCatalogs(includeTombstoned: false, includeDisabled: false)
+            .excludingUnboundLive(restricted, type: \.type)
     }
 
     /// Normalized transport URLs of engine-ctx add-ons the user REMOVED (durable `AddonTombstones`)
@@ -7062,7 +7565,7 @@ final class CoreBridge: ObservableObject {
         for addon in ctx.profile.addons {
             guard !disabledAddons.contains(ProfileAddonPreferencesPolicy.identity(addon.transportUrl)) else { continue }
             guard !ghostBases.contains(AddonTombstones.normalize(addon.transportUrl)) else { continue }
-            for catalog in addon.manifest.catalogs {
+            for catalog in addon.manifest.catalogs where includeDisabled || catalog.permitsHome {
                 let key = Self.catalogKey(base: addon.transportUrl, type: catalog.type, id: catalog.id)
                 guard seen.insert(key).inserted else { continue }
                 out.append(CatalogInfo(key: key,
@@ -7080,16 +7583,72 @@ final class CoreBridge: ObservableObject {
         let rows = buildBoardRows()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.publicationStillCurrent(publicationToken) else { return }
-            self.boardRows = rows
+            self.stationViewer = LiveStationAccess()
+            self.stationInventory = rows
+            self.boardRows = rows.excludingUnboundLive(LiveStationPrivacy.membership)
+            guard self.publicationStillCurrent(publicationToken) else { return }
+            self.refreshLiveProtection(boardRefresh: true)
+            self.refreshHomeCatalogueDemand()
         }
     }
 
-    /// The Home board rows whose content type is Live TV (tv / channel / events), for the Live
-    /// surface. Derived from the already-published `boardRows`, so it tracks the engine's catalog
-    /// state live without a second decode and stays correct as add-ons are installed/removed.
+    /// Raw membership is needed to detect duplicate stations across protected groups.
+    /// UI, guide and playback must resolve selections through LiveStationAccess.
     @MainActor
     var liveBoardRows: [CoreBoardRow] {
-        boardRows.filter { LiveTypes.contains($0.type) }
+        guard stationViewer?.isCurrentViewer == true else { return [] }
+        return stationInventory.filter { LiveTypes.contains($0.type) }
+    }
+
+    /// The ordinary, lock-filtered board may briefly outlive its original viewer.
+    @MainActor var liveOnDemandRows: [CoreBoardRow] {
+        guard stationViewer?.isCurrentViewer == true else { return [] }
+        return boardRows
+    }
+
+    /// Invalidate already-published, unbound content synchronously. A subscriber can
+    /// switch profiles during any setter, so never replay the previous viewer's rows.
+    @MainActor func refreshLiveProtection(boardRefresh: Bool = false) {
+        let target = PlaybackMutationTarget.capture(core: self)
+        let revision = LiveTVPreferences.shared.layoutRevision
+        func current() -> Bool {
+            target.stillOwnsCurrentContext(core: self) && revision == LiveTVPreferences.shared.layoutRevision
+        }
+        let membership = LiveStationPrivacy.membership
+        guard current() else { return }
+        let changed = LiveStationPrivacy.shared.publish(membership)
+        guard current() else { return }
+        if !boardRefresh { boardRows = stationInventory.excludingUnboundLive(membership) }
+        guard current(), !boardRefresh || changed else { return }
+        discoverPublishedFingerprint = nil
+        #if os(tvOS)
+        defer {
+            if current() { TopShelfSnapshotWriter.publishCurrent() }
+        }
+        #endif
+        if let stationSearch, stationSearch.viewer.isCurrentViewer, searchPublication.accepts(stationSearch.token) {
+            searchResults = stationSearch.items.visibleSearch(membership)
+        } else if membership.restricted {
+            searchResults = searchResults.excludingUnboundLive(membership)
+        }
+        guard current(), membership.restricted else { return }
+        discover = discover?.excludingUnboundLive(membership)
+        guard current() else { return }
+        searchSuggestions = searchSuggestions.excludingUnboundLive(membership)
+        guard current() else { return }
+        library = library?.excludingUnboundLive(membership)
+        guard current() else { return }
+        continueWatching = continueWatching.excludingUnboundLive(membership)
+        guard current() else { return }
+        if let details = metaDetails, let selection = details.selected {
+            if LiveTypes.contains(selection.metaPath.type) {
+                if !boardRefresh || !LiveStationPrivacy.permitsLookup(type: selection.metaPath.type,
+                    id: selection.metaPath.id, provider: selection.liveProvider) { unloadMeta() }
+            } else if Self.protectedMetadata(details, membership: membership) != details {
+                // Retire the old frame and its outstanding source callbacks together.
+                unloadMeta()
+            }
+        }
     }
 
     #if os(tvOS)
@@ -7272,7 +7831,9 @@ extension CoreBridge {
         }
 
         func interleaved<T>(from items: [T], typeAt: KeyPath<T, String>, nameAt: KeyPath<T, String>) -> [String] {
-            let filtered = items.filter { keep($0[keyPath: nameAt]) }
+            // Station discovery uses the visible, provider-bound local row.
+            // Never send a private station alias back as a suggested query.
+            let filtered = items.filter { !LiveGuideChannel.isLinearType($0[keyPath: typeAt]) && keep($0[keyPath: nameAt]) }
             let movies = filtered.filter { $0[keyPath: typeAt] == "movie" }
             let series = filtered.filter { $0[keyPath: typeAt] == "series" }
             let other  = filtered.filter { $0[keyPath: typeAt] != "movie" && $0[keyPath: typeAt] != "series" }
@@ -7284,10 +7845,27 @@ extension CoreBridge {
             return mixed + other.map { $0[keyPath: nameAt] }
         }
 
-        let watching     = continueWatching.map(\.name).filter { keep($0) }
+        let watching     = continueWatching.filter { !LiveGuideChannel.isLinearType($0.type) }.map(\.name).filter { keep($0) }
         let engineMixed  = interleaved(from: searchSuggestions, typeAt: \.type, nameAt: \.name)
         let resultsMixed = interleaved(from: searchResults,     typeAt: \.type, nameAt: \.name)
-        let board        = boardRows.flatMap(\.items).filter { keep($0.name) }.map(\.name)
+        // Home remains unchanged. Its cached titles are suggestions only for the
+        // current viewer's still-enabled search sources.
+        var allowedRows: [String: VortxNativeCoreFacade.SearchChoice] = [:]
+        if let nativeFacade, !ProfileStore.shared.needsPicker, let viewer = ProfileStore.shared.active {
+            let hidden = Set(ProfileStore.shared.effectiveDisabledAddons(for: viewer))
+            for addon in addons {
+                guard !hidden.contains(ProfileAddonPreferencesPolicy.identity(addon.transportUrl)),
+                      let choice = nativeFacade.installedSearchChoice(for: addon.transportUrl),
+                      !choice.explicitOnly else { continue }
+                for catalog in addon.manifest.catalogs where choice.allows(catalog.type) {
+                    allowedRows[Self.catalogKey(base: addon.transportUrl, type: catalog.type, id: catalog.id)] = choice
+                }
+            }
+        }
+        let board = boardRows.flatMap { row -> [String] in
+            guard !LiveGuideChannel.isLinearType(row.type), let choice = allowedRows[row.id] else { return [] }
+            return row.items.compactMap { !LiveGuideChannel.isLinearType($0.type) && choice.allows($0.type) && keep($0.name) ? $0.name : nil }
+        }
 
         return Array((watching + engineMixed + resultsMixed + board).prefix(10))
     }
@@ -8021,7 +8599,9 @@ extension CoreBridge {
         }
         func credentialBoundary() { core?.receiveNativeCredentialBoundary() }
         func flushOnQuit() { core?.flushNativeProgress(waitUpTo: 2) }
-        func applyPlayerActive(_ on: Bool) { core?.applyPlayerActiveOnOwner(on) }
+        func applyPlayerActive(_ on: Bool, flushProgressOnExit: Bool) {
+            core?.applyPlayerActiveOnOwner(on, flushProgressOnExit: flushProgressOnExit)
+        }
     }
 
     @MainActor private func nativeCallbackSourceIsCurrent(_ origin: NativeCallbackOrigin) -> Bool {
@@ -8115,14 +8695,21 @@ extension CoreBridge {
 
     /// Preserve the existing queued player-depth transition, including nested
     /// public calls from observers, without sending a mixed weak Bridge capture.
-    @MainActor func setPlayerActive(_ on: Bool) {
+    @MainActor func setPlayerActive(_ on: Bool, flushProgressOnExit: Bool = true) {
         let receiver = nativeCallbackReceiver
-        DispatchQueue.main.async { MainActor.assumeIsolated { receiver.applyPlayerActive(on) } }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { receiver.applyPlayerActive(on, flushProgressOnExit: flushProgressOnExit) }
+        }
     }
-    @MainActor private func applyPlayerActiveOnOwner(_ on: Bool) {
+    @MainActor private func applyPlayerActiveOnOwner(_ on: Bool, flushProgressOnExit: Bool) {
         playerActiveDepth = max(0, playerActiveDepth + (on ? 1 : -1))
         let active = playerActiveDepth > 0
-        if !active, playerActive { flushNativeProgress() }
+        // Keep a normal player's pending flush if its close overlaps a private presentation.
+        if !on, playerActive, flushProgressOnExit { playerProgressFlushPending = true }
+        if !active, playerProgressFlushPending {
+            playerProgressFlushPending = false
+            flushNativeProgress()
+        }
         if playerActive != active { playerActive = active }
         playerActiveSnapshotState.withLock { $0 = active }
     }
@@ -8179,7 +8766,8 @@ extension CoreBridge {
     /// The small wire action is constructed without decoding resident metadata.
     /// Invalid/incomplete stream arguments preserve the current null-stream-path policy.
     private static func nativeDirectMetadataLoadAction(type: String, id: String,
-        streamType: String?, streamID: String?, liveProvider: String? = nil) -> VortxJSON {
+        streamType: String?, streamID: String?, liveProvider: String? = nil, guessStream: Bool = true,
+        onDemandProvider: String? = nil) -> VortxJSON {
         let stream: VortxJSON
         if let streamType, let streamID {
             stream = .object(["resource": .string("stream"), "type": .string(streamType),
@@ -8188,8 +8776,9 @@ extension CoreBridge {
         var args: [String: VortxJSON] = [
             "metaPath": .object(["resource": .string("meta"), "type": .string(type),
                 "id": .string(id), "extra": .array([])]),
-            "guessStream": .bool(true), "streamPath": stream]
+            "guessStream": .bool(guessStream), "streamPath": stream]
         if let liveProvider { args["liveProvider"] = .string(liveProvider) }
+        if let onDemandProvider { args["onDemandProvider"] = .string(onDemandProvider) }
         return .object(["action": .string("Load"), "args": .object([
             "model": .string("MetaDetails"), "args": .object(args)])])
     }
@@ -8255,18 +8844,98 @@ extension CoreBridge {
     @MainActor
     func loadMeta(type: String, id: String, streamType: String? = nil, streamId: String? = nil,
                   liveProvider: String? = nil) {
-        let action = Self.nativeDirectMetadataLoadAction(type: type, id: id,
-            streamType: streamType, streamID: streamId, liveProvider: liveProvider)
-        guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return }
+        _ = loadDirectMetadata(type: type, id: id, streamType: streamType, streamId: streamId,
+                               liveProvider: liveProvider, guessStream: true)
+    }
+
+    /// A preview requests only the series inventory. A later navigation, even to the same
+    /// series, retires this request before a redraw, skip or cancellation can touch its slot.
+    @MainActor
+    func beginSeriesMixPreview(id: String) -> (@MainActor () -> Bool)? {
+        guard let host = loadDirectMetadata(type: "series", id: id, streamType: nil, streamId: nil,
+                                            liveProvider: nil, guessStream: false) else { return nil }
+        return seriesMixOwner(host)
+    }
+
+    /// Only the explicit Play action can replace its preview with an episode stream request.
+    @MainActor
+    func beginSeriesMixPlay(id: String, videoID: String) -> (@MainActor () -> Bool)? {
+        guard let host = loadDirectMetadata(type: "series", id: id, streamType: "series", streamId: videoID,
+                                            liveProvider: nil, guessStream: true) else { return nil }
+        return seriesMixOwner(host)
+    }
+
+    /// A caller can inspect only its own installed catalogue. The returned receipt
+    /// expires on a newer selection, registry, viewer or account.
+    @MainActor func beginOnDemandLookup(type: String, id: String, provider: String,
+                                        videoID: String?) -> (current: @MainActor () -> Bool, release: @MainActor () -> Void)? {
+        let access = LiveStationAccess()
+        guard access.allowsAlternatives, let catalogue = access.catalogue,
+              LiveStationPrivacy.current != nil, type == "movie" || type == "series",
+              !catalogue.visible.membership.unavailable(provider),
+              !catalogue.visible.membership.withholds(id, provider: provider),
+              videoID.map({ !catalogue.visible.membership.withholds($0, provider: provider) }) != false,
+              let host = loadDirectMetadata(type: type, id: id, streamType: videoID == nil ? nil : type,
+                                            streamId: videoID, liveProvider: nil, guessStream: false,
+                                            onDemandProvider: provider),
+              let owns = seriesMixOwner(host) else { return nil }
+        // Losing viewing rights must still let this visit discard its own result. Never unload a successor.
+        return (current: { access.allowsAlternatives && access.catalogue?.id == catalogue.id && owns() },
+                release: { [weak self] in if owns() { self?.unloadMeta() } })
+    }
+
+    @MainActor func onDemandMovieUnclaimed(_ id: String) -> Bool {
+        guard !enginePublicationBlocked, let selection = ownedMetadataSelection,
+              let viewer = stationViewer, viewer.isCurrentViewer else { return false }
+        return nativeFacade?.onDemandMovieUnclaimed(id, expected: selection) == true
+    }
+
+    @MainActor func onDemandFrame(provider: String) -> VortxJSON? {
+        guard let raw = playerBindingDetails(), raw["selected"]?["onDemandProvider"] == .string(provider),
+              raw["selected"]?["liveProvider"] == nil else { return nil }
+        return raw
+    }
+
+    @MainActor
+    func beginCWSourceLookup(type: String, id: String, videoID: String?) -> (@MainActor () -> Bool)? {
+        guard type == "series" || type == "movie",
+              let host = loadDirectMetadata(type: type, id: id, streamType: videoID == nil ? nil : type,
+                                            streamId: videoID, liveProvider: nil, guessStream: videoID != nil)
+        else { return nil }
+        return seriesMixOwner(host)
+    }
+
+    @MainActor
+    private func seriesMixOwner(_ host: NativeMetadataHostRequest) -> (@MainActor () -> Bool)? {
+        // A provider or account change can replay the same host request under a new owner.
+        guard let intent = ownedMetadataIntent, intent.host.identity == host.identity,
+              intent.host.request == host.request, let selection = ownedMetadataSelection else { return nil }
+        return { [weak self] in
+            guard let self, self.ownedMetadataSelection == selection,
+                  self.nativeMetadataIntentIsCurrent(intent) else { return false }
+            return intent.owner.facade.metadataSelectionIsCurrent(selection)
+        }
+    }
+
+    @MainActor
+    private func loadDirectMetadata(type: String, id: String, streamType: String?, streamId: String?,
+                                    liveProvider: String?, guessStream: Bool,
+                                    onDemandProvider: String? = nil) -> NativeMetadataHostRequest? {
+        guard LiveStationPrivacy.permitsLookup(type: type, id: id, provider: liveProvider) else { return nil }
+        let action = Self.nativeDirectMetadataLoadAction(type: type, id: id, streamType: streamType,
+            streamID: streamId, liveProvider: liveProvider, guessStream: guessStream,
+            onDemandProvider: onDemandProvider)
+        guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return nil }
         // Plain replacement state is established BEFORE cancelling either old task.
         appleCWMetaRefreshRequest = nil
         appleCWMetaRefreshReceipt = nil
         appleCWMetaRefreshDetails = nil
         refindRequest = nil
         guard startNativeMetadataDirectEntry(entry, refind: refindGeneration,
-            invalidateIndexer: true) else { return }
+            invalidateIndexer: true) else { return nil }
         let selected = metaDetails?.selected
-        let sameMeta = selected?.liveProvider == liveProvider && selected?.metaPath.resource == "meta"
+        let sameMeta = selected?.liveProvider == liveProvider && selected?.onDemandProvider == onDemandProvider
+            && selected?.metaPath.resource == "meta"
             && selected?.metaPath.type == type && selected?.metaPath.id == id
         let sameStream: Bool
         if let streamType, let streamId {
@@ -8275,9 +8944,10 @@ extension CoreBridge {
         } else { sameStream = selected?.streamPath == nil }
         // Preserve a ready same-route presentation without a second live Facade read.
         // The source-owned host seed handles same-load no-op and subsequent resources.
-        if !(sameMeta && sameStream && metaDetails?.meta != nil) {
+        if !guessStream || !(sameMeta && sameStream && metaDetails?.meta != nil) {
             _ = clearNativeMetadataForDirectEntry(entry)
         }
+        return entry.host
     }
 
     /// Replace actual unloadMeta. Failed native admission cannot clear a successor.
@@ -8325,6 +8995,7 @@ extension CoreBridge {
     @MainActor
     func refindSources(type: String, id: String, streamType: String? = nil, streamId: String? = nil,
                        liveProvider: String? = nil) {
+        guard LiveStationPrivacy.permitsLookup(type: type, id: id, provider: liveProvider) else { return }
         let action: VortxJSON = .object(["action": .string("Unload")])
         guard let entry = prepareNativeMetadataDirectEntry(action: action) else { return }
         appleCWMetaRefreshRequest = nil
@@ -8453,6 +9124,7 @@ extension CoreBridge {
     private struct NativeMetadataSample: Sendable {
         let details: CoreMetaDetails?
         let status: StreamAddonStatusProjection?
+        let reuse: NativeStreamDecodeReuse?
     }
     @MainActor private final class NativeMetadataDecodeReceiver {
         private weak var core: CoreBridge?
@@ -8573,8 +9245,14 @@ extension CoreBridge {
         let primary = ownedMetadataTask, overlay = ownedMetadataOverlayTask
         ownedMetadataTask = nil; ownedMetadataOverlayTask = nil
         ownedMetadataDecode = UUID(); ownedMetadataOverlayDecode = UUID()
+        let request = ownedMetadataIntent?.host.request
+        let retries = sourceRetries
         ownedMetadataIntent = nil; ownedMetadataSelection = nil
-        return { primary?.cancel(); overlay?.cancel() }
+        return {
+            primary?.cancel()
+            overlay?.cancel()
+            if let request { retries.cancel(request: request) }
+        }
     }
 
     @MainActor @discardableResult
@@ -8594,8 +9272,11 @@ extension CoreBridge {
         // NO B or M held across F dispatch/drain; F -> W insertion remains actual
         // committed admission. Synchronous notification may retire this intent.
         let name = intent.host.action["action"] == .string("Load") ? "Load MetaDetails" : "Unload"
+        let focusedLookup = SourceFocus.shared.take(action: intent.host.action,
+            fresh: intent.refresh != nil || refindRequest != nil)
         guard let selection = intent.owner.facade.dispatchMetadata(intent.host.action,
-            expected: intent.owner.navigation, admissionFence: nativeMetadataAdmissionFence, original: original) else {
+            expected: intent.owner.navigation, admissionFence: nativeMetadataAdmissionFence, original: original,
+            focusedLookup: focusedLookup) else {
             let failure = intent.owner.facade.lastFailure ?? "unbound"
             NSLog("[CoreBridge] native action rejected: %@", failure)
             VXProbe.log("engine", "refused \(name) -> meta_details reason=\(failure)")
@@ -8647,7 +9328,9 @@ extension CoreBridge {
     /// owner is recaptured. Old work is detached and cancelled before the new dispatch, as on any host entry.
     @MainActor @discardableResult
     private func redispatchOwnedMetadataIntent(_ intent: NativeMetadataIntent, cause: String) -> Bool {
-        guard ownedMetadataIntent?.identity == intent.identity,
+        // A different owner must choose an installed on-demand source again.
+        guard intent.host.action["args"]?["args"]?["onDemandProvider"] == nil,
+              ownedMetadataIntent?.identity == intent.identity,
               ownedMetadataIntent?.host.request == intent.host.request,
               ownedMetadataHostRequestIsCurrent(intent.host),
               appleCWMetaRefreshRequest?.generation == intent.refresh,
@@ -8728,17 +9411,16 @@ extension CoreBridge {
         let receiver = metadataDecodeReceiver, delay = debounce && !firstRows && !lastReply ? Self.metaDetailsDebounce : 0
         previous?.cancel()
         guard nativeMetadataOperationIsCurrent(operation) else { return }
-        let task = Task.detached(priority: .userInitiated) { @Sendable [value, delay, receiver, operation] in
+        let previousStreams = kind == .resource ? ownedStreamReuse : nil
+        let task = Task.detached(priority: .userInitiated) { @Sendable [value, delay, receiver, operation, previousStreams] in
             do {
                 if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
                 try Task.checkCancellation()
-                let data = try JSONEncoder().encode(value)
-                try Task.checkCancellation()
-                let details = try JSONDecoder().decode(CoreMetaDetails?.self, from: data)
+                let (details, reuse) = try NativeStreamDecodeReuse.decode(value, reusing: previousStreams)
                 try Task.checkCancellation()
                 let status = try Self.streamAddonStatusProjection(value: value, details: details)
                 try Task.checkCancellation()
-                await receiver.publish(.init(details: details, status: status), operation: operation)
+                await receiver.publish(.init(details: details, status: status, reuse: reuse), operation: operation)
             } catch is CancellationError { return }
             catch { VXProbe.log("engine", "owned metadata decode failed; retaining last valid snapshot") }
         }
@@ -8747,6 +9429,13 @@ extension CoreBridge {
         if kind == .libraryOverlay { ownedMetadataOverlayTask = task }
         else { ownedMetadataTask = task }
     }
+    private static func protectedMetadata(_ details: CoreMetaDetails, membership: LiveStationMembership) -> CoreMetaDetails {
+        guard membership.restricted, details.selected?.liveProvider == nil,
+              !LiveTypes.contains(details.selected?.metaPath.type ?? "") else { return details }
+        return details.onDemandProjection(withholds: { membership.withholds($0, from: $1) },
+                                          permitsMetadata: { membership.permitsMetadata($0, from: $1) })
+    }
+
     @MainActor private func publishOwnedMetadata(_ sample: NativeMetadataSample,
         operation: NativeMetadataOperation) {
         let owns: @MainActor @Sendable () -> Bool = { self.nativeMetadataOperationIsCurrent(operation) }
@@ -8761,13 +9450,16 @@ extension CoreBridge {
                 isCurrent: owns, finalAdmission: sourceAdmission)
             return // no sources/status/epoch/phase settlement from a library marker
         }
-        let details = sample.details
+        let privacy = LiveStationPrivacy.shared.revision
+        let details = sample.details.map { Self.protectedMetadata($0, membership: LiveStationPrivacy.membership) }
         // One immutable frame commits metadata, ready-set epoch and normalized
         // same-buffer status BEFORE any fanout, under original source F admission.
         // This cannot lose an epoch if native B retires A during its later fanout.
         guard commitOwnedMetadataFrame(details: details, status: sample.status,
-            expectedProposal: proposal.metadata, isCurrent: owns,
+            expectedProposal: proposal.metadata, isCurrent: { owns() && privacy == LiveStationPrivacy.shared.revision },
             finalAdmission: sourceAdmission), owns() else { return }
+        guard privacy == LiveStationPrivacy.shared.revision else { return }
+        ownedStreamReuse = sample.reuse
         // Ordinary same-route Load deliberately invalidates indexers but may keep
         // a decoded-equivalent ready presentation. Its seed must relaunch the
         // independent lifecycle even when no metadata setter is needed.
@@ -8777,7 +9469,7 @@ extension CoreBridge {
                 return self.nativeMetadataSelectionLifecycleIsCurrent(operation.intent, selection: operation.selection)
             }, finalAdmission: .host(facade: operation.intent.owner.facade, selection: operation.selection))
         }
-        guard owns() else { return }
+        guard owns(), details?.selected?.onDemandProvider == nil else { return }
         replayPendingEpisodeWatched(isCurrent: owns)
         guard owns() else { return }
         advanceOwnedMetadataPhase(details, operation: operation)
@@ -8895,10 +9587,15 @@ extension CoreBridge {
     }
     @MainActor private func detachNZBIndexerResults() -> @MainActor () -> Void {
         let old = Array(nzbIndexerTasks.values)
+        let retries = sourceRetries, retiring = nzbIndexerGeneration
+        nzbRecoveryBatch = nil
         nzbIndexerGeneration &+= 1
         nzbIndexerTasks.removeAll(); nzbIndexerResults.removeAll(); nzbIndexerTerminal.removeAll()
         activeNZBIndexerKey = nil; activeNZBIndexerCount = 0
-        return { for task in old { task.cancel() } }
+        return {
+            retries.cancel(indexerGeneration: retiring)
+            for task in old { task.cancel() }
+        }
     }
     @MainActor private func invalidateNZBIndexerResults() { detachNZBIndexerResults()() }
 
@@ -8906,7 +9603,8 @@ extension CoreBridge {
         isCurrent: @escaping @MainActor @Sendable () -> Bool,
         lifecycleIsCurrent: @escaping @MainActor @Sendable () -> Bool,
         finalAdmission: NativeMetadataFrameAdmission) {
-        guard details.selected?.liveProvider == nil, isCurrent(), lifecycleIsCurrent() else { return }
+        guard details.selected?.liveProvider == nil, details.selected?.onDemandProvider == nil,
+              isCurrent(), lifecycleIsCurrent() else { return }
         let scope = NZBIndexerStore.captureScope()
         let document = NZBIndexerStore.load(scope: scope)
         guard !document.enabled.isEmpty, let meta = details.meta else { return }
@@ -8933,6 +9631,7 @@ extension CoreBridge {
         guard !configs.isEmpty, isCurrent(), lifecycleIsCurrent(),
               nzbIndexerGeneration == beforeCancellation else { return }
         nzbIndexerResults.removeAll(); nzbIndexerTerminal.removeAll()
+        nzbRecoveryBatch = nil
         activeNZBIndexerKey = key; activeNZBIndexerCount = configs.count
         nzbIndexerGeneration &+= 1
         let generation = nzbIndexerGeneration
@@ -8955,25 +9654,22 @@ extension CoreBridge {
                 if let self, self.nzbIndexerGeneration == generation { self.nzbIndexerTasks[key] = nil }
             }
             var output: [(Int, CoreStreamSourceGroup)] = []
-            await withTaskGroup(of: (Int, CoreStreamSourceGroup)?.self) { group in
+            var failed: Set<Int> = []
+            await withTaskGroup(of: (Int, IndexerAnswer).self) { group in
                 for (index, pair) in configs.enumerated() {
                     let (config, apiKey) = pair
                     group.addTask {
-                        guard !Task.isCancelled,
-                              let releases = try? await NZBIndexerClient.search(config: config,
-                                  apiKey: apiKey, search: query, scope: activityScope, revision: document.revision, isCurrent: {
-                                      ownsIndexer() && NZBIndexerStore.isCurrent(scope, revision: document.revision)
-                                  }) else { return nil }
-                        let scopeStamp = key.refusalScope
-                        let provider = UsenetIndexerRefusals.provider(scope: scopeStamp, id: config.id)
-                        let streams = releases.compactMap {
-                            Self.nzbIndexerStream($0, indexerName: config.name, scope: scopeStamp, provider: provider)
-                        }
-                        return streams.isEmpty ? nil : (index, CoreStreamSourceGroup(
-                            id: "nzbindexer:" + config.id, addon: config.name, streams: streams))
+                        (index, await Self.searchIndexer(config: config, apiKey: apiKey, query: query, scope: scope,
+                            activityScope: activityScope, document: document, key: key, isCurrent: ownsIndexer))
                     }
                 }
-                for await result in group { if let result { output.append(result) } }
+                for await (slot, result) in group {
+                    switch result {
+                    case .failed: failed.insert(slot)
+                    case .answered(let rows?): output.append((slot, rows))
+                    case .answered(nil), .retired: break
+                    }
+                }
             }
             guard !Task.isCancelled, let self, ownsIndexer(), NZBIndexerStore.isCurrent(scope),
                   NZBIndexerStore.load(scope: scope).revision == key.revision,
@@ -8984,6 +9680,10 @@ extension CoreBridge {
             // not only these user-facing ID checks. Later same-selection batches
             // need not discard this already-authorized independent indexer job.
             self.nzbIndexerResults[key] = output.sorted { $0.0 < $1.0 }.map(\.1)
+            if !failed.isEmpty {
+                self.nzbRecoveryBatch = NZBRecoveryBatch(query: query,
+                    providers: configs.map { ($0.0.id, $0.0.name) }, failed: failed)
+            }
             self.nzbIndexerTerminal.insert(key)
             let finalProposal = self.captureNativeMetadataPresentationProposal()
             _ = self.advanceNativeStreamsEpoch(expectedProposal: finalProposal.streams,
@@ -9282,6 +9982,23 @@ extension CoreBridge {
     }
 }
 
+extension CoreBridge.NativePlaybackReadCapability {
+    /// Parental-only edits do not change the native account generation. Recheck the
+    /// acknowledged member and its primary before releasing a season file to a renderer.
+    func permitsSeasonSubtitles() -> Bool {
+        let id = facadeBinding.profileID, owner = facadeBinding.scope.ownerProfileID
+        guard let snapshot = facade.profileSnapshot(), snapshot.generation == publishedAccount,
+              snapshot.host["scope"] == .string(facadeBinding.scope.account),
+              snapshot.host["ownerProfileId"] == .string(owner), snapshot.state["activeProfileId"] == .string(id),
+              let records = snapshot.state["roster"]?["profiles"], let member = records[id],
+              SceneCareRoster.unrestricted(member, id: id, owner: id == owner) else { return false }
+        if id != owner, member["account"]?["kind"] != .string("own") {
+            guard let primary = records[owner], SceneCareRoster.unrestricted(primary, id: owner, owner: true) else { return false }
+        }
+        return isCurrent()
+    }
+}
+
 extension CoreBridge {
     /// The device choice and every draft belong to one authenticated installation and profile.
     struct SourcePatternOwner {
@@ -9353,3 +10070,163 @@ extension CoreBridge {
     }
 }
 #endif
+
+extension CoreBridge {
+    struct FailedSource: Identifiable {
+        let id: SourceRetryQueue.Key
+        let name: String
+
+        init(id: SourceRetryQueue.Key, name: String) {
+            self.id = id
+            self.name = id.provider.safeName(name)
+        }
+    }
+
+    /// No keychain reads or requests from the view. Only opaque slot IDs leave this projector.
+    @MainActor func failedSources(title: String, episode: String?) -> [FailedSource] {
+        guard nzbRecoveryBatch?.failed.isEmpty == false ||
+                metadataPresentation.acceptedStatus?.rows.contains(where: { $0.error != nil }) == true,
+              let details = metaDetails, let selected = details.selected, selected.liveProvider == nil,
+              selected.metaPath.id == title, !title.isEmpty,
+              episode.map({ $0 == selected.streamPath?.id }) ?? (selected.metaPath.type == "movie"),
+              let intent = ownedMetadataIntent, let selection = ownedMetadataSelection,
+              selection.selection?["onDemandProvider"] == nil || selection.selection?["onDemandProvider"] == .null,
+              let scope = sourceRetryOwner(intent: intent, selection: selection),
+              let account = VortXSyncManager.shared.sourceRetryGeneration else { return [] }
+        let profile = ContinueWatchingPreferences.selectionEpoch
+        func identifier(_ provider: SourceRetryQueue.Provider) -> SourceRetryQueue.Key {
+            .init(request: intent.host.request, accountIntent: account, profileVisit: profile, provider: provider)
+        }
+        var result: [FailedSource] = []
+        if let projection = metadataPresentation.acceptedStatus, projection.selected == selected,
+           projection.rows.contains(where: { $0.error != nil }),
+           let frame = intent.owner.facade.metadataSnapshot(expected: selection),
+           VortxResourceProjection.ordinaryStreamsComplete(frame),
+           frame["metaItems"]?.array?.contains(where: { $0["content"]?["type"] == .string("Loading") }) == false,
+           let rows = frame["streams"]?.array, rows.count == projection.rows.count {
+            let names = addonNamesByBase()
+            let disabled = ProfileStore.activeDisabledAddons()
+            for (slot, row) in projection.rows.enumerated() where row.error != nil {
+                let raw = rows[slot]
+                guard raw["request"]?["base"] == .string(row.request.base),
+                      raw["request"]?["path"] == selection.selection?["streamPath"],
+                      !disabled.contains(ProfileAddonPreferencesPolicy.identity(row.request.base)),
+                      raw["content"]?["type"] == .string("Err"),
+                      let code = raw["content"]?["content"]?["code"]?.stringValue,
+                      VortxResourceProjection.StreamRetry.supports(code) else { continue }
+                result.append(.init(id: identifier(.addon(slot)),
+                                    name: names[row.request.base] ?? String(localized: "Add-on")))
+            }
+        }
+        if let batch = nzbRecoveryBatch, let key = activeNZBIndexerKey, key.owner == scope.identity,
+           key.titleID == title, key.streamID == selected.streamPath?.id, nzbIndexerTerminal.contains(key) {
+            for slot in batch.failed.sorted() where batch.providers.indices.contains(slot) {
+                result.append(.init(id: identifier(.indexer(slot, generation: nzbIndexerGeneration)),
+                                    name: batch.providers[slot].name))
+            }
+        }
+        return result
+    }
+
+    @MainActor private func sourceRetryOwner(intent: NativeMetadataIntent,
+        selection: VortxNativeCoreFacade.MetadataSelectionReceipt) -> NZBIndexerStore.Scope? {
+        let scope = NZBIndexerStore.captureScope()
+        guard !enginePublicationBlocked, !switchInFlight, !logoutAccountMutationPending,
+              VortXSyncManager.shared.sourceRetryGeneration != nil, NZBIndexerActivity.permits(scope),
+              scope.capture == intent.owner.credential, intent.host.scope.profileID == scope.profileID,
+              nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection) else { return nil }
+        return scope
+    }
+
+    @MainActor func retrySource(_ key: SourceRetryQueue.Key, title: String, episode: String?, visit: UUID) {
+        guard let intent = ownedMetadataIntent, key.request == intent.host.request,
+              let selection = ownedMetadataSelection, let scope = sourceRetryOwner(intent: intent, selection: selection),
+              key.accountIntent == VortXSyncManager.shared.sourceRetryGeneration,
+              key.profileVisit == ContinueWatchingPreferences.selectionEpoch,
+              let owner = VortXSyncManager.shared.captureSourceRetryOwner(),
+              let online = ConnectivityMonitor.shared.captureSourceRetryPath(),
+              failedSources(title: title, episode: episode).contains(where: { $0.id == key }) else { return }
+        let permitted: @Sendable () -> Bool = {
+            owner() && online() && CredentialScopeRegistry.shared.isCurrent(scope.capture) &&
+                ProfileSelectionRead.snapshot()?.activeID == scope.profileID && !ProfileStore.activeIsKids()
+        }
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, permitted(), ConnectivityMonitor.shared.permitsSourceRetry,
+                  ContinueWatchingPreferences.selectionEpoch == key.profileVisit,
+                  self.sourceRetryOwner(intent: intent, selection: selection) == scope else { return false }
+            if case .indexer(_, let generation) = key.provider {
+                return self.nzbIndexerGeneration == generation
+            }
+            return true
+        }
+        sourceRetries.begin(key, visit: visit, current: current) { [weak self] in
+            guard let self else { return false }
+            switch key.provider {
+            case .addon(let slot):
+                guard let rows = self.metadataPresentation.acceptedStatus?.rows, rows.indices.contains(slot),
+                      !ProfileStore.shared.isAddonDisabledForActive(base: rows[slot].request.base) else { return false }
+                let provider = ProfileAddonPreferencesPolicy.identity(rows[slot].request.base)
+                return await intent.owner.facade.retryStream(slot: slot, expected: selection,
+                    admissionFence: self.nativeMetadataAdmissionFence,
+                    original: .init(installation: intent.owner.installation, request: key.request),
+                    permitted: { permitted() && !ProfileStore.activeDisabledAddons().contains(provider) },
+                    current: current)
+            case .indexer(let slot, _):
+                guard let batch = self.nzbRecoveryBatch, batch.failed.contains(slot), batch.providers.indices.contains(slot),
+                      let original = self.activeNZBIndexerKey, original.owner == scope.identity,
+                      let groups = self.nzbIndexerResults[original],
+                      !groups.contains(where: { $0.id == "nzbindexer:" + batch.providers[slot].id }) else { return false }
+                let document = NZBIndexerStore.load(scope: scope)
+                guard document.revision == original.revision,
+                      let config = document.enabled.first(where: { $0.id == batch.providers[slot].id }),
+                      let apiKey = NZBIndexerStore.apiKey(for: config.id, scope: scope, expectedRevision: original.revision)
+                      else { return false }
+                let answer = await Self.searchIndexer(config: config, apiKey: apiKey, query: batch.query,
+                    scope: scope, activityScope: scope, document: document, key: original, isCurrent: current,
+                    permitted: permitted)
+                guard !Task.isCancelled, current(), self.activeNZBIndexerKey == original,
+                      NZBIndexerStore.isCurrent(scope, revision: original.revision),
+                      let latest = self.nzbRecoveryBatch, latest.failed.contains(slot),
+                      let rows = self.nzbIndexerResults[original], case .answered(let recovered) = answer else { return false }
+                if let recovered {
+                    guard let merged = latest.inserting(recovered, into: rows, slot: slot, id: { $0.id }) else { return false }
+                    self.nzbIndexerResults[original] = merged
+                }
+                self.nzbRecoveryBatch?.failed.remove(slot)
+                let proposal = self.captureNativeMetadataPresentationProposal()
+                return self.advanceNativeStreamsEpoch(expectedProposal: proposal.streams, isCurrent: current,
+                    finalAdmission: .host(facade: intent.owner.facade, selection: selection))
+            }
+        }
+    }
+
+    private enum IndexerAnswer: Sendable {
+        case answered(CoreStreamSourceGroup?)
+        case failed, retired
+    }
+
+    private static func searchIndexer(config: NZBIndexerConfig, apiKey: String, query: NZBIndexerClient.Search,
+        scope: NZBIndexerStore.Scope, activityScope: NZBIndexerStore.Scope?, document: NZBIndexerStoreDocument,
+        key: NZBIndexerResultKey, isCurrent: @escaping @MainActor @Sendable () -> Bool,
+        permitted: @Sendable () -> Bool = { true }) async -> IndexerAnswer {
+        do {
+            try Task.checkCancellation()
+            let releases = try await NZBIndexerClient.search(config: config, apiKey: apiKey, search: query,
+                scope: activityScope, revision: document.revision, isCurrent: {
+                    isCurrent() && NZBIndexerStore.isCurrent(scope, revision: document.revision)
+                }, permitted: permitted)
+            try Task.checkCancellation()
+            let stamp = key.refusalScope
+            let provider = UsenetIndexerRefusals.provider(scope: stamp, id: config.id)
+            let streams = releases.compactMap {
+                Self.nzbIndexerStream($0, indexerName: config.name, scope: stamp, provider: provider)
+            }
+            return .answered(streams.isEmpty ? nil : CoreStreamSourceGroup(
+                id: "nzbindexer:" + config.id, addon: config.name, streams: streams))
+        } catch {
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled ||
+                (error as? NZBIndexerClient.Failure) == .invalidRequest { return .retired }
+            return .failed
+        }
+    }
+}

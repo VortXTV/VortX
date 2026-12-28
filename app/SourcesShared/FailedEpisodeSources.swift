@@ -5,6 +5,7 @@ import SwiftUI
 struct FailedEpisodeSources: Identifiable {
     let id = UUID()
     let target: FailedEpisodeSourceTarget
+    let preview: EpisodeEndPreferences?
     private let owner: EpisodeSourceOwner
     private let viewer: PlaybackMutationTarget
     private let episodeGeneration: Int
@@ -29,6 +30,26 @@ struct FailedEpisodeSources: Identifiable {
         guard let target = FailedEpisodeSourceTarget(titleID: current.libraryId, videoID: videoID,
                                                       rows: rows(), attempted: attempted) else { return nil }
         self.target = target
+        preview = nil
+        self.viewer = viewer
+        self.episodeGeneration = episodeGeneration
+        self.sourceGeneration = sourceGeneration
+        owner = EpisodeSourceOwner(core: .shared, account: account)
+    }
+
+    /// Up Next reuses the manual page and the same host dismissal transaction. A press
+    /// carries no source, playback intent or next-episode text across that boundary.
+    @MainActor init?(next: FailedEpisodeSourceTarget, account: StremioAccount, viewer: PlaybackMutationTarget,
+                     episodeGeneration: Int, sourceGeneration: Int) {
+        guard let profile = PlayerAutomaticCaptionChoice.preferenceProfile(viewer, core: .shared) else { return nil }
+        target = next
+        var choices = EpisodeEndPreferences.read(profile: profile)
+        if EpisodeEndPreferences.conceal(next.video.id, series: next.titleID, viewer: viewer, core: .shared) {
+            choices.title = false
+            choices.overview = false
+            choices.artwork = false
+        }
+        preview = choices
         self.viewer = viewer
         self.episodeGeneration = episodeGeneration
         self.sourceGeneration = sourceGeneration
@@ -37,6 +58,10 @@ struct FailedEpisodeSources: Identifiable {
 
     @MainActor var isCurrent: Bool {
         let profiles = ProfileStore.shared
+        if preview != nil {
+            guard !WatchPartyLobby.shared.connected,
+                  PlayerAutomaticCaptionChoice.preferenceProfile(viewer, core: .shared) != nil else { return false }
+        }
         return !profiles.needsPicker && owner.isCurrent && viewer.stillOwnsCurrentContext(core: .shared)
     }
 
@@ -151,6 +176,20 @@ struct FailedEpisodeSourcePage: View {
         let sorted = videos.sorted {
             ($0.season ?? 0, $0.episode ?? 0, $0.id) < ($1.season ?? 0, $1.episode ?? 0, $1.id)
         }
-        resolved = Match(meta: meta, video: videos[index], season: season, ordered: sorted)
+        var selected = videos[index]
+        if let choices = request.preview {
+            guard meta.id == request.target.titleID, meta.type == "series",
+                  selected.labelScope.allows(meta.id), ReleaseAgenda.episodeHasAired(selected.released) else { return }
+            selected = CoreVideo(episodeSource: selected, visibility: choices)
+        }
+        resolved = Match(meta: meta, video: selected, season: season, ordered: sorted)
+    }
+}
+
+/// The ordinary picker shows the selected episode in its hero and navigation title.
+/// Keep its actual inventory and identity intact, including the provider's vetoes.
+private extension CoreVideo {
+    init(episodeSource video: CoreVideo, visibility: EpisodeEndPreferences) {
+        self = video.preview(showTitle: visibility.title, showOverview: visibility.overview, showArtwork: visibility.artwork)
     }
 }

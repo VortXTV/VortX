@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 mkdir -p app/build
 dir=$(mktemp -d app/build/title-actions.XXXXXX)
 trap 'rm -rf "$dir"' EXIT
+export TMPDIR="$PWD/$dir"
 # Feed the real JSON decoders into the title actions with the offline resource test host.
 python3 - "$dir/Models.swift" <<'PY'
 import sys
@@ -11,10 +12,10 @@ from pathlib import Path
 source = Path('app/SourcesShared/CoreModels.swift').read_text()
 with Path(sys.argv[1]).open('w') as out:
     print('import Foundation', file=out)
-    for marker in ['struct CoreMetaItem:', 'struct CoreMetaBehaviorHints:', 'struct CoreLink:',
+    for marker in ['enum LiveTypes {', 'struct CoreMetaItem:', 'struct CoreMetaBehaviorHints:', 'struct CoreLink:',
                    'struct PlayerLoadToken:', 'struct PlayerLoadProvenanceState:', 'struct CoreVideo:', 'extension Array where Element == CoreVideo {',
                    'extension ISO8601DateFormatter {', 'enum EpisodePlaybackIdentity {', 'struct CoreStream:',
-                   'struct CoreStreamBehaviorHints:', 'struct CoreProxyHeaders:']:
+                   'struct CoreStreamBehaviorHints:', 'struct CoreProxyHeaders:', 'extension CoreStream {']:
         assert source.count(marker) == 1, marker
         start = source.index(marker)
         print(source[start:source.index('\n}', start)+2], file=out)
@@ -30,6 +31,7 @@ swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Models.
     app/Tests/{ProviderResourceHostStubs,AppleTitleActionTests}.swift -o "$dir/fixture"
 "$dir/fixture"
 python3 - <<'PY'
+import re
 from pathlib import Path
 phone = Path('app/SourcesiOS/iOSDetailView.swift').read_text()
 tv = Path('app/SourcesTV/DetailView.swift').read_text()
@@ -52,7 +54,9 @@ assert 'var meta: PlaybackMeta? = nil' in host and 'isTrailer: req.isTrailer' in
 assert 'TrailerRequest.from(meta: m, explicit: true)' in block(phone, 'private func playTrailer(')
 assert 'startTrailerAction(m, external: false)' in block(tv, 'private func trailerChip(')
 assert 'startTrailerAction(m, external: true)' in block(tv, 'private func trailerChip(')
-assert '.onDisappear {\n            retireTrailerAction()' in tv
+assert re.search(r'\.onDisappear\s*\{[^{}]*\n\s*retireTrailerAction\(\)', block(tv, 'var body: some View {'))
+retire = block(tv, 'private func retireTrailerAction()')
+assert 'trailerActionID = UUID()' in retire and 'trailerActionTask?.cancel()' in retire and 'trailerActionTask = nil' in retire
 assert 'guard !opened, ownsTrailerAction(action)' in block(tv, 'private func openTrailerInYouTubeApp(')
 for text in [block(tv, 'private func playFullTrailerInApp('), block(phone, 'private func playTrailer(')]:
     assert 'await AddonURLGuard.validate(direct, access: .publicNetwork)' in text
@@ -62,3 +66,50 @@ assert 'TrailerRequest.from(meta: m)' in block(tv, 'private func heroTrailerTarg
 assert 'TrailerRequest.from(meta: m)' in block(phone, 'private var detailNativeTrailerURL:')
 print('Apple title controls use only public links and separate manual trailer playback')
 PY
+swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Models.swift" \
+    app/SourcesShared/{TrailerRequest,UsenetStreamValidation,PosterTrailer}.swift \
+    app/Tests/{ProviderResourceHostStubs,PosterTrailerTests}.swift -o "$dir/poster"
+"$dir/poster"
+
+python3 - <<'PY'
+from pathlib import Path
+app = Path("app")
+menu = (app / "SourcesShared/PosterTrailerMenu.swift").read_text()
+for needle in ['Label("Play Trailer"', 'Button("Play Trailer", action: play)',
+               'isTrailer: true', 'recordMeta: nil', 'presenter.requestGeneration',
+               'presenter.request == nil', 'FullscreenPlaybackGate.shared', 'stillOwnsCurrentContext',
+               '.activeIsKids()', 'needsPicker', 'pinChallenge', '.onDisappear', 'scenePhase',
+               'isFeatureOn("trailers"', 'Trailer unavailable', 'activeDisabledAddons()']:
+    assert needle in menu, needle
+for file in ["SourcesTV/RootTabView.swift", "SourcesiOS/iOSRootView.swift"]:
+    assert 'PosterTrailerHost(' in (app / file).read_text()
+for file in ["SourcesTV/SharedUI.swift", "SourcesiOS/iOSRootView.swift"]:
+    src = (app / file).read_text()
+    assert 'posterTitleMenu(' in src
+    for marker in ['case .continueWatching:', 'case .catalog:', 'case .library:', 'Remove from Continue Watching']:
+        assert marker in src
+for denied in ['loadMeta(', 'loadStreams(', 'DetailView(', 'SourceFocus.', 'directResume(', 'LastStreamStore']:
+    assert denied not in menu
+for file in ["HomeGenreView", "HomeBingeCatView", "HomeReleaseRail", "XperienceCollectionsBrowserView",
+             "CurationCollectionsIntegration", "ReleaseCalendarModel"]:
+    src = (app / "SourcesShared" / (file + ".swift")).read_text()
+    assert ".posterTitleMenu(" in src and ".posterTrailerWhile" in src, file
+phone = (app / "SourcesiOS/iOSRootView.swift").read_text()
+tv = (app / "SourcesTV/HomeView.swift").read_text()
+assert "restricted: accessibilityProvenance != nil || serverRow || fixtureCardPresentation != nil" in phone
+assert "restricted: privateArtwork || serverTitleOnly" in (app / "SourcesTV/SharedUI.swift").read_text()
+assert ".disablePosterTrailers(key != nil)" in tv
+assert ".posterTrailerWhile" in (app / "SourcesTV/TVWatchlistView.swift").read_text()
+assert ".posterTrailerWhile" in phone and ".posterTrailerWhile" in tv
+assert "posterTrailerDisabled" in menu and ".onValueChange(of: active)" in menu
+assert ".disablePosterTrailers(updates.prompt != nil || showSeedingNag)" in (app / "SourcesTV/RootTabView.swift").read_text()
+assert "macSearchFocused" in phone.split("private var posterTrailerShellVisible: Bool {")[1].split("\n    }")[0]
+for guard in ["showSignIn", "showAccountRecovery", "showOpenLink", "showFilters"]:
+    assert any(guard in line for line in phone.splitlines() if ".disablePosterTrailers(" in line), guard
+assert ".disablePosterTrailers(interestsPresentation != nil || continueWatchingRequestID != nil)" in tv
+print("Poster trailer actions and explicit full-player routing are wired on Apple")
+PY
+swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors \
+    app/SourcesShared/{ProfileAddonPreferences,FullscreenPlaybackGate,ValueChangeObservation,PosterTrailerMenu}.swift \
+    app/Tests/PosterTrailerSessionTests.swift -o "$dir/poster-session"
+"$dir/poster-session"

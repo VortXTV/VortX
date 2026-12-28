@@ -1,0 +1,111 @@
+import Foundation
+import CoreGraphics
+
+/// Presentation choices stay local. They never affect source selection, playback buffers or the main player.
+struct BrowseRendering: Equatable, Sendable {
+    static let lightKey = "vortx.effects.lightweight"
+    static let ambientKey = "vortx.effects.ambient"
+    static let delayKey = "vortx.effects.trailerDelay"
+    static let framingKey = "vortx.effects.trailerFraming"
+    static let focalKey = "vortx.effects.trailerFocal"
+
+    let lightweight: Bool
+
+    func decorates(choice: String, savingPower: Bool, accessible: Bool) -> Bool {
+        !lightweight && !accessible && choice != "off" && (choice == "always" || !savingPower)
+    }
+
+    // Use stable variants across card widths and live window resizes.
+    var posterPixels: Int { lightweight ? 480 : 900 }
+    var landscapePixels: Int { lightweight ? 720 : 1280 }
+
+    func heroPixels(_ requested: Int, display: Int = 0) -> Int {
+        let limit = lightweight ? min(requested, 1280) : requested
+        return display > 0 && display < 1280 ? min(display, limit) : limit
+    }
+
+    /// A recycled cell cancels this task before entering the loader. Cache peeks remain synchronous.
+    @MainActor func readyForArtwork() async -> Bool {
+        if lightweight {
+            do { try await Task.sleep(for: .milliseconds(160)) } catch { return false }
+        }
+        return !Task.isCancelled
+    }
+}
+
+enum TrailerVisibility {
+    static func includes(_ frame: CGRect, in window: CGRect?) -> Bool {
+        guard !frame.isEmpty, frame.maxY > 0, frame.maxX > 0 else { return false }
+        guard let window else { return true }
+        return !frame.intersection(window).isEmpty
+    }
+}
+
+struct TrailerTiming: Hashable, Sendable {
+    private let seconds: Int?
+
+    init(_ raw: String) {
+        seconds = ["1", "3", "5", "10"].contains(raw) ? Int(raw) : nil
+    }
+
+    /// Home on TV runs its own live-focus debounce. All other surfaces wait in the resolver task.
+    func beforeRequest(homeTV: Bool) -> Duration { .seconds(seconds ?? (homeTV ? 3 : 0)) }
+
+    /// Auto preserves the existing post-decode reveal. A custom wait is paid only once.
+    func revealDelay(tv: Bool) -> TimeInterval { seconds == nil ? (tv ? 2.5 : 0.4) : 0 }
+}
+
+/// The seeded backdrop is not a focus grant. An old cell's departure cannot clear the new cell.
+/// A full-window preview temporarily owns focus while its original remote seat is underneath.
+@MainActor final class TrailerFocus {
+    struct Title: Equatable {
+        let id: String
+        let type: String
+    }
+
+    var onChange: ((Title?) -> Void)?
+    private var ticket: UUID?
+    private var held = false
+    private(set) var current: Title? {
+        didSet { if current != oldValue { onChange?(current) } }
+    }
+
+    func enter(_ title: Title) -> UUID {
+        let next = UUID()
+        ticket = next
+        current = title
+        return next
+    }
+
+    func leave(_ token: UUID?) {
+        guard let token, ticket == token else { return }
+        ticket = nil
+        if !held { current = nil }
+    }
+
+    func hold() { held = true }
+
+    func release() {
+        held = false
+        if ticket == nil { current = nil }
+    }
+}
+
+struct TrailerFraming: Equatable, Sendable {
+    let mode: String
+    let focal: String
+
+    /// The video plane is aspect-correct. Only the overflowing axis can pan.
+    func frame(video: CGSize, viewport: CGSize) -> CGRect {
+        guard video.width > 0, video.height > 0, video.width.isFinite, video.height.isFinite,
+              viewport.width > 0, viewport.height > 0 else { return CGRect(origin: .zero, size: viewport) }
+        let x = viewport.width / video.width, y = viewport.height / video.height
+        let fit = mode == "fit"
+        let scale = fit ? min(x, y) : max(x, y) * (mode == "zoom" ? 1.2 : 1)
+        let width = video.width * scale, height = video.height * scale
+        let horizontal: CGFloat = fit ? 0.5 : focal == "left" ? 0 : focal == "right" ? 1 : 0.5
+        let vertical: CGFloat = fit ? 0.5 : focal == "top" ? 0 : focal == "bottom" ? 1 : 0.5
+        return CGRect(x: (viewport.width - width) * horizontal, y: (viewport.height - height) * vertical,
+                      width: width, height: height)
+    }
+}

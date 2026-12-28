@@ -53,6 +53,10 @@ object DownloadStore {
     private val _records = MutableStateFlow<List<DownloadRecord>>(emptyList())
     val records: StateFlow<List<DownloadRecord>> = _records.asStateFlow()
 
+    private val _removed = MutableStateFlow<List<RemovedDownload>>(emptyList())
+    internal val removed: StateFlow<List<RemovedDownload>> = _removed.asStateFlow()
+    internal fun allIndexedRows() = _records.value + _removed.value.map { it.row }
+
     @Volatile
     private var appContext: Context? = null
 
@@ -65,7 +69,7 @@ object DownloadStore {
             // indexes preserve every reclaim artifact for manual/forensic recovery instead of guessing it is safe.
             if (DownloadIndexHydration.authorizesArtifactRecovery(loadLocked())) {
                 recoverReclaimArtifactsLocked()
-                DownloadCaptions.prune(context.noBackupFilesDir, _records.value)
+                DownloadCaptions.prune(context.noBackupFilesDir, allIndexedRows())
             }
         }
     }
@@ -161,16 +165,29 @@ object DownloadStore {
         if (!ServerDownloads.visible(record)) return null
         return hydrationGate.withLock {
             if (record.state != DownloadState.COMPLETED || this.record(record.id) != record) return@withLock null
-            managedFilesFor(record)?.media?.takeIf { matchesCompletedMedia(record, it) }
+            completedFileLocked(record)
         }
+    }
+
+    private fun completedFileLocked(record: DownloadRecord): File? {
+        val files = managedFilesFor(record) ?: return null
+        if (files.part.name != record.localFilename + ".part" ||
+            files.tombstone.name != record.localFilename + RECLAIM_TOMBSTONE_SUFFIX ||
+            !java.nio.file.Files.notExists(files.part.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+            !java.nio.file.Files.notExists(files.tombstone.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+            RecoveryStaging.pending(files.media)) return null
+        return files.media.takeIf { matchesCompletedMedia(record, it) }
     }
 
     /** Ordinary legacy rows may lack a final length. A server original always needs an exact size. */
     internal fun matchesCompletedMedia(record: DownloadRecord, media: File): Boolean {
         if (!media.isFile) return false
-        val length = media.length()
-        return length > 0 && (length == record.bytesTotal || record.serverOriginal == null && record.bytesTotal <= 0)
+        return matchesCompletedLength(record, media.length()) && OfflineFile.matches(record, media)
     }
+
+    private fun matchesCompletedLength(record: DownloadRecord, length: Long) =
+        length > 0 && (length == record.bytesTotal || record.serverOriginal == null && record.bytesTotal <= 0 &&
+            (record.bytesDone <= 0 || length == record.bytesDone))
 
     internal fun serverPartialSize(row: DownloadRecord): Long? = hydrationGate.withLock {
         val files = managedFilesFor(row) ?: return@withLock null
@@ -199,27 +216,33 @@ object DownloadStore {
     /** A repair interrupted between the index write and final rename has no authority
      * to play a file at that name, even if the file has the correct size. */
     internal fun settledRecoveryRows(rows: List<DownloadRecord>, directory: File) = rows.filter { row ->
-        !ServerDownloads.recovered(row) || (managedMediaFilename.matches(row.localFilename) &&
+        (!ServerDownloads.recovered(row) && row.remoteURL != OfflineSource.MARKER) ||
+            (managedMediaFilename.matches(row.localFilename) &&
             row.localFilename.startsWith("${row.id}.") && !RecoveryStaging.pending(File(directory, row.localFilename)))
     }
 
     private fun loadLocked(): DownloadIndexHydration.Receipt<List<DownloadRecord>> {
         val file = indexFile()
+        val removedIds = mutableMapOf<String, String>()
         var cleanedRequests = false
         return DownloadIndexHydration.readAtomically(
             indexFile = file,
             openRead = { AtomicFile(file).openRead() },
-            decode = { decodeIndexForLoad(it) { cleanedRequests = true } },
+            decode = { decodeIndexForLoad(it, removedIds) { cleanedRequests = true } },
         ).also { receipt ->
             if (receipt is DownloadIndexHydration.Receipt.Loaded) {
                 val sorted = receipt.value.sortedByDescending { it.addedAt }
-                _records.value = settledRecoveryRows(sorted, downloadsDirectory()).map {
+                val settled = settledRecoveryRows(sorted, downloadsDirectory()).map {
                     if (it.serverOriginal != null && it.state in setOf(DownloadState.DOWNLOADING, DownloadState.QUEUED))
                         it.copy(state = DownloadState.PAUSED, transferGeneration = null, errorText = ServerDownloads.RESELECT)
                     else it
                 }
+                _removed.value = settled.mapNotNull { row ->
+                    removedIds[row.id]?.let { RemovedDownload(row, it) }
+                }
+                _records.value = settled.filterNot { it.id in removedIds }
                 // Old playback locators must also disappear from the durable index. No file is removed.
-                if (cleanedRequests || _records.value != sorted || sorted.any { ServerDownloads.scoped(it) && it.serverOriginal == null })
+                if (cleanedRequests || settled != sorted || sorted.any { ServerDownloads.scoped(it) && it.serverOriginal == null })
                     persistLocked()
             }
         }
@@ -230,16 +253,26 @@ object DownloadStore {
      * bytes are flushed (`fd.sync`) and finalized, so a process death cannot turn a media tombstone into a claimed
      * committed deletion merely because a direct index overwrite was torn.
      */
-    internal fun indexBytes(records: List<DownloadRecord>): ByteArray? {
+    internal fun indexBytes(records: List<DownloadRecord>, removed: List<RemovedDownload> = emptyList()): ByteArray? {
         val array = JSONArray()
         records.forEach { array.put(recordToJson(it)) }
+        if (removed.isNotEmpty()) {
+            val ids = records.mapTo(hashSetOf()) { it.id }
+            for ((row, witness) in removed) {
+                if (!DownloadStorage.stopped(row) || !ids.add(row.id)) return null
+                array.put(recordToJson(row).put("inBin", witness))
+            }
+        }
         return array.toString().toByteArray(Charsets.UTF_8).takeIf { it.size <= DownloadIndexHydration.MAX_INDEX_BYTES }
     }
 
-    private fun persistLocked(records: List<DownloadRecord> = _records.value, replacementCurrent: (() -> Boolean)? = null): Boolean {
+    private fun persistLocked(records: List<DownloadRecord> = _records.value, replacementCurrent: (() -> Boolean)? = null): Boolean =
+        writeIndexLocked(DownloadBin(records, _removed.value), replacementCurrent)
+
+    private fun writeIndexLocked(bin: DownloadBin, replacementCurrent: (() -> Boolean)?): Boolean {
         return runCatching {
             ensureDownloadsDirectoryExists()
-            val bytes = indexBytes(records) ?: return@runCatching false
+            val bytes = indexBytes(bin.active, bin.removed) ?: return@runCatching false
             val atomic = AtomicFile(indexFile())
             val output = atomic.startWrite()
             fun writeAndSync() {
@@ -279,6 +312,7 @@ object DownloadStore {
 
     fun upsert(record: DownloadRecord) {
         hydrationGate.withLock {
+            if (_removed.value.any { it.row.id == record.id }) return@withLock
             _records.value = downloadIndexAfterUpsert(_records.value, record.forPublication())
             persistLocked()
         }
@@ -287,7 +321,7 @@ object DownloadStore {
     internal fun admitOriginal(row: DownloadRecord, prior: DownloadRecord?, current: () -> Boolean): Boolean =
         hydrationGate.withLock {
             if (row.serverOriginal == null || this.record(row.id) !== prior ||
-                _records.value.any { it.serverOriginal == row.serverOriginal && it !== prior }) return@withLock false
+                allIndexedRows().any { (it.id == row.id || it.serverOriginal == row.serverOriginal) && it !== prior }) return@withLock false
             val updated = if (prior == null) downloadIndexAfterUpsert(_records.value, row) else _records.value.map {
                 if (it === prior) row else it
             }
@@ -314,7 +348,7 @@ object DownloadStore {
     }
 
     private fun recoveryIndexReadyLocked(current: () -> Boolean): Boolean {
-        return recoveryIndexReady(recoveryIndexReceipt(), _records.value, downloadsDirectory()) {
+        return recoveryIndexReady(recoveryIndexReceipt(), allIndexedRows(), downloadsDirectory()) {
             current() && persistLocked(emptyList(), current)
         }
     }
@@ -324,7 +358,7 @@ object DownloadStore {
     internal fun beginRecovery(row: DownloadRecord, current: () -> Boolean): RecoveryFiles.Output? =
         hydrationGate.withLock {
             if (!current() || !ServerDownloads.recovered(row) || row.localFilename != "${row.id}.mp4" ||
-                row.bytesTotal !in 12..RecoveryFiles.MAX_VIDEO || _records.value.any {
+                row.bytesTotal !in 12..RecoveryFiles.MAX_VIDEO || allIndexedRows().any {
                     it.id == row.id || it.serverOriginal == row.serverOriginal
                 }) return@withLock null
             val mp4 = managedFilesFor(row) ?: return@withLock null
@@ -338,14 +372,26 @@ object DownloadStore {
             RecoveryDocument.create(mp4.tombstone, mkv.tombstone)
         }
 
+    internal fun offlineStage(row: DownloadRecord, current: () -> Boolean): File? = hydrationGate.withLock {
+        if (!current() || OfflineSource.duration(row, staging = true) == null ||
+            allIndexedRows().any { it.id == row.id || it.serverOriginal == row.serverOriginal }) return@withLock null
+        val files = managedFilesFor(row) ?: return@withLock null
+        if (files.tombstone.name != row.localFilename + RECLAIM_TOMBSTONE_SUFFIX ||
+            files.part.name != row.localFilename + ".part" || files.media.exists() || files.part.exists() ||
+            files.tombstone.exists() || RecoveryStaging.pending(files.media) ||
+            !recoveryIndexReadyLocked(current) || !current()) return@withLock null
+        files.tombstone
+    }
+
     /** Called under the manager's viewer and generation gate with all media IO complete. */
     internal fun commitRecovery(row: DownloadRecord, current: () -> Boolean): Boolean = hydrationGate.withLock {
         val files = managedFilesFor(row) ?: return@withLock false
         val rows = _records.value
-        if (!ServerDownloads.recovered(row) ||
+        if ((!ServerDownloads.recovered(row) && (OfflineSource.duration(row) == null ||
+                !OfflineFile.matches(row, files.tombstone))) ||
             files.tombstone.name != row.localFilename + RECLAIM_TOMBSTONE_SUFFIX ||
             files.part.name != row.localFilename + ".part" ||
-            rows.any { it.id == row.id || it.localFilename == row.localFilename ||
+            allIndexedRows().any { it.id == row.id || it.localFilename == row.localFilename ||
                 it.serverOriginal == row.serverOriginal }) return@withLock false
         if (!recoveryIndexReadyLocked(current)) return@withLock false
         val updated = downloadIndexAfterUpsert(rows, row)
@@ -476,31 +522,52 @@ object DownloadStore {
         hydrationGate.withLock {
             val current = _records.value
             val record = current.firstOrNull { it.id == id } ?: return@withLock
-            removeRecordLocked(current, record)
+            if (record.state != DownloadState.COMPLETED && !DownloadReaders.busy(id)) removeRecordLocked(current, record)
         }
     }
 
+    /** Same durable index for ordinary and removed rows. A bin entry cannot be played or
+     * resumed, but still owns its original media, partial and any saved caption until purge. */
+    internal fun changeStorage(
+        entry: DownloadFootprint, action: DiskAction, current: () -> Boolean,
+    ): Boolean = DownloadReaders.exclusive(entry.row.id) {
+        hydrationGate.withLock {
+            val row = entry.row
+            val before = DownloadBin(_records.value, _removed.value)
+            val directory = downloadsDirectory()
+            if (!current() || !DownloadStorage.safeIndex(directory) || !recoveryIndexReadyLocked(current)) return@withLock false
+            val after = before.commit(directory, entry, action, current, ::writeIndexLocked) ?: return@withLock false
+            _records.value = after.active
+            _removed.value = after.removed
+            if (action == DiskAction.PURGE) appContext?.let { DownloadCaptions.remove(it.noBackupFilesDir, row) }
+            true
+        }
+    } == true
+
     /** Safe, completed-only transaction used by the opt-in watched-download path. */
     internal fun removeCompletedForWatchedReclaim(record: DownloadRecord): WatchedDownloadReclaimResult =
-        hydrationGate.withLock {
-            val current = _records.value
-            val live = current.firstOrNull { it.id == record.id && it.state == DownloadState.COMPLETED }
-                ?: return@withLock WatchedDownloadReclaimResult.NO_MATCHING_COMPLETED_DOWNLOAD
-            // The policy selected [record] from an earlier snapshot. Recheck the entire immutable row before
-            // moving bytes: a late event may share an id yet no longer name the same file/media after a lifecycle
-            // transition, and must become a harmless no-op.
-            if (!DownloadWatchedReclaimPolicy.matchesCapturedCompletedRecord(record, live)) {
-                return@withLock WatchedDownloadReclaimResult.NO_MATCHING_COMPLETED_DOWNLOAD
+        DownloadReaders.exclusive(record.id) {
+            hydrationGate.withLock {
+                val current = _records.value
+                val live = current.firstOrNull { it.id == record.id && it.state == DownloadState.COMPLETED }
+                    ?: return@withLock WatchedDownloadReclaimResult.NO_MATCHING_COMPLETED_DOWNLOAD
+                // The policy selected [record] from an earlier snapshot. Recheck the entire immutable row before
+                // moving bytes: a late event may share an id yet no longer name the same file/media after a lifecycle
+                // transition, and must become a harmless no-op.
+                if (!DownloadWatchedReclaimPolicy.matchesCapturedCompletedRecord(record, live) ||
+                    completedFileLocked(live) == null) {
+                    return@withLock WatchedDownloadReclaimResult.NO_MATCHING_COMPLETED_DOWNLOAD
+                }
+                when (removeRecordLocked(current, live)) {
+                    DownloadReclaimTransaction.Result.RECLAIMED -> WatchedDownloadReclaimResult.RECLAIMED
+                    DownloadReclaimTransaction.Result.FILE_RENAME_FAILED -> WatchedDownloadReclaimResult.FILE_RENAME_FAILED
+                    DownloadReclaimTransaction.Result.INDEX_WRITE_FAILED_ROLLED_BACK ->
+                        WatchedDownloadReclaimResult.INDEX_WRITE_FAILED_ROLLED_BACK
+                    DownloadReclaimTransaction.Result.INDEX_WRITE_FAILED_RECOVERY_REQUIRED ->
+                        WatchedDownloadReclaimResult.INDEX_WRITE_FAILED_RECOVERY_REQUIRED
+                }
             }
-            when (removeRecordLocked(current, live)) {
-                DownloadReclaimTransaction.Result.RECLAIMED -> WatchedDownloadReclaimResult.RECLAIMED
-                DownloadReclaimTransaction.Result.FILE_RENAME_FAILED -> WatchedDownloadReclaimResult.FILE_RENAME_FAILED
-                DownloadReclaimTransaction.Result.INDEX_WRITE_FAILED_ROLLED_BACK ->
-                    WatchedDownloadReclaimResult.INDEX_WRITE_FAILED_ROLLED_BACK
-                DownloadReclaimTransaction.Result.INDEX_WRITE_FAILED_RECOVERY_REQUIRED ->
-                    WatchedDownloadReclaimResult.INDEX_WRITE_FAILED_RECOVERY_REQUIRED
-            }
-        }
+        } ?: WatchedDownloadReclaimResult.NO_MATCHING_COMPLETED_DOWNLOAD
 
     /** The selector must compare against an exact managed path, never a path from the JSON index unchecked. */
     internal fun matchesManagedFileUri(record: DownloadRecord, rawUri: String): Boolean {
@@ -514,21 +581,24 @@ object DownloadStore {
     private fun removeRecordLocked(
         current: List<DownloadRecord>,
         record: DownloadRecord,
+        confirm: (() -> Boolean)? = null,
     ): DownloadReclaimTransaction.Result {
         val files = managedFilesFor(record) ?: return DownloadReclaimTransaction.Result.FILE_RENAME_FAILED
         val remaining = current.filterNot { it.id == record.id }
+        if (confirm?.invoke() == false || !OfflineFile.matches(record, files.media))
+            return DownloadReclaimTransaction.Result.FILE_RENAME_FAILED
+        val stillOwned = if (record.remoteURL == OfflineSource.MARKER) {
+            { confirm?.invoke() != false && OfflineFile.matches(record, files.tombstone) }
+        } else confirm
         return DownloadReclaimTransaction().reclaim(
             mediaFile = files.media,
             tombstoneFile = files.tombstone,
             stalePartFile = files.part,
         ) {
-            _records.value = remaining
-            if (persistLocked()) {
+            if (persistLocked(remaining, stillOwned)) {
+                _records.value = remaining
                 true
-            } else {
-                _records.value = current
-                false
-            }
+            } else false
         }.also { result ->
             if (result == DownloadReclaimTransaction.Result.RECLAIMED) {
                 appContext?.let { DownloadCaptions.remove(it.noBackupFilesDir, record) }
@@ -560,11 +630,12 @@ object DownloadStore {
     /**
      * Complete an interrupted reclaim before publishing records. A tombstone with a live row is restored (or removed
      * when the original already exists); a tombstone without a row is the post-index-commit residue and is deleted.
-     * Orphan parts are only removed when their exact UUID/media filename belongs to this managed directory.
+     * Unindexed partials may be a failed index rollback. Only clean a leftover part for a known completed download.
      */
     private fun recoverReclaimArtifactsLocked() {
         val directory = downloadsDirectory().canonicalFile
-        val recordsByFilename = _records.value.associateBy { it.localFilename }
+        val recordsByFilename = allIndexedRows().associateBy { it.localFilename }
+        val removedByName = _removed.value.associateBy { it.row.localFilename }
         val contents = directory.listFiles().orEmpty()
         contents.forEach { file ->
             val name = file.name
@@ -580,6 +651,8 @@ object DownloadStore {
                     val media = runCatching { File(directory, mediaName).canonicalFile }.getOrNull() ?: return@forEach
                     if (media.parentFile != directory || media.name != mediaName || RecoveryStaging.pending(media))
                         return@forEach
+                    val removed = removedByName[mediaName]
+                    if (removed != null && !removed.canRestore(media, canonicalArtifact)) return@forEach
                     DownloadReclaimTransaction().recoverTombstone(
                         mediaFile = media,
                         tombstoneFile = canonicalArtifact,
@@ -588,10 +661,10 @@ object DownloadStore {
                 }
                 name.endsWith(".part") -> {
                     val mediaName = name.removeSuffix(".part")
-                    if (!managedMediaFilename.matches(mediaName) || RecoveryStaging.pending(File(directory, mediaName)))
+                    if (mediaName in removedByName || !managedMediaFilename.matches(mediaName) || RecoveryStaging.pending(File(directory, mediaName)))
                         return@forEach
                     val record = recordsByFilename[mediaName]
-                    if (record == null || record.state == DownloadState.COMPLETED) runCatching { canonicalArtifact.delete() }
+                    if (record?.state == DownloadState.COMPLETED) runCatching { canonicalArtifact.delete() }
                 }
             }
         }
@@ -676,11 +749,57 @@ object DownloadStore {
         }
     }
 
+    /** One non-recursive directory inventory for the whole screen. Never open a media file to infer
+     * duration. This is display evidence only. Play still validates the exact indexed copy anew. */
+    internal fun readyInventory(snapshot: List<DownloadRecord>, directory: File): List<DownloadRecord> =
+        readyFileSizes(snapshot, directory).keys.toList()
+
+    private fun readyFileSizes(snapshot: List<DownloadRecord>, directory: File): Map<DownloadRecord, Long> {
+        val sizes = hashMapOf<String, Long>()
+        val entries = hashSetOf<String>()
+        java.nio.file.Files.find(directory.toPath(), 1, { path, attributes ->
+            val name = path.fileName.toString()
+            entries += name
+            if (attributes.isRegularFile) sizes[name] = attributes.size()
+            false
+        }).use { it.count() }
+        return snapshot.filter { row ->
+            val name = row.localFilename
+            row.state == DownloadState.COMPLETED && hasManagedCanonicalIdentity(row) &&
+                "$name.part" !in entries && "$name$RECLAIM_TOMBSTONE_SUFFIX" !in entries &&
+                name + RecoveryStaging.PENDING_SUFFIX !in entries &&
+                matchesCompletedLength(row, sizes[name] ?: 0L) &&
+                OfflineFile.matches(row, File(directory, name))
+        }.associateWith { sizes.getValue(it.localFilename) }
+    }
+
+    internal fun offlineInventory(
+        snapshot: List<DownloadRecord>, directory: File = downloadsDirectory(),
+        live: List<DownloadRecord>? = null, offlineOwner: String? = OfflineOwner.currentKey(),
+        serverViewer: String? = if (snapshot.any(ServerDownloads::scoped)) ServerDownloads.viewer() else null,
+        availableBytes: () -> Long = { directory.usableSpace },
+    ): OfflineInventory {
+        val files = if (snapshot.isEmpty()) emptyMap() else readyFileSizes(snapshot, directory)
+        val index = (live ?: _records.value).associateBy { it.id }
+        val admitted = files.filterKeys { record ->
+            index[record.id] == record && if (record.remoteURL == OfflineSource.MARKER)
+                OfflineSource.visible(record, offlineOwner) else ServerDownloads.visible(record, serverViewer)
+        }
+        return OfflineInventory(admitted, runCatching(availableBytes).getOrNull()?.takeIf { it > 0 })
+    }
+
     /** Validate local copies before grouping, so a series folder never pulls active siblings into Ready. */
     internal fun readyDownloads(
         snapshot: List<DownloadRecord>,
-        available: (DownloadRecord) -> Boolean = { completedPlaybackFile(it) != null },
-    ): List<DownloadGroup> = groupedDownloads(snapshot.filter { it.state == DownloadState.COMPLETED && available(it) })
+        available: ((DownloadRecord) -> Boolean)? = null,
+    ): List<DownloadGroup> {
+        if (available != null) return groupedDownloads(snapshot.filter { it.state == DownloadState.COMPLETED && available(it) })
+        if (snapshot.isEmpty()) return emptyList()
+        val files = readyInventory(snapshot, downloadsDirectory())
+        val indexed = _records.value.associateBy { it.id }
+        val viewer = if (files.any(ServerDownloads::scoped)) ServerDownloads.viewer() else null
+        return groupedDownloads(files.filter { indexed[it.id] == it && ServerDownloads.visible(it, viewer) })
+    }
 
     /**
      * Grouping key: a series collects ALL its episodes under the series id ([DownloadRecord.contentId]), so every
@@ -722,6 +841,10 @@ object DownloadStore {
         record.season?.let { put("season", it) }
         record.episode?.let { put("episode", it) }
         record.episodeReleaseAtMs?.let { put("episodeReleaseAtMs", it) }
+        record.tripViewer?.let { put("tripViewer", it) }
+        record.tripRelease?.let { put("tripRelease", it) }
+        if (record.remoteURL == ServerDownloads.MARKER && record.serverOriginal != null)
+            record.tripRuntimeMs?.let { put("tripRuntimeMs", it) }
         record.sourceName?.let { put("sourceName", it) }
         record.qualityText?.let { put("qualityText", it) }
         record.isDolbyVision?.let { put("isDolbyVision", it) }
@@ -732,7 +855,10 @@ object DownloadStore {
         }
         put("remoteURL", record.remoteURL)
         record.serverOriginal?.let { ref ->
-            put("serverOriginal", JSONObject().put("owner", ref.owner).put("edition", ref.edition))
+            put("serverOriginal", JSONObject().put("owner", ref.owner).put("edition", ref.edition).apply {
+                ref.playerDurationMs?.let { put("playerDurationMs", it) }
+                ref.playerFileWitness?.let { put("playerFileWitness", it) }
+            })
         }
         record.debridOwnerIdentity?.let { put("debridOwnerIdentity", it) }
         record.debridOwnerGeneration?.let { put("debridOwnerGeneration", it) }
@@ -751,6 +877,9 @@ object DownloadStore {
         record.peerCheckpoint?.takeIf { hasManagedCanonicalIdentity(record) && PeerCheckpoint.eligible(record, it) }
             ?.let { put("peerCheckpoint", it) }
     }
+
+    private fun JSONObject.tripDigest(key: String) =
+        (opt(key) as? String)?.takeIf { value -> value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' } }
 
     internal fun recordFromJson(json: JSONObject): DownloadRecord? {
         val id = json.optString("id").takeIf { it.isNotBlank() } ?: return null
@@ -772,6 +901,14 @@ object DownloadStore {
                 is Long -> raw
                 else -> Long.MAX_VALUE
             },
+            // Never turn a damaged owner marker into a legacy, device-wide copy.
+            tripViewer = if (json.has("tripViewer")) json.tripDigest("tripViewer").orEmpty() else null,
+            tripRelease = json.tripDigest("tripRelease"),
+            tripRuntimeMs = when (val value = json.opt("tripRuntimeMs")) {
+                is Long -> value
+                is Int -> value.toLong()
+                else -> null
+            }?.takeIf { it in 1L..86_400_000L && json.opt("remoteURL") == ServerDownloads.MARKER },
             sourceName = json.optStringOrNull("sourceName"),
             qualityText = json.optStringOrNull("qualityText"),
             // Old index rows contain only display quality such as "4K", not codec capabilities.
@@ -817,7 +954,9 @@ object DownloadStore {
      */
     internal fun decodeIndexRecords(index: String): List<DownloadRecord> = decodeIndexForLoad(index) {}
 
-    internal fun decodeIndexForLoad(index: String, onCleanup: () -> Unit): List<DownloadRecord> {
+    internal fun decodeIndexForLoad(
+        index: String, removedIds: MutableMap<String, String>? = null, onCleanup: () -> Unit,
+    ): List<DownloadRecord> {
         val array = JSONArray(index)
         val seenIds = HashSet<String>(array.length())
         var cleaned = false
@@ -832,6 +971,11 @@ object DownloadStore {
             }
             if (!seenIds.add(record.id)) {
                 throw IllegalArgumentException("Download index contains duplicate id ${record.id}")
+            }
+            if (row.has("inBin")) {
+                val witness = row.opt("inBin") as? String
+                require(witness != null && witness.matches(Regex("[a-f0-9]{64}")) && DownloadStorage.stopped(record))
+                removedIds?.put(record.id, witness)
             }
             if (record.state == DownloadState.COMPLETED &&
                 (row.optString("remoteURL") != record.remoteURL || row.has("headers") ||
@@ -862,7 +1006,7 @@ object DownloadStore {
         }
     }
 
-    private fun hasManagedCanonicalIdentity(record: DownloadRecord): Boolean =
+    internal fun hasManagedCanonicalIdentity(record: DownloadRecord): Boolean =
         managedMediaFilename.matches(record.localFilename) && record.localFilename.startsWith("${record.id}.")
 
     private fun JSONObject.requiredNonBlankString(key: String): String? =

@@ -69,7 +69,7 @@ struct GlassEpisodeCard: View {
         // sharp art above it, a smeared double image, and left the panel's blur in full colour.
         .saturation(dulled ? Self.watchedSaturation : 1)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Episode \(model.number): \(model.title)")
+        .accessibilityLabel("Episode \(model.number): \(model.title.addonDisplayText)")
         .accessibilityValue(accessibilityStatus)
     }
 
@@ -141,12 +141,12 @@ struct GlassEpisodeCard: View {
             .lineLimit(1)
             .frame(height: tenFoot ? 24 : 18)
             // One title line and two reserved synopsis lines, so every card in a rail or grid is the same height.
-            Text(model.title)
+            Text(verbatim: model.title.addonDisplayText)
                 .font(.system(size: tenFoot ? 26 : 19, weight: .bold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
             ZStack(alignment: .topLeading) {
-                Text(model.overview ?? " ")
+                Text(verbatim: model.overview?.addonDisplayParagraph ?? " ")
                     .font(.system(size: tenFoot ? 19 : 14.5, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.94))
                     .lineLimit(2, reservesSpace: true)
@@ -311,7 +311,7 @@ struct TitleExtraCard: View {
                     RoundedRectangle(cornerRadius: radius, style: .continuous)
                         .strokeBorder(VortXGlass.highlight(0.16), lineWidth: 1)
                 }
-            Text(video.name)
+            Text(verbatim: video.name.addonDisplayText)
                 .font(.system(size: tenFoot ? 22 : 15, weight: .semibold))
                 .foregroundStyle(Theme.Palette.textPrimary)
                 .lineLimit(2)
@@ -322,7 +322,7 @@ struct TitleExtraCard: View {
         }
         .frame(width: width, alignment: .leading)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(video.kind): \(video.name)")
+        .accessibilityLabel("\(video.kind): \(video.name.addonDisplayText)")
         .accessibilityAddTraits(.isButton)
     }
 }

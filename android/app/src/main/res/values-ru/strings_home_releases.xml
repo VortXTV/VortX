@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_releases_heading">Новинки</string>
+    <string name="home_releases_help">Выберите ниже каталог фильмов или сериалов, чтобы увидеть премьеры за сегодня и вчера. В подборку попадают только загруженные названия из видимых рядов и открытых папок. Выбор сохраняется для этого профиля на этом устройстве даже после сброса макета.</string>
+    <string name="home_releases_count">Выбрано каталогов · %1$d</string>
+    <string name="home_releases_add">Включить в новинки</string>
+    <string name="home_releases_remove">Убрать из новинок</string>
+    <string name="home_releases_clear">Очистить список источников новинок</string>
+    <string name="home_releases_limit">Чтобы добавить источник, сначала удалите один из выбранных.</string>
+    <string name="home_releases_today">Вышло сегодня</string>
+    <string name="home_releases_yesterday">Вышло вчера</string>
+</resources>

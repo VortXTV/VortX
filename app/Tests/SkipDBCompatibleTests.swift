@@ -471,6 +471,28 @@ enum SkipDBCompatibleTests {
         }
         let zero = #"{"segments":{"intro":{"start_ms":1000,"end_ms":25000,"match":"exact","confidence":0}}}"#
         let replaying = CommandLine.arguments.last == "reload"
+        let echoCases: [(String, Bool, Bool)] = [
+            ("", false, false),
+            (#""imdb_id":"tt1234567","#, false, false),
+            (#""season":1,"episode":2,"#, false, false),
+            (#""imdb_id":"tt1234567","season":1,"episode":2,"#, false, true),
+            ("", true, false),
+            (#""imdb_id":"tt1234567","#, true, true),
+            (#""imdb_id":"tt1234567","season":null,"episode":null,"#, true, true),
+        ]
+        for (index, item) in echoCases.enumerated() {
+            let (fields, film, confirms) = item
+            let response = "{" + fields + #""segments":{"intro":{"start_ms":1000,"end_ms":25000,"match":"exact","confidence":0.9}}}"#
+            let duration = 7300 + Double(index)
+            let remote = await read(response, duration, season: film ? nil : 1, episode: film ? nil : 2,
+                                    custom: index.isMultiple(of: 2) ? nil : "https://mirror.example",
+                                    requests: replaying ? 0 : 1)
+            expect(remote.first?.releaseMatched == true, "legacy exact response retains ordinary release policy")
+            let chapter = SegmentCandidate(kind: .intro, start: 1, end: 25, source: .chapter, confidence: 0.8)
+            let timeline = SegmentResolver.timeline([chapter] + remote, duration: duration)
+            expect(timeline.allowsCountdown(for: timeline.segments.first, requireAgreement: true, pending: false) == confirms,
+                   "strict corroboration requires the complete identity echo \(index), restart \(replaying)")
+        }
         let weak = await read(zero, 105, requests: replaying ? 0 : 1)
         expect(weak.first?.releaseMatched == true && SegmentResolver.resolve(weak, duration: 105).first?.manualOnly == true,
                "an exact provider result with zero confidence stays manual across restarts")

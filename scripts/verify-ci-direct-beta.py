@@ -52,6 +52,8 @@ NATIVE_058_BETA1_ENGINE = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
 NATIVE_058_BETA2_ENGINE = "e398eb352b9396ae02e86557a9edd191d51065e9"
 # Incremental evidence only. Never admit this tag via a direct release.
 NATIVE_058_BETA3_TAG = "v0.5.8-beta.3"
+NATIVE_058_BETA4_TAG = "v0.5.8-beta.4"
+NATIVE_058_BETA4_ENGINE = "a3664c3cbea4d76655b3a3524178fcad5f6e7cdb"
 NATIVE_058_BETA3_ENGINE = "fcd724faaa237604e6309a83b09c471b0d847dc8"
 # Final tag -> exact build tag, cross-platform build, local preflight receipt mode.
 PROTECTED_RELEASES = {
@@ -271,6 +273,15 @@ BETA058_2_AETHER_PACKAGES = {
     "smbclient": {"version": "0.3.1", "revision": "e636c2b2458930770932a36d311ec9d478575b90",
                   "location": "https://github.com/kishikawakatsumi/SMBClient"},
 }
+BETA058_4_AETHER_PACKAGES = {
+    **BETA058_2_AETHER_PACKAGES,
+    "aetherengine": {"version": "7.85.0", "revision": "7e0235fae75e58f2ba6c9ff0fa9aefaca74a5c66",
+                     "location": "https://github.com/superuser404notfound/AetherEngine"},
+    "ffmpegbuild": {"version": "4.2.2", "revision": "1d079deaf86e1bc54e223951a77920bcb266db05",
+                    "location": "https://github.com/superuser404notfound/FFmpegBuild"},
+}
+BETA058_4_OPTIONAL_TRUEHD = {"version": "3.2.1", "revision": "75d2090039f09a52ac7bcc81e78fb2dafb1371af",
+                             "location": "https://github.com/superuser404notfound/LibTrueHD"}
 BETA058_AETHER_TRAIT_GATED = {"libtruehd": "absent"}
 BETA12_AETHER_APPS = {"tvos-simulator": ("tvos", "simulator"), "ios-simulator": ("ios", "simulator"),
     "tvos": ("tvos", ""), "tvos-lite": ("tvos", ""), "ios": ("ios", ""), "macos": ("macos", "")}
@@ -309,6 +320,18 @@ BETA058_2_MUTATION_CASES = {
     "saved poster keys follow live typed membership and retire on profile or parental change",
     "TV series preview preserves a dismissed pause and existing watches with one exact undo",
     "TV series cannot claim a standalone completed film with the same video key",
+}
+BETA058_4_MUTATION_CASES = {
+    "reorder needs the displayed revision and a complete permutation of installed rows",
+    "offlineTraktPreviewRechecksOwnerAndDoesNotReplayHistory",
+    "portableHistoryCannotMakeAValidGenericAccountTooLargeToSync",
+    "portableHistoryUsesOneVerifiedCheckpointAndRejectsStalePreviews",
+    "portableHistoryRejectsCrossKeyTypeConflictsBeforeWritingAnyRows",
+    "portableHistoryChecksUnsavedContextsEvenAfterDismissal",
+    "portableHistoryPreservesLocalArtworkAndKnownDurationWithoutExportingThePoster",
+    "portableHistorySharedExamplesSurviveNativeCommitAndReopen",
+    "portableHistoryRoundTripsOlderPartialEpisodesOutsideTheContinueWatchingRail",
+    "portableHistoryRechecksTheMountAndLocalPlaybackImmediatelyBeforeWrite",
 }
 BETA058_2_JNI_CLASSES = {**BETA058_JNI_CLASSES, MUTATION_JNI_CLASS: 21}
 BETA058_2_JNI_SUBSET = {**BETA058_JNI_SUBSET, MUTATION_JNI_CLASS: 21}
@@ -496,12 +519,17 @@ def expected_engine(tag):
 
 
 def receipt_engine(tag):
+    if tag == NATIVE_058_BETA4_TAG:
+        return NATIVE_058_BETA4_ENGINE
     return NATIVE_058_BETA3_ENGINE if tag == NATIVE_058_BETA3_TAG else expected_engine(tag)
 
 
 def jni_tables(tag):
     """Exact hosted Android JNI roster for a protected tag: classes, real JNI subset, executed and real totals."""
-    if tag == NATIVE_058_BETA3_TAG:
+    if tag == NATIVE_058_BETA4_TAG:
+        classes = {**BETA058_2_JNI_CLASSES, MUTATION_JNI_CLASS: 32}
+        subset = {**BETA058_2_JNI_SUBSET, MUTATION_JNI_CLASS: 32}
+    elif tag == NATIVE_058_BETA3_TAG:
         classes = {**BETA058_2_JNI_CLASSES, MUTATION_JNI_CLASS: 22}
         subset = {**BETA058_2_JNI_SUBSET, MUTATION_JNI_CLASS: 22}
     elif tag == NATIVE_058_BETA2_TAG:
@@ -517,8 +545,11 @@ def aether_resolutions(tag):
     """Every exact Aether resolution a protected tag admits: (packages, traitGatedPackages or None).
 
     Earlier tags keep their frozen two-pin receipt. Each 0.5.8 beta binds its own four linked
-    packages and records LibTrueHD absent.
+    packages. Beta 4 also permits an exact unlinked LibTrueHD pin.
     """
+    if tag == NATIVE_058_BETA4_TAG:
+        return ((BETA058_4_AETHER_PACKAGES, BETA058_AETHER_TRAIT_GATED),
+                ({**BETA058_4_AETHER_PACKAGES, "libtruehd": BETA058_4_OPTIONAL_TRUEHD}, {"libtruehd": "pinned"}))
     if tag in (NATIVE_058_BETA2_TAG, NATIVE_058_BETA3_TAG):
         return ((BETA058_2_AETHER_PACKAGES, BETA058_AETHER_TRAIT_GATED),)
     if tag == NATIVE_058_BETA1_TAG:
@@ -819,7 +850,8 @@ def android_regression_proof(log, step, tag):
     expected_suites = {NATIVE_BETA14_TAG: BETA14_ANDROID_SUITES, NATIVE_BETA15_TAG: BETA15_ANDROID_SUITES,
                        NATIVE_058_BETA1_TAG: BETA058_ANDROID_SUITES,
                        NATIVE_058_BETA2_TAG: BETA058_ANDROID_SUITES,
-                       NATIVE_058_BETA3_TAG: BETA058_ANDROID_SUITES}[tag]
+                       NATIVE_058_BETA3_TAG: BETA058_ANDROID_SUITES,
+                       NATIVE_058_BETA4_TAG: BETA058_ANDROID_SUITES}[tag]
     for suite in expected_suites:
         prefix = f"Verified protected Android regression: {suite} "
         pattern = re.escape(prefix) + r"\(([1-9][0-9]{0,3}) cases\); XML SHA256 ([0-9a-f]{64})"
@@ -827,6 +859,8 @@ def android_regression_proof(log, step, tag):
         cases, digest = re.fullmatch(pattern, marker).groups()
         suites[suite] = {"cases": int(cases), "xmlSha256": digest}
     total = sum(result["cases"] for result in suites.values())
+    if tag == NATIVE_058_BETA4_TAG:
+        require(total == 488, "Android Beta 4 regression roster differs")
     prefix = "Verified protected Android account setup and release regressions: "
     unique_step_marker(log, step, prefix, re.escape(f"{prefix}{total} cases"))
     return {"cases": total, "suites": suites}
@@ -945,7 +979,7 @@ def junit_cases(raw, class_name, count):
 
 def protected_android_gate(contents, tag, source):
     reports = "reports/native-sync-host/"
-    toolchain = "nightly-2026-12-13" if tag in (NATIVE_058_BETA2_TAG, NATIVE_058_BETA3_TAG) else "nightly-2026-07-19"
+    toolchain = "nightly-2026-12-13" if tag in (NATIVE_058_BETA2_TAG, NATIVE_058_BETA3_TAG, NATIVE_058_BETA4_TAG) else "nightly-2026-07-19"
     host, accepted = (json.loads(contents[reports + name]) for name in ("host-jni.json", "host-jni-accepted.json"))
     require(host.get("schema") == 1 and host.get("appSource") == source and
             host.get("engineSource") == receipt_engine(tag) and host.get("features") == "jni,server,resource-host" and
@@ -969,9 +1003,11 @@ def protected_android_gate(contents, tag, source):
         required = names[class_name]
         require(isinstance(required, list) and len(set(required)) == len(required) == subset.get(class_name, 0) and
                 set(required) <= cases, "Android JUnit exact roster or real JNI subset differs")
-        if tag in (NATIVE_058_BETA2_TAG, NATIVE_058_BETA3_TAG) and class_name == MUTATION_JNI_CLASS:
+        if tag in (NATIVE_058_BETA2_TAG, NATIVE_058_BETA3_TAG, NATIVE_058_BETA4_TAG) and class_name == MUTATION_JNI_CLASS:
             require(BETA058_2_MUTATION_CASES <= set(required), "Android Beta 2 mutation cases missing")
-            if tag == NATIVE_058_BETA3_TAG:
+            if tag == NATIVE_058_BETA4_TAG:
+                require(BETA058_4_MUTATION_CASES <= set(required), "Android Beta 4 mutation cases missing")
+            if tag in (NATIVE_058_BETA3_TAG, NATIVE_058_BETA4_TAG):
                 require("direct removal honours the exact reviewed installation and keeps configured peers" in required,
                         "Android Beta 3 removal case missing")
         observed[class_name] = len(required)

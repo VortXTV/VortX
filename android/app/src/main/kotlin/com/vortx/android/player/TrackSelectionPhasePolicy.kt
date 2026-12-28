@@ -24,7 +24,25 @@ internal data class TrackSelectionPhases(
     val subtitleChoice: TrackChoice? = null,
     val audioMatch: Boolean? = null,
     val automaticAddon: Boolean = false,
+    private val audioInventory: List<PlayerTrack> = emptyList(),
+    private val subtitleInventory: List<PlayerTrack> = emptyList(),
 ) {
+    /** Ignore selection echoes and display details. A late variant or reused ID can change defaults. */
+    fun observing(audioTracks: List<PlayerTrack>, subtitleTracks: List<PlayerTrack>): TrackSelectionPhases {
+        val voices = audioTracks.map { it.copy(selected = false, fileAudio = false) }
+        val captions = subtitleTracks.map { it.copy(selected = false, inspection = null) }
+        if (voices == audioInventory && captions == subtitleInventory) return this
+        val retryAudio = voices != audioInventory && audio == DefaultTrackPhase.DEFAULT_APPLIED
+        val retryCaption = !poolAttempted && subtitle == DefaultTrackPhase.DEFAULT_APPLIED
+        return copy(
+            audioInventory = voices, subtitleInventory = captions,
+            audio = if (retryAudio) DefaultTrackPhase.WAITING_FOR_INVENTORY else audio,
+            subtitle = if (retryCaption) DefaultTrackPhase.WAITING_FOR_INVENTORY else subtitle,
+            audioChoice = if (retryAudio) null else audioChoice,
+            subtitleChoice = if (retryCaption) null else subtitleChoice,
+        )
+    }
+
     fun automaticDefaults(
         hasSelectableAudio: Boolean,
         hasSelectableSubtitle: Boolean,

@@ -26,7 +26,7 @@ func prepareTorrentStream(_ stream: CoreStream) -> Never { fatalError("Unexpecte
 @MainActor struct NativeDownloadOwner {
     static var current = true
     var isCurrent: Bool { Self.current }
-    func allows(_ stream: CoreStream) -> Bool { isCurrent && stream.mediaServerPlaybackURL == nil }
+    func allows(_ stream: CoreStream) -> Bool { stream.mediaServerPlaybackURL == nil }
     static func isPersonalFile(_ url: String) -> Bool { url.contains("/library/parts/") }
     static func isLocalPeer(_ url: String, isTorrent: Bool) -> Bool { false }
 }
@@ -35,6 +35,7 @@ func prepareTorrentStream(_ stream: CoreStream) -> Never { fatalError("Unexpecte
     let seriesName = "Test", seriesId = "series"
     let fallbackPoster: String? = nil, desiredAudioLanguage: String? = "en"
     let providers = DebridProviderSnapshot(), downloadOwner = NativeDownloadOwner()
+    let minimum = 1_080
     let permitsMirror: Bool
 }
 @MainActor func iOSResolveRankedEpisodeCandidate(
@@ -43,7 +44,7 @@ func prepareTorrentStream(_ stream: CoreStream) -> Never { fatalError("Unexpecte
 ) async -> (stream: CoreStream, url: URL, ref: DebridPlaybackRef?)? {
     precondition(streams.count == 1, "a failed resolve must not expose another ranked source")
     guard let first = streams.first, stillCurrent(), let url = first.playableURL else { return nil }
-    return (first, url, nil)
+    return (first, DownloadManager.shared.forcedURL ?? url, nil)
 }
 struct Row {
     enum State { case queued, paused, failed, completed }
@@ -68,6 +69,7 @@ struct Row {
 @MainActor final class DownloadManager {
     static let shared = DownloadManager()
     private(set) var lastRelease: Date?
+    var forcedURL: URL?
     var calls: [CoreStream] = [], lookups: [CoreStream] = []
     var refused = false, unsaved = false, retireDuringLookup = false
     func download(stream: CoreStream, meta: PlaybackMeta, resolvedURL: URL, sourceName: String?, qualityText: String?,
@@ -85,6 +87,7 @@ struct Row {
         DownloadStore.shared.records.removeAll()
         calls.removeAll()
         lastRelease = nil
+        forcedURL = nil
         lookups.removeAll()
         refused = false
         unsaved = false
@@ -108,6 +111,25 @@ struct Row {
         let manager = DownloadManager.shared, store = DownloadStore.shared
         let selected = source("a"), mirror = source("b")
         let wrong = source("c", name: "720p", file: "Program.S01E02.720p.mkv")
+        let hash = String(repeating: "a", count: 40)
+        let raw = source("raw", extras: ["url": NSNull(), "infoHash": hash, "fileIdx": 1])
+        let misleading = source("smaller", file: "Program.S01E02.720p.mkv")
+        let unknown = source("unknown", name: "Episode", file: "Episode.mkv")
+        let choice = [wrong, misleading, raw, selected, mirror, unknown]
+        precondition(DownloadSourcePolicy.filter(choice, minimum: 1_080, instant: false, cached: []) == [selected, mirror])
+        precondition(DownloadSourcePolicy.filter([wrong, raw], minimum: 1_080, instant: false, cached: []).isEmpty)
+        precondition(DownloadSourcePolicy.filter([raw], minimum: 1_080, instant: true, cached: []).isEmpty)
+        precondition(DownloadSourcePolicy.filter([raw], minimum: 1_080, instant: true, cached: [hash]) == [raw])
+        precondition(DownloadSourcePolicy.filter([unknown], minimum: 0, instant: false, cached: []) == [unknown])
+        precondition(DownloadSourcePolicy.filter([mirror, selected], minimum: 2_160, instant: true, cached: []) == [mirror, selected])
+        func named(_ path: String) -> CoreStream {
+            source("checked", extras: ["url": "https://example.invalid/" + path])
+        }
+        for path in ["Program.S01E02.480p.mp4", "Program.S01E02.720p.mkv", "file?filename=Show.720p.mp4"] {
+            precondition(DownloadSourcePolicy.filter([named(path)], minimum: 1_080, instant: false, cached: []).isEmpty)
+        }
+        precondition(DownloadSourcePolicy.filter([selected], minimum: 1_080, instant: false, cached: []) == [selected])
+        print("PASS download floors preserve ranked releases, real file height and instant transport")
         let episode = DebridEpisode(season: 1, episode: 2)
         let meta = PlaybackMeta(libraryId: "series", videoId: "episode", type: "series", name: "Test",
                                 poster: nil, season: 1, episode: 2)
@@ -130,6 +152,16 @@ struct Row {
         func group(_ items: [CoreStream], id: String = "installed") -> CoreStreamSourceGroup {
             .init(id: id, addon: "Same label", streams: items)
         }
+        func ranked(_ sources: [CoreStream], minimum: Int, instant: Bool = false) -> [CoreStream] {
+            DownloadSourcePolicy.ranked([group(sources)], continuity: nil, pin: nil,
+                sticky: ("Same label", "A"), language: "en", minimum: minimum, instant: instant, cached: [])
+        }
+        precondition(ranked([wrong, selected, misleading], minimum: 1_080) == [selected])
+        precondition(ranked([wrong, raw], minimum: 1_080).isEmpty)
+        precondition(ranked([raw], minimum: 1_080, instant: true).isEmpty)
+        precondition(DownloadSourcePolicy.floor(preference: 720, label: 4_000, decoded: 1_080) == 2_160)
+        precondition(DownloadSourcePolicy.floor(preference: 720, label: nil, decoded: 1_080) == 1_080)
+        print("PASS ranked episode choices use download and measured quality without trading transport")
         func admits(_ other: CoreStream, in groups: [CoreStreamSourceGroup]? = nil) -> Bool {
             BatchDownloadMirror.find(for: selected, in: [other], groups: groups ?? [group([selected, other])],
                                      episode: episode, language: "en") != nil
@@ -148,6 +180,18 @@ struct Row {
         let violations = denied.indices.filter { admits(denied[$0]) }
         if !violations.isEmpty { print("FAIL unsafe automatic choices at", violations); exit(1) }
         print("PASS exact origin, file and episode, quality and audio, no transport or provider change")
+        for filename in ["Show.S01E03.2160p.mp4", "Show.S01E02-E03.2160p.mp4",
+                         "Show.S01E02.sample.mp4", "Show.S01E02.720p.mp4"] {
+            for redirect in [true, false] {
+                manager.reset()
+                let challenged = named(filename)
+                let proposed = redirect ? selected : challenged
+                manager.forcedURL = redirect ? challenged.url.flatMap(URL.init(string:)) : nil
+                let outcome = await Batch().start(Job(permitsMirror: false), [proposed], groups: [group([proposed])])
+                precondition(outcome != .queued && manager.calls.isEmpty)
+            }
+        }
+        print("PASS direct and resolved members reject wrong episodes, packs, samples and lower real quality")
         for test in ["allowed", "wrong", "disabled", "revoked", "paused", "partial", "retired", "removed", "other", "refused", "missing"] {
             manager.reset()
             let batch = Batch()

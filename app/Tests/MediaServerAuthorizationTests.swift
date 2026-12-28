@@ -155,6 +155,24 @@ enum Theme {
     enum Space { static let lg: CGFloat = 20, md: CGFloat = 14, sm: CGFloat = 10, xs: CGFloat = 4, xl: CGFloat = 24, screenInset: CGFloat = 20 }
     enum Typography { static let label = Font.body, body = Font.body, cardTitle = Font.title }
 }
+#if SERVER_LIBRARY_FIXTURES
+// Only the downstream detail destination and its button styling are out of scope.
+struct DetailView: View {
+    let type, id: String
+    let suppressPreferenceAutoPlay: Bool
+    var body: some View { Text(id) }
+}
+struct iOSDetailView: View {
+    let id, type, title: String
+    var body: some View { Text(id) }
+}
+extension View {
+    func vortxCardButton() -> some View { self }
+    func macBackAffordance() -> some View { self }
+}
+#else
+struct ServerLibraryLinks: View { var body: some View { EmptyView() } }
+#endif
 enum QRCodeImage { static func make(_ value: String) -> CGImage? { nil } }
 struct ChipButtonStyle: ButtonStyle {
     var selected: Bool
@@ -1482,6 +1500,9 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
 
     static func main() async throws {
         let record = MediaServerRecord(name: "Fixture", kind: .jellyfin, urls: [base], userId: "user1")
+        #if SERVER_LIBRARY_FIXTURES
+        try await library(record)
+        #endif
         try await link()
         try await catalogue(record)
         await boundedRecentlyAdded(record)

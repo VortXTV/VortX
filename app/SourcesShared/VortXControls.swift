@@ -90,6 +90,7 @@ struct VortXSlider: View {
 struct SupplementalEpisodeChoices: View {
     struct Selection {
         let owner: PlaybackMutationTarget
+        let stationRevision: UUID
         let meta: CoreMetaItem
         let video: CoreVideo
         let disabled = ProfileStore.activeDisabledAddons()
@@ -129,7 +130,7 @@ struct SupplementalEpisodeChoices: View {
                             if let season = video.season, let episode = video.episode {
                                 Button {
                                     guard choices(owner).contains(video) else { return }
-                                    select(Selection(owner: owner, meta: meta, video: video))
+                                    select(Selection(owner: owner, stationRevision: LiveStationPrivacy.shared.revision, meta: meta, video: video))
                                 } label: {
                                     Text("S\(season)E\(episode)")
                                 }
@@ -156,6 +157,7 @@ extension View {
             set: { if !$0 { selection.wrappedValue = nil } }
         )) {
             if let chosen = selection.wrappedValue, chosen.meta.id == requestedID,
+               chosen.stationRevision == LiveStationPrivacy.shared.revision,
                SupplementalEpisodeChoices.permitted(chosen.owner, profiles: profiles, core: core),
                chosen.disabled == ProfileStore.activeDisabledAddons(),
                chosen.order == ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder),

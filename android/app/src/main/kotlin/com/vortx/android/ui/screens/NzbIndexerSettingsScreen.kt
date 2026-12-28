@@ -145,6 +145,7 @@ internal fun NzbIndexerSettingsScreen(
                             Text(stringResource(R.string.nzb_search_totals, counts.completed, counts.results, counts.refused))
                             if (counts.paused) Text(stringResource(R.string.nzb_search_paused))
                         }
+                        NzbQuotaText(activity[config.id]?.quota)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(checked = config.enabled, onCheckedChange = { enabled ->
                                 val saved = readScope?.let { scope ->
@@ -159,6 +160,10 @@ internal fun NzbIndexerSettingsScreen(
                     }
                 }
             }
+            if (document?.indexers?.isNotEmpty() == true) {
+                Text(stringResource(R.string.nzb_quota_advice), color = VortXTheme.colors.textSecondary)
+            }
+            NzbPreviewCard()
             PrimaryButton(text = "Add indexer", onClick = { editing = NzbIndexerConfig(name = "", endpoint = "") }, modifier = Modifier.fillMaxWidth())
         }
     }
@@ -251,11 +256,17 @@ private fun NzbIndexerEditor(
                             testing = true
                             report = null
                             val measured = draftRevision
+                            val viewer = PlaybackOwnerEpoch.capture()
                             val typedKey = key
                             pendingTest = scope.launch {
                                 try {
                                     val result = test(draft, typedKey, testScope, testRevision)
-                                    if (measured == draftRevision) report = result
+                                    if (measured == draftRevision && viewer != null && PlaybackOwnerEpoch.isCurrent(viewer)) {
+                                        report = result
+                                        if (!isNew && testScope != null && testRevision != null)
+                                            NzbIndexerActivity.session.recordTest(testScope, testRevision, initial, draft,
+                                                typedKey.isNotBlank(), result.quota)
+                                    }
                                 } finally {
                                     if (measured == draftRevision) testing = false
                                 }

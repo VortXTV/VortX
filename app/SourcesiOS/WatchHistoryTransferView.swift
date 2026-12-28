@@ -27,6 +27,8 @@ struct WatchHistoryTransferView: View {
     @State private var attempt = UUID()
     @State private var owner: Owner?
     @State private var selecting = false
+    @State private var trakt = false
+    @State private var unchanged = 0
     @State private var exporting = false
     @State private var exportType: UTType = .json
     @State private var document: HistoryExportDocument?
@@ -70,23 +72,31 @@ struct WatchHistoryTransferView: View {
                     review(prepared)
                 } else {
                     Button {
-                        if capture() != nil { selecting = true }
+                        if capture() != nil { trakt = false; selecting = true }
                     } label: {
                         Label("Choose CSV or JSON", systemImage: "square.and.arrow.down")
                     }
                     .disabled(unavailable || partialExport != nil)
+                    Button {
+                        if capture() != nil { trakt = true; selecting = true }
+                    } label: {
+                        Label("Import Trakt history", systemImage: "clock.arrow.circlepath")
+                    }
+                    .disabled(unavailable || partialExport != nil)
+                    .accessibilityHint("Choose a downloaded Trakt history JSON file. No tracker connection is needed.")
                 }
             } header: {
                 Text("Import")
             } footer: {
-                Text("Use a VortX export or a file with the same fields. Import keeps newer progress. If you use VortX sync, some accounts require a connection to check backup space and changes can reach your other devices.")
+                Text("Choose a VortX export or a downloaded Trakt history JSON file. Trakt imports match completed movies and episodes by IMDb ID. No tracker connection is needed. Newer progress stays unchanged.")
+                Text("Some accounts need a connection to check backup space. Imported history reaches other devices only if this profile uploads changes.")
             }
             if worker != nil { ProgressView("Working…") }
             if let notice { Text(notice).accessibilityIdentifier("watchHistoryStatus") }
         }
         .formStyle(.grouped)
         .navigationTitle("Watch History")
-        .fileImporter(isPresented: $selecting, allowedContentTypes: [.json, .commaSeparatedText]) { [attempt] result in
+        .fileImporter(isPresented: $selecting, allowedContentTypes: trakt ? [.json] : [.json, .commaSeparatedText]) { [attempt] result in
             guard self.attempt == attempt, owner != nil else { return }
             switch result {
             case .success(let url): preview(url)
@@ -114,13 +124,24 @@ struct WatchHistoryTransferView: View {
 
     @ViewBuilder
     private func review(_ history: History) -> some View {
-        LabeledContent("Entries", value: history.entries.count.formatted())
-        LabeledContent("Watched", value: history.entries.filter(\.watched).count.formatted())
-        if history.duplicates > 0 {
-            LabeledContent("Duplicates combined", value: history.duplicates.formatted())
+        if trakt {
+            Text("Review Trakt history").font(.headline).accessibilityAddTraits(.isHeader)
+            LabeledContent("Eligible movies and episodes", value: history.entries.count.formatted())
+            LabeledContent("Completed plays", value: history.entries.reduce(0) { $0 + $1.timesWatched }.formatted())
+            LabeledContent("Duplicate plays", value: history.duplicates.formatted())
+            LabeledContent("Unavailable records", value: history.skipped.formatted())
+            LabeledContent("Same or newer progress", value: unchanged.formatted())
+        } else {
+            LabeledContent("Entries", value: history.entries.count.formatted())
+            LabeledContent("Watched", value: history.entries.filter(\.watched).count.formatted())
+            if history.duplicates > 0 {
+                LabeledContent("Duplicates combined", value: history.duplicates.formatted())
+            }
         }
-        Button("Import into \(profiles.active?.name ?? "—")") { confirm(history) }
-            .disabled(unavailable)
+        if !history.entries.isEmpty {
+            Button("Import into \(profiles.active?.name ?? "—")") { confirm(history) }
+                .disabled(unavailable)
+        }
         Button("Cancel", role: .cancel) { retire() }
             .disabled(worker != nil)
     }
@@ -158,11 +179,11 @@ struct WatchHistoryTransferView: View {
         }
     }
 
-    nonisolated private static func read(_ url: URL) throws -> History {
+    nonisolated private static func read(_ url: URL, trakt: Bool) throws -> History {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard url.isFileURL, let format = History.Format(rawValue: url.pathExtension.lowercased()),
-              try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw History.Failure.invalid }
+              !trakt || format == .json, try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw History.Failure.invalid }
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         var bytes = Data()
@@ -170,18 +191,28 @@ struct WatchHistoryTransferView: View {
             guard part.count <= History.maxBytes - bytes.count else { throw History.Failure.tooLarge }
             bytes.append(part)
         }
-        return try History.read(bytes, as: format)
+        return try trakt ? History.readTrakt(bytes) : History.read(bytes, as: format)
     }
 
     private func preview(_ url: URL) {
         guard let source = owner, source.isCurrent(), worker == nil, profiles.active?.isKids == false,
               !ProfileStore.activeIsKids() else { fail(History.Failure.unavailable); return }
+        let tracker = trakt
+        let snapshot = tracker ? CoreBridge.shared.historyFileSnapshot(for: source) : nil
         worker = Task {
             do {
-                let history = try await Task.detached(priority: .userInitiated) { try Self.read(url) }.value
+                let (history, kept) = try await Task.detached(priority: .userInitiated) {
+                    let file = try Self.read(url, trakt: tracker)
+                    guard tracker else { return (file, 0) }
+                    guard let snapshot else { throw History.Failure.unavailable }
+                    let plan = try History.Snapshot(playback: JSONEncoder().encode(snapshot.playback),
+                                                    library: JSONEncoder().encode(snapshot.library)).plan(file)
+                    return (plan.reviewed(from: file), plan.unchanged)
+                }.value
                 guard !Task.isCancelled else { return }
                 guard source.isCurrent(), !ProfileStore.activeIsKids() else { throw History.Failure.unavailable }
                 worker = nil
+                unchanged = kept
                 prepared = history
             } catch { if !Task.isCancelled { fail(error) } }
         }
@@ -189,6 +220,7 @@ struct WatchHistoryTransferView: View {
 
     private func confirm(_ history: History) {
         guard let source = owner, source.isCurrent(), !unavailable else { fail(History.Failure.unavailable); return }
+        let kept = unchanged
         worker = Task {
             do {
                 let result = try await CoreBridge.shared.importWatchHistory(history, for: source)
@@ -197,7 +229,7 @@ struct WatchHistoryTransferView: View {
                 retire()
                 notice = result.imported == 0
                     ? String(localized: "Your watch history is already up to date.")
-                    : String(localized: "Imported \(result.imported) entries. Kept \(result.unchanged) existing entries with the same or newer progress.")
+                    : String(localized: "Imported \(result.imported) entries. Kept \(result.unchanged + kept) existing entries with the same or newer progress.")
             } catch { if !Task.isCancelled { fail(error) } }
         }
     }
@@ -208,6 +240,8 @@ struct WatchHistoryTransferView: View {
         worker = nil
         owner = nil
         prepared = nil
+        unchanged = 0
+        trakt = false
         partialExport = nil
         notice = nil
         document = nil

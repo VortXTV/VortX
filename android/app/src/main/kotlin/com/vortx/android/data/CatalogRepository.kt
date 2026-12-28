@@ -17,6 +17,7 @@ import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
 import com.vortx.android.model.PlaybackContext
+import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import kotlinx.coroutines.delay
@@ -156,6 +157,8 @@ data class StreamLoadUpdate(
     val selectionOnly: Boolean = false,
     /** Direct rows may be tapped while this movie's ordinary Watch decision is still pending. */
     val manualMovieRowsOnly: Boolean = false,
+    /** Installation-specific completeness only. An advance still needs the accepted release and current owner. */
+    internal val settledEpisodeSources: Map<SourceInstallation, Episode> = emptyMap(),
 )
 
 /// The seam between the UI and the engine. The Compose screens depend only on this interface, so the
@@ -448,6 +451,7 @@ interface CatalogRepository {
     /**
      * Incremental stream fan-out. Implementations emit partial snapshots and one terminal snapshot after
      * every requested add-on has answered, including the authoritative all-empty result.
+     * [advanceInstallation] can move the watched stream up the queue for Next. It never selects a row.
      */
     fun streamUpdates(
         type: MediaType,
@@ -456,6 +460,7 @@ interface CatalogRepository {
         rememberedQuality: String? = null,
         wantedAddon: String? = null,
         forceRefresh: Boolean = false,
+        advanceInstallation: SourceInstallation? = null,
     ): Flow<StreamLoadUpdate> = flow {
         val groups = streams(type, id, episodeId, rememberedQuality, wantedAddon, forceRefresh).getOrThrow()
         emit(StreamLoadUpdate(groups, loaded = 1, total = 1, terminal = true))
@@ -481,7 +486,8 @@ interface CatalogRepository {
         resolve(source, episode)
 
     /** A separate preparation context is required; legacy/preview repositories keep the cold path. */
-    fun openSourcePreparation(type: MediaType, id: String, episode: Episode): SourcePreparation? = null
+    fun openSourcePreparation(type: MediaType, id: String, episode: Episode,
+                              advanceInstallation: SourceInstallation? = null): SourcePreparation? = null
 
     /// Resolve a pasted DIRECT/debrid/usenet http(s) link into a [Playable] (SD-1). The URL is already
     /// resolved by the user's service, so it plays as-is (no debrid round-trip, no keys). Overridden by

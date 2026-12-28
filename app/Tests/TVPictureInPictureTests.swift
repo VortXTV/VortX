@@ -105,6 +105,8 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
     var coordinator: Panel { self }
     var playbackMutationTarget = Viewer()
     var pictureInPicturePickerSuspended: PlayerLoadToken?
+    var mayFloatPlayback = true
+    var privatePlayback: Int?
     let core = 0
     var sourceSwitchGeneration = 0, episodeSwitchGeneration = 0
     var leftPlayback = false, loadFailed = false, switchingEpisode = false, hasStartedPlaying = true
@@ -194,6 +196,12 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
         menu.pendingAdvance = 1
         check("no request is advertised between episodes", menu.row == nil)
         menu.pendingAdvance = nil
+        let restricted = menu.row!
+        menu.mayFloatPlayback = false
+        restricted.action()
+        check("a restricted or external viewer cannot use a retained command", menu.row == nil && player.control.starts == 0)
+        if failures > 0 { exit(1) }
+        menu.mayFloatPlayback = true
         let old = menu.row!
         player.currentItemGeneration += 1
         old.action()
@@ -283,6 +291,10 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
         check("unknown player inputs remain ineligible", menu.row == nil)
         menu.curURL = menu.url
         let stale = menu.row!
+        menu.mayFloatPlayback = false
+        stale.action()
+        check("alternate route denies a restricted viewer", menu.row == nil && aether.pictureInPicture.starts == 0)
+        menu.mayFloatPlayback = true
         aether.activeLoadToken = PlayerLoadToken()
         stale.action()
         check("Aether rejects the previous logical load", aether.pictureInPicture.starts == 0)

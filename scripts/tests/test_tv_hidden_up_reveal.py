@@ -37,7 +37,7 @@ def contract(source):
     if immediate is None:
         raise ValueError("Hidden Up must reveal and return before prompt getters")
     remainder = after[immediate.end():]
-    if "if upNextRemaining != nil || isCreditsUpNext {" not in remainder:
+    if "if let displayed = visibleEpisodeEnd {" not in remainder or "case .play: playDisplayedNextEpisode()" not in remainder:
         raise ValueError("Original Up Next prompt input owner missing")
     if "if let seg = skipPillSegment, autoSkipRemaining(for: seg) != nil {" not in remainder:
         raise ValueError("Original skip prompt input owner missing")
@@ -61,8 +61,9 @@ class HiddenUpRevealContractTests(unittest.TestCase):
 
     def test_rejects_moving_fast_path_after_up_next_lookup(self):
         mutant = self.source.replace(FAST, "", 1).replace(
-            "            if upNextRemaining != nil || isCreditsUpNext {",
-            "            if upNextRemaining != nil || isCreditsUpNext {\n" + FAST, 1)
+            "            if let displayed = visibleEpisodeEnd {",
+            "            if let displayed = visibleEpisodeEnd {\n" + FAST, 1)
+        self.assertEqual(mutant.count(FAST), 1)
         with self.assertRaises(ValueError):
             contract(mutant)
 

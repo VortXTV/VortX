@@ -32,7 +32,7 @@ direct = load_tool("verify-ci-direct-beta")
 aether = load_tool("verify-protected-apple-aether")
 # Only the job step names come from the previous release. All evidence belongs to this tag.
 BASELINE = direct.NATIVE_058_BETA2_TAG
-CURRENT = direct.NATIVE_058_BETA3_TAG
+CURRENT = direct.NATIVE_058_BETA4_TAG
 ENGINE = direct.receipt_engine(CURRENT)
 
 
@@ -51,11 +51,13 @@ def validate_inputs(lane, tag, rid, actual):
 
 def reviewed_tag(tag):
     assets.version(tag)
-    require(tag == CURRENT and aether.PACKAGES_BY_REF.get("refs/tags/" + tag) == aether.AETHER_7_82,
+    pins = {direct.NATIVE_058_BETA3_TAG: aether.AETHER_7_82, direct.NATIVE_058_BETA4_TAG: aether.AETHER_7_85}
+    require(tag in pins and aether.PACKAGES_BY_REF.get("refs/tags/" + tag) == pins[tag],
             "missing or unsupported reviewed Aether package map for this exact future tag")
 
 
 def source_build(tag, project, gradle):
+    reviewed_tag(tag)
     version = assets.version(tag)
     names = (*direct.NATIVE_TARGETS, "VortXAetherKit")
     sections = project.split("\ntargets:\n")
@@ -63,8 +65,9 @@ def source_build(tag, project, gradle):
     targets = sections[1].split("\nschemes:\n", 1)[0]
     blocks = re.findall(r"^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)", targets, re.M | re.S)
     builds = re.findall(r'^\s*CURRENT_PROJECT_VERSION:\s*"?([1-9][0-9]*)"?\s*$', project, re.M)
-    require(len(builds) == len(names) and len(set(builds)) == 1 and int(builds[0]) == 307,
-            "all Apple targets require build 307")
+    expected = {direct.NATIVE_058_BETA3_TAG: "307", direct.NATIVE_058_BETA4_TAG: "313"}[tag]
+    require(len(builds) == len(names) and set(builds) == {expected},
+            "all Apple targets require build " + expected)
     for name in names:
         block = [body for target, body in blocks if target == name]
         require(len(block) == 1 and re.findall(r'^\s*MARKETING_VERSION:\s*"?([0-9.]+)"?\s*$', block[0], re.M) == [version]
@@ -132,6 +135,8 @@ def bind_recovery(plan):
 
 def source_contract(tag, source, *, recovery=False):
     reviewed_tag(tag)
+    require(tag == CURRENT == assets.STAGED_TAG or (recovery and tag == assets.RECOVERY_RELEASE),
+            "only the reviewed current beta or the pinned earlier recovery may run")
     direct.sha(source, 40)
     require(git("rev-parse", "HEAD").decode().strip() == os.environ["GITHUB_SHA"], "unexpected verifier checkout")
     if recovery:
@@ -147,7 +152,7 @@ def source_contract(tag, source, *, recovery=False):
                      "scripts/prerelease_assets.py", "scripts/verify_prerelease_build.py",
                      "scripts/verify-ci-direct-beta.py", "scripts/verify-protected-apple-aether.py",
                      "scripts/verify-native-apple-package.py", "scripts/verify-apple-direct-test-release.py",
-                     "scripts/run-protected-account-backup-abi.py",
+                     "scripts/run-protected-account-backup-abi.py", "scripts/test-native-cutover-live-abi.sh",
                      "scripts/verify-native-engine-abi.sh", "scripts/verify-native-android-artifacts.sh",
                      "scripts/test-native-android-artifact-content.py", "scripts/test-android-native-sync-host.sh",
                      "android/native-sync-hosted.init.gradle", "android/owner-history-hosted.init.gradle",
@@ -161,7 +166,8 @@ def source_contract(tag, source, *, recovery=False):
     apple, android = [(ROOT / path).read_text() for path in assets.WORKFLOWS.values()]
     require(bool(resolver) == (COMPOSE_SETUP in android) == ("bash scripts/prepare-android-compose-ci.sh" in android),
             "Compose resolver differs from the reviewed Android job contract")
-    require(f"NORMAL_NATIVE_REVISION: {ENGINE}\n" in apple and f"ref: {ENGINE}\n" in android,
+    engine = direct.receipt_engine(tag)
+    require(f"NORMAL_NATIVE_REVISION: {engine}\n" in apple and f"ref: {engine}\n" in android,
             "review the updated engine and receipt schema before using incremental betas")
     return source_build(tag, git("show", source + ":app/project.yml").decode(),
                         git("show", source + ":android/app/build.gradle.kts").decode())
@@ -251,15 +257,16 @@ def verify_android(plan, files, directory, gate, steps, log):
                               direct.BETA12_ANDROID_GATE, direct.BETA12_ANDROID_EVIDENCE,
                               direct.BETA13_ANDROID_BACKUP_CAS, direct.BETA14_ANDROID_REGRESSIONS,
                               "Build release APKs and Play bundle"))
-    classes, _, executed, real = direct.jni_tables(CURRENT)
+    tag = plan["tag"]
+    classes, _, executed, real = direct.jni_tables(tag)
     marker = (f"Verified exact JUnit XML: {executed} executed, {real} real-JNI-required cases; "
               "zero skips/failures/errors")
     direct.unique_step_marker(log, steps[direct.BETA12_ANDROID_GATE], "Verified exact JUnit XML:", re.escape(marker))
     names = {f"test-results/testPlayDebugUnitTest/TEST-{key}.xml" for key in classes}
     names |= {"reports/native-sync-host/host-jni.json", "reports/native-sync-host/host-jni-accepted.json"}
     evidence = gate("VortX-Android-native-sync-host-tests", names, direct.BETA12_ANDROID_EVIDENCE)
-    direct.protected_android_gate(evidence, CURRENT, plan["source"])
-    direct.android_regression_proof(log, steps[direct.BETA14_ANDROID_REGRESSIONS], CURRENT)
+    direct.protected_android_gate(evidence, tag, plan["source"])
+    direct.android_regression_proof(log, steps[direct.BETA14_ANDROID_REGRESSIONS], tag)
     direct.unique_step_marker(log, steps[direct.BETA13_ANDROID_BACKUP_CAS], "Verified protected Android backup CAS:",
                               r"Verified protected Android backup CAS: 16 cases; XML SHA256 [0-9a-f]{64}")
     direct.checksums(directory / "SHA256SUMS-android.txt", files)
@@ -268,7 +275,7 @@ def verify_android(plan, files, directory, gate, steps, log):
             "native Android evidence must not record a legacy engine source")
     version = assets.version(plan["tag"])
     for key, value in {"release tag": plan["tag"], "release tag commit": plan["source"],
-                       "source commit": plan["source"], "native engine source commit": ENGINE,
+                       "source commit": plan["source"], "native engine source commit": direct.receipt_engine(tag),
                        "native engine Cargo features": "jni,server,resource-host", "Android versionName": version,
                        "Android versionCode": plan["build"], "workflow run attempt": plan["attempt"],
                        "workflow run": f"https://github.com/{assets.REPO}/actions/runs/{plan['run']}"}.items():
@@ -325,7 +332,7 @@ def frameworks(key, report, payload, app=None):
                     direct.digest(binary) == row["rawSha256"], "packaged Aether framework bytes changed")
 
 
-def apple_build_log(steps, log):
+def apple_build_log(steps, log, tag):
     direct.require_step_order(steps, (ADMIT, "Show toolchain", direct.BETA15_APPLE_UPDATE, direct.BETA15_APPLE_TRAILER,
                               direct.BETA15_APPLE_SHORT_HISTORY, "Verify complete native engine ABI",
                               direct.BETA12_LIVE_ABI, direct.BETA12_APPLE_GATE, direct.BETA12_APPLE_EVIDENCE,
@@ -339,6 +346,10 @@ def apple_build_log(steps, log):
                               re.escape(prefix) + r"[1-9][0-9]{0,3} checks passed")
     direct.unique_step_marker(log, steps[direct.BETA12_LIVE_ABI], "app/Tests/VortxNativeLiveABITests.swift:",
                               r"app/Tests/VortxNativeLiveABITests\.swift: OK")
+    if tag == direct.NATIVE_058_BETA4_TAG:
+        for marker in ("Portable watch history round trips, escaping, limits, owner-free export and merge fields passed",
+                       "PASS history import is scoped, repeatable, preserves newer progress and survives reopening"):
+            direct.unique_step_marker(log, steps[direct.BETA12_LIVE_ABI], marker, re.escape(marker))
     for name, marker in ((direct.BETA15_APPLE_UPDATE, direct.BETA15_APPLE_UPDATE_MARKER),
                          (direct.BETA15_APPLE_TRAILER, direct.BETA15_APPLE_TRAILER_MARKER),
                          (direct.BETA15_APPLE_SHORT_HISTORY, direct.BETA15_APPLE_WATCHED_CALLSITE_MARKER),
@@ -355,7 +366,7 @@ def live_abi(log, step, proof):
 
 
 def verify_apple(plan, files, directory, gate, steps, log):
-    apple_build_log(steps, log)
+    apple_build_log(steps, log, plan["tag"])
     helper = load_tool("verify-apple-direct-test-release")
     pointer = {"runId": plan["run"], "attempt": plan["attempt"]}
     source, tag = plan["source"], plan["tag"]
@@ -371,14 +382,14 @@ def verify_apple(plan, files, directory, gate, steps, log):
     abi = gate(f"VortX-account-backup-abi-evidence-{plan['run']}-{plan['attempt']}",
                {"gate.json", "eligibility.json", "workflow-step.json", "converter.json", "service.json", "restore.json"},
                direct.BETA12_APPLE_EVIDENCE)
-    proof = direct.protected_apple_gate(abi, pointer, CURRENT, source)
+    proof = direct.protected_apple_gate(abi, pointer, tag, source)
     inputs = direct.read_json(directory / "native-build-inputs.json")
     index = {(row["kind"], row.get("slice"), row.get("target")): direct.sha(row["sha256"]) for row in inputs["inputs"]}
     required = {(kind, arch, None) for kind in ("header", "engine") for arch in helper.NATIVE.ENGINE_SLICES.values()}
     required |= {("mpv", arch, target) for arch in helper.NATIVE.MPV_SLICES.values() for target in helper.NATIVE.MPV_TARGETS}
     required |= {("mac-server", None, None), ("mpv-manifest", None, None)}
     require(inputs["schema"] == 1 and set(index) == required and
-            inputs["engineSourceRevision"] == ENGINE and inputs["features"] == helper.EXPECTED_NATIVE_FEATURES and
+            inputs["engineSourceRevision"] == direct.receipt_engine(tag) and inputs["features"] == helper.EXPECTED_NATIVE_FEATURES and
             len(index) == len(inputs["inputs"]) and index["engine", "macos-arm64", None] == proof["sdkArchiveSha256"] and
             {value for key, value in index.items() if key[0] == "header"} == {proof["sdkHeaderSha256"]} and
             proof["coordinatorSha256"] == direct.digest(ROOT / "scripts/run-protected-account-backup-abi.py"),
@@ -389,9 +400,10 @@ def verify_apple(plan, files, directory, gate, steps, log):
     resolved = json.loads(aether_reports["aether-resolved.json"])
     resolution_sha = hashlib.sha256(aether_reports["aether-resolved.json"]).hexdigest()
     identity["ref"] = build_ref
-    expected_resolution = {**identity, "packageResolvedSha256": direct.sha(resolved["packageResolvedSha256"]),
-                           "packages": direct.BETA058_2_AETHER_PACKAGES, "traitGatedPackages": direct.BETA058_AETHER_TRAIT_GATED}
-    require(direct.canonical(resolved) == direct.canonical(expected_resolution),
+    lock = direct.sha(resolved["packageResolvedSha256"])
+    require(any(direct.canonical(resolved) == direct.canonical({**identity, "packageResolvedSha256": lock,
+                "packages": packages, "traitGatedPackages": traits})
+                for packages, traits in direct.aether_resolutions(tag)),
             "unexpected Aether resolution or workflow")
     direct.checksums(directory / "SHA256SUMS-ci.txt", files, "out/")
     package_names = direct.file_matrix(tag, assets.version(tag))[0]
@@ -400,7 +412,7 @@ def verify_apple(plan, files, directory, gate, steps, log):
         receipt = directory / f"native-{key}.json"
         raw = direct.read_json(receipt)
         accepted = helper._portable_receipt(raw, platform)
-        require(accepted["engineSourceRevision"] == ENGINE and accepted["version"] == assets.version(tag) and
+        require(accepted["engineSourceRevision"] == direct.receipt_engine(tag) and accepted["version"] == assets.version(tag) and
                 accepted["build"] == plan["build"], "wrong native Apple revision or version")
         for name, value in accepted["loadedArchives"].items():
             if name == "libvortx_ffi.a":
@@ -428,6 +440,61 @@ def verify_apple(plan, files, directory, gate, steps, log):
             frameworks(key, aether_proof, accepted["bundlePayload"], app)
 
 
+def distribution(row, source, plans):
+    """Both hosted approvals must describe the same tag, build and complete release inventory."""
+    tag, rid = row["tag_name"], row["id"]
+    require(tag == CURRENT and set(plans) == set(assets.WORKFLOWS), "missing platform approval")
+    expected = {}
+    for lane, plan in plans.items():
+        assets.validate_plan(plan)
+        require(plan["lane"] == lane and plan["source"] == source and plan["release_id"] == rid and
+                plan["tag"] == tag and plan["build"] == "313" and "recovery" not in plan,
+                "approval belongs to another release")
+        roster = assets.packages(tag, lane)
+        sums, proof = assets.metadata(lane)
+        for name, info in plan["files"].items():
+            expected[roster[name]] = (info["size"], "sha256:" + info["sha256"])
+        checksums = "".join(f"{plan['files'][key]['sha256']}  {roster[key]}\n" for key in sorted(roster))
+        for name, data in [(proof, json.dumps(plan, sort_keys=True, indent=2) + "\n"), (sums, checksums)]:
+            body = data.encode()
+            expected[name] = (len(body), "sha256:" + hashlib.sha256(body).hexdigest())
+    inventory = {a["name"]: (positive(a["id"]), positive(a["size"]), a["digest"]) for a in row["assets"]}
+    require(len(row["assets"]) == len(inventory) == len({record[0] for record in inventory.values()}) and
+            {name: record[1:] for name, record in inventory.items()} == expected,
+            "release assets differ from approved packages and checksums")
+    return inventory
+
+
+def verify_public_files(row, source):
+    tag, rid = row["tag_name"], row["id"]
+    plans = {}
+    with tempfile.TemporaryDirectory() as work:
+        for lane in assets.WORKFLOWS:
+            name = assets.metadata(lane)[1]
+            matches = [a for a in row["assets"] if a["name"] == name]
+            require(len(matches) == 1 and positive(matches[0]["size"]) <= 65536, "missing or oversized approval")
+            path = Path(work) / name
+            direct.api_download(f"releases/assets/{positive(matches[0]['id'])}", path, matches[0]["size"],
+                                "application/octet-stream")
+            plans[lane] = direct.read_json(path)
+    expected = distribution(row, source, plans)
+    require(distribution(assets.release(rid, tag, source), source, plans) == expected, "release inventory changed")
+    for name, (_, size, digest) in expected.items():
+        assets.public_readback(tag, name, size, digest.removeprefix("sha256:"))
+    require(distribution(assets.release(rid, tag, source), source, plans) == expected, "published asset replaced")
+
+
+def check_handoff(plan):
+    # The read-only completion job cannot list drafts. Verify the live attempt and tag here.
+    # The dispatch and the approval-gated writer both check the exact draft, including the ID
+    # bound into the authenticated dispatch log. The writer rechecks it before every upload.
+    if plan["tag"] == assets.STAGED_TAG:
+        assets.validate_run(assets.api(f"actions/runs/{plan['run']}"), plan)
+        assets.check_tag(plan["tag"], plan["source"])
+    else:
+        assets.current(plan)
+
+
 def verify(event):
     require(event["action"] == "completed" and os.environ["GITHUB_EVENT_NAME"] == "workflow_run",
             "expected a completed build event")
@@ -440,7 +507,7 @@ def verify(event):
     bind_recovery(plan)
     assets.validate_run(run, plan)
     plan["build"] = source_contract(plan["tag"], plan["source"], recovery="recovery" in plan)
-    assets.current(plan)
+    check_handoff(plan)
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         work = Path(directory)
         steps, log = authenticate(run, plan, work)
@@ -455,7 +522,7 @@ def verify(event):
         assets.validate_plan(plan)
         checker = verify_apple if lane == "apple" else verify_android
         checker(plan, files, work / lane, gate, steps, log)
-        assets.current(plan)
+        check_handoff(plan)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
         print("plan=" + json.dumps(plan, sort_keys=True, separators=(",", ":")), file=output)
         print("tag=" + plan["tag"], file=output)
@@ -481,7 +548,9 @@ if __name__ == "__main__":
         build = source_contract(tag, source)
         require(assets.release_build(row) == build == assets.release_build(assets.release(rid, tag, source)),
                 "release build marker differs from source")
-        print("Incremental prerelease is public. Each platform still requires an approved tagged build.")
+        if tag == assets.STAGED_TAG:
+            verify_public_files(row, source)
+        print("Verified published prerelease and exact build.")
     elif sys.argv[1] == "dispatch":
         admit(sys.argv[2])
     elif sys.argv[1] == "verify":

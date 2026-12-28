@@ -50,9 +50,9 @@ class PlayerSoundPanelTest {
 
     @Test fun media3UsesOutputConfigNotChannelCountOfEncodedCarrier() {
         val stereo = media3AudioReading(AudioFormat.ENCODING_PCM_16BIT, AudioFormat.CHANNEL_OUT_STEREO)
-        assertEquals(AudioOutputReading(pcmChannels = 2), stereo)
+        assertEquals(AudioOutputReading(pcmChannels = 2, formatLabel = "16-bit PCM", layout = "Stereo"), stereo)
         assertEquals(6, media3AudioReading(AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.CHANNEL_OUT_5POINT1)?.pcmChannels)
-        assertEquals(AudioOutputReading(encoded = true),
+        assertEquals(AudioOutputReading(encoded = true, formatLabel = "EAC3"),
             media3AudioReading(AudioFormat.ENCODING_E_AC3, AudioFormat.CHANNEL_OUT_STEREO))
         assertNull(media3AudioReading(AudioFormat.ENCODING_PCM_16BIT, 0))
         assertNull(media3AudioReading(AudioFormat.ENCODING_PCM_16BIT, -1))
@@ -83,7 +83,7 @@ class PlayerSoundPanelTest {
     @Test fun media3ChangesRequireFreshLoadPeriodAndDeviceEvidence() {
         val inputs = ExoMetadataInputs()
         val first = ExoMetadataInputs.Context(inputs.begin(), MediaPeriodId("same", 1L))
-        val reading = AudioOutputReading(pcmChannels = 6)
+        val reading = AudioOutputReading(pcmChannels = 6, formatLabel = "16-bit PCM", sampleRate = 48000, layout = "5.1")
         fun read(routeChange: Long = 90, device: Int? = 8) =
             inputs.audioOutput(first.load, "same", routeChange, device)
         inputs.observeCurrent(first)
@@ -161,7 +161,7 @@ class PlayerSoundPanelTest {
         }
         assertTrue("engine.setSessionAudioPreset(preset)" in preset)
         val chrome = File(root, "player/PlayerChrome.kt").readText()
-        assertTrue("openSheet = ControlSheet.AUDIO_SETTINGS" in chrome)
+        assertTrue("opens = ControlSheet.AUDIO_SETTINGS" in chrome)
         assertTrue("Audio sync isn't available on the Dolby Vision player" !in chrome)
         assertTrue("Audio delay is unavailable on Media3" in chrome)
         val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()

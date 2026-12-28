@@ -29,17 +29,69 @@ private struct LiveTVProfileBinding: ViewModifier {
 /// A menu can outlive the viewer or the line-up that supplied its legacy alias.
 @MainActor struct LiveStationAccess {
     private let binding = LiveTVPreferences.shared.binding
+    private let protection = LiveTVPreferences.shared.protectionRevision
+    private let kidsAtSelection = ProfileStore.shared.active?.isKids
     private let registry = CoreBridge.shared.nativeRegistryBinding
     private let owner = PlaybackMutationTarget.capture(core: CoreBridge.shared)
 
-    var isCurrent: Bool {
+    var isCurrent: Bool { isCurrentViewer && LiveTVPreferences.shared.protectionRevision == protection }
+
+    var isCurrentViewer: Bool {
         let live = LiveTVPreferences.shared
         return live.binding == binding && live.profileID == (ProfileStore.shared.activeID?.uuidString ?? "default") &&
             registry != nil && CoreBridge.shared.nativeRegistryBinding == registry && owner.stillOwnsCurrentContext(core: CoreBridge.shared)
     }
 
+    /// A retained adult page must not become a generic, unbound lookup when Kids
+    /// mode or a PIN prompt revokes its ability to read the original link policy.
+    /// A normal channel selected within an existing Kids session stays independent.
+    var allowsLinearDetail: Bool {
+        let profiles = ProfileStore.shared
+        guard let kidsAtSelection, profiles.active?.isKids == kidsAtSelection, !profiles.needsPicker,
+              profiles.pickerPresentation().pinChallenge == nil,
+              !UserDefaults.standard.bool(forKey: TabBarPrefs.hideLive) else { return false }
+        return kidsAtSelection || (canBrowseGuide && !ProfileStore.activeIsKids())
+    }
+
+    var canBrowseGuide: Bool {
+        let profiles = ProfileStore.shared
+        return isCurrent && Self.allowsGuide(active: profiles.activeID, kids: profiles.active?.isKids,
+                                              needsPicker: profiles.needsPicker, registered: registry?.profileID)
+    }
+
+    static func allowsGuide(active: UUID?, kids: Bool?, needsPicker: Bool, registered: String?) -> Bool {
+        guard let active, kids == false, !needsPicker else { return false }
+        return registered == active.uuidString
+    }
+
+    var catalogue: LiveStationCatalogue? { LiveStationIndex.shared.catalogue(self) }
+
+    func layoutScope(for playlist: String, viewerStamp: String? = nil) -> LiveChannelLayout.Scope? {
+        guard isCurrent, case .native(let target?) = owner,
+              target.profileID == ProfileStore.shared.activeID, target.profileID.uuidString == registry?.profileID,
+              !ProfileStore.shared.needsPicker else { return nil }
+        let namespace = target.credential.namespace
+        guard !namespace.isEmpty else { return nil }
+        let partition = viewerStamp.map { namespace + "." + $0 } ?? namespace
+        return .init(binding: binding, viewer: target.profileID, owner: partition, playlist: playlist)
+    }
+
+    func allowsSchedule(_ channel: LiveGuideChannel) -> Bool {
+        canBrowseGuide && accepts(channel) && !LiveTVPreferences.shared.declinedSchedules(registry: registry?.generation).contains(channel.key) &&
+            LiveGuideChannel.disabledSchedules(in: CoreBridge.shared.liveBoardRows, matching: channel).isEmpty
+    }
+
+    func allowsReminder(_ reminder: LiveReminder) -> Bool {
+        guard canBrowseGuide, let catalogue, catalogue.allowsReminder(reminder.channelKey) else { return false }
+        let rows = CoreBridge.shared.liveBoardRows
+        let disabled = LiveGuideChannel.disabledSchedules(in: rows)
+            .union(LiveTVPreferences.shared.declinedSchedules(registry: registry?.generation))
+        return LiveReminderPolicy.allowed(key: reminder.channelKey, disabled: disabled,
+                                          stations: catalogue.complete.channels)
+    }
+
     func accepts(_ channel: LiveGuideChannel) -> Bool {
-        isCurrent && LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows, matching: channel).contains(channel)
+        isCurrent && catalogue?.visible.byKey[channel.key]?.channel == channel
     }
 }
 
@@ -51,6 +103,17 @@ private struct LiveChannelMenu: ViewModifier {
     let onPreview: (() -> Void)?
     let onWatch: (() -> Void)?
     @ObservedObject private var live = LiveTVPreferences.shared
+
+    @State private var alternativeEditor: LiveAlternativeRequest?
+    @State private var alternativeUnavailable = false
+
+    private func editAlternatives(_ access: LiveStationAccess) {
+        guard let editor = LiveAlternativeRequest(channel: channel, access: access) else {
+            alternativeUnavailable = true
+            return
+        }
+        alternativeEditor = editor
+    }
 
     private var remindable: LiveGuideProgramme? {
         guard let programme, LiveReminderPolicy.canRemind(programme, now: now) else { return nil }
@@ -82,6 +145,15 @@ private struct LiveChannelMenu: ViewModifier {
                     favourite ? Label("Remove from favourites", systemImage: "star.slash")
                         : Label("Add to favourites", systemImage: "star")
                 }
+                if channel.isLinearStation, access.allowsAlternatives, !LiveStationPrivacy.settingsLocked {
+                    Button { editAlternatives(access) } label: {
+                        Label("Alternative channels", systemImage: "arrow.triangle.swap")
+                    }
+                }
+            }
+            .sheet(item: $alternativeEditor) { request in LiveAlternativeEditor(request: request) }
+            .alert("The channel list has changed. Open Live TV to choose a channel.", isPresented: $alternativeUnavailable) {
+                Button("Done", role: .cancel) {}
             }
             .accessibilityActions {
                 if let onPreview {
@@ -94,6 +166,9 @@ private struct LiveChannelMenu: ViewModifier {
                     if access.accepts(channel) { live.toggleFavourite(channel.key, legacy: channel.legacyKey) }
                 } label: {
                     favourite ? Text("Remove from favourites") : Text("Add to favourites")
+                }
+                if channel.isLinearStation, access.allowsAlternatives, !LiveStationPrivacy.settingsLocked {
+                    Button("Alternative channels") { editAlternatives(access) }
                 }
             }
     }
@@ -116,23 +191,30 @@ struct LiveReminderBanner: View {
     let onWatch: (LiveReminder) -> Void
 
     @ObservedObject private var live = LiveTVPreferences.shared
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var core = CoreBridge.shared
     @State private var now = Date()
     @State private var announced: Set<String> = []
     private let tick = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Group {
-            if LiveStationAccess().isCurrent, let reminder = live.dueReminders(now: now).first {
-                banner(reminder)
+            let access = LiveStationAccess()
+            if access.canBrowseGuide, let reminder = live.dueReminders(now: now).first(where: access.allowsReminder),
+               let channelName = access.catalogue?.reminderName(reminder) {
+                banner(reminder, channelName: channelName)
             }
         }
         .onReceive(tick) { now = $0 }
         .onAppear { now = Date() }
+        .onValueChange(of: profiles.activeID) { _ in announced.removeAll() }
+        .onValueChange(of: core.nativeRegistryBinding?.generation) { _ in announced.removeAll() }
     }
 
-    private func banner(_ reminder: LiveReminder) -> some View {
+    private func banner(_ reminder: LiveReminder, channelName: String) -> some View {
         let access = LiveStationAccess()
         let started = reminder.start <= now
+        let caption = presentation(reminder, on: channelName, access: access)
         let watchable = canWatch(reminder.channelKey)
         let time = reminder.start.formatted(date: .omitted, time: .shortened)
         return HStack(spacing: Theme.Space.sm) {
@@ -140,8 +222,8 @@ struct LiveReminderBanner: View {
             VStack(alignment: .leading, spacing: 2) {
                 (started ? Text("On now") : Text("Starting soon"))
                     .font(Theme.Typography.label.weight(.semibold)).foregroundStyle(Theme.Palette.accent)
-                Text(reminder.title).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-                Text("\(reminder.channelName) at \(time)").font(Theme.Typography.label)
+                Text(verbatim: caption.title).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+                Text("\(caption.name) at \(time)").font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
                 if !watchable {
                     Text("This channel is not available right now").font(Theme.Typography.label)
@@ -151,21 +233,34 @@ struct LiveReminderBanner: View {
             .accessibilityElement(children: .combine)
             Spacer(minLength: Theme.Space.sm)
             if canWatch(reminder.channelKey) {
-                Button { if access.isCurrent { onWatch(reminder) } } label: { Label("Watch", systemImage: "play.fill") }
+                Button { if access.allowsReminder(reminder) { onWatch(reminder) } } label: { Label("Watch", systemImage: "play.fill") }
                     .buttonStyle(ChipButtonStyle(selected: true))
             }
-            Button { if access.isCurrent { live.dismissReminder(reminder) } } label: { Label("Dismiss", systemImage: "xmark") }
+            Button { if access.allowsReminder(reminder) { live.dismissReminder(reminder) } } label: { Label("Dismiss", systemImage: "xmark") }
                 .buttonStyle(ChipButtonStyle(selected: !watchable))
         }
         .padding(Theme.Space.sm)
         .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-        .onAppear { if access.isCurrent && live.reminders.contains(reminder) { announce(reminder, started: started) } }
+        .onAppear {
+            if access.allowsReminder(reminder) && live.reminders.contains(reminder) {
+                announce(reminder, started: started, access: access)
+            }
+        }
     }
 
-    private func announce(_ reminder: LiveReminder, started: Bool) {
-        guard announced.insert(reminder.id).inserted else { return }
-        let text = started ? String(localized: "On now: \(reminder.title) on \(reminder.channelName)")
-            : String(localized: "Starting soon: \(reminder.title) on \(reminder.channelName)")
+    private func presentation(_ reminder: LiveReminder, on name: String, access: LiveStationAccess) -> (title: String, name: String) {
+        let channel = access.catalogue?.visible.byKey[reminder.channelKey]?.channel
+        let event = channel?.isEventListing == true || LiveGuideDiscovery.kind(name, category: true) == .event ||
+            LiveGuideDiscovery.kind(reminder.title) == .event
+        return (LiveAgendaCaption.safe(reminder.title, event: event), LiveAgendaCaption.safe(name, event: channel?.isEventListing == true))
+    }
+
+    private func announce(_ reminder: LiveReminder, started: Bool, access: LiveStationAccess) {
+        guard let channelName = access.catalogue?.reminderName(reminder),
+              announced.insert(reminder.id).inserted else { return }
+        let (title, name) = presentation(reminder, on: channelName, access: access)
+        let text = started ? String(localized: "On now: \(title) on \(name)")
+            : String(localized: "Starting soon: \(title) on \(name)")
         if #available(iOS 17.0, macOS 14.0, tvOS 17.0, *) {
             AccessibilityNotification.Announcement(text).post()
         }
@@ -261,7 +356,7 @@ struct LiveChannelNumberOverlay: View {
 
     private var caption: Text {
         if let missing = model.missing { return Text("No channel \(String(missing))") }
-        if let channel = model.preview { return Text(channel.name) }
+        if let channel = model.preview { return Text(verbatim: channel.guideName) }
         return Text("Channel number")
     }
 }
@@ -273,15 +368,16 @@ struct LiveChannelNumberKeys: ViewModifier {
     @ObservedObject var model: LiveChannelNumberModel
     let numbers: LiveChannelNumbers.Lineup
     let open: (LiveGuideChannel) -> Void
+    let enabled: Bool
     @FocusState private var focused: Bool
 
     func body(content: Content) -> some View {
         content
-            .focusable()
+            .focusable(enabled)
             .focusEffectDisabled()
             .focused($focused)
             .onKeyPress(characters: .decimalDigits, phases: .down) { press in
-                guard let digit = press.characters.first?.wholeNumberValue else { return .ignored }
+                guard enabled, let digit = press.characters.first?.wholeNumberValue else { return .ignored }
                 model.type(digit, numbers: numbers, open: open)
                 return .handled
             }
@@ -300,7 +396,8 @@ struct LiveChannelNumberKeys: ViewModifier {
                 model.cancel()
                 return .handled
             }
-            .onAppear { focused = true }
+            .onAppear { focused = enabled }
+            .onValueChange(of: enabled) { focused = $0 }
     }
 }
 #endif

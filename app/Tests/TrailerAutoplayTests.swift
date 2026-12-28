@@ -44,7 +44,7 @@ enum TrailerAutoplayTests {
                    "Watch on IMAX", "See it in IMAX", "TV Spot", "Get Tickets Now", "TikTok",
                    "Book now", "Now Playing", "Commercial", "Advert", "9 : 16", "Reel"]
             .enumerated().map { video(String(format: "ad%09d", $0.offset),
-                                      "Teaser - " + $0.element, "2030-01-01T00:00:00Z", type: "Teaser") }
+                                      "Teaser - " + $0.element, "2030-01-01T00:00:00Z") }
         for label in ["Social Teaser", "Teaser – Spot"] {
             let filtered = videos([video("adspot00001", label, "2026-01-01T00:00:00Z", type: "Teaser")])
             precondition(filtered.count == 1)
@@ -55,7 +55,20 @@ enum TrailerAutoplayTests {
         let rows = videos(junk + ads + [new, old, teaser])
         precondition(first.selectedID(from: rows) == "earliest000")
         precondition(last.selectedID(from: rows) == "final000000")
-        precondition(latestTeaser.selectedID(from: rows) == "teaser00000")
+        precondition(latestTeaser.selectedID(from: rows) == "earliest000")
+        // TMDB's separate Teaser category includes portrait promos, even ones named "Official Teaser".
+        let portrait = video("portrait001", "Official Teaser", "2027-01-01", type: "Teaser")
+        let named = video("named000001", "Official_Teaser_2", "2026-02-01")
+        let ordered = videos([portrait, named, old, teaser])
+        for choice in [teasers, TrailerAutoplay(order: .oldest, teasersOnly: true), latestTeaser] {
+            let promos = ["TeaserÉ", "Vertical_Teaser_2", "Social_Teaser_9x16", "Watch_IMAX_Teaser"].enumerated().map { index, name in
+                video("suffix0000" + String(index), name, nil)
+            }
+            precondition(choice.selectedID(from: videos([portrait, teaser, new] + promos)) == nil)
+        }
+        precondition(TrailerAutoplay(order: .oldest, teasersOnly: true).selectedID(from: ordered) == "earliest000")
+        precondition(latestTeaser.selectedID(from: ordered) == "named000001")
+        precondition(last.selectedID(from: videos([teaser])) == "teaser00000")
         precondition(teasers.selectedID(from: videos([old])) == "earliest000")
         precondition(teasers.selectedID(from: videos([new, video("regular0000", "Nonteaser", nil)])) == nil)
         precondition(teasers.selectedID(from: videos(junk + ads)) == nil)

@@ -29,7 +29,9 @@ class TrailerAutoplayWiringTest {
 
     @Test fun ambientPlaybackHonoursDwellMuteAndLifecycleWithoutChangingManualPlayback() {
         val ambient = source("ui/tv/TvHeroAmbientTrailer")
-        val afterDwell = ambient.substringAfter("delay(HERO_TRAILER_DWELL_MS)", "")
+        val afterDwell = ambient.substringAfter("resolveAfterDwell(options.delay", "")
+        val dwell = source("trailer/PreviewPresentation").substringAfter("fun <T> resolveAfterDwell(")
+        assertTrue("delay(dwell.millis)" in dwell.substringBefore("val id = lookup()"))
         assertTrue("autoplayTrailerId(" in afterDwell.substringBefore("TrailerCoordinator.trailerPlayable("))
         assertTrue("autoplay = true" in afterDwell)
         assertTrue("volume = 0f" in ambient)

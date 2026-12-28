@@ -14,13 +14,27 @@ import SwiftUI
 /// download exists (so a user with no downloads never sees an empty section).
 struct TVDownloadsView: View {
     @EnvironmentObject private var presenter: PlayerPresenter   // root-replacement player presentation (play-from-local)
+    @VisibleCore private var core
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var serverDownloads = ServerOriginalStore.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.engineObservationActive) private var visible
+    @State private var finishWithin: FinishWithin = .off
+    @State private var readyFor: DownloadTimeQuery?
+    @State private var readyGroups: [DownloadGroup] = []
     @ObservedObject private var store = DownloadStore.shared
     @State private var downloadLaunchID: UUID?
+    @State private var missingDownload = false
     private enum RetryFocus: Hashable { case action(UUID), unavailable(UUID) }
     @FocusState private var retryFocus: RetryFocus?
     @ObservedObject private var manager = DownloadManager.shared
 
     var body: some View {
+        let query = DownloadTimeQuery(core: core, profiles: profiles, store: store, active: visible && scenePhase == .active)
+        let checked = readyFor == query && query.enabled
+        let available = checked ? readyGroups : []
+        let plan = WatchTimePlan.current(core: core, profiles: profiles, enabled: !available.isEmpty)
+        let offline = plan.offline(ready: available, serverCount: serverDownloads.copies.count, checked: checked)
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             header
             // The eviction warning, always visible while the section is shown: tvOS can reclaim app storage
@@ -30,22 +44,45 @@ struct TVDownloadsView: View {
                 .foregroundStyle(Theme.Palette.textTertiary)
                 .frame(maxWidth: 1100, alignment: .leading)
                 .padding(.horizontal, Theme.Space.screenEdge)
+            if query.enabled {
+                DownloadTimeSummary(offline: offline, limit: $finishWithin, checking: !checked && !query.completed.isEmpty)
+                    .padding(.horizontal, Theme.Space.screenEdge)
+                DownloadTripLink(list: .device)
+                    .padding(.horizontal, Theme.Space.screenEdge)
+            }
             // Grouped: each series is ONE folder holding its episodes sorted by season then episode
             // (regardless of download order); a movie renders as a standalone row. The grouping is derived
             // from the shared store, so the iOS downloads screen renders the same folders from the same API.
             LazyVStack(spacing: Theme.Space.md) {
                 ServerOriginalDownloads(onPlay: play)
-                ForEach(store.groupedDownloads()) { group in
+                ForEach(offline.groups(store.groupedDownloads(), limit: finishWithin)) { group in
                     if group.isShow {
-                        showFolder(group)
+                        showFolder(group, offline: offline)
                     } else if let movie = group.records.first {
-                        row(movie)
+                        row(movie, offline: offline)
                     }
                 }
             }
             .padding(.horizontal, Theme.Space.screenEdge)
         }
-        .onDisappear { downloadLaunchID = nil }
+        .onValueChange(of: query.owner) { _ in finishWithin = .off }
+        .onValueChange(of: query.profile) { _ in finishWithin = .off }
+        .task(id: query) {
+            guard !Task.isCancelled else { return }
+            readyFor = nil
+            readyGroups = []
+            guard query.enabled else { return }
+            let available = await store.readyDownloads()
+            guard !Task.isCancelled else { return }
+            readyGroups = available
+            readyFor = query
+        }
+        .onDisappear { downloadLaunchID = nil; readyFor = nil; readyGroups = [] }
+        .alert("Download unavailable", isPresented: $missingDownload) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Open Manage storage to check this file. Its download entry has been kept.")
+        }
     }
 
     /// Section title + the total storage used by completed downloads, right-aligned.
@@ -53,6 +90,7 @@ struct TVDownloadsView: View {
         HStack(alignment: .firstTextBaseline) {
             Text("Downloads").sectionTitleStyle()
             Spacer(minLength: Theme.Space.md)
+            DownloadDiskButton()
             Text(store.formattedTotalSize())
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textTertiary)
@@ -67,12 +105,12 @@ struct TVDownloadsView: View {
     /// the TV focus engine can reach every episode's action chips directly, which a collapsed section would
     /// hide. Each episode reuses the standard row but titled by its "S1E2" label (the folder header carries
     /// the show name, so repeating it per episode would be noise).
-    @ViewBuilder private func showFolder(_ group: DownloadGroup) -> some View {
+    @ViewBuilder private func showFolder(_ group: DownloadGroup, offline: WatchTimePlan.Offline) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             folderHeader(group)
             VStack(spacing: Theme.Space.sm) {
                 ForEach(group.records) { record in
-                    row(record, title: episodeTitle(record))
+                    row(record, title: episodeTitle(record), offline: offline)
                 }
             }
             .padding(.leading, Theme.Space.lg)   // indent the episodes under their folder
@@ -123,9 +161,9 @@ struct TVDownloadsView: View {
     /// clear target; Delete is always available. No tap-the-whole-row gesture, which is a touch idiom.
     /// `title` overrides the row heading (used by a show folder to title each episode "S1E2" instead of
     /// repeating the show name); nil uses the record's own display title (movies + standalone rows).
-    @ViewBuilder private func row(_ record: DownloadRecord, title: String? = nil) -> some View {
+    @ViewBuilder private func row(_ record: DownloadRecord, title: String? = nil, offline: WatchTimePlan.Offline) -> some View {
         HStack(alignment: .center, spacing: Theme.Space.lg) {
-            content(record, title: title)
+            content(record, title: title, offline: offline)
             Spacer(minLength: Theme.Space.md)
             controls(record)
         }
@@ -133,7 +171,7 @@ struct TVDownloadsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private func content(_ record: DownloadRecord, title: String? = nil) -> some View {
+    @ViewBuilder private func content(_ record: DownloadRecord, title: String? = nil, offline: WatchTimePlan.Offline) -> some View {
         HStack(alignment: .top, spacing: Theme.Space.md) {
             leadingGlyph(record)
             VStack(alignment: .leading, spacing: 8) {
@@ -142,6 +180,8 @@ struct TVDownloadsView: View {
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(2)
                 subtitle(record)
+                DownloadTimeLabel(record: record, offline: offline)
+                if record.state == .downloading { DownloadRateLabel(record: record) }
                 if record.state == .downloading || record.state == .paused {
                     ProgressView(value: record.fractionComplete)
                         .tint(Theme.Palette.accent)
@@ -246,7 +286,11 @@ struct TVDownloadsView: View {
             case .queued:
                 EmptyView()
             }
-            actionChip("Delete", "trash", role: .destructive) { manager.cancel(id: record.id) }
+            if record.state == .completed {
+                DownloadDiskButton(record: record)
+            } else {
+                actionChip("Delete", "trash", role: .destructive) { manager.cancelPending(record) }
+            }
         }
     }
 
@@ -262,13 +306,13 @@ struct TVDownloadsView: View {
 
     /// Play a completed download from its LOCAL file. Rebuilds the engine `PlaybackMeta` so progress /
     /// Continue Watching record exactly as for a streamed source; the request is presented `torrent: false`
-    /// because a finished file plays directly (never back through the loopback torrent server). Fail-soft if
-    /// the file was purged out from under us: drop the stale row instead of presenting a dead player.
+    /// because a finished file plays directly (never back through the loopback torrent server).
+    /// Leave a missing file in the index for an explicit storage review.
     private func play(_ record: DownloadRecord) {
         guard store.permitsLibrary else { return }
         guard record.state == .completed, store.fileExists(for: record) else {
             if record.remoteURL == "vortx-offline://server" { ServerOriginalStore.shared.refresh(); return }
-            if record.state == .completed { manager.cancel(id: record.id) }   // file gone -> clean up the stale row
+            if record.state == .completed { missingDownload = true }
             return
         }
         guard let playback = store.playableDownload(id: record.id, expected: record.playbackMeta) else { return }

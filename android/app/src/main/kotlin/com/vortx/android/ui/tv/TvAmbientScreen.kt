@@ -51,7 +51,6 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -65,7 +64,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import coil3.compose.AsyncImage
 import com.vortx.android.R
 import com.vortx.android.ambient.AmbientFeed
 import com.vortx.android.ambient.AmbientIdleController
@@ -75,6 +73,8 @@ import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeRailSurface
+import com.vortx.android.home.recommendationBoard
+import com.vortx.android.ui.components.rememberRecommendations
 import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
@@ -84,6 +84,7 @@ import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.HomeViewModel
 import com.vortx.android.ui.viewmodel.StremioXViewModelFactory
@@ -204,6 +205,7 @@ internal fun buildTvAmbientFeed(
     now: Instant,
     zone: ZoneId,
     locale: Locale,
+    forYouRows: List<Catalog> = rows,
 ): TvAmbientFeed {
     val upcomingId = HomeRail.UPCOMING_EPISODES.catalogId
     val continueWatching = rows.firstOrNull { it.id == HomeRail.CONTINUE_CATALOG_ID && !it.readOnly }?.items.orEmpty()
@@ -215,7 +217,7 @@ internal fun buildTvAmbientFeed(
     val today = "· " + DateTimeFormatter.ofPattern("MMM d", locale).withZone(zone).format(now)
     val airingToday = rows.firstOrNull { it.id == upcomingId }?.items.orEmpty()
         .filter { it.type == MediaType.SERIES && it.caption?.endsWith(today) == true }
-    val forYou = rows.filter { HomeRail.forCatalog(it) == HomeRail.FOR_YOU }.flatMap { it.items }
+    val forYou = forYouRows.filter { HomeRail.forCatalog(it) == HomeRail.FOR_YOU }.flatMap { it.items }
 
     fun candidate(item: MetaItem, resumes: Boolean, picture: String?) = AmbientFeed.Candidate(
         id = item.id,
@@ -456,8 +458,12 @@ private fun ambientDisplay(home: HomeViewModel, shownSeconds: Double, activeProf
     if (!home.ownsAmbientRows(rows, viewer.profileId) || watchlist !== watchlistStore.items.value) {
         return TvAmbientDisplay.GENERIC
     }
-    val feed = remember(viewer, rows, watchlist) {
-        buildTvAmbientFeed(rows, watchlist, viewer.isKids, false, Instant.now(), ZoneId.systemDefault(), Locale.getDefault())
+    val recommendations = rememberRecommendations()?.snapshot
+    val owner by home.homeWatchOwner.collectAsStateWithLifecycle()
+    val feed = remember(viewer, rows, watchlist, recommendations, owner) {
+        // Only the generated slide source changes. Keep existing art for explicit upcoming episodes.
+        buildTvAmbientFeed(rows, watchlist, viewer.isKids, false, Instant.now(), ZoneId.systemDefault(), Locale.getDefault(),
+            forYouRows = recommendations.recommendationBoard(rows, owner))
     }
     return feed.display(viewer, shownSeconds)
 }
@@ -467,7 +473,7 @@ private data class AmbientFrame(val slide: AmbientSlide, val window: Int)
 
 @Composable
 private fun TvAmbientScreen(state: AmbientIdleState, slide: AmbientSlide) {
-    val reduced = VortXTheme.reducedMotion
+    val reduced = VortXTheme.reducedMotion || !com.vortx.android.ui.prefs.currentVisualEffects().ambientMotion
     val shown = state.shownSeconds
     // Sample wall time on the idle tick. Elapsed time drives the rotation, even across clock changes.
     val minute = System.currentTimeMillis() / 60_000L
@@ -480,8 +486,8 @@ private fun TvAmbientScreen(state: AmbientIdleState, slide: AmbientSlide) {
     val density = LocalDensity.current
     val label = when (slide.kind) {
         AmbientSlide.Kind.GENERIC -> stringResource(R.string.ambient_label_generic)
-        AmbientSlide.Kind.CONTINUE_WATCHING -> stringResource(R.string.ambient_label_continue, slide.title)
-        else -> stringResource(R.string.ambient_label_other, slide.title, ambientCaption(slide.kind))
+        AmbientSlide.Kind.CONTINUE_WATCHING -> stringResource(R.string.ambient_label_continue, slide.title.displayLabel())
+        else -> stringResource(R.string.ambient_label_other, slide.title.displayLabel(), ambientCaption(slide.kind))
     }
     Box(
         modifier = Modifier
@@ -489,7 +495,7 @@ private fun TvAmbientScreen(state: AmbientIdleState, slide: AmbientSlide) {
             .background(Color.Black)
             .semantics { contentDescription = label },
     ) {
-        Crossfade(targetState = AmbientFrame(slide, window), animationSpec = tween(1_600), label = "ambientSlide") { frame ->
+        Crossfade(targetState = AmbientFrame(slide, window), animationSpec = if (reduced) snap() else tween(1_600), label = "ambientSlide") { frame ->
             // Under Reduce Motion each picture keeps its own still position, so the move hides inside the fade.
             val held = if (reduced) AmbientIdleController.drift(frame.window * AmbientIdleController.SLIDE_SECONDS.toDouble(), true) else null
             Box(
@@ -522,7 +528,10 @@ private fun AmbientSlideArt(slide: AmbientSlide, minute: Long) {
                 ),
             )
         } else {
-            AsyncImage(model = slide.poster, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            com.vortx.android.ui.components.FallbackArtwork(
+                urls = listOf(slide.poster), contentDescription = null, modifier = Modifier.fillMaxSize(),
+                crossfade = false,
+            )
         }
         Box(
             modifier = Modifier.fillMaxSize().background(
@@ -558,7 +567,7 @@ private fun AmbientSlideArt(slide: AmbientSlide, minute: Long) {
                 Text(text = ambientCaption(slide.kind).uppercase(), style = VortXTheme.type.eyebrow, color = colors.textSecondary)
                 Spacer(modifier = Modifier.height(8.dp))
                 if (slide.title.isNotEmpty()) {
-                    Text(text = slide.title, style = VortXTheme.type.hero, color = colors.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(text = slide.title.displayLabel(), style = VortXTheme.type.hero, color = colors.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (slide.resumable) {
                     Spacer(modifier = Modifier.height(12.dp))

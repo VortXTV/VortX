@@ -181,6 +181,14 @@ actor PlexProvider: MediaServerProviding {
     private struct Track: Decodable {
         let streamType, DOVIProfile: Int?
         let key, colorTrc, profile: String?
+        let index: ServerEmbeddedTracks.Index?
+        let languageCode: ServerEmbeddedTracks.Language?
+        var embedded: ServerEmbeddedTracks.Track? {
+            guard key == nil, index?.valid == true, let code = languageCode?.code else { return nil }
+            if streamType == 2 { return .audio(code) }
+            if streamType == 3 { return .caption(code) }
+            return nil
+        }
     }
 
     // MARK: Lookup
@@ -311,7 +319,8 @@ actor PlexProvider: MediaServerProviding {
             editionID: media.id.raw, editionName: MediaServerResolve.label(item.editionTitle, token: token),
             durationMS: (part.duration ?? media.duration).flatMap { $0 > 0 ? $0 : nil }, externalSubtitleCount: subtitles,
             formatDetails: MediaServerResolve.format(width: media.width, height: media.height,
-                range: range, profile: profile, bitrate: bps?.partialValue, subtitles: subtitles, token: token))
+                range: range, profile: profile, bitrate: bps?.partialValue, subtitles: subtitles, token: token),
+            embeddedTracks: ServerEmbeddedTracks(part.stream?.prefix(128).compactMap(\.embedded) ?? []))
             .boundEdition(token: token, user: userId, part: String(partNumber), version: nil,
                           count: item.media?.count, canDownload: denied ? false : nil)
     }

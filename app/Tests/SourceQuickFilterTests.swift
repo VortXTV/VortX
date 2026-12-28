@@ -124,7 +124,15 @@ enum SourceQuickFilterTests {
                "same-scope rank rebuild preserves selection and logical row identity")
         session.install(index, resetSelection: true, cachedHashes: [], cachedUsenetURLs: [])
         expect(!session.selection.isActive && session.groups == all, "new source/profile/cache scope resets filters")
+        session.manualBest = true
+        session.invalidate(preservingOrder: true)
+        expect(session.manualBest && session.groups.isEmpty && session.index.groups.isEmpty,
+               "same-title retirement keeps only the requested Best sort")
+        session.install(index, resetSelection: true, cachedHashes: [], cachedUsenetURLs: [])
+        expect(session.manualBest && session.groups == all,
+               "the next admitted snapshot still honors a same-title explicit sort")
         session.invalidate()
+        expect(!session.manualBest, "a different title starts in add-on order")
         session.refresh(cachedHashes: ["abc"], cachedUsenetURLs: [])
         expect(session.displayed(scopeIsCurrent: true, cacheIsCurrent: true).isEmpty,
                "late cache event after source retirement cannot resurrect rows")

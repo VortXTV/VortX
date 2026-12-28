@@ -5,7 +5,7 @@ export interface ReceiverSource {
   current(): boolean;
 }
 
-function directAddress(raw: string): string | undefined {
+export function directAddress(raw: string): string | undefined {
   try {
     const u = new URL(raw);
     if (u.protocol !== "https:" || u.port || u.username || u.password || u.search || u.hash ||

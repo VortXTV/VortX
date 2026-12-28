@@ -32,6 +32,7 @@ strip="${STRIP:-}"
 # Normal source must also prove the two server entry points. Historical beta2 interpretation
 # retains its real old surface; an arbitrary 40-character string is not an admitted mode.
 case "$source_sha" in
+    a3664c3cbea4d76655b3a3524178fcad5f6e7cdb) abi_mode=protected-recovery ;;
     648d51c74fc6b92502f70e76185e319642e59447) abi_mode=protected-recovery ;;
     fcd724faaa237604e6309a83b09c471b0d847dc8) abi_mode=protected-recovery ;;
     e398eb352b9396ae02e86557a9edd191d51065e9) abi_mode=protected-server ;;

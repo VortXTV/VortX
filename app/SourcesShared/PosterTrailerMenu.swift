@@ -1,0 +1,271 @@
+import SwiftUI
+
+/// One pending gesture per shell, even when two different posters are pressed.
+@MainActor final class PosterTrailerSession: ObservableObject {
+    @Published private(set) var pending: UUID?
+    @Published var unavailable = false
+    #if os(tvOS)
+    weak var presenter: PlayerPresenter?
+    #else
+    @Published var launch: PosterTrailer.Playback?
+
+    func player(_ playback: PosterTrailer.Playback) -> some View {
+        PlayerScreen(url: playback.url, title: playback.title, headers: nil, resumeSeconds: 0,
+                     recordMeta: nil, isTrailer: true, audioSidecarURL: playback.audio,
+                     onClose: { [weak self] in self?.close(playback) })
+            .id(playback.id).ignoresSafeArea()
+    }
+
+    func close(_ playback: PosterTrailer.Playback) {
+        guard launch?.id == playback.id else { return }
+        #if os(macOS)
+        MacPlayerHost.shared.dismiss(owner: playback.id)
+        #endif
+        launch = nil
+    }
+    #endif
+    private var work: Task<Void, Never>?
+
+    static func permitted(_ profiles: ProfileStore) -> Bool {
+        !profiles.needsPicker && profiles.pickerPresentation().pinChallenge == nil
+            && profiles.active?.isKids == false && !ProfileStore.activeIsKids()
+            && RemoteConfig.snapshot.isFeatureOn("trailers", default: true)
+    }
+
+    /// Only consult installed, enabled metadata providers that serve this exact title.
+    /// Configuration stays on its original endpoint. No stream requests or detail loads.
+    static func sources(_ title: PosterTrailer) -> [URL] {
+        metadataSources(type: title.type, id: title.id)
+    }
+
+    static func metadataSources(type: String, id: String) -> [URL] {
+        guard ["movie", "series"].contains(type), !id.isEmpty, !id.contains("/") else { return [] }
+        let disabled = ProfileStore.activeDisabledAddons()
+        let membership = LiveStationPrivacy.membership
+        var seen = Set<URL>()
+        return CoreBridge.shared.addons.compactMap { addon in
+            let manifest = addon.manifest
+            guard !membership.withholds(id, from: addon.transportUrl),
+                  manifest.types?.contains(type) != false,
+                  manifest.resources?.contains(where: { resource in
+                      guard resource.name == "meta", !resource.invalidTypes,
+                            resource.types?.contains(type) != false else { return false }
+                      guard let prefixes = resource.idPrefixes ?? manifest.idPrefixes else { return true }
+                      return prefixes.contains { !$0.isEmpty && id.hasPrefix($0) }
+                  }) == true,
+                  !disabled.contains(ProfileAddonPreferencesPolicy.identity(addon.transportUrl)),
+                  !disabled.contains(ProfileAddonPreferencesPolicy.identity(addon.baseUrl)),
+                  addon.transportUrl.hasSuffix("/manifest.json"),
+                  let base = URL(string: addon.transportUrl), base.scheme == "https", base.host != nil,
+                  base.user == nil, base.password == nil, base.fragment == nil, base.query == nil else { return nil }
+            let endpoint = base.deletingLastPathComponent().appendingPathComponent("meta")
+                .appendingPathComponent(type).appendingPathComponent(id + ".json")
+            return seen.insert(endpoint).inserted ? endpoint : nil
+        }
+    }
+
+    func cancel(card: UUID? = nil) {
+        guard card == nil || pending == card else { return }
+        work?.cancel()
+        work = nil
+        if pending != nil { pending = nil }
+        if unavailable { unavailable = false }
+    }
+
+    func play(_ title: PosterTrailer, card: UUID, viewer: PlaybackMutationTarget,
+              stillVisible: @escaping @MainActor () -> Bool) {
+        #if os(tvOS)
+        guard let presenter, presenter.request == nil else { return }
+        let generation = presenter.requestGeneration
+        #endif
+        let stationRevision = LiveStationPrivacy.shared.revision
+        let permitted: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, !Task.isCancelled, stillVisible(), stationRevision == LiveStationPrivacy.shared.revision,
+                  viewer.stillOwnsCurrentContext(core: .shared), Self.permitted(.shared),
+                  !FullscreenPlaybackGate.shared.playerActive else { return false }
+            #if os(tvOS)
+            return self.presenter?.requestGeneration == generation && self.presenter?.request == nil
+            #elseif os(macOS)
+            return self.launch == nil && MacPlayerHost.shared.content == nil
+            #else
+            return self.launch == nil
+            #endif
+        }
+        guard permitted() else { return }
+        cancel()
+        pending = card
+        let endpoints = Self.sources(title)
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            permitted() && self?.pending == card && Self.sources(title) == endpoints
+        }
+        work = Task { @MainActor [weak self] in
+            let playback = await title.resolve(sources: endpoints, current: current)
+            guard let self, !Task.isCancelled, self.pending == card else { return }
+            defer { self.work = nil; self.pending = nil }
+            guard current() else { return }
+            guard let playback else { self.unavailable = true; return }
+            #if os(tvOS)
+            presenter.request = PlaybackRequest(url: playback.url, title: playback.title, isTrailer: true,
+                                                trailerYouTubeID: playback.youTubeID, audioSidecarURL: playback.audio)
+            #else
+            self.launch = playback
+            #if os(macOS)
+            // Admit and install on the same main-actor turn. A delayed bridge callback
+            // must never replace another window's movie after the vacancy check.
+            MacPlayerHost.shared.present(AnyView(self.player(playback)), owner: playback.id)
+            #endif
+            #endif
+        }
+    }
+}
+
+private enum PosterTrailerSessionKey: EnvironmentKey {
+    static let defaultValue: PosterTrailerSession? = nil
+}
+
+private enum PosterTrailerDisabledKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private enum PosterTrailerPermitKey: EnvironmentKey {
+    static let defaultValue: @MainActor () -> Bool = { true }
+}
+
+private extension EnvironmentValues {
+    var posterTrailerDisabled: Bool {
+        get { self[PosterTrailerDisabledKey.self] }
+        set { self[PosterTrailerDisabledKey.self] = newValue }
+    }
+
+    var posterTrailerPermit: @MainActor () -> Bool {
+        get { self[PosterTrailerPermitKey.self] }
+        set { self[PosterTrailerPermitKey.self] = newValue }
+    }
+
+    var posterTrailerSession: PosterTrailerSession? {
+        get { self[PosterTrailerSessionKey.self] }
+        set { self[PosterTrailerSessionKey.self] = newValue }
+    }
+}
+
+/// Keep the cover outside lazy rails so recycling a cell cannot dismiss a playing trailer.
+struct PosterTrailerHost: ViewModifier {
+    let enabled: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var profiles: ProfileStore
+    @StateObject private var session = PosterTrailerSession()
+    #if os(tvOS)
+    @EnvironmentObject private var presenter: PlayerPresenter
+    #endif
+
+    func body(content: Content) -> some View {
+        let available = enabled && scenePhase == .active && PosterTrailerSession.permitted(profiles)
+        content
+            .environment(\.posterTrailerSession, available ? session : nil)
+            .overlay(alignment: .bottom) {
+                if session.pending != nil {
+                    ProgressView("Loading trailer…")
+                        .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                        .padding().allowsHitTesting(false)
+                }
+            }
+            .alert("Trailer unavailable", isPresented: $session.unavailable) { Button("OK") {} }
+            .onValueChange(of: available) { _ in session.cancel() }
+            .onValueChange(of: profiles.activeID) { _ in session.cancel() }
+            .onReceive(FullscreenPlaybackGate.shared.$activePlayers) { if $0 > 0 { session.cancel() } }
+            .onDisappear { session.cancel() }
+            #if os(tvOS)
+            .onAppear { session.presenter = presenter }
+            .onValueChange(of: presenter.request?.id) { _ in session.cancel() }
+            #elseif os(macOS)
+            .onDisappear { if let launch = session.launch { session.close(launch) } }
+            #else
+            .platformFullScreenPlayerCover(item: $session.launch) { session.player($0) }
+            #endif
+    }
+}
+
+private struct PosterTitleMenu<Items: View>: ViewModifier {
+    let title: PosterTrailer?
+    let hasItems: Bool
+    let onNotInterested: (() -> Void)?
+    let items: () -> Items
+    @Environment(\.posterTrailerSession) private var session
+    @Environment(\.posterTrailerPermit) private var permit
+    @Environment(\.posterTrailerDisabled) private var covered
+    @Environment(\.engineObservationActive) private var visible
+    @Environment(\.ambientShowing) private var ambient
+    @Environment(\.isEnabled) private var enabled
+    @State private var card = UUID()
+
+    private var active: Bool { visible && !ambient && enabled && !covered && session != nil }
+
+    /// Capture the rendered viewer and card. A delayed menu callback must never
+    /// reopen the same title on behalf of a newer profile or recycled cell.
+    private var playAction: (() -> Void)? {
+        guard active, let session, let title else { return nil }
+        let viewer = PlaybackMutationTarget.capture(core: .shared)
+        let rendered = card
+        return {
+            session.play(title, card: rendered, viewer: viewer, stillVisible: { card == rendered && permit() })
+        }
+    }
+
+    func body(content: Content) -> some View {
+        // Keep the button and focus identity stable when a player covers the shell.
+        let play = playAction
+        content
+            .contextMenu {
+                if let play {
+                    Button(action: play) { Label("Play Trailer", systemImage: "movieclapper") }
+                    if hasItems || onNotInterested != nil { Divider() }
+                }
+                otherActions
+            }
+            .accessibilityActions {
+                if let play { Button("Play Trailer", action: play) }
+                if let onNotInterested { Button("Not interested", action: onNotInterested) }
+            }
+            .onValueChange(of: title) { _ in retire() }
+            .onValueChange(of: active) { _ in retire() }
+            .onDisappear { retire() }
+    }
+
+    @ViewBuilder private var otherActions: some View {
+        if let onNotInterested {
+            Button(action: onNotInterested) { Label("Not interested", systemImage: "hand.thumbsdown") }
+            if hasItems { Divider() }
+        }
+        items()
+    }
+
+    private func retire() {
+        session?.cancel(card: card)
+        card = UUID()
+    }
+}
+
+extension View {
+    @MainActor func posterTitleMenu<Items: View>(
+        type: String, id: String, title: String, restricted: Bool = false, hasItems: Bool = false,
+        onNotInterested: (() -> Void)? = nil, @ViewBuilder items: @escaping () -> Items
+    ) -> some View {
+        modifier(PosterTitleMenu(title: restricted ? nil : PosterTrailer(type: type, id: id, title: title),
+                                 hasItems: hasItems, onNotInterested: onNotInterested, items: items))
+    }
+
+    @MainActor func posterTitleMenu(type: String, id: String, title: String) -> some View {
+        posterTitleMenu(type: type, id: id, title: title) { EmptyView() }
+    }
+
+    func posterTrailerWhile(_ permitted: @escaping @MainActor () -> Bool) -> some View {
+        transformEnvironment(\.posterTrailerPermit) { incoming in
+            let inherited = incoming
+            incoming = { inherited() && permitted() }
+        }
+    }
+
+    func disablePosterTrailers(_ disabled: Bool = true) -> some View {
+        transformEnvironment(\.posterTrailerDisabled) { $0 = $0 || disabled }
+    }
+}

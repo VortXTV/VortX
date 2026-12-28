@@ -30,6 +30,8 @@ enum SubtitleAppearanceTests {
             let player = try source(file)
             check(player.contains("SubtitleAppearanceActions") && player.contains("applySubtitleStyle()"),
                   "\(file) current player applies a change")
+            check(player.contains("privatePlayback == nil, let menu = SubtitleAppearanceActions()") &&
+                  player.contains("item.appearanceID"), "\(file) private playback hides the named list and focus IDs omit names")
         }
         let profile = SourceBadgeViewer(profile: UUID().uuidString, prefix: "accountA.", epoch: 1)
         let other = SourceBadgeViewer(profile: UUID().uuidString, prefix: profile.prefix, epoch: 1)
@@ -153,13 +155,19 @@ enum SubtitleAppearanceTests {
         check(backup.contains(#""stremiox.profile.""#) && SubtitleStyle.Local.prefix.hasPrefix("stremiox.profile."),
               "local profile data excluded from transfer")
         let controller = try source("Sources/Player/MPVMetalViewController")
-        check(controller.components(separatedBy: "SubtitleStyle.mpvOptions(for: SubtitleStyle.activeLook)").count == 3,
+        check(controller.components(separatedBy: "SubtitleStyle.mpvOptions(for: SubtitleStyle.activeLook, viewport: view.bounds.size)").count == 3,
               "mount and live renderer use viewer choices")
         for (width, height, bar) in [(1280.0, 720.0, 0.0), (1280.0, 720.0, 92.0), (320.0, 180.0, 23.0)] {
             let overlay = SubtitleOverlayView(frame: CGRect(x: 0, y: 0, width: width, height: height))
             overlay.setVideoBottomInset(bar)
             overlay.setText("Almost there.\nLook up!")
             let label = overlay.subviews.compactMap { $0 as? NSTextField }.first!
+            overlay.setSceneFilter { _ in NSAttributedString(string: "•••") }
+            check(label.stringValue == "•••", "caption mask updates current text without a tick")
+            overlay.applyStyle()
+            check(label.stringValue == "•••", "restyling retains the caption mask")
+            overlay.setSceneFilter(nil)
+            check(label.stringValue == "Almost there.\nLook up!", "removing a filter restores the original cue")
             for position in [SubtitleStyle.Position.top, .raised, .bottom, .top] {
                 var active = extras
                 active.position = position
@@ -313,6 +321,10 @@ enum SubtitleAppearanceTests {
                     check(value.length > 1 && value.attribute(.underlineStyle, at: 0, effectiveRange: nil) != nil &&
                           value.attribute(.underlineStyle, at: 1, effectiveRange: nil) == nil,
                           "aligned \(position) keeps the authored underline")
+                    overlay.setSceneFilter { _ in NSAttributedString(string: "•••") }
+                    check(label.stringValue == "•••", "prepared active set uses the display filter")
+                    overlay.setSceneFilter(nil)
+                    check(label.stringValue == longCue, "removing mask redraws prepared presentation")
                     overlay.setText("Short")
                     let shortFont = label.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
                     let alignedFont = value.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
@@ -351,6 +363,25 @@ enum SubtitleAppearanceTests {
             let image = sample.cgImage
             check(image?.width == 220 && (image?.height ?? 0) >= 144, "narrow two-line preview renders")
         }
+        let navy = pixels(.init(background: "box", adjustments: .init(backdrop: .navy)))
+        let shadow = pixels(.init(adjustments: .init(shadow: .deep)))
+        check(navy != nil && navy != box, "background palette changes preview pixels")
+        check(shadow != nil && shadow != baseline, "shadow changes preview pixels")
+        let editor = try source("SourcesShared/SubtitleAppearanceSettings")
+        check(editor.contains("SubtitleLookEditor("), "the named list and controls open from Settings")
+        let editorBody = try source("SourcesShared/SubtitleLookEditor")
+        check(!editorBody.contains("menu.localFont()"), "redrawing the editor never reads font bytes")
+        let viewer = try source("SourcesShared/RecommendationFeedback")
+        check(viewer.contains("CaptionLookStorage.reconcile(binding:") && viewer.contains("CaptionLookStorage.reconcile(retaining:"),
+              "acknowledged bindings and rosters retire private caption data")
+        let player = try source("Sources/PlayerScreen")
+        let tvPlayer = try source("SourcesTV/TVPlayerView")
+        check([player, tvPlayer].allSatisfy { $0.contains("RecommendationFeedback.shared.$revision") },
+              "open player menus refresh after private access is retired")
+        let targets = try source("SourcesShared/SubtitleTimingViews")
+        check(player.contains(".modifier(viewerSubtitleFileTargets)") && targets.contains(".dropDestination(for: URL.self)") &&
+              targets.contains(".dropDestination(for: ViewerSubtitleDrop.self)"), "existing pointer drops stay connected")
+        try checkLibrary(check)
         print("Apple caption appearance \(total - failures)/\(total) passed")
         return failures
     }

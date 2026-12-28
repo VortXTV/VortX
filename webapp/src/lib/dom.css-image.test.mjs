@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { displayText } from "./displayText.ts";
 import * as dom from "./dom.ts";
 
 // Extract the actual pure markup functions; transport/player dependencies are not executed.
@@ -13,9 +14,9 @@ function productionFunction(path, start, end, name, extras = {}) {
   const bindings = { ...dom, ...extras };
   return Function(...Object.keys(bindings), js + `;return ${name};`)(...Object.values(bindings));
 }
-const detailShell = productionFunction("../views/detail.ts", "function detailShell(", "/** The title block:", "detailShell");
-const featuredHero = productionFunction("../views/board.ts", "function featuredHero(", "/** ★ imdb", "featuredHero",
-  { hashFor: () => "#/detail/movie/fixture", icon: () => "", featuredMeta: () => "" });
+const detailShell = productionFunction("../views/detail.ts", "function detailShell(", "/** The title block:", "detailShell", { castBack: () => "" });
+const featuredHero = productionFunction("../views/board.ts", "function posterTitle(", "/** ★ imdb", "featuredHero",
+  { displayText, catalogueCaption: (_item, title) => title, hashFor: () => "#/detail/movie/fixture", icon: () => "", featuredMeta: () => "", trailerTitle: () => true });
 const decodeHTML = (text) => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 function decodeOnlyURL(markup, className) {
   const match = new RegExp(`class="${className}" style="([^"]*)"`).exec(markup);

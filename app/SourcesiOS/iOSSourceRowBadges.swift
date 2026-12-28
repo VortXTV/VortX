@@ -15,20 +15,27 @@ struct iOSSourceRowBadges: View {
     let compactLabels: Bool
 
     @Environment(\.sourceBadgePalette) private var palette
+    @Environment(\.sourceBadgeLayout) private var layout
 
     var body: some View {
         if let palette {
-            #if os(macOS)
-            let device = "mac"
-            #else
-            let device = compactLabels ? "iPhoneCompactLabels" : "iPhone"
-            #endif
-            SourceBadgeLines(row: SourceBadgeRow(quality: facts.quality, addon: addon, torrent: stream.isTorrent,
-                cached: facts.showsCached, pills: facts.pills, facts: facts.facts,
-                device: device, release: release, languageCodes: facts.languageCodes), palette: palette, pinned: pinned)
+            badges(palette)
+        } else if layout != nil {
+            badges(nil)
         } else {
             classic
         }
+    }
+
+    private func badges(_ palette: SourceBadgeColours?) -> some View {
+        #if os(macOS)
+        let device = "mac"
+        #else
+        let device = compactLabels ? "iPhoneCompactLabels" : "iPhone"
+        #endif
+        return SourceBadgeLines(row: SourceBadgeRow(quality: facts.quality, addon: addon, torrent: stream.isTorrent,
+            cached: facts.showsCached, pills: facts.pills, facts: facts.facts,
+            device: device, release: release, languageCodes: facts.languageCodes, layout: layout), palette: palette, pinned: pinned)
     }
 
     private var classic: some View {
@@ -47,7 +54,10 @@ struct iOSSourceRowBadges: View {
                 // Skip the add-on badge when it only repeats the resolution: some add-on configs are
                 // literally named "1080p" / "4K", which rendered as a second quality pill next to the
                 // one above (the reported double tag). Real add-on names still show.
-                if facts.quality?.uppercased() != addon.uppercased() { SourceRowBadge(text: addon.uppercased()) }
+                let label = addon.addonDisplayText
+                if facts.quality?.uppercased() != label.uppercased() {
+                    SourceRowBadge(text: label.uppercased(), spoken: label)
+                }
                 if stream.isTorrent { SourceRowBadge(text: "TORRENT") }
                 // Cache chip: instant from the user's debrid account (coordinator-confirmed raw torrent)
                 // OR the add-on already advertises the source as cached. Never on the viewer's own server.

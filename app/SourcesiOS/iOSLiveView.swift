@@ -7,7 +7,7 @@ import SwiftUI
 /// a Live branch (backdrop + name + source list + LIVE badge, no VOD chrome) and plays through the
 /// player's live-tuned path. The TV guide (`iOSLiveGuideView`) shows the same channels against time.
 ///
-/// Above the add-on rows sit the profile's own: Favourites (in the order they were added) and Recent channels
+/// Above the add-on rows sit the profile's own: Favourites (in the viewer’s chosen order) and Recent channels
 /// (the last ten played), with a chip that flips back to the previous channel. A reminder that falls due shows
 /// as a banner at the top. Touch and hold a channel (right click on a Mac) to add or remove the favourite.
 ///
@@ -16,6 +16,8 @@ import SwiftUI
 struct iOSLiveView: View {
     @EnvironmentObject private var core: CoreBridge
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
+    @ObservedObject private var historyViewer = RecommendationFeedback.shared
+    @ObservedObject private var historyParty = WatchPartyLobby.shared
     @ObservedObject private var live = LiveTVPreferences.shared
     private struct Destination: Hashable {
         let item: FeaturedHeroItem
@@ -28,20 +30,29 @@ struct iOSLiveView: View {
             ScrollView {
                 Color.clear.frame(height: 0).scrollToTopAnchor()   // re-tap Live tab -> scroll here
                 if core.liveBoardRows.isEmpty {
+                    if LiveStationPrivacy.current?.restrictsListings == true { LiveStationLockButton() }
+                    LiveOnDemandLink()
                     emptyState
-                } else {
+                } else if let board = LiveStationAccess().catalogue?.visible {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
-                        let board = LiveStationBoard(core.liveBoardRows)
                         LiveReminderBanner(canWatch: { board.byKey[$0] != nil }, onWatch: watch)
                             .padding(.horizontal, Theme.Space.md)
                         chips(board)
-                        let favourites = board.saved(live.favourites)
+                        if board.channels.isEmpty {
+                            Text(LiveStationPrivacy.restrictsListings || LiveStationPrivacy.settingsLocked
+                                    ? String(localized: "No channels are available. Main can review channel locks and playlist settings.")
+                                    : String(localized: "All channels are hidden. Use Manage channels to show them again."))
+                                .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                                .padding(.horizontal, Theme.Space.md)
+                        }
+                        let favourites = board.favourites(live.favourites)
                         if !favourites.isEmpty {
                             ChannelRail(title: String(localized: "Favourites"), items: favourites, onTap: handleTap)
                         }
-                        let recents = board.saved(live.recents)
+                        let history = LiveStationHistory()
+                        let recents = board.saved(history.keys)
                         if !recents.isEmpty {
-                            ChannelRail(title: String(localized: "Recent channels"), items: recents, onTap: handleTap)
+                            ChannelRail(title: String(localized: "Recent channels"), items: recents, onTap: history.action(handleTap))
                         }
                         ForEach(board.rows) { row in
                             if !row.items.isEmpty {
@@ -50,6 +61,11 @@ struct iOSLiveView: View {
                         }
                     }
                     .padding(.vertical, Theme.Space.md)
+                } else {
+                    LiveStationRepairButton()
+                    Text("The channel list has changed. Open Live TV to choose a channel.")
+                        .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                        .padding(.horizontal, Theme.Space.md)
                 }
             }
             // Re-tapping the active Live tab scrolls back to the top anchor, like every other tab.
@@ -91,13 +107,24 @@ struct iOSLiveView: View {
                     Label("TV guide", systemImage: "calendar")
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
-                if let key = live.previousKey, let previous = board.byKey[key] {
-                    let handleTap = self.handleTap
+                .disabled(board.channels.isEmpty)
+                #if !CINEMA_UI_SMOKE_RENDERER
+                LiveMultiviewButton()
+                #endif
+                LiveOnDemandLink()
+                LiveChannelManagementButton()
+                LiveStationTransferButton()
+                #if !CINEMA_UI_SMOKE_RENDERER
+                LiveRecordingsButton()
+                #endif
+                let history = LiveStationHistory()
+                if let key = live.previousKey, history.keys.contains(key), let previous = board.byKey[key] {
+                    let handleTap = history.action(self.handleTap, previous: true)
                     Button { handleTap(previous) } label: {
-                        Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
+                        Label { Text("Previous: \(previous.channel.guideName)") } icon: { Image(systemName: "arrow.uturn.backward") }
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
-                    .accessibilityLabel(Text("Previous channel, \(previous.name)"))
+                    .accessibilityLabel(Text("Previous channel, \(previous.channel.guideName)"))
                 }
             }
             .padding(.horizontal, Theme.Space.md)
@@ -105,7 +132,7 @@ struct iOSLiveView: View {
     }
 
     private var channelsByKey: [String: LiveStationBoard.Listing] {
-        LiveStationBoard(core.liveBoardRows).byKey
+        LiveStationAccess().catalogue?.visible.byKey ?? [:]
     }
 
     /// Open the channel's detail page (which engages the Live branch via its `type`). Unlike the
@@ -141,29 +168,69 @@ struct iOSLiveView: View {
     }
 }
 
+#if os(macOS)
+enum LiveStationKeyboard: PreferenceKey {
+    static let pinned = "\u{1F}live.home"
+    static func provider(_ row: String) -> String { "\u{1F}live." + LiveGuideChannel.digest(row) }
+    static let defaultValue: [String: [String]] = [:]
+
+    static func reduce(value: inout [String: [String]], nextValue: () -> [String: [String]]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
+}
+#endif
+
 /// One Live row: a titled, horizontally-scrolling band of square `ChannelTile`s. The twin of
 /// `PosterRail` for live content, same header + spacing language, but square tiles instead of
 /// 2:3 poster cards.
-private struct ChannelRail: View {
+struct ChannelRail: View {
     let title: String
     let items: [LiveStationBoard.Listing]
     let onTap: (LiveStationBoard.Listing) -> Void
+    var onReachEnd: (() -> Void)?
+    #if os(macOS)
+    var keyboardRail: String?
+    @Environment(\.homeReleaseFocus) private var keyboardFocus
+    #endif
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text(title).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+            Text(verbatim: LiveAgendaCaption.safe(title)).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
                 .padding(.horizontal, Theme.Space.md)
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: Theme.Space.sm) {
-                    ForEach(items) { item in
-                        Button { onTap(item) } label: { ChannelTile(meta: item.meta) }
-                            .buttonStyle(.plain)
-                            .liveChannelMenu(item.channel)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: Theme.Space.sm) {
+                        ForEach(items) { item in
+                            tile(item, proxy: proxy)
+                                .id(item.id)
+                                .onAppear { if item.id == items.last?.id { onReachEnd?() } }
+                        }
                     }
+                    .padding(.horizontal, Theme.Space.md)
                 }
-                .padding(.horizontal, Theme.Space.md)
             }
         }
+        #if os(macOS)
+        .preference(key: LiveStationKeyboard.self,
+                    value: keyboardRail.map { [$0: items.map(\.id)] } ?? [:])
+        #endif
+    }
+
+    @ViewBuilder private func tile(_ item: LiveStationBoard.Listing, proxy: ScrollViewProxy) -> some View {
+        let action = Button { onTap(item) } label: { ChannelTile(meta: item.meta, channel: item.channel) }
+            .buttonStyle(.plain)
+            .liveChannelMenu(item.channel)
+        #if os(macOS)
+        if let keyboardRail, let keyboardFocus {
+            let target = MacBrowseFocus.card(rail: keyboardRail, item: item.id)
+            let active = keyboardFocus.wrappedValue == target
+            action.focusable().focused(keyboardFocus, equals: target)
+                .accessibilityAddTraits(active ? .isSelected : [])
+                .onValueChange(of: active) { if $0 { proxy.scrollTo(item.id, anchor: .center) } }
+        } else { action }
+        #else
+        action
+        #endif
     }
 }
 
@@ -174,12 +241,16 @@ private struct ChannelRail: View {
 /// tile so the row stays uniform. The channel name sits below, like a poster card.
 private struct ChannelTile: View {
     let meta: CoreMeta
+    let channel: LiveGuideChannel
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
 
     private let side: CGFloat = 132
 
     /// Logo first (the channel mark), else poster; both are channel-identifying art.
-    private var artURL: URL? { URL(string: meta.logo ?? meta.poster ?? "") }
+    private var artURL: URL? {
+        guard !channel.isEventListing, !LiveAgendaCaption.protected(meta.name) else { return nil }
+        return URL(string: meta.logo ?? meta.poster ?? "")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -203,7 +274,7 @@ private struct ChannelTile: View {
                 RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Theme.Palette.hairline, lineWidth: 0.5)
             )
-            Text(meta.name)
+            Text(verbatim: channel.tileName)
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .lineLimit(1).frame(width: side, alignment: .leading)
